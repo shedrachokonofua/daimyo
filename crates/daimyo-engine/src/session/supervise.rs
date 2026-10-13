@@ -200,10 +200,8 @@ impl SessionEngine {
                     }
                 }
                 _ = poll.tick() => {
-                    for session in self.claim().await {
-                        if held.values().any(|live| live == &session) {
-                            continue;
-                        }
+                    let excluded: Vec<&str> = held.values().map(|id| id.as_str()).collect();
+                    for session in self.claim(&excluded).await {
                         let failed = failures.get(&session).copied().unwrap_or(0);
                         let task = supervisors.spawn(supervise(
                             self.deps.clone(),
@@ -220,19 +218,30 @@ impl SessionEngine {
     }
 
     /// Claims unsupervised hot sessions.
-    async fn claim(&self) -> Vec<SessionId> {
+    async fn claim(&self, excluded: &[&str]) -> Vec<SessionId> {
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             return Vec::new();
         };
         let expires = Utc::now() + chrono_duration(self.deps.cfg.lease_ttl);
-        let Ok(retiring) =
-            sessions::claim_retiring(&mut tx, &self.deps.cfg.replica_id, expires, CLAIM_BATCH)
-                .await
+        let Ok(retiring) = sessions::claim_retiring(
+            &mut tx,
+            &self.deps.cfg.replica_id,
+            expires,
+            CLAIM_BATCH,
+            excluded,
+        )
+        .await
         else {
             return Vec::new();
         };
-        let Ok(rows) =
-            sessions::claim_hot(&mut tx, &self.deps.cfg.replica_id, expires, CLAIM_BATCH).await
+        let Ok(rows) = sessions::claim_hot(
+            &mut tx,
+            &self.deps.cfg.replica_id,
+            expires,
+            CLAIM_BATCH,
+            excluded,
+        )
+        .await
         else {
             return Vec::new();
         };

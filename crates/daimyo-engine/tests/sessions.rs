@@ -628,7 +628,10 @@ async fn creating_at_the_limit_evicts_the_lru_idle_session() {
 
     // Exactly the LRU session goes cold: workspace saved, pod deleted,
     // eviction stamped gone; the newer idle session stays hot.
-    let cold = until_row(&harness, &lru.id, |row| row.state == SessionState::Cold).await;
+    let cold = until_row(&harness, &lru.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     assert!(
         cold.pod_handle.is_none(),
         "the victim's pod is finished: {cold:?}"
@@ -695,6 +698,10 @@ async fn creating_at_the_limit_evicts_the_lru_idle_session() {
     })
     .await;
     assert_eq!(harness.row(&lru.id).await.state, SessionState::Hot);
+    until_row(&harness, &recent.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
 
     shutdown.cancel();
     engine.await.expect("stops");
@@ -742,7 +749,12 @@ async fn resuming_a_cold_session_at_the_limit_evicts_the_lru_idle_session() {
         numbered(turn, 2) && turn.state.is_terminal()
     })
     .await;
-    harness.until(&other.id, SessionState::Cold).await;
+    // Cold commits before the evicted pod is finished and its keys revoked;
+    // wait for the completed eviction before stopping the engine.
+    until_row(&harness, &other.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     let events = session_events(&harness, &other.id).await;
     assert!(
         events.iter().any(|event| {
@@ -854,8 +866,16 @@ async fn two_creates_racing_at_the_limit_evict_distinct_victims() {
     // starting pods — `hot` is the admission state, and nothing evicts
     // them: the org is exactly at its limit, not over it).
     let (engine, shutdown) = start(harness.deps.clone());
-    harness.until(&first.id, SessionState::Cold).await;
-    harness.until(&second.id, SessionState::Cold).await;
+    // Cold commits before each victim's pod is finished and its keys
+    // revoked; wait for both completed evictions before stopping the engine.
+    until_row(&harness, &first.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
+    until_row(&harness, &second.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     assert_eq!(harness.row(&made_a.id).await.state, SessionState::Hot);
     assert_eq!(harness.row(&made_b.id).await.state, SessionState::Hot);
     assert!(harness.row(&made_a.id).await.evict_requested_at.is_none());
@@ -983,7 +1003,12 @@ async fn a_message_to_a_stamped_session_readmits_it_and_evicts_another() {
         .await
         .unwrap();
     conn.close().await.unwrap();
-    harness.until(&other.id, SessionState::Cold).await;
+    // Cold commits before the evicted pod is finished and its keys revoked;
+    // wait for the completed eviction before stopping the engine.
+    until_row(&harness, &other.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     assert_eq!(hot_count(&harness).await, 1);
     let other_events = session_events(&harness, &other.id).await;
     assert!(
@@ -1041,7 +1066,12 @@ async fn a_message_to_a_stamped_session_with_no_idle_alternative_is_served_then_
         numbered(turn, 2) && turn.state.is_terminal()
     })
     .await;
-    let cold = harness.until(&victim.id, SessionState::Cold).await;
+    // Cold commits before the evicted pod is finished and its keys revoked;
+    // wait for the completed eviction before stopping the engine.
+    let cold = until_row(&harness, &victim.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     assert!(cold.evict_requested_at.is_none(), "{cold:?}");
     assert_eq!(harness.row(&busy.id).await.state, SessionState::Hot);
     assert!(
@@ -1119,7 +1149,12 @@ async fn warming_a_stamped_session_readmits_it_and_evicts_another() {
     // warmed session stays hot (no stamp, 24 h idle TTL).
     unfreeze_lease(&harness, &victim.id).await;
     unfreeze_lease(&harness, &other.id).await;
-    harness.until(&other.id, SessionState::Cold).await;
+    // Cold commits before the evicted pod is finished and its keys revoked;
+    // wait for the completed eviction before stopping the engine.
+    until_row(&harness, &other.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     assert_eq!(hot_count(&harness).await, 1);
     let other_events = session_events(&harness, &other.id).await;
     assert!(
@@ -1178,7 +1213,12 @@ async fn warming_a_stamped_session_with_no_idle_alternative_stays_stamped_then_c
 
     // Hand it back: its supervisor now takes it cold as evicted.
     unfreeze_lease(&harness, &victim.id).await;
-    let cold = harness.until(&victim.id, SessionState::Cold).await;
+    // Cold commits before the evicted pod is finished and its keys revoked;
+    // wait for the completed eviction before stopping the engine.
+    let cold = until_row(&harness, &victim.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     assert!(cold.evict_requested_at.is_none(), "{cold:?}");
     assert_eq!(harness.row(&busy.id).await.state, SessionState::Hot);
     assert!(
@@ -1328,6 +1368,12 @@ async fn closing_a_hot_session_saves_its_workspace() {
         .expect("closed");
     let row = until_row(&harness, &created.id, |row| row.workspace_ref.is_some()).await;
     until_pod_gone(backend.as_ref(), &Handle(handle.clone())).await;
+    // Pod deletion precedes revocation; stopping the engine must not abort
+    // the supervisor if it won the close's cleanup race.
+    eventually("the close revoked the grants", || {
+        harness.keys.deleted() == ["key-1"]
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
     assert!(
@@ -1372,7 +1418,12 @@ async fn an_idle_session_goes_cold() {
         .await
         .expect("created");
     let (engine, shutdown) = start(harness.deps.clone());
-    let row = harness.until(&created.id, SessionState::Cold).await;
+    // Cold commits before the pod is finished and its keys revoked; wait for
+    // cleanup to release its lease before stopping the engine.
+    let row = until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     assert!(row.pod_handle.is_none(), "the pod is finished");
     shutdown.cancel();
     engine.await.expect("stops");
@@ -1763,7 +1814,14 @@ async fn a_turn_whose_pod_is_gone_is_lost_and_the_session_goes_cold() {
         numbered(turn, 1) && turn.state.is_terminal()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A lost pod is torn down and its grants revoked before cold commits,
+    // with the lease releasing right after: wait for the completed
+    // transition, so the row read below cannot race the go-cold the engine
+    // is stopped out of.
+    until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
     let lost = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
@@ -2726,7 +2784,12 @@ async fn going_cold_runs_the_sidecar_binary_by_its_absolute_path() {
         .await
         .expect("created");
     let (engine, shutdown) = start(deps);
-    let row = harness.until(&created.id, SessionState::Cold).await;
+    // Cold commits before the pod is finished and its keys revoked; wait for
+    // cleanup to release its lease before stopping the engine.
+    let row = until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
 
@@ -2935,7 +2998,12 @@ async fn a_failed_snapshot_is_retried_and_the_session_still_goes_cold() {
         .await
         .expect("created");
     let (engine, shutdown) = start(deps);
-    let row = harness.until(&created.id, SessionState::Cold).await;
+    // Cold commits before the pod is finished and its keys revoked; wait for
+    // cleanup to release its lease before stopping the engine.
+    let row = until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
     assert_eq!(
@@ -3418,6 +3486,8 @@ async fn a_relaunch_after_the_pod_failed_mints_once_and_revokes_the_old_set() {
 #[derive(Default)]
 struct CoolingWorkspace {
     files: parking_lot::Mutex<std::collections::BTreeMap<(String, String), Vec<u8>>>,
+    finish_gate: parking_lot::Mutex<Option<Arc<tokio::sync::Notify>>>,
+    finish_entered: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -3621,6 +3691,7 @@ async fn interrupted_cooling_cleanup_is_recovered(warm: bool) {
         "must-not-launch",
         chrono::Utc::now() + chrono::Duration::seconds(30),
         10,
+        &[],
     )
     .await
     .unwrap();
@@ -3705,6 +3776,95 @@ async fn warming_during_cleanup_waits_for_the_old_pod_and_grants() {
     assert_eq!(warmed.state, SessionState::Hot);
     assert_eq!(harness.keys.created(), 2);
     assert_eq!(harness.keys.deleted(), vec!["key-1"]);
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn held_cleanup_is_excluded_from_claims_until_its_supervisor_joins() {
+    let harness = Harness::new(Duration::from_secs(86_400), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let live = Arc::new(CoolingWorkspace::default());
+    *live.finish_gate.lock() = Some(gate.clone());
+    let racing = Arc::new(SendDuring {
+        inner: backend,
+        deps: std::sync::OnceLock::new(),
+        window: Window::FinishWarm,
+        pending_turn: parking_lot::Mutex::new(None),
+        live: live.clone(),
+    });
+    let mut deps = deps_with(&harness, racing.clone(), true).await;
+    // Renewal must not mask a claim during this bounded, gated test.
+    Arc::get_mut(&mut deps).unwrap().cfg.lease_renew = Duration::from_secs(60);
+    assert!(racing.deps.set(deps.clone()).is_ok());
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(deps.clone());
+    let original = until_row(&harness, &created.id, |row| row.pod_handle.is_some())
+        .await
+        .pod_handle
+        .unwrap();
+    *racing.pending_turn.lock() = Some((harness.principal(), created.id.clone()));
+    stamp_for_eviction(&harness, &created.id).await;
+    until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Hot && row.pod_handle.is_none()
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), live.finish_entered.notified())
+        .await
+        .expect("cleanup reaches its finishing gate");
+
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    for retiring in [true, false] {
+        // Model the claimable tail of cleanup while the JoinSet still holds
+        // the old supervisor. Exercise both cleanup and ordinary hot claims.
+        sqlx::query(
+            "UPDATE sessions SET lease_owner = NULL, lease_expires_at = NULL, \
+             retiring_pod_handle = CASE WHEN $2 THEN retiring_pod_handle ELSE NULL END WHERE id = $1",
+        )
+        .bind(created.id.as_str())
+        .bind(retiring)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let witness = sessions
+            .create(&harness.principal(), &harness.create(None))
+            .await
+            .unwrap();
+        // A second session's launch acknowledges an actual committed poll,
+        // rather than guessing that a sleep gave the engine time to claim.
+        until_row(&harness, &witness.id, |row| row.pod_handle.is_some()).await;
+        let row = harness.row(&created.id).await;
+        assert!(
+            row.lease_owner.is_none(),
+            "held session acquired an orphan lease"
+        );
+        assert!(row.lease_expires_at.is_none());
+        assert!(row.pod_handle.is_none());
+    }
+
+    // Restore the old supervisor's cleanup intent before letting it finish.
+    sqlx::query(
+        "UPDATE sessions SET lease_owner = $2, lease_expires_at = now() + interval '30 seconds', \
+         retiring_pod_handle = $3 WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .bind(&deps.cfg.replica_id)
+    .bind(&original)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    gate.notify_one();
+    // The ordinary ten-second row wait is shorter than the thirty-second
+    // claim TTL: join removal must make the warmed row available next poll.
+    let resumed = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    assert_eq!(resumed.state, SessionState::Hot);
+    assert_ne!(resumed.pod_handle.as_ref(), Some(&original));
     shutdown.cancel();
     engine.await.expect("stops");
 }
@@ -3847,6 +4007,7 @@ impl Backend for SendDuring {
                     "cleanup-racer",
                     chrono::Utc::now() + chrono::Duration::seconds(30),
                     10,
+                    &[],
                 )
                 .await
                 .unwrap();
@@ -3856,6 +4017,11 @@ impl Backend for SendDuring {
                 );
                 tx.commit().await.unwrap();
                 assert_eq!(self.inner.locate(handle).await.unwrap().is_some(), live);
+                let gate = self.live.finish_gate.lock().take();
+                if let Some(gate) = gate {
+                    self.live.finish_entered.notify_one();
+                    gate.notified().await;
+                }
             }
         }
         let result = self.inner.finish(handle).await;
@@ -4201,7 +4367,12 @@ async fn a_snapshot_that_exits_zero_with_noise_is_saved_and_the_session_goes_col
         .await
         .expect("created");
     let (engine, shutdown) = start(deps.clone());
-    let row = harness.until(&created.id, SessionState::Cold).await;
+    // Cold commits before the pod is finished and its keys revoked; wait for
+    // cleanup to release its lease before stopping the engine.
+    let row = until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
     assert_eq!(
@@ -4340,6 +4511,13 @@ async fn a_close_on_another_replica_saves_and_tears_down_once() {
     // Both sides have had time to try: A polls every 20 ms, and a second
     // save would take 300 ms.
     tokio::time::sleep(Duration::from_secs(1)).await;
+    // Whichever side took the pod revokes its grants after the finish the
+    // wait above saw; a supervisor still mid-release is aborted by the stop
+    // below, so wait for the revocation before stopping the engines.
+    eventually("the close revoked the grants", || {
+        harness.keys.deleted() == ["key-1"]
+    })
+    .await;
     shutdown_a.cancel();
     shutdown_b.cancel();
     engine_a.await.expect("stops");
@@ -6191,7 +6369,12 @@ async fn a_warmed_session_goes_cold_after_its_idle_ttl_and_a_message_reuses_the_
         warm_row.last_activity_at
     );
     let (engine, shutdown) = start(harness.deps.clone());
-    let row = harness.until(&created.id, SessionState::Cold).await;
+    // Cold commits before the warmed pod is finished and its keys revoked;
+    // wait for cleanup to release its lease before stopping the engine.
+    let row = until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     assert!(row.pod_handle.is_none(), "the warmed pod is finished");
     shutdown.cancel();
     engine.await.expect("stops");

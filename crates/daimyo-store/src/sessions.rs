@@ -398,22 +398,26 @@ pub async fn clear_retiring_pod(
 
 /// Claims expired cleanup intents in any state, including cold sessions
 /// which ordinary hot supervision would never pick up.
+/// Sessions in `excluded` remain untouched even when their leases expired.
 pub async fn claim_retiring(
     conn: &mut PgConnection,
     owner: &str,
     expires_at: DateTime<Utc>,
     limit: i64,
+    excluded: &[&str],
 ) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
         "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() \
          WHERE id IN (SELECT id FROM sessions \
              WHERE retiring_pod_handle IS NOT NULL \
                AND (lease_expires_at IS NULL OR lease_expires_at < now()) \
+               AND NOT (id = ANY($4::text[])) \
              ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3) RETURNING id",
     )
     .bind(owner)
     .bind(expires_at)
     .bind(limit)
+    .bind(excluded)
     .fetch_all(conn)
     .await?)
 }
@@ -645,11 +649,13 @@ pub async fn release_lease(conn: &mut PgConnection, id: &SessionId, owner: &str)
 /// Claims up to `limit` hot sessions nobody holds a live lease on, taking the
 /// lease for `owner` until `expires_at` (`FOR UPDATE SKIP LOCKED`, so two
 /// replicas never claim the same session) (X3).
+/// Sessions in `excluded` remain untouched even when their leases expired.
 pub async fn claim_hot(
     conn: &mut PgConnection,
     owner: &str,
     expires_at: DateTime<Utc>,
     limit: i64,
+    excluded: &[&str],
 ) -> Result<Vec<SessionRow>> {
     let rows = sqlx::query!(
         "UPDATE sessions \
@@ -658,6 +664,7 @@ pub async fn claim_hot(
              SELECT id FROM sessions \
              WHERE state = 'hot' AND retiring_pod_handle IS NULL \
                AND (lease_expires_at IS NULL OR lease_expires_at < now()) \
+               AND NOT (id = ANY($4::text[])) \
              ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 \
          ) \
          RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, \
@@ -668,7 +675,8 @@ pub async fn claim_hot(
                    forked_from, forked_at_turn",
         owner,
         expires_at,
-        limit
+        limit,
+        excluded as _
     )
     .fetch_all(conn)
     .await?;
