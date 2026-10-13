@@ -290,10 +290,9 @@ async fn file_body_problem(response: axum::response::Response) -> axum::response
     if response.status() != StatusCode::PAYLOAD_TOO_LARGE {
         return response;
     }
-    let mut problem = Problem::new(ProblemKind::InvalidInput)
+    let problem = Problem::new(ProblemKind::PayloadTooLarge)
         .with_detail("file request body exceeds the size limit")
         .to_json();
-    problem["status"] = serde_json::json!(413);
     (
         StatusCode::PAYLOAD_TOO_LARGE,
         [(header::CONTENT_TYPE, "application/problem+json")],
@@ -670,6 +669,10 @@ mod tests {
             serde_json::from_slice(&axum::body::to_bytes(large.into_body(), 4096).await.unwrap())
                 .unwrap();
         assert_eq!(problem["status"], 413);
+        assert_eq!(
+            problem["type"],
+            "https://daimyo.home.shdr.ch/errors/payload-too-large"
+        );
         assert!(problem["detail"].as_str().unwrap().contains("size limit"));
         let chunked = Body::from_stream(futures::stream::iter([
             Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"abcd")),

@@ -3,11 +3,12 @@
 //! `session::read`, the write as `session::use`.
 //!
 //! The handlers are thin: the engine's [`Sessions`] workspace methods
-//! authorize and pick the source (live pod or journal), and these handlers
-//! shape the bytes and the provenance headers. `X-Daimyo-Workspace-Source`
-//! is `live` or `journal`; a journal answer also carries
-//! `X-Daimyo-Workspace-Synced-At`, the journal manifest's last committed
-//! time (the workspace syncs at least every 5 s, §8.7).
+//! authorize, wait for a hot session whose pod is still launching
+//! (bounded, §11a.5), and pick the source (live pod or journal); these
+//! handlers shape the bytes and the provenance headers.
+//! `X-Daimyo-Workspace-Source` is `live` or `journal`; a journal answer
+//! also carries `X-Daimyo-Workspace-Synced-At`, the journal manifest's
+//! last committed time (the workspace syncs at least every 5 s, §8.7).
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -139,7 +140,9 @@ pub async fn read_file(
 /// Authorized as `session::use` (the same as sending a message), never the
 /// journal: the write lands in the pod and the next sync persists it. A
 /// cold session answers a conflict naming `:warm`; a closed one the same
-/// conflict as a message. The body streams straight through as it lands,
+/// conflict as a message. A session whose pod is still launching is waited
+/// for, bounded (§11a.5); a write that outlives the wait answers 503
+/// naming `retry_after`. The body streams straight through as it lands,
 /// capped by the shared file-body limit (`crate::routes::file_body_limit`,
 /// §17's one-object cap, the same limit as the sandbox write).
 #[utoipa::path(
@@ -153,6 +156,7 @@ pub async fn read_file(
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
         (status = 409, description = "The session is cold or closed.", body = crate::dto::ProblemDoc),
+        (status = 503, description = "The session's pod is still starting; the problem names the wait in `retry_after`.", body = crate::dto::ProblemDoc),
         (status = 413, description = "The body is too large.", body = crate::dto::ProblemDoc),
         (status = 422, description = "Invalid input.", body = crate::dto::ProblemDoc),
     ),

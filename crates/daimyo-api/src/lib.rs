@@ -131,7 +131,9 @@ fn parse_traceparent(value: &str) -> Option<opentelemetry::Context> {
 /// Renders a [`Problem`] as `application/problem+json` (§16).
 ///
 /// The engine returns `Problem` directly, so this is the single place the
-/// status, content type and body are decided.
+/// status, content type, body and `Retry-After` are decided: a 429 always
+/// carries the header, and so does a 503 that names its wait (`unavailable`
+/// with `retry_after`, §16 — e.g. the session file routes' pod wait, §11a.5).
 pub fn problem_response(problem: Problem) -> Response {
     use axum::response::IntoResponse;
 
@@ -144,7 +146,10 @@ pub fn problem_response(problem: Problem) -> Response {
         axum::Json(body),
     )
         .into_response();
-    if status == axum::http::StatusCode::TOO_MANY_REQUESTS {
+    if status == axum::http::StatusCode::TOO_MANY_REQUESTS
+        || (status == axum::http::StatusCode::SERVICE_UNAVAILABLE
+            && problem.extra.contains_key("retry_after"))
+    {
         response
             .headers_mut()
             .insert(axum::http::header::RETRY_AFTER, retry_after_value(&problem));
@@ -166,9 +171,10 @@ pub fn sse_response(body: axum::body::Body) -> Response {
         .expect("static response builds")
 }
 
-/// The wait a 429 tells the caller to observe: the problem's `retry_after`
-/// member in seconds (§16), or [`DEFAULT_RETRY_AFTER_SECS`] when the quota
-/// names none. The header and the body carry the same number.
+/// The wait a 429 or a naming 503 tells the caller to observe: the problem's
+/// `retry_after` member in seconds (§16), or [`DEFAULT_RETRY_AFTER_SECS`]
+/// when the problem names none. The header and the body carry the same
+/// number.
 fn retry_after_value(problem: &Problem) -> axum::http::HeaderValue {
     let secs = problem
         .extra
@@ -225,13 +231,36 @@ mod tests {
     }
 
     #[test]
+    fn a_503_that_names_its_wait_carries_retry_after() {
+        let unavailable = Problem::new(ProblemKind::Unavailable)
+            .with_detail("the session's live pod is not reachable")
+            .with_extra("retry_after", json!(1));
+        let response = problem_response(unavailable);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+    }
+
+    #[test]
+    fn a_503_without_a_named_wait_carries_no_retry_after() {
+        let response = problem_response(Problem::new(ProblemKind::Unavailable));
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(response.headers().get(header::RETRY_AFTER).is_none());
+    }
+
+    #[test]
     fn a_429_without_a_named_wait_still_says_when_to_retry() {
         let response = problem_response(Problem::new(ProblemKind::QuotaExceeded));
         assert_eq!(response.headers()[header::RETRY_AFTER], "30");
     }
 
     #[test]
-    fn only_a_429_carries_retry_after() {
+    fn a_conflict_never_carries_retry_after() {
         let conflict = Problem::new(ProblemKind::Conflict).with_extra("retry_after", json!(5));
         let response = problem_response(conflict);
         assert!(response.headers().get(header::RETRY_AFTER).is_none());

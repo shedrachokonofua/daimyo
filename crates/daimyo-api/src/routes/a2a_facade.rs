@@ -1295,6 +1295,7 @@ fn rpc_error_from_problem(id: Value, problem: &Problem) -> Response {
         ProblemKind::RevisionNotReady
         | ProblemKind::Conflict
         | ProblemKind::InvalidInput
+        | ProblemKind::PayloadTooLarge
         | ProblemKind::IdempotencyKeyReused => (
             CODE_INVALID_PARAMS,
             problem

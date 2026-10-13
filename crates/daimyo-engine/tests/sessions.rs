@@ -2706,6 +2706,9 @@ async fn deps_with_authz(
 ) -> Arc<EngineDeps> {
     let mut cfg = harness.deps.cfg.clone();
     cfg.replica_id = format!("replica-{}", ulid::Ulid::generate());
+    // Cleanup doubles deliberately withhold the replacement launch until
+    // their in-finish PUT returns; exercise a bounded wait, not 60 s.
+    cfg.session_pod_wait = Duration::from_millis(50);
     let archive = if archive {
         let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
         let row = daimyo_store::orgs::get(&mut conn, ORG)
