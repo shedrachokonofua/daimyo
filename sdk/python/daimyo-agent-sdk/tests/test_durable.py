@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import time
 from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -103,10 +105,21 @@ def build_agent(record: dict[str, Any]) -> Agent:
     return agent
 
 
-async def run(agent: Agent, task: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Drive one ``message/stream`` against ``agent`` and return its frames."""
+async def run(
+    agent: Agent,
+    task: dict[str, Any] | None = None,
+    *,
+    timeout: httpx.Timeout | float | None = None,
+) -> list[dict[str, Any]]:
+    """Drive one ``message/stream`` against ``agent`` and return its frames.
+
+    ``timeout`` is the test client's own wait for frames: a turn whose
+    journal start is deliberately slow silences the stream for that long.
+    """
     app = agent.asgi()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://agent", timeout=timeout
+    ) as http:
         async with http.stream("POST", "/", json=stream_request({"text": "hi"}, task=task)) as response:
             return await collect(response)
 
@@ -117,6 +130,7 @@ class _JournalHandler(BaseHTTPRequestHandler):
     received: list[dict[str, Any]] = []
     calls: list[str] = []
     turn_status = 204
+    turn_delay = 0.0
 
     def do_POST(self) -> None:  # noqa: N802 — the stdlib's name
         length = int(self.headers.get("content-length", "0"))
@@ -126,6 +140,8 @@ class _JournalHandler(BaseHTTPRequestHandler):
             status = 204
         else:
             type(self).calls.append(f"{self.path} {body}".strip())
+            if self.path == "/journal/turn" and type(self).turn_delay:
+                time.sleep(type(self).turn_delay)
             status = type(self).turn_status if self.path == "/journal/turn" else 204
         self.send_response(status)
         self.end_headers()
@@ -140,6 +156,7 @@ def journal() -> Iterator[list[dict[str, Any]]]:
     _JournalHandler.received = []
     _JournalHandler.calls = []
     _JournalHandler.turn_status = 204
+    _JournalHandler.turn_delay = 0.0
     server = ThreadingHTTPServer(("127.0.0.1", 15000), _JournalHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -227,6 +244,54 @@ async def test_a_session_turn_does_not_run_when_the_journal_cannot_start_it(
     assert frames[-1]["result"]["status"]["state"] == "failed"
     assert ran == []
     assert sidecar_calls[:1] == ['/journal/turn {"turn":2}']
+
+
+def deadline_in(seconds: int) -> str:
+    """A task deadline `seconds` ahead, as RFC 3339 (§13.5)."""
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+
+
+async def test_a_slow_journal_turn_start_still_runs_the_turn(
+    journal: list[dict[str, Any]], sidecar_calls: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A turn start the sidecar answers slowly still runs the turn (§8.7).
+
+    The sidecar may hold the journal's lock for as long as a real archive
+    takes — after a large restore, minutes — and httpx's 5 s default read
+    timeout read that as failure and failed the turn. The SDK waits for
+    the sidecar, bounded only by the task's deadline.
+    """
+    monkeypatch.setenv("DAIMYO_JOURNAL", "1")
+    _JournalHandler.turn_delay = 8.0
+    agent = build_agent({})
+    task = {
+        **TASK,
+        "deadline": deadline_in(60),
+        "session": {"id": "01JA0EXK2CHVARG90P8QW3S7D5", "turn": 7, "resumed": False},
+    }
+    frames = await run(agent, task, timeout=None)
+    assert final_data(frames) == {"result": {"echo": {"text": "hi"}}}
+    await agent.journal_drained()
+    assert sidecar_calls[0].startswith("/journal/turn")
+    assert sidecar_calls[-1] == "/journal/sync"
+
+
+async def test_a_journal_turn_start_never_answered_fails_at_the_task_deadline(
+    journal: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sidecar that never answers a turn start fails the turn when the
+    task's deadline passes: the journal wait is bounded by it (§8.7, §13.5).
+    """
+    monkeypatch.setenv("DAIMYO_JOURNAL", "1")
+    _JournalHandler.turn_delay = 8.0
+    agent = build_agent({})
+    task = {
+        **TASK,
+        "deadline": deadline_in(2),
+        "session": {"id": "01JA0EXK2CHVARG90P8QW3S7D5", "turn": 7, "resumed": False},
+    }
+    frames = await run(agent, task, timeout=None)
+    assert frames[-1]["result"]["status"]["state"] == "failed"
 
 
 async def test_a_failed_post_does_not_fail_the_task(monkeypatch: pytest.MonkeyPatch) -> None:

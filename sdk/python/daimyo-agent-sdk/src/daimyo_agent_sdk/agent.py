@@ -10,9 +10,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -41,11 +43,45 @@ Handler = Callable[[TaskContext, Any], Awaitable[Any]]
 #: 60 s (spec §13.5), so the terminal never races the caller's bound.
 CANCEL_GRACE_SECONDS = 10.0
 
+#: Seconds a journal call waits to connect to the sidecar (§8.7): it is on
+#: loopback, so this only bounds a sidecar that never came up.
+JOURNAL_CONNECT_SECONDS = 5.0
+
 #: A resume hook: ``on_resume(checkpoint, history)`` runs before the handler
 #: when ``session.resumed`` is true (spec §11a.4).
 ResumeHook = Callable[
     [SessionCheckpoint | None, list[SessionHistoryEntry]], Awaitable[None]
 ]
+
+
+def _deadline_timestamp(deadline: str) -> float | None:
+    """The task's deadline (§13.5) as a unix timestamp; ``None`` when the
+    value is missing or not an aware RFC 3339 time."""
+    try:
+        parsed = datetime.fromisoformat(deadline)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.timestamp()
+
+
+def _journal_timeout(task: "_Task") -> httpx.Timeout:
+    """The timeout of a journal call to the sidecar (§8.7).
+
+    The sidecar may hold the journal's lock for as long as a real archive
+    takes — after a large turn, minutes — so the call has no read timeout:
+    waiting is correct, while httpx's 5 s default would read it as failure
+    and kill the turn. Connecting stays bounded (the sidecar is on
+    loopback), and so does the whole call, by the task's deadline while one
+    is still ahead. A task already past its deadline waits like the rest of
+    the turn does; the pod's supervisor is what ends it.
+    """
+    if task.deadline is not None:
+        remaining = task.deadline - time.time()
+        if remaining > 0:
+            return httpx.Timeout(remaining, connect=JOURNAL_CONNECT_SECONDS)
+    return httpx.Timeout(None, connect=JOURNAL_CONNECT_SECONDS)
 
 
 @dataclass
@@ -77,6 +113,7 @@ class _Task:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     worker: asyncio.Task[None] | None = None
     turn: int | None = None  # the session turn, for the journal (§8.7)
+    deadline: float | None = None  # the task deadline (§13.5) as a unix timestamp
 
     def snapshot(self) -> dict[str, Any]:
         return a2a.task_object(
@@ -278,6 +315,7 @@ class Agent:
             history=[user_message],
             status=a2a.task_status(a2a.STATE_SUBMITTED),
             turn=scope.session.turn if scope.session is not None else None,
+            deadline=_deadline_timestamp(scope.deadline),
         )
         async with self._lock:
             self._tasks[task_id] = task
@@ -364,7 +402,7 @@ class Agent:
                 # The turn's state starts from what the previous turn left, before
                 # its CLI writes anything (§8.7).
                 if task.turn is not None:
-                    await self._journal_turn(task.turn)
+                    await self._journal_turn(task)
                 session = scope.session
                 if self._on_resume is not None:
                     if session is not None and session.resumed:
@@ -414,7 +452,7 @@ class Agent:
             await self._drain(task, events)
             if worker.done() and task.turn is not None:
                 # The state the finished turn left is archived under its turn (§8.7).
-                await self._journal_sync()
+                await self._journal_sync(task)
             await self._close(task, final)
         finally:
             task.done.set()
@@ -491,7 +529,7 @@ class Agent:
     async def _post_journal(self, task: _Task, event: dict[str, Any]) -> None:
         body = json.dumps([{"turn": task.turn, "event": event}])
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(timeout=_journal_timeout(task)) as client:
                 await client.post(
                     journal_url(),
                     content=body,
@@ -500,28 +538,29 @@ class Agent:
         except Exception:  # noqa: BLE001 — a failed post is dropped (§8.7)
             pass
 
-    async def _journal_turn(self, turn: int) -> None:
+    async def _journal_turn(self, task: _Task) -> None:
         """Start a session turn in the journal (§8.7).
 
         Waits for the posts of the turns before it, then has the sidecar
-        archive what they left and tag what follows with ``turn``. A turn the
-        journal cannot start does not run.
+        archive what they left and tag what follows with the turn. A turn the
+        journal cannot start does not run — but a sidecar that is slow to
+        start it is waited for, not failed (see :func:`_journal_timeout`).
         """
         if not journal_enabled():
             return
         await self.journal_drained()
-        async with httpx.AsyncClient() as client:
-            response = await client.post(journal_url("turn"), json={"turn": turn})
+        async with httpx.AsyncClient(timeout=_journal_timeout(task)) as client:
+            response = await client.post(journal_url("turn"), json={"turn": task.turn})
         if response.status_code >= 300:
-            raise RuntimeError(f"the journal did not start turn {turn}: HTTP {response.status_code}")
+            raise RuntimeError(f"the journal did not start turn {task.turn}: HTTP {response.status_code}")
 
-    async def _journal_sync(self) -> None:
+    async def _journal_sync(self, task: _Task) -> None:
         """Archive the state a finished turn left (§8.7); best effort, since the sidecar's interval sync retries."""
         if not journal_enabled():
             return
         await self.journal_drained()
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(timeout=_journal_timeout(task)) as client:
                 await client.post(journal_url("sync"))
         except Exception:  # noqa: BLE001 — the sidecar's interval sync retries (§8.7)
             pass

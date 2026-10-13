@@ -435,4 +435,50 @@ describe("journal posts", () => {
       sidecar.close();
     }
   });
+  test("a slow journal turn start still runs the turn", async () => {
+    process.env["DAIMYO_JOURNAL"] = "1";
+    // The sidecar may hold the journal's lock for as long as a real archive
+    // takes — after a large restore, minutes. The SDK's journal fetches
+    // carry no timeout, and this pins it: an 8 s turn start must not fail
+    // the turn (§8.7). The delay is itself the subject: a genuine wait on
+    // a real socket through Bun's fetch, which fake timers cannot stand in
+    // for — deterministic time control would not exercise the timeout path
+    // at all.
+    const calls: string[] = [];
+    const server = createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        const path = request.url ?? "";
+        const body = Buffer.concat(chunks).toString("utf-8");
+        calls.push(`${request.method} ${path} ${body}`.trim());
+        if (path === "/journal/turn") {
+          setTimeout(() => response.writeHead(204).end(), 8_000);
+          return;
+        }
+        response.writeHead(204).end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(15000, "127.0.0.1", resolve));
+    try {
+      const agent = new Agent("slow-journal-test", { description: "waits for the sidecar" });
+      agent.operation("ask", { inputSchema: ASK_INPUT, description: "asks" })(async () => {
+        calls.push("handler");
+        return { text: "ok" };
+      });
+      const frames = await stream(
+        agent,
+        { ...TASK, session: { id: SESSION_TURN.id, turn: 9, resumed: false } },
+        { prompt: "hi" },
+      );
+      expect(finalState(frames)).toBe("completed");
+      expect(calls).toEqual([
+        'POST /journal/turn {"turn":9}',
+        "handler",
+        "POST /journal/sync",
+      ]);
+    } finally {
+      server.close();
+    }
+  }, 30_000);
 });
