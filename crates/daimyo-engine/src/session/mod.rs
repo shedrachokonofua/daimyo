@@ -188,6 +188,21 @@ pub struct TurnView {
     pub turn: u32,
 }
 
+/// The result of [`Sessions::warm_session`]: the session after the warm,
+/// and whether this call moved it `cold` → `hot`.
+///
+/// `launched` is decided under the session row's lock inside the warm,
+/// so it names exactly the transition this call made: `true` means the
+/// supervisor will launch (or is launching) a pod for a session that was
+/// cold, `false` means the session was already hot and nothing launched.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Warmed {
+    /// The session after the warm.
+    pub view: SessionView,
+    /// Whether this call moved the session from `cold` to `hot`.
+    pub launched: bool,
+}
+
 /// Filters for [`Sessions::list`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListSessions {
@@ -666,6 +681,57 @@ impl Sessions {
         let view = load_view(&mut tx, id).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
+    }
+
+    /// Warms a session without queuing a turn (§11a.2, `:warm`).
+    ///
+    /// A `cold` session moves to `hot` through [`warm`], so hot-limit
+    /// admission applies exactly as for a message, and its idle timer
+    /// restarts at the warm: the supervisor claims the hot row, launches
+    /// one pod (restoring the saved workspace) and, with no turn queued,
+    /// takes the session cold again after `idle_ttl`. Nothing is queued
+    /// and nothing is written to the transcript. An already-`hot` session
+    /// is returned unchanged — no second transition, no launch of its
+    /// own (a pod already starting is left to start) — except that its
+    /// idle timer also restarts, so re-warming an opened thread keeps it
+    /// warm. A `closed` session is a conflict, as for a message.
+    pub async fn warm_session(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+    ) -> Result<Warmed, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let mut row = load_row(&mut tx, id).await?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        authorize_session(&self.deps, principal, Action::SessionUse, &row, &caller).await?;
+        if row.state.is_terminal() {
+            return Err(closed(id));
+        }
+        if Utc::now() >= row.expires_at {
+            let ended = close_in(&mut tx, id, &row).await?;
+            tx.commit().await.map_err(unavailable)?;
+            supervise::release_closed(&self.deps, id.clone(), ended);
+            return Err(closed(id));
+        }
+        // The state is decided under the session row's lock, as in
+        // `queue_turn`: a supervisor going cold takes the same lock, so
+        // the warm either lands before its queued check (and keeps the
+        // session hot) or finds the session cold and warms it afresh.
+        row.state = sessions::lock_state(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(id))?;
+        if row.state.is_terminal() {
+            return Err(closed(id));
+        }
+        let launched = row.state == SessionState::Cold;
+        if launched {
+            warm(&self.deps, &mut tx, &mut row).await?;
+        }
+        sessions::touch(&mut tx, id).await.map_err(unavailable)?;
+        let view = load_view(&mut tx, id).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(Warmed { view, launched })
     }
 }
 

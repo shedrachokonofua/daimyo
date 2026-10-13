@@ -1207,3 +1207,138 @@ async fn a_file_input_without_a_key_or_prefix_is_invalid_input() {
         "no turn was queued"
     );
 }
+
+#[tokio::test]
+async fn warming_a_session_answers_accepted_then_ok_and_closed_conflicts() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let other = fixture.token("bob");
+    let session = create_session(&fixture, &token, "key-warm").await;
+
+    // No supervisor runs in this fixture, so a hot session stays hot:
+    // warming it is the idempotent no-op.
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/sessions/{session}:warm"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let warmed = json_body(response).await;
+    assert_eq!(warmed["id"], session);
+    assert_eq!(warmed["state"], "hot");
+    assert!(
+        turns_of(&fixture, &session).await.is_empty(),
+        "warm queues no turn"
+    );
+
+    // Another principal is refused as for any session::use action.
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/sessions/{session}:warm"),
+            Some(&other),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Unknown session: not found.
+    let missing = daimyo_types::ids::SessionId::generate();
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/sessions/{missing}:warm"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Move the row to cold directly (no supervisor here to idle it out),
+    // then warm: 202 with the session hot again, still no turn queued.
+    {
+        let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+        let id: daimyo_types::ids::SessionId = session.parse().unwrap();
+        let moved = daimyo_store::sessions::transition(
+            &mut tx,
+            &id,
+            daimyo_types::session::SessionState::Hot,
+            daimyo_types::session::SessionState::Cold,
+        )
+        .await
+        .expect("transition");
+        assert!(moved);
+        tx.commit().await.expect("commit");
+    }
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/sessions/{session}:warm"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED, "cold warm is 202");
+    let warmed = json_body(response).await;
+    assert_eq!(warmed["state"], "hot");
+    assert!(
+        turns_of(&fixture, &session).await.is_empty(),
+        "warm queues no turn"
+    );
+
+    // Warming again is the hot no-op: the 202 above came from the engine
+    // reporting the cold->hot transition it made under the row lock, and
+    // this 200 from it reporting no transition (no route pre-read).
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/sessions/{session}:warm"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Closed: 409 conflict.
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/sessions/{session}:close"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/sessions/{session}:warm"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let problem = json_body(response).await;
+    assert_eq!(problem["status"], 409);
+}
+
+#[tokio::test]
+async fn the_openapi_document_lists_the_warm_path() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .call(request("GET", "/v1/openapi.json", None, None))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let document = json_body(response).await;
+    let operation = &document["paths"]["/v1/sessions/{id}:warm"]["post"];
+    assert!(
+        operation.is_object(),
+        "warm operation documented: {operation}"
+    );
+    assert!(operation["responses"].get("202").is_some(), "{operation}");
+    assert!(operation["responses"].get("200").is_some(), "{operation}");
+    assert!(operation["responses"].get("409").is_some(), "{operation}");
+}

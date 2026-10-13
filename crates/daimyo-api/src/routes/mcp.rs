@@ -3,7 +3,7 @@
 //! Tools are exactly the §14.3 list: `agents_list`, `agent_get`,
 //! `task_create`, `task_get`, `task_cancel`, `task_events_tail`,
 //! `session_create`, `session_send`, `session_events_tail`, `sessions_list`,
-//! `session_close`, `workflow_start`, `workflow_run_get`, `approvals_list`,
+//! `session_close`, `session_warm`, `workflow_start`, `workflow_run_get`, `approvals_list`,
 //! `approval_resolve`, `attestation_revoke`, `sandbox_create`, `sandbox_exec`,
 //! `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
 //!
@@ -55,6 +55,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "session_events_tail",
     "sessions_list",
     "session_close",
+    "session_warm",
     "workflow_start",
     "workflow_run_get",
     "workflow_run_script",
@@ -617,6 +618,9 @@ fn handler_for(name: &str) -> Handler {
         "session_close" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_close(ctx)) as _)
         }
+        "session_warm" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_warm(ctx)) as _)
+        }
         "workflow_start" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(workflow_start(ctx)) as _)
         }
@@ -964,6 +968,14 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
         ),
         "session_close" => (
             "Closes a session.",
+            json!({
+                "type": "object",
+                "properties": { "sessionId": { "type": "string" } },
+                "required": ["sessionId"],
+            }),
+        ),
+        "session_warm" => (
+            "Warms a cold session without sending a message: its pod launches (restoring the workspace) so a later session_send overlaps no cold start. Already hot is a no-op. A warmed session with no message goes cold again after its idle TTL.",
             json!({
                 "type": "object",
                 "properties": { "sessionId": { "type": "string" } },
@@ -1790,6 +1802,29 @@ async fn session_close(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
 }
 
+/// Arguments of `session_warm` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionWarmArgs {
+    session_id: daimyo_types::ids::SessionId,
+}
+
+/// `session_warm {sessionId}`.
+///
+/// Wakes a cold session without queuing a turn, exactly as
+/// `POST /v1/sessions/{id}:warm`: the pod launches with the workspace
+/// restore and no message is sent, so the transcript is untouched.
+async fn session_warm(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SessionWarmArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let warmed = state
+        .sessions()
+        .warm_session(principal, &args.session_id)
+        .await?;
+    Ok(serde_json::to_value(&warmed.view).unwrap_or(Value::Null))
+}
+
 /// Parses an optional Kubernetes-style duration from a tool argument.
 fn parse_tool_duration(value: Option<&str>, field: &str) -> Result<Option<Duration>, Problem> {
     match value {
@@ -2346,6 +2381,7 @@ mod tests {
             "session_events_tail" => SessionEventsTailArgs,
             "sessions_list" => SessionsListArgs,
             "session_close" => SessionCloseArgs,
+            "session_warm" => SessionWarmArgs,
             "workflow_start" => WorkflowStartArgs,
             "workflow_run_get" => WorkflowRunGetArgs,
             "workflow_run_script" => WorkflowRunScriptArgs,

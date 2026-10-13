@@ -1,4 +1,4 @@
-//! Session routes: create, list, read, message, stream, close and upgrade (§14.1).
+//! Session routes: create, list, read, message, stream, close, upgrade and warm (§14.1).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -407,10 +407,11 @@ pub async fn session_events(
         .expect("static response builds")
 }
 
-/// `POST /v1/sessions/{id}:close` and `POST /v1/sessions/{id}:upgrade`.
+/// `POST /v1/sessions/{id}:close`, `POST /v1/sessions/{id}:upgrade`,
+/// `POST /v1/sessions/{id}:fork` and `POST /v1/sessions/{id}:warm`.
 ///
-/// Both suffixes arrive inside the `{id}` segment, so one route handler
-/// strips the one it finds and dispatches. The two functions below stay
+/// All suffixes arrive inside the `{id}` segment, so one route handler
+/// strips the one it finds and dispatches. The functions below stay
 /// separate because each is an OpenAPI operation.
 pub async fn session_action(
     state: State<Arc<ApiState>>,
@@ -421,6 +422,9 @@ pub async fn session_action(
 ) -> Response {
     if session.ends_with(":fork") {
         return fork_session(state, principal, Path(session), headers, body).await;
+    }
+    if session.ends_with(":warm") {
+        return warm_session(state, principal, Path(session)).await;
     }
     if session.ends_with(":upgrade") {
         upgrade_session(state, principal, Path(session)).await
@@ -487,6 +491,55 @@ pub async fn upgrade_session(
     };
     match state.sessions().upgrade(&principal, &session).await {
         Ok(view) => Json(session_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/sessions/{id}:warm`.
+///
+/// Wakes a cold session without sending a message: the session moves to
+/// `hot` and its supervisor launches the pod (restoring the workspace),
+/// so a later message overlaps no cold start. No turn is queued and
+/// nothing is written to the transcript. A warmed session with no
+/// message goes cold again after its `idleTtl`, counted from the warm.
+/// Already hot is a no-op `200`; cold answers `202` once admitted.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}:warm",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "The session was already hot; nothing was launched.", body = SessionDoc),
+        (status = 202, description = "The cold session was admitted to hot and its pod is starting.", body = SessionDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The session is closed.", body = crate::dto::ProblemDoc),
+        (status = 429, description = "The hot-session quota is exhausted.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn warm_session(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<String>,
+) -> Response {
+    let Some(session) = action_target(&session, ":warm") else {
+        return crate::problem_response(not_found("session", session));
+    };
+    // The engine reports whether this call moved the session cold→hot,
+    // decided under the session row's lock: 202 for that transition,
+    // 200 for the already-hot no-op. Not-found and forbidden come from
+    // the engine's own load and `session::use` authorization.
+    match state.sessions().warm_session(&principal, &session).await {
+        Ok(warmed) => {
+            let status = if warmed.launched {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            (status, Json(session_doc(&warmed.view))).into_response()
+        }
         Err(problem) => crate::problem_response(problem),
     }
 }
