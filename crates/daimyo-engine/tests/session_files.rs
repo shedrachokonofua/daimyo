@@ -170,6 +170,21 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
+        Self::build(EngineConfig::default()).await
+    }
+
+    /// A harness whose file routes wait at most `pod_wait` for a hot
+    /// session's pod handle to land (§11a.5): short bounds keep the
+    /// waiting tests fast.
+    async fn with_pod_wait(pod_wait: Duration) -> Self {
+        Self::build(EngineConfig {
+            session_pod_wait: pod_wait,
+            ..EngineConfig::default()
+        })
+        .await
+    }
+
+    async fn build(cfg: EngineConfig) -> Self {
         let owner_url = fresh_database().await;
         Store::migrate(&owner_url).await.expect("migrate");
         let store = Store::connect(
@@ -248,7 +263,7 @@ impl Harness {
             authz: Arc::new(Baseline(Arc::new(Authorizer::new(&[]).expect("baseline")))),
             cfg: EngineConfig {
                 replica_id: format!("test-{}", ulid::Ulid::generate()),
-                ..EngineConfig::default()
+                ..cfg
             },
             sandbox: None,
             workflow: None,
@@ -609,9 +624,6 @@ async fn hot_reads_from_the_live_pod_and_falls_back_to_the_journal() {
         .expect("archive");
     assert_eq!(archive.source, WorkspaceSource::Journal);
     assert!(!archive.bytes.is_empty());
-
-    // Silence the unused-duration warning path: the harness polls nothing.
-    let _ = Duration::from_secs(0);
 }
 
 fn write_body() -> daimyo_engine::session::workspace::ByteStream {
@@ -753,4 +765,187 @@ async fn an_upload_that_loses_its_pod_never_reports_success() {
         assert_eq!(problem.status(), 409);
         assert!(problem.detail.unwrap().contains(":warm"));
     }
+}
+
+/// The launcher handle the supervisor records once a session's pod is up.
+fn pod_handle(pod: &str) -> Value {
+    json!({"namespace": "seven30-tasks", "pod": pod})
+}
+
+/// Applies the row change after `delay`, as the supervisor would from
+/// another task while a request is in the launch window: landing the pod
+/// handle of a still-launching session, or taking it cold.
+async fn land_after(
+    delay: Duration,
+    owner_url: String,
+    id: SessionId,
+    state: &'static str,
+    handle: Option<Value>,
+) {
+    tokio::time::sleep(delay).await;
+    let mut conn = PgConnection::connect(&owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET state = $2, pod_handle = $3 WHERE id = $1")
+        .bind(id.as_str())
+        .bind(state)
+        .bind(handle)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_put_while_the_pod_launches_waits_and_lands() {
+    let harness = Harness::with_pod_wait(Duration::from_secs(5)).await;
+    let sessions = harness.sessions();
+    let owner = harness.principal("shdrch");
+    let created = harness.create().await;
+    assert_eq!(created.state, SessionState::Hot);
+    let write = sessions.write_workspace_file(&owner, &created.id, "notes/new.txt", write_body());
+    tokio::pin!(write);
+    tokio::select! {
+        result = &mut write => panic!("write returned before launch: {result:?}"),
+        () = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+    harness
+        .set_state(&created.id, "hot", Some(pod_handle("task-x")))
+        .await;
+    write
+        .await
+        .expect("the write waited for the pod and landed");
+    // The bytes are in the pod the supervisor launched: only the live
+    // double receives writes, so a write that had not waited would have
+    // answered 503 and stored nothing.
+    let stored = harness.live.files.lock().get("notes/new.txt").cloned();
+    assert_eq!(stored.as_deref(), Some(&b"new bytes"[..]));
+}
+
+#[tokio::test]
+async fn a_read_while_the_pod_launches_waits_and_returns_live() {
+    let harness = Harness::with_pod_wait(Duration::from_secs(5)).await;
+    let sessions = harness.sessions();
+    let owner = harness.principal("shdrch");
+    let created = harness.create().await;
+    harness
+        .live
+        .files
+        .lock()
+        .insert("notes.txt".to_owned(), b"from the pod".to_vec());
+    let read = sessions.read_workspace_file(&owner, &created.id, "notes.txt");
+    tokio::pin!(read);
+    tokio::select! {
+        result = &mut read => panic!("read returned before launch: {result:?}"),
+        () = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+    harness
+        .set_state(&created.id, "hot", Some(pod_handle("task-x")))
+        .await;
+    let file = read.await.expect("the read waited for the pod");
+    assert_eq!(file.source, WorkspaceSource::Live);
+    assert_eq!(file.bytes, b"from the pod");
+    assert_eq!(file.synced_at, None);
+}
+
+#[tokio::test]
+async fn a_session_with_no_pod_and_no_journal_answers_after_the_bound() {
+    let harness = Harness::with_pod_wait(Duration::from_millis(150)).await;
+    let sessions = harness.sessions();
+    let owner = harness.principal("shdrch");
+    let created = harness.create().await;
+    // No pod ever launches and no journal is written: after the bound the
+    // listing is empty rather than an error, the read is a plain 404 (the
+    // file does not exist), and the write names its retry.
+    let listing = sessions
+        .list_workspace(&owner, &created.id, None, true)
+        .await
+        .expect("the listing is empty, not an error");
+    assert_eq!(listing.entries, Vec::new());
+    assert_eq!(listing.source, WorkspaceSource::Journal);
+    assert_eq!(listing.synced_at, None);
+    let read = sessions
+        .read_workspace_file(&owner, &created.id, "notes.txt")
+        .await
+        .expect_err("no pod and no journal: the file does not exist");
+    assert_eq!(read.kind, ProblemKind::NotFound);
+    let write = sessions
+        .write_workspace_file(&owner, &created.id, "notes.txt", write_body())
+        .await
+        .expect_err("the write has no pod to write to");
+    assert_eq!(write.kind, ProblemKind::Unavailable);
+    assert_eq!(write.extra.get("retry_after"), Some(&json!(1)));
+    assert_eq!(
+        harness.live.calls.lock().len(),
+        0,
+        "nothing reached the pod double"
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_goes_cold_while_waiting_reads_its_journal() {
+    let harness = Harness::with_pod_wait(Duration::from_secs(5)).await;
+    let sessions = harness.sessions();
+    let owner = harness.principal("shdrch");
+    let created = harness.create().await;
+    seed_journal(&created.id).await;
+    // The wait ends cold (evicted before its first pod ever landed): the
+    // reads take the journal, the write takes the cold conflict.
+    tokio::spawn(land_after(
+        Duration::from_millis(150),
+        harness.owner_url.clone(),
+        created.id.clone(),
+        "cold",
+        None,
+    ));
+    let listing = sessions
+        .list_workspace(&owner, &created.id, None, true)
+        .await
+        .expect("the wait ended cold: the journal serves the listing");
+    assert_eq!(listing.source, WorkspaceSource::Journal);
+    let paths: Vec<&str> = listing.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["keep.txt", "link.txt"]);
+    let write = sessions
+        .write_workspace_file(&owner, &created.id, "kept.txt", write_body())
+        .await
+        .expect_err("cold: the write conflicts");
+    assert_eq!(write.status(), 409);
+    assert!(write.detail.unwrap().contains(":warm"));
+}
+
+#[tokio::test]
+async fn a_launch_wait_with_a_journal_times_out_without_serving_stale_files() {
+    let harness = Harness::with_pod_wait(Duration::from_millis(50)).await;
+    let sessions = harness.sessions();
+    let owner = harness.principal("shdrch");
+    let created = harness.create().await;
+    seed_journal(&created.id).await;
+    let file = sessions
+        .read_workspace_file(&owner, &created.id, "keep.txt")
+        .await
+        .unwrap_err();
+    let listing = sessions
+        .list_workspace(&owner, &created.id, None, true)
+        .await
+        .unwrap_err();
+    let archive = sessions
+        .workspace_archive(&owner, &created.id, None)
+        .await
+        .unwrap_err();
+    for problem in [file, listing, archive] {
+        assert_eq!(problem.kind, ProblemKind::Unavailable);
+        assert_eq!(problem.extra.get("retry_after"), Some(&json!(1)));
+    }
+    // A live read failure without a journal is not proof of an empty workspace.
+    let unjournaled = harness.create().await;
+    harness
+        .set_state(&unjournaled.id, "hot", Some(pod_handle("unreachable")))
+        .await;
+    *harness.live.fail.lock() = true;
+    assert_eq!(
+        sessions
+            .list_workspace(&owner, &unjournaled.id, None, true)
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::NotFound
+    );
 }

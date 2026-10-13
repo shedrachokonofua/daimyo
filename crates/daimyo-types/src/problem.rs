@@ -19,6 +19,8 @@ pub enum ProblemKind {
     NotFound,
     /// 422: the input failed schema validation.
     InvalidInput,
+    /// 413: the request body is larger than the route's cap.
+    PayloadTooLarge,
     /// 422: the `Idempotency-Key` was already used by this principal for a
     /// different request (another target, body or deadline).
     IdempotencyKeyReused,
@@ -49,6 +51,7 @@ impl ProblemKind {
             ProblemKind::PolicyDenied => "policy-denied",
             ProblemKind::NotFound => "not-found",
             ProblemKind::InvalidInput => "invalid-input",
+            ProblemKind::PayloadTooLarge => "payload-too-large",
             ProblemKind::IdempotencyKeyReused => "idempotency-key-reused",
             ProblemKind::RevisionNotReady => "revision-not-ready",
             ProblemKind::Conflict => "conflict",
@@ -66,6 +69,7 @@ impl ProblemKind {
             ProblemKind::PolicyDenied => 403,
             ProblemKind::NotFound => 404,
             ProblemKind::InvalidInput | ProblemKind::IdempotencyKeyReused => 422,
+            ProblemKind::PayloadTooLarge => 413,
             ProblemKind::RevisionNotReady | ProblemKind::Conflict => 409,
             ProblemKind::QuotaExceeded => 429,
             ProblemKind::BudgetExceeded => 402,
@@ -81,6 +85,7 @@ impl ProblemKind {
             ProblemKind::PolicyDenied => "Policy denied",
             ProblemKind::NotFound => "Not found",
             ProblemKind::InvalidInput => "Invalid input",
+            ProblemKind::PayloadTooLarge => "Payload too large",
             ProblemKind::IdempotencyKeyReused => "Idempotency key reused",
             ProblemKind::RevisionNotReady => "Revision not ready",
             ProblemKind::Conflict => "Conflict",
@@ -184,6 +189,7 @@ mod tests {
             (ProblemKind::PolicyDenied, 403, "policy-denied"),
             (ProblemKind::NotFound, 404, "not-found"),
             (ProblemKind::InvalidInput, 422, "invalid-input"),
+            (ProblemKind::PayloadTooLarge, 413, "payload-too-large"),
             (
                 ProblemKind::IdempotencyKeyReused,
                 422,

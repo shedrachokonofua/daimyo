@@ -8,9 +8,14 @@
 //! tar/delta parsing is shared, not duplicated. A hot session whose pod
 //! read fails (other than a definitive missing/wrong-kind answer, which
 //! the live workspace is authoritative for) falls back to the journal.
-//! Writes are live-pod only (§11a.5): the next journal sync after the pod
-//! write persists them.
+//! A hot session whose pod has not launched yet — created, warmed or
+//! resumed moments ago, the supervisor still recording the handle — is
+//! waited for, bounded (§11a.5). An expired wait answers 503 with
+//! `retry_after`, except that no pod and no journal means an empty
+//! listing or a missing file. Writes are live-pod only (§11a.5): the
+//! next journal sync after the pod write persists them.
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use daimyo_types::ids::{OrgName, SessionId};
@@ -18,8 +23,19 @@ use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::session::SessionState;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::session::Sessions;
+
+/// How often a file route waiting for a launching pod re-reads the
+/// session row (§11a.5). No connection or lock is held between polls,
+/// so the supervisor can record the handle while the wait runs.
+const POD_WAIT_POLL: Duration = Duration::from_millis(250);
+
+/// The `retry_after` (§16) a write names when its wait for a launching
+/// pod ran out: the handle lands as soon as the launch completes, so a
+/// caller that already waited the whole bound should retry promptly.
+const POD_WAIT_RETRY_AFTER_SECS: u64 = 1;
 
 /// A stream of request-body bytes for a workspace write — the shape the
 /// sandbox file write streams (§10.1); the engine streams it straight
@@ -177,28 +193,51 @@ impl Sessions {
         contents: ByteStream,
     ) -> Result<(), Problem> {
         let relative = normalize(path)?;
+        // Admission splits in two transactions so a launching session can
+        // be waited for with no transaction, connection or row lock held
+        // (§11a.5): the supervisor could never record the pod handle
+        // under the write's lock. The lock taken below re-validates
+        // everything the first phase decided.
         let mut tx = self
             .deps
             .store
             .engine_tx()
             .await
             .map_err(super::unavailable)?;
-        let mut row = super::load_row(&mut tx, id).await?;
+        let first = super::load_row(&mut tx, id).await?;
         let caller = crate::admission::caller_context(&mut tx, principal).await;
         super::authorize_session(
             &self.deps,
             principal,
             daimyo_authz::Action::SessionUse,
-            &row,
+            &first,
             &caller,
         )
         .await?;
+        drop(tx);
+        // A hot session whose pod is still launching: wait for the
+        // handle (§11a.5). A wait that ends cold or closed falls through
+        // to the checks below; a write has no journal to fall back on, so
+        // a wait that ends still launching answers 503 naming its retry.
+        let waited = self.await_pod(id, first).await?;
+        if waited.state == SessionState::Hot && waited.pod_handle.is_none() {
+            return Err(Problem::new(ProblemKind::Unavailable)
+                .with_detail("the session's live pod is not reachable")
+                .with_extra("retry_after", json!(POD_WAIT_RETRY_AFTER_SECS)));
+        }
         // The final cooling check takes this same lock: either our touch
         // commits first and cooling aborts, or we observe cold and refuse.
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(super::unavailable)?;
         let (state, stamped) = daimyo_store::sessions::lock_state(&mut tx, id)
             .await
             .map_err(super::unavailable)?
             .ok_or_else(|| super::not_found(id))?;
+        let mut row = super::load_row(&mut tx, id).await?;
         row.state = state;
         if row.state.is_terminal() {
             return Err(super::closed(id));
@@ -266,6 +305,7 @@ impl Sessions {
     ) -> Result<WorkspaceFile, Problem> {
         let relative = normalize(path)?;
         let row = self.authorized_row(principal, id).await?;
+        let row = self.await_pod(id, row).await?;
         if row.state == SessionState::Hot {
             match self.live_file(&row, &relative).await {
                 Ok(Some(bytes)) => {
@@ -280,12 +320,16 @@ impl Sessions {
                 Err(problem) => return Err(problem),
             }
         }
-        let (tree, synced_at) = self
+        let Some((tree, synced_at)) = self
             .journal_tree(
                 &row,
                 &daimyo_archive::journal::WorkspaceQuery::File(&relative),
             )
-            .await?;
+            .await?
+        else {
+            // No pod, no journal: the file cannot exist (§11a.5).
+            return Err(no_journal());
+        };
         match tree.kind_of(&relative) {
             Some(daimyo_archive::journal::EntryKind::File) => Ok(WorkspaceFile {
                 bytes: tree.file(&relative).unwrap_or(&[]).to_vec(),
@@ -314,6 +358,10 @@ impl Sessions {
     ) -> Result<WorkspaceArchive, Problem> {
         let relative = path.map(normalize).transpose()?;
         let row = self.authorized_row(principal, id).await?;
+        let row = self.await_pod(id, row).await?;
+        if self.live.is_some() && row.state == SessionState::Hot && row.pod_handle.is_none() {
+            return Err(pod_pending());
+        }
         if row.state == SessionState::Hot {
             match self.live_archive(&row, relative.as_deref()).await {
                 Ok(Some(bytes)) => {
@@ -327,12 +375,16 @@ impl Sessions {
                 Err(problem) => return Err(problem),
             }
         }
-        let (tree, synced_at) = self
+        let Some((tree, synced_at)) = self
             .journal_tree(
                 &row,
                 &daimyo_archive::journal::WorkspaceQuery::Archive(relative.as_deref()),
             )
-            .await?;
+            .await?
+        else {
+            // No pod, no journal: nothing to tar (§11a.5).
+            return Err(no_journal());
+        };
         let bytes = tree.archive(relative.as_deref()).map_err(map_tree_error)?;
         Ok(WorkspaceArchive {
             bytes,
@@ -351,6 +403,7 @@ impl Sessions {
     ) -> Result<WorkspaceListing, Problem> {
         let relative = path.map(normalize).transpose()?;
         let row = self.authorized_row(principal, id).await?;
+        let row = self.await_pod(id, row).await?;
         if row.state == SessionState::Hot {
             match self.live_list(&row, relative.as_deref(), recursive).await {
                 Ok(Some(entries)) => {
@@ -364,7 +417,7 @@ impl Sessions {
                 Err(problem) => return Err(problem),
             }
         }
-        let (tree, synced_at) = self
+        let Some((tree, synced_at)) = self
             .journal_tree(
                 &row,
                 &daimyo_archive::journal::WorkspaceQuery::Listing {
@@ -372,7 +425,21 @@ impl Sessions {
                     recursive,
                 },
             )
-            .await?;
+            .await?
+        else {
+            if row.pod_handle.is_some() {
+                return Err(no_journal());
+            }
+            // A session with neither a pod nor a journal has an empty
+            // workspace: the listing answers empty rather than 404, the
+            // way it will once the pod syncs (§11a.5). A single file
+            // stays 404 — it cannot exist.
+            return Ok(WorkspaceListing {
+                entries: Vec::new(),
+                source: WorkspaceSource::Journal,
+                synced_at: None,
+            });
+        };
         let entries = tree
             .list(relative.as_deref(), recursive)
             .map_err(map_tree_error)?
@@ -413,6 +480,49 @@ impl Sessions {
             .ok_or_else(|| {
                 Problem::new(ProblemKind::NotFound).with_detail(format!("session {id} not found"))
             })
+    }
+
+    /// Waits without a connection or lock until a hot session has a pod,
+    /// leaves hot, or the configured bound expires (§11a.5). The caller
+    /// applies the resulting state's read/write behavior. No live reader
+    /// means journal-only operation, so there is nothing to wait for.
+    async fn await_pod(
+        &self,
+        id: &SessionId,
+        row: daimyo_store::sessions::SessionRow,
+    ) -> Result<daimyo_store::sessions::SessionRow, Problem> {
+        if row.state != SessionState::Hot || row.pod_handle.is_some() || self.live.is_none() {
+            return Ok(row);
+        }
+        let deadline = Instant::now() + self.deps.cfg.session_pod_wait;
+        let mut row = row;
+        loop {
+            if row.state != SessionState::Hot || row.pod_handle.is_some() {
+                return Ok(row);
+            }
+            if Instant::now() >= deadline {
+                return Ok(row);
+            }
+            tokio::time::sleep(
+                POD_WAIT_POLL.min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await;
+            row = self.fresh_row(id).await?;
+        }
+    }
+
+    /// The session row re-read on a pooled connection: the wait's poll,
+    /// which must never hold a transaction or a row lock across its
+    /// sleeps, or the supervisor could not record the handle.
+    async fn fresh_row(
+        &self,
+        id: &SessionId,
+    ) -> Result<daimyo_store::sessions::SessionRow, Problem> {
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        daimyo_store::sessions::get(&mut conn, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| super::not_found(id))
     }
 
     /// A live file read: `Ok(None)` falls back to the journal, `Err` is a
@@ -484,16 +594,18 @@ impl Sessions {
     }
 
     /// The journal workspace of the row's session, walked keeping only
-    /// what `query` selects (§8.7).
+    /// what `query` selects (§8.7). `Ok(None)` when the session has no
+    /// journal yet (no manifest: its pod has never synced, §8.7): the
+    /// listing answers empty, the file reads 404 (§11a.5).
     async fn journal_tree(
         &self,
         row: &daimyo_store::sessions::SessionRow,
         query: &daimyo_archive::journal::WorkspaceQuery<'_>,
     ) -> Result<
-        (
+        Option<(
             daimyo_archive::journal::WorkspaceTree,
             Option<DateTime<Utc>>,
-        ),
+        )>,
         Problem,
     > {
         let Some(archive) = &self.deps.archive else {
@@ -506,10 +618,13 @@ impl Sessions {
         let prefix = daimyo_archive::journal::session_prefix(&row.project, &row.agent, &row.id);
         let Some(manifest) = crate::journal::read_manifest(&self.deps, &bucket, &prefix).await
         else {
-            return Err(
-                Problem::new(ProblemKind::NotFound).with_detail("the session has no journal yet")
-            );
+            return Ok(None);
         };
+        // A launching pod timed out: only manifest existence is needed
+        // for the no-journal exception; do not download a stale tree.
+        if self.live.is_some() && row.state == SessionState::Hot && row.pod_handle.is_none() {
+            return Err(pod_pending());
+        }
         let synced_at = DateTime::parse_from_rfc3339(&manifest.updated)
             .map(|time| time.with_timezone(&Utc))
             .ok();
@@ -517,7 +632,7 @@ impl Sessions {
             daimyo_archive::journal::query_workspace(archive.stores(), &bucket, &manifest, query)
                 .await
                 .map_err(|err| unavailable(format!("the journal could not be read: {err}")))?;
-        Ok((tree, synced_at))
+        Ok(Some((tree, synced_at)))
     }
 }
 
@@ -543,6 +658,18 @@ fn invalid(detail: String) -> Problem {
 
 fn not_found_path(path: &str) -> Problem {
     Problem::new(ProblemKind::NotFound).with_detail(format!("path {path} not found"))
+}
+
+/// The 404 for a session with no journal yet (§11a.5): a single file or a
+/// directory tar cannot exist — only the listing answers empty.
+fn no_journal() -> Problem {
+    Problem::new(ProblemKind::NotFound).with_detail("the session has no journal yet")
+}
+
+fn pod_pending() -> Problem {
+    Problem::new(ProblemKind::Unavailable)
+        .with_detail("the session's live pod is not reachable")
+        .with_extra("retry_after", json!(POD_WAIT_RETRY_AFTER_SECS))
 }
 
 fn unavailable(detail: impl std::fmt::Display) -> Problem {

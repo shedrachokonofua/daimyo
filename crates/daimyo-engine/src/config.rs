@@ -54,6 +54,12 @@ pub struct EngineConfig {
     /// The longest a session workspace snapshot may run in the sidecar
     /// before it is abandoned and the pod torn down anyway (§11a.2).
     pub snapshot_timeout: Duration,
+    /// The longest a session workspace file route waits for a hot
+    /// session's first pod handle — the window between create, `:warm`
+    /// or a resume and the supervisor recording the handle — before it
+    /// answers 503 `retry_after` (§11a.5), except that no journal means
+    /// an empty listing or a missing file.
+    pub session_pod_wait: Duration,
     /// How long a renewed session grants file is given to reach the
     /// running pod (the kubelet's Secret sync) before the set it replaced
     /// is revoked (X5).
@@ -99,6 +105,7 @@ impl Default for EngineConfig {
             sidecar_image: String::new(),
             runner_image: None,
             snapshot_timeout: Duration::from_secs(120),
+            session_pod_wait: Duration::from_secs(60),
             grant_handoff: Duration::from_secs(3 * 60),
             memory_sync_interval: Duration::from_secs(60),
             memory_sync_timeout: Duration::from_secs(120),

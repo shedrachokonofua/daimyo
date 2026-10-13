@@ -765,6 +765,8 @@ Cedar actions `session::create`, `session::use` (send messages), `session::read`
 
 **Workspace reads.** `GET /v1/sessions/{id}/files/{path}`, `GET /v1/sessions/{id}/files?path=&recursive=` and `GET /v1/sessions/{id}/archive?path=` read a session's `/workspace` read-only, authorized as `session::read` with the same owner rules as other session reads. Paths are relative to `/workspace`; `..` and absolute paths are rejected, a missing path is 404, and a directory where a file is required (or the reverse) is 422 — the same rules as the sandbox file routes (§10.1), which have no listing: the listing (`{path, type (file|dir|symlink), size, modified, target?}` entries; a symlink's file read is refused 422 as a non-regular file, and journal reads retain only the requested file, the requested directory's bodies, or listing metadata — never the whole workspace) is sessions-only. A `hot` session is read from its live pod (through `pods/exec`, as sandboxes are); a `cold` or `closed` session is read from its journal in the org bucket — the manifest's newest state chain (base plus increments, deletions applied) that `restore-journal` replays (§8.7) — without starting a pod. A hot session whose pod read fails falls back to the journal, except that a definitive live 404/422 stands. Every answer carries `X-Daimyo-Workspace-Source: live|journal`; a journal answer also carries `X-Daimyo-Workspace-Synced-At`, the manifest's last committed time. Journal reads can therefore lag the live workspace by at most the sync interval (at least every 5 s, §8.7).
 
+**Launching workspace.** All four workspace routes wait for a `hot` session with no pod handle yet (after create, `:warm`, or a message resume), polling without holding a connection or row lock for up to 60 s (`EngineConfig.session_pod_wait`). Once the handle lands they serve the live pod; if the session leaves `hot`, the usual journal reads and cold/closed PUT conflicts apply. A bound that expires while still launching answers 503 `unavailable` with `retry_after: 1` and `Retry-After: 1`. With neither pod nor journal, the listing instead answers an empty journal-source listing with no synced-at time, and a single-file read remains 404: no file exists yet.
+
 **Workspace writes.** `PUT /v1/sessions/{id}/files/{path}` streams into `/workspace/<path>` of a `hot` session's live pod `agent` container, authorized as `session::use` with the same owner rules as sending a message. It uses the read routes' relative-path rules (`..` and absolute paths rejected), creates missing parent directories, and restarts session activity (the idle timer) before writing. A `cold` session answers 409 `conflict` saying it is cold and to `POST /v1/sessions/{id}:warm` first; a `closed` session also answers 409. It never writes the journal directly: the next journal sync after the pod write persists the bytes. It shares the sandbox PUT's 1 GiB cap and response (200 with `{}`): oversized Content-Length is 413; a body that crosses the cap while streaming fails mid-write with 503 `unavailable` and may leave a partial file.
 
 The PUT locks session state, re-admits a hot session stamped for eviction as `:warm` does, and commits the activity touch before streaming. Going cold records the activity value used for its decision before its snapshot and re-checks it under the same row lock before committing cold: if activity advanced, cooling aborts and keeps the live pod. After streaming, the PUT locks state again and returns 200 only if the session is still hot with the same pod handle; it touches activity again on success. If cooling committed or the pod changed during the upload, it returns 409 instructing the caller to warm and retry. Streaming does not pin the pod: an upload can overrun the idle timeout and be interrupted, so a 409 requires warm/retry rather than promising the bytes survived.
@@ -1105,6 +1107,7 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 | `policy-denied` | 403 | `policies` |
 | `not-found` | 404 | — |
 | `invalid-input` | 422 | `errors` (JSON Schema validation output) |
+| `payload-too-large` | 413 | — (the request's Content-Length exceeds the route's body cap) |
 | `idempotency-key-reused` | 422 | — |
 | `revision-not-ready` | 409 | `conditions` |
 | `conflict` | 409 | — |
@@ -1139,6 +1142,7 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 | Archive / artifact retention | 365 d / 180 d | — |
 | Org file object size | — | 1 GiB |
 | Session / sandbox file PUT body | — | 1 GiB (Content-Length over cap: 413; streaming overrun: 503 `unavailable`, partial file possible) |
+| Session workspace pod-handle wait | 60 s | `EngineConfig.session_pod_wait` |
 | Org files total | — | 100 GiB / 100,000 objects |
 | File inputs per task | — | 32 entries / 1 GiB |
 | File `expiresAt` | — | 30 d |
