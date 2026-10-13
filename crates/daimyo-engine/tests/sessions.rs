@@ -3980,7 +3980,12 @@ async fn a_turn_sent_while_an_idle_session_is_snapshotted_runs_on_its_pod() {
         numbered(turn, 2) && turn.state.is_terminal()
     })
     .await;
-    harness.until(&created.id, SessionState::Cold).await;
+    // Cold commits before the old pod is finished and its keys revoked; wait
+    // for cleanup to release the lease before stopping the engine.
+    until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
 
@@ -4017,7 +4022,10 @@ async fn a_turn_sent_while_an_idle_session_is_torn_down_runs_on_a_relaunch() {
         numbered(turn, 2) && turn.state.is_terminal()
     })
     .await;
-    harness.until(&created.id, SessionState::Cold).await;
+    until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
 
