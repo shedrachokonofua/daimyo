@@ -2,10 +2,10 @@
  * The harness runner: a Daimyo agent whose operations drive a coding-agent
  * CLI headless (spec §6.3).
  *
- * Each task (or session turn) renders its prompt, spawns the CLI through
- * its {@link HarnessDriver}, maps the CLI's JSON stream to §13.4 events with
- * the existing adapters, and returns `{text}` — or, for an operation with a
- * declared output schema, the JSON object the CLI produced. The engine
+ * Each task renders its prompt and spawns a CLI; hot session turns feed
+ * the same bidirectional CLI process. Both paths map the CLI's JSON stream
+ * to §13.4 events with the existing adapters and return `{text}` — or,
+ * for a structured operation, the JSON object produced. The engine
  * validates that result against the operation's output schema, so an
  * invalid answer fails the task with `schema`.
  *
@@ -28,10 +28,10 @@
  * (e.g. a session started before the runner kept state) replays the
  * transcript `history` in the prompt instead.
  *
- * The id is stored the moment the CLI reports it, and a session's turns
- * run their CLIs one at a time: a steer turn after an interrupt waits for
- * the canceled turn's CLI to exit, then resumes its session, so the
- * interrupted turn's message and finished steps stay in the context
+ * Native ids are stored as soon as reported. Session turns are serialized
+ * until the protocol completion signal, including canceled turns. A crashed
+ * or wedged CLI is discarded; the next turn resumes its saved conversation.
+ * Native files and the id map survive only through workspace/journal restore
  * (§11a.3).
  */
 
@@ -51,6 +51,7 @@ import { createDriver, newObservation, type HarnessDriver, type Observation } fr
 import { parseStructured, renderPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
 import { TextDeltaBatcher } from "./text-deltas.ts";
+import { SessionProcess, type SessionExit } from "./session-process.ts";
 
 /** Seconds between SIGTERM and SIGKILL when a task is canceled (§13.5 allows 60). */
 const KILL_GRACE_MS = 10_000;
@@ -257,6 +258,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
   });
   driver.prepare();
   const sessions = new SessionMap(join(stateDir, "sessions.json"));
+  const hot = new Map<string, { process: SessionProcess; compatibility: string }>();
   const limits: Limits = {
     maxTurns: config.maxTurns,
     maxModelErrors: options.maxModelErrors ?? DEFAULT_MAX_MODEL_ERRORS,
@@ -276,8 +278,13 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     agent.operation(operation.name, {
       inputSchema: operation.inputSchema,
       description: `Runs ${config.kind} on the operation's prompt.`,
-    })((ctx, input) => runTurn(driver, proxy, sessions, limits, permission, operation, ctx, input));
+    })((ctx, input) => runTurn(driver, proxy, sessions, hot, limits, permission, operation, ctx, input));
   }
+  agent.onShutdown(async () => {
+    await Promise.all(Array.from(hot.values(), (entry) => entry.process.kill()));
+    hot.clear();
+    proxy.stop();
+  });
   return agent;
 }
 
@@ -322,6 +329,7 @@ async function runTurn(
   driver: HarnessDriver,
   proxy: ModelProxy,
   sessions: SessionMap,
+  hot: Map<string, { process: SessionProcess; compatibility: string }>,
   limits: Limits,
   permission: PermissionRequest,
   operation: HarnessOperation,
@@ -330,17 +338,18 @@ async function runTurn(
 ): Promise<unknown> {
   const release = ctx.session === undefined ? undefined : await sessions.exclusive(ctx.session.id);
   try {
-    return await runCli(driver, proxy, sessions, limits, permission, operation, ctx, input);
+    return await runCli(driver, proxy, sessions, hot, limits, permission, operation, ctx, input);
   } finally {
     release?.();
   }
 }
 
-/** Spawns the CLI for one turn and returns once it has exited. */
+/** Runs one CLI turn, retaining bidirectional processes for hot sessions. */
 async function runCli(
   driver: HarnessDriver,
   proxy: ModelProxy,
   sessions: SessionMap,
+  hot: Map<string, { process: SessionProcess; compatibility: string }>,
   limits: Limits,
   permission: PermissionRequest,
   operation: HarnessOperation,
@@ -372,69 +381,42 @@ async function runCli(
     schemaInstructions: driver.schemaInPrompt,
     notice,
   });
-  const invocation = driver.invocation({
+  const turn = {
     prompt,
     resume,
     persist: session !== undefined || journalling,
     outputSchema: operation.structured ? operation.outputSchema : undefined,
     permissionUrl,
-  });
-
+  };
+  const invocation = driver.invocation(turn);
   const [command, ...args] = invocation.argv;
   if (command === undefined) throw new Error("the driver produced an empty command line");
-  const child = spawn(command, args, { cwd: invocation.cwd, env: invocation.env, stdio: ["pipe", "pipe", "pipe"] });
-  const { promise: exited, resolve: settle } = Promise.withResolvers<{
-    code: number | null;
-    signal: NodeJS.Signals | null;
-    error?: Error;
-  }>();
-  child.once("error", (error) => settle({ code: null, signal: null, error }));
-  child.once("close", (code, signal) => settle({ code, signal }));
-  child.stdin.on("error", () => {
-    // A CLI that exits before reading its prompt reports through its exit status.
-  });
-  child.stdin.end(invocation.stdin);
-
+  let child: ChildProcess | undefined;
+  let persistent: SessionProcess | undefined;
   let stderr = "";
-  child.stderr.setEncoding("utf-8");
-  child.stderr.on("data", (chunk: string) => {
-    stderr = (stderr + chunk).slice(-4096);
-  });
-
+  const done = Promise.withResolvers<SessionExit>();
+  const exited = done.promise;
   const observation = newObservation();
   let halt: Halt | undefined;
   let upstream: UpstreamFailure | undefined;
-  const lines = new LineQueue();
+  let lines: AsyncIterable<unknown>;
+  const oneShotLines = new LineQueue();
   const stop = (reason: Halt): void => {
     if (halt !== undefined) return;
     halt = reason;
-    lines.close();
-    terminate(child);
+    if (persistent !== undefined) persistent.fail(new Error(reason.kind === "failed" ? reason.reason : "schema rejected"));
+    else { oneShotLines.close(); if (child !== undefined) terminate(child); }
   };
-  // Set when the runner ends a CLI that had already answered: its exit status
-  // is then the runner's doing, not a failure of the turn.
   let endedAfterAnswer = false;
   let answeredTimer: NodeJS.Timeout | undefined;
   const unwatch = proxy.watch((failure) => {
     upstream = failure;
-    // A spent budget does not recover: fail now instead of letting the CLI retry.
     if (failure.budget) stop({ kind: "failed", reason: `model budget exceeded: ${failure.message}`, budget: true });
   });
   const openCalls = new Map<string, { name: string; args: unknown }>();
   let codexStartedCommand: string | undefined;
-  const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  reader.on("line", (raw) => {
-    // Past a halt the CLI's output is no longer part of the task.
+  const onLine = (rec: Record<string, unknown>): void => {
     if (halt !== undefined) return;
-    const trimmed = raw.trim();
-    if (!trimmed.startsWith("{")) return;
-    let line: unknown;
-    try {
-      line = JSON.parse(trimmed);
-    } catch {
-      return;
-    }
-    const rec = line as Record<string, unknown>;
     driver.observe(rec, observation);
     if (driver.kind === "codex") {
       if (rec["type"] === "item.started") {
@@ -452,22 +434,68 @@ async function runCli(
     // Stored at once: a turn interrupted before the CLI exits still hands
     // its session to the next turn.
     if (resumeKey !== undefined && observation.sessionId !== undefined) sessions.set(resumeKey, observation.sessionId);
-    lines.push(line);
+    if (persistent === undefined) oneShotLines.push(rec);
     const reason = haltFor(driver, limits, operation, observation, upstream);
     if (reason !== undefined) stop(reason);
-    if (observation.answered === true && answeredTimer === undefined) {
+    if (persistent === undefined && observation.answered === true && answeredTimer === undefined) {
       answeredTimer = setTimeout(() => {
-        if (halt !== undefined || child.exitCode !== null || child.signalCode !== null) return;
+        if (halt !== undefined || child === undefined || child.exitCode !== null || child.signalCode !== null) return;
         endedAfterAnswer = true;
-        lines.close();
+        oneShotLines.close();
         terminate(child);
       }, ANSWERED_GRACE_MS);
       answeredTimer.unref();
     }
-  });
-  reader.once("close", () => lines.close());
-
-  void ctx.waitCancelled().then(() => terminate(child));
+  };
+  if (session !== undefined && driver.sessionProtocol !== undefined) {
+    // Claude's schema and the permission extension are launch-time settings.
+    const compatibility = JSON.stringify([driver.kind === "claude-code" ? turn.outputSchema : null, permissionUrl]);
+    let entry = hot.get(session.id);
+    if (entry !== undefined && (!entry.process.alive || entry.compatibility !== compatibility)) {
+      await entry.process.kill();
+      hot.delete(session.id);
+      entry = undefined;
+    }
+    if (entry === undefined) {
+      entry = { process: new SessionProcess(driver.sessionProtocol(turn)), compatibility };
+      hot.set(session.id, entry);
+    }
+    persistent = entry.process;
+    const running = persistent.begin(turn, onLine);
+    lines = running.lines;
+    void running.finished.then(done.resolve);
+  } else {
+    child = spawn(command, args, { cwd: invocation.cwd, env: invocation.env, stdio: ["pipe", "pipe", "pipe"] });
+    child.once("error", (error) => done.resolve({ code: null, signal: null, error }));
+    child.once("close", (code, signal) => done.resolve({ code, signal }));
+    child.stdin!.on("error", () => {});
+    child.stdin!.end(invocation.stdin);
+    child.stderr!.setEncoding("utf8");
+    child.stderr!.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-4096); });
+    const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+    reader.on("line", (raw) => {
+      try { onLine(JSON.parse(raw) as Record<string, unknown>); } catch { return; }
+    });
+    reader.once("close", () => oneShotLines.close());
+    lines = oneShotLines;
+  }
+  const cancel = (): void => {
+    if (persistent !== undefined) persistent.interrupt();
+    else if (child !== undefined) terminate(child);
+  };
+  ctx.signal.addEventListener("abort", cancel, { once: true });
+  if (ctx.cancelled) cancel();
+  const deadline = Date.parse(ctx.task.deadline);
+  let deadlineTimer: NodeJS.Timeout | undefined;
+  const armDeadline = (): void => {
+    const remaining = deadline - Date.now();
+    deadlineTimer = setTimeout(() => {
+      if (Date.now() < deadline) armDeadline();
+      else stop({ kind: "failed", reason: "session turn deadline exceeded" });
+    }, Math.max(0, Math.min(remaining, 0x7fffffff)));
+    deadlineTimer.unref();
+  };
+  if (persistent !== undefined && Number.isFinite(deadline)) armDeadline();
 
   let text = "";
   const deltas = new TextDeltaBatcher((event) => ctx.emit(event));
@@ -494,6 +522,8 @@ async function runCli(
     exit = await exited;
   } finally {
     clearTimeout(answeredTimer);
+    clearTimeout(deadlineTimer);
+    ctx.signal.removeEventListener("abort", cancel);
     unwatch();
     await deltas.finish();
   }
@@ -504,7 +534,7 @@ async function runCli(
       if (driver.kind === "codex" && calls.length === 0) {
         if (codexStartedCommand !== undefined) {
           calls.push({ name: "exec", args: { command: codexStartedCommand } });
-        } else if (observation.turns > 0) {
+        } else if (persistent === undefined && observation.turns > 0) {
           calls.push({ name: "command", args: "cut off" });
         }
       }
@@ -518,7 +548,9 @@ async function runCli(
     const message = `${driver.kind}: ${halt.reason}`;
     throw halt.budget === true ? new TaskFailure(message, "budget") : new Error(message);
   }
-  if (exit.error !== undefined) throw new Error(`${driver.kind}: cannot start ${command}: ${exit.error.message}`);
+  if (exit.error !== undefined) throw new Error(persistent === undefined
+    ? `${driver.kind}: cannot start ${command}: ${exit.error.message}`
+    : observation.error ?? exit.error.message);
   if (observation.error !== undefined) throw new Error(observation.error);
   if (exit.code !== 0 && !endedAfterAnswer) {
     const how = exit.signal !== null ? `signal ${exit.signal}` : `status ${exit.code}`;

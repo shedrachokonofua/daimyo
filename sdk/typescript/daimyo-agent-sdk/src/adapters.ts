@@ -288,17 +288,23 @@ export async function* fromCodexExecJson(lines: AsyncIterable<unknown>): AsyncGe
     const event = record(line);
     if (!event) continue;
     const type = stringField(event, "type");
+    if (type === "_text_delta") {
+      yield { frame: "event", event: { type: "text_delta", msg: event["msg"], block: event["block"], kind: event["kind"], offset: event["offset"], text: event["delta"] } };
+      continue;
+    }
     if (type === "item.completed") {
       const item = record(event["item"]);
       if (!item) continue;
       const itemType = stringField(item, "type");
+      const address = typeof item["msg"] === "string" && typeof item["block"] === "number"
+        ? { msg: item["msg"], block: item["block"] } : {};
       if (itemType === "agent_message") {
         const text = stringField(item, "text") ?? "";
         lastMessage = text;
-        if (text) yield { frame: "event", event: { type: "text", text } };
+        if (text) yield { frame: "event", event: { type: "text", text, ...address } };
       } else if (itemType === "reasoning") {
         const text = stringField(item, "text") ?? "";
-        if (text) yield { frame: "event", event: { type: "reasoning", text } };
+        if (text) yield { frame: "event", event: { type: "reasoning", text, ...address } };
       } else if (itemType === "command_execution") {
         const id = stringField(item, "id") ?? crypto.randomUUID();
         const command = stringField(item, "command") ?? "";
@@ -312,6 +318,7 @@ export async function* fromCodexExecJson(lines: AsyncIterable<unknown>): AsyncGe
             id,
             ok: status === "completed",
             summary: output.slice(0, 200) || `exit ${stringField(item, "exit_code") ?? "?"}`,
+            ...address,
           },
         };
       } else if (itemType === "file_change") {

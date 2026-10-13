@@ -6,8 +6,8 @@
  * `daimyo-harness-claude-code` image build — and is skipped elsewhere.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Agent } from "../src/agent.ts";
@@ -26,12 +26,18 @@ const TASK = {
   agent: "researcher",
   revision: "r-1",
   configVersion: 0,
-  deadline: "2026-10-06T21:15:00Z",
+  deadline: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
   trigger: { kind: "api", by: "user:shdrch" },
 };
 
 let fake: FakeAnthropic;
 let workspace: string;
+const agents: Agent[] = [];
+let wrapperSequence = 0;
+
+afterEach(async () => {
+  await Promise.all(agents.splice(0).map((agent) => agent.shutdown()));
+});
 
 beforeAll(() => {
   fake = startFakeAnthropic();
@@ -43,8 +49,8 @@ afterAll(() => {
   rmSync(workspace, { recursive: true, force: true });
 });
 
-function researcher(modelBaseUrl: string = fake.url): Agent {
-  return createHarnessAgent({
+function researcher(modelBaseUrl: string = fake.url, binary?: string): Agent {
+  const agent = createHarnessAgent({
     config: parseHarnessConfig({
       harness: {
         kind: "claude-code",
@@ -69,9 +75,27 @@ function researcher(modelBaseUrl: string = fake.url): Agent {
     }),
     workspace,
     modelBaseUrl,
+    binary,
     mcpServers: [],
     env: { PATH: process.env["PATH"], HOME: workspace },
   });
+  agents.push(agent);
+  return agent;
+}
+
+/** Counts OS process starts, not just retained model conversation history. */
+function countedResearcher(modelBaseUrl: string = fake.url): { agent: Agent; spawnCount: () => number } {
+  const stem = join(workspace, `claude-spawn-${++wrapperSequence}`);
+  const log = `${stem}.log`;
+  const binary = `${stem}.sh`;
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  writeFileSync(log, "");
+  writeFileSync(binary, `#!/bin/sh\nprintf '%s\\n' spawn >> ${quote(log)}\nexec ${quote(claude!)} "$@"\n`);
+  chmodSync(binary, 0o755);
+  return {
+    agent: researcher(modelBaseUrl, binary),
+    spawnCount: () => readFileSync(log, "utf8").split("\n").filter(Boolean).length,
+  };
 }
 
 type Outcome = { state: unknown; types: unknown[]; terminal: unknown };
@@ -173,13 +197,14 @@ describe.skipIf(claude === null)("claude-code harness with the real CLI", () => 
     expect(system).toContain("You research topics and write cited reports.");
   }, 60_000);
 
-  test("a session's second turn resumes the first turn's conversation", async () => {
-    const agent = researcher();
+  test("a session's second turn keeps one CLI process and the first turn's conversation", async () => {
+    const { agent, spawnCount } = countedResearcher();
     const session = { id: "01JA0SESSION0000000000000", turn: 1 };
     await ask(agent, "ask", "First question.", session);
     const before = fake.requests.length;
     const second = await ask(agent, "ask", "Second question.", { ...session, turn: 2 });
     expect(second.state).toBe("completed");
+    expect(spawnCount()).toBe(1);
     const resumed = fake.requests
       .slice(before)
       .find((request) => request.path.startsWith("/v1/messages") && JSON.stringify(request.body).includes("Second question."));
@@ -193,13 +218,19 @@ describe.skipIf(claude === null)("claude-code harness with the real CLI", () => 
     // campaign (E5-a), until the interrupt cancels it.
     const slow = startFakeAnthropic({ commands: ["sleep 60"] });
     try {
-      const agent = researcher(slow.url);
+      const { agent, spawnCount } = countedResearcher(slow.url);
       const session = { id: "01JA0INTERRUPT00000000000", turn: 1 };
       const interrupted = await begin(agent, "The codeword is KIWI. Run the slow command.", session);
       // Interrupt once Claude Code has the tool call and is running it.
       const deadline = Date.now() + 30_000;
       while (!slow.requests.some((request) => JSON.stringify(request.body["tools"] ?? []).includes('"Bash"'))) {
-        if (Date.now() > deadline) throw new Error("claude never called the model");
+        if (Date.now() > deadline) {
+          const status = await agent.fetch(new Request("http://agent/", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tasks/get", params: { id: interrupted.taskId } }),
+          }));
+          throw new Error(`claude never called the model; requests=${JSON.stringify(slow.requests)}; task=${await status.text()}`);
+        }
         await Bun.sleep(50);
       }
       await Bun.sleep(1_000);
@@ -216,6 +247,7 @@ describe.skipIf(claude === null)("claude-code harness with the real CLI", () => 
       const steer = ask(agent, "ask", "What is the codeword?", { ...session, turn: 2 });
       expect((await interrupted.finish()).state).toBe("canceled");
       expect((await steer).state).toBe("completed");
+      expect(spawnCount()).toBe(1);
       const resumed = slow.requests
         .slice(before)
         .find((request) => request.path.startsWith("/v1/messages") && JSON.stringify(request.body).includes("What is the codeword?"));
@@ -230,6 +262,27 @@ describe.skipIf(claude === null)("claude-code harness with the real CLI", () => 
     const outcome = await ask(researcher(), "triage", "Triage the greeting.");
     expect(outcome.state).toBe("completed");
     expect(outcome.terminal).toEqual({ result: STRUCTURED });
+  }, 60_000);
+
+  test("a structured session keeps --json-schema effective across both turns in one CLI process", async () => {
+    const { agent, spawnCount } = countedResearcher();
+    const session = { id: "01JA0STRUCTURED0000000000", turn: 1 };
+    const first = await ask(agent, "triage", "Triage the first greeting.", session);
+    const before = fake.requests.length;
+    const second = await ask(agent, "triage", "Triage the second greeting.", { ...session, turn: 2 });
+    expect(first.state).toBe("completed");
+    expect(second.state).toBe("completed");
+    expect(first.terminal).toEqual({ result: STRUCTURED });
+    expect(second.terminal).toEqual({ result: STRUCTURED });
+    expect(spawnCount()).toBe(1);
+    const secondTurn = fake.requests.slice(before).find((request) =>
+      request.path.startsWith("/v1/messages") && JSON.stringify(request.body["messages"]).includes("Triage the second greeting."));
+    const tools = secondTurn?.body["tools"] as Array<Record<string, unknown>> | undefined;
+    const structured = tools?.find((tool) => tool["name"] === "StructuredOutput");
+    expect(structured?.["input_schema"]).toMatchObject({
+      type: "object", required: ["severity", "evidence"],
+      properties: { severity: { type: "string" }, evidence: { type: "string" } },
+    });
   }, 60_000);
 
   test("a structured answer Claude Code rejects ends the task with that answer instead of looping", async () => {

@@ -23,6 +23,9 @@ export type ResumeHook = (
   history: SessionHistoryEntry[],
 ) => Promise<void> | void;
 
+/** Cleanup invoked once serving stops, after in-flight task terminals. */
+export type ShutdownHook = () => Promise<void> | void;
+
 export type OperationOptions = {
   inputSchema?: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
@@ -118,6 +121,10 @@ export class Agent {
   private readonly cancelGrace: number;
   private readonly keepaliveMs: number;
   private onResumeHook: ResumeHook | undefined;
+  private readonly shutdownHooks: ShutdownHook[] = [];
+  private readonly executions = new Map<Task, { promise: Promise<void>; deadline: number }>();
+  private stopping = false;
+  private shutdownPromise: Promise<void> | undefined;
   private readonly operations = new Map<string, Operation>();
   private readonly tasks = new Map<string, Task>();
   /** In-flight journal posts; `journalDrained` resolves when they land (§8.7). */
@@ -145,6 +152,95 @@ export class Agent {
   onResume(handler: ResumeHook): ResumeHook {
     this.onResumeHook = handler;
     return handler;
+  }
+
+  /** Register cleanup for resources kept alive between operation calls. */
+  onShutdown(handler: ShutdownHook): ShutdownHook {
+    this.shutdownHooks.push(handler);
+    return handler;
+  }
+
+  /** Stop accepting turns, drain task terminals, then run registered cleanup once. */
+  shutdown(): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.stopping = true;
+    this.shutdownPromise = (async () => {
+      const timers = new Set<NodeJS.Timeout>();
+      const atDeadline = (deadline: number, callback: () => void) => {
+        let timer: NodeJS.Timeout;
+        const arm = () => {
+          // Node timers overflow beyond ~25 days; recheck the absolute deadline.
+          timer = setTimeout(() => {
+            timers.delete(timer);
+            if (Date.now() < deadline) arm();
+            else callback();
+          }, Math.max(0, Math.min(2_147_483_647, deadline - Date.now())));
+          timers.add(timer);
+        };
+        arm();
+        return () => {
+          clearTimeout(timer);
+          timers.delete(timer);
+        };
+      };
+      const now = Date.now();
+      let drainDeadline = now + this.cancelGrace * 1000;
+      try {
+        // Do not interrupt a live turn before its existing task deadline.
+        const drains = [...this.executions].map(async ([task, execution]) => {
+          const remaining = execution.deadline - now;
+          const delay = Number.isFinite(remaining) ? Math.max(0, remaining) : 0;
+          drainDeadline = Math.max(drainDeadline, now + delay + this.cancelGrace * 1000);
+          const cancelAbort = atDeadline(now + delay, () => task.cancel.abort());
+          const bound = Promise.withResolvers<void>();
+          const cancelTerminal = atDeadline(now + delay + this.cancelGrace * 1000, bound.resolve);
+          try {
+            await Promise.race([execution.promise, bound.promise]);
+            // Journal I/O or an uncooperative handler must not hold shutdown forever.
+            if (!task.closed) await this.close(task, { kind: "canceled" });
+          } finally {
+            cancelAbort();
+            cancelTerminal();
+          }
+        });
+        await Promise.allSettled(drains);
+        const journalBound = Promise.withResolvers<void>();
+        atDeadline(drainDeadline, journalBound.resolve);
+        await Promise.race([this.journalDrained(), journalBound.promise]);
+        for (const hook of this.shutdownHooks) {
+          try {
+            await hook();
+          } catch (err) {
+            console.error("Agent shutdown hook failed", err);
+          }
+        }
+      } finally {
+        for (const timer of timers) clearTimeout(timer);
+      }
+    })();
+    return this.shutdownPromise;
+  }
+
+  private installShutdownSignals(stop: () => Promise<void>): void {
+    let signaled = false;
+    const finish = (signal: "SIGTERM" | "SIGINT") => {
+      if (signaled) return;
+      signaled = true;
+      void this.shutdown().finally(async () => {
+        try {
+          await stop();
+        } finally {
+          process.off("SIGTERM", terminate);
+          process.off("SIGINT", interrupt);
+          // Removing our handlers restores the runtime's normal signal exit.
+          process.kill(process.pid, signal);
+        }
+      });
+    };
+    const terminate = () => finish("SIGTERM");
+    const interrupt = () => finish("SIGINT");
+    process.on("SIGTERM", terminate);
+    process.on("SIGINT", interrupt);
   }
 
   /**
@@ -208,7 +304,8 @@ export class Agent {
       // idleTimeout 0: Bun's default 10s idle timeout closes an event stream
       // while the agent waits on a slow model call (the engine then marks
       // the task lost). Keepalive comments cover any other hop.
-      Bun.serve({ hostname: host, port, idleTimeout: 0, fetch: (req: Request) => this.handleRequest(req) });
+      const server = Bun.serve({ hostname: host, port, idleTimeout: 0, fetch: (req: Request) => this.handleRequest(req) });
+      this.installShutdownSignals(async () => { await server.stop(); });
       return;
     }
     const server = createServer(async (req, res) => {
@@ -239,11 +336,14 @@ export class Agent {
     const { promise, resolve } = Promise.withResolvers<void>();
     server.listen(port, host, resolve);
     await promise;
+    this.installShutdownSignals(() => new Promise<void>((resolve, reject) => {
+      server.close((err) => err ? reject(err) : resolve());
+    }));
   }
 
   private async handleRequest(req: Request): Promise<Response> {
     const url = new URL(req.url);
-    if (req.method === "GET" && url.pathname === "/readyz") return new Response(null, { status: 200 });
+    if (req.method === "GET" && url.pathname === "/readyz") return new Response(null, { status: this.stopping ? 503 : 200 });
     if (req.method === "GET" && url.pathname === "/status") {
       return Response.json({ state: this.busy() ? "busy" : "idle" });
     }
@@ -284,6 +384,9 @@ export class Agent {
   }
 
   private messageStream(requestId: unknown, params: Record<string, unknown>): Response {
+    if (this.stopping) {
+      return Response.json(a2a.failure(requestId, -32603, "Agent is shutting down"), { status: 503 });
+    }
     let parsed: ParsedMessage;
     try {
       parsed = this.parseMessage(params);
@@ -325,9 +428,11 @@ export class Agent {
       turn: parsed.task.session?.turn,
     };
     this.tasks.set(taskId, task);
-    void this.runTask(task, operation, parsed.task, parsed.input).catch(() => {
-      if (!task.closed) void this.close(task, { kind: "failed", message: "internal error" });
+    const promise = this.runTask(task, operation, parsed.task, parsed.input).catch(async () => {
+      if (!task.closed) await this.close(task, { kind: "failed", message: "internal error" });
     });
+    this.executions.set(task, { promise, deadline: Date.parse(parsed.task.deadline) });
+    void promise.finally(() => this.executions.delete(task));
     return this.streamResponse(task);
   }
 
