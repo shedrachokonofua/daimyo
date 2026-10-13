@@ -48,6 +48,16 @@ describe("fromCodexExecJson", () => {
     expect(events[6]).toMatchObject({ type: "file_change", path: "src/app.ts", kind: "modify" });
     expect(result).toBe("Repo contains docs, sdk, and examples directories.");
   });
+
+  test("multiple exec agent_message items all become finals; result remains the last message", async () => {
+    const { events, result } = await drain(fromCodexExecJson(fixtureLines(`${import.meta.dir}/../fixtures/codex-exec-two-messages.jsonl`)));
+    expect(types(events)).toEqual(["text", "text"]);
+    expect(events[0]?.text).toStartWith("one\ntwo\nthree\n");
+    expect(events[0]?.text).toEndWith("eighteen\n");
+    expect(events[1]?.text).toStartWith("nineteen\ntwenty\n");
+    expect(events[1]?.text).toEndWith("thirty\n\nDONE");
+    expect(result).toBe(events[1]?.text);
+  });
 });
 
 describe("fromClaudeStreamJson", () => {

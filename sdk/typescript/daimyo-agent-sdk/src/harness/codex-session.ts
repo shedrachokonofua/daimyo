@@ -48,6 +48,20 @@ export function createCodexSession(invocation: Invocation, initialTurn: Turn): S
   let active = false;
   const requests = new Map<number, string>();
   const offsets = new Map<string, number>();
+  const unfinishedMessages = new Map<string, string[]>();
+  const recoveredMessages = new Map<string, string>();
+  const knownItems = new Set<string>();
+  const finishMessages = (nextItem?: string): RecordValue[] => {
+    const lines: RecordValue[] = [];
+    for (const [msg, chunks] of unfinishedMessages) {
+      if (msg === nextItem) continue;
+      const content = chunks.join("");
+      recoveredMessages.set(msg, content);
+      unfinishedMessages.delete(msg);
+      lines.push({ type: "item.completed", item: { type: "agent_message", id: msg, msg, block: 0, text: content } });
+    }
+    return lines;
+  };
   let usage: RecordValue = {};
   const request = (method: string, params: RecordValue, send: Send) => {
     const id = nextId++;
@@ -69,6 +83,9 @@ export function createCodexSession(invocation: Invocation, initialTurn: Turn): S
     active = false;
     pendingTurn = undefined;
     turnId = undefined;
+    unfinishedMessages.clear();
+    recoveredMessages.clear();
+    knownItems.clear();
     return { lines: [{ type: "error", message }], error: `codex: ${message}`, done: true };
   };
   const sessionLine = (id: string): RecordValue[] => {
@@ -84,6 +101,9 @@ export function createCodexSession(invocation: Invocation, initialTurn: Turn): S
       pendingTurn = turn;
       turnId = undefined;
       offsets.clear();
+      unfinishedMessages.clear();
+      recoveredMessages.clear();
+      knownItems.clear();
       usage = {};
       if (threadId) beginTurn(send);
       else if (initialized) beginThread(send);
@@ -147,7 +167,12 @@ export function createCodexSession(invocation: Invocation, initialTurn: Turn): S
         if (turn.status === "failed" || turn.error) return fail(text(record(turn.error).message) || "turn failed");
         active = false;
         turnId = undefined;
-        return { lines: [{ type: "turn.completed", usage }], done: true };
+        // The pinned server sends no turn items to reconcile. Close orphaned
+        // text only on success, never turn canceled/failed deltas into finals.
+        const lines = turn.status === "completed" ? finishMessages() : [];
+        unfinishedMessages.clear();
+        lines.push({ type: "turn.completed", usage });
+        return { lines, done: true };
       }
       const id = text(params.itemId);
       let kind: string | undefined;
@@ -158,6 +183,13 @@ export function createCodexSession(invocation: Invocation, initialTurn: Turn): S
       if (method === "item/reasoning/summaryTextDelta") { kind = "reasoning"; block = Number(params.summaryIndex) * 2; }
       if (method === "item/reasoning/textDelta") { kind = "reasoning"; block = Number(params.contentIndex) * 2 + 1; }
       if (kind && id && typeof params.delta === "string") {
+        knownItems.add(id);
+        if (kind === "text") {
+          if (recoveredMessages.has(id)) return {};
+          let chunks = unfinishedMessages.get(id);
+          if (chunks === undefined) { chunks = []; unfinishedMessages.set(id, chunks); }
+          chunks.push(params.delta);
+        }
         const key = JSON.stringify([id, block]);
         const offset = offsets.get(key) ?? 0;
         let length = 0;
@@ -168,22 +200,40 @@ export function createCodexSession(invocation: Invocation, initialTurn: Turn): S
       if (method !== "item/completed" && method !== "item/started") return {};
       const item = record(params.item);
       const itemId = text(item.id);
-      if (method === "item/started" && (item.type === "agentMessage" || item.type === "reasoning")) return {};
-      const completed = (normalized: RecordValue) => ({ type: method === "item/started" ? "item.started" : "item.completed", item: { ...normalized, id: itemId, msg: itemId, block: 0 } });
-      if (item.type === "agentMessage") return { lines: [completed({ type: "agent_message", text: item.text })] };
+      const unknownItem = !knownItems.has(itemId);
+      knownItems.add(itemId);
+      // Core streams items sequentially; a new item is the previous text's
+      // boundary even when its upstream omitted output_item.done. Recover
+      // before the new item's events so text and tools keep their order.
+      const preceding = method === "item/started" ? finishMessages(itemId) : [];
+      if (method === "item/started" && (item.type === "agentMessage" || item.type === "reasoning")) return preceding.length > 0 ? { lines: preceding } : {};
+      const completed = (normalized: RecordValue, msg = itemId) => ({ type: method === "item/started" ? "item.started" : "item.completed", item: { ...normalized, id: itemId, msg, block: 0 } });
+      if (item.type === "agentMessage") {
+        const recovered = recoveredMessages.get(itemId);
+        if (recovered !== undefined) {
+          console.error(`[debug] codex: dropping late completion for finalized message ${itemId}`);
+          if (recovered !== text(item.text)) console.warn(`[warn] codex: late completion differs from finalized message ${itemId}`);
+          return {};
+        }
+        // The provider may omit/change its done ID. With one open message
+        // and no known item at that ID, this is its authoritative completion.
+        const msg = unknownItem && unfinishedMessages.size === 1 ? unfinishedMessages.keys().next().value! : itemId;
+        unfinishedMessages.delete(msg);
+        return { lines: [completed({ type: "agent_message", text: item.text }, msg)] };
+      }
       if (item.type === "reasoning") {
-        const lines: RecordValue[] = [];
+        const lines: RecordValue[] = preceding;
         for (const [field, parity] of [["summary", 0], ["content", 1]] as const) {
           const parts = Array.isArray(item[field]) ? item[field] as unknown[] : [];
           parts.forEach((part, index) => lines.push({ type: "item.completed", item: { type: "reasoning", id: itemId, msg: itemId, block: index * 2 + parity, text: part } }));
         }
         return { lines };
       }
-      if (item.type === "commandExecution") return { lines: [completed({ type: "command_execution", command: item.command, status: item.status, aggregated_output: item.aggregatedOutput, exit_code: item.exitCode })] };
-      if (item.type === "fileChange") return { lines: [completed({ type: "file_change", status: item.status, changes: (Array.isArray(item.changes) ? item.changes : []).map(value => { const change = record(value); return { path: change.path, kind: typeof change.kind === "string" ? change.kind : record(change.kind).type }; }) })] };
-      if (item.type === "mcpToolCall") return { lines: [completed({ ...item, type: "mcp_tool_call" })] };
-      if (item.type === "webSearch") return { lines: [completed({ type: "web_search", query: item.query })] };
-      return {};
+      if (item.type === "commandExecution") return { lines: [...preceding, completed({ type: "command_execution", command: item.command, status: item.status, aggregated_output: item.aggregatedOutput, exit_code: item.exitCode })] };
+      if (item.type === "fileChange") return { lines: [...preceding, completed({ type: "file_change", status: item.status, changes: (Array.isArray(item.changes) ? item.changes : []).map(value => { const change = record(value); return { path: change.path, kind: typeof change.kind === "string" ? change.kind : record(change.kind).type }; }) })] };
+      if (item.type === "mcpToolCall") return { lines: [...preceding, completed({ ...item, type: "mcp_tool_call" })] };
+      if (item.type === "webSearch") return { lines: [...preceding, completed({ type: "web_search", query: item.query })] };
+      return preceding.length > 0 ? { lines: preceding } : {};
     },
     interrupt(send) {
       if (!active || !threadId || !turnId) return false;
