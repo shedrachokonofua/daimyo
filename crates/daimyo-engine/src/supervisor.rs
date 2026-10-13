@@ -30,6 +30,30 @@ use crate::deps::EngineDeps;
 use crate::events::TaskEvents;
 use crate::machine::{TaskInput, next_state};
 
+/// Consecutive malformed stream items after which the stream is treated as
+/// severed (§8.5): a stream that yields only garbage cannot spin forever.
+/// A single malformed item between good ones is still skipped; any good
+/// item resets the count.
+const MALFORMED_BOUND: u32 = 3;
+
+/// The first wait before a lost durable task is relaunched (§8.7).
+const RESUME_RETRY_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait between two resume attempts of a lost durable task.
+const RESUME_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// The exponential backoff before resume attempt `attempt` (1-based):
+/// 1 s, 2 s, 4 s, … capped at [`RESUME_RETRY_MAX`]. Attempts are already
+/// bounded by `maxResumes` and the task deadline.
+fn resume_backoff(attempt: i32) -> Duration {
+    let doublings = u32::try_from(attempt.saturating_sub(1).max(0))
+        .unwrap_or(16)
+        .min(16);
+    RESUME_RETRY_FIRST
+        .saturating_mul(1 << doublings)
+        .min(RESUME_RETRY_MAX)
+}
+
 /// How often a supervisor looks for a cancellation request while streaming.
 const CANCEL_POLL: Duration = Duration::from_millis(250);
 
@@ -227,9 +251,22 @@ impl Supervisor {
         };
         // A lost durable instance relaunches from this loop, not inside the
         // stream that noticed the loss, so each resume runs at the same stack
-        // depth however large the resume budget is (§8.7).
+        // depth however large the resume budget is (§8.7). Resumes wait with
+        // backoff (1 s, doubling, capped) so a pod that keeps dying does not
+        // spin; the wait is bounded by `maxResumes` and the deadline.
         while matches!(outcome, Ok(SuperviseOutcome::Resume)) {
-            outcome = self.resume(shutdown).await;
+            let backoff = resume_backoff(self.row.resumes_used + 1);
+            match self.wait_for_resume(backoff, shutdown).await {
+                Ok(Some(ended)) => {
+                    outcome = Ok(ended);
+                    break;
+                }
+                Ok(None) => outcome = self.resume(shutdown).await,
+                Err(err) => {
+                    outcome = Err(err);
+                    break;
+                }
+            }
         }
         match outcome {
             Ok(outcome) => outcome,
@@ -498,6 +535,41 @@ impl Supervisor {
         }
     }
 
+    /// Waits out the resume backoff before a lost durable task relaunches
+    /// (§8.7); `Some` ends supervision. The wait never outlives the task:
+    /// shutdown releases the lease, a cancel settles `canceled`, and a
+    /// passed deadline settles `timed_out` instead of resuming.
+    async fn wait_for_resume(
+        &mut self,
+        wait: Duration,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<SuperviseOutcome>, StepError> {
+        let wake = tokio::time::sleep(wait);
+        tokio::pin!(wake);
+        let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
+        cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    self.release_lease().await;
+                    return Ok(Some(SuperviseOutcome::Shutdown));
+                }
+                _ = &mut wake => return Ok(None),
+                _ = heartbeat.tick() => self.touch_lease().await,
+                _ = cancel_poll.tick() => {
+                    if self.cancel_requested().await? {
+                        return self.end_without_agent(false).await.map(Some);
+                    }
+                    if self.past_deadline() {
+                        return self.end_without_agent(true).await.map(Some);
+                    }
+                }
+            }
+        }
+    }
+
     /// Waits `wait` before the next launch attempt; `Some` ends supervision.
     async fn wait_for_capacity(
         &mut self,
@@ -644,6 +716,8 @@ impl Supervisor {
         // writes.
         let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consecutive malformed items with no good item between (§8.5).
+        let mut malformed = 0_u32;
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => {
@@ -672,6 +746,7 @@ impl Supervisor {
                 item = stream.next() => {
                     match item {
                         Some(Ok(item)) => {
+                            malformed = 0;
                             // The tail arrives on the resubscribe's terminal
                             // event at the latest: a terminal event is the
                             // A2A task's final verdict, so it moves the Daimyo task even
@@ -680,7 +755,12 @@ impl Supervisor {
                                 return Ok(outcome);
                             }
                         }
-                        Some(Err(daimyo_a2a::A2aError::Malformed(err))) => {
+                        Some(Err(err @ daimyo_a2a::A2aError::Malformed(_))) => {
+                            malformed += 1;
+                            if malformed > MALFORMED_BOUND {
+                                warn!(error = %err, consecutive = malformed, "too many malformed agent events in a row; treating the stream as severed");
+                                return self.stream_severed(err).await;
+                            }
                             warn!(error = %err, "skipping malformed agent event");
                         }
                         Some(Err(err)) => {
@@ -2099,10 +2179,27 @@ enum StepError {
 
 #[cfg(test)]
 mod tests {
+    use super::{MALFORMED_BOUND, resume_backoff};
     use daimyo_types::contract::TaskContext;
     use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
     use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
     use daimyo_types::task::{TriggerInfo, TriggerKind};
+    use std::time::Duration;
+
+    #[test]
+    fn the_malformed_bound_allows_isolated_garbage() {
+        assert_eq!(MALFORMED_BOUND, 3);
+    }
+
+    #[test]
+    fn the_resume_backoff_doubles_from_one_second_to_its_cap() {
+        assert_eq!(resume_backoff(0), Duration::from_secs(1));
+        assert_eq!(resume_backoff(1), Duration::from_secs(1));
+        assert_eq!(resume_backoff(2), Duration::from_secs(2));
+        assert_eq!(resume_backoff(3), Duration::from_secs(4));
+        assert_eq!(resume_backoff(7), Duration::from_secs(60));
+        assert_eq!(resume_backoff(i32::MAX), Duration::from_secs(60));
+    }
 
     /// Every `http` grant reaches the agent as `DAIMYO_HTTP_<GRANT>_URL`, the
     /// sidecar's local proxy for it (§13.3).

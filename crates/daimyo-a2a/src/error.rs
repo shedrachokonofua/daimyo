@@ -36,6 +36,12 @@ pub enum A2aError {
     /// An SSE stream ended without the terminal event the contract requires.
     #[error("stream ended before a terminal event")]
     Truncated,
+    /// The stream's transport failed mid-transfer, or the stream ended
+    /// inside an event: the agent may be gone, not merely misbehaving.
+    /// Callers treat this as a severed stream (reattach, then `lost` or
+    /// resume), never as a skippable malformed event.
+    #[error("stream transport failed: {0}")]
+    Transport(String),
     /// An SSE event could not be framed or decoded.
     #[error("malformed event: {0}")]
     Malformed(String),

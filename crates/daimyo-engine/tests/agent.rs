@@ -33,6 +33,10 @@ pub enum Mode {
     Echo,
     /// Emit one malformed SSE payload before valid progress and completion.
     Malformed,
+    /// Emit only malformed SSE payloads, then stall forever.
+    Garbage,
+    /// Emit one event, then end the stream inside the next event.
+    Truncated,
     /// Complete with `{"blocked": {reason, details}}`.
     Blocked,
     /// End the task in state `failed`.
@@ -201,6 +205,12 @@ async fn rpc(headers: HeaderMap, body: String, pinned: Option<Mode>) -> Response
     if mode == Mode::Refuse {
         return failure(request.id.clone(), -32601, "unknown operation explode");
     }
+    if mode == Mode::Garbage {
+        return garbage_sse();
+    }
+    if mode == Mode::Truncated {
+        return truncated_sse(request.id, events(mode, message.input));
+    }
     sse(
         request.id,
         events(mode, message.input),
@@ -221,6 +231,8 @@ fn mode_of(input: &Value) -> Mode {
         Some("grade") => Mode::Grade,
         Some("draft") => Mode::Draft,
         Some("malformed") => Mode::Malformed,
+        Some("garbage") => Mode::Garbage,
+        Some("truncated") => Mode::Truncated,
         _ if input.get("rubric").is_some() => Mode::Grade,
         _ => Mode::Echo,
     }
@@ -279,12 +291,14 @@ fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, Strea
         false,
     );
     let terminal = match mode {
-        Mode::Echo | Mode::Malformed | Mode::Refuse => status_event(
-            &task_id,
-            TaskState::Completed,
-            json!({"result": {"echo": input}}),
-            true,
-        ),
+        Mode::Echo | Mode::Malformed | Mode::Refuse | Mode::Garbage | Mode::Truncated => {
+            status_event(
+                &task_id,
+                TaskState::Completed,
+                json!({"result": {"echo": input}}),
+                true,
+            )
+        }
         Mode::Blocked => status_event(
             &task_id,
             TaskState::Completed,
@@ -421,4 +435,36 @@ fn sse(
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+/// A stream that yields only malformed payloads, then stalls: the shape of
+/// an agent whose every frame is garbage.
+fn garbage_sse() -> Response {
+    let frames =
+        (0..8).map(|_| Ok::<_, Infallible>(Event::default().event("message").data("{not-json")));
+    Sse::new(futures::stream::iter(frames).chain(futures::stream::pending()))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+/// A stream that ends inside its second event: the opening task arrives,
+/// then the body stops mid-frame, as a deleted pod's does.
+fn truncated_sse(
+    id: Value,
+    events: impl futures::Stream<Item = StreamResult> + Send + 'static,
+) -> Response {
+    use axum::body::Body;
+    let body = futures::stream::once(async move {
+        let mut items = Box::pin(events);
+        let opening = items.next().await.expect("opening");
+        let payload = serde_json::to_string(&JsonRpcResponse::success(id, opening))
+            .expect("stream result serializes");
+        Ok::<_, Infallible>(format!(
+            "event: message\ndata: {payload}\n\ndata: {{\"partial\":"
+        ))
+    });
+    axum::response::Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from_stream(body))
+        .expect("response")
 }
