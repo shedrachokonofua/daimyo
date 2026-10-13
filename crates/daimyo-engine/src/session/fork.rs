@@ -187,7 +187,7 @@ impl Sessions {
         // the part of the context the journal does not carry; the immutable
         // snapshot object is shared, never copied.
         if let (Some(key), seq) = (&parent.workspace_ref, parent.snapshot_seq) {
-            sessions::set_workspace(&mut tx, &forked_id, key, seq)
+            sessions::set_workspace(&mut tx, &forked_id, key, seq, parent.workspace_bytes)
                 .await
                 .map_err(unavailable)?;
         }

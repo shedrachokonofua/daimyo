@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions SET workspace_ref = $2, snapshot_seq = $3, workspace_bytes = $4, updated_at = now() WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0f02f0f1cc60f5cde5ed4b0297dbd0d0cb7f7fcf72259c79966222156b6b3c0a"
+}

@@ -4292,6 +4292,15 @@ fn deps_with_capture(
     harness: &Harness,
     backend: Arc<RecordingBackend>,
 ) -> (Arc<EngineDeps>, Arc<RecordingBackend>) {
+    deps_with_metrics(harness, backend, Metrics::new())
+}
+
+/// Deps with `metrics` injected, so a test reads what the engine records.
+fn deps_with_metrics(
+    harness: &Harness,
+    backend: Arc<RecordingBackend>,
+    metrics: Metrics,
+) -> (Arc<EngineDeps>, Arc<RecordingBackend>) {
     let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
     let mut cfg = harness.deps.cfg.clone();
     cfg.replica_id = format!("inputs-{}", ulid::Ulid::generate());
@@ -4302,7 +4311,7 @@ fn deps_with_capture(
             backend: backend.clone(),
             broker: harness.deps.broker.clone(),
             archive: Some(Arc::new(daimyo_archive::TaskArchive::new(stores))),
-            metrics: Metrics::new(),
+            metrics,
             a2a_http: reqwest::Client::new(),
             authz: harness.deps.authz.clone(),
             cfg,
@@ -5462,6 +5471,141 @@ async fn warming_a_cold_session_launches_one_pod_and_writes_no_turn() {
     );
     let last = hot_events.last().expect("the hot event");
     assert_eq!(last.data["state"], json!("hot"), "{last:?}");
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// A cold session resumed by a message records exactly one cold-resume
+/// observation (§15.4): `trigger="message"`, span from the cold→hot
+/// transition to the resumed pod's first agent event, and — here — a warm
+/// pod. It also proves what does not count: the fresh create's first turn
+/// records nothing (it is not cold, it is not resumed), and a hot turn on
+/// the resumed pod records nothing.
+#[tokio::test]
+async fn a_message_driven_cold_resume_records_one_observation_and_hot_turns_none() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let metrics = Metrics::new();
+    let backend = RecordingBackend::new();
+    let (deps, backend) = deps_with_metrics(&harness, backend, metrics.clone());
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
+    // Fresh create, still hot: the first turn is neither a cold resume nor
+    // a warm-up, so the histogram has no sample at all yet.
+    let body = metrics.render();
+    assert!(
+        !body.contains("daimyo_session_cold_resume_seconds_count"),
+        "a fresh create records no cold resume:\n{body}"
+    );
+    // Goes cold through the ordinary supervisor path (idle timer at 1s… but
+    // here: stop the engine and force cold, as the idle path would leave
+    // it) — with a saved workspace of 447 bytes recorded in the row.
+    shutdown.cancel();
+    engine.await.expect("stops");
+    force_cold(&harness, &created.id).await;
+    {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        sqlx::query("UPDATE sessions SET workspace_ref = $2, workspace_bytes = $3 WHERE id = $1")
+            .bind(created.id.to_string())
+            .bind("sessions/marrow/notes/ws/workspace-1.tar.zst")
+            .bind(447_i64)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+    let _ = backend;
+    // A message resumes the cold session: pod relaunches, workspace
+    // restored, turn 2 runs to terminal on the resumed pod.
+    send(&sessions, &harness, &created.id, 2).await;
+    let (engine, shutdown) = start(deps.clone());
+    let turns = until_turn(&harness, &created.id, |turn| {
+        turn.state.is_terminal() && numbered(turn, 2)
+    })
+    .await;
+    assert_eq!(turns.len(), 2);
+    let body = metrics.render();
+    assert!(
+        body.contains(
+            "daimyo_session_cold_resume_seconds_count{org=\"seven30\",trigger=\"message\",workspace=\"lt_10mb\"} 1"
+        ),
+        "one message-triggered cold resume with the saved size's bucket:\n{body}"
+    );
+    assert!(
+        !body.contains("trigger=\"warm\""),
+        "no warm-triggered resume happened:\n{body}"
+    );
+    // A hot turn on the now-warm pod: nothing more is recorded.
+    send(&sessions, &harness, &created.id, 3).await;
+    until_turn(&harness, &created.id, |turn| {
+        turn.state.is_terminal() && numbered(turn, 3)
+    })
+    .await;
+    let body = metrics.render();
+    assert!(
+        body.contains(
+            "daimyo_session_cold_resume_seconds_count{org=\"seven30\",trigger=\"message\",workspace=\"lt_10mb\"} 1"
+        ),
+        "a hot turn records no cold resume:\n{body}"
+    );
+    assert_eq!(
+        body.matches("daimyo_session_cold_resume_seconds_count{")
+            .count(),
+        1,
+        "exactly one cold resume in the whole test:\n{body}"
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// A `:warm` resume records `trigger="warm"` at the moment the pod is
+/// ready (there is no turn whose first event could end the span) (§15.4).
+#[tokio::test]
+async fn a_warm_triggered_cold_resume_records_warm_at_pod_ready() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let metrics = Metrics::new();
+    let backend = RecordingBackend::new();
+    let (deps, backend) = deps_with_metrics(&harness, backend, metrics.clone());
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
+    let body = metrics.render();
+    assert!(
+        !body.contains("daimyo_session_cold_resume_seconds_count"),
+        "a fresh create records no cold resume:\n{body}"
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
+    force_cold(&harness, &created.id).await;
+    let warmed = sessions
+        .warm_session(&principal, &created.id)
+        .await
+        .expect("warmed");
+    assert!(warmed.launched, "a cold warm reports the transition");
+    let _ = backend;
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let body = metrics.render();
+    assert!(
+        body.contains(
+            "daimyo_session_cold_resume_seconds_count{org=\"seven30\",trigger=\"warm\",workspace=\"empty\"} 1"
+        ),
+        "one warm-triggered cold resume at pod-ready:\n{body}"
+    );
+    assert!(
+        !body.contains("trigger=\"message\""),
+        "no message-triggered resume happened:\n{body}"
+    );
     shutdown.cancel();
     engine.await.expect("stops");
 }

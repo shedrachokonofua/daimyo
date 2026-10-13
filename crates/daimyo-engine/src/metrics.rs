@@ -2,8 +2,10 @@
 //!
 //! [`Metrics`] registers every §15.4 instrument on one registry (prefix
 //! `daimyo_`) and renders it for `GET /metrics`. Counters and gauges hold
-//! their label values; `task_duration_seconds` and `outbox_lag_seconds` are
-//! histograms with the default buckets.
+//! their label values; `task_duration_seconds`, `outbox_lag_seconds` and
+//! `memory_search_duration_seconds` are histograms with the default
+//! buckets, and `session_cold_resume_seconds` spans cold resumes with its
+//! own buckets (see [`COLD_RESUME_BUCKETS`]).
 //!
 //! Where each instrument moves:
 //! - `tasks_total`, `task_duration_seconds`, `spend_usd_total`: terminal
@@ -16,6 +18,10 @@
 //!   snapshot the engine asked a sidecar for ([`Metrics::observe_snapshot`]);
 //! - `session_evictions_total{org,result}`: every idle hot session evicted to
 //!   free a hot slot at the org limit ([`Metrics::observe_eviction`]);
+//! - `session_cold_resume_seconds{org,workspace,trigger}`: the supervisor,
+//!   once per cold resume — from the cold→hot transition to the first agent
+//!   event of the resumed pod's first turn, or to the pod being ready when a
+//!   `:warm` with no turn woke the session ([`Metrics::observe_cold_resume`]);
 //! - `outbox_lag_seconds`, `workflow_steps_total{type,state}`: the outbox
 //!   publisher, once per acknowledged row, and `outbox_dead_rows_total` once
 //!   per dead-lettered row ([`daimyo_events::PublishObserver`]);
@@ -29,7 +35,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 25] = [
+const INSTRUMENTS: [(&str, &str, &str); 26] = [
     (
         "daimyo_authz_policy_errors_total",
         "Cedar policy evaluation errors",
@@ -72,6 +78,11 @@ const INSTRUMENTS: [(&str, &str, &str); 25] = [
         "daimyo_session_evictions_total",
         "Idle hot sessions evicted to free a hot slot by org.",
         "counter",
+    ),
+    (
+        "daimyo_session_cold_resume_seconds",
+        "Cold session resume in seconds, by trigger and restored-workspace size bucket.",
+        "histogram",
     ),
     (
         "daimyo_outbox_lag_seconds",
@@ -140,6 +151,32 @@ const INSTRUMENTS: [(&str, &str, &str); 25] = [
         "histogram",
     ),
 ];
+
+/// The buckets of `daimyo_session_cold_resume_seconds` (§15.4): a cold
+/// resume spans the pod launch and workspace restore, well over the default
+/// histogram buckets' 10 s ceiling and well under task durations, so the
+/// 0.5–180 s range gets roughly logarithmic steps.
+const COLD_RESUME_BUCKETS: [f64; 16] = [
+    0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0, 13.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0,
+];
+
+/// The `workspace` label of `daimyo_session_cold_resume_seconds` (§15.4):
+/// a low-cardinality bucket of the restored workspace's saved size. `bytes`
+/// is what the restore already knows — the journal chain's archives, or the
+/// saved snapshot's recorded size — and `0` is an empty workspace, including
+/// a session whose snapshot never landed.
+pub fn workspace_bucket(bytes: u64) -> &'static str {
+    const TEN_MB: u64 = 10 * 1024 * 1024;
+    const HUNDRED_MB: u64 = 100 * 1024 * 1024;
+    const ONE_GB: u64 = 1024 * 1024 * 1024;
+    match bytes {
+        0 => "empty",
+        1..TEN_MB => "lt_10mb",
+        TEN_MB..HUNDRED_MB => "lt_100mb",
+        HUNDRED_MB..ONE_GB => "lt_1gb",
+        ONE_GB.. => "ge_1gb",
+    }
+}
 /// One terminal task's metric labels and values (§15.4).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerminalObservation<'a> {
@@ -169,6 +206,7 @@ pub struct Metrics {
     lease_adoptions_total: IntCounterVec,
     session_snapshots_total: IntCounterVec,
     session_evictions_total: IntCounterVec,
+    session_cold_resume_seconds: HistogramVec,
     workflow_steps_total: IntCounterVec,
     schedule_fires_total: IntCounterVec,
     schedule_slots_skipped_total: IntCounterVec,
@@ -238,6 +276,15 @@ impl Metrics {
                 "Idle hot sessions evicted to free a hot slot by org.",
             ),
             &["org", "result"],
+        )
+        .expect("metric names are valid");
+        let session_cold_resume_seconds = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "daimyo_session_cold_resume_seconds",
+                "Cold session resume in seconds, by trigger and restored-workspace size bucket.",
+            )
+            .buckets(COLD_RESUME_BUCKETS.to_vec()),
+            &["org", "workspace", "trigger"],
         )
         .expect("metric names are valid");
         let workflow_steps_total = IntCounterVec::new(
@@ -416,6 +463,7 @@ impl Metrics {
             task_duration_seconds.clone(),
             outbox_lag_seconds.clone(),
             memory_search_duration_seconds.clone(),
+            session_cold_resume_seconds.clone(),
         ] {
             registry
                 .register(Box::new(collector))
@@ -429,6 +477,7 @@ impl Metrics {
             lease_adoptions_total,
             session_snapshots_total,
             session_evictions_total,
+            session_cold_resume_seconds,
             workflow_steps_total,
             schedule_fires_total,
             schedule_slots_skipped_total,
@@ -521,6 +570,21 @@ impl Metrics {
         self.session_evictions_total
             .with_label_values(&[org, "canceled"])
             .inc();
+    }
+
+    /// Records one cold resume (§15.4): `seconds` from the cold→hot
+    /// transition that woke the session — a queued message or `:warm` — to
+    /// the first agent event of the resumed pod's first turn, or to the pod
+    /// being ready when a `:warm` with no turn woke it. `workspace` is the
+    /// [`workspace_bucket`] of the restored workspace's saved size.
+    ///
+    /// The transition is stamped by the database and the end is the
+    /// supervisor's clock, so clock skew can make a span negative; it is
+    /// clamped to zero, as the outbox lag is.
+    pub fn observe_cold_resume(&self, org: &str, trigger: &str, workspace: &str, seconds: f64) {
+        self.session_cold_resume_seconds
+            .with_label_values(&[org, workspace, trigger])
+            .observe(seconds.max(0.0));
     }
 
     /// Records one workflow step transition.
@@ -719,6 +783,7 @@ mod tests {
         metrics.observe_memory_search("o", 0.01);
         metrics.observe_eviction("o");
         metrics.observe_eviction("o");
+        metrics.observe_cold_resume("o", "message", "lt_10mb", 1.5);
         let body = metrics.render();
         for name in [
             "daimyo_tasks_total",
@@ -742,6 +807,7 @@ mod tests {
             "daimyo_memory_index_total",
             "daimyo_memory_dreams_total",
             "daimyo_memory_search_duration_seconds",
+            "daimyo_session_cold_resume_seconds",
         ] {
             assert!(body.contains(name), "metrics expose {name}");
         }
@@ -780,6 +846,37 @@ mod tests {
         ] {
             assert!(body.contains(sample), "missing {sample} in:\n{body}");
         }
+    }
+
+    #[test]
+    fn cold_resumes_expose_their_samples() {
+        let metrics = Metrics::new();
+        metrics.observe_cold_resume("seven30", "message", "lt_10mb", 3.0);
+        metrics.observe_cold_resume("seven30", "warm", "empty", -1.0);
+        let body = metrics.render();
+        for sample in [
+            "daimyo_session_cold_resume_seconds_count{org=\"seven30\",trigger=\"message\",workspace=\"lt_10mb\"} 1",
+            "daimyo_session_cold_resume_seconds_count{org=\"seven30\",trigger=\"warm\",workspace=\"empty\"} 1",
+            "daimyo_session_cold_resume_seconds_sum{org=\"seven30\",trigger=\"warm\",workspace=\"empty\"} 0",
+        ] {
+            assert!(body.contains(sample), "missing {sample} in:\n{body}");
+        }
+        let warm = metrics
+            .session_cold_resume_seconds
+            .with_label_values(&["seven30", "empty", "warm"]);
+        assert_eq!(warm.get_sample_count(), 1);
+        assert_eq!(warm.get_sample_sum(), 0.0, "skew is clamped to zero");
+    }
+
+    #[test]
+    fn workspace_buckets_cover_the_saved_sizes() {
+        let ten_mb = 10 * 1024 * 1024;
+        assert_eq!(workspace_bucket(0), "empty");
+        assert_eq!(workspace_bucket(1), "lt_10mb");
+        assert_eq!(workspace_bucket(ten_mb - 1), "lt_10mb");
+        assert_eq!(workspace_bucket(ten_mb), "lt_100mb");
+        assert_eq!(workspace_bucket(100 * 1024 * 1024), "lt_1gb");
+        assert_eq!(workspace_bucket(1024 * 1024 * 1024), "ge_1gb");
     }
 
     #[test]

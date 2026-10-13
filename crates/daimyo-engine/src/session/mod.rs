@@ -73,6 +73,13 @@ pub(crate) const PRESIGN_TTL: Duration = Duration::from_secs(10 * 60);
 /// state change, where `null` keeps the idle-timeout reading.
 pub(crate) const EVICTED_REASON: &str = "evicted";
 
+/// What woke a cold session and was stamped into its `warm_trigger`: a
+/// queued message (the `trigger` label `message` of the cold-resume
+/// histogram, §15.4).
+pub(crate) const WARMED_BY_MESSAGE: &str = "message";
+/// What woke a cold session: a `:warm` (`trigger` label `warm`, §15.4).
+pub(crate) const WARMED_BY_WARM: &str = "warm";
+
 /// A request to create a session (§14.1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateSession {
@@ -733,7 +740,7 @@ impl Sessions {
         }
         let launched = row.state == SessionState::Cold;
         if launched {
-            warm(&self.deps, &mut tx, &mut row).await?;
+            warm(&self.deps, &mut tx, &mut row, WARMED_BY_WARM).await?;
         } else if stamped {
             // Opening a thread whose hot session is stamped for eviction
             // is use, as a message is: re-admit it the same way, so the
@@ -893,7 +900,7 @@ async fn queue_turn(
         return Err(closed(&session));
     }
     if row.state == SessionState::Cold {
-        warm(deps, conn, &mut row).await?;
+        warm(deps, conn, &mut row, WARMED_BY_MESSAGE).await?;
     } else if stamped {
         // A message reached this session while it was stamped for
         // eviction and still hot (its pod is up, or its supervisor is
@@ -998,10 +1005,13 @@ async fn queue_turn(
 /// A session stamped for eviction has no pending eviction any more once
 /// it is warmed again: it went cold under its supervisor and this message
 /// (or `:warm`) resumed it, so the stamp is cleared with the transition.
+/// The transition is also stamped for the cold-resume histogram (§15.4):
+/// [`WARMED_BY_MESSAGE`] or [`WARMED_BY_WARM`], whichever woke the session.
 async fn warm(
     deps: &EngineDeps,
     conn: &mut PgConnection,
     row: &mut sessions::SessionRow,
+    trigger: &str,
 ) -> Result<(), Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let session = row.session_id().map_err(row_unreadable)?;
@@ -1013,6 +1023,9 @@ async fn warm(
         return Err(Problem::new(ProblemKind::Conflict)
             .with_detail(format!("session {session} changed state")));
     }
+    sessions::mark_warm(conn, &session, trigger)
+        .await
+        .map_err(unavailable)?;
     sessions::clear_eviction(conn, &session)
         .await
         .map_err(unavailable)?;

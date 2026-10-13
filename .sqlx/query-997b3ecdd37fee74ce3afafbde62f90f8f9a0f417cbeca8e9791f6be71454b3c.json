@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions SET warmed_at = now(), warm_trigger = $2, updated_at = now() WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "997b3ecdd37fee74ce3afafbde62f90f8f9a0f417cbeca8e9791f6be71454b3c"
+}
