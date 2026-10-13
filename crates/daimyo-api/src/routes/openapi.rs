@@ -52,6 +52,7 @@ use crate::state::ApiState;
         crate::routes::sessions::warm_session,
         crate::routes::sessions::fork_session,
         crate::routes::session_files::read_file,
+        crate::routes::session_files::write_file,
         crate::routes::session_files::list_files,
         crate::routes::session_files::get_archive,
         crate::routes::datasets::list_datasets,

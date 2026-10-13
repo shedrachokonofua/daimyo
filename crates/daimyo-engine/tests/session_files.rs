@@ -6,7 +6,8 @@
 //! prefix in the dev bucket, and drives a [`FakeBackend`] plus a live-pod
 //! reader double (the launcher/exec test double for this seam).
 
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -85,6 +86,24 @@ struct LiveDouble {
 
 #[async_trait]
 impl LiveWorkspace for LiveDouble {
+    async fn write_file(
+        &self,
+        _org: &OrgName,
+        _handle: &Value,
+        _session: &str,
+        relative: &str,
+        mut contents: daimyo_engine::session::workspace::ByteStream,
+    ) -> Result<(), Problem> {
+        use futures::StreamExt;
+        self.calls.lock().push(format!("write:{relative}"));
+        let mut bytes = Vec::new();
+        while let Some(chunk) = contents.next().await {
+            bytes.extend_from_slice(&chunk.map_err(Problem::from)?);
+        }
+        self.files.lock().insert(relative.to_owned(), bytes);
+        Ok(())
+    }
+
     async fn read_file(
         &self,
         _org: &OrgName,
@@ -92,21 +111,15 @@ impl LiveWorkspace for LiveDouble {
         _session: &str,
         relative: &str,
     ) -> Result<Vec<u8>, Problem> {
-        self.calls.lock().unwrap().push(format!("read:{relative}"));
-        if *self.fail.lock().unwrap() {
+        self.calls.lock().push(format!("read:{relative}"));
+        if *self.fail.lock() {
             return Err(
                 Problem::new(ProblemKind::Unavailable).with_detail("the pod is unreachable")
             );
         }
-        self.files
-            .lock()
-            .unwrap()
-            .get(relative)
-            .cloned()
-            .ok_or_else(|| {
-                Problem::new(ProblemKind::NotFound)
-                    .with_detail(format!("path {relative} not found"))
-            })
+        self.files.lock().get(relative).cloned().ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound).with_detail(format!("path {relative} not found"))
+        })
     }
 
     async fn archive(
@@ -116,7 +129,7 @@ impl LiveWorkspace for LiveDouble {
         _session: &str,
         _relative: Option<&str>,
     ) -> Result<Vec<u8>, Problem> {
-        if *self.fail.lock().unwrap() {
+        if *self.fail.lock() {
             return Err(Problem::new(ProblemKind::Unavailable));
         }
         Ok(b"live-tar".to_vec())
@@ -130,13 +143,12 @@ impl LiveWorkspace for LiveDouble {
         _relative: Option<&str>,
         _recursive: bool,
     ) -> Result<Vec<WorkspaceEntry>, Problem> {
-        if *self.fail.lock().unwrap() {
+        if *self.fail.lock() {
             return Err(Problem::new(ProblemKind::Unavailable));
         }
         Ok(self
             .files
             .lock()
-            .unwrap()
             .keys()
             .map(|path| WorkspaceEntry {
                 path: path.clone(),
@@ -507,7 +519,6 @@ async fn hot_reads_from_the_live_pod_and_falls_back_to_the_journal() {
         .live
         .files
         .lock()
-        .unwrap()
         .insert("notes.txt".to_owned(), b"live".to_vec());
 
     let file = sessions
@@ -520,7 +531,7 @@ async fn hot_reads_from_the_live_pod_and_falls_back_to_the_journal() {
 
     // The same session, journaled: when the pod read fails it falls back.
     seed_journal(&created.id).await;
-    *harness.live.fail.lock().unwrap() = true;
+    *harness.live.fail.lock() = true;
     let file = sessions
         .read_workspace_file(&owner, &created.id, "keep.txt")
         .await
@@ -531,15 +542,15 @@ async fn hot_reads_from_the_live_pod_and_falls_back_to_the_journal() {
 
     // Cold: the journal only.
     harness.set_state(&created.id, "cold", None).await;
-    *harness.live.fail.lock().unwrap() = false;
-    let calls_before = harness.live.calls.lock().unwrap().len();
+    *harness.live.fail.lock() = false;
+    let calls_before = harness.live.calls.lock().len();
     let file = sessions
         .read_workspace_file(&owner, &created.id, "keep.txt")
         .await
         .expect("cold read");
     assert_eq!(file.source, WorkspaceSource::Journal);
     assert_eq!(
-        harness.live.calls.lock().unwrap().len(),
+        harness.live.calls.lock().len(),
         calls_before,
         "a cold read never touches the pod"
     );
@@ -601,4 +612,145 @@ async fn hot_reads_from_the_live_pod_and_falls_back_to_the_journal() {
 
     // Silence the unused-duration warning path: the harness polls nothing.
     let _ = Duration::from_secs(0);
+}
+
+fn write_body() -> daimyo_engine::session::workspace::ByteStream {
+    Box::pin(futures::stream::iter([
+        Ok(bytes::Bytes::from_static(b"new ")),
+        Ok(bytes::Bytes::from_static(b"bytes")),
+    ]))
+}
+
+#[tokio::test]
+async fn writes_use_the_hot_pod_and_restart_activity() {
+    let harness = Harness::new().await;
+    let sessions = harness.sessions();
+    let owner = harness.principal("shdrch");
+    let created = harness.create().await;
+    harness
+        .set_state(
+            &created.id,
+            "hot",
+            Some(json!({"namespace": "seven30-tasks", "pod": "task-x"})),
+        )
+        .await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET last_activity_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let before = daimyo_store::sessions::get(&mut conn, &created.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_activity_at;
+    sessions
+        .write_workspace_file(&owner, &created.id, "notes/new.txt", write_body())
+        .await
+        .unwrap();
+    let after = daimyo_store::sessions::get(&mut conn, &created.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_activity_at;
+    assert!(after > before, "writes restart the idle timer");
+    let file = sessions
+        .read_workspace_file(&owner, &created.id, "notes/new.txt")
+        .await
+        .unwrap();
+    assert_eq!(file.bytes, b"new bytes");
+    assert_eq!(file.source, WorkspaceSource::Live);
+    for path in ["../secret", "/etc/passwd"] {
+        assert_eq!(
+            sessions
+                .write_workspace_file(&owner, &created.id, path, write_body())
+                .await
+                .unwrap_err()
+                .kind,
+            ProblemKind::InvalidInput
+        );
+    }
+    assert_eq!(
+        sessions
+            .write_workspace_file(
+                &harness.principal("bob"),
+                &created.id,
+                "notes/new.txt",
+                write_body()
+            )
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::PolicyDenied
+    );
+    let calls_before = harness.live.calls.lock().len();
+    harness.set_state(&created.id, "cold", None).await;
+    let cold = sessions
+        .write_workspace_file(&owner, &created.id, "notes/new.txt", write_body())
+        .await
+        .unwrap_err();
+    assert_eq!(cold.status(), 409);
+    assert!(cold.detail.unwrap().contains(":warm"));
+    harness.set_state(&created.id, "closed", None).await;
+    assert_eq!(
+        sessions
+            .write_workspace_file(&owner, &created.id, "notes/new.txt", write_body())
+            .await
+            .unwrap_err()
+            .status(),
+        409
+    );
+    assert_eq!(
+        harness.live.calls.lock().len(),
+        calls_before,
+        "rejected writes never reach the pod"
+    );
+}
+
+#[tokio::test]
+async fn an_upload_that_loses_its_pod_never_reports_success() {
+    let harness = Harness::new().await;
+    let sessions = harness.sessions();
+    let owner = harness.principal("shdrch");
+    let created = harness.create().await;
+    // Mutating the row while consuming the body also proves the admission
+    // transaction has released its row lock before streaming starts.
+    for (state, handle) in [
+        ("cold", None),
+        (
+            "hot",
+            Some(json!({"namespace": "seven30-tasks", "pod": "replacement"})),
+        ),
+    ] {
+        harness
+            .set_state(
+                &created.id,
+                "hot",
+                Some(json!({"namespace": "seven30-tasks", "pod": "original"})),
+            )
+            .await;
+        let url = harness.owner_url.clone();
+        let id = created.id.clone();
+        let body = Box::pin(futures::stream::once(async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            sqlx::query("UPDATE sessions SET state = $2, pod_handle = $3 WHERE id = $1")
+                .bind(id.as_str())
+                .bind(state)
+                .bind(handle)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            Ok(bytes::Bytes::from_static(b"late bytes"))
+        }));
+        let problem = tokio::time::timeout(
+            Duration::from_secs(5),
+            sessions.write_workspace_file(&owner, &created.id, "late.txt", body),
+        )
+        .await
+        .expect("streaming holds no admission lock")
+        .unwrap_err();
+        assert_eq!(problem.status(), 409);
+        assert!(problem.detail.unwrap().contains(":warm"));
+    }
 }

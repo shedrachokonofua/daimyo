@@ -332,6 +332,25 @@ impl SandboxService {
             .map_err(Into::into)
     }
 
+    /// Writes one file into a session pod's `/workspace` (§11a).
+    ///
+    /// The caller has authorized `session::use`; this only resolves the
+    /// pod handle to the pod and runs the sandbox file write against its
+    /// `agent` container. The path is normalized with the sandbox rules,
+    /// and the body streams straight through as it lands.
+    pub async fn write_session_file(
+        &self,
+        handle: &serde_json::Value,
+        session: &str,
+        path: &str,
+        contents: BoxStream<std::result::Result<Bytes, SandboxError>>,
+    ) -> std::result::Result<(), Problem> {
+        let relative = crate::path::normalize(path).map_err(Problem::from)?;
+        crate::session_pod::write_file(&self.kube, handle, session, &relative, contents)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Tars one directory of a session pod's `/workspace` (§11a).
     pub async fn session_archive(
         &self,

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() WHERE id IN ( SELECT id FROM sessions WHERE state = 'hot' AND (lease_expires_at IS NULL OR lease_expires_at < now()) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 ) RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn",
+  "query": "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() WHERE id IN ( SELECT id FROM sessions WHERE state = 'hot' AND retiring_pod_handle IS NULL AND (lease_expires_at IS NULL OR lease_expires_at < now()) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 ) RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn",
   "describe": {
     "columns": [
       {
@@ -362,5 +362,5 @@
       true
     ]
   },
-  "hash": "cc52a2022b977f8c9a1cb578156fc23a3735a5882482eca958e4ad7c63a2f90f"
+  "hash": "c04e900be1622e7ddc734f35e9afc6da942c65a2b3d5943e2e3e9a637c96004a"
 }

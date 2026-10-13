@@ -1,5 +1,6 @@
 //! Session workspace file routes (§11a): read one file, tar a directory,
-//! list a directory — read-only, authorized as `session::read`.
+//! list a directory, and write one file — the reads authorized as
+//! `session::read`, the write as `session::use`.
 //!
 //! The handlers are thin: the engine's [`Sessions`] workspace methods
 //! authorize and pick the source (live pod or journal), and these handlers
@@ -7,18 +8,21 @@
 //! is `live` or `journal`; a journal answer also carries
 //! `X-Daimyo-Workspace-Synced-At`, the journal manifest's last committed
 //! time (the workspace syncs at least every 5 s, §8.7).
-
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use daimyo_engine::session::workspace::{
     WorkspaceEntry, WorkspaceEntryKind, WorkspaceListing, WorkspaceSource,
 };
+use daimyo_sandbox::SandboxError;
 use daimyo_types::ids::SessionId;
+use futures::TryStreamExt;
+use serde_json::json;
 
-use crate::extract::{Path, Query};
+use crate::extract::{Json, Path, Query};
 use crate::state::ApiState;
 
 /// Path parameters of the single-file route; the remainder after `/files/`
@@ -127,6 +131,58 @@ pub async fn read_file(
         }
         Err(problem) => crate::problem_response(problem),
     }
+}
+
+/// `PUT /v1/sessions/{id}/files/{path}` — streams the request body into one
+/// file of a hot session's live pod workspace.
+///
+/// Authorized as `session::use` (the same as sending a message), never the
+/// journal: the write lands in the pod and the next sync persists it. A
+/// cold session answers a conflict naming `:warm`; a closed one the same
+/// conflict as a message. The body streams straight through as it lands,
+/// capped by the shared file-body limit (`crate::routes::file_body_limit`,
+/// §17's one-object cap, the same limit as the sandbox write).
+#[utoipa::path(
+    put,
+    path = "/v1/sessions/{id}/files/{path}",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id"), ("path" = String, Path, description = "Workspace-relative file path")),
+    responses(
+        (status = 200, description = "The file was written.", body = crate::dto::JsonDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The session is cold or closed.", body = crate::dto::ProblemDoc),
+        (status = 413, description = "The body is too large.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid input.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn write_file(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<SessionFilePath>,
+    body: Body,
+) -> Response {
+    let Some(id) = parse_session(&path.id) else {
+        return crate::problem_response(crate::state::not_found("session", &path.id));
+    };
+    match state
+        .sessions()
+        .write_workspace_file(&principal, &id, &path.path, request_stream(body))
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({}))).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// The request body as the workspace write's byte-stream shape.
+fn request_stream(body: Body) -> daimyo_sandbox::BoxStream<Result<bytes::Bytes, SandboxError>> {
+    let stream = body
+        .into_data_stream()
+        .map_err(|err| SandboxError::Exec(format!("request body failed: {err}")));
+    Box::pin(stream)
 }
 
 /// `GET /v1/sessions/{id}/files?path=&recursive=` — a directory listing.
@@ -315,5 +371,18 @@ impl daimyo_engine::session::workspace::LiveWorkspace for SessionPodReader {
                 target: entry.target,
             })
             .collect())
+    }
+
+    async fn write_file(
+        &self,
+        _org: &daimyo_types::ids::OrgName,
+        handle: &serde_json::Value,
+        session: &str,
+        relative: &str,
+        contents: daimyo_engine::session::workspace::ByteStream,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        self.service
+            .write_session_file(handle, session, relative, contents)
+            .await
     }
 }

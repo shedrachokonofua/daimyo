@@ -1939,7 +1939,18 @@ async fn until_turn_within(
     limit: Duration,
     pred: impl Fn(&daimyo_store::tasks::TaskRow) -> bool,
 ) -> Vec<daimyo_store::tasks::TaskRow> {
+    until_turn_stage(harness, id, limit, "turn predicate", pred).await
+}
+
+async fn until_turn_stage(
+    harness: &Harness,
+    id: &SessionId,
+    limit: Duration,
+    stage: &str,
+    pred: impl Fn(&daimyo_store::tasks::TaskRow) -> bool,
+) -> Vec<daimyo_store::tasks::TaskRow> {
     let deadline = tokio::time::Instant::now() + limit;
+    let mut last_turns = Vec::new();
     while tokio::time::Instant::now() < deadline {
         let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
         let turns = daimyo_store::sessions::turns(&mut conn, id).await.unwrap();
@@ -1947,9 +1958,33 @@ async fn until_turn_within(
         if turns.iter().any(&pred) {
             return turns;
         }
+        last_turns = turns;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("no turn matched")
+    let row = harness.row(id).await;
+    let turns: Vec<_> = last_turns
+        .iter()
+        .map(|turn| {
+            (
+                &turn.id,
+                turn.input.get("n"),
+                &turn.state,
+                &turn.failure_reason,
+                &turn.failure_message,
+                &turn.a2a_task_id,
+            )
+        })
+        .collect();
+    panic!(
+        "no turn matched at {stage} for {id}; turns (id, n, state, failure, message, a2a): {turns:?}; session: state={:?}, pod={:?}, lease_owner={:?}, lease_expires_at={:?}, grants_expires_at={:?}, snapshot_seq={}, last_activity_at={:?}",
+        row.state,
+        row.pod_handle,
+        row.lease_owner,
+        row.lease_expires_at,
+        row.grants_expires_at,
+        row.snapshot_seq,
+        row.last_activity_at,
+    )
 }
 
 /// Waits up to 10 s until `pred` holds for the session row.
@@ -2161,7 +2196,13 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
     conn.close().await.unwrap();
 
     let (engine, shutdown) = start(deps.clone());
-    harness.until(&created.id, SessionState::Cold).await;
+    // Cold is committed before pod/grant cleanup. This is a completed cold
+    // resume, not crash recovery: wait for cleanup to release its lease before
+    // stopping the engine, or shutdown can leave retirement awaiting expiry.
+    until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
 
@@ -2925,18 +2966,46 @@ async fn a_second_engine_supervises_a_session_whose_supervisor_failed() {
         .expect("created");
     send(&sessions, &harness, &created.id, 2).await;
     let (engine_a, shutdown_a) = start(first);
-    until_turn(&harness, &created.id, |turn| {
-        numbered(turn, 1) && turn.state == TaskState::Starting
+    until_turn_stage(
+        &harness,
+        &created.id,
+        Duration::from_secs(10),
+        "replica A starts turn 1",
+        |turn| numbered(turn, 1) && turn.state == TaskState::Starting,
+    )
+    .await;
+    // A may win every expired retry lease while B polls: claiming has no
+    // fairness guarantee. Observe A's failure backoff, then stop it without
+    // allowing a final reclaim to replace that backoff with a full lease.
+    let deferred = until_row(&harness, &created.id, |row| {
+        row.lease_expires_at
+            .is_some_and(|expires| expires < chrono::Utc::now() + chrono::Duration::seconds(15))
     })
     .await;
-    let (engine_b, shutdown_b) = start(second);
-    let turns = until_turn(&harness, &created.id, |turn| {
-        numbered(turn, 2) && turn.state.is_terminal()
-    })
-    .await;
+    freeze_lease(&harness, &created.id).await;
     shutdown_a.cancel();
-    shutdown_b.cancel();
     engine_a.await.expect("stops");
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    // Preserve the actual failure defer: B must respect its natural expiry.
+    daimyo_store::sessions::set_lease(
+        &mut conn,
+        &created.id,
+        deferred.lease_owner.as_deref().expect("failed owner"),
+        deferred.lease_expires_at.expect("failure backoff"),
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let (engine_b, shutdown_b) = start(second);
+    let turns = until_turn_stage(
+        &harness,
+        &created.id,
+        Duration::from_secs(10),
+        "replica B completes turn 2",
+        |turn| numbered(turn, 2) && turn.state.is_terminal(),
+    )
+    .await;
+    shutdown_b.cancel();
     engine_b.await.expect("stops");
     let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
     let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
@@ -3319,31 +3388,357 @@ async fn a_relaunch_after_the_pod_failed_mints_once_and_revokes_the_old_set() {
     assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-2"]);
 }
 
+/// Live workspace for cooling races, keyed by pod handle as well as path so
+/// reading uploaded bytes proves the original pod, not a relaunch, kept them.
+#[derive(Default)]
+struct CoolingWorkspace {
+    files: parking_lot::Mutex<std::collections::BTreeMap<(String, String), Vec<u8>>>,
+}
+
+#[async_trait]
+impl daimyo_engine::session::workspace::LiveWorkspace for CoolingWorkspace {
+    async fn write_file(
+        &self,
+        _org: &OrgName,
+        handle: &Value,
+        _session: &str,
+        relative: &str,
+        mut contents: daimyo_engine::session::workspace::ByteStream,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        use futures::StreamExt;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = contents.next().await {
+            bytes.extend_from_slice(&chunk.map_err(daimyo_types::problem::Problem::from)?);
+        }
+        self.files
+            .lock()
+            .insert((handle.to_string(), relative.to_owned()), bytes);
+        Ok(())
+    }
+
+    async fn read_file(
+        &self,
+        _org: &OrgName,
+        handle: &Value,
+        _session: &str,
+        relative: &str,
+    ) -> Result<Vec<u8>, daimyo_types::problem::Problem> {
+        self.files
+            .lock()
+            .get(&(handle.to_string(), relative.to_owned()))
+            .cloned()
+            .ok_or_else(|| daimyo_types::problem::Problem::new(ProblemKind::NotFound))
+    }
+
+    async fn archive(
+        &self,
+        _org: &OrgName,
+        _handle: &Value,
+        _session: &str,
+        _relative: Option<&str>,
+    ) -> Result<Vec<u8>, daimyo_types::problem::Problem> {
+        panic!("archive is not exercised by cooling race tests")
+    }
+
+    async fn list(
+        &self,
+        _org: &OrgName,
+        _handle: &Value,
+        _session: &str,
+        _relative: Option<&str>,
+        _recursive: bool,
+    ) -> Result<
+        Vec<daimyo_engine::session::workspace::WorkspaceEntry>,
+        daimyo_types::problem::Problem,
+    > {
+        panic!("listing is not exercised by cooling race tests")
+    }
+}
+
+async fn activity_during_decided_cooling_keeps_the_pod(window: Window) {
+    let harness = Harness::new(Duration::from_secs(86_400), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let racing = Arc::new(SendDuring {
+        inner: backend.clone(),
+        deps: std::sync::OnceLock::new(),
+        window,
+        pending_turn: parking_lot::Mutex::new(None),
+        live: Arc::new(CoolingWorkspace::default()),
+    });
+    let deps = deps_with(&harness, racing.clone(), true).await;
+    assert!(racing.deps.set(deps.clone()).is_ok());
+    let sessions = Sessions::new(deps.clone()).with_live_workspace(racing.live.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let original = harness
+        .row(&created.id)
+        .await
+        .pod_handle
+        .expect("original pod");
+    freeze_lease(&harness, &created.id).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    stamp_for_eviction(&harness, &created.id).await;
+    let decision = harness.row(&created.id).await.last_activity_at;
+    *racing.pending_turn.lock() = Some((harness.principal(), created.id.clone()));
+    unfreeze_lease(&harness, &created.id).await;
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| {
+        row.snapshot_seq > 0 && row.last_activity_at > decision
+    })
+    .await;
+    // Allow several supervisor polls to expose accidental cold/relaunch.
+    tokio::time::sleep(deps.cfg.poll_interval * 20).await;
+    let row = harness.row(&created.id).await;
+    assert_eq!(row.state, SessionState::Hot);
+    assert_eq!(row.pod_handle.as_ref(), Some(&original));
+    assert!(row.evict_requested_at.is_none());
+    assert!(backend.locate(&Handle(original)).await.unwrap().is_some());
+    assert_eq!(harness.keys.created(), 1);
+    assert!(harness.keys.deleted().is_empty());
+    assert!(
+        session_events(&harness, &created.id)
+            .await
+            .iter()
+            .all(|event| event.data["state"] != "cold")
+    );
+    if matches!(window, Window::SnapshotPut) {
+        let file = sessions
+            .read_workspace_file(&harness.principal(), &created.id, "kept.txt")
+            .await
+            .unwrap();
+        assert_eq!(file.bytes, b"written after cooling was decided");
+    }
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn a_put_during_decided_cooling_keeps_the_pod_and_file() {
+    activity_during_decided_cooling_keeps_the_pod(Window::SnapshotPut).await;
+}
+
+#[tokio::test]
+async fn warming_during_decided_cooling_keeps_the_pod() {
+    activity_during_decided_cooling_keeps_the_pod(Window::SnapshotWarm).await;
+}
+
+async fn interrupted_cooling_cleanup_is_recovered(warm: bool) {
+    let harness = Harness::new(Duration::from_secs(86_400), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let racing = Arc::new(SendDuring {
+        inner: backend.clone(),
+        deps: std::sync::OnceLock::new(),
+        window: Window::FinishCrash,
+        pending_turn: parking_lot::Mutex::new(None),
+        live: Arc::new(CoolingWorkspace::default()),
+    });
+    let deps = deps_with(&harness, racing.clone(), true).await;
+    assert!(racing.deps.set(deps.clone()).is_ok());
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(deps.clone());
+    let original = until_row(&harness, &created.id, |row| row.pod_handle.is_some())
+        .await
+        .pod_handle
+        .unwrap();
+    *racing.pending_turn.lock() = Some((harness.principal(), created.id.clone()));
+    stamp_for_eviction(&harness, &created.id).await;
+    eventually("old pod cleanup has started", || {
+        racing.pending_turn.lock().is_none()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("aborted cleanup stops");
+    let row = harness.row(&created.id).await;
+    assert_eq!(row.state, SessionState::Cold);
+    assert!(row.pod_handle.is_none());
+    assert!(
+        backend
+            .locate(&Handle(original.clone()))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(harness.keys.deleted().is_empty());
+    if warm {
+        sessions
+            .warm_session(&harness.principal(), &created.id)
+            .await
+            .unwrap();
+    }
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    assert_eq!(
+        daimyo_store::sessions::retiring_pod(&mut conn, &created.id)
+            .await
+            .unwrap(),
+        Some(original.clone())
+    );
+    // A warmed row with unfinished retirement is not ordinary launch work,
+    // even when its prior supervisor's lease has expired.
+    sqlx::query("UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let claimed = daimyo_store::sessions::claim_hot(
+        &mut conn,
+        "must-not-launch",
+        chrono::Utc::now() + chrono::Duration::seconds(30),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(claimed.is_empty());
+    conn.close().await.unwrap();
+    let (engine, shutdown) = start(deps);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        let retiring = daimyo_store::sessions::retiring_pod(&mut conn, &created.id)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        if retiring.is_none() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "retiring cleanup was not recovered"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if warm {
+        let resumed = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+        assert_eq!(resumed.state, SessionState::Hot);
+        assert_ne!(resumed.pod_handle.as_ref(), Some(&original));
+        assert_eq!(harness.keys.created(), 2);
+        assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-2"]);
+    } else {
+        let row = until_row(&harness, &created.id, |row| row.lease_owner.is_none()).await;
+        assert_eq!(row.state, SessionState::Cold);
+        assert!(backend.locate(&Handle(original)).await.unwrap().is_none());
+        assert_eq!(harness.keys.created(), 1);
+        assert!(open_model_keys(&harness, &created.id).await.is_empty());
+    }
+    assert_eq!(harness.keys.deleted(), vec!["key-1"]);
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn interrupted_cold_cleanup_is_recovered_after_lease_expiry() {
+    interrupted_cooling_cleanup_is_recovered(false).await;
+}
+
+#[tokio::test]
+async fn interrupted_warmed_cleanup_finishes_before_replacement_launch() {
+    interrupted_cooling_cleanup_is_recovered(true).await;
+}
+
+#[tokio::test]
+async fn warming_during_cleanup_waits_for_the_old_pod_and_grants() {
+    let harness = Harness::new(Duration::from_secs(86_400), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let racing = Arc::new(SendDuring {
+        inner: backend.clone(),
+        deps: std::sync::OnceLock::new(),
+        window: Window::FinishWarm,
+        pending_turn: parking_lot::Mutex::new(None),
+        live: Arc::new(CoolingWorkspace::default()),
+    });
+    let deps = deps_with(&harness, racing.clone(), true).await;
+    assert!(racing.deps.set(deps.clone()).is_ok());
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(deps.clone());
+    let original = until_row(&harness, &created.id, |row| row.pod_handle.is_some())
+        .await
+        .pod_handle
+        .unwrap();
+    *racing.pending_turn.lock() = Some((harness.principal(), created.id.clone()));
+    stamp_for_eviction(&harness, &created.id).await;
+    let warmed = until_row(&harness, &created.id, |row| {
+        row.pod_handle
+            .as_ref()
+            .is_some_and(|handle| handle != &original)
+    })
+    .await;
+    assert_eq!(warmed.state, SessionState::Hot);
+    assert_eq!(harness.keys.created(), 2);
+    assert_eq!(harness.keys.deleted(), vec!["key-1"]);
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
 /// Where a [`SendDuring`] backend has the engine's own `send` queue a turn.
 #[derive(Clone, Copy)]
 enum Window {
     /// The workspace snapshot an idle session takes before it goes cold.
     Snapshot,
+    /// A file PUT or warm invalidates cooling without queueing a turn.
+    SnapshotPut,
+    SnapshotWarm,
     /// The pod `finish`: a lost pod's, or an idle session's teardown.
     Finish,
+    FinishWarm,
+    /// Blocks its first teardown until the supervisor is aborted.
+    FinishCrash,
 }
 
-/// A [`FakeBackend`] whose first [`Window`] has the engine's own `send` queue a
-/// turn. Both windows fall in a supervisor's going cold, before the session is
-/// cold, the window a send can race.
+/// A fake backend injecting activity during snapshot or after cold commits
+/// during cleanup, when a send/warm can admit hot but must not relaunch yet.
 struct SendDuring {
     inner: Arc<FakeBackend>,
     deps: std::sync::OnceLock<Arc<EngineDeps>>,
     window: Window,
-    pending_turn: std::sync::Mutex<Option<(Principal, SessionId)>>,
+    pending_turn: parking_lot::Mutex<Option<(Principal, SessionId)>>,
+    live: Arc<CoolingWorkspace>,
 }
 
 impl SendDuring {
     /// Queues the pending turn, once.
     async fn send_pending(&self) {
-        let pending = self.pending_turn.lock().expect("lock").take();
+        let pending = self.pending_turn.lock().take();
         if let Some((principal, id)) = pending {
             let deps = self.deps.get().expect("the deps are set").clone();
+            if matches!(self.window, Window::SnapshotPut) {
+                let sessions = Sessions::new(deps).with_live_workspace(self.live.clone());
+                sessions
+                    .write_workspace_file(
+                        &principal,
+                        &id,
+                        "kept.txt",
+                        Box::pin(futures::stream::once(async {
+                            Ok(bytes::Bytes::from_static(
+                                b"written after cooling was decided",
+                            ))
+                        })),
+                    )
+                    .await
+                    .expect("PUT during snapshot succeeds");
+                return;
+            }
+            if matches!(self.window, Window::SnapshotWarm | Window::FinishWarm) {
+                Sessions::new(deps)
+                    .warm_session(&principal, &id)
+                    .await
+                    .expect("warm during cooling succeeds");
+                return;
+            }
             Sessions::new(deps)
                 .send(
                     &principal,
@@ -3378,10 +3773,74 @@ impl Backend for SendDuring {
         self.inner.read_grants(handle).await
     }
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
-        if matches!(self.window, Window::Finish) {
-            self.send_pending().await;
+        if matches!(self.window, Window::FinishCrash) {
+            let block = self.pending_turn.lock().take().is_some();
+            if block {
+                std::future::pending::<()>().await;
+            }
         }
-        self.inner.finish(handle).await
+        if matches!(self.window, Window::Finish | Window::FinishWarm) {
+            let pending = self.pending_turn.lock().clone();
+            if let Some((principal, id)) = pending {
+                let deps = self.deps.get().expect("deps");
+                let mut tx = deps.store.engine_tx().await.unwrap();
+                let row = daimyo_store::sessions::get(&mut tx, &id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let live = self.inner.locate(handle).await.unwrap().is_some();
+                // Lost pods may be cleaned before cold is decided; live
+                // pods must be detached and cold before cleanup starts.
+                if live {
+                    assert_eq!(row.state, SessionState::Cold);
+                    assert!(row.pod_handle.is_none());
+                }
+                assert_eq!(
+                    row.lease_owner.as_deref(),
+                    Some(deps.cfg.replica_id.as_str())
+                );
+                tx.commit().await.unwrap();
+                self.send_pending().await;
+                if live {
+                    let sessions =
+                        Sessions::new(deps.clone()).with_live_workspace(self.live.clone());
+                    let write = sessions
+                        .write_workspace_file(
+                            &principal,
+                            &id,
+                            "dying.txt",
+                            Box::pin(futures::stream::once(async {
+                                Ok(bytes::Bytes::from_static(b"not accepted"))
+                            })),
+                        )
+                        .await;
+                    assert!(write.is_err(), "warming cannot expose the dying pod to PUT");
+                }
+                let mut tx = deps.store.engine_tx().await.unwrap();
+                let claimed = daimyo_store::sessions::claim_hot(
+                    &mut tx,
+                    "cleanup-racer",
+                    chrono::Utc::now() + chrono::Duration::seconds(30),
+                    10,
+                )
+                .await
+                .unwrap();
+                assert!(
+                    claimed.iter().all(|row| row.id != id.as_str()),
+                    "cleanup lease blocks relaunch"
+                );
+                tx.commit().await.unwrap();
+                assert_eq!(self.inner.locate(handle).await.unwrap().is_some(), live);
+            }
+        }
+        let result = self.inner.finish(handle).await;
+        if result.is_ok() {
+            assert!(
+                self.inner.locate(handle).await.unwrap().is_none(),
+                "old pod is gone before cleanup releases its lease"
+            );
+        }
+        result
     }
     async fn exec_in_sidecar(
         &self,
@@ -3389,8 +3848,10 @@ impl Backend for SendDuring {
         argv: &[String],
         timeout: Duration,
     ) -> Result<std::process::Output, LaunchError> {
-        if matches!(self.window, Window::Snapshot)
-            && argv.first().is_some_and(|arg| arg == "snapshot")
+        if matches!(
+            self.window,
+            Window::Snapshot | Window::SnapshotPut | Window::SnapshotWarm
+        ) && argv.first().is_some_and(|arg| arg == "snapshot")
         {
             self.send_pending().await;
         }
@@ -3416,7 +3877,8 @@ async fn a_turn_sent_while_a_lost_pod_is_given_up_runs_on_the_relaunch() {
         inner: backend.clone(),
         deps: std::sync::OnceLock::new(),
         window: Window::Finish,
-        pending_turn: std::sync::Mutex::new(None),
+        pending_turn: parking_lot::Mutex::new(None),
+        live: Arc::new(CoolingWorkspace::default()),
     });
     let deps = deps_with(&harness, racing.clone(), false).await;
     assert!(racing.deps.set(deps.clone()).is_ok());
@@ -3442,7 +3904,7 @@ async fn a_turn_sent_while_a_lost_pod_is_given_up_runs_on_the_relaunch() {
         .await
         .unwrap();
     conn.close().await.unwrap();
-    *racing.pending_turn.lock().expect("lock") = Some((harness.principal(), created.id.clone()));
+    *racing.pending_turn.lock() = Some((harness.principal(), created.id.clone()));
     let (engine, shutdown) = start(deps.clone());
     let turns = until_turn(&harness, &created.id, |turn| {
         numbered(turn, 2) && turn.state.is_terminal()
@@ -3477,7 +3939,8 @@ async fn a_turn_sent_while_an_idle_session_is_snapshotted_runs_on_its_pod() {
         inner: backend.clone(),
         deps: std::sync::OnceLock::new(),
         window: Window::Snapshot,
-        pending_turn: std::sync::Mutex::new(None),
+        pending_turn: parking_lot::Mutex::new(None),
+        live: Arc::new(CoolingWorkspace::default()),
     });
     let deps = deps_with(&harness, racing.clone(), true).await;
     assert!(racing.deps.set(deps.clone()).is_ok());
@@ -3486,7 +3949,7 @@ async fn a_turn_sent_while_an_idle_session_is_snapshotted_runs_on_its_pod() {
         .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
         .await
         .expect("created");
-    *racing.pending_turn.lock().expect("lock") = Some((harness.principal(), created.id.clone()));
+    *racing.pending_turn.lock() = Some((harness.principal(), created.id.clone()));
     let (engine, shutdown) = start(deps.clone());
     let turns = until_turn(&harness, &created.id, |turn| {
         numbered(turn, 2) && turn.state.is_terminal()
@@ -3502,9 +3965,9 @@ async fn a_turn_sent_while_an_idle_session_is_snapshotted_runs_on_its_pod() {
     assert_eq!(harness.keys.deleted(), vec!["key-1"]);
 }
 
-/// A turn sent while an idle session's pod is finished is not stranded
-/// either: the session stays hot and the turn runs on a relaunched pod, which
-/// mints one set and revokes the finished pod's.
+/// A turn sent after cold commits but while the old pod is being finished
+/// warms the row without making it claimable until cleanup releases its
+/// lease; only then may the replacement pod serve the turn.
 #[tokio::test]
 async fn a_turn_sent_while_an_idle_session_is_torn_down_runs_on_a_relaunch() {
     let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
@@ -3513,7 +3976,8 @@ async fn a_turn_sent_while_an_idle_session_is_torn_down_runs_on_a_relaunch() {
         inner: backend.clone(),
         deps: std::sync::OnceLock::new(),
         window: Window::Finish,
-        pending_turn: std::sync::Mutex::new(None),
+        pending_turn: parking_lot::Mutex::new(None),
+        live: Arc::new(CoolingWorkspace::default()),
     });
     let deps = deps_with(&harness, racing.clone(), true).await;
     assert!(racing.deps.set(deps.clone()).is_ok());
@@ -3522,7 +3986,7 @@ async fn a_turn_sent_while_an_idle_session_is_torn_down_runs_on_a_relaunch() {
         .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
         .await
         .expect("created");
-    *racing.pending_turn.lock().expect("lock") = Some((harness.principal(), created.id.clone()));
+    *racing.pending_turn.lock() = Some((harness.principal(), created.id.clone()));
     let (engine, shutdown) = start(deps.clone());
     let turns = until_turn(&harness, &created.id, |turn| {
         numbered(turn, 2) && turn.state.is_terminal()
@@ -5662,7 +6126,12 @@ async fn a_warmed_session_goes_cold_after_its_idle_ttl_and_a_message_reuses_the_
         .await
         .expect("created");
     let (engine, shutdown) = start(harness.deps.clone());
-    harness.until(&created.id, SessionState::Cold).await;
+    // Cold precedes teardown; this test restarts after completed cleanup,
+    // rather than interrupting it and waiting for crash-recovery lease expiry.
+    until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
     let cold_at = harness.row(&created.id).await.last_activity_at;

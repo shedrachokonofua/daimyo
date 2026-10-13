@@ -87,7 +87,10 @@ fn authenticated_routes(session_ping: std::time::Duration) -> Routes {
         .route("/v1/sessions/{id}/files", get(session_files::list_files))
         .route(
             "/v1/sessions/{id}/files/{*path}",
-            get(session_files::read_file),
+            get(session_files::read_file).merge(file_body_limit(
+                axum::routing::put(session_files::write_file),
+                FILE_BODY_LIMIT,
+            )),
         )
         .route("/v1/sessions/{id}/archive", get(session_files::get_archive))
         .route(
@@ -240,7 +243,10 @@ fn authenticated_routes(session_ping: std::time::Duration) -> Routes {
         .route("/v1/sandboxes/{id}/exec", post(sandboxes::exec_sandbox))
         .route(
             "/v1/sandboxes/{id}/files/{*path}",
-            get(sandboxes::read_file).put(sandboxes::write_file),
+            get(sandboxes::read_file).merge(file_body_limit(
+                axum::routing::put(sandboxes::write_file),
+                FILE_BODY_LIMIT,
+            )),
         )
         .route(
             "/v1/sandboxes/{id}/archive",
@@ -260,6 +266,41 @@ fn authenticated_routes(session_ping: std::time::Duration) -> Routes {
 /// decoded (§17), which base64 encodes to about 13.4 MiB, plus the JSON-RPC
 /// envelope; the axum default of 2 MiB and rmcp's 4 MiB would refuse it.
 pub(crate) const MCP_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+/// The largest body a streaming file write accepts (§17's one-object
+/// cap): the session file write and the sandbox file write share it. The
+/// whole body is never buffered; the limit binds while bytes stream.
+pub(crate) const FILE_BODY_LIMIT: usize = 1024 * 1024 * 1024;
+
+/// The cap above as a route layer. `RequestBodyLimitLayer` (not
+/// `DefaultBodyLimit`) because the write routes consume the body with
+/// the streaming `Body` extractor, which `DefaultBodyLimit` cannot bind.
+pub(crate) fn file_body_limit<S>(route: MethodRouter<S>, limit: usize) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    route
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(limit))
+        .layer(axum::middleware::map_response(file_body_problem))
+}
+
+async fn file_body_problem(response: axum::response::Response) -> axum::response::Response {
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+    if response.status() != StatusCode::PAYLOAD_TOO_LARGE {
+        return response;
+    }
+    let mut problem = Problem::new(ProblemKind::InvalidInput)
+        .with_detail("file request body exceeds the size limit")
+        .to_json();
+    problem["status"] = serde_json::json!(413);
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        [(header::CONTENT_TYPE, "application/problem+json")],
+        axum::Json(problem),
+    )
+        .into_response()
+}
 
 /// MCP serves its own bearer check (no org in its path) so Open WebUI's
 /// OAuth modes work: unauthenticated calls get the RFC 9728 challenge.
@@ -573,5 +614,71 @@ mod tests {
             unauthorized.is_empty(),
             "bearer-protected operations without a documented 401 or 403: {unauthorized:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn file_upload_limit_refuses_large_bodies_and_streams_small_ones() {
+        use futures::StreamExt;
+        async fn consume(body: Body) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            let mut stream = body.into_data_stream();
+            let mut written = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(chunk) => written.extend_from_slice(&chunk),
+                    Err(_) => {
+                        return crate::problem_response(Problem::new(ProblemKind::Unavailable));
+                    }
+                }
+            }
+            (StatusCode::OK, written).into_response()
+        }
+        let app = Router::new().route(
+            "/files/{*path}",
+            file_body_limit(axum::routing::put(consume), 4),
+        );
+        let small = app
+            .clone()
+            .oneshot(
+                Request::put("/files/a.txt")
+                    .body(Body::from("abcd"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(small.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(small.into_body(), 16).await.unwrap(),
+            "abcd"
+        );
+        let large = app
+            .clone()
+            .oneshot(
+                Request::put("/files/a.txt")
+                    .header(header::CONTENT_LENGTH, "5")
+                    .body(Body::from("abcde"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            large.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        let problem: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(large.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(problem["status"], 413);
+        assert!(problem["detail"].as_str().unwrap().contains("size limit"));
+        let chunked = Body::from_stream(futures::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"abcd")),
+            Ok(bytes::Bytes::from_static(b"e")),
+        ]));
+        let large = app
+            .oneshot(Request::put("/files/a.txt").body(chunked).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(large.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

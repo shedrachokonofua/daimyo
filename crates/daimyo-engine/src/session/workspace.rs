@@ -1,6 +1,6 @@
-//! Read-only access to a session's `/workspace` (§11a, §8.7).
+//! Access to a session's `/workspace` (§11a, §8.7).
 //!
-//! A hot session is read from its live pod through the same `pods/exec`
+//! A hot session is served from its live pod through the same `pods/exec`
 //! mechanism sandboxes use (§10.1); a cold or closed session is read from
 //! its journal in the org bucket — the manifest and state chain the
 //! sidecar's `restore-journal` replays (§8.7) — without starting a pod.
@@ -8,7 +8,8 @@
 //! tar/delta parsing is shared, not duplicated. A hot session whose pod
 //! read fails (other than a definitive missing/wrong-kind answer, which
 //! the live workspace is authoritative for) falls back to the journal.
-
+//! Writes are live-pod only (§11a.5): the next journal sync after the pod
+//! write persists them.
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -19,6 +20,12 @@ use daimyo_types::session::SessionState;
 use serde::{Deserialize, Serialize};
 
 use crate::session::Sessions;
+
+/// A stream of request-body bytes for a workspace write — the shape the
+/// sandbox file write streams (§10.1); the engine streams it straight
+/// through to the pod.
+pub type ByteStream =
+    daimyo_sandbox::BoxStream<std::result::Result<bytes::Bytes, daimyo_sandbox::SandboxError>>;
 
 /// Where a workspace read was served from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,9 +146,113 @@ pub trait LiveWorkspace: Send + Sync {
         relative: Option<&str>,
         recursive: bool,
     ) -> Result<Vec<WorkspaceEntry>, Problem>;
+    /// Writes one file into the pod's `/workspace`, streaming the body
+    /// through; missing parent directories are created, as the sandbox
+    /// write does (§10.1).
+    async fn write_file(
+        &self,
+        org: &OrgName,
+        handle: &serde_json::Value,
+        session: &str,
+        relative: &str,
+        contents: ByteStream,
+    ) -> Result<(), Problem>;
 }
 
 impl Sessions {
+    /// Writes one file of a hot session's workspace (§11a.5).
+    ///
+    /// Authorized as `session::use`, like [`Sessions::send`]. Only a `hot`
+    /// session's live pod is written: a `cold` session is a conflict that
+    /// names `:warm`, a `closed` session is the same conflict it is for a
+    /// message, and a session past `expires_at` is closed on the spot and
+    /// answered the same. Nothing is written here to the journal: the next
+    /// sync after the pod write persists it. The write is activity, so it
+    /// restarts the idle timer like a message does.
+    pub async fn write_workspace_file(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        path: &str,
+        contents: ByteStream,
+    ) -> Result<(), Problem> {
+        let relative = normalize(path)?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(super::unavailable)?;
+        let mut row = super::load_row(&mut tx, id).await?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        super::authorize_session(
+            &self.deps,
+            principal,
+            daimyo_authz::Action::SessionUse,
+            &row,
+            &caller,
+        )
+        .await?;
+        // The final cooling check takes this same lock: either our touch
+        // commits first and cooling aborts, or we observe cold and refuse.
+        let (state, stamped) = daimyo_store::sessions::lock_state(&mut tx, id)
+            .await
+            .map_err(super::unavailable)?
+            .ok_or_else(|| super::not_found(id))?;
+        row.state = state;
+        if row.state.is_terminal() {
+            return Err(super::closed(id));
+        }
+        if Utc::now() >= row.expires_at {
+            // Past `max_lifetime`: finish closing it, then answer closed.
+            let ended = super::close_in(&mut tx, id, &row).await?;
+            tx.commit().await.map_err(super::unavailable)?;
+            crate::session::supervise::release_closed(&self.deps, id.clone(), ended);
+            return Err(super::closed(id));
+        }
+        if row.state == SessionState::Cold {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                "session {id} is cold; warm it first (POST /v1/sessions/{id}:warm) and retry"
+            )));
+        }
+        if stamped {
+            let org = row.org().map_err(super::row_unreadable)?;
+            super::readmit_stamped(&self.deps, &mut tx, &org, id).await?;
+        }
+        // The write is activity: restart the idle timer as a message does.
+        daimyo_store::sessions::touch(&mut tx, id)
+            .await
+            .map_err(super::unavailable)?;
+        let (live, handle, org) = self.live_target(&row).ok_or_else(|| {
+            Problem::new(ProblemKind::Unavailable)
+                .with_detail("the session's live pod is not reachable")
+        })?;
+        tx.commit().await.map_err(super::unavailable)?;
+        live.write_file(&org, &handle, &row.id, &relative, contents)
+            .await?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(super::unavailable)?;
+        let (state, _) = daimyo_store::sessions::lock_state(&mut tx, id)
+            .await
+            .map_err(super::unavailable)?
+            .ok_or_else(|| super::not_found(id))?;
+        let current = super::load_row(&mut tx, id).await?;
+        if state != SessionState::Hot || current.pod_handle.as_ref() != Some(&handle) {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                "session {id} went cold during the upload; warm it (POST /v1/sessions/{id}:warm) and retry"
+            )));
+        }
+        daimyo_store::sessions::touch(&mut tx, id)
+            .await
+            .map_err(super::unavailable)?;
+        tx.commit().await.map_err(super::unavailable)?;
+        Ok(())
+    }
+
     /// Reads one file of the session's workspace (§11a).
     ///
     /// Authorized as `session::read`, like [`Sessions::get`]. Hot sessions

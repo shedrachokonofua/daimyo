@@ -51,6 +51,25 @@ pub async fn read_file(
     collect(&mut stream).await
 }
 
+/// Writes one file into a session pod's `/workspace` (already normalized).
+pub async fn write_file(
+    kube: &kube::Client,
+    handle: &serde_json::Value,
+    session: &str,
+    relative: &str,
+    contents: crate::exec::BoxStream<std::result::Result<bytes::Bytes, SandboxError>>,
+) -> Result<()> {
+    let (namespace, pod) = pod_of(handle)?;
+    let pods: Api<Pod> = Api::namespaced(kube.clone(), &namespace);
+    let target = Target {
+        pods: &pods,
+        sandbox: session,
+        pod: &pod,
+        container: AGENT_CONTAINER,
+    };
+    crate::exec::write_file(target, relative, contents).await
+}
+
 /// Tars one directory of a session pod's `/workspace` (already normalized).
 pub async fn archive(
     kube: &kube::Client,
