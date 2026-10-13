@@ -299,16 +299,11 @@ type Halt = { kind: "failed"; reason: string; budget?: true } | { kind: "schema"
 function haltFor(driver: HarnessDriver, limits: Limits, operation: HarnessOperation, observation: Observation, upstream?: UpstreamFailure): Halt | undefined {
   if (observation.rejected && observation.attempt !== undefined) return { kind: "schema", output: observation.attempt.output };
   if (!driver.nativeMaxTurns && limits.maxTurns !== undefined && observation.turns > limits.maxTurns) {
-    // A structured answer the CLI gave last that fails the output schema is the task's answer: the engine fails it with `schema`, as it does a rejected Claude Code answer (§6.3).
-    if (operation.structured && observation.lastMessage !== undefined) {
-      const answer = parseStructured(observation.lastMessage);
-      if (!answerCheck.compile(operation.outputSchema)(answer)) return { kind: "schema", output: answer };
-    }
     return { kind: "failed", reason: `error_max_turns (maxTurns ${limits.maxTurns})` };
   }
   if (observation.modelErrors >= limits.maxModelErrors) {
     let error = observation.modelError ?? "error";
-    // Claude Code and Codex report only a status; name what the upstream said.
+    // Claude Code reports only a status; name what the upstream said.
     if (upstream !== undefined && !error.includes(upstream.message)) error += ` (upstream ${upstream.status}: ${upstream.message})`;
     return { kind: "failed", reason: `${observation.modelErrors} model calls failed in a row: ${error}` };
   }
@@ -414,23 +409,9 @@ async function runCli(
     if (failure.budget) stop({ kind: "failed", reason: `model budget exceeded: ${failure.message}`, budget: true });
   });
   const openCalls = new Map<string, { name: string; args: unknown }>();
-  let codexStartedCommand: string | undefined;
   const onLine = (rec: Record<string, unknown>): void => {
     if (halt !== undefined) return;
     driver.observe(rec, observation);
-    if (driver.kind === "codex") {
-      if (rec["type"] === "item.started") {
-        const item = rec["item"];
-        if (typeof item === "object" && item !== null) {
-          const itemRec = item as Record<string, unknown>;
-          if (itemRec["type"] === "command_execution") {
-            codexStartedCommand = typeof itemRec["command"] === "string" ? itemRec["command"] : "";
-          }
-        }
-      } else if (rec["type"] === "item.completed") {
-        codexStartedCommand = undefined;
-      }
-    }
     // Stored at once: a turn interrupted before the CLI exits still hands
     // its session to the next turn.
     if (resumeKey !== undefined && observation.sessionId !== undefined) sessions.set(resumeKey, observation.sessionId);
@@ -531,13 +512,6 @@ async function runCli(
   if (ctx.cancelled) {
     if (session !== undefined) {
       const calls = Array.from(openCalls.values());
-      if (driver.kind === "codex" && calls.length === 0) {
-        if (codexStartedCommand !== undefined) {
-          calls.push({ name: "exec", args: { command: codexStartedCommand } });
-        } else if (persistent === undefined && observation.turns > 0) {
-          calls.push({ name: "command", args: "cut off" });
-        }
-      }
       sessions.setInterrupted(session.id, calls);
     }
     return { text };

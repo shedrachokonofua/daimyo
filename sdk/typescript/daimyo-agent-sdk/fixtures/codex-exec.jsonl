@@ -1,8 +1,0 @@
-{"type":"thread.started","thread_id":"thread_abc123"}
-{"type":"turn.started"}
-{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"The repo has docs, sdk, and examples; I will list the top files."}}
-{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"ls -la","aggregated_output":"total 48\ndocs\nsdk\nexamples\n","exit_code":0,"status":"completed"}}
-{"type":"item.completed","item":{"id":"item_3","type":"mcp_tool_call","server":"git","tool":"log","arguments":{"max_count":5},"result":{"content":[{"type":"text","text":"abc123 fix bug"}],"structured_content":{}},"status":"completed"}}
-{"type":"item.completed","item":{"id":"item_4","type":"file_change","changes":[{"path":"notes.md","kind":"add"},{"path":"src/app.ts","kind":"update"}],"status":"completed"}}
-{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"Repo contains docs, sdk, and examples directories."}}
-{"type":"turn.completed","usage":{"input_tokens":24763,"cached_input_tokens":24448,"cache_write_input_tokens":0,"output_tokens":122,"reasoning_output_tokens":0}}

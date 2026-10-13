@@ -1,7 +1,7 @@
 /** Adapter tests: recorded JSONL streams map to the §13.4 vocabulary. */
 
 import { describe, expect, test } from "bun:test";
-import { fromClaudeStreamJson, fromCodexExecJson, fromPiOmp, type AdapterOutput } from "../src/adapters.ts";
+import { fromClaudeStreamJson, fromPiOmp, type AdapterOutput } from "../src/adapters.ts";
 
 async function* fixtureLines(path: string): AsyncGenerator<unknown> {
   const file = Bun.file(path);
@@ -26,39 +26,6 @@ function types(events: Record<string, unknown>[]): unknown[] {
   return events.map((e) => e["type"]);
 }
 
-describe("fromCodexExecJson", () => {
-  test("maps thread/item events to the vocabulary", async () => {
-    const { events, result } = await drain(
-      fromCodexExecJson(fixtureLines(`${import.meta.dir}/../fixtures/codex-exec.jsonl`)),
-    );
-    expect(types(events)).toEqual([
-      "reasoning",
-      "tool_call",
-      "tool_result",
-      "tool_call",
-      "tool_result",
-      "file_change",
-      "file_change",
-      "text",
-    ]);
-    expect(events[1]).toMatchObject({ type: "tool_call", name: "exec" });
-    expect(events[2]).toMatchObject({ type: "tool_result", ok: true });
-    expect(events[3]).toMatchObject({ type: "tool_call", name: "git/log" });
-    expect(events[5]).toMatchObject({ type: "file_change", path: "notes.md", kind: "create" });
-    expect(events[6]).toMatchObject({ type: "file_change", path: "src/app.ts", kind: "modify" });
-    expect(result).toBe("Repo contains docs, sdk, and examples directories.");
-  });
-
-  test("multiple exec agent_message items all become finals; result remains the last message", async () => {
-    const { events, result } = await drain(fromCodexExecJson(fixtureLines(`${import.meta.dir}/../fixtures/codex-exec-two-messages.jsonl`)));
-    expect(types(events)).toEqual(["text", "text"]);
-    expect(events[0]?.text).toStartWith("one\ntwo\nthree\n");
-    expect(events[0]?.text).toEndWith("eighteen\n");
-    expect(events[1]?.text).toStartWith("nineteen\ntwenty\n");
-    expect(events[1]?.text).toEndWith("thirty\n\nDONE");
-    expect(result).toBe(events[1]?.text);
-  });
-});
 
 describe("fromClaudeStreamJson", () => {
   test("maps assistant/user/result messages to the vocabulary", async () => {

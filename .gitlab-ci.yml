@@ -469,14 +469,6 @@ build:harness-claude-code:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/typescript/**/*, harness/claude-code/**/*] }
 
-build:harness-codex:
-  extends: .harness-image
-  variables: { HARNESS: codex }
-  rules:
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/typescript/**/*, harness/codex/**/*] }
-
 build:harness-omp:
   extends: .harness-image
   variables: { HARNESS: omp }
@@ -535,7 +527,7 @@ tag-unchanged:
   script:
     - crane auth login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
     - |
-      for n in daimyo-server daimyo-sidecar daimyoctl echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-codex daimyo-harness-omp daimyo-harness-workflow-runner; do
+      for n in daimyo-server daimyo-sidecar daimyoctl echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-omp daimyo-harness-workflow-runner; do
         ref="$CI_REGISTRY_IMAGE/$n"
         if crane digest "$ref:$CI_COMMIT_SHA" >/dev/null 2>&1; then
           echo "$n: built in this pipeline"

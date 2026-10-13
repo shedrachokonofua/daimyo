@@ -410,7 +410,7 @@ pub struct SandboxSection {
 
 /// Built-in images (§6.3, M7 Y5; §11.5).
 ///
-/// `[harness.images]` maps each harness kind (`claude-code`, `codex`, `omp`)
+/// `[harness.images]` maps each harness kind (`claude-code`, `omp`)
 /// to its image pinned to a digest; a harness agent whose kind has no entry
 /// does not compile (`HarnessImageMissing`). The key `workflow-runner` pins
 /// the built-in runner that executes script workflows (§11.5).

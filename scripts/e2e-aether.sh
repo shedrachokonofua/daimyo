@@ -15,7 +15,7 @@
 #   --tag    image tag (commit SHA, short or full, or `main`) to resolve every digest from.
 #   --m3     also run the M3 probes (sandboxes + `calls` delegation) below.
 #   --m8     also run the M8 schedules probe (1-minute cron across a kill).
-#   --harness <kind>=<tag>  pin a harness image (claude-code, codex, omp) to the
+#   --harness <kind>=<tag>  pin a harness image (claude-code, omp) to the
 #            digest of daimyo-harness-<kind> at exactly <tag> (repeatable; no
 #            fallback to main). Sets config.harness.images.<kind>.
 #   --real-litellm  route model calls to production's gateway (in-cluster

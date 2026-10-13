@@ -14,7 +14,7 @@
  */
 
 /** The coding-agent CLI the harness runs. */
-export type HarnessKind = "claude-code" | "codex" | "omp";
+export type HarnessKind = "claude-code" | "omp";
 
 /** The policy a built-in tool group carries (§9.4). */
 export type ToolPolicyName = "allow" | "deny" | "ask" | "auto";
@@ -77,7 +77,7 @@ export type HarnessConfig = {
   operations: HarnessOperation[];
 };
 
-const KINDS: readonly HarnessKind[] = ["claude-code", "codex", "omp"];
+const KINDS: readonly HarnessKind[] = ["claude-code", "omp"];
 
 function object(value: unknown, what: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {

@@ -981,21 +981,18 @@ impl DurabilitySpec {
 pub enum HarnessKind {
     /// Claude Code, `claude -p --output-format stream-json`.
     ClaudeCode,
-    /// Codex, `codex exec --json`.
-    Codex,
     /// omp, `omp -p --mode json`.
     Omp,
 }
 
 impl HarnessKind {
     /// Every harness kind, in declaration order.
-    pub const ALL: [HarnessKind; 3] = [Self::ClaudeCode, Self::Codex, Self::Omp];
+    pub const ALL: [HarnessKind; 2] = [Self::ClaudeCode, Self::Omp];
 
-    /// The wire name: `claude-code`, `codex` or `omp`.
+    /// The wire name: `claude-code` or `omp`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
-            Self::Codex => "codex",
             Self::Omp => "omp",
         }
     }
@@ -1004,8 +1001,7 @@ impl HarnessKind {
     /// Code 2.1.123 reads `ANTHROPIC_SMALL_FAST_MODEL` /
     /// `ANTHROPIC_DEFAULT_HAIKU_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL` and
     /// compacts on the conversation model; omp 18.8.7 has `smol` and `task`
-    /// model roles and a per-model `compactionModel`; Codex 0.125.0 has no
-    /// secondary-model config at all.
+    /// model roles and a per-model `compactionModel`.
     pub fn supports(self, slot: HarnessModelSlot) -> bool {
         matches!(
             (self, slot),
@@ -1894,7 +1890,7 @@ metadata: { name: researcher, namespace: org-personal }
 spec:
   project: personal
   harness:
-    kind: claude-code          # claude-code | codex | omp
+    kind: claude-code          # claude-code | omp
     model: opus                # model alias resolved by the model grant (LiteLLM)
     systemPrompt: |            # or { configMap: name, key: prompt.md }
       You research topics and write cited reports.
@@ -1998,7 +1994,7 @@ spec:
     #[test]
     fn harness_system_prompt_accepts_a_configmap_ref() {
         let harness: HarnessSpec = serde_json::from_value(json!({
-            "kind": "codex",
+            "kind": "claude-code",
             "model": "moira/strong",
             "systemPrompt": { "configMap": "researcher", "key": "prompt.md" }
         }))
@@ -2063,12 +2059,6 @@ spec:
             "Claude Code 2.1.123 compacts on the conversation model"
         );
         assert!(
-            !HarnessKind::Codex.supports(HarnessModelSlot::Small)
-                && !HarnessKind::Codex.supports(HarnessModelSlot::Subagent)
-                && !HarnessKind::Codex.supports(HarnessModelSlot::Compaction),
-            "Codex 0.125.0 has no secondary-model config"
-        );
-        assert!(
             HarnessKind::Omp.supports(HarnessModelSlot::Small)
                 && HarnessKind::Omp.supports(HarnessModelSlot::Subagent)
                 && HarnessKind::Omp.supports(HarnessModelSlot::Compaction),
@@ -2091,7 +2081,7 @@ spec:
         let harness = &spec["properties"]["harness"];
         assert_eq!(
             harness["properties"]["kind"]["enum"],
-            json!(["claude-code", "codex", "omp"])
+            json!(["claude-code", "omp"])
         );
         assert_eq!(
             harness["properties"]["systemPrompt"]["x-kubernetes-preserve-unknown-fields"],

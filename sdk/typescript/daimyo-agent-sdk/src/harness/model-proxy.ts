@@ -3,8 +3,8 @@
  * port (spec §6.3), so the runner sees every upstream model failure itself.
  *
  * The CLIs report a failed model call in their streams without the
- * upstream's answer (Claude Code: only `429 rate_limit`; Codex: only the
- * status), which hides why the call failed. Every response with status
+ * upstream's answer (Claude Code: only `429 rate_limit`), which hides why the
+ * call failed. Every response with status
  * 400 or more is read here, and its message passed to the watchers: the
  * runner fails a task at once when LiteLLM says the grant's budget is
  * spent (`budget`, §8.6), and names the upstream message when it fails a

@@ -1,7 +1,6 @@
 /**
  * MCP config writers for the coding-agent harnesses the adapters support
- * (spec §13.7): Claude Code (`--mcp-config`), Codex (`config.toml`), and
- * pi/omp (`mcp.json`).
+ * (spec §13.7): Claude Code (`--mcp-config`) and pi/omp (`mcp.json`).
  *
  * Each writer takes the granted servers (parsed from `DAIMYO_MCP_SERVERS`
  * with {@link mcpServersFromEnv}) and returns the harness's config in its
@@ -49,32 +48,6 @@ export function claudeMcpConfig(servers: McpServer[]): string {
   return JSON.stringify({ mcpServers }, null, 2);
 }
 
-/**
- * Codex `config.toml` fragment: `[mcp_servers.<name>] url = "..."`.
- *
- * Names that are not bare TOML keys are quoted; URLs are basic strings.
- * The harness runner writes the fragment into `$CODEX_HOME/config.toml`.
- *
- * Each server's tools are approved (`default_tools_approval_mode = "approve"`,
- * Codex 0.125.0). A headless `codex exec` runs with `approval_policy = "never"`
- * and has no approval channel, so Codex's own gate cancels every MCP call whose
- * tool lacks a `readOnlyHint` annotation ("user cancelled MCP tool call"). The
- * sidecar is the gate for granted tools: it enforces their policy (allow, deny,
- * ask) before forwarding (§9.4). Codex's shell sandbox is separate and unaffected.
- */
-export function codexMcpToml(servers: McpServer[]): string {
-  const out: string[] = [];
-  for (const server of servers) {
-    const name = /^[A-Za-z0-9_-]+$/.test(server.name) ? server.name : JSON.stringify(server.name);
-    out.push(
-      `[mcp_servers.${name}]`,
-      `url = ${JSON.stringify(server.url)}`,
-      `default_tools_approval_mode = "approve"`,
-      "",
-    );
-  }
-  return out.join("\n");
-}
 
 /**
  * pi (`--mcp-config`, `.mcp.json`) and omp (`mcp.json`) config JSON:

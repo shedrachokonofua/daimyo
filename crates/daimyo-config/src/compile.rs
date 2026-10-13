@@ -1273,8 +1273,8 @@ mod tests {
     #[tokio::test]
     async fn unconfigured_harness_kind_is_harness_image_missing() {
         let mut spec = harness_agent();
-        spec.harness.as_mut().unwrap().kind = HarnessKind::Codex;
-        let failure = compile(&spec).await.expect_err("no codex image");
+        spec.harness.as_mut().unwrap().kind = HarnessKind::Omp;
+        let failure = compile(&spec).await.expect_err("no omp image");
         assert!(
             has_reason(&failure, reason::HARNESS_IMAGE_MISSING),
             "{failure:?}"

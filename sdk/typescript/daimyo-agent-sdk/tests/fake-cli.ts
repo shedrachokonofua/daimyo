@@ -34,7 +34,7 @@ if (termMs > 0) {
 }
 // Session CLIs stay alive across prompts; one-shot replay below is unchanged.
 const argv = process.argv.slice(2);
-const persistentKind = argv.includes("app-server") ? "codex" : argv.includes("rpc") ? "omp" : argv.includes("--input-format") ? "claude" : undefined;
+const persistentKind: "claude" | "omp" | undefined = argv.includes("rpc") ? "omp" : argv.includes("--input-format") ? "claude" : undefined;
 if (persistentKind !== undefined) {
   const emit = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
   const controls = () => {
@@ -55,28 +55,15 @@ if (persistentKind !== undefined) {
     if (!active) return;
     active = false;
     if (persistentKind === "claude") emit({ type: "result", subtype: "success", session_id: nativeId, result: interrupted ? "interrupted" : "" });
-    else if (persistentKind === "omp") emit({ type: "agent_end", messages: [] });
-    else emit({ method: "turn/completed", params: { threadId: nativeId, turn: { id: turnId, status: interrupted ? "interrupted" : "completed", error: null } } });
-  };
-  const nativeItem = (item: Record<string, unknown>) => {
-    const type = item["type"];
-    if (type === "agent_message") return { type: "agentMessage", id: item["id"] ?? "answer", text: item["text"] };
-    if (type === "command_execution") return { type: "commandExecution", id: item["id"], command: item["command"], aggregatedOutput: item["aggregated_output"], exitCode: item["exit_code"], status: item["status"] };
-    if (type === "reasoning") return { type: "reasoning", id: item["id"], summary: [item["text"]], content: [] };
-    if (type === "file_change") return { ...item, type: "fileChange" };
-    if (type === "mcp_tool_call") return { ...item, type: "mcpToolCall" };
-    return item;
+    else emit({ type: "agent_end", messages: [] });
   };
   const replay = (lines: Array<Record<string, unknown>>) => {
     for (const line of lines) {
       if (persistentKind === "claude") {
         emit(line);
         if (line["type"] === "result") active = false;
-      } else if (persistentKind === "omp") {
-        if (line["type"] !== "session" && line["type"] !== "agent_settled" && line["type"] !== "agent_end") emit(line);
       } else {
-        if (line["type"] === "item.started" || line["type"] === "item.completed") emit({ method: line["type"] === "item.started" ? "item/started" : "item/completed", params: { threadId: nativeId, turnId, item: nativeItem(line["item"] as Record<string, unknown>) } });
-        else if (line["type"] === "error") emit({ method: "error", params: { threadId: nativeId, turnId, error: { message: line["message"] }, willRetry: false } });
+        if (line["type"] !== "session" && line["type"] !== "agent_settled" && line["type"] !== "agent_end") emit(line);
       }
     }
   };
@@ -88,14 +75,10 @@ if (persistentKind !== undefined) {
     if (persistentKind === "omp") appendFileSync(sessionFile, `${JSON.stringify({ prompt })}\n`);
     if (record) {
       const env: Record<string, string> = {};
-      for (const [key, value] of Object.entries(process.env)) if (value !== undefined && /^(ANTHROPIC_|CLAUDE_|CODEX_|MCP_|PI_|DAIMYO_|DISABLE_|HOME$|TMPDIR$)/.test(key)) env[key] = value;
+      for (const [key, value] of Object.entries(process.env)) if (value !== undefined && /^(ANTHROPIC_|CLAUDE_|MCP_|PI_|DAIMYO_|DISABLE_|HOME$|TMPDIR$)/.test(key)) env[key] = value;
       appendFileSync(record, `${JSON.stringify({ argv, stdin: prompt, pid: process.pid, cwd: process.cwd(), env, at: Date.now() })}\n`);
     }
     if (persistentKind === "omp") emit({ type: "response", command: "prompt", id, success: true });
-    if (persistentKind === "codex") {
-      emit({ id, result: { turn: { id: turnId } } });
-      emit({ method: "turn/started", params: { threadId: nativeId, turn: { id: turnId } } });
-    }
     const lines = transcriptLines();
     const hold = controls().holdMs;
     const held = hold > 0 && prompt.includes("[hold]");
@@ -122,17 +105,10 @@ if (persistentKind !== undefined) {
           emit({ type: "control_response", response: { subtype: "success", request_id: message.request_id, response: {} } });
           finish(true);
         }
-      } else if (persistentKind === "omp") {
+      } else {
         if (message.type === "get_state") emit({ type: "response", command: "get_state", id: message.id, success: true, data: { sessionFile, sessionId: nativeId } });
         else if (message.type === "prompt") begin(message.message, message.id);
         else if (message.type === "abort") { emit({ type: "response", command: "abort", id: message.id, success: true }); finish(true); }
-      } else {
-        if (message.method === "initialize") emit({ id: message.id, result: {} });
-        else if (message.method === "thread/start" || message.method === "thread/resume") {
-          if (message.method === "thread/resume") nativeId = message.params.threadId;
-          emit({ id: message.id, result: { thread: { id: nativeId } } });
-        } else if (message.method === "turn/start") begin(message.params.input[0].text, message.id);
-        else if (message.method === "turn/interrupt") { emit({ id: message.id, result: {} }); finish(true); }
       }
     });
   });
@@ -144,7 +120,7 @@ if (record) {
   for (const [key, value] of Object.entries(process.env)) {
     // `MCP_` covers Claude Code's `MCP_TOOL_TIMEOUT`, which the runner raises
     // so a tool call parked on an approval is not cut short (§9.4).
-    if (value !== undefined && /^(ANTHROPIC_|CLAUDE_|CODEX_|MCP_|PI_|DAIMYO_|DISABLE_|HOME$|TMPDIR$)/.test(key)) env[key] = value;
+    if (value !== undefined && /^(ANTHROPIC_|CLAUDE_|MCP_|PI_|DAIMYO_|DISABLE_|HOME$|TMPDIR$)/.test(key)) env[key] = value;
   }
   appendFileSync(record, `${JSON.stringify({ argv: process.argv.slice(2), stdin, cwd: process.cwd(), env, at: Date.now() })}\n`);
 }
