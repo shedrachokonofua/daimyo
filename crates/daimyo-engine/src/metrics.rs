@@ -14,6 +14,8 @@
 //! - `lease_adoptions_total{result}`: the adoption scan's claims;
 //! - `session_snapshots_total{org,outcome}`: every session workspace
 //!   snapshot the engine asked a sidecar for ([`Metrics::observe_snapshot`]);
+//! - `session_evictions_total{org}`: every idle hot session evicted to
+//!   free a hot slot at the org limit ([`Metrics::observe_eviction`]);
 //! - `outbox_lag_seconds`, `workflow_steps_total{type,state}`: the outbox
 //!   publisher, once per acknowledged row, and `outbox_dead_rows_total` once
 //!   per dead-lettered row ([`daimyo_events::PublishObserver`]);
@@ -27,7 +29,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 24] = [
+const INSTRUMENTS: [(&str, &str, &str); 25] = [
     (
         "daimyo_authz_policy_errors_total",
         "Cedar policy evaluation errors",
@@ -64,6 +66,11 @@ const INSTRUMENTS: [(&str, &str, &str); 24] = [
     (
         "daimyo_session_snapshots_total",
         "Session workspace snapshots by org and outcome.",
+        "counter",
+    ),
+    (
+        "daimyo_session_evictions_total",
+        "Idle hot sessions evicted to free a hot slot by org.",
         "counter",
     ),
     (
@@ -161,6 +168,7 @@ pub struct Metrics {
     spend_usd_total: CounterVec,
     lease_adoptions_total: IntCounterVec,
     session_snapshots_total: IntCounterVec,
+    session_evictions_total: IntCounterVec,
     workflow_steps_total: IntCounterVec,
     schedule_fires_total: IntCounterVec,
     schedule_slots_skipped_total: IntCounterVec,
@@ -222,6 +230,14 @@ impl Metrics {
                 "Session workspace snapshots by org and outcome.",
             ),
             &["org", "outcome"],
+        )
+        .expect("metric names are valid");
+        let session_evictions_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_session_evictions_total",
+                "Idle hot sessions evicted to free a hot slot by org.",
+            ),
+            &["org"],
         )
         .expect("metric names are valid");
         let workflow_steps_total = IntCounterVec::new(
@@ -369,6 +385,7 @@ impl Metrics {
             admission_rejections_total.clone(),
             lease_adoptions_total.clone(),
             session_snapshots_total.clone(),
+            session_evictions_total.clone(),
             workflow_steps_total.clone(),
             schedule_fires_total.clone(),
             schedule_slots_skipped_total.clone(),
@@ -411,6 +428,7 @@ impl Metrics {
             spend_usd_total,
             lease_adoptions_total,
             session_snapshots_total,
+            session_evictions_total,
             workflow_steps_total,
             schedule_fires_total,
             schedule_slots_skipped_total,
@@ -487,6 +505,12 @@ impl Metrics {
         self.session_snapshots_total
             .with_label_values(&[org, outcome])
             .inc();
+    }
+
+    /// Records one idle hot session evicted to free a hot slot at the
+    /// org's concurrent-session limit (§11a.2).
+    pub fn observe_eviction(&self, org: &str) {
+        self.session_evictions_total.with_label_values(&[org]).inc();
     }
 
     /// Records one workflow step transition.
@@ -683,6 +707,8 @@ mod tests {
         metrics.observe_memory_index("o", "indexed");
         metrics.observe_memory_dream("o", "candidate");
         metrics.observe_memory_search("o", 0.01);
+        metrics.observe_eviction("o");
+        metrics.observe_eviction("o");
         let body = metrics.render();
         for name in [
             "daimyo_tasks_total",
@@ -693,6 +719,7 @@ mod tests {
             "daimyo_spend_usd_total",
             "daimyo_lease_adoptions_total",
             "daimyo_session_snapshots_total",
+            "daimyo_session_evictions_total",
             "daimyo_outbox_lag_seconds",
             "daimyo_trigger_consumer_pending",
             "daimyo_workflow_steps_total",
@@ -723,6 +750,21 @@ mod tests {
             "daimyo_schedule_fires_total{kind=\"agent\",org=\"o\",result=\"fired\"} 1",
             "daimyo_schedule_fires_total{kind=\"agent\",org=\"o\",result=\"skipped_missed\"} 3",
             "daimyo_schedule_slots_skipped_total{org=\"o\"} 3",
+        ] {
+            assert!(body.contains(sample), "missing {sample} in:\n{body}");
+        }
+    }
+
+    #[test]
+    fn session_evictions_expose_their_samples() {
+        let metrics = Metrics::new();
+        metrics.observe_eviction("seven30");
+        metrics.observe_eviction("seven30");
+        metrics.observe_eviction("other");
+        let body = metrics.render();
+        for sample in [
+            "daimyo_session_evictions_total{org=\"seven30\"} 2",
+            "daimyo_session_evictions_total{org=\"other\"} 1",
         ] {
             assert!(body.contains(sample), "missing {sample} in:\n{body}");
         }

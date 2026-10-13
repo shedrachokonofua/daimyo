@@ -407,6 +407,17 @@ impl Guard {
                     }
                     self.drive_turn(&url, turn, delivery, shutdown).await?
                 }
+                None if self.evict_requested() => match self.go_cold().await? {
+                    IdleExit::Cold => return Ok(()),
+                    IdleExit::Pod => {}
+                    IdleExit::Relaunch => {
+                        self.inputs_loaded = None;
+                        let Some(relaunched) = self.ensure_pod().await? else {
+                            return Ok(());
+                        };
+                        url = relaunched;
+                    }
+                },
                 None if self.idle() => match self.go_cold().await? {
                     IdleExit::Cold => return Ok(()),
                     IdleExit::Pod => {}
@@ -1628,10 +1639,16 @@ impl Guard {
     }
 
     /// Snapshots the workspace, finishes the pod and revokes the grants, then
-    /// takes the session cold (§11a.2). A turn queued meanwhile keeps the
-    /// session hot: one queued before the pod is finished runs on that pod,
-    /// one queued after it on a relaunched pod. Neither is stranded in a cold
-    /// session.
+    /// takes the session cold (§11a.2). This is the one go-cold path: the
+    /// idle timer and an eviction stamp (`evict_requested_at`, set by
+    /// hot-slot admission at the org limit) both end here, so an evicted
+    /// session is saved and torn down exactly like an idle one; its cold
+    /// transition clears the stamp; admission already logged the eviction. A turn queued
+    /// meanwhile keeps the session hot: one queued before the pod is
+    /// finished runs on that pod, one queued after it on a relaunched
+    /// pod — so a message that arrives while an eviction is going to
+    /// sleep is served, on the still-up pod or by resuming the session
+    /// cold, never stranded. Neither is stranded in a cold session.
     async fn go_cold(&mut self) -> Result<IdleExit, String> {
         self.snapshot().await?;
         if self.has_queued_turn().await? {
@@ -1878,6 +1895,9 @@ impl Guard {
         sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold)
             .await
             .map_err(|e| e.to_string())?;
+        sessions::clear_eviction(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
         self.emit(&mut tx, SessionState::Cold).await?;
         sessions::release_lease(&mut tx, &session, &self.deps.cfg.replica_id)
             .await
@@ -1886,6 +1906,7 @@ impl Guard {
         self.grants_set = None;
         self.revoke_superseded_at = None;
         self.row.state = SessionState::Cold;
+        self.row.evict_requested_at = None;
         self.row.pod_handle = None;
         Ok(true)
     }
@@ -1996,6 +2017,9 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?
         {
+            sessions::clear_eviction(&mut tx, &session)
+                .await
+                .map_err(|e| e.to_string())?;
             self.emit(&mut tx, SessionState::Cold).await?;
         }
         let turns = sessions::turns(&mut tx, &session)
@@ -2039,6 +2063,7 @@ impl Guard {
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.state = SessionState::Cold;
+        self.row.evict_requested_at = None;
         for task in &failed {
             crate::completion::settle_terminal(&self.deps, task).await;
         }
@@ -2399,6 +2424,16 @@ impl Guard {
         self.row.idle_ttl_s > 0
             && self.row.last_activity_at + chrono::Duration::seconds(self.row.idle_ttl_s)
                 < Utc::now()
+    }
+
+    /// Whether hot-slot admission stamped this session for eviction
+    /// (§11a.2): the row is re-read every loop iteration (`reload`), and
+    /// the run loop calls `go_cold` before the idle check, so a stamped
+    /// session goes cold promptly instead of at its idle deadline. A
+    /// queued turn still wins: the run loop only reaches here with no
+    /// turn pending, and `go_cold` re-checks under the row lock.
+    fn evict_requested(&self) -> bool {
+        self.row.evict_requested_at.is_some()
     }
 
     /// Fails once a lease renewal found another replica holding the session.

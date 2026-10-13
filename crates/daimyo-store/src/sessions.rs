@@ -13,7 +13,11 @@
 //! [`release_lease`] drops it on graceful shutdown. [`expired_idle`] lists
 //! the hot rows whose idle window passed before `now`; they go `cold`.
 //! [`next_pending_turn`] is the oldest `pending` task of a session — the turn
-//! the supervisor must admit next.
+//! the supervisor must admit next. Hot-slot admission at the org limit
+//! ([`lock_hot_admission`], [`pick_eviction_victim`], [`mark_eviction`])
+//! evicts the least-recently-used idle hot session instead of rejecting:
+//! the victim's `evict_requested_at` stamp stops it counting toward the
+//! limit at once, and its supervisor takes it cold.
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -54,6 +58,7 @@ macro_rules! session_row {
             pod_handle: row.pod_handle,
             grants_expires_at: row.grants_expires_at,
             last_activity_at: row.last_activity_at,
+            evict_requested_at: row.evict_requested_at,
             lease_owner: row.lease_owner,
             lease_expires_at: row.lease_expires_at,
             created_at: row.created_at,
@@ -104,6 +109,11 @@ pub struct SessionRow {
     pub grants_expires_at: Option<DateTime<Utc>>,
     /// When the last turn arrived or ended; the idle timer's anchor.
     pub last_activity_at: DateTime<Utc>,
+    /// When hot-slot admission chose this idle hot session as the LRU
+    /// eviction victim (§11a.2); `None` while no eviction is pending. A
+    /// stamped session no longer counts toward the org's hot limit, and
+    /// its supervisor takes it cold through the ordinary go-cold path.
+    pub evict_requested_at: Option<DateTime<Utc>>,
     /// Replica currently supervising the session.
     pub lease_owner: Option<String>,
     /// When the current lease expires.
@@ -202,7 +212,7 @@ pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Sessi
     let row = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
                 idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
-                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn \
          FROM sessions WHERE id = $1",
@@ -218,7 +228,7 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
     let rows = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
                 idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
-                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn \
          FROM sessions \
@@ -529,7 +539,7 @@ pub async fn claim_hot(
          ) \
          RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, \
                    idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
-                   snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                   snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, \
                    lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                    forked_from, forked_at_turn",
         owner,
@@ -549,11 +559,11 @@ pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
     let rows = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
                 idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
-                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn \
          FROM sessions \
-         WHERE state = 'hot' AND idle_ttl_s > 0 \
+         WHERE state = 'hot' AND evict_requested_at IS NULL AND idle_ttl_s > 0 \
            AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 \
          ORDER BY last_activity_at",
         now
@@ -563,15 +573,124 @@ pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
     rows.into_iter().map(|row| session_row!(row)).collect()
 }
 
-/// Counts the hot sessions of an org (§11a.5 quota check).
+/// The class of the two-key advisory locks that serialize hot-slot
+/// admission per org (`b"hot\0"`); the two-key space never overlaps the
+/// one-key locks, and the class differs from task admission's.
+const HOT_ADMISSION_LOCK_CLASS: i32 = 0x686f_7400;
+
+/// Serializes hot-slot admission within `org` until the caller's
+/// transaction ends (§11a.5).
+///
+/// The quota check counts hot sessions, then admits one (inserting a hot
+/// row or warming a cold one, possibly evicting a victim first). Without
+/// this lock two concurrent admissions both count below the limit and
+/// both admit, or both pick the same eviction victim. The lock is
+/// released by the commit that makes the new hot row (and any victim's
+/// eviction stamp) visible, so the next admission's count includes both.
+pub async fn lock_hot_admission(conn: &mut PgConnection, org: &OrgName) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(HOT_ADMISSION_LOCK_CLASS)
+        .bind(org.as_str())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Counts the hot sessions of an org that hold a hot slot (§11a.5 quota
+/// check): `hot` and not stamped for eviction. A stamped victim stops
+/// counting the moment admission chooses it, before its supervisor has
+/// taken it cold, so a second admission at the limit neither over-admits
+/// nor picks the same victim again.
 pub async fn count_hot_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<i64> {
     let count = sqlx::query_scalar!(
-        "SELECT count(*) AS \"count!\" FROM sessions WHERE org_id = $1 AND state = 'hot'",
+        "SELECT count(*) AS \"count!\" FROM sessions \
+         WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL",
         org.as_str()
     )
     .fetch_one(conn)
     .await?;
     Ok(count)
+}
+
+/// Chooses the least-recently-used idle hot session of `org` to evict
+/// (§11a.2): `hot`, not already stamped for eviction, no turn running
+/// (`admitted`, `starting`, `running` or `canceling`) and none queued
+/// (`pending`), oldest `last_activity_at` first (`id` breaks ties).
+/// `exclude` spares the session being admitted when it is itself hot.
+///
+/// The row is taken `FOR UPDATE SKIP LOCKED`: a victim whose row is
+/// locked — a turn being queued on it under its row lock, or a
+/// supervisor mid-transition — is skipped for the next candidate rather
+/// than waited on, so admission never stalls behind a session that is
+/// in the middle of becoming busy. Callers hold
+/// [`lock_hot_admission`], which already serializes admissions of one
+/// org; the row lock keeps a `queue_turn` decision on the victim from
+/// interleaving with the stamp [`mark_eviction`] writes.
+pub async fn pick_eviction_victim(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    exclude: Option<&SessionId>,
+) -> Result<Option<SessionRow>> {
+    let row = sqlx::query!(
+        "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, \
+                lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
+                forked_from, forked_at_turn \
+         FROM sessions \
+         WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL \
+           AND ($2::text IS NULL OR id <> $2) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM tasks \
+               WHERE tasks.session_id = sessions.id \
+                 AND tasks.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') \
+           ) \
+         ORDER BY last_activity_at, id \
+         FOR UPDATE SKIP LOCKED LIMIT 1",
+        org.as_str(),
+        exclude.map(SessionId::as_str)
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| session_row!(row)).transpose()
+}
+
+/// Stamps session `id` for eviction at `at` (§11a.2).
+///
+/// Only a `hot`, unstamped row is stamped, and the caller holds the
+/// row's lock from [`pick_eviction_victim`], so the stamp cannot land
+/// on a session that filled with a queued turn after it was chosen.
+/// Returns `false` when the row is no longer an unstamped hot session.
+pub async fn mark_eviction(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    at: DateTime<Utc>,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        "UPDATE sessions SET evict_requested_at = $2, updated_at = now() \
+         WHERE id = $1 AND state = 'hot' AND evict_requested_at IS NULL",
+        id.as_str(),
+        at
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Clears the eviction stamp of session `id`, if any (§11a.2).
+///
+/// Called when a stamped session leaves `hot` (its supervisor took it
+/// cold) and when a message queued while it was going to sleep warms it
+/// again from `cold`: either way no eviction is pending any more.
+pub async fn clear_eviction(conn: &mut PgConnection, id: &SessionId) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET evict_requested_at = NULL, updated_at = now() \
+         WHERE id = $1 AND evict_requested_at IS NOT NULL",
+        id.as_str()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// The next pending turn of a session: its oldest `pending` task, queued

@@ -495,3 +495,132 @@ async fn rls_denies_cross_org_access_to_session_tables() {
     assert!(denied.is_err(), "cross-org insert must be denied by RLS");
     tx.rollback().await.expect("rollback");
 }
+
+#[tokio::test]
+async fn eviction_picks_the_lru_idle_hot_session_and_unmarks_it_from_the_count() {
+    let (_url, mut conn) = fresh_conn().await;
+    let org = OrgName::new("seven30").unwrap();
+    // Three hot sessions: `oldest` idle and LRU, `busy` with a running
+    // turn, `queued` with a pending turn, `recent` idle but newer.
+    let oldest = "01JA0EXK2CHVARG90P8QW3S7D5";
+    let busy = "01JA0EXK2CHVARG90P8QW3S7D6";
+    let queued = "01JA0EXK2CHVARG90P8QW3S7D7";
+    let recent = "01JA0EXK2CHVARG90P8QW3S7D8";
+    for id in [oldest, busy, queued, recent] {
+        sessions::insert(&mut conn, &new_session(id, "seven30"))
+            .await
+            .expect("insert");
+    }
+    sqlx::query("UPDATE sessions SET last_activity_at = now() - interval '3 hours' WHERE id = $1")
+        .bind(oldest)
+        .execute(&mut conn)
+        .await
+        .expect("backdate oldest");
+    sqlx::query("UPDATE sessions SET last_activity_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(busy)
+        .execute(&mut conn)
+        .await
+        .expect("backdate busy");
+    sqlx::query("UPDATE sessions SET last_activity_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(queued)
+        .execute(&mut conn)
+        .await
+        .expect("backdate queued");
+    tasks::insert(
+        &mut conn,
+        &new_turn("01JA0EXK2CHVARG90P8QW3S7E0", busy, TaskState::Running),
+    )
+    .await
+    .expect("busy turn");
+    tasks::insert(
+        &mut conn,
+        &new_turn("01JA0EXK2CHVARG90P8QW3S7E1", queued, TaskState::Pending),
+    )
+    .await
+    .expect("queued turn");
+
+    assert_eq!(count_hot_by_org(&mut conn, &org).await.expect("count"), 4);
+    let victim = sessions::pick_eviction_victim(&mut conn, &org, None)
+        .await
+        .expect("pick")
+        .expect("a victim");
+    assert_eq!(victim.id, oldest, "the LRU idle session is the victim");
+
+    // Stamping stops the victim counting and excludes it from the next pick.
+    let mut tx = conn.begin().await.expect("tx");
+    assert!(
+        sessions::mark_eviction(&mut tx, &oldest.parse().unwrap(), Utc::now())
+            .await
+            .expect("mark")
+    );
+    assert_eq!(count_hot_by_org(&mut tx, &org).await.expect("count"), 3);
+    let next = sessions::pick_eviction_victim(&mut tx, &org, None)
+        .await
+        .expect("pick next")
+        .expect("another victim");
+    assert_eq!(
+        next.id, recent,
+        "busy and queued sessions are never victims"
+    );
+    // A second stamp of the same victim is refused.
+    assert!(
+        !sessions::mark_eviction(&mut tx, &oldest.parse().unwrap(), Utc::now())
+            .await
+            .expect("remark")
+    );
+    tx.commit().await.expect("commit");
+
+    // The session being warmed is never its own victim.
+    let spared = sessions::pick_eviction_victim(&mut conn, &org, Some(&recent.parse().unwrap()))
+        .await
+        .expect("pick spared");
+    assert!(
+        spared.is_none(),
+        "only busy, queued and stamped sessions remain"
+    );
+
+    // Clearing the stamp makes the session count and be pickable again.
+    sessions::clear_eviction(&mut conn, &oldest.parse().unwrap())
+        .await
+        .expect("clear");
+    assert_eq!(count_hot_by_org(&mut conn, &org).await.expect("count"), 4);
+    let again = sessions::pick_eviction_victim(&mut conn, &org, None)
+        .await
+        .expect("pick again")
+        .expect("victim again");
+    assert_eq!(again.id, oldest);
+}
+
+#[tokio::test]
+async fn eviction_pick_skips_a_row_locked_by_a_racing_turn() {
+    let (owner_url, mut conn) = fresh_conn().await;
+    let org = OrgName::new("seven30").unwrap();
+    let locked = "01JA0EXK2CHVARG90P8QW3S7D5";
+    let free = "01JA0EXK2CHVARG90P8QW3S7D6";
+    sessions::insert(&mut conn, &new_session(locked, "seven30"))
+        .await
+        .expect("insert locked");
+    sessions::insert(&mut conn, &new_session(free, "seven30"))
+        .await
+        .expect("insert free");
+    sqlx::query("UPDATE sessions SET last_activity_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(locked)
+        .execute(&mut conn)
+        .await
+        .expect("backdate locked");
+
+    // Another transaction holds the LRU row's lock, as `queue_turn` does
+    // while queueing a turn on it: the pick must skip it, not wait.
+    let mut holder = PgConnection::connect(&owner_url).await.expect("holder");
+    let mut held_tx = holder.begin().await.expect("held tx");
+    sessions::lock_state(&mut held_tx, &locked.parse().unwrap())
+        .await
+        .expect("lock the LRU row");
+    let victim = sessions::pick_eviction_victim(&mut conn, &org, None)
+        .await
+        .expect("pick")
+        .expect("the unlocked idle session");
+    assert_eq!(victim.id, free);
+    held_tx.rollback().await.expect("release");
+    holder.close().await.expect("close holder");
+}

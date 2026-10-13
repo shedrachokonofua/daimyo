@@ -529,15 +529,24 @@ async fn create_makes_a_hot_session_and_three_turns_share_its_context() {
     engine.await.expect("stops");
 }
 
+/// The one rejection eviction cannot help: the org's only hot session is
+/// mid-message, so there is no idle victim and the create is rejected
+/// exactly as before. (The all-idle case evicts instead — see
+/// `creating_at_the_limit_evicts_the_lru_idle_session`.)
 #[tokio::test]
 async fn a_second_hot_session_past_the_quota_is_rejected() {
-    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 1).await;
+    let harness = Harness::new(Duration::from_secs(86_400), Duration::from_secs(86_400), 1).await;
     let sessions = harness.sessions();
     let principal = harness.principal();
-    sessions
-        .create(&principal, &harness.create(None))
+    let busy = sessions
+        .create(
+            &principal,
+            &harness.create(Some(json!({"sleepMs": 30_000, "n": 1}))),
+        )
         .await
         .expect("first");
+    let (engine, shutdown) = start(harness.deps.clone());
+    until_turn(&harness, &busy.id, |turn| turn.state == TaskState::Running).await;
     let error = sessions
         .create(&principal, &harness.create(None))
         .await
@@ -547,6 +556,328 @@ async fn a_second_hot_session_past_the_quota_is_rejected() {
         error.extra.get("limit").and_then(|value| value.as_str()),
         Some("sessions")
     );
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// Backdates a session's last activity, so it becomes the org's
+/// least-recently-used hot session without waiting out a real idle window.
+async fn backdate_activity(harness: &Harness, id: &SessionId, hours: i64) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE sessions SET last_activity_at = now() - ($2 * interval '1 hour') WHERE id = $1",
+    )
+    .bind(id.as_str())
+    .bind(hours)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+}
+
+/// The `daimyo.session.v1` events on a session's log, oldest first.
+async fn session_events(harness: &Harness, id: &SessionId) -> Vec<CloudEvent> {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::sessions::sync_log(&mut conn, id).await.unwrap();
+    let events = daimyo_store::sessions::log_after(&mut conn, id, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.r#type == daimyo_types::events::SESSION_V1)
+        .collect();
+    conn.close().await.unwrap();
+    events
+}
+
+#[tokio::test]
+async fn creating_at_the_limit_evicts_the_lru_idle_session() {
+    // The idle TTL is long: nothing here goes cold on its own, so a cold
+    // victim can only have been evicted.
+    let harness = Harness::new(Duration::from_secs(86_400), Duration::from_secs(86_400), 2).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = deps_with(&harness, backend.clone(), true).await;
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let (engine, shutdown) = start(deps);
+
+    let lru = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("lru created");
+    let recent = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("recent created");
+    until_turn(&harness, &lru.id, |turn| turn.state.is_terminal()).await;
+    until_turn(&harness, &recent.id, |turn| turn.state.is_terminal()).await;
+    let lru_handle = harness.row(&lru.id).await.pod_handle.expect("lru pod");
+    // `lru` is now the least-recently-used idle hot session.
+    backdate_activity(&harness, &lru.id, 2).await;
+    backdate_activity(&harness, &recent.id, 1).await;
+
+    // The org is at its limit of 2: this create evicts `lru` instead of
+    // rejecting, through the same admission `warm` uses.
+    let third = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("created by evicting the LRU idle session");
+    assert_eq!(third.state, SessionState::Hot);
+
+    // Exactly the LRU session goes cold: workspace saved, pod deleted,
+    // eviction stamped gone; the newer idle session stays hot.
+    let cold = until_row(&harness, &lru.id, |row| row.state == SessionState::Cold).await;
+    assert!(
+        cold.pod_handle.is_none(),
+        "the victim's pod is finished: {cold:?}"
+    );
+    assert!(
+        cold.workspace_ref.is_some(),
+        "the victim's workspace was saved: {cold:?}"
+    );
+    assert!(
+        cold.evict_requested_at.is_none(),
+        "no eviction is pending once cold: {cold:?}"
+    );
+    until_pod_gone(backend.as_ref(), &Handle(lru_handle)).await;
+    assert!(
+        backend
+            .execs()
+            .iter()
+            .any(|(_, argv)| argv[0] == daimyo_launcher::SIDECAR_BIN && argv[1] == "snapshot"),
+        "the victim was snapshotted through its sidecar: {:?}",
+        backend.execs()
+    );
+    // `recent` was never stamped: evicting `lru` freed exactly one slot.
+    // (Its own supervisor may later idle it out only after the long TTL;
+    // state here proves it was not the eviction victim, together with
+    // the empty stamp and the still-live pod below.)
+    assert!(harness.row(&recent.id).await.evict_requested_at.is_none());
+
+    // The victim's log names the eviction, distinct from an idle cold.
+    // The eviction event is appended by admission; the victim's cold
+    // transition may land just after this read under load, so poll
+    // briefly for the pair to be visible together.
+    let mut events = session_events(&harness, &lru.id).await;
+    for _ in 0..40 {
+        if events.iter().any(|event| {
+            event.data.get("reason").and_then(Value::as_str) == Some("evicted")
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        events = session_events(&harness, &lru.id).await;
+    }
+    let evicted: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.data.get("state").and_then(Value::as_str) == Some("cold")
+                && event.data.get("reason").and_then(Value::as_str) == Some("evicted")
+        })
+        .collect();
+    assert_eq!(evicted.len(), 1, "exactly one eviction event: {events:?}");
+    assert!(
+        events.iter().any(|event| {
+            event.data.get("state").and_then(Value::as_str) == Some("cold")
+                && event.data.get("reason").is_some_and(Value::is_null)
+        }),
+        "the plain cold event follows: {events:?}"
+    );
+
+    // A message to the evicted session resumes it cold (evicting the now
+    // LRU `recent` in turn, the org still being at its limit).
+    send(&sessions, &harness, &lru.id, 2).await;
+    until_turn(&harness, &lru.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    assert_eq!(harness.row(&lru.id).await.state, SessionState::Hot);
+
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn resuming_a_cold_session_at_the_limit_evicts_the_lru_idle_session() {
+    let harness = Harness::new(Duration::from_secs(86_400), Duration::from_secs(86_400), 1).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let (engine, shutdown) = start(harness.deps.clone());
+
+    let cold = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    until_turn(&harness, &cold.id, |turn| turn.state.is_terminal()).await;
+    // Take it cold directly: the idle TTL is long, so only eviction or
+    // this write can move it.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    assert!(
+        daimyo_store::sessions::transition(
+            &mut conn,
+            &cold.id,
+            SessionState::Hot,
+            SessionState::Cold
+        )
+        .await
+        .unwrap()
+    );
+    conn.close().await.unwrap();
+    harness.until(&cold.id, SessionState::Cold).await;
+
+    let other = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("the freed slot admits another session");
+    until_turn(&harness, &other.id, |turn| turn.state.is_terminal()).await;
+    backdate_activity(&harness, &other.id, 1).await;
+
+    // The org is at its limit of 1 with `other` idle hot: a message to
+    // the cold session warms it by evicting `other`, not by rejecting.
+    send(&sessions, &harness, &cold.id, 2).await;
+    until_turn(&harness, &cold.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    harness.until(&other.id, SessionState::Cold).await;
+    let events = session_events(&harness, &other.id).await;
+    assert!(
+        events.iter().any(|event| {
+            event.data.get("state").and_then(Value::as_str) == Some("cold")
+                && event.data.get("reason").and_then(Value::as_str) == Some("evicted")
+        }),
+        "the victim's log names the eviction: {events:?}"
+    );
+
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn at_the_limit_of_busy_sessions_the_request_is_still_rejected() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 1).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    // A long-running turn: the only hot session is busy, never a victim.
+    let busy = sessions
+        .create(
+            &principal,
+            &harness.create(Some(json!({"sleepMs": 30_000, "n": 1}))),
+        )
+        .await
+        .expect("busy created");
+    let (engine, shutdown) = start(harness.deps.clone());
+    until_turn(&harness, &busy.id, |turn| turn.state == TaskState::Running).await;
+    // A queued turn behind it does not make it idle either.
+    send(&sessions, &harness, &busy.id, 2).await;
+
+    let error = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect_err("busy sessions are not evicted");
+    assert_eq!(error.kind, ProblemKind::QuotaExceeded);
+    assert_eq!(
+        error.extra.get("limit").and_then(|value| value.as_str()),
+        Some("sessions")
+    );
+    assert_eq!(
+        error
+            .extra
+            .get("retry_after")
+            .and_then(|value| value.as_u64()),
+        Some(30)
+    );
+    // The busy session was not stamped, let alone taken cold.
+    let row = harness.row(&busy.id).await;
+    assert_eq!(row.state, SessionState::Hot);
+    assert!(row.evict_requested_at.is_none(), "{row:?}");
+
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn two_creates_racing_at_the_limit_evict_distinct_victims() {
+    let harness = Harness::new(Duration::from_secs(86_400), Duration::from_secs(86_400), 2).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    // No supervisor runs yet: admissions alone must serialize.
+    let first = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("first");
+    let second = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("second");
+    backdate_activity(&harness, &first.id, 2).await;
+    backdate_activity(&harness, &second.id, 1).await;
+
+    let sessions_a = Sessions::new(harness.deps.clone());
+    let sessions_b = Sessions::new(harness.deps.clone());
+    let req_a = harness.create(None);
+    let req_b = harness.create(None);
+    let (made_a, made_b) = tokio::join!(
+        sessions_a.create(&principal, &req_a),
+        sessions_b.create(&principal, &req_b)
+    );
+    let made_a = made_a.expect("first racing create admitted");
+    let made_b = made_b.expect("second racing create admitted");
+
+    // No over-admission: exactly the two stamped victims stopped counting
+    // and the two new sessions took their slots.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let org = harness.org.clone();
+    let counted = daimyo_store::sessions::count_hot_by_org(&mut conn, &org)
+        .await
+        .unwrap();
+    assert_eq!(counted, 2, "the limit still holds");
+    for (id, want) in [
+        (&first.id, true),
+        (&second.id, true),
+        (&made_a.id, false),
+        (&made_b.id, false),
+    ] {
+        let row = daimyo_store::sessions::get(&mut conn, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.evict_requested_at.is_some(), want, "stamp of {id}");
+    }
+    conn.close().await.unwrap();
+
+    // With supervisors running, exactly those two victims go cold; the
+    // new sessions' rows stay hot (their supervisors may still be
+    // starting pods — `hot` is the admission state, and nothing evicts
+    // them: the org is exactly at its limit, not over it).
+    let (engine, shutdown) = start(harness.deps.clone());
+    harness.until(&first.id, SessionState::Cold).await;
+    harness.until(&second.id, SessionState::Cold).await;
+    assert_eq!(harness.row(&made_a.id).await.state, SessionState::Hot);
+    assert_eq!(harness.row(&made_b.id).await.state, SessionState::Hot);
+    assert!(
+        harness
+            .row(&made_a.id)
+            .await
+            .evict_requested_at
+            .is_none()
+    );
+    assert!(
+        harness
+            .row(&made_b.id)
+            .await
+            .evict_requested_at
+            .is_none()
+    );
+    for id in [&first.id, &second.id] {
+        let events = session_events(&harness, id).await;
+        let evicted = events
+            .iter()
+            .filter(|event| event.data.get("reason").and_then(Value::as_str) == Some("evicted"))
+            .count();
+        assert_eq!(evicted, 1, "one eviction event per victim: {events:?}");
+    }
+    shutdown.cancel();
+    engine.await.expect("stops");
 }
 
 /// E2E E regression: each turn records how its message arrived, so A2A and
