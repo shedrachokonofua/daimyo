@@ -2867,6 +2867,7 @@ struct FlakyBackend {
     /// until [`FlakyBackend::free_quota`].
     quota_refusals: std::sync::atomic::AtomicUsize,
     starts: std::sync::atomic::AtomicUsize,
+    quota_refused: tokio::sync::Notify,
 }
 
 impl FlakyBackend {
@@ -2878,6 +2879,7 @@ impl FlakyBackend {
             execs: std::sync::atomic::AtomicUsize::new(0),
             quota_refusals: std::sync::atomic::AtomicUsize::new(usize::MAX),
             starts: std::sync::atomic::AtomicUsize::new(0),
+            quota_refused: tokio::sync::Notify::new(),
         })
     }
 
@@ -2924,6 +2926,7 @@ impl Backend for FlakyBackend {
                 )
                 .is_ok()
         {
+            self.quota_refused.notify_one();
             // What KataPodBackend makes of a ResourceQuota 403.
             return Err(LaunchError::Capacity(
                 "pods \"task-x\" is forbidden: exceeded quota: qa-tasks, requested: requests.cpu=1"
@@ -3127,7 +3130,9 @@ async fn a_pod_the_quota_refuses_is_retried_until_it_starts() {
         .await
         .expect("created");
     let (engine, shutdown) = start(deps);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(10), backend.quota_refused.notified())
+        .await
+        .expect("the backend refuses a start before quota is freed");
     backend.free_quota();
     let turns = until_turn(&harness, &created.id, |turn| {
         numbered(turn, 1) && turn.state.is_terminal()
@@ -6159,6 +6164,81 @@ async fn warming_a_cold_session_launches_one_pod_and_writes_no_turn() {
     assert_eq!(last.data["state"], json!("hot"), "{last:?}");
     shutdown.cancel();
     engine.await.expect("stops");
+}
+
+/// Archiving a completed turn must not hold up the next hot message.
+#[tokio::test]
+async fn a_hot_message_runs_while_the_previous_turn_archive_is_blocked() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = CancellationToken::new();
+    let puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = endpoint.local_addr().unwrap();
+    let app = axum::Router::new().fallback({
+        let entered = entered.clone();
+        let release = release.clone();
+        let puts = puts.clone();
+        move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+            let entered = entered.clone();
+            let release = release.clone();
+            let puts = puts.clone();
+            async move {
+                use axum::response::IntoResponse;
+                if method != axum::http::Method::PUT || !uri.path().contains("/tasks/") {
+                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                }
+                assert!(!body.is_empty(), "archive PUT carries its record");
+                puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                entered.notify_one();
+                release.cancelled().await;
+                ([("etag", "\"test\"")], "").into_response()
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(endpoint, app).await.unwrap() });
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let (mut deps, _) = deps_with_capture(&harness, RecordingBackend::new());
+    let mut storage = daimyo_archive::StorageConfig::from_env();
+    storage.endpoint = format!("http://{address}");
+    Arc::get_mut(&mut deps).unwrap().archive = Some(Arc::new(daimyo_archive::TaskArchive::new(
+        daimyo_archive::ObjectStores::new(&storage),
+    )));
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(deps.clone());
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("first turn reaches archive PUT");
+    until_turn(&harness, &created.id, |turn| {
+        turn.state == TaskState::Succeeded && numbered(turn, 1)
+    })
+    .await;
+    send(&sessions, &harness, &created.id, 2).await;
+    until_turn(&harness, &created.id, |turn| {
+        turn.state == TaskState::Succeeded && numbered(turn, 2)
+    })
+    .await;
+    assert!(
+        !release.is_cancelled(),
+        "next turn runs before archive release"
+    );
+    assert_eq!(
+        puts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only one archive PUT is in flight for the session"
+    );
+    release.cancel();
+    shutdown.cancel();
+    engine.await.unwrap();
+    assert_eq!(
+        puts.load(std::sync::atomic::Ordering::SeqCst),
+        8,
+        "shutdown drains all four archive objects for both turns"
+    );
+    server.abort();
 }
 
 /// A cold session resumed by a message records exactly one cold-resume
