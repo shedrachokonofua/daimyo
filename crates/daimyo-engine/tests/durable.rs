@@ -638,6 +638,7 @@ impl Rig {
         let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
         Arc::new(daimyo_engine::EngineDeps {
             store: self.store.share(),
+            live: None,
             backend: self.backend.clone(),
             broker,
             archive: Some(Arc::new(daimyo_archive::TaskArchive::new(

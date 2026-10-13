@@ -219,6 +219,7 @@ impl Harness {
         ));
         let deps = Arc::new(EngineDeps {
             store: store.share(),
+            live: None,
             backend: Arc::new(FakeBackend::new()),
             broker,
             archive: None,
@@ -1794,6 +1795,7 @@ async fn a_crashed_engine_is_adopted() {
     cfg.replica_id = format!("adopt-{}", ulid::Ulid::generate());
     let deps = Arc::new(EngineDeps {
         store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
         backend: harness.deps.backend.clone(),
         broker: harness.deps.broker.clone(),
         archive: None,
@@ -2035,6 +2037,7 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
     cfg.replica_id = format!("blocked-{}", ulid::Ulid::generate());
     let deps = Arc::new(EngineDeps {
         store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
         backend: Arc::new(BlockingBackend {
             url: agent.url().clone(),
         }),
@@ -2100,6 +2103,7 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
     cfg.replica_id = format!("resume-{}", ulid::Ulid::generate());
     let deps = Arc::new(EngineDeps {
         store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
         backend: backend.clone(),
         broker: harness.deps.broker.clone(),
         archive: Some(Arc::new(daimyo_archive::TaskArchive::new(stores))),
@@ -2267,6 +2271,7 @@ async fn a_turn_past_its_model_budget_fails() {
     cfg.replica_id = format!("budget-{}", ulid::Ulid::generate());
     let deps = Arc::new(EngineDeps {
         store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
         backend: Arc::new(FakeBackend::new()),
         broker,
         archive: None,
@@ -2596,6 +2601,7 @@ async fn deps_with_authz(
     };
     Arc::new(EngineDeps {
         store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
         backend,
         broker: harness.deps.broker.clone(),
         archive,
@@ -3036,6 +3042,7 @@ fn with_cfg(deps: &Arc<EngineDeps>, change: impl FnOnce(&mut EngineConfig)) -> A
     change(&mut cfg);
     Arc::new(EngineDeps {
         store: deps.store.share(),
+        live: deps.live.clone(),
         backend: deps.backend.clone(),
         broker: deps.broker.clone(),
         archive: deps.archive.clone(),
@@ -4104,6 +4111,7 @@ async fn cancelling_a_turn_while_its_grader_runs_cancels_both() {
     let base = deps_with_authz(&harness, backend, false, permitting()).await;
     let deps = Arc::new(EngineDeps {
         store: base.store.share(),
+        live: base.live.clone(),
         backend: base.backend.clone(),
         broker: base.broker.clone(),
         archive: None,
@@ -4290,6 +4298,7 @@ fn deps_with_capture(
     (
         Arc::new(EngineDeps {
             store: harness.deps.store.share(),
+            live: harness.deps.live.clone(),
             backend: backend.clone(),
             broker: harness.deps.broker.clone(),
             archive: Some(Arc::new(daimyo_archive::TaskArchive::new(stores))),
@@ -4442,6 +4451,7 @@ async fn forking_a_session_at_a_turn_copies_its_context() {
     let broker = storage_broker(&harness);
     let deps = Arc::new(EngineDeps {
         store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
         backend: backend.clone(),
         broker,
         archive: deps0.archive.clone(),
@@ -4673,6 +4683,7 @@ async fn launched_s3_prefixes(grant: GrantSpec) -> (SessionId, Vec<String>) {
     let backend = RecordingBackend::new();
     let deps = Arc::new(EngineDeps {
         store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
         backend: backend.clone(),
         broker: storage_broker(&harness),
         archive: None,
@@ -4767,6 +4778,7 @@ async fn launched_mount_prefixes(
     // A memory mount is resolved at launch, so the engine needs the archive.
     let deps = Arc::new(EngineDeps {
         store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
         backend: backend.clone(),
         broker: storage_broker(&harness),
         // A memory mount is resolved at launch, so the engine needs the archive.
@@ -5049,6 +5061,7 @@ async fn gateway_deps(harness: &Harness, gateway: Arc<Gateway>) -> Arc<EngineDep
     cfg.replica_id = format!("gateway-{}", ulid::Ulid::generate());
     Arc::new(EngineDeps {
         store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
         backend: harness.deps.backend.clone(),
         broker,
         archive: None,
@@ -5288,6 +5301,7 @@ fn deps_with_backend(harness: &Harness, backend: Arc<dyn Backend>) -> Arc<Engine
     cfg.replica_id = format!("warm-{}", ulid::Ulid::generate());
     Arc::new(EngineDeps {
         store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
         backend,
         broker: harness.deps.broker.clone(),
         archive: harness.deps.archive.clone(),
@@ -5631,4 +5645,97 @@ async fn warming_while_a_pod_is_starting_launches_no_second_pod() {
     assert_eq!(backend.starts(), 1, "the starting pod is the only launch");
     shutdown.cancel();
     engine.await.expect("stops");
+}
+
+/// Live session deltas (X-live): the supervisor publishes them to the
+/// session's exact live subject, stamped with the turn, and never stores or
+/// counts them against the turn's durable progress events.
+#[tokio::test]
+async fn session_turns_publish_live_deltas_and_skip_storing_them() {
+    use futures::StreamExt;
+
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let router = daimyo_events::NatsRouter::connect(&daimyo_events::NatsConfig {
+        default: daimyo_events::NatsConn {
+            url: std::env::var("DAIMYO_TEST_NATS_URL")
+                .unwrap_or_else(|_| "nats://localhost:4222".to_owned()),
+            auth: daimyo_events::NatsAuth::None,
+        },
+        orgs: Default::default(),
+    })
+    .await
+    .expect("nats");
+    let org = OrgName::new(ORG).expect("org");
+    let client = router.client_for_org(&org).clone();
+    let agent = agent::ScriptedAgent::spawn().await;
+    let mut deps = deps_with(
+        &harness,
+        Arc::new(BlockingBackend {
+            url: agent.url().clone(),
+        }),
+        false,
+    )
+    .await;
+    Arc::get_mut(&mut deps).expect("unshared deps").live = Some(router);
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"liveDeltas": true, "n": 1}))),
+        )
+        .await
+        .expect("created");
+    let subject = daimyo_types::events::session_live_subject(&org, &created.id);
+    let mut inbound = client.subscribe(subject.clone()).await.expect("subscribe");
+    client.flush().await.expect("subscription registered");
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    assert_eq!(turns[0].state, TaskState::Succeeded);
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let mut deltas: Vec<Value> = Vec::new();
+    for _ in 0..4 {
+        let message = tokio::time::timeout(Duration::from_secs(10), inbound.next())
+            .await
+            .expect("a live delta arrives")
+            .expect("subscription open");
+        assert_eq!(message.subject.as_str(), subject);
+        deltas.push(serde_json::from_slice(&message.payload).expect("session delta"));
+    }
+    for (delta, kind) in deltas
+        .iter()
+        .zip(["text", "reasoning", "tool_args", "tool_output"])
+    {
+        assert_eq!(delta["type"], "text_delta", "{delta:#?}");
+        assert_eq!(delta["kind"], kind, "{delta:#?}");
+        assert_eq!(delta["turn"], 1, "{delta:#?}");
+        assert_eq!(delta["msg"], "live-msg", "{delta:#?}");
+        assert_eq!(delta["block"], 0, "{delta:#?}");
+        assert_eq!(delta["text"], "x".repeat(2048), "{delta:#?}");
+    }
+    let durable = replay(&harness, &created.id, None).await;
+    assert!(
+        durable
+            .iter()
+            .all(|event| event.data["type"] != "text_delta")
+    );
+    let task = turns
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .expect("turn 1")
+        .task_id()
+        .expect("task id");
+    assert_eq!(relayed(&harness, &task).await, 1, "deltas are never stored");
+    let final_text = durable
+        .iter()
+        .map(|event| &event.data)
+        .find(|data| data["type"] == "text")
+        .expect("the final text event");
+    assert_eq!(
+        final_text["turn"], 1,
+        "the final event is stamped with the turn"
+    );
 }

@@ -232,6 +232,14 @@ impl Journal {
 
     /// Appends events; a tool result flushes and syncs at once (§8.7).
     pub async fn append(&mut self, events: Vec<IncomingEvent>) -> Result<u64, Error> {
+        if events
+            .iter()
+            .any(|event| matches!(event.event, AgentEvent::TextDelta { .. }))
+        {
+            return Err(Error::SnapshotRequest(
+                "text_delta events are live-only and cannot be journaled".to_owned(),
+            ));
+        }
         let has_tool_result = events
             .iter()
             .any(|event| matches!(event.event, AgentEvent::ToolResult { .. }));

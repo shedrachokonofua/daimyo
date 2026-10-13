@@ -157,6 +157,7 @@ impl Harness {
         let authorizer = Arc::new(daimyo_authz::Authorizer::new(&[]).expect("baseline loads"));
         let deps = Arc::new(EngineDeps {
             store: store.share(),
+            live: None,
             backend: Arc::new(FakeBackend::new()),
             broker,
             archive: None,

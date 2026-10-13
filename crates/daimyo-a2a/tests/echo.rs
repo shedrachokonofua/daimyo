@@ -60,7 +60,7 @@ async fn stream_yields_started_event_and_result() {
 
     assert!(matches!(&items[0], StreamItem::Started { task_id } if !task_id.is_empty()));
     assert!(items.iter().any(
-        |item| matches!(item, StreamItem::Event(AgentEvent::Text { text }) if text == "echo")
+        |item| matches!(item, StreamItem::Event(AgentEvent::Text { text, .. }) if text == "echo")
     ));
     match items.last() {
         Some(StreamItem::Terminal(Terminal::Result(result))) => {

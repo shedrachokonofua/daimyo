@@ -186,6 +186,20 @@ pub enum FileChangeKind {
     Delete,
 }
 
+/// The content carried by an incremental, live-only text event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaKind {
+    /// Assistant text.
+    Text,
+    /// Model reasoning.
+    Reasoning,
+    /// Incremental tool arguments.
+    ToolArgs,
+    /// Incremental tool output.
+    ToolOutput,
+}
+
 /// One progress event of the shared agent vocabulary (§13.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -194,10 +208,35 @@ pub enum AgentEvent {
     Text {
         /// The text.
         text: String,
+        /// Message identity shared with its live deltas.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        msg: Option<String>,
+        /// Content block identity shared with its live deltas.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<u32>,
     },
     /// Model reasoning trace.
     Reasoning {
         /// The reasoning text.
+        text: String,
+        /// Message identity shared with its live deltas.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        msg: Option<String>,
+        /// Content block identity shared with its live deltas.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<u32>,
+    },
+    /// Incremental content for live delivery only, never durable progress.
+    TextDelta {
+        /// Message identity, chosen by the agent.
+        msg: String,
+        /// Content block within the message.
+        block: u32,
+        /// Content kind.
+        kind: DeltaKind,
+        /// Unicode scalar offset in the content block.
+        offset: u64,
+        /// The incremental content.
         text: String,
     },
     /// A tool call started.
@@ -442,17 +481,60 @@ mod tests {
     }
 
     #[test]
+    fn live_deltas_round_trip_all_content_kinds() {
+        for (kind, wire) in [
+            (DeltaKind::Text, "text"),
+            (DeltaKind::Reasoning, "reasoning"),
+            (DeltaKind::ToolArgs, "tool_args"),
+            (DeltaKind::ToolOutput, "tool_output"),
+        ] {
+            let event = AgentEvent::TextDelta {
+                msg: "m1".into(),
+                block: 2,
+                kind,
+                offset: u64::MAX,
+                text: "chunk".into(),
+            };
+            let value = serde_json::to_value(&event).unwrap();
+            assert_eq!(
+                value,
+                json!({
+                    "type": "text_delta", "msg": "m1", "block": 2,
+                    "kind": wire, "offset": u64::MAX, "text": "chunk"
+                })
+            );
+            assert_eq!(serde_json::from_value::<AgentEvent>(value).unwrap(), event);
+        }
+    }
+
+    #[test]
+    fn final_text_identity_is_optional_and_preserved() {
+        for tag in ["text", "reasoning"] {
+            let legacy = json!({"type": tag, "text": "complete"});
+            let event: AgentEvent = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(serde_json::to_value(event).unwrap(), legacy);
+            let identified = json!({"type": tag, "text": "complete", "msg": "m1", "block": 0});
+            let event: AgentEvent = serde_json::from_value(identified.clone()).unwrap();
+            assert_eq!(serde_json::to_value(event).unwrap(), identified);
+        }
+    }
+
+    #[test]
     fn agent_events_use_the_spec_tag_and_fields() {
         let cases: Vec<(AgentEvent, &str)> = vec![
             (
                 AgentEvent::Text {
                     text: "thinking".into(),
+                    msg: None,
+                    block: None,
                 },
                 "text",
             ),
             (
                 AgentEvent::Reasoning {
                     text: "because".into(),
+                    msg: None,
+                    block: None,
                 },
                 "reasoning",
             ),

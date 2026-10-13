@@ -756,6 +756,9 @@ impl Supervisor {
                 }
                 Ok(None)
             }
+            // One-shot tasks have no live session subscriber. Deltas never
+            // enter the durable relay or consume replay/event limits.
+            StreamItem::TextDelta(_) => Ok(None),
             StreamItem::Event(event) => {
                 self.relay(event).await?;
                 Ok(None)
@@ -1175,6 +1178,7 @@ impl Supervisor {
                 }
                 item = stream.next() => match item {
                     Some(Ok(StreamItem::Event(event))) => self.relay(event).await?,
+                    Some(Ok(StreamItem::TextDelta(_))) => {},
                     // A resubscribe opens with the replayed A2A task; one
                     // naming another A2A task belongs to a replaced instance,
                     // whose events are not this task's (§8.5).

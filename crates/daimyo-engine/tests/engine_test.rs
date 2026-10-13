@@ -468,6 +468,7 @@ impl Harness {
         let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
         Arc::new(daimyo_engine::EngineDeps {
             store: self.store.share(),
+            live: None,
             backend,
             broker,
             archive,
@@ -498,6 +499,7 @@ impl Harness {
         let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
         Arc::new(daimyo_engine::EngineDeps {
             store: plain.store.share(),
+            live: plain.live.clone(),
             backend: plain.backend.clone(),
             broker: plain.broker.clone(),
             archive: None,
@@ -552,6 +554,7 @@ impl Harness {
         let plain = self.deps_with_options(lease_ttl, backend, None);
         Arc::new(daimyo_engine::EngineDeps {
             store: plain.store.share(),
+            live: plain.live.clone(),
             backend: plain.backend.clone(),
             broker: plain.broker.clone(),
             archive,
@@ -979,6 +982,83 @@ async fn happy_path_succeeds_with_relayed_events_and_cleanup() {
         .filter(|event| event.event.r#type == daimyo_types::events::TASK_EVENT_V1)
         .count();
     assert!(relayed >= 1, "the agent's text event is relayed");
+}
+
+#[tokio::test]
+async fn one_shot_tasks_drop_deltas_without_consuming_event_caps() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Echo).await);
+    let base = harness.deps_with_backend(Duration::from_secs(30), backend);
+    let mut cfg = base.cfg.clone();
+    cfg.caps.max_events = 1;
+    cfg.caps.max_event_bytes = 128;
+    let deps = replica_of(&base, &base.metrics, cfg);
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"liveDeltas": true})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Succeeded, "{row:?}");
+    let progress = harness.progress(&created.id).await;
+    assert_eq!(progress.len(), 1, "only the final text is durable");
+    assert_eq!(progress[0]["type"], "text");
+    assert_eq!(progress[0]["msg"], "live-msg");
+    assert!(progress.iter().all(|event| event["type"] != "text_delta"));
+}
+
+#[tokio::test]
+async fn cancellation_drains_final_events_past_live_deltas() {
+    let harness = Harness::new(None).await;
+    let (agent, release) = ScriptedAgent::spawn_gated().await;
+    let backend = Arc::new(ScriptedBackend {
+        agent,
+        calls: Mutex::new(Vec::new()),
+    });
+    let base = harness.deps_with_backend(Duration::from_secs(30), backend);
+    let mut cfg = base.cfg.clone();
+    cfg.cancel_grace = Duration::from_secs(30);
+    let deps = replica_of(&base, &base.metrics, cfg);
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"liveDeltas": true})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    harness
+        .wait_for_state(&created.id, TaskState::Running)
+        .await;
+    admission
+        .cancel(&harness.principal(), &created.id, None)
+        .await
+        .expect("cancel");
+    harness
+        .wait_for_state(&created.id, TaskState::Canceling)
+        .await;
+    // The gate puts every delta and the final text inside cancellation drain,
+    // without racing a timer against the supervisor on a loaded test host.
+    release.notify_one();
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Canceled);
+    let progress = harness.progress(&created.id).await;
+    assert_eq!(
+        progress.len(),
+        1,
+        "the final text after deltas must be drained"
+    );
+    assert_eq!(progress[0]["type"], "text");
+    assert_eq!(progress[0]["msg"], "live-msg");
 }
 
 #[tokio::test]
@@ -2953,6 +3033,7 @@ fn deps_with_hook(harness: &Harness, hook: Arc<RecordingHook>) -> Arc<daimyo_eng
     let plain = harness.deps(Duration::from_secs(30));
     Arc::new(daimyo_engine::EngineDeps {
         store: plain.store.share(),
+        live: plain.live.clone(),
         backend: plain.backend.clone(),
         broker: plain.broker.clone(),
         archive: plain.archive.clone(),
@@ -3167,6 +3248,7 @@ fn replica_of(
 ) -> Arc<daimyo_engine::EngineDeps> {
     Arc::new(daimyo_engine::EngineDeps {
         store: base.store.share(),
+        live: base.live.clone(),
         backend: base.backend.clone(),
         broker: base.broker.clone(),
         archive: base.archive.clone(),
@@ -4707,6 +4789,7 @@ fn deps_with_runner_image(
     let plain = harness.deps(Duration::from_secs(30));
     Arc::new(daimyo_engine::EngineDeps {
         store: plain.store.share(),
+        live: plain.live.clone(),
         backend: plain.backend.clone(),
         broker: plain.broker.clone(),
         archive: None,

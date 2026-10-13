@@ -1,8 +1,8 @@
-//! A deliberately broken agent: wrong card skills, a non-vocabulary event,
+//! A deliberately broken agent: wrong card skills, a malformed known event,
 //! and an ignored cancel.
 //!
-//! The sample-input stream emits a `bogus_event` data part (so the client
-//! errors) and then completes. The long-running (sleep-input) stream behaves
+//! The sample-input stream emits a `text` data part missing its required text
+//! (so the client errors) and then completes. The long-running stream behaves
 //! like a normal agent but ignores `tasks/cancel`, so the cancel check times
 //! out. `tasks/resubscribe` replays correctly, and `/status` tracks the
 //! long-running task.
@@ -288,12 +288,12 @@ async fn run_broken(task: InFlight) {
         .await;
         return;
     }
-    // Break: a status update outside the §13.4 vocabulary.
+    // Break: a known event missing the required `text` field.
     emit(status_event(
         &task.task_id,
         &task.context_id,
         TaskState::Working,
-        Some(json!({"type": "bogus_event", "x": 1})),
+        Some(json!({"type": "text"})),
         false,
     ))
     .await;

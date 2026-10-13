@@ -358,6 +358,8 @@ pub async fn send_message(
 ///
 /// The stream spans every turn. `Last-Event-ID` (or the `after` query
 /// parameter) resumes the replay; the SSE `id` is the session-wide sequence.
+/// Live `delta` frames have no id and are never replayed. Idle connections
+/// receive a `ping` comment every 15 seconds.
 #[utoipa::path(
     get,
     path = "/v1/sessions/{id}/events",
@@ -378,27 +380,127 @@ pub async fn session_events(
     headers: HeaderMap,
     Query(query): Query<crate::routes::tasks::AfterQuery>,
 ) -> Response {
-    // Reading the session authorizes the stream.
-    if let Err(problem) = state.sessions().get(&principal, &session).await {
-        return crate::problem_response(problem);
-    }
-    let after = query.after.or_else(|| last_event_id(&headers));
-    let stream = daimyo_engine::session::session_event_stream(
-        state.store().share(),
-        session,
-        after.filter(|value| *value > 0),
-    );
-    use futures::StreamExt;
-    let frames = stream.map(|item| {
-        Ok::<_, std::convert::Infallible>(match item {
-            Ok(event) => sse_frame(&event),
-            Err(err) => {
-                tracing::warn!(error = ?err, "session event stream failed");
-                sse_comment("stream error")
+    session_events_with_ping(
+        State(state),
+        axum::Extension(principal),
+        Path(session),
+        headers,
+        Query(query),
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+/// The session stream handler with an injectable keepalive period.
+#[doc(hidden)]
+pub async fn session_events_with_ping(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+    headers: HeaderMap,
+    Query(query): Query<crate::routes::tasks::AfterQuery>,
+    ping_period: Duration,
+) -> Response {
+    let view = match state.sessions().get(&principal, &session).await {
+        Ok(view) => view,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    // Live delivery is optional; a disconnected broker must not block replay.
+    // Subscribe before replay so finals can suppress deltas queued during it.
+    let client = state.nats.client_for_org(&view.org);
+    let mut live = match tokio::time::timeout(Duration::from_secs(1), async {
+        let live = client
+            .subscribe(daimyo_types::events::session_live_subject(
+                &view.org, &session,
+            ))
+            .await
+            .map_err(|error| error.to_string())?;
+        client.flush().await.map_err(|error| error.to_string())?;
+        Ok::<_, String>(live)
+    })
+    .await
+    {
+        Ok(Ok(live)) => Some(live),
+        Ok(Err(error)) => {
+            tracing::warn!(%session, %error, "live subscription unavailable; replaying durable events only");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(%session, "live subscription timed out; replaying durable events only");
+            None
+        }
+    };
+    let mut after = query
+        .after
+        .or_else(|| last_event_id(&headers))
+        .unwrap_or(0)
+        .max(0);
+    let frames = async_stream::stream! {
+        use futures::StreamExt;
+        let mut finalized = std::collections::HashMap::<(u32, u32), std::collections::HashSet<String>>::new();
+        let mut poll = tokio::time::interval(Duration::from_secs(1));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut replay = true;
+        loop {
+            if replay {
+                match daimyo_engine::session::session_log_page(state.store(), &session, after, 500).await {
+                    Ok((closed, page)) => {
+                        let full = page.len() == 500;
+                        for event in page {
+                            if let Some((turn, msg, block)) = finalized_block(&event) {
+                                finalized.entry((turn, block)).or_default().insert(msg);
+                            }
+                            after = event.sequence;
+                            yield Ok::<_, std::convert::Infallible>(sse_frame(&event));
+                        }
+                        if full { continue; }
+                        if closed { break; }
+                        replay = false;
+                        poll.reset();
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = ?error, "session event stream failed");
+                        yield Ok(sse_comment("stream error"));
+                        break;
+                    }
+                }
             }
-        })
-    });
+            tokio::select! {
+                _ = poll.tick() => { replay = true; }
+                _ = ping.tick() => { yield Ok(sse_comment("ping")); }
+                message = async {
+                    match live.as_mut() {
+                        Some(live) => live.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(message) = message else { live = None; continue; };
+                    let Ok(delta) = serde_json::from_slice::<daimyo_types::events::SessionLiveDelta>(&message.payload) else { continue; };
+                    if let daimyo_types::contract::AgentEvent::TextDelta { ref msg, block, .. } = delta.event
+                        && !finalized.get(&(delta.turn, block)).is_some_and(|messages| messages.contains(msg))
+                        && let Ok(data) = serde_json::to_string(&delta)
+                    {
+                        yield Ok(format!("event: delta\ndata: {data}\n\n"));
+                    }
+                }
+            }
+        }
+    };
     crate::sse_response(axum::body::Body::from_stream(frames))
+}
+
+fn finalized_block(event: &daimyo_types::events::CloudEvent) -> Option<(u32, String, u32)> {
+    let data = &event.data;
+    if !matches!(data.get("type")?.as_str()?, "text" | "reasoning") {
+        return None;
+    }
+    Some((
+        u32::try_from(data.get("turn")?.as_u64()?).ok()?,
+        data.get("msg")?.as_str()?.to_owned(),
+        u32::try_from(data.get("block")?.as_u64()?).ok()?,
+    ))
 }
 
 /// `POST /v1/sessions/{id}:close`, `POST /v1/sessions/{id}:upgrade`,

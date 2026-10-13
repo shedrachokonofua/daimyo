@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::contract::AgentEvent;
 use crate::ids::{AgentName, OrgName, ProjectName, SessionId, TaskId};
 
 /// CloudEvent type: a task changed state (§12.1).
@@ -154,6 +155,25 @@ pub fn session_subject(
     )
 }
 
+/// Core NATS subject for ephemeral session deltas, outside durable streams.
+pub fn session_live_subject(org: &OrgName, session: &SessionId) -> String {
+    format!(
+        "daimyo.{}.live.sessions.{}",
+        subject_token(org),
+        subject_token(session)
+    )
+}
+
+/// A live-only agent delta stamped with its turn by the session supervisor.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionLiveDelta {
+    /// Session turn, assigned by the supervisor rather than the agent.
+    pub turn: u32,
+    /// The `TextDelta` event, flattened into the live wire payload.
+    #[serde(flatten)]
+    pub event: AgentEvent,
+}
+
 /// A session's resource path, the `subject` of its CloudEvents (§12.1).
 pub fn session_resource(agent: &AgentName, session: &SessionId) -> String {
     format!("agents/{agent}/sessions/{session}")
@@ -236,6 +256,39 @@ mod tests {
             AgentName::new("marrow").unwrap(),
             TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
         )
+    }
+
+    #[test]
+    fn live_session_delta_has_a_flat_payload_and_ephemeral_subject() {
+        use crate::contract::DeltaKind;
+        let (org, _, _, _) = ids();
+        let session = SessionId::new("01JA0EXK2CHVARG90P8QW3S7D5").unwrap();
+        assert_eq!(
+            session_live_subject(&org, &session),
+            "daimyo.seven30.live.sessions.01JA0EXK2CHVARG90P8QW3S7D5"
+        );
+        let envelope = SessionLiveDelta {
+            turn: 7,
+            event: AgentEvent::TextDelta {
+                msg: "m1".into(),
+                block: 0,
+                kind: DeltaKind::Text,
+                offset: 0,
+                text: "hello".into(),
+            },
+        };
+        let value = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "type": "text_delta", "turn": 7, "msg": "m1", "block": 0,
+                "kind": "text", "offset": 0, "text": "hello"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<SessionLiveDelta>(value).unwrap(),
+            envelope
+        );
     }
 
     #[test]

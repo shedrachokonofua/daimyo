@@ -57,7 +57,7 @@ impl Routes {
 }
 
 /// The bearer-authenticated `/v1` and A2A routes.
-fn authenticated_routes() -> Routes {
+fn authenticated_routes(session_ping: std::time::Duration) -> Routes {
     Routes::new()
         .route(
             "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks",
@@ -90,7 +90,22 @@ fn authenticated_routes() -> Routes {
             get(session_files::read_file),
         )
         .route("/v1/sessions/{id}/archive", get(session_files::get_archive))
-        .route("/v1/sessions/{id}/events", get(sessions::session_events))
+        .route(
+            "/v1/sessions/{id}/events",
+            get(
+                move |state, principal, session, headers, query| async move {
+                    sessions::session_events_with_ping(
+                        state,
+                        principal,
+                        session,
+                        headers,
+                        query,
+                        session_ping,
+                    )
+                    .await
+                },
+            ),
+        )
         .route(
             "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
             post(workflows::start_workflow_run),
@@ -280,10 +295,14 @@ fn public_routes() -> Routes {
 
 /// Every path the router mounts, in axum syntax (`{*rest}` for wildcards).
 pub fn mounted_paths() -> Vec<&'static str> {
-    [authenticated_routes(), mcp_routes(), public_routes()]
-        .into_iter()
-        .flat_map(|routes| routes.paths)
-        .collect()
+    [
+        authenticated_routes(std::time::Duration::from_secs(15)),
+        mcp_routes(),
+        public_routes(),
+    ]
+    .into_iter()
+    .flat_map(|routes| routes.paths)
+    .collect()
 }
 
 /// Builds the HTTP router over `state`.
@@ -293,13 +312,16 @@ pub fn mounted_paths() -> Vec<&'static str> {
 /// orchestrators reach them before any token exists. A handler panic is
 /// answered with a 500 `internal` problem.
 pub fn router(state: ApiState) -> Router {
+    router_with_session_ping(state, std::time::Duration::from_secs(15))
+}
+
+/// Builds the API with an injectable session keepalive period for acceptance tests.
+#[doc(hidden)]
+pub fn router_with_session_ping(state: ApiState, session_ping: std::time::Duration) -> Router {
     let shared = Arc::new(state);
-    let api = authenticated_routes()
-        .router
-        .route_layer(axum::middleware::from_fn_with_state(
-            shared.clone(),
-            authenticate,
-        ));
+    let api = authenticated_routes(session_ping).router.route_layer(
+        axum::middleware::from_fn_with_state(shared.clone(), authenticate),
+    );
     let routes = Router::new()
         .merge(api)
         .merge(mcp_routes().router)

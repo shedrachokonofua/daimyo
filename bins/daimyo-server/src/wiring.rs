@@ -124,6 +124,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     let sandbox = sandbox_service(&config, &store).await;
     let deps = Arc::new(EngineDeps {
         store: store.share(),
+        live: Some(nats.clone()),
         backend,
         broker,
         archive: Some(archive),
@@ -150,6 +151,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     let workflow_hook = Arc::new(WorkflowAdvanceHook::new(workflow_deps.clone()));
     let deps = Arc::new(EngineDeps {
         store: deps.store.share(),
+        live: deps.live.clone(),
         backend: deps.backend.clone(),
         broker: deps.broker.clone(),
         archive: deps.archive.clone(),
