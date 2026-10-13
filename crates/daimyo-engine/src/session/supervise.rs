@@ -3091,6 +3091,8 @@ async fn save_workspace(
         // stdout says what it stored. Logs go to stderr and are ignored.
         Ok(output) => match snapshot_result(&output.stdout) {
             Some(result) => {
+                deps.metrics
+                    .observe_snapshot_changed_files(&row.org_id, result.changed_files);
                 tracing::info!(%session, %key, bytes = result.bytes, sha256 = %result.sha256, "saved the session workspace");
                 record_workspace(
                     deps,
@@ -3139,11 +3141,13 @@ fn snapshot_failure(
 }
 
 /// What `daimyo-sidecar snapshot` prints on stdout once the object is
-/// stored: one JSON line `{bytes, sha256}` (§11a.2).
+/// stored: one JSON line `{bytes, sha256, changed_files, journal_position}` (§11a.2).
 #[derive(serde::Deserialize)]
 struct SnapshotResult {
     bytes: u64,
     sha256: String,
+    #[serde(default)]
+    changed_files: u64,
     #[serde(default)]
     journal_position: Option<daimyo_archive::journal::JournalPosition>,
 }
@@ -3355,6 +3359,21 @@ mod tests {
     fn old_snapshot_results_do_not_prove_journal_coverage() {
         let result = super::snapshot_result(br#"{"bytes":4,"sha256":"abc"}"#).unwrap();
         assert!(result.journal_position.is_none());
+        assert_eq!(result.changed_files, 0);
+    }
+
+    #[test]
+    fn snapshot_results_parse_changed_file_counts() {
+        let result = super::snapshot_result(
+            br#"{"bytes":4,"sha256":"abc","changed_files":3}"#,
+        )
+        .unwrap();
+        assert_eq!(result.changed_files, 3);
+        assert!(result.journal_position.is_none());
+        assert!(super::snapshot_result(
+            br#"{"bytes":4,"sha256":"abc","changed_files":-1}"#,
+        )
+        .is_none());
     }
 
     #[test]

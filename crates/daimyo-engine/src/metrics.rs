@@ -16,6 +16,8 @@
 //! - `lease_adoptions_total{result}`: the adoption scan's claims;
 //! - `session_snapshots_total{org,outcome}`: every session workspace
 //!   snapshot the engine asked a sidecar for ([`Metrics::observe_snapshot`]);
+//! - `session_snapshot_changed_files_total{org}`: files changed while packing
+//!   successfully uploaded crash-consistent session snapshots;
 //! - `session_snapshot_failures_total{org,reason}`: failed snapshot attempts,
 //!   including preparation before sidecar exec, by bounded failure stage;
 //! - `session_evictions_total{org,result}`: every idle hot session evicted to
@@ -37,7 +39,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 28] = [
+const INSTRUMENTS: [(&str, &str, &str); 29] = [
     (
         "daimyo_authz_policy_errors_total",
         "Cedar policy evaluation errors",
@@ -74,6 +76,11 @@ const INSTRUMENTS: [(&str, &str, &str); 28] = [
     (
         "daimyo_session_snapshots_total",
         "Session workspace snapshots by org and outcome.",
+        "counter",
+    ),
+    (
+        "daimyo_session_snapshot_changed_files_total",
+        "Files changed while packing successfully uploaded session workspace snapshots by org.",
         "counter",
     ),
     (
@@ -243,6 +250,7 @@ pub struct Metrics {
     spend_usd_total: CounterVec,
     lease_adoptions_total: IntCounterVec,
     session_snapshots_total: IntCounterVec,
+    session_snapshot_changed_files_total: IntCounterVec,
     session_snapshot_failures_total: IntCounterVec,
     session_restore_failures_total: IntCounterVec,
     session_evictions_total: IntCounterVec,
@@ -308,6 +316,14 @@ impl Metrics {
                 "Session workspace snapshots by org and outcome.",
             ),
             &["org", "outcome"],
+        )
+        .expect("metric names are valid");
+        let session_snapshot_changed_files_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_session_snapshot_changed_files_total",
+                "Files changed while packing successfully uploaded session workspace snapshots by org.",
+            ),
+            &["org"],
         )
         .expect("metric names are valid");
         let session_snapshot_failures_total = IntCounterVec::new(
@@ -488,6 +504,7 @@ impl Metrics {
             admission_rejections_total.clone(),
             lease_adoptions_total.clone(),
             session_snapshots_total.clone(),
+            session_snapshot_changed_files_total.clone(),
             session_snapshot_failures_total.clone(),
             session_restore_failures_total.clone(),
             session_evictions_total.clone(),
@@ -534,6 +551,7 @@ impl Metrics {
             spend_usd_total,
             lease_adoptions_total,
             session_snapshots_total,
+            session_snapshot_changed_files_total,
             session_snapshot_failures_total,
             session_restore_failures_total,
             session_evictions_total,
@@ -614,6 +632,13 @@ impl Metrics {
         self.session_snapshots_total
             .with_label_values(&[org, outcome])
             .inc();
+    }
+
+    /// Adds files changed during packing once the sidecar reports a successful upload.
+    pub(crate) fn observe_snapshot_changed_files(&self, org: &str, count: u64) {
+        self.session_snapshot_changed_files_total
+            .with_label_values(&[org])
+            .inc_by(count);
     }
 
     /// `snapshot_fallback` bypasses a broken journal; `cold` refuses an unsafe save.
@@ -884,6 +909,26 @@ mod tests {
             "daimyo_session_cold_resume_seconds",
         ] {
             assert!(body.contains(name), "metrics expose {name}");
+        }
+    }
+
+    #[test]
+    fn snapshot_changed_files_count_files_per_org() {
+        let metrics = Metrics::new();
+        assert!(metrics.render().contains(
+            "# TYPE daimyo_session_snapshot_changed_files_total counter"
+        ));
+        metrics.observe_snapshot_changed_files("o", 3);
+        metrics.observe_snapshot_changed_files("o", 2);
+        metrics.observe_snapshot_changed_files("other", 1);
+        metrics.observe_snapshot_changed_files("legacy", 0);
+        let body = metrics.render();
+        for sample in [
+            "daimyo_session_snapshot_changed_files_total{org=\"o\"} 5",
+            "daimyo_session_snapshot_changed_files_total{org=\"other\"} 1",
+            "daimyo_session_snapshot_changed_files_total{org=\"legacy\"} 0",
+        ] {
+            assert!(body.contains(sample), "missing {sample} in:\n{body}");
         }
     }
 

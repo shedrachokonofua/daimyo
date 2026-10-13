@@ -38,6 +38,9 @@ pub struct SnapshotResult {
     pub bytes: u64,
     /// Lowercase hex SHA-256 of the uploaded bytes.
     pub sha256: String,
+    /// Files that changed while packing the crash-consistent snapshot.
+    #[serde(default)]
+    pub changed_files: u64,
     /// Present only when the committed recovery point stayed fixed throughout
     /// packing and upload. Old sidecars and unavailable journals prove nothing.
     #[serde(default)]
@@ -47,7 +50,7 @@ pub struct SnapshotResult {
 /// Runs `snapshot --url <presigned PUT> [--dir <path>]`.
 ///
 /// Packs `dir` (default [`DEFAULT_WORKSPACE`]) and PUTs it. On success prints
-/// `{bytes, sha256}` as one JSON line on stdout.
+/// `{bytes, sha256, changed_files, journal_position}` as one JSON line on stdout.
 pub async fn snapshot_command(args: &[String]) -> Result<(), Error> {
     let (url, dir) = parse_url_dir(args, "snapshot")?;
     let before = committed_position().await;
@@ -59,6 +62,7 @@ pub async fn snapshot_command(args: &[String]) -> Result<(), Error> {
     let mut result = SnapshotResult {
         bytes: packed.bytes,
         sha256: packed.sha256.clone(),
+        changed_files: packed.changed_files.len() as u64,
         journal_position: None,
     };
     let uploaded = upload(&url, &packed).await;
@@ -261,6 +265,7 @@ async fn download_and_unpack(url: &Url, dir: &Path, spool: &Path) -> Result<Snap
     Ok(SnapshotResult {
         bytes,
         sha256: hex::encode(hasher.finalize()),
+        changed_files: 0,
         journal_position: None,
     })
 }
@@ -365,5 +370,17 @@ mod watermark_tests {
         );
         let legacy: SnapshotResult = serde_json::from_str(r#"{"bytes":1,"sha256":"abc"}"#).unwrap();
         assert_eq!(legacy.journal_position, None);
+        assert_eq!(legacy.changed_files, 0);
+    }
+
+    #[test]
+    fn snapshot_result_preserves_changed_file_count() {
+        let result: SnapshotResult = serde_json::from_str(
+            r#"{"bytes":1,"sha256":"abc","changed_files":3}"#,
+        )
+        .unwrap();
+        assert_eq!(result.changed_files, 3);
+        let encoded = serde_json::to_string(&result).unwrap();
+        assert_eq!(serde_json::from_str::<SnapshotResult>(&encoded).unwrap(), result);
     }
 }

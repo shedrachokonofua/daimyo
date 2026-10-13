@@ -27,7 +27,7 @@
 //! journaled, so the agent decides. The answer is journaled as the call's
 //! `tool_result` (§8.7).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -78,6 +78,8 @@ pub struct Journal {
     annotations: ToolAnnotationStore,
     /// The workspace as the last sync archived it, keyed by relative path.
     snapshot: HashMap<String, FileState>,
+    /// Entries captured during a write must be archived again, even if stat is unchanged.
+    dirty: HashSet<String>,
     workspace: PathBuf,
     staging: PathBuf,
     /// The session turn the pod is serving, when it serves turns.
@@ -223,6 +225,7 @@ impl Journal {
             guard,
             annotations: ToolAnnotationStore::default(),
             snapshot: HashMap::new(),
+            dirty: HashSet::new(),
             workspace,
             staging,
             turn: None,
@@ -345,7 +348,7 @@ impl Journal {
         })?;
         let changed: Vec<String> = current
             .iter()
-            .filter(|(path, state)| self.snapshot.get(*path) != Some(*state))
+            .filter(|(path, state)| self.dirty.contains(*path) || self.snapshot.get(*path) != Some(*state))
             .map(|(path, _)| path.clone())
             .collect();
         let deleted: Vec<String> = self
@@ -413,6 +416,7 @@ impl Journal {
             chain.increments.push(stored);
         }
         self.snapshot = current;
+        self.dirty = packed.changed_files.into_iter().collect();
         self.commit().await
     }
 
@@ -991,6 +995,7 @@ fn spool_events(staging: &Path, lines: &[JournalLine]) -> Result<archive::Packed
             path: spool.clone(),
             bytes: writer.bytes,
             sha256: hex::encode(writer.hash.finalize()),
+            changed_files: Vec::new(),
         })
     })();
     if result.is_err() {
@@ -1052,6 +1057,7 @@ fn pack_changed_into(
             context: "starting zstd".to_owned(),
             source,
         })?;
+    let mut changed_files = Vec::new();
     let result = (|| {
         let mut builder = tar::Builder::new(&mut encoder);
         builder.follow_symlinks(false);
@@ -1060,12 +1066,14 @@ fn pack_changed_into(
             // A path already gone before open has no body to tear; retain
             // the existing preflight behavior for transient workspace files.
             if path.symlink_metadata().is_ok() {
-                archive::append_entry(&mut builder, &path, Path::new(relative)).map_err(
+                if archive::append_entry(&mut builder, &path, Path::new(relative)).map_err(
                     |source| Error::Io {
                         context: format!("archiving {relative}"),
                         source,
                     },
-                )?;
+                )? {
+                    changed_files.push(relative.clone());
+                }
             }
         }
         builder.finish().map_err(|source| Error::Io {
@@ -1083,6 +1091,7 @@ fn pack_changed_into(
         path: spool.to_path_buf(),
         bytes,
         sha256,
+        changed_files,
     })
 }
 
