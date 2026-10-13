@@ -1020,6 +1020,7 @@ async fn cancellation_drains_final_events_past_live_deltas() {
     let backend = Arc::new(ScriptedBackend {
         agent,
         calls: Mutex::new(Vec::new()),
+        gone: std::sync::atomic::AtomicBool::new(false),
     });
     let base = harness.deps_with_backend(Duration::from_secs(30), backend);
     let mut cfg = base.cfg.clone();
