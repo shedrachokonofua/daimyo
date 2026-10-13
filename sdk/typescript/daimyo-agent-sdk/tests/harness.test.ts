@@ -269,6 +269,41 @@ async function run(agent: Agent, input: unknown, opts: { operation?: string; ses
 }
 
 describe("claude-code runner", () => {
+  test.each([0, 1])("flushes pending live fragments when the CLI ends with status %i", async (exit) => {
+    const transcript = join(dir, "partial.jsonl");
+    const records = [
+      { type: "stream_event", event: { type: "message_start", message: { id: "live", content: [] } } },
+      { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+      { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "a" } } },
+      { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "b" } } },
+    ];
+    writeFileSync(transcript, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+    const outcome = await run(agentFor(transcript, { exit }), { prompt: "hi" });
+    expect(outcome.state).toBe(exit === 0 ? "completed" : "failed");
+    expect(outcome.events.filter((event) => event["type"] === "text_delta")).toEqual([
+      { type: "text_delta", msg: "live", block: 0, kind: "text", offset: 0, text: "a" },
+      { type: "text_delta", msg: "live", block: 0, kind: "text", offset: 1, text: "b" },
+    ]);
+  });
+
+  test("flushes pending fragments before the authoritative block final", async () => {
+    const transcript = join(dir, "partial-final.jsonl");
+    const records = [
+      { type: "stream_event", event: { type: "message_start", message: { id: "live", content: [] } } },
+      { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+      { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "a" } } },
+      { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "b" } } },
+      { type: "assistant", message: { id: "live", role: "assistant", content: [{ type: "text", text: "ab" }] } },
+      { type: "result", subtype: "success", is_error: false, result: "ab" },
+    ];
+    writeFileSync(transcript, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+    const outcome = await run(agentFor(transcript), { prompt: "hi" });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.events.map((event) => event["type"])).toEqual(["text_delta", "text_delta", "text"]);
+    expect(outcome.events[1]).toMatchObject({ offset: 1, text: "b" });
+    expect(outcome.events[2]).toMatchObject({ msg: "live", block: 0, text: "ab" });
+  });
+
   test("maps a recorded Claude Code stream to Daimyo events and a {text} result", async () => {
     const outcome = await run(agentFor(`${FIXTURES}/claude-harness.jsonl`), { prompt: "Run the greeting command." });
     expect(outcome.state).toBe("completed");
@@ -296,7 +331,7 @@ describe("claude-code runner", () => {
     await run(agentFor(`${FIXTURES}/claude-harness.jsonl`), { prompt: "Summarize", files: ["notes.md", { path: "data/x.csv" }] });
     const [call] = recorded();
     if (call === undefined) throw new Error("the CLI was not launched");
-    expect(call.argv.slice(0, 5)).toEqual(["-p", "--output-format", "stream-json", "--verbose", "--model"]);
+    expect(call.argv.slice(0, 6)).toEqual(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model"]);
     expect(flag(call.argv, "--model")).toBe("moira/strong");
     expect(flag(call.argv, "--permission-mode")).toBe("dontAsk");
     expect(flag(call.argv, "--setting-sources")).toBe("user");
@@ -834,7 +869,8 @@ describe("codex and omp runners", () => {
     const outcome = await run(agentFor(`${FIXTURES}/omp-steps.jsonl`, { kind: "omp" }), { prompt: "five steps" });
     expect(outcome.state).toBe("completed");
     expect(outcome.terminal).toEqual({ result: { text: "Ran step-1 to step-5." } });
-    const types = outcome.events.map((event) => event["type"]);
+    expect(outcome.events.some((event) => event["type"] === "text_delta")).toBe(true);
+    const types = outcome.events.filter((event) => event["type"] !== "text_delta").map((event) => event["type"]);
     expect(types).toEqual([...Array.from({ length: 5 }, () => ["tool_call", "tool_result"]).flat(), "text"]);
     expect(outcome.events.filter((event) => event["type"] === "tool_call").map((event) => event["id"])).toEqual([
       "call_1",
@@ -849,7 +885,10 @@ describe("codex and omp runners", () => {
     const outcome = await run(agentFor(`${FIXTURES}/omp-steps.jsonl`, { kind: "omp", maxTurns: 2 }), { prompt: "five steps" });
     expect(outcome.state).toBe("failed");
     expect(outcome.terminal).toEqual({ message: "omp: error_max_turns (maxTurns 2)" });
-    expect(outcome.events.map((event) => event["type"])).toEqual(["tool_call", "tool_result", "tool_call", "tool_result", "reasoning"]);
+    expect(outcome.events.some((event) => event["type"] === "text_delta")).toBe(true);
+    expect(outcome.events.filter((event) => event["type"] !== "text_delta").map((event) => event["type"])).toEqual([
+      "tool_call", "tool_result", "tool_call", "tool_result", "reasoning",
+    ]);
   });
 
   test("omp: a task within maxTurns model calls completes", async () => {

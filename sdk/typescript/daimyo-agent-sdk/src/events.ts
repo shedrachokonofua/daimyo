@@ -1,7 +1,15 @@
 /** Shared agent event vocabulary (spec §13.4). */
 
-export type TextEvent = { type: "text"; text: string };
-export type ReasoningEvent = { type: "reasoning"; text: string };
+export type TextEvent = { type: "text"; text: string; msg?: string; block?: number };
+export type ReasoningEvent = { type: "reasoning"; text: string; msg?: string; block?: number };
+export type TextDeltaEvent = {
+  type: "text_delta";
+  msg: string;
+  block: number;
+  kind: "text" | "reasoning" | "tool_args" | "tool_output";
+  offset: number;
+  text: string;
+};
 export type ToolCallEvent = { type: "tool_call"; id: string; name: string; args?: unknown };
 export type ToolResultEvent = { type: "tool_result"; id: string; ok: boolean; summary: string };
 export type FileChangeKind = "create" | "modify" | "delete";
@@ -14,6 +22,7 @@ export type DoneEvent = { type: "done"; result?: unknown; blocked?: { reason: st
 export type AgentEvent =
   | TextEvent
   | ReasoningEvent
+  | TextDeltaEvent
   | ToolCallEvent
   | ToolResultEvent
   | FileChangeEvent
@@ -22,13 +31,18 @@ export type AgentEvent =
   | DoneEvent;
 
 /** Free-form assistant text. */
-export function Text(init: { text: string }): TextEvent {
-  return { type: "text", text: init.text };
+export function Text(init: Omit<TextEvent, "type">): TextEvent {
+  return { type: "text", ...init };
 }
 
 /** Model reasoning trace. */
-export function Reasoning(init: { text: string }): ReasoningEvent {
-  return { type: "reasoning", text: init.text };
+export function Reasoning(init: Omit<ReasoningEvent, "type">): ReasoningEvent {
+  return { type: "reasoning", ...init };
+}
+
+/** A lossy live hint; offsets count Unicode scalar values, not UTF-16 units. */
+export function TextDelta(init: Omit<TextDeltaEvent, "type">): TextDeltaEvent {
+  return { type: "text_delta", ...init };
 }
 
 /** A tool call started. */

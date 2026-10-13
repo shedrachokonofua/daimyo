@@ -71,11 +71,12 @@ describe("fromClaudeStreamJson", () => {
       yield { type: "result", subtype: "success", result: "391" };
     }
     const { events, result } = await drain(fromClaudeStreamJson(lines()));
-    expect(events).toEqual([
+    expect(events.slice(0, 2)).toEqual([
       { type: "reasoning", text: "claude error: model API error 429: rate_limit" },
       { type: "reasoning", text: "claude error: model API error 529: overloaded" },
-      { type: "text", text: "391" },
     ]);
+    expect(events[2]).toMatchObject({ type: "text", text: "391", msg: expect.any(String), block: 1 });
+    expect(events).toHaveLength(3);
     expect(result).toBe("391");
   });
 });
@@ -85,12 +86,13 @@ describe("fromPiOmp", () => {
     const { events, result } = await drain(
       fromPiOmp(fixtureLines(`${import.meta.dir}/../fixtures/pi-omp.jsonl`)),
     );
-    expect(types(events)).toEqual(["text", "tool_call", "tool_result", "reasoning", "tool_call", "tool_result"]);
-    expect(events[0]).toEqual({ type: "text", text: "Hello, reviewing now." });
-    expect(events[1]).toMatchObject({ type: "tool_call", id: "call_abc123", name: "bash" });
-    expect(events[2]).toMatchObject({ type: "tool_result", id: "call_abc123", ok: true });
-    expect(events[4]).toMatchObject({ type: "tool_call", id: "call_def456", name: "read" });
-    expect(events[5]).toMatchObject({ type: "tool_result", id: "call_def456", ok: true });
+    expect(types(events)).toEqual(["text_delta", "text", "tool_call", "text_delta", "tool_result", "reasoning", "tool_call", "tool_result"]);
+    expect(events[0]).toMatchObject({ type: "text_delta", text: "Hello ", block: 0, kind: "text", offset: 0 });
+    expect(events[1]).toMatchObject({ type: "text", text: "Hello, reviewing now.", msg: events[0]!["msg"], block: 0 });
+    expect(events[2]).toMatchObject({ type: "tool_call", id: "call_abc123", name: "bash" });
+    expect(events[4]).toMatchObject({ type: "tool_result", id: "call_abc123", ok: true });
+    expect(events[6]).toMatchObject({ type: "tool_call", id: "call_def456", name: "read" });
+    expect(events[7]).toMatchObject({ type: "tool_result", id: "call_def456", ok: true });
     expect(result).toBe("Hello, reviewing now.");
   });
 
@@ -100,5 +102,71 @@ describe("fromPiOmp", () => {
     const results = events.filter((e) => e["type"] === "tool_result").map((e) => e["id"]);
     expect(calls).toEqual(["call_1", "call_2", "call_3", "call_4", "call_5"]);
     expect(results).toEqual(calls);
+  });
+});
+
+describe("live adapter deltas", () => {
+  test("OMP maps all four kinds and cumulative tool snapshots with codepoint offsets", async () => {
+    const { events, result } = await drain(fromPiOmp(fixtureLines(`${import.meta.dir}/../fixtures/omp-deltas.jsonl`)));
+    const deltas = events.filter((event) => event["type"] === "text_delta");
+    expect(deltas.slice(0, 12)).toEqual([
+      { type: "text_delta", msg: "omp-msg-1", block: 0, kind: "reasoning", offset: 0, text: "Think 😀" },
+      { type: "text_delta", msg: "omp-msg-1", block: 0, kind: "reasoning", offset: 7, text: " now" },
+      { type: "text_delta", msg: "omp-msg-1", block: 1, kind: "text", offset: 0, text: "Hi 😀" },
+      { type: "text_delta", msg: "omp-msg-1", block: 1, kind: "text", offset: 4, text: "!" },
+      { type: "text_delta", msg: "omp-msg-1", block: 2, kind: "tool_args", offset: 0, text: '{"x":"😀' },
+      { type: "text_delta", msg: "omp-msg-1", block: 2, kind: "tool_args", offset: 7, text: '"}' },
+      { type: "text_delta", msg: "tool-1", block: 0, kind: "tool_output", offset: 0, text: "Out 😀" },
+      { type: "text_delta", msg: "tool-1", block: 1, kind: "tool_output", offset: 0, text: "Second" },
+      { type: "text_delta", msg: "tool-1", block: 0, kind: "tool_output", offset: 5, text: "!" },
+      { type: "text_delta", msg: "tool-1", block: 1, kind: "tool_output", offset: 6, text: " 😀" },
+      { type: "text_delta", msg: "tool-1", block: 1, kind: "tool_output", offset: 8, text: "Replacement 😀" },
+      { type: "text_delta", msg: "tool-1", block: 1, kind: "tool_output", offset: 21, text: "!" },
+    ]);
+    expect(deltas).toHaveLength(14);
+    expect(events.filter((event) => event["type"] === "tool_call")).toHaveLength(1);
+    expect(events.filter((event) => event["type"] === "tool_result")).toHaveLength(1);
+    expect(events).toContainEqual({ type: "reasoning", msg: "omp-msg-1", block: 0, text: "Think 😀 now" });
+    expect(events).toContainEqual({ type: "text", msg: "omp-msg-1", block: 1, text: "Hi 😀!" });
+    const nextId = deltas[12]!["msg"];
+    expect(nextId).toEqual(expect.any(String));
+    expect(nextId).not.toBe("omp-msg-1");
+    expect(deltas[13]).toEqual({ type: "text_delta", msg: nextId, block: 0, kind: "text", offset: 6, text: "!" });
+    expect(events).toContainEqual({ type: "text", msg: nextId, block: 0, text: "Next 😀!" });
+    expect(result).toBe("Next 😀!");
+  });
+
+  test("OMP sliding output windows retain only new scalar-aligned tails", async () => {
+    const { events } = await drain(fromPiOmp(fixtureLines(`${import.meta.dir}/../fixtures/omp-output-windows.jsonl`)));
+    expect(events).toEqual([
+      { type: "text_delta", msg: "window-1", block: 0, kind: "tool_output", offset: 0, text: "head 😀 middle" },
+      { type: "text_delta", msg: "window-1", block: 0, kind: "tool_output", offset: 13, text: " tail" },
+      { type: "text_delta", msg: "window-1", block: 0, kind: "tool_output", offset: 18, text: " 😀" },
+      { type: "text_delta", msg: "window-1", block: 0, kind: "tool_output", offset: 20, text: "!" },
+      { type: "text_delta", msg: "window-2", block: 0, kind: "tool_output", offset: 0, text: "ababa😀" },
+      { type: "text_delta", msg: "window-2", block: 0, kind: "tool_output", offset: 6, text: "!" },
+      { type: "text_delta", msg: "window-2", block: 0, kind: "tool_output", offset: 7, text: "xyz" },
+    ]);
+  });
+
+  test("Claude retains native IDs and streamed block indices on split authoritative finals", async () => {
+    const { events, result } = await drain(fromClaudeStreamJson(fixtureLines(`${import.meta.dir}/../fixtures/claude-deltas.jsonl`)));
+    const deltas = events.filter((event) => event["type"] === "text_delta");
+    expect(deltas).toEqual([
+      { type: "text_delta", msg: "claude-msg-1", block: 0, kind: "reasoning", offset: 0, text: "Think 😀" },
+      { type: "text_delta", msg: "claude-msg-1", block: 0, kind: "reasoning", offset: 7, text: " now" },
+      { type: "text_delta", msg: "claude-msg-1", block: 1, kind: "text", offset: 0, text: "Hi 😀" },
+      { type: "text_delta", msg: "claude-msg-1", block: 1, kind: "text", offset: 4, text: "!" },
+      { type: "text_delta", msg: "claude-msg-1", block: 2, kind: "tool_args", offset: 0, text: '{"x":"😀' },
+      { type: "text_delta", msg: "claude-msg-1", block: 2, kind: "tool_args", offset: 7, text: '"}' },
+      { type: "text_delta", msg: "claude-msg-2", block: 0, kind: "text", offset: 0, text: "Next 😀" },
+      { type: "text_delta", msg: "claude-msg-2", block: 0, kind: "text", offset: 6, text: "!" },
+    ]);
+    expect(events).toContainEqual({ type: "reasoning", msg: "claude-msg-1", block: 0, text: "Think 😀 now" });
+    expect(events).toContainEqual({ type: "text", msg: "claude-msg-1", block: 1, text: "Hi 😀!" });
+    expect(events).toContainEqual({ type: "text", msg: "claude-msg-2", block: 0, text: "Next 😀!" });
+    expect(events.filter((event) => event["type"] === "tool_call")).toHaveLength(1);
+    expect(events.filter((event) => event["type"] === "tool_result")).toHaveLength(1);
+    expect(result).toBe("Next 😀!");
   });
 });

@@ -324,6 +324,39 @@ async function journalSidecar(
 }
 
 describe("journal posts", () => {
+  test("live deltas reach subscribers but never history, replay, or the journal", async () => {
+    process.env["DAIMYO_JOURNAL"] = "1";
+    const sidecar = await journalSidecar();
+    try {
+      const agent = new Agent("live-test", { description: "live" });
+      const delta = { type: "text_delta", msg: "m1", block: 0, kind: "text", offset: 0, text: "live" };
+      agent.operation("ask", { inputSchema: ASK_INPUT, description: "asks" })(async (ctx) => {
+        await ctx.emit(delta);
+        await ctx.emit({ type: "text", msg: "m1", block: 0, text: "final" });
+        return { text: "ok" };
+      });
+      const frames = await stream(agent, TASK, { prompt: "hi" });
+      const events = frames.filter((frame) => resultOf(frame)["kind"] === "status-update" && statusOf(frame)["message"]);
+      expect(events.map(statusDataOf)).toContainEqual(delta);
+      await agent.journalDrained();
+      expect(sidecar.calls.some((call) => call.includes("live"))).toBe(false);
+      expect(sidecar.calls.some((call) => call.includes("final"))).toBe(true);
+      const id = resultOf(frames[0]!)["id"];
+      const rpc = async (method: string) => agent.fetch(new Request("http://agent/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method, params: { id } }),
+      }));
+      const snapshot = JSON.stringify(await (await rpc("tasks/get")).json());
+      expect(snapshot).not.toContain("text_delta");
+      const replay = await (await rpc("tasks/resubscribe")).text();
+      expect(replay).not.toContain("text_delta");
+      expect(replay).toContain("final");
+    } finally {
+      sidecar.close();
+    }
+  });
+
   test("emitted events are posted to the sidecar when the pod journals", async () => {
     process.env["DAIMYO_JOURNAL"] = "1";
     // The SDK posts to the sidecar's fixed loopback port, so the test holds

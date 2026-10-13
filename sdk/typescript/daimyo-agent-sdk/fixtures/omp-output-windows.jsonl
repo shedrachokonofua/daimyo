@@ -1,0 +1,10 @@
+{"type":"tool_execution_update","toolCallId":"window-1","partialResult":{"content":[{"type":"text","text":"head 😀 middle"}]}}
+{"type":"tool_execution_update","toolCallId":"window-1","partialResult":{"content":[{"type":"text","text":"😀 middle tail"}]}}
+{"type":"tool_execution_update","toolCallId":"window-1","partialResult":{"content":[{"type":"text","text":"😀 middle tail"}]}}
+{"type":"tool_execution_update","toolCallId":"window-1","partialResult":{"content":[{"type":"text","text":"middle tail 😀"}]}}
+{"type":"tool_execution_update","toolCallId":"window-1","partialResult":{"content":[{"type":"text","text":"tail 😀"}]}}
+{"type":"tool_execution_update","toolCallId":"window-1","partialResult":{"content":[{"type":"text","text":"😀!"}]}}
+{"type":"tool_execution_update","toolCallId":"window-2","partialResult":{"content":[{"type":"text","text":"ababa😀"}]}}
+{"type":"tool_execution_update","toolCallId":"window-2","partialResult":{"content":[{"type":"text","text":"aba😀!"}]}}
+{"type":"tool_execution_update","toolCallId":"window-2","partialResult":{"content":[{"type":"text","text":"xyz"}]}}
+{"type":"agent_settled"}

@@ -500,13 +500,16 @@ export class Agent {
     const aborted = Promise.withResolvers<void>();
     if (signal.aborted) aborted.resolve();
     else signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+    let emitted = Promise.withResolvers<void>();
     const ctx = new TaskContext({
       task: scope,
       config: this.config,
       job: operation.job,
       taskId: task.id,
       emit: (event) => {
+        if (task.closed) return;
         task.events.push(event);
+        emitted.resolve();
       },
       signal,
     });
@@ -542,14 +545,13 @@ export class Agent {
       }
     })();
 
-    let eventIndex = 0;
     let forced = false;
     while (!settled) {
+      emitted = Promise.withResolvers<void>();
       for (;;) {
-        const event = task.events[eventIndex];
+        const event = task.events.shift();
         if (event === undefined) break;
         await this.emitProgress(task, event);
-        eventIndex += 1;
       }
       if (settled) break;
       if (signal.aborted) {
@@ -563,16 +565,12 @@ export class Agent {
         if (!settled) forced = true;
         break;
       }
-      const tick = Promise.withResolvers<void>();
-      const timer = setTimeout(tick.resolve, 50);
-      await Promise.race([finished, tick.promise, aborted.promise]);
-      clearTimeout(timer);
+      await Promise.race([finished, emitted.promise, aborted.promise]);
     }
     for (;;) {
-      const event = task.events[eventIndex];
+      const event = task.events.shift();
       if (event === undefined) break;
       await this.emitProgress(task, event);
-      eventIndex += 1;
     }
     if (!forced) await finished;
     if (forced) return { kind: "canceled" };
@@ -589,6 +587,17 @@ export class Agent {
       taskId: task.id,
       contextId: task.contextId,
     });
+    if (event["type"] === "text_delta") {
+      // Live hints are neither replayable status nor recovery history.
+      const frame = a2a.sse(task.requestId, a2a.statusUpdate({
+        taskId: task.id,
+        contextId: task.contextId,
+        status: a2a.taskStatus(a2a.STATE_WORKING, statusMessage),
+        final: false,
+      }));
+      for (const sink of task.subscribers) sink(frame);
+      return;
+    }
     task.history.push(statusMessage);
     await this.setStatus(task, a2a.STATE_WORKING, statusMessage, false);
     this.journal(task, event);
