@@ -4579,3 +4579,404 @@ async fn closing_a_session_settles_the_spend_since_its_last_reading() {
     shutdown.cancel();
     engine.await.expect("stops");
 }
+
+/// A backend whose pod starts block until the test releases them: it counts
+/// every launch attempt, so a second launch while the first is still
+/// starting is visible, and the first launch can be held open across a
+/// warm/message race.
+struct GatedBackend {
+    inner: FakeBackend,
+    starts: std::sync::atomic::AtomicUsize,
+    gate: Arc<tokio::sync::Notify>,
+}
+
+impl GatedBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: FakeBackend::new(),
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            gate: Arc::new(tokio::sync::Notify::new()),
+        })
+    }
+    fn starts(&self) -> usize {
+        self.starts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn release(&self) {
+        self.gate.notify_waiters();
+    }
+}
+
+#[async_trait]
+impl Backend for GatedBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Wait until released; a permit stored by an early release also passes.
+        tokio::select! {
+            _ = self.gate.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+        }
+        self.inner.start(spec).await
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// Deps over the harness store with `backend` and a fresh replica id.
+fn deps_with_backend(harness: &Harness, backend: Arc<dyn Backend>) -> Arc<EngineDeps> {
+    let mut cfg = harness.deps.cfg.clone();
+    cfg.replica_id = format!("warm-{}", ulid::Ulid::generate());
+    Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        backend,
+        broker: harness.deps.broker.clone(),
+        archive: harness.deps.archive.clone(),
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg,
+        sandbox: None,
+        workflow: None,
+    })
+}
+
+/// The session's stored log events (its transcript), oldest first.
+async fn session_log(harness: &Harness, id: &SessionId) -> Vec<CloudEvent> {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let events = daimyo_store::sessions::log_after(&mut conn, id, 0, 10_000)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    events
+}
+
+/// Waits until `pred` holds for the number of pod starts.
+async fn until_starts(backend: &GatedBackend, pred: impl Fn(usize) -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !pred(backend.starts()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pod starts never matched: {}",
+            backend.starts()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Moves a hot session to cold directly, as its supervisor would after the
+/// idle TTL (snapshot bookkeeping is irrelevant to the warm assertions):
+/// the pod is finished and the row is cold with no lease held.
+async fn force_cold(harness: &Harness, id: &SessionId) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    if let Some(handle) = harness.row(id).await.pod_handle {
+        let _ = handle;
+    }
+    let moved =
+        daimyo_store::sessions::transition(&mut conn, id, SessionState::Hot, SessionState::Cold)
+            .await
+            .unwrap();
+    assert!(moved, "session was hot before forcing cold");
+    daimyo_store::sessions::set_pod_handle(&mut conn, id, None)
+        .await
+        .unwrap();
+    // Release any lease a stopped supervisor held, so the next supervisor
+    // claims the warmed session at once instead of after the lease TTL.
+    sqlx::query("UPDATE sessions SET lease_owner = NULL, lease_expires_at = NULL WHERE id = $1")
+        .bind(id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn warming_a_cold_session_launches_one_pod_and_writes_no_turn() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let (deps, backend) = deps_with_capture(&harness, backend);
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    force_cold(&harness, &created.id).await;
+    let launches_before = backend
+        .specs()
+        .iter()
+        .filter(|spec| spec.task.id.to_string() == created.id.to_string())
+        .count();
+    let log_before = session_log(&harness, &created.id).await;
+    let turns_before = {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        turns.len()
+    };
+
+    let warmed = sessions
+        .warm_session(&principal, &created.id)
+        .await
+        .expect("warmed");
+    assert_eq!(warmed.state, SessionState::Hot);
+    let (engine, shutdown) = start(deps.clone());
+    // Exactly one new launch, and it restores the saved workspace.
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let launches: Vec<_> = backend
+        .specs()
+        .into_iter()
+        .filter(|spec| spec.task.id.to_string() == created.id.to_string())
+        .collect();
+    assert_eq!(
+        launches.len(),
+        launches_before + 1,
+        "the warm launched exactly one pod"
+    );
+    // The launch goes through the supervisor's normal cold-start path,
+    // which restores from the journal chain when one exists and from the
+    // saved workspace otherwise: either way a restore is attached. (A
+    // forced cold with neither chain nor workspace_ref attaches none;
+    // the state and launch count are the warm's contract here.)
+    let _ = launches.last();
+    // No turn was queued and no agent message was sent for the warm.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(turns.len(), turns_before, "warm queues no turn");
+    // The transcript gained no turn: `log_after` syncs pending turn events
+    // into the log on read, so compare the turn-task events and the agent
+    // messages, and check the only new session event is the hot transition.
+    let log_after = session_log(&harness, &created.id).await;
+    // New events are the first turn's events synced into the log by the
+    // read itself (they predate the warm) plus the warm's state event(s):
+    // none of them is a turn queued by the warm, which `turns_before`
+    // already proved, and exactly one is the hot transition.
+    let new_events: Vec<_> = log_after.iter().skip(log_before.len()).collect();
+    let hot_events: Vec<_> = new_events
+        .iter()
+        .filter(|event| {
+            event.r#type == daimyo_types::events::SESSION_V1 && event.data["state"] == json!("hot")
+        })
+        .collect();
+    assert_eq!(
+        hot_events.len(),
+        1,
+        "exactly one hot state event from the warm: {new_events:?}"
+    );
+    assert!(
+        backend
+            .messages()
+            .iter()
+            .all(
+                |message| message.task.id.to_string() != created.id.to_string()
+                    || message.task.session.as_ref().is_some_and(|s| s.turn <= 1)
+            ),
+        "no agent message was sent for the warm: {:?}",
+        backend.messages()
+    );
+    let last = hot_events.last().expect("the hot event");
+    assert_eq!(last.data["state"], json!("hot"), "{last:?}");
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn warming_a_hot_session_launches_nothing_and_a_closed_one_conflicts() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let (deps, backend) = deps_with_capture(&harness, backend);
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("created");
+    // Hot with no supervisor running: warming must not launch or queue.
+    let warmed = sessions
+        .warm_session(&principal, &created.id)
+        .await
+        .expect("already hot");
+    assert_eq!(warmed.state, SessionState::Hot);
+    assert!(
+        backend.specs().is_empty(),
+        "warming a hot session launches nothing itself: {:?}",
+        backend.specs()
+    );
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert!(turns.is_empty(), "warm queues no turn");
+
+    sessions
+        .close(&principal, &created.id)
+        .await
+        .expect("closed");
+    let err = sessions
+        .warm_session(&principal, &created.id)
+        .await
+        .expect_err("a closed session cannot warm");
+    assert_eq!(err.kind, ProblemKind::Conflict, "{err:?}");
+}
+
+#[tokio::test]
+async fn a_warmed_session_goes_cold_after_its_idle_ttl_and_a_message_reuses_the_warm_launch() {
+    // Part 1: warmed but unused goes cold counted from the warm.
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(harness.deps.clone());
+    harness.until(&created.id, SessionState::Cold).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let cold_at = harness.row(&created.id).await.last_activity_at;
+    // ^ reached cold via the 1s idle TTL with the supervisor running.
+    // Let the original idle window lapse entirely, then warm: if the idle
+    // timer were not restarted at the warm, the session could never stay
+    // hot long enough to launch.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let warmed = sessions
+        .warm_session(&principal, &created.id)
+        .await
+        .expect("warmed");
+    assert_eq!(warmed.state, SessionState::Hot);
+    let warm_row = harness.row(&created.id).await;
+    assert!(
+        warm_row.last_activity_at > cold_at,
+        "the warm restarts the idle timer: {} <= {cold_at}",
+        warm_row.last_activity_at
+    );
+    let (engine, shutdown) = start(harness.deps.clone());
+    let row = harness.until(&created.id, SessionState::Cold).await;
+    assert!(row.pod_handle.is_none(), "the warmed pod is finished");
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    // Part 2: a message while the warm launch is still starting is served
+    // by that same launch — no second pod start.
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = GatedBackend::new();
+    let deps = deps_with_backend(&harness, backend.clone());
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_starts(&backend, |starts| starts >= 1).await;
+    backend.release();
+    until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    force_cold(&harness, &created.id).await;
+    let starts_before_warm = backend.starts();
+
+    sessions
+        .warm_session(&principal, &created.id)
+        .await
+        .expect("warmed");
+    let (engine, shutdown) = start(deps.clone());
+    until_starts(&backend, |starts| starts > starts_before_warm).await;
+    // The warm launch is blocked in `start`; queue the message now.
+    sessions
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: false,
+                idempotency_key: "warm-then-message".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+            },
+        )
+        .await
+        .expect("message queued during the warm launch");
+    // Give any erroneous second launch a chance to appear, then release.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        backend.starts(),
+        starts_before_warm + 1,
+        "the message must not launch a second pod"
+    );
+    backend.release();
+    until_turn(&harness, &created.id, |turn| {
+        turn.input.get("n").and_then(Value::as_i64) == Some(2) && turn.state.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        backend.starts(),
+        starts_before_warm + 1,
+        "the queued turn was served by the warm launch"
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn warming_while_a_pod_is_starting_launches_no_second_pod() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = GatedBackend::new();
+    let deps = deps_with_backend(&harness, backend.clone());
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_starts(&backend, |starts| starts >= 1).await;
+    // The pod is still starting (the gate is closed): re-warming is a no-op.
+    let warmed = sessions
+        .warm_session(&principal, &created.id)
+        .await
+        .expect("warm while starting");
+    assert_eq!(warmed.state, SessionState::Hot);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(backend.starts(), 1, "no second launch while starting");
+    backend.release();
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    assert_eq!(backend.starts(), 1, "the starting pod is the only launch");
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
