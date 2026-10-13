@@ -130,7 +130,7 @@ flowchart TB
 
 ### 6.1 Configuration: CRDs (`daimyo.shdr.ch/v1alpha1`)
 
-Org configuration lives in host namespace `org-<org>`, applied by each org's own repositories through the GitLab Agent with `ci_access` scoped to that namespace. `Org` is cluster-scoped and applied by the platform operator.
+Org configuration lives in the host config namespace named by `Org.spec.namespaces.config` (normally `org-<org>`), applied by each org's own repositories through the GitLab Agent with `ci_access` scoped to that namespace, or written through the API for API-managed `Project` and `Agent` resources below. `Org` is cluster-scoped and applied by the platform operator.
 
 | Kind | Scope | Purpose |
 |---|---|---|
@@ -143,6 +143,16 @@ Org configuration lives in host namespace `org-<org>`, applied by each org's own
 | `Workflow` | `org-<org>` | A workflow graph, its input schema, and triggers (§11) |
 
 **Served orgs and deletion.** An org-scoped CR is mirrored only when its `Org` exists and carries this install's instance label (§18.1); otherwise it is `Ready=False` with reason `OrgNotServed` and nothing is written. The controller holds the finalizer `daimyo.shdr.ch/org` on every `Org` it serves. Deleting an `Org` without the annotation `daimyo.shdr.ch/confirm-delete: "<org name>"` leaves it `Terminating` with `Ready=False` and reason `DeleteBlocked`, whose message names the annotation; the org's store rows stay and the org keeps serving. With the annotation the finalizer is removed, the delete completes, and the org's store rows are removed as on any delete. The finalizer is in `metadata.finalizers`: an applied manifest that omits that field leaves it in place.
+
+#### API-managed ownership
+
+Project creation/deletion and Agent creation/update/deletion through REST use the existing org authentication and Cedar authorization, and write CRs only in `Org.spec.namespaces.config`. The server sets `daimyo.shdr.ch/managed-by: api` and `daimyo.shdr.ch/instance: <controller.instance>` and uses field manager `daimyo-api`. These labels are server-owned, not supplied in the Agent spec body. The API refuses updates or deletes of existing resources not owned by the API; it never adopts GitOps-managed CRs. GitOps remains the configuration path for all other kinds.
+
+The controller derives the org from the canonical `org-<org>` config namespace. Before any CR access, the API verifies that `Org.spec.namespaces.config` matches that namespace for the authenticated org and rejects noncanonical or cross-org mappings, so it cannot accept resources the controller will never compile or write into another tenant's namespace.
+
+Agent `PUT` supplies the complete existing camelCase `AgentSpec`; `PATCH` applies RFC 7396 JSON Merge Patch to the existing spec. Both flow through the same controller compilation and revision validation as GitOps changes. Accepted writes return `202`, not a promise that compilation succeeded: Agent PUT/PATCH return the same `AgentView` as GET, and callers poll GET for revisions/readiness; Agent DELETE returns an `AgentView` snapshot, while Project DELETE returns `{deleted: true}`. Image digest and attestation requirements are unchanged.
+
+The current `OrgSpec` has no dedicated model allowlist field. Model grant guardrails therefore use the union of `spec.grants[].model.models` from live Agent CRs in the org's config namespace as the fallback allowlist until an authoritative model source is available. An empty union permits no model grants; this is not an unrestricted model catalogue. A requested model grant's `budgetUsd` must be finite, nonnegative, and no greater than `Org.spec.budget.monthlyUsd` when that org limit is set. These checks do not replace controller grant validation or the task admission budget ledger.
 
 Example `Org`:
 
@@ -366,6 +376,8 @@ Entities: `User`, `Service`, `Task`, `Group`, `Org`, `Project`, `Agent`, `Operat
 
 Actions: `agent::invoke`, `agent::read`, `task::read`, `task::cancel`, `workflow::start`, `workflow::read`, `workflow::cancel`, `approval::read`, `approval::resolve`, `sandbox::create`, `sandbox::use`, `sandbox::delete`, `artifact::read`, `artifact::write`, `file::read`, `file::write`, `file::delete`, `audit::verify` (no baseline permit; org admins get it from an org `Policy`), `schedule::read`, `schedule::pause`, `schedule::resume`, `schedule::run`.
 
+Configuration actions: `project::create`, `project::delete`, `agent::create`, `agent::update`, `agent::delete`.
+
 Built-in baseline policies (always on):
 
 1. A principal may only act within the org whose issuer authenticated it.
@@ -374,6 +386,7 @@ Built-in baseline policies (always on):
 4. A workflow schedule's principal `schedule:<org>/workflow/<wf>/<name>` (§12.6) may `workflow::start` and `workflow::read` the workflow `<wf>` it names, and `workflow::read` the runs it owns (`WorkflowRun.owner == principal.sub`). It reaches no other workflow and no other schedule's runs.
 5. A user may `approval::read` an approval it is an assignee of, directly or through one of its groups: the same test rule 3 applies to `approval::resolve`. An approval list shows the rows the principal may read, withholds the rest, and writes one audit row for the list (§15.2).
 6. A user may `workflow::start` and `workflow::read` the workflows of its org, and `workflow::read` and `workflow::cancel` the runs it started (`WorkflowRun.owner == principal.sub`). Ad-hoc `workflow-scripts:run` and `:save` authorize `workflow::start`, so they follow the same rule. Rule 1 confines these to the org, and an org `Policy` `forbid` overrides them.
+7. Configuration actions above are permitted by default only to a `User` whose authenticated org issuer's groups claim contains the literal `admin` (`Group::admin`). A group path such as `/admin` does not match. Rule 1 still forbids cross-org actions; org `Policy` permits may widen access and explicit forbids override permits. `Service` and `Task` principals have no default configuration-write grant.
 
 Org and project `Policy` resources add permits and forbids on top. Each resource's `spec.text` is parsed as a Cedar policy set: it may hold several `permit` / `forbid` statements and may carry annotations. A statement annotated `@id("...")` keeps that id; any other statement is named `<name>#<n>` where `<name>` is the `Policy` resource's name and `<n>` is the statement's 0-based index in the text. Every admission decision is written to the audit log with the policy IDs that determined it.
 
@@ -1023,6 +1036,10 @@ The kit runs in-cluster as a Job in the org's `<org>-tasks` namespace. Its pod c
 
 | Method | Path |
 |---|---|
+| `POST` | `/v1/orgs/{org}/projects` (body `{name, description?}`; `202`) |
+| `DELETE` | `/v1/orgs/{org}/projects/{project}` (API-managed only; `202` with `{deleted: true}`) |
+| `PUT`, `PATCH` | `/v1/orgs/{org}/projects/{project}/agents/{agent}` (`PUT`: complete camelCase `AgentSpec`; `PATCH`: RFC 7396 JSON Merge Patch; API-managed only for existing resources; `202` with `AgentView`, poll GET for readiness) |
+| `DELETE` | `/v1/orgs/{org}/projects/{project}/agents/{agent}` (API-managed only; `202` with an `AgentView` snapshot) |
 | `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks` |
 | `GET` | `/v1/tasks?org=&project=&agent=&state=&limit=&cursor=` |
 | `GET` | `/v1/tasks/{id}` |
@@ -1064,6 +1081,8 @@ Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated 
 
 Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `task_create`, `task_get`, `task_cancel`, `task_events_tail`, `session_create`, `session_send` (optionally waits up to 30 s for the turn's result; `timedOut: true` says the wait ran out with the turn still running), `session_events_tail`, `sessions_list`, `session_close`, `session_warm` (warms a cold session without sending a message, §11a.2), `workflow_start`, `workflow_run_get`, `approvals_list`, `approval_resolve` (by `approvalId`), `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`, `schedules_list`, `files_upload` (stores an inline base64 body to the 10 MiB cap, else answers with the presigned PUT), `files_list`, `files_get`. `task_create` and `session_send` take `files` (\x{a7}11c.2). `task_events_tail` and `session_events_tail` return the stored events after `after` (exclusive, oldest first, at most 200) at once; only when there are none do they long-poll for up to `waitSeconds` (default 0, at most 30) for the first new one.
 
+Configuration tools: `project_create` creates an API-managed Project; `agent_create` creates or replaces an API-managed Agent through PUT; `agent_update` uses PUT by default or JSON Merge Patch when `patch=true`; `agent_delete` deletes an API-managed Agent. All use the REST ownership and asynchronous compilation rules in §6.1.
+
 The endpoint is stateless (no `Mcp-Session-Id`; every tool is request-scoped, so any `daimyo-server` replica answers any request) and accepts only `Host` values from the `publicBaseUrl` host, loopback, the `apiUpstream` Service DNS names and `mcpAllowedHosts`, refusing others with 403 as DNS-rebinding protection.
 
 `/mcp` has no org in its path, so the server resolves the org the token is verified against, in order: the `X-Daimyo-Org` header, the `?org=` query parameter, the org a Daimyo task token's `iss` names, and otherwise the one org that trusts the token's issuer and accepts its claims. When none of these resolves an org (or several orgs accept the token), the answer is 401 with detail `no organization: send X-Daimyo-Org or ?org=`; a token that fails verification for the resolved org gets the usual 401 with the RFC 9728 challenge.
@@ -1073,6 +1092,8 @@ The connection then acts in that one org and says so: the server instructions na
 ### 14.4 `daimyoctl`
 
 `daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl tasks ls|get|events|cancel`, `daimyoctl chat <org>/<project>/<agent>.<op>` (interactive session; `--session <id>` to continue one), `daimyoctl sessions ls|get|close|upgrade`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl approvals ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`, `daimyoctl audit verify <org>`, `daimyoctl schedules ls|get|pause|resume|run-now`.
+
+Configuration commands: `daimyoctl agents apply -f <spec.json>` applies a complete Agent spec, `daimyoctl agents delete` deletes an API-managed Agent, and `daimyoctl projects create` creates an API-managed Project. They use the REST write routes and do not adopt GitOps-managed resources.
 
 ## 15. Observability, audit, archive, quality loop
 
@@ -1170,7 +1191,7 @@ Live `text_delta` events are excluded from the event size/count limits (64 KiB /
 | Namespace | Tier | Contents |
 |---|---|---|
 | `daimyo-system` | `platform` | `daimyo-server` (2 replicas), CNPG cluster `daimyo-pg` (2 instances), NATS (3 replicas, JetStream), Helm-managed |
-| `org-<org>` | `guest` | The org's CRDs, schema ConfigMaps; written by the org's repos via GitLab Agent `ci_access` |
+| `org-<org>` | `guest` | The org's CRDs, schema ConfigMaps; written by the org's repos via GitLab Agent `ci_access`, and API-managed Agents/Projects by `daimyo-server` |
 | `<org>-tasks` | `sandbox` | Task pods and sandbox pods (Kata), grants Secrets |
 
 Task namespaces use aether's existing `sandbox` tier (Kata required, no standing credentials). The tier's egress declarations for each `<org>-tasks` namespace list LiteLLM, GitLab, package registries, and the org's staging domains (`*.seven30.dev` for Seven30). Daimyo builds no egress feature of its own in v1 (D5).
@@ -1184,7 +1205,7 @@ An org-scoped CR (every kind but `Org`) is refused unless its org is one this in
 ### 18.2 RBAC for `daimyo-server`
 
 - Read/watch the Daimyo CRDs in `org-*` namespaces; patch their status; patch the metadata of `Org`s (the deletion finalizer, §6.1).
-- In each `org-<org>` config namespace: `configmaps` get/list/watch, so `systemPrompt.configMap` and `configmap://` schema refs resolve.
+- In each org config namespace: `configmaps` get/list/watch, so `systemPrompt.configMap` and `configmap://` schema refs resolve; `agents` and `projects` create/patch/update/delete for API-managed writes. These write verbs are granted by namespaced Roles only, never the ClusterRole; no other configuration kinds gain write permissions. Ownership labels are enforced by the API, not Kubernetes RBAC.
 - In `*-tasks` namespaces only: `pods` create/get/list/watch/delete, `pods/exec` create/get (exec runs over a WebSocket, an HTTP GET), `pods/log` get, `secrets` create/get/delete, `configmaps` create/get/delete.
 - No cluster-admin; no access to other namespaces.
 

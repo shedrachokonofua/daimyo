@@ -77,6 +77,9 @@ pub struct ApiState {
     /// The last NATS probe `/readyz` reports; the server's background
     /// checker writes it (see [`crate::NatsHealth::run`]).
     nats_health: Arc<crate::NatsHealth>,
+    /// Live configuration writes; absent only in read-only test setups.
+    pub(crate) managed_store: Option<Arc<dyn crate::routes::managed::ManagedCrStore>>,
+    pub(crate) managed_harness_images: daimyo_config::HarnessImages,
 }
 
 /// The workflow services the HTTP layer needs (M4 Task C).
@@ -167,7 +170,20 @@ impl ApiState {
                 )),
             ),
             nats_health: Arc::new(crate::NatsHealth::new()),
+            managed_store: None,
+            managed_harness_images: Default::default(),
         })
+    }
+
+    /// Configures live CR writes without changing the controller's publication gate.
+    pub fn with_managed_store(
+        mut self,
+        store: Arc<dyn crate::routes::managed::ManagedCrStore>,
+        images: daimyo_config::HarnessImages,
+    ) -> Self {
+        self.managed_store = Some(store);
+        self.managed_harness_images = images;
+        self
     }
 
     /// Sets whether revisions need a passing attestation to be `Ready`.

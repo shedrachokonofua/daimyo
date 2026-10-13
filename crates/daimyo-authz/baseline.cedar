@@ -16,6 +16,23 @@ unless {
   resource has org && principal has org && resource.org == principal.org
 };
 
+// Configuration writes default to org admins only. Group entities carry the
+// authenticated org; rule 1 still denies every cross-org request. Org policies
+// may grant additional writers or forbid these default permits.
+@id("baseline-default-project-admin-write")
+permit (
+  principal is User in Group::"admin",
+  action in [Action::"project::create", Action::"project::delete"],
+  resource is Project
+);
+
+@id("baseline-default-agent-admin-write")
+permit (
+  principal is User in Group::"admin",
+  action in [Action::"agent::create", Action::"agent::update", Action::"agent::delete"],
+  resource is Agent
+);
+
 // Rule 2: a Task principal may invoke only operations listed in its revision's
 // `calls` (context.calls holds "<agent>.<operation>").
 @id("baseline-task-calls")

@@ -286,6 +286,19 @@ impl Fixture {
     /// Builds a fixture over a fresh database whose engine authorizes with
     /// `authz` and whose task tokens and JWKS come from `signer`.
     async fn build(authz: Arc<dyn daimyo_engine::AuthzSource>, signer: Arc<dyn Signer>) -> Self {
+        Self::build_with_managed(authz, signer, None).await
+    }
+
+    /// Builds a write-enabled router over the same real store and issuer.
+    async fn with_managed(store: Arc<dyn daimyo_api::routes::managed::ManagedCrStore>) -> Self {
+        Self::build_with_managed(Arc::new(BaselineAuthz), default_signer(), Some(store)).await
+    }
+
+    async fn build_with_managed(
+        authz: Arc<dyn daimyo_engine::AuthzSource>,
+        signer: Arc<dyn Signer>,
+        managed: Option<Arc<dyn daimyo_api::routes::managed::ManagedCrStore>>,
+    ) -> Self {
         let admin = database_url();
         let database = daimyo_store::create_test_database(&admin)
             .await
@@ -365,6 +378,10 @@ impl Fixture {
         .expect("the api state builds");
         let nats_health = Arc::new(daimyo_api::NatsHealth::new());
         let state = state.with_nats_health(nats_health.clone());
+        let state = match managed {
+            Some(managed) => state.with_managed_store(managed, daimyo_config::HarnessImages::new()),
+            None => state,
+        };
         let metrics_state = api_state(daimyo_api::WorkflowSetup {
             deps: workflow_deps(&store),
             authz: Arc::new(BaselineAuthz),
@@ -3936,4 +3953,572 @@ async fn agent_and_attestation_lists_page_on_an_opaque_cursor() {
             .await;
         assert_problem(garbage, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
     }
+}
+
+/// Live Kubernetes state is deliberately separate from the SQL controller mirror.
+#[derive(Default)]
+struct ManagedFixture {
+    objects: parking_lot::Mutex<BTreeMap<(String, String, String), Value>>,
+    applied: parking_lot::Mutex<Vec<(Value, Option<Value>)>>,
+    deleted: parking_lot::Mutex<Vec<Value>>,
+    agent_apply_gate: Option<Arc<AgentApplyGate>>,
+}
+
+#[derive(Default)]
+struct AgentApplyGate {
+    entered: tokio::sync::Notify,
+    proceed: tokio::sync::Notify,
+}
+
+impl ManagedFixture {
+    fn key(namespace: &str, kind: &str, name: &str) -> (String, String, String) {
+        (namespace.to_owned(), kind.to_owned(), name.to_owned())
+    }
+
+    fn seed(&self, kind: &str, name: &str, spec: Value, api_owned: bool) {
+        let namespace = format!("org-{ORG}");
+        let mut object = json!({
+            "apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": kind,
+            "metadata": {"name": name, "namespace": namespace,
+                "resourceVersion": "1", "uid": format!("uid-{kind}-{name}")},
+            "spec": spec,
+        });
+        if api_owned {
+            object["metadata"]["labels"] = json!({
+                "daimyo.shdr.ch/managed-by": "api",
+                "daimyo.shdr.ch/instance": "api-test",
+            });
+        }
+        self.objects
+            .lock()
+            .insert(Self::key(&namespace, kind, name), object);
+    }
+
+    fn object(&self, kind: &str, name: &str) -> Option<Value> {
+        self.objects
+            .lock()
+            .get(&Self::key(&format!("org-{ORG}"), kind, name))
+            .cloned()
+    }
+}
+
+#[async_trait::async_trait]
+impl daimyo_api::routes::managed::ManagedCrStore for ManagedFixture {
+    fn instance(&self) -> &str {
+        "api-test"
+    }
+
+    async fn get(
+        &self,
+        namespace: &str,
+        kind: &str,
+        name: &str,
+    ) -> Result<Option<Value>, daimyo_types::problem::Problem> {
+        Ok(self
+            .objects
+            .lock()
+            .get(&Self::key(namespace, kind, name))
+            .cloned())
+    }
+
+    async fn list(
+        &self,
+        namespace: &str,
+        kind: &str,
+    ) -> Result<Vec<Value>, daimyo_types::problem::Problem> {
+        Ok(self
+            .objects
+            .lock()
+            .iter()
+            .filter(|((ns, object_kind, _), _)| ns == namespace && object_kind == kind)
+            .map(|(_, object)| object.clone())
+            .collect())
+    }
+
+    async fn apply(
+        &self,
+        namespace: &str,
+        kind: &str,
+        name: &str,
+        mut document: Value,
+        previous: Option<&Value>,
+    ) -> Result<Value, daimyo_types::problem::Problem> {
+        if kind == "Agent"
+            && let Some(gate) = &self.agent_apply_gate
+        {
+            gate.entered.notify_one();
+            gate.proceed.notified().await;
+        }
+        let mut objects = self.objects.lock();
+        let key = Self::key(namespace, kind, name);
+        assert_eq!(
+            objects.get(&key),
+            previous,
+            "writes must carry the live precondition"
+        );
+        let version = previous
+            .and_then(|p| p["metadata"]["resourceVersion"].as_str())
+            .map(|v| v.parse::<u64>().unwrap())
+            .unwrap_or(0)
+            + 1;
+        document["metadata"]["resourceVersion"] = json!(version.to_string());
+        document["metadata"]["uid"] = previous
+            .map(|p| p["metadata"]["uid"].clone())
+            .unwrap_or_else(|| json!(format!("uid-{kind}-{name}")));
+        self.applied
+            .lock()
+            .push((document.clone(), previous.cloned()));
+        objects.insert(key, document.clone());
+        Ok(document)
+    }
+
+    async fn delete(
+        &self,
+        namespace: &str,
+        kind: &str,
+        name: &str,
+        previous: &Value,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        let mut objects = self.objects.lock();
+        let key = Self::key(namespace, kind, name);
+        assert_eq!(
+            objects.get(&key),
+            Some(previous),
+            "delete must carry live UID and version"
+        );
+        self.deleted.lock().push(previous.clone());
+        objects.remove(&key);
+        Ok(())
+    }
+
+    fn schemas(&self, _namespace: &str) -> Arc<dyn daimyo_config::SchemaResolver> {
+        Arc::new(daimyo_config::InMemorySchemas::new())
+    }
+}
+
+fn managed_agent_spec() -> Value {
+    let mut spec = agent_spec();
+    spec.image = Some(format!("registry.example/echo@sha256:{}", "a".repeat(64)));
+    spec.config = None;
+    serde_json::to_value(spec).unwrap()
+}
+
+fn managed_agent_path(name: &str) -> String {
+    format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{name}")
+}
+
+fn assert_managed_labels(object: &Value, kind: &str, name: &str) {
+    assert_eq!(object["kind"], kind);
+    assert_eq!(object["metadata"]["namespace"], format!("org-{ORG}"));
+    assert_eq!(object["metadata"]["name"], name);
+    let labels = &object["metadata"]["labels"];
+    assert_eq!(labels["daimyo.shdr.ch/managed-by"], "api");
+    assert_eq!(labels["daimyo.shdr.ch/instance"], "api-test");
+    assert_eq!(labels["daimyo.shdr.ch/org"], ORG);
+    assert_eq!(
+        labels["daimyo.shdr.ch/project"],
+        if kind == "Project" { name } else { PROJECT }
+    );
+    if kind == "Agent" {
+        assert_eq!(labels["daimyo.shdr.ch/agent"], name);
+    }
+}
+
+fn assert_pending_agent_view(body: &Value, name: &str) {
+    assert_eq!(body["name"], name);
+    assert_eq!(body["project"], PROJECT);
+    for field in ["revisions", "endpoints", "operations"] {
+        assert!(
+            body[field]
+                .as_array()
+                .expect("AgentView collection")
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn org_admin_manages_projects_and_agents_without_publishing_revisions() {
+    let managed = Arc::new(ManagedFixture::default());
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects"),
+            Some(&token),
+            Some(json!({"name": PROJECT, "description": "API project"})),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        json_body(response).await,
+        json!({"name": PROJECT, "description": "API project"})
+    );
+    assert_managed_labels(
+        &managed.object("Project", PROJECT).unwrap(),
+        "Project",
+        PROJECT,
+    );
+
+    let path = managed_agent_path("managed-echo");
+    let spec = managed_agent_spec();
+    let response = fixture
+        .call(request("PUT", &path, Some(&token), Some(spec.clone())))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let created_view = json_body(response).await;
+    assert_pending_agent_view(&created_view, "managed-echo");
+    assert_managed_labels(
+        &managed.object("Agent", "managed-echo").unwrap(),
+        "Agent",
+        "managed-echo",
+    );
+    assert!(
+        managed.applied.lock()[1].1.is_none(),
+        "creation must not adopt a live CR"
+    );
+
+    // Repeating PUT keeps the same spec/view and never creates a controller revision.
+    let response = fixture
+        .call(request("PUT", &path, Some(&token), Some(spec.clone())))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(json_body(response).await, created_view);
+    assert_eq!(
+        managed.object("Agent", "managed-echo").unwrap()["spec"],
+        spec
+    );
+    assert!(managed.applied.lock().last().unwrap().1.is_some());
+
+    // PUT replaces; PATCH merges, removes null members and replaces arrays.
+    let mut replaced = spec;
+    replaced["description"] = json!("Replaced");
+    replaced["calls"] = json!(["echo.say"]);
+    let response = fixture
+        .call(request("PUT", &path, Some(&token), Some(replaced.clone())))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(json_body(response).await["description"], "Replaced");
+    assert_eq!(
+        managed.object("Agent", "managed-echo").unwrap()["spec"],
+        replaced
+    );
+    let response = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&token),
+            Some(json!({"description": null, "calls": []})),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let patched_view = json_body(response).await;
+    assert_pending_agent_view(&patched_view, "managed-echo");
+    assert!(patched_view.get("description").is_none_or(Value::is_null));
+    let patched = managed.object("Agent", "managed-echo").unwrap();
+    assert!(patched["spec"].get("description").is_none());
+    assert_eq!(patched["spec"]["calls"], json!([]));
+    assert_eq!(patched["spec"]["image"], replaced["image"]);
+
+    let response = fixture
+        .call(request("DELETE", &path, Some(&token), None))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_pending_agent_view(&json_body(response).await, "managed-echo");
+    assert!(managed.object("Agent", "managed-echo").is_none());
+    assert_eq!(
+        managed.deleted.lock()[0]["metadata"]["uid"],
+        "uid-Agent-managed-echo"
+    );
+    let response = fixture
+        .call(request(
+            "DELETE",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(json_body(response).await, json!({"deleted": true}));
+    assert!(managed.object("Project", PROJECT).is_none());
+}
+
+#[tokio::test]
+async fn managed_write_routes_deny_nonadmin_without_mutating_live_crs() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    managed.seed("Agent", "managed-echo", managed_agent_spec(), true);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.token("alice");
+    for (method, path, body) in [
+        (
+            "POST",
+            format!("/v1/orgs/{ORG}/projects"),
+            Some(json!({"name": "new-project"})),
+        ),
+        ("DELETE", format!("/v1/orgs/{ORG}/projects/{PROJECT}"), None),
+        (
+            "PUT",
+            managed_agent_path("new-agent"),
+            Some(managed_agent_spec()),
+        ),
+        (
+            "PUT",
+            managed_agent_path("managed-echo"),
+            Some(managed_agent_spec()),
+        ),
+        (
+            "PATCH",
+            managed_agent_path("managed-echo"),
+            Some(json!({"description": "Denied"})),
+        ),
+        ("DELETE", managed_agent_path("managed-echo"), None),
+    ] {
+        let response = fixture
+            .call(request(method, &path, Some(&token), body))
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    assert!(managed.applied.lock().is_empty());
+    assert!(managed.deleted.lock().is_empty());
+}
+
+#[tokio::test]
+async fn managed_writes_never_adopt_or_delete_gitops_resources() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), false);
+    managed.seed("Agent", "gitops-echo", managed_agent_spec(), false);
+    let original = managed.object("Agent", "gitops-echo").unwrap();
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    for (method, path, body) in [
+        (
+            "POST",
+            format!("/v1/orgs/{ORG}/projects"),
+            Some(json!({"name": PROJECT})),
+        ),
+        ("DELETE", format!("/v1/orgs/{ORG}/projects/{PROJECT}"), None),
+        (
+            "PUT",
+            managed_agent_path("gitops-echo"),
+            Some(managed_agent_spec()),
+        ),
+        (
+            "PATCH",
+            managed_agent_path("gitops-echo"),
+            Some(json!({"description": "Denied"})),
+        ),
+        ("DELETE", managed_agent_path("gitops-echo"), None),
+    ] {
+        let response = fixture
+            .call(request(method, &path, Some(&token), body))
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{method} {path}");
+    }
+    assert_eq!(managed.object("Agent", "gitops-echo").unwrap(), original);
+    assert!(managed.applied.lock().is_empty());
+    assert!(managed.deleted.lock().is_empty());
+}
+
+#[tokio::test]
+async fn managed_agent_writes_reject_unknown_fields_and_ungranted_models() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    managed.seed("Agent", "managed-echo", managed_agent_spec(), true);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let mut unknown = managed_agent_spec();
+    unknown["unknownField"] = json!(true);
+    let mut unknown_nested = managed_agent_spec();
+    unknown_nested["resources"]["unknownField"] = json!(true);
+    let mut ungranted = managed_agent_spec();
+    ungranted["grants"] =
+        json!([{"name": "models", "model": {"models": ["not-granted/model"], "budgetUsd": 1.0}}]);
+    for spec in [unknown, unknown_nested, ungranted] {
+        let response = fixture
+            .call(request(
+                "PUT",
+                &managed_agent_path("new-agent"),
+                Some(&token),
+                Some(spec),
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let response = fixture
+        .call(request(
+            "PATCH",
+            &managed_agent_path("managed-echo"),
+            Some(&token),
+            Some(json!({"unknownField": true})),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(managed.applied.lock().is_empty());
+    assert!(managed.object("Agent", "new-agent").is_none());
+}
+
+#[tokio::test]
+async fn managed_project_delete_requires_no_live_agents() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    managed.seed("Agent", "dependent", managed_agent_spec(), false);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let response = fixture
+        .call(request(
+            "DELETE",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(managed.object("Project", PROJECT).is_some());
+    assert!(managed.deleted.lock().is_empty());
+}
+
+#[tokio::test]
+async fn managed_agent_put_replaces_omitted_fields_and_injects_route_project() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    managed.seed("Agent", "managed-echo", managed_agent_spec(), true);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let mut replacement = managed_agent_spec();
+    replacement.as_object_mut().unwrap().remove("description");
+    replacement.as_object_mut().unwrap().remove("project");
+    let response = fixture
+        .call(request(
+            "PUT",
+            &managed_agent_path("managed-echo"),
+            Some(&token),
+            Some(replacement),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let view = json_body(response).await;
+    assert_pending_agent_view(&view, "managed-echo");
+    assert!(view.get("description").is_none_or(Value::is_null));
+    let object = managed.object("Agent", "managed-echo").unwrap();
+    assert_eq!(object["spec"]["project"], PROJECT);
+    assert!(
+        object["spec"].get("description").is_none(),
+        "PUT is replacement, not merge"
+    );
+}
+
+#[tokio::test]
+async fn managed_project_post_replays_only_the_same_idempotent_request() {
+    let managed = Arc::new(ManagedFixture::default());
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let path = format!("/v1/orgs/{ORG}/projects");
+    let body = json!({"name": "api-project", "description": "Replay"});
+    for _ in 0..2 {
+        let mut req = request("POST", &path, Some(&token), Some(body.clone()));
+        req.headers_mut()
+            .insert("Idempotency-Key", "project-create".parse().unwrap());
+        let response = fixture.call(req).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(json_body(response).await, body);
+    }
+    assert_eq!(managed.applied.lock().len(), 1);
+    for body in [
+        json!({"name": "api-project", "description": "Changed"}),
+        json!({"name": "another-project", "description": "Replay"}),
+    ] {
+        let mut req = request("POST", &path, Some(&token), Some(body));
+        req.headers_mut()
+            .insert("Idempotency-Key", "project-create".parse().unwrap());
+        let response = fixture.call(req).await;
+        assert_problem(
+            response,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "idempotency-key-reused",
+        )
+        .await;
+    }
+    assert_eq!(managed.applied.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_agent_create_and_project_delete_cannot_orphan_a_live_agent() {
+    let gate = Arc::new(AgentApplyGate::default());
+    let managed = Arc::new(ManagedFixture {
+        agent_apply_gate: Some(gate.clone()),
+        ..ManagedFixture::default()
+    });
+    managed.seed("Project", PROJECT, json!({}), true);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let create_router = fixture.app.clone();
+    let create_request = request(
+        "PUT",
+        &managed_agent_path("racing-agent"),
+        Some(&token),
+        Some(managed_agent_spec()),
+    );
+    let create = tokio::spawn(async move { create_router.oneshot(create_request).await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("creation reaches the live write while holding its project lock");
+
+    // A second router request has its own DB transaction, as another API replica does.
+    let delete_router = fixture.app.clone();
+    let delete_request = request(
+        "DELETE",
+        &format!("/v1/orgs/{ORG}/projects/{PROJECT}"),
+        Some(&token),
+        None,
+    );
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let mut delete = tokio::spawn(async move {
+        started_tx.send(()).unwrap();
+        delete_router.oneshot(delete_request).await.unwrap()
+    });
+    started_rx.await.unwrap();
+    let early_delete =
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut delete).await;
+    gate.proceed.notify_one();
+    let created = create.await.unwrap();
+    let deleted = match early_delete {
+        Ok(response) => response.unwrap(),
+        Err(_) => delete.await.unwrap(),
+    };
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    assert_eq!(deleted.status(), StatusCode::CONFLICT);
+    assert!(managed.object("Agent", "racing-agent").is_some());
+    assert!(managed.object("Project", PROJECT).is_some());
+    assert!(managed.deleted.lock().is_empty());
+}
+
+#[tokio::test]
+async fn agent_create_after_project_delete_cannot_recreate_an_orphan() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let response = fixture
+        .call(request(
+            "DELETE",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let response = fixture
+        .call(request(
+            "PUT",
+            &managed_agent_path("racing-agent"),
+            Some(&token),
+            Some(managed_agent_spec()),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(managed.object("Project", PROJECT).is_none());
+    assert!(managed.object("Agent", "racing-agent").is_none());
+    assert!(managed.applied.lock().is_empty());
 }

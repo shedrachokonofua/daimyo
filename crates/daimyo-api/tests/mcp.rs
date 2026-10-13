@@ -35,7 +35,7 @@ const OPERATION: &str = "say";
 /// The public base URL the API believes it serves.
 const BASE_URL: &str = "http://127.0.0.1:8080";
 
-/// The §14.3 tool list, in order.
+/// The documented configuration and runtime tool list.
 const EXPECTED_TOOLS: &[&str] = &[
     "agents_list",
     "memory_list_stores",
@@ -52,6 +52,10 @@ const EXPECTED_TOOLS: &[&str] = &[
     "files_list",
     "files_get",
     "agent_get",
+    "agent_create",
+    "agent_update",
+    "agent_delete",
+    "project_create",
     "task_create",
     "task_get",
     "task_cancel",

@@ -145,3 +145,28 @@ appliesTo {
     "memory_write": Set<String>,
   }
 };
+
+// Configuration writes target the named resource, including on creation.
+action "project::create", "project::delete"
+appliesTo {
+  principal: [User, Service, Task],
+  resource: [Project],
+  context: {
+    "calls": Set<String>,
+    "sandboxes": Set<String>,
+    "memory": Set<String>,
+    "memory_write": Set<String>,
+  }
+};
+
+action "agent::create", "agent::update", "agent::delete"
+appliesTo {
+  principal: [User, Service, Task],
+  resource: [Agent],
+  context: {
+    "calls": Set<String>,
+    "sandboxes": Set<String>,
+    "memory": Set<String>,
+    "memory_write": Set<String>,
+  }
+};

@@ -1,0 +1,1195 @@
+//! Managed CR writes. The controller remains the only compiler/publisher of revisions.
+use crate::{
+    dto::AgentView,
+    extract::Path,
+    state::{ApiState, not_found, unavailable, unavailable_store},
+};
+use async_trait::async_trait;
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
+use daimyo_config::{
+    SchemaResolver, compile_revision, validate_grant_secrets, validate_tunnel_grants,
+};
+use daimyo_types::{
+    crd::{Agent, AgentSpec, ProjectSpec},
+    ids::{AgentName, OrgName, ProjectName},
+    principal::Principal,
+    problem::{Problem, ProblemKind},
+};
+use kube::{
+    Api, CustomResourceExt,
+    api::{DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions},
+    core::{ApiResource, DynamicObject, GroupVersionKind},
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const MANAGED: &str = "daimyo.shdr.ch/managed-by";
+const INSTANCE: &str = "daimyo.shdr.ch/instance";
+const MANAGER: &str = "daimyo-api";
+
+/// CR operations shared by production Kubernetes and deterministic test stores.
+#[async_trait]
+pub trait ManagedCrStore: Send + Sync {
+    /// This installation's ownership label.
+    fn instance(&self) -> &str;
+    /// Read the live CR, not the asynchronously mirrored SQL row.
+    async fn get(&self, namespace: &str, kind: &str, name: &str) -> Result<Option<Value>, Problem>;
+    /// List live resources, including resources not managed by the API.
+    async fn list(&self, namespace: &str, kind: &str) -> Result<Vec<Value>, Problem>;
+    /// Create without adoption, or replace using the live resourceVersion.
+    async fn apply(
+        &self,
+        namespace: &str,
+        kind: &str,
+        name: &str,
+        document: Value,
+        previous: Option<&Value>,
+    ) -> Result<Value, Problem>;
+    /// Delete with UID and resourceVersion preconditions.
+    async fn delete(
+        &self,
+        namespace: &str,
+        kind: &str,
+        name: &str,
+        previous: &Value,
+    ) -> Result<(), Problem>;
+    /// Resolve compiler inputs in the org's configuration namespace.
+    fn schemas(&self, namespace: &str) -> Arc<dyn SchemaResolver>;
+}
+
+/// Kubernetes-backed managed CR store.
+pub struct KubeManagedCrStore {
+    client: kube::Client,
+    instance: String,
+}
+impl KubeManagedCrStore {
+    /// Use the server's existing client and installation name.
+    pub fn new(client: kube::Client, instance: impl Into<String>) -> Self {
+        Self {
+            client,
+            instance: instance.into(),
+        }
+    }
+    fn api(&self, namespace: &str, kind: &str) -> Api<DynamicObject> {
+        let (group, version) = if kind == "ConfigMap" {
+            ("", "v1")
+        } else {
+            ("daimyo.shdr.ch", "v1alpha1")
+        };
+        let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, kind));
+        Api::namespaced_with(self.client.clone(), namespace, &resource)
+    }
+}
+fn kube_problem(error: kube::Error) -> Problem {
+    match &error {
+        kube::Error::Api(status) if status.code == 409 => conflict(&status.message),
+        kube::Error::Api(status) if status.code == 404 => {
+            Problem::new(ProblemKind::NotFound).with_detail(&status.message)
+        }
+        kube::Error::Api(status) if matches!(status.code, 400 | 422) => invalid(&status.message),
+        _ => unavailable(format!("Kubernetes write failed: {error}")),
+    }
+}
+
+async fn kube_request<T>(
+    request: impl Future<Output = Result<T, kube::Error>>,
+) -> Result<T, Problem> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), request)
+        .await
+        .map_err(|_| unavailable("Kubernetes configuration request timed out"))?
+        .map_err(kube_problem)
+}
+#[async_trait]
+impl ManagedCrStore for KubeManagedCrStore {
+    fn instance(&self) -> &str {
+        &self.instance
+    }
+    async fn get(&self, namespace: &str, kind: &str, name: &str) -> Result<Option<Value>, Problem> {
+        kube_request(self.api(namespace, kind).get_opt(name))
+            .await?
+            .map(|v| serde_json::to_value(v).map_err(|e| unavailable(e.to_string())))
+            .transpose()
+    }
+    async fn list(&self, namespace: &str, kind: &str) -> Result<Vec<Value>, Problem> {
+        kube_request(self.api(namespace, kind).list(&ListParams::default()))
+            .await?
+            .items
+            .into_iter()
+            .map(|v| serde_json::to_value(v).map_err(|e| unavailable(e.to_string())))
+            .collect()
+    }
+    async fn apply(
+        &self,
+        namespace: &str,
+        kind: &str,
+        name: &str,
+        mut document: Value,
+        previous: Option<&Value>,
+    ) -> Result<Value, Problem> {
+        let api = self.api(namespace, kind);
+        let live = if let Some(previous) = previous {
+            std::borrow::Cow::Borrowed(previous)
+        } else {
+            // Atomic create prevents SSA from adopting a racing GitOps-created CR.
+            let object: DynamicObject =
+                serde_json::from_value(document.clone()).map_err(|e| invalid(e.to_string()))?;
+            let created = kube_request(api.create(
+                &PostParams {
+                    field_manager: Some(MANAGER.into()),
+                    ..Default::default()
+                },
+                &object,
+            ))
+            .await?;
+            std::borrow::Cow::Owned(
+                serde_json::to_value(created).map_err(|e| unavailable(e.to_string()))?,
+            )
+        };
+        owned(self, &live)?;
+        let live = if let Some(fields) = apply_owned_fields(&live["metadata"]["managedFields"]) {
+            // Update and Apply are different Kubernetes manager identities. Transfer
+            // only our own main-resource fields so SSA can prune omitted spec fields.
+            let migration = json!({"metadata": {
+                "uid": live["metadata"]["uid"],
+                "resourceVersion": live["metadata"]["resourceVersion"],
+                "managedFields": fields
+            }});
+            let migrated = kube_request(api.patch(
+                name,
+                &PatchParams {
+                    field_manager: Some(MANAGER.into()),
+                    ..Default::default()
+                },
+                &Patch::Merge(&migration),
+            ))
+            .await?;
+            std::borrow::Cow::Owned(
+                serde_json::to_value(migrated).map_err(|e| unavailable(e.to_string()))?,
+            )
+        } else {
+            live
+        };
+        document["metadata"]["resourceVersion"] = live["metadata"]["resourceVersion"].clone();
+        document["metadata"]["uid"] = live["metadata"]["uid"].clone();
+        let object =
+            kube_request(api.patch(name, &PatchParams::apply(MANAGER), &Patch::Apply(&document)))
+                .await?;
+        serde_json::to_value(object).map_err(|e| unavailable(e.to_string()))
+    }
+    async fn delete(
+        &self,
+        namespace: &str,
+        kind: &str,
+        name: &str,
+        previous: &Value,
+    ) -> Result<(), Problem> {
+        let params = DeleteParams {
+            preconditions: Some(Preconditions {
+                uid: previous["metadata"]["uid"].as_str().map(str::to_owned),
+                resource_version: previous["metadata"]["resourceVersion"]
+                    .as_str()
+                    .map(str::to_owned),
+            }),
+            ..Default::default()
+        };
+        kube_request(self.api(namespace, kind).delete(name, &params)).await?;
+        Ok(())
+    }
+    fn schemas(&self, namespace: &str) -> Arc<dyn SchemaResolver> {
+        Arc::new(daimyo_config::KubeConfigMapSchemas::new(
+            self.client.clone(),
+            namespace,
+        ))
+    }
+}
+
+fn apply_owned_fields(fields: &Value) -> Option<Vec<Value>> {
+    let fields = fields.as_array()?;
+    let is_ours = |entry: &Value| {
+        entry["manager"].as_str() == Some(MANAGER)
+            && entry["subresource"].as_str().is_none_or(str::is_empty)
+    };
+    if !fields
+        .iter()
+        .any(|entry| is_ours(entry) && entry["operation"] == "Update")
+    {
+        return None;
+    }
+    let mut preserved = Vec::with_capacity(fields.len());
+    let mut ours = None;
+    let mut owned_fields = json!({});
+    for entry in fields {
+        if is_ours(entry) && (entry["operation"] == "Update" || entry["operation"] == "Apply") {
+            merge(&mut owned_fields, entry["fieldsV1"].clone());
+            ours = Some(entry.clone());
+        } else {
+            preserved.push(entry.clone());
+        }
+    }
+    let mut ours = ours.expect("our Update entry was present");
+    ours["operation"] = json!("Apply");
+    ours["fieldsV1"] = owned_fields;
+    preserved.push(ours);
+    Some(preserved)
+}
+
+fn validate_namespace(namespace: &str, org: &OrgName) -> Result<(), Problem> {
+    if namespace != daimyo_types::crd::config_namespace(org) {
+        return Err(unavailable(
+            "org configuration namespace does not match the controller's org namespace",
+        ));
+    }
+    Ok(())
+}
+
+async fn write_lock<'a>(
+    state: &'a ApiState,
+    org: &OrgName,
+    project: &ProjectName,
+    identity: Option<&str>,
+) -> Result<sqlx::Transaction<'a, sqlx::Postgres>, Problem> {
+    let mut tx = state.store().org_tx(org).await.map_err(unavailable_store)?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| unavailable_store(error.into()))?;
+    // Identity locks precede project locks consistently across API replicas.
+    if let Some(identity) = identity {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
+            .bind(format!("daimyo-api-idempotency:{org}"))
+            .bind(identity)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| unavailable_store(error.into()))?;
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
+        .bind(format!("daimyo-api-managed:{org}"))
+        .bind(project.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| unavailable_store(error.into()))?;
+    Ok(tx)
+}
+fn invalid(detail: impl Into<String>) -> Problem {
+    Problem::new(ProblemKind::InvalidInput).with_detail(detail)
+}
+fn conflict(detail: impl Into<String>) -> Problem {
+    Problem::new(ProblemKind::Conflict).with_detail(detail)
+}
+fn owned(store: &dyn ManagedCrStore, object: &Value) -> Result<(), Problem> {
+    let labels = &object["metadata"]["labels"];
+    if labels[MANAGED].as_str() != Some("api")
+        || labels[INSTANCE].as_str() != Some(store.instance())
+    {
+        return Err(conflict(
+            "resource is not managed by this API installation; adoption is forbidden",
+        ));
+    }
+    Ok(())
+}
+fn document(
+    store: &dyn ManagedCrStore,
+    namespace: &str,
+    kind: &str,
+    name: &str,
+    spec: Value,
+) -> Value {
+    json!({"apiVersion":"daimyo.shdr.ch/v1alpha1","kind":kind,"metadata":{"name":name,"namespace":namespace,"labels":{MANAGED:"api",INSTANCE:store.instance()}},"spec":spec})
+}
+async fn admit(
+    state: &ApiState,
+    principal: &Principal,
+    org: &OrgName,
+    action: Action,
+    resource: Resource,
+) -> Result<(), Problem> {
+    let authorizer = state.engine.authz.authorizer(org).await?;
+    let decision = authorizer
+        .authorize(
+            state.store(),
+            &AuthzRequest {
+                principal: principal.clone(),
+                action,
+                resource,
+                context: AuthzContext::default(),
+            },
+            None,
+        )
+        .await
+        .map_err(unavailable_store)?;
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(Problem::new(ProblemKind::PolicyDenied)
+            .with_extra("policies", json!(decision.policy_ids)))
+    }
+}
+fn store(state: &ApiState) -> Result<&dyn ManagedCrStore, Problem> {
+    state
+        .managed_store
+        .as_deref()
+        .ok_or_else(|| unavailable("managed CR writes are not configured"))
+}
+
+pub(crate) async fn create_project(
+    state: &ApiState,
+    principal: &Principal,
+    org: OrgName,
+    name: ProjectName,
+    description: Option<String>,
+    idempotency_key: Option<String>,
+) -> Result<Value, Problem> {
+    admit(
+        state,
+        principal,
+        &org,
+        Action::ProjectCreate,
+        Resource::Project {
+            org: org.clone(),
+            project: name.clone(),
+        },
+    )
+    .await?;
+    let namespace = state.org_spec(&org).await?.namespaces.config;
+    validate_namespace(&namespace, &org)?;
+    let identity = idempotency_key
+        .map(|key| daimyo_config::content_hash(&json!({"principal":principal.sub(),"key":key})));
+    let _lock = write_lock(state, &org, &name, identity.as_deref()).await?;
+    let store = store(state)?;
+    let spec = serde_json::to_value(ProjectSpec {
+        description,
+        quotas: None,
+        budget: None,
+    })
+    .map_err(|e| invalid(e.to_string()))?;
+    let previous = store.get(&namespace, "Project", name.as_str()).await?;
+    let mut doc = document(store, &namespace, "Project", name.as_str(), spec.clone());
+    doc["metadata"]["labels"]["daimyo.shdr.ch/org"] = json!(org);
+    doc["metadata"]["labels"]["daimyo.shdr.ch/project"] = json!(name);
+    let fingerprint = daimyo_config::content_hash(&spec);
+    if let Some(identity) = &identity {
+        for other in store.list(&namespace, "Project").await? {
+            if other["metadata"]["annotations"]["daimyo.shdr.ch/idempotency-key"].as_str()
+                == Some(identity.as_str())
+                && other["metadata"]["name"].as_str() != Some(name.as_str())
+            {
+                return Err(Problem::new(ProblemKind::IdempotencyKeyReused));
+            }
+        }
+    }
+    if let Some(previous) = previous.as_ref() {
+        owned(store, previous)?;
+        if let Some(identity) = &identity
+            && previous["metadata"]["annotations"]["daimyo.shdr.ch/idempotency-key"].as_str()
+                == Some(identity)
+        {
+            if previous["metadata"]["annotations"]["daimyo.shdr.ch/idempotency-body"].as_str()
+                != Some(&fingerprint)
+            {
+                return Err(Problem::new(ProblemKind::IdempotencyKeyReused));
+            }
+            return Ok(json!({"name":name,"description":spec["description"]}));
+        }
+        return Err(conflict("project already exists"));
+    }
+    if let Some(identity) = identity {
+        doc["metadata"]["annotations"] = json!({"daimyo.shdr.ch/idempotency-key":identity,"daimyo.shdr.ch/idempotency-body":fingerprint});
+    }
+    store
+        .apply(&namespace, "Project", name.as_str(), doc, None)
+        .await?;
+    Ok(json!({"name":name,"description":spec["description"]}))
+}
+
+/// RFC 7396 merge: null removes members, arrays replace rather than concatenate.
+fn merge(target: &mut Value, patch: Value) {
+    if let Value::Object(patch) = patch {
+        if !target.is_object() {
+            *target = json!({});
+        }
+        let target = target.as_object_mut().expect("object above");
+        for (key, value) in patch {
+            if value.is_null() {
+                target.remove(&key);
+            } else {
+                merge(target.entry(key).or_insert(Value::Null), value);
+            }
+        }
+    } else {
+        *target = patch;
+    }
+}
+// CRD structural schemas distinguish declared members from intentional free-form maps.
+fn declared_property<'a>(schema: &'a Value, key: &str) -> Option<&'a Value> {
+    if let Some(property) = schema["properties"].get(key) {
+        return Some(property);
+    }
+    for combinator in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = schema[combinator].as_array() {
+            for branch in branches {
+                if let Some(property) = declared_property(branch, key) {
+                    return Some(property);
+                }
+            }
+        }
+    }
+    None
+}
+fn declares_properties(schema: &Value) -> bool {
+    schema["properties"].is_object()
+        || ["anyOf", "oneOf", "allOf"].iter().any(|combinator| {
+            schema[*combinator]
+                .as_array()
+                .is_some_and(|branches| branches.iter().any(declares_properties))
+        })
+}
+fn reject_unknown(value: &Value, schema: &Value, path: &str) -> Result<(), Problem> {
+    if schema["x-kubernetes-preserve-unknown-fields"] == true {
+        return Ok(());
+    }
+    if let Some(object) = value.as_object() {
+        if declares_properties(schema) {
+            for (key, value) in object {
+                if let Some(child) = declared_property(schema, key) {
+                    reject_unknown(value, child, &format!("{path}.{key}"))?;
+                } else if let Some(additional) =
+                    schema.get("additionalProperties").filter(|s| s.is_object())
+                {
+                    reject_unknown(value, additional, &format!("{path}.{key}"))?;
+                } else {
+                    return Err(invalid(format!("unknown field {path}.{key}")));
+                }
+            }
+        } else if let Some(additional) =
+            schema.get("additionalProperties").filter(|s| s.is_object())
+        {
+            for (key, value) in object {
+                reject_unknown(value, additional, &format!("{path}.{key}"))?;
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        for value in array {
+            reject_unknown(value, &schema["items"], path)?;
+        }
+    }
+    Ok(())
+}
+async fn secret_refs(state: &ApiState, value: &Value, prefix: &str) -> Result<(), Problem> {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(object) => {
+                if let (Some(path), Some(key)) = (
+                    object.get("path").and_then(Value::as_str),
+                    object.get("key").and_then(Value::as_str),
+                ) {
+                    daimyo_types::crd::SecretRef {
+                        path: path.to_owned(),
+                        key: key.to_owned(),
+                    }
+                    .check_in_org(prefix)
+                    .map_err(invalid)?;
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        state.secrets.read(path, key),
+                    )
+                    .await
+                    .map_err(|_| unavailable("org secret lookup timed out"))?
+                    .map_err(|_| invalid("referenced org secret does not exist"))?;
+                }
+                pending.extend(object.values());
+            }
+            Value::Array(array) => pending.extend(array),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+pub(crate) async fn write_agent(
+    state: &ApiState,
+    principal: &Principal,
+    org: OrgName,
+    project: ProjectName,
+    agent: AgentName,
+    mut spec: Value,
+    patch: bool,
+) -> Result<Value, Problem> {
+    let org_spec = state.org_spec(&org).await?;
+    let namespace = &org_spec.namespaces.config;
+    validate_namespace(namespace, &org)?;
+    let store = store(state)?;
+    let previous = store.get(namespace, "Agent", agent.as_str()).await?;
+    let action = if previous.is_some() || patch {
+        Action::AgentUpdate
+    } else {
+        Action::AgentCreate
+    };
+    admit(
+        state,
+        principal,
+        &org,
+        action,
+        Resource::Agent {
+            org: org.clone(),
+            project: project.clone(),
+            agent: agent.clone(),
+        },
+    )
+    .await?;
+    let lock = write_lock(state, &org, &project, None).await?;
+    let current = store.get(namespace, "Agent", agent.as_str()).await?;
+    if previous.is_some() != current.is_some() {
+        return Err(conflict(
+            "agent existence changed during admission; retry the request",
+        ));
+    }
+    let previous = current;
+    if let Some(previous) = previous.as_ref() {
+        owned(store, previous)?;
+        if previous["spec"]["project"].as_str() != Some(project.as_str()) {
+            return Err(conflict("agent belongs to a different project"));
+        }
+    }
+    if patch {
+        let mut target = previous
+            .as_ref()
+            .ok_or_else(|| not_found("agent", &agent))?["spec"]
+            .clone();
+        merge(&mut target, spec);
+        spec = target;
+    }
+    if !spec.is_object() {
+        return Err(invalid("agent spec must be an object"));
+    }
+    if spec.get("project").is_none() {
+        spec["project"] = json!(project);
+    }
+    if spec["project"].as_str() != Some(project.as_str()) {
+        return Err(invalid("spec.project must match the route project"));
+    }
+    let crd = serde_json::to_value(Agent::crd()).map_err(|e| invalid(e.to_string()))?;
+    reject_unknown(
+        &spec,
+        &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"],
+        "spec",
+    )?;
+    let typed: AgentSpec =
+        serde_json::from_value(spec.clone()).map_err(|e| invalid(e.to_string()))?;
+    if daimyo_config::is_platform_agent(agent.as_str()) {
+        return Err(invalid(
+            "agent name is reserved for a built-in platform agent",
+        ));
+    }
+    let live_project = store
+        .get(namespace, "Project", project.as_str())
+        .await?
+        .ok_or_else(|| not_found("project", &project))?;
+    if !live_project["metadata"]["deletionTimestamp"].is_null() {
+        return Err(conflict("project is being deleted"));
+    }
+    let mut allowed = std::collections::BTreeSet::new();
+    for existing in store.list(namespace, "Agent").await? {
+        if let Some(grants) = existing["spec"]["grants"].as_array() {
+            for grant in grants {
+                if let Some(models) = grant["model"]["models"].as_array() {
+                    for model in models {
+                        if let Some(model) = model.as_str() {
+                            allowed.insert(model.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for grant in &typed.grants {
+        if let Some(model) = &grant.model {
+            if model.models.iter().any(|model| !allowed.contains(model)) {
+                return Err(invalid("requested model is not granted in this org"));
+            }
+            if let Some(budget) = model.budget_usd
+                && (!budget.is_finite()
+                    || budget < 0.0
+                    || org_spec
+                        .budget
+                        .monthly_usd
+                        .is_some_and(|limit| budget > limit))
+            {
+                return Err(invalid("model budget exceeds the org budget or is invalid"));
+            }
+        }
+    }
+    secret_refs(state, &spec["grants"], &org_spec.secrets.openbao_path).await?;
+    let mut conditions = validate_grant_secrets(&typed, &org_spec.secrets.openbao_path);
+    conditions.extend(validate_tunnel_grants(&typed));
+    conditions.extend(daimyo_config::validate_agent_cel(&typed));
+    conditions.extend(daimyo_config::validate_agent_schedules(
+        &typed.schedules,
+        true,
+    ));
+    let bundle = if let Some(config) = &typed.config {
+        let bundle = store
+            .get(namespace, "ConfigBundle", config.bundle.as_str())
+            .await?;
+        bundle.and_then(|bundle| {
+            bundle["spec"]["versions"].as_array().and_then(|versions| {
+                versions
+                    .iter()
+                    .find(|v| v["version"].as_u64() == Some(u64::from(config.version)))
+                    .map(|v| v["contents"].clone())
+            })
+        })
+    } else {
+        None
+    };
+    let schemas = store.schemas(namespace);
+    if let Err(errors) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        compile_revision(
+            &typed,
+            bundle.as_ref(),
+            schemas.as_ref(),
+            &state.managed_harness_images,
+        ),
+    )
+    .await
+    .map_err(|_| unavailable("agent compiler input lookup timed out"))?
+    {
+        conditions.extend(errors);
+    }
+    if !conditions.is_empty() {
+        return Err(invalid("agent spec failed compiler validation")
+            .with_extra("errors", json!(conditions)));
+    }
+    let mut doc = document(store, namespace, "Agent", agent.as_str(), spec);
+    doc["metadata"]["labels"]["daimyo.shdr.ch/org"] = json!(org);
+    doc["metadata"]["labels"]["daimyo.shdr.ch/project"] = json!(project);
+    doc["metadata"]["labels"]["daimyo.shdr.ch/agent"] = json!(agent);
+    store
+        .apply(namespace, "Agent", agent.as_str(), doc, previous.as_ref())
+        .await?;
+    drop(lock);
+    agent_view(state, &org, project, agent, typed.description).await
+}
+
+async fn agent_view(
+    state: &ApiState,
+    org: &OrgName,
+    project: ProjectName,
+    agent: AgentName,
+    description: Option<String>,
+) -> Result<Value, Problem> {
+    let revisions = crate::state::agent_revisions(state.store(), org, agent.as_str()).await?;
+    let endpoints = crate::state::agent_endpoints(state.store(), org, agent.as_str()).await?;
+    let operations =
+        crate::state::agent_operations(state.store(), org, agent.as_str(), &endpoints).await?;
+    serde_json::to_value(AgentView {
+        name: agent,
+        project,
+        description,
+        revisions,
+        endpoints,
+        operations,
+    })
+    .map_err(|e| unavailable(e.to_string()))
+}
+pub(crate) async fn delete_agent(
+    state: &ApiState,
+    principal: &Principal,
+    org: OrgName,
+    project: ProjectName,
+    agent: AgentName,
+) -> Result<Value, Problem> {
+    admit(
+        state,
+        principal,
+        &org,
+        Action::AgentDelete,
+        Resource::Agent {
+            org: org.clone(),
+            project: project.clone(),
+            agent: agent.clone(),
+        },
+    )
+    .await?;
+    let namespace = state.org_spec(&org).await?.namespaces.config;
+    validate_namespace(&namespace, &org)?;
+    let store = store(state)?;
+    let previous = store.get(&namespace, "Agent", agent.as_str()).await?;
+    if let Some(previous) = &previous {
+        owned(store, previous)?;
+        if previous["spec"]["project"].as_str() != Some(project.as_str()) {
+            return Err(conflict("agent belongs to a different project"));
+        }
+    }
+    let description = previous
+        .as_ref()
+        .and_then(|previous| previous["spec"]["description"].as_str())
+        .map(str::to_owned);
+    let snapshot = agent_view(state, &org, project, agent.clone(), description).await?;
+    if let Some(previous) = &previous {
+        store
+            .delete(&namespace, "Agent", agent.as_str(), previous)
+            .await?;
+    }
+    Ok(snapshot)
+}
+pub(crate) async fn delete_project(
+    state: &ApiState,
+    principal: &Principal,
+    org: OrgName,
+    project: ProjectName,
+) -> Result<Value, Problem> {
+    admit(
+        state,
+        principal,
+        &org,
+        Action::ProjectDelete,
+        Resource::Project {
+            org: org.clone(),
+            project: project.clone(),
+        },
+    )
+    .await?;
+    let namespace = state.org_spec(&org).await?.namespaces.config;
+    validate_namespace(&namespace, &org)?;
+    let _lock = write_lock(state, &org, &project, None).await?;
+    let store = store(state)?;
+    if let Some(previous) = store.get(&namespace, "Project", project.as_str()).await? {
+        owned(store, &previous)?;
+        if store
+            .list(&namespace, "Agent")
+            .await?
+            .iter()
+            .any(|v| v["spec"]["project"].as_str() == Some(project.as_str()))
+        {
+            return Err(conflict("project is not empty"));
+        }
+        store
+            .delete(&namespace, "Project", project.as_str(), &previous)
+            .await?;
+    }
+    Ok(json!({"deleted":true}))
+}
+
+/// Organization and optional resource names addressed by managed write routes.
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+pub struct ManagedPath {
+    /// Organization owning the configuration namespace.
+    #[param(value_type = String)]
+    pub org: OrgName,
+    /// Project addressed by a project or agent route.
+    #[param(value_type = Option<String>)]
+    pub project: Option<ProjectName>,
+    /// Agent addressed by an agent route.
+    #[param(value_type = Option<String>)]
+    pub agent: Option<AgentName>,
+}
+/// Request to create an API-managed project.
+#[derive(serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProjectRequest {
+    /// DNS-label project name.
+    #[schema(value_type = String)]
+    pub name: ProjectName,
+    /// Optional human-readable project description.
+    pub description: Option<String>,
+}
+fn response(result: Result<Value, Problem>) -> Response {
+    match result {
+        Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+/// Creates an API-managed project in the org's configuration namespace.
+#[utoipa::path(post, path="/v1/orgs/{org}/projects", params(("org" = String, Path)), request_body=CreateProjectRequest, responses((status=202, body=Value), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn post_project(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<ManagedPath>,
+    headers: HeaderMap,
+    crate::extract::Json(body): crate::extract::Json<CreateProjectRequest>,
+) -> Response {
+    response(
+        create_project(
+            &state,
+            &principal,
+            path.org,
+            body.name,
+            body.description,
+            headers
+                .get("Idempotency-Key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+        )
+        .await,
+    )
+}
+/// Deletes an API-managed project only when it has no live agents.
+#[utoipa::path(delete, path="/v1/orgs/{org}/projects/{project}", params(("org" = String, Path), ("project" = String, Path)), responses((status=202, body=Value), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn remove_project(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<ManagedPath>,
+) -> Response {
+    response(
+        delete_project(
+            &state,
+            &principal,
+            path.org,
+            path.project.expect("route project"),
+        )
+        .await,
+    )
+}
+/// Creates or replaces the full spec of an API-managed agent.
+#[utoipa::path(put, path="/v1/orgs/{org}/projects/{project}/agents/{agent}", params(("org" = String, Path), ("project" = String, Path), ("agent" = String, Path)), request_body=Value, responses((status=202, body=AgentView), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn put_agent(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<ManagedPath>,
+    crate::extract::Json(spec): crate::extract::Json<Value>,
+) -> Response {
+    response(
+        write_agent(
+            &state,
+            &principal,
+            path.org,
+            path.project.expect("route project"),
+            path.agent.expect("route agent"),
+            spec,
+            false,
+        )
+        .await,
+    )
+}
+/// Applies an RFC 7396 merge patch to an existing API-managed agent spec.
+#[utoipa::path(patch, path="/v1/orgs/{org}/projects/{project}/agents/{agent}", params(("org" = String, Path), ("project" = String, Path), ("agent" = String, Path)), request_body=Value, responses((status=202, body=AgentView), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn patch_agent(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<ManagedPath>,
+    crate::extract::Json(spec): crate::extract::Json<Value>,
+) -> Response {
+    response(
+        write_agent(
+            &state,
+            &principal,
+            path.org,
+            path.project.expect("route project"),
+            path.agent.expect("route agent"),
+            spec,
+            true,
+        )
+        .await,
+    )
+}
+/// Deletes an API-managed agent and returns its pre-deletion view.
+#[utoipa::path(delete, path="/v1/orgs/{org}/projects/{project}/agents/{agent}", params(("org" = String, Path), ("project" = String, Path), ("agent" = String, Path)), responses((status=202, body=AgentView), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn remove_agent(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<ManagedPath>,
+) -> Response {
+    response(
+        delete_agent(
+            &state,
+            &principal,
+            path.org,
+            path.project.expect("route project"),
+            path.agent.expect("route agent"),
+        )
+        .await,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::{BodyExt, Full};
+    use parking_lot::Mutex;
+
+    #[tokio::test]
+    async fn kube_create_and_replace_use_nonforcing_api_field_manager() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let captured = captured.clone();
+            async move {
+                let method = request.method().clone();
+                let uri = request.uri().to_string();
+                if method == http::Method::PATCH {
+                    assert_eq!(
+                        request.headers()[http::header::CONTENT_TYPE],
+                        "application/apply-patch+yaml"
+                    );
+                }
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let mut document: Value = serde_json::from_slice(&body).unwrap();
+                captured.lock().push((method, uri, document.clone()));
+                document["metadata"]["resourceVersion"] = json!("1");
+                document["metadata"]["uid"] = json!("test-uid");
+                Ok::<_, std::io::Error>(
+                    http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Full::new(bytes::Bytes::from(document.to_string())))
+                        .unwrap(),
+                )
+            }
+        });
+        let client = kube::Client::new(service, "default");
+        let store = KubeManagedCrStore::new(client, "test-install");
+        let doc = document(
+            &store,
+            "org-acme",
+            "Project",
+            "research",
+            json!({"description":"test"}),
+        );
+        let created = store
+            .apply("org-acme", "Project", "research", doc.clone(), None)
+            .await
+            .unwrap();
+        let mut replacement = doc;
+        replacement["spec"]["description"] = json!("replacement");
+        store
+            .apply(
+                "org-acme",
+                "Project",
+                "research",
+                replacement,
+                Some(&created),
+            )
+            .await
+            .unwrap();
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].0, http::Method::POST);
+        assert_eq!(requests[1].0, http::Method::PATCH);
+        assert_eq!(requests[2].0, http::Method::PATCH);
+        for (_, uri, doc) in requests.iter() {
+            assert!(uri.contains("fieldManager=daimyo-api"), "{uri}");
+            assert!(!uri.contains("force=true"), "{uri}");
+            assert_eq!(doc["metadata"]["labels"][MANAGED], "api");
+            assert_eq!(doc["metadata"]["labels"][INSTANCE], "test-install");
+        }
+        assert_eq!(requests[1].2["metadata"]["resourceVersion"], "1");
+        assert_eq!(requests[2].2["metadata"]["resourceVersion"], "1");
+    }
+
+    #[test]
+    fn merge_patch_removes_members_and_replaces_arrays() {
+        let mut target =
+            json!({"description":"old","grants":[1],"resources":{"cpu":"1","memory":"2Gi"}});
+        merge(
+            &mut target,
+            json!({"description":null,"grants":[2],"resources":{"cpu":"2"}}),
+        );
+        assert_eq!(
+            target,
+            json!({"grants":[2],"resources":{"cpu":"2","memory":"2Gi"}})
+        );
+    }
+
+    #[test]
+    fn full_crd_spec_rejects_unknown_nested_fields() {
+        let crd = serde_json::to_value(Agent::crd()).unwrap();
+        let schema = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"];
+        assert!(
+            reject_unknown(
+                &json!({"project":"research","mystery":true}),
+                schema,
+                "spec"
+            )
+            .is_err()
+        );
+        assert!(
+            reject_unknown(
+                &json!({"project":"research","resources":{"mystery":true}}),
+                schema,
+                "spec"
+            )
+            .is_err()
+        );
+        assert!(reject_unknown(&json!({"project":"research","grants":[{"name":"model","model":{"models":["known"],"mystery":true}}]}), schema, "spec").is_err());
+    }
+}
+
+#[cfg(test)]
+mod precondition_tests {
+    use super::*;
+    use http_body_util::{BodyExt, Full};
+    use parking_lot::Mutex;
+
+    #[tokio::test]
+    async fn racing_create_conflicts_without_attempting_apply() {
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let captured = methods.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            captured.lock().push(request.method().clone());
+            async move {
+                let body = json!({"apiVersion":"v1","kind":"Status","status":"Failure","message":"already exists","reason":"AlreadyExists","code":409});
+                Ok::<_, std::io::Error>(
+                    http::Response::builder()
+                        .status(409)
+                        .header("content-type", "application/json")
+                        .body(Full::new(bytes::Bytes::from(body.to_string())))
+                        .unwrap(),
+                )
+            }
+        });
+        let store = KubeManagedCrStore::new(kube::Client::new(service, "default"), "test");
+        let doc = document(&store, "org-acme", "Project", "research", json!({}));
+        let error = store
+            .apply("org-acme", "Project", "research", doc, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ProblemKind::Conflict);
+        assert_eq!(*methods.lock(), vec![http::Method::POST]);
+    }
+
+    #[tokio::test]
+    async fn delete_uses_both_uid_and_resource_version() {
+        let captured = Arc::new(Mutex::new(None));
+        let request_body = captured.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let request_body = request_body.clone();
+            async move {
+                assert_eq!(request.method(), http::Method::DELETE);
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                *request_body.lock() = Some(serde_json::from_slice::<Value>(&bytes).unwrap());
+                let body = json!({"apiVersion":"v1","kind":"Status","status":"Success"});
+                Ok::<_, std::io::Error>(
+                    http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Full::new(bytes::Bytes::from(body.to_string())))
+                        .unwrap(),
+                )
+            }
+        });
+        let store = KubeManagedCrStore::new(kube::Client::new(service, "default"), "test");
+        store
+            .delete(
+                "org-acme",
+                "Agent",
+                "writer",
+                &json!({"metadata":{"uid":"original","resourceVersion":"42"}}),
+            )
+            .await
+            .unwrap();
+        let body = captured.lock();
+        assert_eq!(
+            body.as_ref().unwrap()["preconditions"],
+            json!({"uid":"original","resourceVersion":"42"})
+        );
+    }
+}
+
+#[cfg(test)]
+mod ownership_transfer_tests {
+    use super::*;
+    use http_body_util::{BodyExt, Full};
+    use parking_lot::Mutex;
+
+    #[tokio::test]
+    async fn update_ownership_migrates_before_nonforcing_ssa_prunes_description() {
+        let foreign = json!({"manager":"gitops","operation":"Apply","apiVersion":"daimyo.shdr.ch/v1alpha1","fieldsType":"FieldsV1","fieldsV1":{"f:metadata":{"f:annotations":{"f:foreign":{}}}}});
+        let status = json!({"manager":MANAGER,"operation":"Update","subresource":"status","apiVersion":"daimyo.shdr.ch/v1alpha1","fieldsType":"FieldsV1","fieldsV1":{"f:status":{}}});
+        let own_update = json!({"manager":MANAGER,"operation":"Update","apiVersion":"daimyo.shdr.ch/v1alpha1","fieldsType":"FieldsV1","fieldsV1":{"f:spec":{"f:description":{}}}});
+        let own_apply = json!({"manager":MANAGER,"operation":"Apply","apiVersion":"daimyo.shdr.ch/v1alpha1","fieldsType":"FieldsV1","fieldsV1":{"f:spec":{"f:project":{}}}});
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let live = Arc::new(Mutex::new(
+            json!({"apiVersion":"daimyo.shdr.ch/v1alpha1","kind":"Project","metadata":{"name":"research","namespace":"org-acme","uid":"original","resourceVersion":"42","labels":{MANAGED:"api",INSTANCE:"test"},"managedFields":[own_update,foreign.clone(),status.clone(),own_apply]},"spec":{"description":"remove me"}}),
+        ));
+        let response_live = live.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let captured = captured.clone();
+            let response_live = response_live.clone();
+            async move {
+                let content_type = request.headers()[http::header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let uri = request.uri().to_string();
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let patch: Value = serde_json::from_slice(&bytes).unwrap();
+                captured
+                    .lock()
+                    .push((content_type.clone(), uri, patch.clone()));
+                let mut live = response_live.lock();
+                if content_type == "application/merge-patch+json" {
+                    merge(&mut live, patch);
+                    live["metadata"]["resourceVersion"] = json!("43");
+                }
+                Ok::<_, std::io::Error>(
+                    http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Full::new(bytes::Bytes::from(live.to_string())))
+                        .unwrap(),
+                )
+            }
+        });
+        let store = KubeManagedCrStore::new(kube::Client::new(service, "default"), "test");
+        let previous = live.lock().clone();
+        let replacement = document(&store, "org-acme", "Project", "research", json!({}));
+        store
+            .apply(
+                "org-acme",
+                "Project",
+                "research",
+                replacement,
+                Some(&previous),
+            )
+            .await
+            .unwrap();
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, "application/merge-patch+json");
+        assert_eq!(requests[0].2["metadata"]["uid"], "original");
+        assert_eq!(requests[0].2["metadata"]["resourceVersion"], "42");
+        let fields = requests[0].2["metadata"]["managedFields"]
+            .as_array()
+            .unwrap();
+        assert!(fields.contains(&foreign));
+        assert!(fields.contains(&status));
+        let ours: Vec<_> = fields
+            .iter()
+            .filter(|entry| entry["manager"] == MANAGER && entry["subresource"].is_null())
+            .collect();
+        assert_eq!(ours.len(), 1);
+        assert_eq!(ours[0]["operation"], "Apply");
+        assert_eq!(
+            ours[0]["fieldsV1"],
+            json!({"f:spec":{"f:description":{},"f:project":{}}})
+        );
+        assert_eq!(requests[1].0, "application/apply-patch+yaml");
+        assert!(requests[1].1.contains("fieldManager=daimyo-api"));
+        assert!(!requests[1].1.contains("force=true"));
+        assert_eq!(requests[1].2["metadata"]["resourceVersion"], "43");
+        assert!(requests[1].2["spec"].get("description").is_none());
+    }
+
+    #[test]
+    fn namespace_guard_matches_controller_mapping() {
+        let org = OrgName::new("acme").unwrap();
+        assert!(validate_namespace("org-acme", &org).is_ok());
+        assert!(validate_namespace("org-other", &org).is_err());
+    }
+
+    #[test]
+    fn already_applied_fields_need_no_transfer() {
+        assert!(
+            apply_owned_fields(
+                &json!([{"manager":MANAGER,"operation":"Apply","fieldsV1":{"f:spec":{}}}])
+            )
+            .is_none()
+        );
+    }
+}

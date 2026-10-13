@@ -1,6 +1,7 @@
 //! MCP over Streamable HTTP at `/mcp`, bearer-authenticated like REST (F2).
 //!
-//! Tools are exactly the §14.3 list: `agents_list`, `agent_get`,
+//! Tools include the §14.3 configuration and runtime operations: `agents_list`,
+//! `agent_get`, `agent_create`, `agent_update`, `agent_delete`, `project_create`,
 //! `task_create`, `task_get`, `task_cancel`, `task_events_tail`,
 //! `session_create`, `session_send`, `session_events_tail`, `sessions_list`,
 //! `session_close`, `session_warm`, `workflow_start`, `workflow_run_get`, `approvals_list`,
@@ -46,6 +47,10 @@ use crate::state::ApiState;
 pub const TOOL_NAMES: &[&str] = &[
     "agents_list",
     "agent_get",
+    "agent_create",
+    "agent_update",
+    "agent_delete",
+    "project_create",
     "task_create",
     "task_get",
     "task_cancel",
@@ -591,6 +596,18 @@ fn handler_for(name: &str) -> Handler {
         "agent_get" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agent_get(ctx)) as _)
         }
+        "agent_create" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agent_create(ctx)) as _)
+        }
+        "agent_update" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agent_update(ctx)) as _)
+        }
+        "agent_delete" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agent_delete(ctx)) as _)
+        }
+        "project_create" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(project_create(ctx)) as _)
+        }
         "task_create" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(task_create(ctx)) as _)
         }
@@ -807,6 +824,62 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "agent": { "type": "string" },
                 },
                 "required": ["org", "project", "agent"],
+            }),
+        ),
+        "agent_create" => (
+            "Creates or replaces an API-managed agent from its native Agent spec; compilation is asynchronous. GitOps agents cannot be adopted.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
+                    "agent": { "type": "string" },
+                    "spec": { "type": "object" },
+                },
+                "required": ["org", "project", "agent", "spec"],
+                "additionalProperties": false,
+            }),
+        ),
+        "agent_update" => (
+            "Replaces an API-managed agent spec; use patch=true for JSON merge patch. Compilation is asynchronous. GitOps agents cannot be adopted.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
+                    "agent": { "type": "string" },
+                    "spec": { "type": "object" },
+                    "patch": { "type": "boolean" },
+                },
+                "required": ["org", "project", "agent", "spec"],
+                "additionalProperties": false,
+            }),
+        ),
+        "agent_delete" => (
+            "Deletes an API-managed agent. GitOps agents cannot be deleted through the API.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
+                    "agent": { "type": "string" },
+                },
+                "required": ["org", "project", "agent"],
+                "additionalProperties": false,
+            }),
+        ),
+        "project_create" => (
+            "Creates an API-managed project in the organization's configuration namespace.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["org", "name"],
+                "additionalProperties": false,
             }),
         ),
         "task_create" => (
@@ -1378,6 +1451,104 @@ struct AgentGetArgs {
     org: OrgName,
     project: ProjectName,
     agent: AgentName,
+}
+
+/// Arguments of managed agent creation.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+struct AgentCreateArgs {
+    org: OrgName,
+    project: ProjectName,
+    agent: AgentName,
+    spec: Value,
+}
+
+/// Arguments of managed agent replacement or patching.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+struct AgentWriteArgs {
+    org: OrgName,
+    project: ProjectName,
+    agent: AgentName,
+    spec: Value,
+    patch: Option<bool>,
+}
+
+/// Arguments of the managed agent deletion tool.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+struct AgentDeleteArgs {
+    org: OrgName,
+    project: ProjectName,
+    agent: AgentName,
+}
+
+/// Arguments of project creation, matching the REST create body.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+struct ProjectCreateArgs {
+    org: OrgName,
+    name: ProjectName,
+    description: Option<String>,
+    idempotency_key: Option<String>,
+}
+
+/// Creates or replaces an agent through the same admission path as REST PUT.
+async fn agent_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: AgentCreateArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    super::managed::write_agent(
+        state,
+        principal,
+        args.org,
+        args.project,
+        args.agent,
+        args.spec,
+        false,
+    )
+    .await
+}
+
+/// Updates an API-managed agent with replacement or JSON merge-patch semantics.
+async fn agent_update(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: AgentWriteArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    super::managed::write_agent(
+        state,
+        principal,
+        args.org,
+        args.project,
+        args.agent,
+        args.spec,
+        args.patch.unwrap_or(false),
+    )
+    .await
+}
+
+/// Deletes an API-managed agent through REST's ownership and authorization gate.
+async fn agent_delete(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: AgentDeleteArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    super::managed::delete_agent(state, principal, args.org, args.project, args.agent).await
+}
+
+/// Creates a project with the same idempotency behavior as REST POST.
+async fn project_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: ProjectCreateArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    super::managed::create_project(
+        state,
+        principal,
+        args.org,
+        args.name,
+        args.description,
+        args.idempotency_key,
+    )
+    .await
 }
 
 /// `agent_get {org, project, agent}`: one agent with revisions and endpoints.
@@ -2372,6 +2543,10 @@ mod tests {
         args!(
             "agents_list" => AgentsListArgs,
             "agent_get" => AgentGetArgs,
+            "agent_create" => AgentCreateArgs,
+            "agent_update" => AgentWriteArgs,
+            "agent_delete" => AgentDeleteArgs,
+            "project_create" => ProjectCreateArgs,
             "task_create" => TaskCreateArgs,
             "task_get" => TaskGetArgs,
             "task_cancel" => TaskCancelArgs,
@@ -2520,6 +2695,28 @@ mod tests {
             fit(Value::Object(minimal))
                 .unwrap_or_else(|err| panic!("{tool}: the required arguments suffice: {err}"));
         }
+    }
+    #[test]
+    fn managed_write_arguments_reject_unknown_fields() {
+        let valid = json!({
+            "org": "qa", "project": "qa", "agent": "qa", "spec": {}
+        });
+        assert!(serde_json::from_value::<AgentWriteArgs>(valid.clone()).is_ok());
+        let mut invalid = valid;
+        invalid["unexpected"] = json!(true);
+        assert!(serde_json::from_value::<AgentWriteArgs>(invalid).is_err());
+        assert!(
+            serde_json::from_value::<ProjectCreateArgs>(json!({
+                "org": "qa", "name": "qa", "unknown": "field"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<AgentDeleteArgs>(json!({
+                "org": "qa", "project": "qa", "agent": "qa", "force": true
+            }))
+            .is_err()
+        );
     }
 
     /// Open WebUI sends object arguments as JSON-encoded strings and integers

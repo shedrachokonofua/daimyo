@@ -23,7 +23,7 @@ pub use cel::{CEL_INVALID, cel_invalid, validate_agent_cel, validate_policy, val
 pub use compile::{
     CompiledOperation, CompiledRevision, ConditionReason, InMemorySchemas, KubeConfigMapSchemas,
     SchemaResolveError, SchemaResolver, compile_revision, content_hash, reason,
-    validate_tunnel_grants,
+    validate_grant_secrets, validate_tunnel_grants,
 };
 pub use controller::{
     Controller, ControllerConfig, ControllerError, DEFAULT_INSTANCE, DEPENDENCY_REASONS,
@@ -35,5 +35,6 @@ pub use forms::resolve_workflow_forms;
 pub use harness::{BUNDLE_FILES_KEY, HarnessImages};
 pub use platform::{DREAMER_AGENT, DREAMER_OPERATION, RUNNER_AGENT, is_platform_agent};
 pub use resolve::{NotReadyReason, ResolveError, resolve_endpoint};
+pub use schedules::conditions as validate_agent_schedules;
 
 pub use daimyo_types::crd::{ConfigRef, GrantSpec, Resources};

@@ -8,6 +8,7 @@ pub mod attestations;
 pub mod audit;
 pub mod datasets;
 pub mod files;
+pub mod managed;
 pub mod mcp;
 pub mod memory;
 pub mod meta;
@@ -161,6 +162,17 @@ fn authenticated_routes(session_ping: std::time::Duration) -> Routes {
         )
         .route("/v1/orgs/{org}/agents", get(agents::list_agents))
         .route("/v1/orgs/{org}/agents/{agent}", get(agents::get_agent))
+        .route("/v1/orgs/{org}/projects", post(managed::post_project))
+        .route(
+            "/v1/orgs/{org}/projects/{project}",
+            axum::routing::delete(managed::remove_project),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/agents/{agent}",
+            axum::routing::put(managed::put_agent)
+                .patch(managed::patch_agent)
+                .delete(managed::remove_agent),
+        )
         .route("/v1/orgs/{org}/datasets", get(datasets::list_datasets))
         .route(
             "/v1/orgs/{org}/datasets/{name}",
