@@ -16,6 +16,8 @@
 //! - `lease_adoptions_total{result}`: the adoption scan's claims;
 //! - `session_snapshots_total{org,outcome}`: every session workspace
 //!   snapshot the engine asked a sidecar for ([`Metrics::observe_snapshot`]);
+//! - `session_snapshot_failures_total{org,reason}`: failed snapshot attempts,
+//!   including preparation before sidecar exec, by bounded failure stage;
 //! - `session_evictions_total{org,result}`: every idle hot session evicted to
 //!   free a hot slot at the org limit ([`Metrics::observe_eviction`]);
 //! - `session_cold_resume_seconds{org,workspace,trigger}`: the supervisor,
@@ -35,7 +37,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 26] = [
+const INSTRUMENTS: [(&str, &str, &str); 27] = [
     (
         "daimyo_authz_policy_errors_total",
         "Cedar policy evaluation errors",
@@ -72,6 +74,11 @@ const INSTRUMENTS: [(&str, &str, &str); 26] = [
     (
         "daimyo_session_snapshots_total",
         "Session workspace snapshots by org and outcome.",
+        "counter",
+    ),
+    (
+        "daimyo_session_snapshot_failures_total",
+        "Session workspace snapshot failures by org and failure stage.",
         "counter",
     ),
     (
@@ -196,6 +203,32 @@ pub struct TerminalObservation<'a> {
     pub spend_usd: Option<f64>,
 }
 
+/// Bounded failure stages; error messages never become metric labels.
+#[derive(Clone, Copy)]
+pub(crate) enum SnapshotFailureReason {
+    Session,
+    Bucket,
+    Presign,
+    Exec,
+    Timeout,
+    Result,
+    Record,
+}
+
+impl SnapshotFailureReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Bucket => "bucket",
+            Self::Presign => "presign",
+            Self::Exec => "exec",
+            Self::Timeout => "timeout",
+            Self::Result => "result",
+            Self::Record => "record",
+        }
+    }
+}
+
 /// Every §15.4 metric, on one registry.
 #[derive(Clone, Debug)]
 pub struct Metrics {
@@ -205,6 +238,7 @@ pub struct Metrics {
     spend_usd_total: CounterVec,
     lease_adoptions_total: IntCounterVec,
     session_snapshots_total: IntCounterVec,
+    session_snapshot_failures_total: IntCounterVec,
     session_evictions_total: IntCounterVec,
     session_cold_resume_seconds: HistogramVec,
     workflow_steps_total: IntCounterVec,
@@ -268,6 +302,14 @@ impl Metrics {
                 "Session workspace snapshots by org and outcome.",
             ),
             &["org", "outcome"],
+        )
+        .expect("metric names are valid");
+        let session_snapshot_failures_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_session_snapshot_failures_total",
+                "Session workspace snapshot failures by org and failure stage.",
+            ),
+            &["org", "reason"],
         )
         .expect("metric names are valid");
         let session_evictions_total = IntCounterVec::new(
@@ -432,6 +474,7 @@ impl Metrics {
             admission_rejections_total.clone(),
             lease_adoptions_total.clone(),
             session_snapshots_total.clone(),
+            session_snapshot_failures_total.clone(),
             session_evictions_total.clone(),
             workflow_steps_total.clone(),
             schedule_fires_total.clone(),
@@ -476,6 +519,7 @@ impl Metrics {
             spend_usd_total,
             lease_adoptions_total,
             session_snapshots_total,
+            session_snapshot_failures_total,
             session_evictions_total,
             session_cold_resume_seconds,
             workflow_steps_total,
@@ -553,6 +597,13 @@ impl Metrics {
     pub fn observe_snapshot(&self, org: &str, outcome: &str) {
         self.session_snapshots_total
             .with_label_values(&[org, outcome])
+            .inc();
+    }
+
+    /// Records a failed attempt, including bucket lookup and presigning.
+    pub(crate) fn observe_snapshot_failure(&self, org: &str, reason: SnapshotFailureReason) {
+        self.session_snapshot_failures_total
+            .with_label_values(&[org, reason.label()])
             .inc();
     }
 

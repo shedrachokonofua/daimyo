@@ -120,13 +120,11 @@ fn parse_url_dir(args: &[String], command: &str) -> Result<(Url, PathBuf), Error
 
 /// PUTs `packed` to `url` with a known `Content-Length`.
 ///
-/// The body is the file's bytes, not a chunked stream: a presigned single PUT
-/// is signed without a payload hash, and MinIO rejects a chunked body
-/// (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`) the signature did not name. The
-/// spool already bounds the body at 5 GiB, so holding it once is the cost of
-/// a length the signature can stand behind.
-async fn upload(url: &Url, packed: &archive::Packed) -> Result<(), Error> {
-    let bytes = tokio::fs::read(&packed.path)
+/// A presigned single PUT must not use chunked transfer encoding: MinIO
+/// rejects a streaming signature the presigned URL did not name. Stream the
+/// spool file with its known length, keeping memory independent of its size.
+pub(crate) async fn upload(url: &Url, packed: &archive::Packed) -> Result<(), Error> {
+    let file = tokio::fs::File::open(&packed.path)
         .await
         .map_err(|source| Error::Io {
             context: format!("reading {}", packed.path.display()),
@@ -137,7 +135,10 @@ async fn upload(url: &Url, packed: &archive::Packed) -> Result<(), Error> {
         .map_err(|error| Error::Upload(error.to_string()))?
         .put(url.as_str())
         .header(http::header::CONTENT_TYPE, "application/zstd")
-        .body(bytes)
+        .header(http::header::CONTENT_LENGTH, packed.bytes)
+        .body(reqwest::Body::wrap_stream(
+            tokio_util::io::ReaderStream::new(file),
+        ))
         .send()
         .await
         .map_err(|error| Error::Upload(error.to_string()))?;
@@ -145,10 +146,7 @@ async fn upload(url: &Url, packed: &archive::Packed) -> Result<(), Error> {
         Ok(())
     } else {
         let status = response.status();
-        let detail = response.text().await.unwrap_or_default();
-        Err(Error::Upload(format!(
-            "presigned PUT returned {status}: {detail}"
-        )))
+        Err(Error::Upload(format!("presigned PUT returned {status}")))
     }
 }
 

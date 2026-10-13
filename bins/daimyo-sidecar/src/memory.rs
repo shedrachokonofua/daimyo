@@ -11,8 +11,9 @@
 //!   one JSON result line on stdout; the engine execs it at task and turn end
 //!   and before a session snapshot.
 //!
-//! A sync walks every `write` mount, sha256s each regular file, `PUT`s
-//! changed and new bodies and `DELETE`s the live keys of removed documents —
+//! A sync walks every `write` mount, sha256s each regular file within the
+//! document cap, streams changed and new bodies with their current length and
+//! `DELETE`s the live keys of removed documents —
 //! all through the sidecar's own S3 proxy on port [`ports::S3`], which never
 //! grants `memory/` to the agent and opens it for the sync alone under the
 //! internal credential the grants file carries — then reports the changes as
@@ -47,7 +48,9 @@ use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
+use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::SidecarConfig;
@@ -241,9 +244,7 @@ impl Syncer {
                 delete_object(url, token).await?;
                 result.deleted += 1;
             } else {
-                let bytes = std::fs::read(dir.join(&change.path))
-                    .map_err(|error| format!("reading {}: {error}", change.path))?;
-                put_object(url, bytes, token).await?;
+                put_object(url, &dir.join(&change.path), token).await?;
                 result.uploaded += 1;
             }
         }
@@ -412,12 +413,12 @@ fn scan_mount(dir: &Path) -> Result<Scan, String> {
                 continue;
             }
             match hash_file(&path) {
-                Ok(sha256) => {
+                Ok((sha256, size_bytes)) => {
                     scan.files.insert(
                         relative,
                         DocState {
                             sha256,
-                            size_bytes: meta.len() as i64,
+                            size_bytes: size_bytes as i64,
                         },
                     );
                 }
@@ -431,20 +432,32 @@ fn scan_mount(dir: &Path) -> Result<Scan, String> {
     Ok(scan)
 }
 
-/// The lowercase hex sha256 of one file's bytes.
-fn hash_file(path: &Path) -> std::io::Result<String> {
+/// Hashes a document while enforcing the cap even if it grows during a scan.
+fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
+    hash_document(std::fs::File::open(path)?)
+}
+
+fn hash_document(reader: impl std::io::Read) -> std::io::Result<(String, u64)> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+    let mut reader = reader.take(MAX_DOC_BYTES as u64 + 1);
     let mut hasher = Sha256::new();
+    let mut size = 0;
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
+        size += read as u64;
+        if size > MAX_DOC_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "memory document exceeds the byte cap",
+            ));
+        }
         hasher.update(&buffer[..read]);
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok((hex::encode(hasher.finalize()), size))
 }
 
 /// The URL of one live key on the sidecar's own S3 proxy (§11c.3).
@@ -456,17 +469,35 @@ fn object_url(bucket: &str, key: &str) -> Result<url::Url, String> {
 
 /// `PUT`s one document body to its live key through the S3 proxy, presenting
 /// the sync's internal credential the agent process cannot use (§11c.3).
-async fn put_object(url: url::Url, bytes: Vec<u8>, token: &str) -> Result<(), String> {
+async fn put_object(url: url::Url, path: &Path, token: &str) -> Result<(), String> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let size = file
+        .metadata()
+        .await
+        .map_err(|error| error.to_string())?
+        .len();
+    if size > MAX_DOC_BYTES as u64 {
+        return Err(format!(
+            "{} exceeds the {MAX_DOC_BYTES} byte cap",
+            path.display()
+        ));
+    }
+    // Bound reads to the advertised length even if the agent grows the file.
     let response = sync_client()
         .put(url.clone())
         .header(header::CONTENT_TYPE, DOC_CONTENT_TYPE)
+        .header(header::CONTENT_LENGTH, size)
         .header(crate::s3::SYNC_HEADER, token)
-        .body(bytes)
+        .body(reqwest::Body::wrap_stream(ReaderStream::new(
+            file.take(size),
+        )))
         .send()
         .await
         .map_err(|error| format!("uploading {url}: {error}"))?;
     let status = response.status();
-    let _ = response.bytes().await;
+    drop(response);
     if status.is_success() {
         Ok(())
     } else {
@@ -484,7 +515,7 @@ async fn delete_object(url: url::Url, token: &str) -> Result<(), String> {
         .await
         .map_err(|error| format!("deleting {url}: {error}"))?;
     let status = response.status();
-    let _ = response.bytes().await;
+    drop(response);
     if status.is_success() {
         Ok(())
     } else {
@@ -508,10 +539,8 @@ async fn report(store: &str, changes: &[SyncChange]) -> Result<SyncSummary, Stri
         .map_err(|error| format!("reporting the sync of '{store}': {error}"))?;
     let status = response.status();
     if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "the sync report for '{store}' answered {status}: {text}"
-        ));
+        drop(response);
+        return Err(format!("the sync report for '{store}' answered {status}"));
     }
     response
         .json::<SyncSummary>()
@@ -786,11 +815,11 @@ async fn search_one(url: &str, body: &Value) -> Result<String, String> {
         .await
         .map_err(|error| error.to_string())?;
     let status = response.status();
-    let text = response.text().await.map_err(|error| error.to_string())?;
     if status.is_success() {
-        Ok(text)
+        response.text().await.map_err(|error| error.to_string())
     } else {
-        Err(format!("the search answered {status}: {text}"))
+        drop(response);
+        Err(format!("the search answered {status}"))
     }
 }
 
@@ -818,4 +847,51 @@ fn json_response(status: StatusCode, body: Value, started: Instant) -> Response<
         .header(header::CONTENT_TYPE, "application/json")
         .body(ProxyBody::once(Bytes::from(bytes)))
         .expect("static response is valid")
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn document_hash_counts_actual_bytes() {
+        let body = b"a memory document\n";
+        let (hash, size) = hash_document(&body[..]).unwrap();
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(hash, hex::encode(Sha256::digest(body)));
+    }
+
+    #[test]
+    fn document_hash_accepts_cap_and_refuses_growth() {
+        let (hash, size) = hash_document(std::io::repeat(b'x').take(MAX_DOC_BYTES as u64)).unwrap();
+        assert_eq!(size, MAX_DOC_BYTES as u64);
+        assert_eq!(hash.len(), 64);
+        let error = hash_document(std::io::repeat(b'x')).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn upload_rechecks_document_cap_after_scan() {
+        let path = std::env::temp_dir().join(format!(
+            "daimyo-memory-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_DOC_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let error = put_object(
+            "http://127.0.0.1:1/document".parse().unwrap(),
+            &path,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("byte cap"), "{error}");
+        std::fs::remove_file(path).unwrap();
+    }
 }
