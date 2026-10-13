@@ -1207,3 +1207,255 @@ async fn a_file_input_without_a_key_or_prefix_is_invalid_input() {
         "no turn was queued"
     );
 }
+
+/// Packs `files` into one tar.zst journal state object, as the sidecar does.
+fn pack_journal(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    {
+        let mut builder = tar::Builder::new(&mut encoder);
+        for (path, bytes) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(bytes.len() as u64);
+            header.set_mtime(1_700_000_000);
+            builder
+                .append_data(&mut header, path, std::io::Cursor::new(*bytes))
+                .unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    encoder.finish().unwrap()
+}
+
+/// Writes a two-object journal (base + increment: a file modified across
+/// two turns, one deleted) for `session` into the dev bucket, as the
+/// sidecar's journal sync would (§8.7), and marks the session cold.
+async fn seed_cold_journal(fixture: &Fixture, session: &str) {
+    use sha2::{Digest, Sha256};
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let prefix = daimyo_archive::journal::session_prefix(PROJECT, AGENT, session);
+    let base = pack_journal(&[
+        ("keep.txt", b"v1"),
+        ("gone.txt", b"old"),
+        ("dir/a.txt", b"a"),
+    ]);
+    let inc = pack_journal(&[("keep.txt", b"v2-longer"), ("dir/b.txt", b"b")]);
+    let state =
+        |key: &str, bytes: &[u8], deleted: Vec<String>| daimyo_archive::journal::StateObject {
+            key: key.to_owned(),
+            bytes: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(bytes)),
+            turn: None,
+            deleted,
+        };
+    let base_key = format!("{prefix}state/base-1.tar.zst");
+    let inc_key = format!("{prefix}state/inc-1-1.tar.zst");
+    daimyo_archive::journal::write_object(
+        &stores,
+        "daimyo-dev",
+        &base_key,
+        bytes::Bytes::from(base.clone()),
+    )
+    .await
+    .unwrap();
+    daimyo_archive::journal::write_object(
+        &stores,
+        "daimyo-dev",
+        &inc_key,
+        bytes::Bytes::from(inc.clone()),
+    )
+    .await
+    .unwrap();
+    let manifest = daimyo_archive::journal::Manifest {
+        version: daimyo_archive::journal::MANIFEST_VERSION,
+        last_sequence: 2,
+        segments: Vec::new(),
+        chains: vec![daimyo_archive::journal::Chain {
+            generation: 1,
+            base: state(&base_key, &base, Vec::new()),
+            increments: vec![state(&inc_key, &inc, vec!["gone.txt".to_owned()])],
+        }],
+        updated: "2026-10-13T00:00:00Z".to_owned(),
+    };
+    daimyo_archive::journal::write_object(
+        &stores,
+        "daimyo-dev",
+        &format!("{prefix}manifest.json"),
+        bytes::Bytes::from(serde_json::to_vec(&manifest).unwrap()),
+    )
+    .await
+    .unwrap();
+    // Cold: no pod, only the journal (and a saved workspace) remain.
+    let mut conn = fixture.store.engine_conn().await.unwrap();
+    sqlx::query("UPDATE sessions SET state = 'cold', pod_handle = NULL WHERE id = $1")
+        .bind(session)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+}
+
+async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
+    response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec()
+}
+
+#[tokio::test]
+async fn a_cold_session_reads_its_workspace_from_the_journal() {
+    let fixture = Fixture::with_archive().await;
+    let alice = fixture.token("alice");
+    let session = create_session(&fixture, &alice, "key-files").await;
+    seed_cold_journal(&fixture, &session).await;
+
+    // The file modified across two turns returns the latest bytes.
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/files/keep.txt"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-daimyo-workspace-source"], "journal",);
+    assert_eq!(
+        response.headers()["x-daimyo-workspace-synced-at"],
+        "2026-10-13T00:00:00Z"
+    );
+    assert_eq!(body_bytes(response).await, b"v2-longer");
+
+    // A nested file.
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/files/dir/b.txt"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_eq!(body_bytes(response).await, b"b");
+
+    // The deleted file is 404.
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/files/gone.txt"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // The listing draws the tree without a tar.
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/files?recursive=true"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-daimyo-workspace-source"], "journal");
+    let listing = json_body(response).await;
+    let entries = listing["entries"].as_array().unwrap();
+    let paths: Vec<&str> = entries
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["dir", "dir/a.txt", "dir/b.txt", "keep.txt"],
+        "{listing}"
+    );
+    let keep = entries.iter().find(|e| e["path"] == "keep.txt").unwrap();
+    assert_eq!(keep["type"], "file");
+    assert_eq!(keep["size"], 9);
+    assert!(keep["modified"].is_string(), "{keep}");
+    let dir = entries.iter().find(|e| e["path"] == "dir").unwrap();
+    assert_eq!(dir["type"], "dir");
+
+    // Non-recursive listing of dir/.
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/files?path=dir"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    let listing = json_body(response).await;
+    let paths: Vec<&str> = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["dir/a.txt", "dir/b.txt"]);
+
+    // The archive is a tar of the directory, members relative to it.
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/archive?path=dir"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/x-tar");
+    let tar_bytes = body_bytes(response).await;
+    let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
+    let names: Vec<String> = archive
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["a.txt", "b.txt"]);
+
+    // Path traversal and absolute paths are refused as invalid input.
+    for path in [
+        format!("/v1/sessions/{session}/files/../secret"),
+        format!("/v1/sessions/{session}/files/%2e%2e/secret"),
+        format!("/v1/sessions/{session}/files//etc/passwd"),
+    ] {
+        let response = fixture
+            .call(request("GET", &path, Some(&alice), None))
+            .await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY | StatusCode::NOT_FOUND
+            ),
+            "{path}: {}",
+            response.status()
+        );
+        if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            // ok: invalid-input is the sandbox rule
+        }
+    }
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/files?path=../secret"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A non-owner gets the same answer as another session read: 403.
+    let bob = fixture.token("bob");
+    for path in [
+        format!("/v1/sessions/{session}/files/keep.txt"),
+        format!("/v1/sessions/{session}/files"),
+        format!("/v1/sessions/{session}/archive"),
+    ] {
+        let response = fixture.call(request("GET", &path, Some(&bob), None)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+}

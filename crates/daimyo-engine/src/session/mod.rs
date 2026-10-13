@@ -17,6 +17,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod fork;
+pub mod workspace;
 pub use fork::ForkSession;
 mod supervise;
 mod transcript;
@@ -206,12 +207,24 @@ pub struct ListSessions {
 /// Creates, reads, closes and upgrades sessions, and queues their turns.
 pub struct Sessions {
     deps: Arc<EngineDeps>,
+    /// Live-pod workspace reader for hot sessions (§11a); `None` reads
+    /// every session from its journal.
+    live: Option<Arc<dyn workspace::LiveWorkspace>>,
 }
 
 impl Sessions {
     /// Session admission over `deps`.
     pub fn new(deps: Arc<EngineDeps>) -> Self {
-        Self { deps }
+        Self { deps, live: None }
+    }
+
+    /// Installs the live-pod reader used for hot sessions (§11a).
+    ///
+    /// The server wires the sandbox service's pod reader; without one a hot
+    /// session falls back to its journal, exactly as when a pod read fails.
+    pub fn with_live_workspace(mut self, live: Arc<dyn workspace::LiveWorkspace>) -> Self {
+        self.live = Some(live);
+        self
     }
 
     /// Creates a session and, when `message` is set, its first turn (§11a.2).

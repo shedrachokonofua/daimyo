@@ -315,6 +315,56 @@ impl SandboxService {
             .map_err(Into::into)
     }
 
+    /// Reads one file from a session pod's `/workspace` (§11a).
+    ///
+    /// The caller has authorized `session::read`; this only resolves the
+    /// pod handle to the pod and runs the sandbox file read against its
+    /// `agent` container. The path is normalized with the sandbox rules.
+    pub async fn read_session_file(
+        &self,
+        handle: &serde_json::Value,
+        session: &str,
+        path: &str,
+    ) -> std::result::Result<Vec<u8>, Problem> {
+        let relative = crate::path::normalize(path).map_err(Problem::from)?;
+        crate::session_pod::read_file(&self.kube, handle, session, &relative)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Tars one directory of a session pod's `/workspace` (§11a).
+    pub async fn session_archive(
+        &self,
+        handle: &serde_json::Value,
+        session: &str,
+        path: Option<&str>,
+    ) -> std::result::Result<Vec<u8>, Problem> {
+        let relative = path
+            .map(crate::path::normalize)
+            .transpose()
+            .map_err(Problem::from)?;
+        crate::session_pod::archive(&self.kube, handle, session, relative.as_deref())
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Lists one directory of a session pod's `/workspace` (§11a).
+    pub async fn list_session_files(
+        &self,
+        handle: &serde_json::Value,
+        session: &str,
+        path: Option<&str>,
+        recursive: bool,
+    ) -> std::result::Result<Vec<crate::exec::ListingEntry>, Problem> {
+        let relative = path
+            .map(crate::path::normalize)
+            .transpose()
+            .map_err(Problem::from)?;
+        crate::session_pod::list(&self.kube, handle, session, relative.as_deref(), recursive)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Extracts a tar archive into a workspace directory (S4).
     pub async fn put_archive(
         &self,
@@ -1151,6 +1201,7 @@ fn target<'a>(pods: &'a Api<Pod>, row: &'a SandboxRow) -> Target<'a> {
         pods,
         sandbox: &row.id,
         pod: row.pod.as_deref().unwrap_or(""),
+        container: crate::manifest::CONTAINER,
     }
 }
 

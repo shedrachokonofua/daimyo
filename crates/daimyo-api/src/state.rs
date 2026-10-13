@@ -146,7 +146,7 @@ impl ApiState {
             engine: engine.clone(),
             signer,
             nats,
-            sandbox,
+            sandbox: sandbox.clone(),
             workflows,
             approvals,
             secrets: workflow.secrets,
@@ -161,7 +161,11 @@ impl ApiState {
             approval: Some(Arc::new(Approvals::new(workflow.deps, workflow.authz))),
             mcp_allowed_hosts,
             require_attestations: true,
-            sessions: daimyo_engine::session::Sessions::new(engine.clone()),
+            sessions: daimyo_engine::session::Sessions::new(engine.clone()).with_live_workspace(
+                std::sync::Arc::new(crate::routes::session_files::SessionPodReader::new(
+                    sandbox.clone(),
+                )),
+            ),
             nats_health: Arc::new(crate::NatsHealth::new()),
         })
     }
