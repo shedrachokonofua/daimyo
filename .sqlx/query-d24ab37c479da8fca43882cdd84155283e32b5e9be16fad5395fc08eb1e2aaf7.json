@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions SET evict_requested_at = $2, updated_at = now() WHERE id = $1 AND state = 'hot' AND evict_requested_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d24ab37c479da8fca43882cdd84155283e32b5e9be16fad5395fc08eb1e2aaf7"
+}

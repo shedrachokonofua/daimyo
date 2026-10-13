@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT count(*) AS \"count!\" FROM sessions WHERE org_id = $1 AND state = 'hot'",
+  "query": "SELECT count(*) AS \"count!\" FROM sessions WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -19,5 +19,5 @@
       null
     ]
   },
-  "hash": "8b8c3440f371210f5ad01d80378441173ecc8c1cd2eca4c73c681a68ff95cdd8"
+  "hash": "c5a04004f55024dd38e98cfdf895ecdfdec4c65d37543d0b1813a9e264911722"
 }

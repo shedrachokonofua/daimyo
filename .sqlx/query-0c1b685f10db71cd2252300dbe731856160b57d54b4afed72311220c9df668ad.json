@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn FROM sessions WHERE state = 'hot' AND idle_ttl_s > 0 AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 ORDER BY last_activity_at",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn FROM sessions WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL AND ($2::text IS NULL OR id <> $2) AND NOT EXISTS ( SELECT 1 FROM tasks WHERE tasks.session_id = sessions.id AND tasks.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') ) ORDER BY last_activity_at, id FOR UPDATE SKIP LOCKED LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -203,6 +203,17 @@
       },
       {
         "ordinal": 18,
+        "name": "evict_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "evict_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
         "name": "lease_owner",
         "type_info": "Text",
         "origin": {
@@ -213,7 +224,7 @@
         }
       },
       {
-        "ordinal": 19,
+        "ordinal": 20,
         "name": "lease_expires_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -224,7 +235,7 @@
         }
       },
       {
-        "ordinal": 20,
+        "ordinal": 21,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -235,7 +246,7 @@
         }
       },
       {
-        "ordinal": 21,
+        "ordinal": 22,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -246,7 +257,7 @@
         }
       },
       {
-        "ordinal": 22,
+        "ordinal": 23,
         "name": "ended_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -257,7 +268,7 @@
         }
       },
       {
-        "ordinal": 23,
+        "ordinal": 24,
         "name": "forked_from",
         "type_info": "Text",
         "origin": {
@@ -268,7 +279,7 @@
         }
       },
       {
-        "ordinal": 24,
+        "ordinal": 25,
         "name": "forked_at_turn",
         "type_info": "Int4",
         "origin": {
@@ -281,7 +292,8 @@
     ],
     "parameters": {
       "Left": [
-        "Timestamptz"
+        "Text",
+        "Text"
       ]
     },
     "nullable": [
@@ -305,6 +317,7 @@
       false,
       true,
       true,
+      true,
       false,
       false,
       true,
@@ -312,5 +325,5 @@
       true
     ]
   },
-  "hash": "5a57664a7f1ea3a74a3e550e10370beaff2cb7cafc7249fdf928c4c48e52e8d1"
+  "hash": "0c1b685f10db71cd2252300dbe731856160b57d54b4afed72311220c9df668ad"
 }

@@ -68,6 +68,11 @@ pub(crate) const HISTORY_CAP_BYTES: usize = 256 * 1024;
 /// How long a presigned workspace URL stays valid (§11a.2).
 pub(crate) const PRESIGN_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// The `reason` a `daimyo.session.v1` event carries when the session it
+/// names was evicted to free a hot slot (§11a.2); absent for every other
+/// state change, where `null` keeps the idle-timeout reading.
+pub(crate) const EVICTED_REASON: &str = "evicted";
+
 /// A request to create a session (§14.1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateSession {
@@ -363,19 +368,7 @@ impl Sessions {
             Duration::from_secs(30 * 24 * 60 * 60),
         );
         let id = id.clone();
-        let limit = hot_limit(&mut tx, &req.org, &self.deps).await?;
-        let active = sessions::count_hot_by_org(&mut tx, &req.org)
-            .await
-            .map_err(unavailable)?;
-        if active >= i64::from(limit) {
-            self.deps.metrics.observe_rejection("sessions");
-            return Err(Problem::new(ProblemKind::QuotaExceeded)
-                .with_detail(format!(
-                    "{active} hot sessions are active, the limit is {limit}"
-                ))
-                .with_extra("limit", json!("sessions"))
-                .with_extra("retry_after", json!(QUOTA_RETRY_AFTER_SECS)));
-        }
+        admit_hot(&mut tx, &self.deps, &req.org, None).await?;
         let expires_at = Utc::now() + chrono_duration(lifetime);
         sessions::insert(
             &mut tx,
@@ -730,16 +723,25 @@ impl Sessions {
         // `queue_turn`: a supervisor going cold takes the same lock, so
         // the warm either lands before its queued check (and keeps the
         // session hot) or finds the session cold and warms it afresh.
-        row.state = sessions::lock_state(&mut tx, id)
+        let (state, stamped) = sessions::lock_state(&mut tx, id)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| not_found(id))?;
+        row.state = state;
         if row.state.is_terminal() {
             return Err(closed(id));
         }
         let launched = row.state == SessionState::Cold;
         if launched {
             warm(&self.deps, &mut tx, &mut row).await?;
+        } else if stamped {
+            // Opening a thread whose hot session is stamped for eviction
+            // is use, as a message is: re-admit it the same way, so the
+            // session the user just opened is not put to sleep.
+            let org = row.org().map_err(row_unreadable)?;
+            if readmit_stamped(&self.deps, &mut tx, &org, id).await? {
+                row.evict_requested_at = None;
+            }
         }
         sessions::touch(&mut tx, id).await.map_err(unavailable)?;
         let view = load_view(&mut tx, id).await?;
@@ -882,15 +884,29 @@ async fn queue_turn(
     // goes cold after a pod loss takes too: this turn is either seen by that
     // supervisor's queued check, or the session is found cold here and warmed.
     let mut row = row.clone();
-    row.state = sessions::lock_state(conn, &session)
+    let (state, stamped) = sessions::lock_state(conn, &session)
         .await
         .map_err(unavailable)?
         .ok_or_else(|| not_found(&session))?;
+    row.state = state;
     if row.state.is_terminal() {
         return Err(closed(&session));
     }
     if row.state == SessionState::Cold {
         warm(deps, conn, &mut row).await?;
+    } else if stamped {
+        // A message reached this session while it was stamped for
+        // eviction and still hot (its pod is up, or its supervisor is
+        // mid-snapshot): the session is in use again, so it re-admits
+        // itself — clearing the stamp and taking a counted hot slot,
+        // evicting another idle session when the org is still at its
+        // limit. When no slot can be freed (every other hot session is
+        // busy) the stamp stays and today's behavior holds: the turn is
+        // served on the up pod and the session goes cold after, rather
+        // than rejecting a message to a session that is still hot.
+        if readmit_stamped(deps, conn, &org, &session).await? {
+            row.evict_requested_at = None;
+        }
     }
     sessions::touch(conn, &session).await.map_err(unavailable)?;
 
@@ -976,7 +992,12 @@ async fn queue_turn(
     })
 }
 
-/// Moves a cold session to `hot`, rejecting it when the org is at its cap.
+/// Moves a cold session to `hot`, evicting the org's least-recently-used
+/// idle hot session when the org is at its cap (§11a.2, §11a.5).
+///
+/// A session stamped for eviction has no pending eviction any more once
+/// it is warmed again: it went cold under its supervisor and this message
+/// (or `:warm`) resumed it, so the stamp is cleared with the transition.
 async fn warm(
     deps: &EngineDeps,
     conn: &mut PgConnection,
@@ -984,11 +1005,81 @@ async fn warm(
 ) -> Result<(), Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let session = row.session_id().map_err(row_unreadable)?;
-    let limit = hot_limit(conn, &org, deps).await?;
-    let active = sessions::count_hot_by_org(conn, &org)
+    admit_hot(conn, deps, &org, Some(&session)).await?;
+    let moved = sessions::transition(conn, &session, SessionState::Cold, SessionState::Hot)
         .await
         .map_err(unavailable)?;
-    if active >= i64::from(limit) {
+    if !moved {
+        return Err(Problem::new(ProblemKind::Conflict)
+            .with_detail(format!("session {session} changed state")));
+    }
+    sessions::clear_eviction(conn, &session)
+        .await
+        .map_err(unavailable)?;
+    row.evict_requested_at = None;
+    let project = parse::<ProjectName>("project", &row.project)?;
+    let agent = parse::<AgentName>("agent", &row.agent)?;
+    emit_state(conn, &org, &project, &agent, &session, SessionState::Hot).await?;
+    row.state = SessionState::Hot;
+    Ok(())
+}
+
+/// Admits one more hot session for `org` inside the caller's transaction
+/// (§11a.5): the single hot-slot admission both session creation and
+/// [`warm`] go through.
+///
+/// Under the org's admission lock the count is exact: below the limit the
+/// caller is admitted at once. At the limit the least-recently-used idle
+/// hot session of the org — no turn running and none queued — is stamped
+/// for eviction and the caller is admitted in its place: the stamp stops
+/// the victim counting toward the limit immediately, so a racing
+/// admission at the limit picks a different victim and never over-admits,
+/// and the victim's supervisor, which polls the row it already reloads,
+/// takes it cold through the ordinary go-cold path (workspace saved, pod
+/// deleted, grants revoked; transcript and checkpoint kept). Only when
+/// every hot session is busy (or already being evicted) is the caller
+/// rejected with the `quota-exceeded` problem, unchanged.
+///
+/// `exclude` is the session being warmed, when the caller warms one: it
+/// is never its own eviction victim. The eviction is counted and logged
+/// on the victim's session log in this transaction; if the transaction
+/// rolls back, neither the admission nor the eviction happened.
+async fn admit_hot(
+    conn: &mut PgConnection,
+    deps: &EngineDeps,
+    org: &OrgName,
+    exclude: Option<&SessionId>,
+) -> Result<(), Problem> {
+    sessions::lock_hot_admission(conn, org)
+        .await
+        .map_err(unavailable)?;
+    let limit = hot_limit(conn, org, deps).await?;
+    let active = sessions::count_hot_by_org(conn, org)
+        .await
+        .map_err(unavailable)?;
+    if active < i64::from(limit) {
+        return Ok(());
+    }
+    let Some(victim) = sessions::pick_eviction_victim(conn, org, exclude)
+        .await
+        .map_err(unavailable)?
+    else {
+        deps.metrics.observe_rejection("sessions");
+        return Err(Problem::new(ProblemKind::QuotaExceeded)
+            .with_detail(format!(
+                "{active} hot sessions are active, the limit is {limit}"
+            ))
+            .with_extra("limit", json!("sessions"))
+            .with_extra("retry_after", json!(QUOTA_RETRY_AFTER_SECS)));
+    };
+    let victim_id = victim.session_id().map_err(row_unreadable)?;
+    if !sessions::mark_eviction(conn, &victim_id, Utc::now())
+        .await
+        .map_err(unavailable)?
+    {
+        // The victim filled with a turn between the pick and the stamp:
+        // it is busy now, so this admission is the rejection the caller
+        // would have got had it been busy all along.
         deps.metrics.observe_rejection("sessions");
         return Err(Problem::new(ProblemKind::QuotaExceeded)
             .with_detail(format!(
@@ -997,18 +1088,114 @@ async fn warm(
             .with_extra("limit", json!("sessions"))
             .with_extra("retry_after", json!(QUOTA_RETRY_AFTER_SECS)));
     }
-    let moved = sessions::transition(conn, &session, SessionState::Cold, SessionState::Hot)
+    let project = parse::<ProjectName>("project", &victim.project)?;
+    let agent = parse::<AgentName>("agent", &victim.agent)?;
+    emit_evicted(conn, org, &project, &agent, &victim_id).await?;
+    deps.metrics.observe_eviction(org.as_str());
+    tracing::info!(
+        org = %org,
+        victim = %victim_id,
+        limit,
+        "evicting the least-recently-used idle hot session to free a hot slot"
+    );
+    Ok(())
+}
+
+/// Re-admits a hot session that was stamped for eviction and then
+/// received a message (§11a.2): clears the stamp so the session counts
+/// toward the org's limit again, freeing a slot first when the org is
+/// at its limit by evicting another idle hot session through
+/// [`admit_hot`].
+///
+/// The caller holds the session's row lock (see `queue_turn`), and the
+/// stamp is cleared before `admit_hot` counts: unstamping raises the
+/// count by one, so at the limit `admit_hot` evicts the new LRU idle
+/// session (never this one — a message is being queued on it under its
+/// row lock, so it is not idle, and it is also passed as `exclude`).
+/// `false`, with the stamp left in place, when `admit_hot` cannot free
+/// a slot: the caller then serves the turn on the still-up pod and the
+/// session goes cold after, as an evicted session does. No event names
+/// the un-eviction: the victim never left `hot`, and its eviction event
+/// is followed by the turns the message queued; the cancellation is
+/// counted in `session_evictions_total{org, result="canceled"}`.
+async fn readmit_stamped(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    org: &OrgName,
+    session: &SessionId,
+) -> Result<bool, Problem> {
+    sessions::clear_eviction(conn, session)
         .await
         .map_err(unavailable)?;
-    if !moved {
-        return Err(Problem::new(ProblemKind::Conflict)
-            .with_detail(format!("session {session} changed state")));
+    match admit_hot(conn, deps, org, Some(session)).await {
+        Ok(()) => {
+            deps.metrics.observe_eviction_canceled(org.as_str());
+            tracing::info!(
+                org = %org,
+                session = %session,
+                "a message re-admitted a session stamped for eviction; eviction canceled"
+            );
+            Ok(true)
+        }
+        Err(problem) if problem.kind == ProblemKind::QuotaExceeded => {
+            // Re-stamp: no slot could be freed, so the eviction stands.
+            // `admit_hot` already counted this as a rejection; the stamp
+            // keeps the session uncounted while its last turn runs.
+            if !sessions::mark_eviction(conn, session, Utc::now())
+                .await
+                .map_err(unavailable)?
+            {
+                return Err(unavailable("re-stamping a session for eviction failed"));
+            }
+            Ok(false)
+        }
+        Err(problem) => Err(problem),
     }
-    let project = parse::<ProjectName>("project", &row.project)?;
-    let agent = parse::<AgentName>("agent", &row.agent)?;
-    emit_state(conn, &org, &project, &agent, &session, SessionState::Hot).await?;
-    row.state = SessionState::Hot;
+}
+
+/// Appends the victim's eviction event to its session log and the outbox
+/// (§11a.2): a `daimyo.session.v1` event that still names `cold` — the
+/// state the victim is entering — with `reason: "evicted"`, so a reader
+/// of the victim's stream can tell an eviction from an idle timeout
+/// (whose cold event carries `reason: null`). The supervisor appends the
+/// plain cold event when the transition lands.
+pub(crate) async fn emit_evicted(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &AgentName,
+    session: &SessionId,
+) -> Result<(), Problem> {
+    sessions::append_event(
+        conn,
+        session,
+        evicted_event(org, project, agent, session),
+        Some(&session_subject(org, project, agent, session)),
+    )
+    .await
+    .map_err(unavailable)?;
     Ok(())
+}
+
+/// The eviction event of session `session` (§11a.2): the cold state it is
+/// entering, with the eviction reason.
+fn evicted_event(
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &AgentName,
+    session: &SessionId,
+) -> CloudEvent {
+    CloudEvent::new(
+        source(org, project),
+        session_resource(agent, session),
+        SESSION_V1,
+        0,
+        json!({
+            "state": SessionState::Cold.as_str(),
+            "reason": EVICTED_REASON,
+            "session": session.to_string(),
+        }),
+    )
 }
 
 /// The org's concurrent hot-session cap (§17, §11a.5).
@@ -1109,7 +1296,7 @@ fn state_event(
         session_resource(agent, session),
         SESSION_V1,
         0,
-        json!({"state": state.as_str(), "session": session.to_string()}),
+        json!({"state": state.as_str(), "reason": null, "session": session.to_string()}),
     )
 }
 
