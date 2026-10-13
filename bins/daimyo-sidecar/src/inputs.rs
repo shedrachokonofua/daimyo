@@ -99,12 +99,21 @@ async fn download(url: &Url, target: &Path) -> std::result::Result<(), Error> {
             response.status()
         )));
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| Error::SnapshotRequest(format!("reading {url}: {error}")))?;
-    std::fs::write(target, &bytes).map_err(|error| {
-        Error::SnapshotRequest(format!("writing {}: {error}", target.display()))
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(target).await.map_err(|error| {
+        Error::SnapshotRequest(format!("creating {}: {error}", target.display()))
+    })?;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|error| Error::SnapshotRequest(format!("reading {url}: {error}")))?;
+        file.write_all(&chunk).await.map_err(|error| {
+            Error::SnapshotRequest(format!("writing {}: {error}", target.display()))
+        })?;
+    }
+    file.flush().await.map_err(|error| {
+        Error::SnapshotRequest(format!("flushing {}: {error}", target.display()))
     })?;
     Ok(())
 }
@@ -112,6 +121,39 @@ async fn download(url: &Url, target: &Path) -> std::result::Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn downloads_streamed_input_exactly() {
+        use axum::{Router, body::Body, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/input", listener.local_addr().unwrap())).unwrap();
+        let app = Router::new().route(
+            "/input",
+            get(|| async {
+                Body::from_stream(futures_util::stream::iter((0..128).map(|_| {
+                    Ok::<_, std::io::Error>(bytes::Bytes::from(vec![0xa5; 64 * 1024]))
+                })))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let target = std::env::temp_dir().join(format!("daimyo-input-{}", ulid::Ulid::generate()));
+        download(&url, &target).await.unwrap();
+        use std::io::Read;
+        let mut file = std::fs::File::open(&target).unwrap();
+        let mut buffer = [0; 64 * 1024];
+        let mut bytes = 0;
+        loop {
+            let read = file.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            assert!(buffer[..read].iter().all(|byte| *byte == 0xa5));
+            bytes += read;
+        }
+        assert_eq!(bytes, 128 * 64 * 1024);
+        std::fs::remove_file(target).unwrap();
+        server.abort();
+    }
 
     #[test]
     fn a_relative_path_lands_inside_the_directory() {

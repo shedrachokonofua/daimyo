@@ -14,9 +14,10 @@
 //! `ask` parks the call on an approval until a person resolves it, and
 //! every decision is audited. The allowlist stays the hard boundary: an
 //! unlisted tool never reaches a policy.
-//! Everything else passes through untouched. With no allowlist, SSE and JSON
-//! responses stream unbuffered. Every response keeps the upstream's
-//! end-to-end headers, `Mcp-Session-Id` included ([`relay_headers`]).
+//! Everything else passes through untouched. Without filtering or annotation
+//! learning, responses stream unbuffered; learning SSE buffers one bounded
+//! frame at a time. Every response keeps the upstream's end-to-end headers,
+//! `Mcp-Session-Id` included ([`relay_headers`]).
 //!
 //! Every MCP request body is read whole (bounded), and the sidecar never
 //! relays an upstream redirect: same-origin redirects are followed here, and
@@ -444,16 +445,29 @@ pub fn too_large() -> Response<ProxyBody> {
 
 /// Reads a whole request body, or `None` when it exceeds [`BODY_LIMIT`].
 pub async fn read_bounded(body: Incoming) -> Option<Bytes> {
-    let bytes = body.collect().await.ok()?.to_bytes();
-    (bytes.len() <= BODY_LIMIT).then_some(bytes)
+    collect_bounded(body, BODY_LIMIT).await
 }
 
-/// Reads a whole upstream JSON response body.
+async fn collect_bounded<B: Body<Data = Bytes> + Unpin>(
+    mut body: B,
+    limit: usize,
+) -> Option<Bytes> {
+    let mut bytes = BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.ok()?;
+        if let Ok(chunk) = frame.into_data() {
+            if chunk.len() > limit - bytes.len() {
+                return None;
+            }
+            bytes.put_slice(&chunk);
+        }
+    }
+    Some(bytes.freeze())
+}
+
+/// Reads a whole upstream JSON response body, bounded by [`BODY_LIMIT`].
 pub async fn read_json_body(body: Incoming) -> Option<Bytes> {
-    body.collect()
-        .await
-        .ok()
-        .map(|collected| collected.to_bytes())
+    read_bounded(body).await
 }
 
 /// Which tools survive a `tools/list` filter (§9.1, §9.4): the grant's
@@ -575,6 +589,21 @@ fn filter_tools_value(filter: &ToolFilter, entry: &Value) -> Option<Value> {
     Some(new_entry)
 }
 
+/// GET streams may replay tool lists; other requests only inspect explicit lists.
+fn needs_response_inspection(method: &http::Method, body: &[u8]) -> bool {
+    if method == http::Method::GET {
+        return true;
+    }
+    let Ok(message) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let is_list = |entry: &Value| entry.get("method").and_then(Value::as_str) == Some("tools/list");
+    match &message {
+        Value::Array(batch) => batch.iter().any(is_list),
+        entry => is_list(entry),
+    }
+}
+
 /// Forwards one MCP request to `upstream_uri` (§9.1, §9.4).
 ///
 /// The request body is read whole (bounded), so refused calls can be answered
@@ -582,10 +611,11 @@ fn filter_tools_value(filter: &ToolFilter, entry: &Value) -> Option<Value> {
 /// grant's allowlist and `policy`, when set, is the task's policy engine:
 /// together they decide every `tools/call` ([`decide_request`]) and filter
 /// every `tools/list` response ([`ToolFilter`]) — JSON responses are then
-/// read whole, and SSE responses stream through [`FilteredSseBody`], one
-/// frame at a time. Without either, responses stream unbuffered. Either way
-/// the client gets the upstream's headers, as [`relay_headers`] prepares
-/// them.
+/// read whole (bounded), and SSE responses stream through [`FilteredSseBody`],
+/// one bounded frame at a time. Requests containing `tools/list` and GET streams
+/// (which may replay lists) need inspection; other responses stream untouched.
+/// Annotation learning preserves frames when no filtering applies. Either way
+/// the client gets the upstream's headers, as [`relay_headers`] prepares them.
 #[allow(clippy::too_many_arguments)]
 pub async fn forward(
     route: &crate::config::ProxyRoute,
@@ -608,6 +638,7 @@ pub async fn forward(
         crate::proxy::record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
         return too_large();
     };
+    let inspect_response = needs_response_inspection(&method, &bytes);
     // Where this route's `tools/list` answers are learned, before any filter sees them (§8.7).
     let learner = match journal.as_ref() {
         Some(journal) => Some(journal.lock().await.annotations()),
@@ -658,24 +689,18 @@ pub async fn forward(
     };
     let status = response.status();
     let (mut parts, body) = response.into_parts();
-    if !filter.filters() {
-        relay_headers(&mut parts.headers, false);
-        let bytes = body.size_hint().lower();
-        crate::proxy::record(&method, target, status, bytes, started);
-        if let Some(learner) = learner.as_ref() {
-            let buffered = read_json_body(body).await.unwrap_or_default();
-            learn_body(learner, &server, &buffered);
-            crate::proxy::record(&method, target, status, buffered.len() as u64, started);
-            return Response::from_parts(parts, ProxyBody::once(buffered));
-        }
-        return Response::from_parts(parts, ProxyBody::upstream(body));
-    }
-    relay_headers(&mut parts.headers, true);
     let event_stream = parts
         .headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
+    if !inspect_response || (!filter.filters() && learner.is_none()) {
+        relay_headers(&mut parts.headers, false);
+        let bytes = body.size_hint().lower();
+        crate::proxy::record(&method, target, status, bytes, started);
+        return Response::from_parts(parts, ProxyBody::upstream(body));
+    }
+    relay_headers(&mut parts.headers, true);
     if event_stream {
         let body = FilteredSseBody::new(body, filter, learner);
         return Response::from_parts(parts, ProxyBody::filtered(body));
@@ -687,7 +712,11 @@ pub async fn forward(
             if let Some(learner) = learner.as_ref() {
                 learn_body(learner, &server, &bytes);
             }
-            match filter_with(&filter, &bytes) {
+            match filter
+                .filters()
+                .then(|| filter_with(&filter, &bytes))
+                .flatten()
+            {
                 Some(filtered) => {
                     // Re-serialized, so no upstream coding applies any more.
                     parts.headers.remove(header::CONTENT_ENCODING);
@@ -696,7 +725,10 @@ pub async fn forward(
                 None => ProxyBody::once(bytes),
             }
         }
-        None => ProxyBody::empty(),
+        None => {
+            crate::proxy::record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+            return crate::proxy::problem(StatusCode::BAD_GATEWAY, "bad gateway");
+        }
     };
     Response::from_parts(parts, body)
 }
@@ -874,16 +906,15 @@ impl FilteredSseBody {
         }
     }
 
-    /// Feeds `chunk` through the frame parser, filling `queue`.
-    fn feed(&mut self, chunk: &[u8]) {
-        self.partial.put_slice(chunk);
-        while let Some(end) = find_frame_end(&self.partial) {
-            let frame: Bytes = self.partial.split_to(end).freeze();
+    /// Feeds `chunk` through the bounded frame parser, filling `queue`.
+    fn feed(&mut self, mut chunk: &[u8]) -> Result<(), std::io::Error> {
+        while let Some(frame) = next_sse_frame(&mut self.partial, &mut chunk, BODY_LIMIT)? {
             match self.filter_frame(&frame) {
                 Some(filtered) => self.queue.push_back(filtered),
                 None => self.queue.push_back(frame),
             }
         }
+        Ok(())
     }
 
     /// Filters one complete SSE frame, or `None` to pass it through. A frame
@@ -896,8 +927,37 @@ impl FilteredSseBody {
         {
             learner.learn_message(&self.filter.server, &message);
         }
+        if !self.filter.filters() {
+            return None;
+        }
         let filtered = filter_with(&self.filter, &data)?;
         Some(sse_frame(&filtered))
+    }
+}
+
+/// Accumulates at most one bounded frame, even when a transport chunk is larger.
+fn next_sse_frame(
+    partial: &mut BytesMut,
+    chunk: &mut &[u8],
+    limit: usize,
+) -> Result<Option<Bytes>, std::io::Error> {
+    loop {
+        if let Some(end) = find_frame_end(partial) {
+            return Ok(Some(partial.split_to(end).freeze()));
+        }
+        if chunk.is_empty() {
+            return Ok(None);
+        }
+        let remaining = limit - partial.len();
+        if remaining == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "upstream SSE frame too large",
+            ));
+        }
+        let take = remaining.min(chunk.len());
+        partial.put_slice(&chunk[..take]);
+        *chunk = &chunk[take..];
     }
 }
 
@@ -961,7 +1021,14 @@ impl Body for FilteredSseBody {
             }
             match std::pin::Pin::new(&mut self.inner).poll_frame(cx) {
                 std::task::Poll::Ready(Some(Ok(frame))) => match frame.data_ref() {
-                    Some(chunk) => self.feed(chunk),
+                    Some(chunk) => {
+                        if let Err(error) = self.feed(chunk) {
+                            self.done = true;
+                            self.partial.clear();
+                            self.queue.clear();
+                            return std::task::Poll::Ready(Some(Err(error.into())));
+                        }
+                    }
                     // Trailers and other frame kinds end the data stream.
                     None => continue,
                 },
@@ -989,6 +1056,103 @@ pub type JsonBody = Full<Bytes>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_lists_and_resumed_get_streams_require_response_inspection() {
+        let post = http::Method::POST;
+        assert!(needs_response_inspection(
+            &post,
+            br#"{"method":"tools/list","id":1}"#
+        ));
+        assert!(needs_response_inspection(
+            &post,
+            br#"[{"method":"tools/call"},{"method":"tools/list"}]"#
+        ));
+        assert!(!needs_response_inspection(
+            &post,
+            br#"{"method":"tools/call","id":1}"#
+        ));
+        assert!(!needs_response_inspection(
+            &post,
+            br#"[{"method":"initialize"},{"method":"tools/call"}]"#
+        ));
+        assert!(!needs_response_inspection(&post, b"not json"));
+        assert!(!needs_response_inspection(&post, b""));
+        assert!(needs_response_inspection(&http::Method::GET, b""));
+    }
+
+    #[tokio::test]
+    async fn inspected_body_cap_accepts_exact_limit() {
+        assert_eq!(
+            collect_bounded(Full::new(Bytes::from_static(b"1234")), 4).await,
+            Some(Bytes::from_static(b"1234")),
+        );
+        assert!(
+            collect_bounded(Full::new(Bytes::from_static(b"12345")), 4)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn inspected_body_stops_polling_at_incremental_overflow() {
+        struct Chunks(usize);
+        impl Body for Chunks {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+                let chunk = match self.0 {
+                    0 => b"12".as_slice(),
+                    1 => b"34".as_slice(),
+                    2 => b"5".as_slice(),
+                    _ => panic!("polled after exceeding the cap"),
+                };
+                self.0 += 1;
+                std::task::Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(chunk)))))
+            }
+        }
+        assert!(collect_bounded(Chunks(0), 4).await.is_none());
+    }
+
+    #[test]
+    fn sse_cap_rejects_split_oversized_frame_without_growing_buffer() {
+        let mut partial = BytesMut::new();
+        assert!(
+            next_sse_frame(&mut partial, &mut b"data".as_slice(), 4)
+                .unwrap()
+                .is_none()
+        );
+        let error = next_sse_frame(&mut partial, &mut b": x\n\n".as_slice(), 4).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(partial.as_ref(), b"data");
+    }
+
+    #[test]
+    fn sse_cap_is_per_frame_and_preserves_wire_bytes() {
+        let mut partial = BytesMut::new();
+        let mut chunk = b"x\r\n\r\ny\n\n".as_slice();
+        assert_eq!(
+            next_sse_frame(&mut partial, &mut chunk, 5)
+                .unwrap()
+                .unwrap(),
+            Bytes::from_static(b"x\r\n\r\n"),
+        );
+        assert_eq!(
+            next_sse_frame(&mut partial, &mut chunk, 5)
+                .unwrap()
+                .unwrap(),
+            Bytes::from_static(b"y\n\n"),
+        );
+        assert!(
+            next_sse_frame(&mut partial, &mut chunk, 5)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     fn tools() -> Vec<String> {
         vec!["browser_open".to_owned(), "browser_scrape".to_owned()]

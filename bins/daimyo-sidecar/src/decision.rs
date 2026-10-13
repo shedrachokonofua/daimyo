@@ -26,10 +26,10 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use serde_json::{Value, json};
 
 use crate::grants::GrantsWatch;
@@ -71,8 +71,24 @@ pub async fn handle(
 
 /// Reads a whole request body, or `None` past [`BODY_LIMIT`].
 async fn read_bounded(body: Incoming) -> Option<Bytes> {
-    let bytes = body.collect().await.ok()?.to_bytes();
-    (bytes.len() <= BODY_LIMIT).then_some(bytes)
+    collect_bounded(body, BODY_LIMIT).await
+}
+
+async fn collect_bounded<B: Body<Data = Bytes> + Unpin>(
+    mut body: B,
+    limit: usize,
+) -> Option<Bytes> {
+    let mut bytes = BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.ok()?;
+        if let Ok(chunk) = frame.into_data() {
+            if chunk.len() > limit - bytes.len() {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+    }
+    Some(bytes.freeze())
 }
 
 /// `POST /permission`: one built-in tool call, decided (§9.4).
@@ -307,6 +323,46 @@ fn text(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn request_cap_accepts_exact_limit_and_rejects_overflow() {
+        assert_eq!(
+            collect_bounded(Full::new(Bytes::from_static(b"1234")), 4).await,
+            Some(Bytes::from_static(b"1234")),
+        );
+        assert!(
+            collect_bounded(Full::new(Bytes::from_static(b"12345")), 4)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn request_cap_stops_polling_before_accumulating_overflow() {
+        struct Chunks(usize);
+        impl Body for Chunks {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>>
+            {
+                let chunk = match self.0 {
+                    0 => b"12".as_slice(),
+                    1 => b"34".as_slice(),
+                    2 => b"5".as_slice(),
+                    _ => panic!("polled after exceeding the cap"),
+                };
+                self.0 += 1;
+                std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(
+                    chunk,
+                )))))
+            }
+        }
+        assert!(collect_bounded(Chunks(0), 4).await.is_none());
+    }
 
     #[test]
     fn claude_tool_names_map_onto_the_builtin_groups() {

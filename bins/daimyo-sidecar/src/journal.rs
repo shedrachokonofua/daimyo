@@ -12,8 +12,9 @@
 //!   the answer is `{"synced": true}`.
 //! - `GET /journal/manifest` returns the manifest the pod holds.
 //!
-//! Events are buffered and flushed at most every `intervalSecs` and at every
-//! tool result, so the journal is never more than one interval behind the
+//! Events are buffered and flushed through a hashed spool file at most every
+//! `intervalSecs` and at every tool result, so serialization never duplicates
+//! a whole segment in memory and the journal is never more than one interval behind the
 //! agent. The manifest is rewritten after the objects it names are stored, so
 //! a crash between a data PUT and the manifest loses only the uncommitted
 //! flush: the recovery point is always a consistent prefix.
@@ -27,6 +28,7 @@
 //! `tool_result` (§8.7).
 
 use std::collections::HashMap;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -292,19 +294,17 @@ impl Journal {
         let first = self.pending[0].sequence;
         let last = self.pending.last().expect("non-empty").sequence;
         let key = format!("{}events-{first:012}.jsonl", self.sink.prefix);
-        let mut body = Vec::new();
-        for line in &self.pending {
-            serde_json::to_writer(&mut body, line).expect("a line is JSON");
-            body.push(b'\n');
-        }
-        put_object(
+        let packed = spool_events(&self.staging, &self.pending)?;
+        let uploaded = put_file(
             &self.client,
             &self.sink,
             &key,
-            Bytes::from(body),
+            &packed,
             "application/x-ndjson",
         )
-        .await?;
+        .await;
+        packed.remove();
+        uploaded?;
         self.manifest.segments.push(Segment {
             key,
             first_sequence: first,
@@ -392,7 +392,7 @@ impl Journal {
             turn: self.turn,
             deleted: deleted.clone(),
         };
-        let uploaded = put_file(&self.client, &self.sink, &key, &packed).await;
+        let uploaded = put_file(&self.client, &self.sink, &key, &packed, "application/zstd").await;
         packed.remove();
         uploaded?;
         if fresh {
@@ -729,12 +729,13 @@ async fn put_object(
     }
 }
 
-/// PUTs one packed archive, streaming it with the hash packing computed.
+/// PUTs one spooled object, streaming it with its precomputed hash and length.
 async fn put_file(
     client: &reqwest::Client,
     sink: &JournalSink,
     key: &str,
     packed: &archive::Packed,
+    content_type: &str,
 ) -> Result<(), Error> {
     let file = tokio::fs::File::open(&packed.path)
         .await
@@ -742,12 +743,9 @@ async fn put_file(
             context: format!("reading {}", packed.path.display()),
             source,
         })?;
-    // The signature names the archive's hash, so the body streams: the
-    // sidecar never holds a multi-gigabyte archive in memory. The length is
-    // known from the finished file, and it is sent: a chunked body is refused
-    // by some S3 servers (411 Length Required), so the PUT carries
-    // Content-Length like every other upload here.
-    let mut request = bare_request(sink, Method::PUT, key, "application/zstd")?;
+    // S3 requires the signed payload hash and a known Content-Length, but
+    // neither requires retaining the spooled object in memory.
+    let mut request = bare_request(sink, Method::PUT, key, content_type)?;
     request
         .headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(packed.bytes));
@@ -941,6 +939,69 @@ fn scan(workspace: &Path) -> Result<HashMap<String, FileState>, String> {
         }
     }
     Ok(found)
+}
+
+/// Serializes events directly to disk without duplicating the pending segment.
+fn spool_events(staging: &Path, lines: &[JournalLine]) -> Result<archive::Packed, Error> {
+    std::fs::create_dir_all(staging).map_err(|source| Error::Io {
+        context: "creating the journal staging directory".to_owned(),
+        source,
+    })?;
+    let spool = staging.join(format!("events-{}.jsonl", std::process::id()));
+    let result = (|| {
+        let file = std::fs::File::create(&spool).map_err(|source| Error::Io {
+            context: format!("creating {}", spool.display()),
+            source,
+        })?;
+        let mut writer = SegmentWriter {
+            inner: BufWriter::new(file),
+            hash: Sha256::new(),
+            bytes: 0,
+        };
+        for line in lines {
+            serde_json::to_writer(&mut writer, line).map_err(|error| Error::Io {
+                context: "encoding a journal event".to_owned(),
+                source: std::io::Error::other(error),
+            })?;
+            writer.write_all(b"\n").map_err(|source| Error::Io {
+                context: "writing a journal event".to_owned(),
+                source,
+            })?;
+        }
+        writer.flush().map_err(|source| Error::Io {
+            context: "finishing the journal segment".to_owned(),
+            source,
+        })?;
+        Ok(archive::Packed {
+            path: spool.clone(),
+            bytes: writer.bytes,
+            sha256: hex::encode(writer.hash.finalize()),
+        })
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&spool);
+    }
+    result
+}
+
+/// Unlike archive packing, event segments have no configured byte cap.
+struct SegmentWriter<W> {
+    inner: W,
+    hash: Sha256,
+    bytes: u64,
+}
+
+impl<W: Write> Write for SegmentWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.hash.update(&bytes[..written]);
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Packs `paths` of `workspace` into one tar.zst under `staging`.
@@ -1177,5 +1238,71 @@ fn remove_restored(dir: &Path, relative: &str) -> Result<(), Error> {
             context: format!("removing {relative}"),
             source,
         }),
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+
+    #[test]
+    fn spooled_segment_preserves_json_lines_hash_and_length() {
+        let staging = std::env::temp_dir().join(format!(
+            "daimyo-journal-segment-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let lines = vec![
+            JournalLine {
+                sequence: 10,
+                turn: Some(2),
+                event: json!({"text": "first\nline"}),
+            },
+            JournalLine {
+                sequence: 11,
+                turn: Some(2),
+                event: json!({"text": "second"}),
+            },
+        ];
+        let packed = spool_events(&staging, &lines).unwrap();
+        let body = std::fs::read(&packed.path).unwrap();
+        let expected = lines
+            .iter()
+            .map(|line| format!("{}\n", serde_json::to_string(line).unwrap()))
+            .collect::<String>();
+        assert_eq!(body, expected.as_bytes());
+        assert_eq!(packed.bytes, body.len() as u64);
+        assert_eq!(packed.sha256, hex::encode(Sha256::digest(&body)));
+        assert_eq!(lines.len(), 2, "spooling retains pending events for retry");
+        packed.remove();
+        assert!(!packed.path.exists());
+        std::fs::remove_dir(staging).unwrap();
+    }
+
+    #[test]
+    fn segment_writer_hashes_only_bytes_accepted_by_inner_writer() {
+        struct ShortWriter;
+        impl Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len().min(2))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = SegmentWriter {
+            inner: ShortWriter,
+            hash: Sha256::new(),
+            bytes: 0,
+        };
+        assert_eq!(writer.write(b"abcd").unwrap(), 2);
+        assert_eq!(writer.bytes, 2);
+        assert_eq!(
+            hex::encode(writer.hash.finalize()),
+            hex::encode(Sha256::digest(b"ab"))
+        );
     }
 }

@@ -2,6 +2,8 @@
 //!
 //! `DAIMYO_TEST_S3_URL` (default `http://127.0.0.1:9000`) and the dev bucket
 //! `daimyo-dev` must be reachable. Each test uses its own session key.
+//! The Linux bounded-transfer regression instead uses a local disk-backed
+//! HTTP server and fresh single-test subprocesses; it needs no S3 service.
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -241,4 +243,235 @@ fn a_symlink_targeting_outside_the_destination_is_rejected() {
 
     let error = archive::unpack(&archive_path, dest.path()).unwrap_err();
     assert!(matches!(error, crate::error::Error::PathEscape { .. }));
+}
+
+#[cfg(target_os = "linux")]
+mod large_transfer {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use sha2::{Digest, Sha256};
+
+    use super::{TempDir, archive, snapshot};
+
+    const FILE_BYTES: u64 = 150 * 1024 * 1024;
+    const CHUNK_BYTES: usize = 64 * 1024;
+    const MEMORY_LIMIT_KIB: u64 = 48 * 1024;
+    const PHASE_ENV: &str = "DAIMYO_LARGE_SNAPSHOT_TEST_PHASE";
+    const ROOT_ENV: &str = "DAIMYO_LARGE_SNAPSHOT_TEST_ROOT";
+
+    fn hash_file(path: &Path) -> String {
+        let mut file = std::fs::File::open(path).unwrap();
+        let mut chunk = [0_u8; CHUNK_BYTES];
+        let mut hash = Sha256::new();
+        loop {
+            let bytes = file.read(&mut chunk).unwrap();
+            if bytes == 0 {
+                break;
+            }
+            hash.update(&chunk[..bytes]);
+        }
+        hex::encode(hash.finalize())
+    }
+
+    fn high_water_kib() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .expect("Linux reports VmHWM")
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    fn assert_bounded_memory(before: u64, phase: &str) {
+        let after = high_water_kib();
+        let growth = after.saturating_sub(before);
+        println!("{phase}: VmHWM before={before} KiB after={after} KiB growth={growth} KiB");
+        assert!(
+            growth < MEMORY_LIMIT_KIB,
+            "{phase} VmHWM grew {growth} KiB (before {before}, after {after}); limit is {MEMORY_LIMIT_KIB} KiB"
+        );
+    }
+
+    // Serve one request, streaming directly between a socket and an on-disk
+    // object. No body collection or in-memory copy can inflate the measurement.
+    fn object_server(
+        object: PathBuf,
+        upload: bool,
+        expected_bytes: u64,
+    ) -> (url::Url, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/object", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(120)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(120)))
+                .unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).unwrap();
+            let method = if upload { "PUT" } else { "GET" };
+            assert_eq!(line, format!("{method} /object HTTP/1.1\r\n"));
+            let mut content_length = None;
+            let mut header_bytes = line.len();
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).unwrap(), 0);
+                header_bytes += line.len();
+                assert!(header_bytes < CHUNK_BYTES, "unexpectedly large headers");
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                assert!(
+                    !name.eq_ignore_ascii_case("transfer-encoding"),
+                    "presigned object requests must not use Transfer-Encoding"
+                );
+                if name.eq_ignore_ascii_case("content-length") {
+                    assert!(content_length.is_none(), "duplicate Content-Length");
+                    content_length = Some(value.trim().parse::<u64>().unwrap());
+                }
+            }
+            if upload {
+                assert_eq!(content_length, Some(expected_bytes));
+                let mut file = std::fs::File::create(&object).unwrap();
+                let mut remaining = expected_bytes;
+                let mut hash = Sha256::new();
+                let mut chunk = [0_u8; CHUNK_BYTES];
+                while remaining > 0 {
+                    let capacity = remaining.min(CHUNK_BYTES as u64) as usize;
+                    let bytes = socket.read(&mut chunk[..capacity]).unwrap();
+                    assert_ne!(bytes, 0, "upload ended before Content-Length");
+                    file.write_all(&chunk[..bytes]).unwrap();
+                    hash.update(&chunk[..bytes]);
+                    remaining -= bytes as u64;
+                }
+                file.flush().unwrap();
+                socket
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                hex::encode(hash.finalize())
+            } else {
+                let mut file = std::fs::File::open(&object).unwrap();
+                assert_eq!(file.metadata().unwrap().len(), expected_bytes);
+                write!(
+                    socket.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {expected_bytes}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut chunk = [0_u8; CHUNK_BYTES];
+                let mut hash = Sha256::new();
+                loop {
+                    let bytes = file.read(&mut chunk).unwrap();
+                    if bytes == 0 {
+                        break;
+                    }
+                    socket.get_mut().write_all(&chunk[..bytes]).unwrap();
+                    hash.update(&chunk[..bytes]);
+                }
+                socket.get_mut().flush().unwrap();
+                hex::encode(hash.finalize())
+            }
+        });
+        (url, server)
+    }
+
+    async fn run_phase(root: &Path, phase: &str) {
+        let object = root.join("object.tar.zst");
+        match phase {
+            "upload" => {
+                let before = high_water_kib();
+                let packed = archive::pack(&root.join("source"), &root.join("spool")).unwrap();
+                assert!(
+                    packed.bytes > 149 * 1024 * 1024,
+                    "random input must remain incompressible"
+                );
+                let (url, server) = object_server(object.clone(), true, packed.bytes);
+                snapshot::upload(&url, &packed).await.unwrap();
+                assert_eq!(server.join().unwrap(), packed.sha256);
+                assert_eq!(std::fs::metadata(object).unwrap().len(), packed.bytes);
+                packed.remove();
+                assert_bounded_memory(before, "packing and upload");
+            }
+            "restore" => {
+                let bytes = std::fs::metadata(&object).unwrap().len();
+                let before = high_water_kib();
+                let (url, server) = object_server(object, false, bytes);
+                let result =
+                    snapshot::restore(&url, &root.join("restored"), &root.join("restore-spool"))
+                        .await
+                        .unwrap();
+                assert_eq!(result.bytes, bytes);
+                assert_eq!(result.sha256, server.join().unwrap());
+                assert_bounded_memory(before, "download and restore");
+            }
+            other => panic!("unknown isolated phase {other}"),
+        }
+    }
+
+    #[test]
+    fn large_snapshot_transfers_have_bounded_memory() {
+        if let Ok(phase) = std::env::var(PHASE_ENV) {
+            let root = PathBuf::from(std::env::var_os(ROOT_ENV).unwrap());
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_phase(&root, &phase));
+            return;
+        }
+
+        let root = TempDir::new("bounded-transfer");
+        std::fs::create_dir(root.path().join("source")).unwrap();
+        let original = root.path().join("source/random.bin");
+        let mut random = std::fs::File::open("/dev/urandom").unwrap();
+        let mut file = std::fs::File::create(&original).unwrap();
+        let mut chunk = [0_u8; CHUNK_BYTES];
+        for _ in 0..FILE_BYTES / CHUNK_BYTES as u64 {
+            random.read_exact(&mut chunk).unwrap();
+            file.write_all(&chunk).unwrap();
+        }
+        file.flush().unwrap();
+        drop(file);
+
+        // Separate execs reset VmHWM and isolate allocator state, the runtime,
+        // and environment from all other tests (and from the other phase).
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::large_snapshot_transfers_have_bounded_memory");
+        for phase in ["upload", "restore"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--test-threads=1", "--nocapture"])
+                .env(PHASE_ENV, phase)
+                .env(ROOT_ENV, root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated {phase} failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated {phase} must actually execute the exact test"
+            );
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+        }
+        let restored = root.path().join("restored/random.bin");
+        assert_eq!(std::fs::metadata(&original).unwrap().len(), FILE_BYTES);
+        assert_eq!(std::fs::metadata(&restored).unwrap().len(), FILE_BYTES);
+        assert_eq!(hash_file(&original), hash_file(&restored));
+    }
 }

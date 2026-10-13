@@ -2962,8 +2962,13 @@ async fn save_workspace(
     let Some(archive) = &deps.archive else {
         return Ok(None);
     };
+    use crate::metrics::SnapshotFailureReason;
+
+    let failed = |reason, error| snapshot_failure(&deps.metrics, &row.org_id, reason, error);
     sync_pod_memory(deps, row, handle).await;
-    let session = row.session_id().map_err(|e| e.to_string())?;
+    let session = row
+        .session_id()
+        .map_err(|e| failed(SnapshotFailureReason::Session, e.to_string()))?;
     let seq = row.snapshot_seq + 1;
     let key = daimyo_archive::session_workspace_key(
         &row.project,
@@ -2971,12 +2976,14 @@ async fn save_workspace(
         session.as_ref(),
         u64::try_from(seq).unwrap_or(0),
     );
-    let bucket = org_bucket(deps, &row.org_id).await?;
+    let bucket = org_bucket(deps, &row.org_id)
+        .await
+        .map_err(|err| failed(SnapshotFailureReason::Bucket, err))?;
     let workspace = daimyo_archive::SessionWorkspace::new(archive.stores().clone());
     let url = workspace
         .presign_put(&bucket, &key, PRESIGN_TTL)
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| failed(SnapshotFailureReason::Presign, err.to_string()))?;
     let args = vec![
         "snapshot".to_owned(),
         "--url".to_owned(),
@@ -2994,26 +3001,43 @@ async fn save_workspace(
         Ok(output) => match snapshot_result(&output.stdout) {
             Some(result) => {
                 tracing::info!(%session, %key, bytes = result.bytes, sha256 = %result.sha256, "saved the session workspace");
-                record_workspace(deps, &session, &key, seq, result.bytes).await
+                record_workspace(deps, &session, &key, seq, result.bytes)
+                    .await
+                    .map_err(|err| failed(SnapshotFailureReason::Record, err))
             }
-            None => Err(format!(
-                "the snapshot exited 0 but printed no result: {}",
-                String::from_utf8_lossy(&output.stdout)
+            None => Err(failed(
+                SnapshotFailureReason::Result,
+                format!(
+                    "the snapshot exited 0 but printed no result: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                ),
             )),
         },
         Err(daimyo_launcher::LaunchError::ExecTimeout(timeout)) => {
             deps.metrics.observe_snapshot(&row.org_id, "timed_out");
-            return Err(format!(
-                "the workspace snapshot did not finish within {timeout:?}"
+            return Err(failed(
+                SnapshotFailureReason::Timeout,
+                format!("the workspace snapshot did not finish within {timeout:?}"),
             ));
         }
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(failed(SnapshotFailureReason::Exec, err.to_string())),
     };
     deps.metrics.observe_snapshot(
         &row.org_id,
         if recorded.is_ok() { "saved" } else { "failed" },
     );
     recorded.map(|()| Some((key, seq)))
+}
+
+/// Count failures without changing the error or the supervisor's retry path.
+fn snapshot_failure(
+    metrics: &crate::metrics::Metrics,
+    org: &str,
+    reason: crate::metrics::SnapshotFailureReason,
+    error: String,
+) -> String {
+    metrics.observe_snapshot_failure(org, reason);
+    error
 }
 
 /// What `daimyo-sidecar snapshot` prints on stdout once the object is
@@ -3129,6 +3153,32 @@ mod tests {
     use super::{RETRY_BACKOFF_CAP, grant_expiry, renewal_due, retry_backoff};
     use chrono::{Duration as Span, Utc};
     use std::time::Duration;
+
+    #[test]
+    fn snapshot_failures_expose_preparation_and_exec_reasons_without_changing_errors() {
+        use crate::metrics::{Metrics, SnapshotFailureReason};
+
+        let metrics = Metrics::new();
+        for (reason, label) in [
+            (SnapshotFailureReason::Session, "session"),
+            (SnapshotFailureReason::Bucket, "bucket"),
+            (SnapshotFailureReason::Presign, "presign"),
+            (SnapshotFailureReason::Exec, "exec"),
+            (SnapshotFailureReason::Timeout, "timeout"),
+            (SnapshotFailureReason::Result, "result"),
+            (SnapshotFailureReason::Record, "record"),
+        ] {
+            let error = format!("snapshot {label} failed: original detail");
+            assert_eq!(
+                super::snapshot_failure(&metrics, "o", reason, error.clone()),
+                error
+            );
+            assert!(metrics.render().contains(&format!(
+                "daimyo_session_snapshot_failures_total{{org=\"o\",reason=\"{label}\"}} 1"
+            )));
+        }
+        assert!(!metrics.render().contains("original detail"));
+    }
 
     #[test]
     fn the_retry_backoff_doubles_up_to_its_cap() {
