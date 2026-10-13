@@ -4,9 +4,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Agent } from "../src/agent.ts";
 import type { SessionHistoryEntry } from "../src/context.ts";
 import {
@@ -49,7 +49,7 @@ const TASK = {
   agent: "researcher",
   revision: "r-1",
   configVersion: 0,
-  deadline: "2026-10-06T21:15:00Z",
+  deadline: new Date(Date.now() + 60_000).toISOString(),
   trigger: { kind: "api", by: "user:shdrch" },
 };
 
@@ -85,16 +85,20 @@ function harnessConfig(kind: HarnessKind = "claude-code", overrides: Overrides =
 let dir: string;
 let record: string;
 let binary: string;
+let control: string;
+const agents: Agent[] = [];
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "daimyo-harness-"));
   record = join(dir, "record.jsonl");
   binary = join(dir, "fake-cli");
+  control = join(dir, "control.json");
   writeFileSync(binary, `#!/bin/sh\nexec "${process.execPath}" "${import.meta.dir}/fake-cli.ts" "$@"\n`);
   chmodSync(binary, 0o755);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await Promise.all(agents.splice(0).map((agent) => agent.shutdown()));
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -143,7 +147,8 @@ function agentFor(
     permission?: { url: string; waitMs?: number };
   } & Overrides = {},
 ): Agent {
-  return createHarnessAgent({
+  writeFileSync(control, JSON.stringify({ transcript, holdMs: opts.holdMs ?? 0 }));
+  const agent = createHarnessAgent({
     config: harnessConfig(opts.kind, opts),
     workspace: join(dir, "workspace"),
     modelBaseUrl: opts.modelBaseUrl ?? MODEL_BASE_URL,
@@ -155,6 +160,7 @@ function agentFor(
       HOME: dir,
       DAIMYO_MCP_SERVERS: opts.mcp === false ? undefined : JSON.stringify(MCP_SERVERS),
       FAKE_CLI_RECORD: record,
+      FAKE_CLI_CONTROL_FILE: control,
       FAKE_CLI_TRANSCRIPT: transcript,
       FAKE_CLI_EXIT: String(opts.exit ?? 0),
       FAKE_CLI_SLEEP_MS: String(opts.sleepMs ?? 0),
@@ -165,15 +171,37 @@ function agentFor(
       FAKE_CLI_MODEL_CALL: opts.modelCall === true ? "1" : undefined,
     },
   });
+  agents.push(agent);
+  return agent;
 }
 
-type Recorded = { argv: string[]; stdin: string; cwd: string; env: Record<string, string>; at: number };
+type Recorded = { argv: string[]; stdin: string; pid: number; cwd: string; env: Record<string, string>; at: number };
 
 function recorded(): Recorded[] {
   return readFileSync(record, "utf-8")
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line) as Recorded);
+}
+
+function nextTranscript(transcript: string, holdMs = 0): void {
+  writeFileSync(control, JSON.stringify({ transcript, holdMs }));
+}
+
+async function waitForFile(path: string): Promise<void> {
+  if (existsSync(path)) return;
+  await new Promise<void>((resolve) => {
+    const watcher = watch(dirname(path), () => {
+      if (existsSync(path)) {
+        watcher.close();
+        resolve();
+      }
+    });
+    if (existsSync(path)) {
+      watcher.close();
+      resolve();
+    }
+  });
 }
 
 function flag(argv: string[], name: string): string | undefined {
@@ -202,9 +230,10 @@ function terminalOf(frame: Frame): Record<string, unknown> | null {
 async function start(
   agent: Agent,
   input: unknown,
-  opts: { operation?: string; session?: Session } = {},
+  opts: { operation?: string; session?: Session; deadline?: string } = {},
 ): Promise<{ taskId: string; finish: () => Promise<Outcome> }> {
-  const task = opts.session === undefined ? TASK : { ...TASK, session: { history: [], ...opts.session } };
+  const base = { ...TASK, deadline: opts.deadline ?? new Date(Date.now() + 60_000).toISOString() };
+  const task = opts.session === undefined ? base : { ...base, session: { history: [], ...opts.session } };
   const res = await agent.fetch(
     new Request("http://agent/", {
       method: "POST",
@@ -264,9 +293,66 @@ async function start(
 }
 
 /** Runs one `message/stream` to completion. */
-async function run(agent: Agent, input: unknown, opts: { operation?: string; session?: Session } = {}): Promise<Outcome> {
+async function run(agent: Agent, input: unknown, opts: { operation?: string; session?: Session; deadline?: string } = {}): Promise<Outcome> {
   return (await start(agent, input, opts)).finish();
 }
+
+describe("persistent session lifecycle", () => {
+  const fixtures: Array<[HarnessKind, string]> = [
+    ["claude-code", "claude-harness.jsonl"],
+    ["codex", "codex-exec.jsonl"],
+    ["omp", "pi-omp.jsonl"],
+  ];
+
+  test.each(fixtures)("%s: a deadline thirty days away does not expire immediately", async (kind, fixture) => {
+    const agent = agentFor(`${FIXTURES}/${fixture}`, { kind });
+    const outcome = await run(agent, { prompt: "Continue" }, {
+      session: { id: `long-deadline-${kind}`, turn: 1, resumed: false },
+      deadline: new Date(Date.now() + 30 * 24 * 60 * 60 * 1_000).toISOString(),
+    });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toHaveProperty("result");
+  });
+
+  test.each(fixtures)("%s: a deadline fails the held turn and restarts the next turn", async (kind, fixture) => {
+    const transcript = `${FIXTURES}/${fixture}`;
+    const agent = agentFor(transcript, { kind, holdMs: 30_000 });
+    const session = { id: `deadline-${kind}`, turn: 1, resumed: false };
+    // This integration exercises the real deadline clock and a child process, not a mocked timer.
+    const outcome = await run(agent, { prompt: "Wait. [hold]" }, {
+      session,
+      deadline: new Date(Date.now() + 1_500).toISOString(),
+    });
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal).toEqual({ message: `${kind}: session turn deadline exceeded` });
+    nextTranscript(transcript);
+    expect((await run(agent, { prompt: "Continue" }, { session: { ...session, turn: 2 } })).state).toBe("completed");
+    const [first, second] = recorded();
+    expect(first?.pid).toBeGreaterThan(0);
+    expect(second?.pid).not.toBe(first?.pid);
+    expect(second?.stdin).toBe("Continue");
+  });
+
+  test.each(fixtures)("%s: a mid-turn process crash fails the turn and restarts the saved session", async (kind, fixture) => {
+    const transcript = `${FIXTURES}/${fixture}`;
+    const agent = agentFor(transcript, { kind, holdMs: 30_000 });
+    const session = { id: `crash-${kind}`, turn: 1, resumed: false };
+    const running = await start(agent, { prompt: "Wait. [hold]" }, { session });
+    await waitForFile(record);
+    await waitForFile(join(dir, "workspace", ".daimyo", "harness", "sessions.json"));
+    const first = recorded()[0];
+    if (first === undefined) throw new Error("the CLI did not record its prompt");
+    process.kill(first.pid, "SIGKILL");
+    const outcome = await running.finish();
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal?.["message"]).toContain("session CLI exited mid-turn with SIGKILL");
+    nextTranscript(transcript);
+    expect((await run(agent, { prompt: "Continue" }, { session: { ...session, turn: 2 } })).state).toBe("completed");
+    const second = recorded()[1];
+    expect(second?.pid).not.toBe(first.pid);
+    expect(second?.stdin).toBe("Continue");
+  });
+});
 
 describe("claude-code runner", () => {
   test.each([0, 1])("flushes pending live fragments when the CLI ends with status %i", async (exit) => {
@@ -388,13 +474,14 @@ describe("claude-code runner", () => {
     expect(flag(call?.argv ?? [], "--allowedTools")).not.toContain("mcp__");
   });
 
-  test("session turns resume Claude Code's own session, across runner restarts", async () => {
+  test("session turns reuse Claude Code's process and resume natively after runner shutdown", async () => {
     const transcript = `${FIXTURES}/claude-harness.jsonl`;
     const session = { id: "01JA0SESSION0000000000000", turn: 1, resumed: false };
-    await run(agentFor(transcript), { prompt: "first" }, { session });
-    await run(agentFor(transcript), { prompt: "second" }, { session: { ...session, turn: 2 } });
-    // A cold resume restores the workspace (and with it the state dir), so a
-    // fresh runner still resumes natively instead of replaying history.
+    const agent = agentFor(transcript);
+    await run(agent, { prompt: "first" }, { session });
+    await run(agent, { prompt: "second" }, { session: { ...session, turn: 2 } });
+    await agent.shutdown();
+    // A cold runner resumes the saved native conversation without replaying history.
     await run(agentFor(transcript), { prompt: "third" }, {
       session: { ...session, turn: 3, resumed: true, history: [{ turn: 2, role: "user", input: { prompt: "second" } }] },
     });
@@ -402,7 +489,11 @@ describe("claude-code runner", () => {
     expect(first?.argv).not.toContain("--resume");
     expect(first?.argv).not.toContain("--no-session-persistence");
     const nativeId = "6f9e65bd-40fa-4fe6-ac89-28c22e5e1fb9";
-    expect(flag(second?.argv ?? [], "--resume")).toBe(nativeId);
+    expect(first?.pid).toBeGreaterThan(0);
+    expect(second?.pid).toBe(first?.pid);
+    expect(second?.argv).toEqual(first?.argv);
+    expect(second?.stdin).toBe("second");
+    expect(third?.pid).not.toBe(first?.pid);
     expect(flag(third?.argv ?? [], "--resume")).toBe(nativeId);
     expect(third?.stdin).toBe("third");
     const map = JSON.parse(readFileSync(join(dir, "workspace", ".daimyo", "harness", "sessions.json"), "utf-8"));
@@ -558,10 +649,9 @@ describe("claude-code runner", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
   });
 
-  test("a steer after an interrupt resumes the interrupted turn's session once its CLI has exited", async () => {
-    // The first turn's CLI reports its session, then holds (busy in a tool)
-    // until the interrupt, and takes 500 ms to exit after SIGTERM.
-    const agent = agentFor(`${FIXTURES}/claude-harness.jsonl`, { holdMs: 30_000, termMs: 500 });
+  test("a steer after a protocol interrupt reuses the interrupted turn's process", async () => {
+    const transcript = `${FIXTURES}/claude-harness.jsonl`;
+    const agent = agentFor(transcript, { holdMs: 30_000 });
     const session = { id: "01JA0STEER000000000000000", turn: 1, resumed: false };
     const interrupted = await start(agent, { prompt: "The codeword is KIWI. [hold]" }, { session });
     const deadline = Date.now() + 5_000;
@@ -579,23 +669,18 @@ describe("claude-code runner", () => {
       }),
     );
     expect(cancel.status).toBe(200);
-    // The engine sends the steer turn at once, while the canceled CLI is
-    // still exiting.
+    nextTranscript(transcript);
+    // The engine sends the steer immediately; the runner waits for the interrupted boundary.
     const steer = await start(agent, { prompt: "What is the codeword?" }, { session: { ...session, turn: 2 } });
     expect((await interrupted.finish()).state).toBe("canceled");
     expect((await steer.finish()).state).toBe("completed");
 
     const [first, second] = recorded();
     expect(first?.argv).not.toContain("--resume");
-    expect(flag(second?.argv ?? [], "--resume")).toBe("6f9e65bd-40fa-4fe6-ac89-28c22e5e1fb9");
+    expect(second?.pid).toBe(first?.pid);
+    expect(second?.argv).toEqual(first?.argv);
     expect(second?.stdin).toBe("What is the codeword?");
-    // The steer's CLI started only after the interrupted one had exited.
-    const exits = readFileSync(`${record}.exits`, "utf-8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { exitedAt: number });
-    expect(exits).toHaveLength(1);
-    expect(second?.at ?? 0).toBeGreaterThanOrEqual(exits[0]?.exitedAt ?? Infinity);
+    expect(existsSync(`${record}.exits`)).toBe(false);
   });
 
   test("claude-code: an interrupted turn with an open tool call prepends the notice to the next turn's prompt, cleared on turn 3", async () => {
@@ -646,8 +731,7 @@ describe("claude-code runner", () => {
     expect(cancel.status).toBe(200);
 
     // Switch transcript for subsequent turns so they complete immediately
-    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
-    process.env["FAKE_CLI_HOLD_MS"] = "0";
+    nextTranscript(transcriptNormal);
 
     // Turn 2: the prompt should contain the notice naming Bash(sleep 120)
     const turn2 = await start(agent, { prompt: "How did it go?" }, { session: { ...session, turn: 2 } });
@@ -660,6 +744,7 @@ describe("claude-code runner", () => {
 
     const runs = recorded();
     expect(runs).toHaveLength(3);
+    expect(new Set(runs.map((call) => call.pid)).size).toBe(1);
     const run2 = runs[1];
     expect(run2?.stdin).toContain("Your previous turn was interrupted while this tool call was running");
     expect(run2?.stdin).toContain("Bash(\"sleep 120\")");
@@ -712,8 +797,7 @@ describe("claude-code runner", () => {
     );
     expect(cancel.status).toBe(200);
 
-    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
-    process.env["FAKE_CLI_HOLD_MS"] = "0";
+    nextTranscript(transcriptNormal);
 
     const turn2 = await start(agent, { prompt: "Continue" }, { session: { ...session, turn: 2 } });
     expect((await turn1.finish()).state).toBe("canceled");
@@ -721,6 +805,7 @@ describe("claude-code runner", () => {
 
     const runs = recorded();
     expect(runs).toHaveLength(2);
+    expect(runs[1]?.pid).toBe(runs[0]?.pid);
     const run2 = runs[1];
     expect(run2?.stdin).toBe("Continue");
     expect(run2?.stdin).not.toContain("interrupted");
@@ -819,13 +904,17 @@ describe("codex and omp runners", () => {
     expect(outcome.events).toEqual([{ type: "reasoning", text: "codex error: exceeded retry limit, last status: 429 Too Many Requests" }]);
   });
 
-  test("codex: a session's next turn resumes the thread", async () => {
+  test("codex: a session's next turn reuses the app-server process", async () => {
     const session = { id: "01JA0CODEX000000000000000", turn: 1, resumed: false };
     const agent = agentFor(`${FIXTURES}/codex-exec.jsonl`, { kind: "codex" });
     await run(agent, { prompt: "one" }, { session });
     await run(agent, { prompt: "two" }, { session: { ...session, turn: 2 } });
-    const [, second] = recorded();
-    expect(second?.argv.slice(-3)).toEqual(["resume", "thread_abc123", "-"]);
+    const [first, second] = recorded();
+    expect(first?.argv).toContain("app-server");
+    expect(first?.pid).toBeGreaterThan(0);
+    expect(second?.pid).toBe(first?.pid);
+    expect(second?.argv).toEqual(first?.argv);
+    expect(second?.stdin).toBe("two");
   });
 
   test("omp: recorded json stream, provider on the sidecar, MCP from the grant", async () => {
@@ -1017,8 +1106,7 @@ describe("codex and omp runners", () => {
     );
     expect(cancel.status).toBe(200);
 
-    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
-    process.env["FAKE_CLI_HOLD_MS"] = "0";
+    nextTranscript(transcriptNormal);
 
     const turn2 = await start(agent, { prompt: "Next step" }, { session: { ...session, turn: 2 } });
     expect((await turn1.finish()).state).toBe("canceled");
@@ -1029,6 +1117,7 @@ describe("codex and omp runners", () => {
 
     const runs = recorded();
     expect(runs).toHaveLength(3);
+    expect(new Set(runs.map((call) => call.pid)).size).toBe(1);
     const run2 = runs[1];
     expect(run2?.stdin).toContain("Your previous turn was interrupted while this tool call was running");
     expect(run2?.stdin).toContain("exec(\"sleep 60\")");
@@ -1075,8 +1164,7 @@ describe("codex and omp runners", () => {
     );
     expect(cancel.status).toBe(200);
 
-    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
-    process.env["FAKE_CLI_HOLD_MS"] = "0";
+    nextTranscript(transcriptNormal);
 
     const turn2 = await start(agent, { prompt: "Next" }, { session: { ...session, turn: 2 } });
     expect((await turn1.finish()).state).toBe("canceled");
@@ -1084,6 +1172,7 @@ describe("codex and omp runners", () => {
 
     const runs = recorded();
     expect(runs).toHaveLength(2);
+    expect(runs[1]?.pid).toBe(runs[0]?.pid);
     expect(runs[1]?.stdin).toBe("Next");
   });
 
@@ -1131,8 +1220,7 @@ describe("codex and omp runners", () => {
     );
     expect(cancel.status).toBe(200);
 
-    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
-    process.env["FAKE_CLI_HOLD_MS"] = "0";
+    nextTranscript(transcriptNormal);
 
     const turn2 = await start(agent, { prompt: "Check status" }, { session: { ...session, turn: 2 } });
     expect((await turn1.finish()).state).toBe("canceled");
@@ -1143,6 +1231,7 @@ describe("codex and omp runners", () => {
 
     const runs = recorded();
     expect(runs).toHaveLength(3);
+    expect(new Set(runs.map((call) => call.pid)).size).toBe(1);
     const run2 = runs[1];
     expect(run2?.stdin).toContain("Your previous turn was interrupted while this tool call was running");
     expect(run2?.stdin).toContain("bash(\"sleep 90\")");
@@ -1190,8 +1279,7 @@ describe("codex and omp runners", () => {
     );
     expect(cancel.status).toBe(200);
 
-    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
-    process.env["FAKE_CLI_HOLD_MS"] = "0";
+    nextTranscript(transcriptNormal);
 
     const turn2 = await start(agent, { prompt: "Next" }, { session: { ...session, turn: 2 } });
     expect((await turn1.finish()).state).toBe("canceled");
@@ -1199,6 +1287,7 @@ describe("codex and omp runners", () => {
 
     const runs = recorded();
     expect(runs).toHaveLength(2);
+    expect(runs[1]?.pid).toBe(runs[0]?.pid);
     expect(runs[1]?.stdin).toBe("Next");
   });
 });

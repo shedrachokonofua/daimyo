@@ -25,6 +25,10 @@ import {
 import type { McpServer } from "../env.ts";
 import { claudeMcpConfig, codexMcpToml, piOmpMcpJson } from "../mcp.ts";
 import { TOOL_GROUPS, resolveTools, type HarnessConfig, type HarnessKind } from "./config.ts";
+import { createClaudeSession } from "./claude-session.ts";
+import { createCodexSession } from "./codex-session.ts";
+import { createOmpSession } from "./omp-session.ts";
+import type { SessionProtocol } from "./session-protocol.ts";
 
 /**
  * The placeholder credential each CLI sends. The sidecar strips the
@@ -128,6 +132,8 @@ export type HarnessDriver = {
   /** Writes skills, MCP config, and instructions. Idempotent. */
   prepare(): void;
   invocation(turn: Turn): Invocation;
+  /** A bidirectional session protocol; absent drivers retain one process per turn. */
+  sessionProtocol?(turn: Turn): SessionProtocol;
   /** Maps raw JSON lines to vocabulary events and the final text. */
   adapt(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput>;
   /** Records session ids, failures, turns, model errors, and structured output from one raw line. */
@@ -136,14 +142,10 @@ export type HarnessDriver = {
 
 /** Builds the driver for `ctx.config.kind`. */
 export function createDriver(ctx: DriverContext): HarnessDriver {
-  switch (ctx.config.kind) {
-    case "claude-code":
-      return claudeDriver(ctx);
-    case "codex":
-      return codexDriver(ctx);
-    case "omp":
-      return ompDriver(ctx);
-  }
+  const driver = ctx.config.kind === "claude-code" ? claudeDriver(ctx) : ctx.config.kind === "codex" ? codexDriver(ctx) : ompDriver(ctx);
+  const factory = ctx.config.kind === "claude-code" ? createClaudeSession : ctx.config.kind === "codex" ? createCodexSession : createOmpSession;
+  driver.sessionProtocol = (turn) => factory(driver.invocation(turn), turn);
+  return driver;
 }
 
 /** Writes `files` (relative path → text) under `root`. */
@@ -537,7 +539,8 @@ export const OMP_TOOL_GROUPS = {
  * (the granted servers), and `skills/`. `--tools` enables the declared
  * groups, `--append-system-prompt` names a file holding the system prompt
  * (kept off the command line, as for Claude Code), and
- * sessions live in `--session-dir` and resume with `--resume <id>`.
+ * sessions live in `--session-dir`; persistent RPC discovers the transcript
+ * file with `get_state` and resumes with `--resume <session file>`.
  *
  * omp has no turn limit: the runner counts model calls (`turn_start`; a
  * failed call that omp retries is not a turn) and stops it past `maxTurns`.

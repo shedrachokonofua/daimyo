@@ -32,6 +32,12 @@ without it (spec §13.5); a canceled task has no result artifact.
 `ctx.modelBaseUrl` is `undefined` in job mode. `loadConfig()` reads the
 `DAIMYO_CONFIG` bundle.
 
+`agent.onShutdown(callback)` registers resource cleanup. `agent.serve()`
+handles SIGTERM/SIGINT by refusing new turns, draining current task terminals
+through their deadlines and cancellation grace, and running cleanup before
+closing the listener. Embedders using `agent.fetch` call `await agent.shutdown()`
+themselves; that method is idempotent and installs no process signal handlers.
+
 `SandboxClient`, `ArtifactClient`, and `AgentClient` talk to the sidecar
 Daimyo API (`DAIMYO_API_URL`): sandboxes (spec §10.1), artifacts
 (spec §13.4), and agent-call tasks (spec §14.1).
@@ -41,7 +47,7 @@ iterable of JSON lines from those CLIs (`pi --mode json` / omp RPC
 session events, `codex exec --json` thread/item events, Claude Code
 `--output-format stream-json`) and yield §13.4 events plus a final result.
 
-OMP and Claude Code adapters also yield ephemeral `text_delta` events:
+OMP, Claude Code, and session-mode Codex adapters yield ephemeral `text_delta` events:
 `{type: "text_delta", msg, block, kind, offset, text}`. `kind` is `text`,
 `reasoning`, `tool_args`, or `tool_output`; `offset` counts Unicode scalar
 values already emitted in that message block. Final text/reasoning events
@@ -51,9 +57,9 @@ task history, stream replay, or the journal. Final events remain authoritative.
 The harness sends each block's first delta immediately, then batches further
 chunks for at most 50 ms or 1024 UTF-8 bytes, flushing before its final event
 and at turn end. Claude Code runs with `--include-partial-messages`.
-Codex 0.125.0 `exec --json` exposes completed text/reasoning/command-output
-items, not their deltas. Its live delta protocol requires the long-lived
-app-server mode; this runner deliberately keeps Codex final-events-only.
+Codex 0.125.0 one-shot `exec --json` exposes completed items, not deltas;
+session-mode `app-server` streams agent-message, command-output, and reasoning
+deltas with matching final item addresses.
 
 `src/harness/` is the runner of the built-in harness images for
 declarative agents (spec §6.3, `harness/<kind>/Dockerfile`):
@@ -64,8 +70,17 @@ omp (`omp -p --mode json`) headless per task: model calls go to the
 sidecar's model grant (`DAIMYO_MODEL_BASE_URL`) with a placeholder key,
 through a loopback proxy in the runner that reads every failed model call,
 MCP servers come from `DAIMYO_MCP_SERVERS`, only the declared built-in tools
-are enabled, and session turns resume the CLI's own session. The runner
-enforces what a CLI does not: `maxTurns` (Codex, omp), failing after 10
+are enabled. Session turns lazily start and reuse one bidirectional process
+per session: Claude stream-json input, omp RPC, and Codex app-server JSON-RPC.
+Turns end at protocol completion, not process exit. Cancellation interrupts
+the active turn without killing a responsive process; an unacknowledged
+interrupt after 5 seconds, crash, or turn deadline discards it. Forced teardown
+sends SIGTERM, waits for exit, and uses SIGKILL only after 10 seconds; replacement
+waits for the old process to close before resuming. The next turn resumes the
+native Claude session id, omp transcript file, or Codex thread id
+saved in the existing workspace `sessions.json`. Claude's launch-only output
+schema or a changed permission hook rotates the process with native resume.
+The runner enforces what a CLI does not: `maxTurns` (Codex, omp), failing after 10
 failed model calls in a row, failing with `budget` when LiteLLM reports the
 budget spent, and ending a structured operation with the answer Claude
 Code's schema check rejected (the engine then fails it with `schema`). CLI
