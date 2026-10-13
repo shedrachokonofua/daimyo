@@ -160,7 +160,8 @@ describe.skipIf(claude === null)("claude-code harness with the real CLI", () => 
   test("answers a prompt through the model grant, running its tools", async () => {
     const outcome = await ask(researcher(), "ask", "Run the greeting command and tell me what it printed.");
     expect(outcome.state).toBe("completed");
-    expect(outcome.types).toEqual(["text", "tool_call", "tool_result", "text"]);
+    expect(outcome.types.filter((type) => type !== "text_delta")).toEqual(["text", "tool_call", "tool_result", "text"]);
+    expect(outcome.types).toContain("text_delta");
     expect(outcome.terminal).toEqual({ result: { text: `${FINAL_TEXT} hello-from-the-harness` } });
     const messages = fake.requests.filter((request) => request.path.startsWith("/v1/messages"));
     expect(messages.length).toBeGreaterThanOrEqual(2);

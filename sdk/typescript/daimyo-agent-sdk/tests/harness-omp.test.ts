@@ -55,7 +55,8 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
     const outcome = await runTask(agent, "ask", { prompt: "Run two steps" });
     expect(outcome.state).toBe("completed");
     expect(outcome.terminal).toEqual({ result: { text: "done" } });
-    expect(outcome.events.map((event) => event["type"])).toEqual(["tool_call", "tool_result", "tool_call", "tool_result", "text"]);
+    expect(outcome.events.filter((event) => event["type"] !== "text_delta").map((event) => event["type"])).toEqual(["tool_call", "tool_result", "tool_call", "tool_result", "text"]);
+    expect(outcome.events.some((event) => event["type"] === "text_delta")).toBe(true);
   }, 60_000);
 
   test("an omp that keeps calling tools is stopped past maxTurns", async () => {

@@ -50,6 +50,7 @@ import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type Harness
 import { createDriver, newObservation, type HarnessDriver, type Observation } from "./drivers.ts";
 import { parseStructured, renderPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
+import { TextDeltaBatcher } from "./text-deltas.ts";
 
 /** Seconds between SIGTERM and SIGKILL when a task is canceled (§13.5 allows 60). */
 const KILL_GRACE_MS = 10_000;
@@ -469,27 +470,33 @@ async function runCli(
   void ctx.waitCancelled().then(() => terminate(child));
 
   let text = "";
-  for await (const output of driver.adapt(lines)) {
-    if (output.frame === "event") {
-      const ev = output.event;
-      const evType = ev["type"];
-      if (evType === "tool_call") {
-        const id = typeof ev["id"] === "string" ? ev["id"] : "";
-        const name = typeof ev["name"] === "string" ? ev["name"] : "tool";
-        const args = ev["args"] ?? {};
-        openCalls.set(id, { name, args });
-      } else if (evType === "tool_result") {
-        const id = typeof ev["id"] === "string" ? ev["id"] : "";
-        openCalls.delete(id);
+  const deltas = new TextDeltaBatcher((event) => ctx.emit(event));
+  let exit: Awaited<typeof exited>;
+  try {
+    for await (const output of driver.adapt(lines)) {
+      if (output.frame === "event") {
+        const ev = output.event;
+        const evType = ev["type"];
+        if (evType === "tool_call") {
+          const id = typeof ev["id"] === "string" ? ev["id"] : "";
+          const name = typeof ev["name"] === "string" ? ev["name"] : "tool";
+          const args = ev["args"] ?? {};
+          openCalls.set(id, { name, args });
+        } else if (evType === "tool_result") {
+          const id = typeof ev["id"] === "string" ? ev["id"] : "";
+          openCalls.delete(id);
+        }
+        await deltas.push(ev);
+      } else {
+        text = typeof output.result === "string" ? output.result : JSON.stringify(output.result);
       }
-      await ctx.emit(output.event);
-    } else {
-      text = typeof output.result === "string" ? output.result : JSON.stringify(output.result);
     }
+    exit = await exited;
+  } finally {
+    clearTimeout(answeredTimer);
+    unwatch();
+    await deltas.finish();
   }
-  const exit = await exited;
-  clearTimeout(answeredTimer);
-  unwatch();
 
   if (ctx.cancelled) {
     if (session !== undefined) {

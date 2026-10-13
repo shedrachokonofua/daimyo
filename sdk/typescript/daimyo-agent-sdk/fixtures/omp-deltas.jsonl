@@ -1,0 +1,21 @@
+{"type":"message_start","message":{"role":"assistant","responseId":"omp-msg-1","content":[]}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Think 😀"}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":" now"}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"Hi 😀"}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"!"}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_delta","contentIndex":2,"delta":"{\"x\":\"😀"}}
+{"type":"message_update","assistantMessageEvent":{"type":"toolcall_delta","contentIndex":2,"delta":"\"}"}}
+{"type":"message_end","message":{"role":"assistant","responseId":"omp-msg-1","content":[{"type":"thinking","thinking":"Think 😀 now"},{"type":"text","text":"Hi 😀!"},{"type":"toolCall","id":"tool-1","name":"echo","arguments":{"x":"😀"}}]}}
+{"type":"tool_execution_start","toolCallId":"tool-1","toolName":"echo","args":{"x":"😀"}}
+{"type":"tool_execution_update","toolCallId":"tool-1","partialResult":{"content":[{"type":"text","text":"Out 😀"},{"type":"text","text":"Second"}]}}
+{"type":"tool_execution_update","toolCallId":"tool-1","partialResult":{"content":[{"type":"text","text":"Out 😀"},{"type":"text","text":"Second"}]}}
+{"type":"tool_execution_update","toolCallId":"tool-1","partialResult":{"content":[{"type":"text","text":"Out 😀!"},{"type":"text","text":"Second 😀"}]}}
+{"type":"tool_execution_update","toolCallId":"tool-1","partialResult":{"content":[{"type":"text","text":"Out 😀!"},{"type":"text","text":"Replacement 😀"}]}}
+{"type":"tool_execution_update","toolCallId":"tool-1","partialResult":{"content":[{"type":"text","text":"Out 😀!"},{"type":"text","text":"Replacement 😀!"}]}}
+{"type":"tool_execution_end","toolCallId":"tool-1","result":{"content":[{"type":"text","text":"Out 😀!"},{"type":"text","text":"Second 😀"}]},"isError":false}
+{"type":"message_end","message":{"role":"toolResult","toolCallId":"tool-1","content":[{"type":"text","text":"Out 😀!"}],"isError":false}}
+{"type":"message_start","message":{"role":"assistant","content":[]}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Next 😀"}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"!"}}
+{"type":"message_end","message":{"role":"assistant","responseId":"late-id","content":[{"type":"text","text":"Next 😀!"}]}}
+{"type":"agent_settled"}

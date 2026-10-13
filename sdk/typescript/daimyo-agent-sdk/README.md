@@ -41,6 +41,20 @@ iterable of JSON lines from those CLIs (`pi --mode json` / omp RPC
 session events, `codex exec --json` thread/item events, Claude Code
 `--output-format stream-json`) and yield §13.4 events plus a final result.
 
+OMP and Claude Code adapters also yield ephemeral `text_delta` events:
+`{type: "text_delta", msg, block, kind, offset, text}`. `kind` is `text`,
+`reasoning`, `tool_args`, or `tool_output`; `offset` counts Unicode scalar
+values already emitted in that message block. Final text/reasoning events
+carry matching `msg` and `block`. `TextDelta(...)` is available to custom
+handlers too. Deltas reach current A2A subscribers only: they never enter
+task history, stream replay, or the journal. Final events remain authoritative.
+The harness sends each block's first delta immediately, then batches further
+chunks for at most 50 ms or 1024 UTF-8 bytes, flushing before its final event
+and at turn end. Claude Code runs with `--include-partial-messages`.
+Codex 0.125.0 `exec --json` exposes completed text/reasoning/command-output
+items, not their deltas. Its live delta protocol requires the long-lived
+app-server mode; this runner deliberately keeps Codex final-events-only.
+
 `src/harness/` is the runner of the built-in harness images for
 declarative agents (spec §6.3, `harness/<kind>/Dockerfile`):
 `createHarnessAgent({ config: parseHarnessConfig(loadConfig()) })` serves

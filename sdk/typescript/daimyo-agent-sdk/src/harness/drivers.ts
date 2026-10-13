@@ -266,6 +266,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
         "--output-format",
         "stream-json",
         "--verbose",
+        "--include-partial-messages",
         "--model",
         ctx.config.model,
         // `dontAsk` refuses anything not pre-approved without asking, which
@@ -406,6 +407,14 @@ const CODEX_TOOL_ITEMS: Record<string, true> = { command_execution: true, file_c
  * passes the output schema as the response format, and the prompt spells
  * it out too for providers that drop the format. Sessions resume with
  * `codex exec resume <thread_id>`.
+ *
+ * `--json` is final-only: the pinned Codex 0.125.0 exec vocabulary is eight
+ * `ThreadEvent`s (thread/turn/item lifecycle plus `error`) with no delta
+ * variant, and its processor drops the app-server's delta notifications
+ * (`item/agentMessage/delta`, `item/commandExecution/outputDelta`). A
+ * 0.125.0 probe with a Responses endpoint streaming `output_text` deltas
+ * still emits each message once, complete, in `item.completed`. Live
+ * streaming would need the long-lived app-server protocol (later task).
  */
 function codexDriver(ctx: DriverContext): HarnessDriver {
   const home = join(ctx.stateDir, "codex");

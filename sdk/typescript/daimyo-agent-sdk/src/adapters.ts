@@ -24,6 +24,50 @@ function stringField(obj: JsonRecord, key: string): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+type DeltaKind = "text" | "reasoning" | "tool_args" | "tool_output";
+
+function codepoints(text: string): number {
+  let count = 0;
+  for (const _ of text) count++;
+  return count;
+}
+
+function blockIndex(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffffff ? value : undefined;
+}
+
+function deltaEmitter(): (msg: string, block: number, kind: DeltaKind, text: string) => JsonRecord | undefined {
+  const offsets = new Map<string, number>();
+  return (msg, block, kind, text) => {
+    if (!text) return undefined;
+    const key = JSON.stringify([msg, block, kind]);
+    const offset = offsets.get(key) ?? 0;
+    offsets.set(key, offset + codepoints(text));
+    return { type: "text_delta", msg, block, kind, offset, text };
+  };
+}
+
+function snapshotTail(previous: string, text: string): string {
+  if (text.startsWith(previous)) return text.slice(previous.length);
+  if (!text) return "";
+  // KMP finds the longest scalar-aligned suffix/prefix overlap in linear time.
+  const pattern = Array.from(text);
+  const fallback = new Array<number>(pattern.length).fill(0);
+  for (let index = 1, matched = 0; index < pattern.length; index++) {
+    while (matched > 0 && pattern[index] !== pattern[matched]) matched = fallback[matched - 1]!;
+    if (pattern[index] === pattern[matched]) matched++;
+    fallback[index] = matched;
+  }
+  let matched = 0;
+  for (const scalar of previous) {
+    while (matched > 0 && (matched === pattern.length || scalar !== pattern[matched])) matched = fallback[matched - 1]!;
+    if (scalar === pattern[matched]) matched++;
+  }
+  let units = 0;
+  for (let index = 0; index < matched; index++) units += pattern[index]!.length;
+  return text.slice(units);
+}
+
 function summarizeToolResult(content: unknown, isError: boolean): string {
   if (typeof content === "string") return content.slice(0, 200);
   if (Array.isArray(content)) {
@@ -79,25 +123,64 @@ export function codexError(line: JsonRecord): string | undefined {
  *
  * Both CLIs share the `AgentSessionEvent` vocabulary (`agent_start`,
  * `turn_start`, `message_start`/`message_update`/`message_end`, `turn_end`,
- * `tool_execution_*`, `agent_end`, `agent_settled`). Only authoritative
- * records are mapped — `message_end` carries the full message, so deltas in
- * `message_update` are skipped — and the task ends at `agent_settled` with
- * the last assistant text as the result. A tool call appears both in the
- * assistant message and as `tool_execution_start`, and its result both as
- * `tool_execution_end` and as a `toolResult` message: each is emitted once,
- * by id. A failed model call (the CLI retries it) is reported once per
- * distinct upstream error as `reasoning`.
+ * `tool_execution_*`, `agent_end`, `agent_settled`). Final message
+ * records remain authoritative; message_update deltas provide live text,
+ * reasoning and tool arguments, while tool_execution_update snapshots
+ * provide growing tool output. Finals retain the same message/block identity.
+ * A tool call and result may each appear twice and are emitted once by id.
+ * The task ends at agent_settled with the last assistant text as its result.
+ * Retried model errors are reported once per distinct upstream error.
  */
 export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput> {
   let lastAssistantText: string | null = null;
   const calls = new Set<string>();
   const results = new Set<string>();
   const fresh = distinctErrors();
+  const delta = deltaEmitter();
+  let assistantId: string | undefined;
+  const toolOutput = new Map<string, string>();
   for await (const line of lines) {
     const event = record(line);
     if (!event) continue;
     const type = stringField(event, "type");
-    if (type === "message_end") {
+    if (type === "message_start") {
+      const message = record(event["message"]);
+      if (message && message["role"] === "assistant") {
+        assistantId = stringField(message, "id") ?? stringField(message, "responseId") ?? crypto.randomUUID();
+      }
+    } else if (type === "message_update") {
+      const update = record(event["assistantMessageEvent"]);
+      if (!update) continue;
+      const kind = update["type"] === "text_delta" ? "text"
+        : update["type"] === "thinking_delta" ? "reasoning"
+        : update["type"] === "toolcall_delta" ? "tool_args" : undefined;
+      const block = blockIndex(update["contentIndex"]);
+      const text = stringField(update, "delta");
+      if (kind && block !== undefined && text !== undefined) {
+        assistantId ??= crypto.randomUUID();
+        const emitted = delta(assistantId, block, kind, text);
+        if (emitted) yield { frame: "event", event: emitted };
+      }
+    } else if (type === "tool_execution_update") {
+      const msg = stringField(event, "toolCallId");
+      if (!msg) continue;
+      const content = resultContent(event["partialResult"]);
+      const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
+      if (!Array.isArray(blocks)) continue;
+      for (const [block, value] of blocks.entries()) {
+        const item = record(value);
+        const text = item && item["type"] === "text" ? stringField(item, "text") : undefined;
+        if (text === undefined) continue;
+        const key = JSON.stringify([msg, block]);
+        const previous = toolOutput.get(key) ?? "";
+        // Snapshots grow or slide over capped output; send only the new tail.
+        if (text !== previous) {
+          toolOutput.set(key, text);
+          const emitted = delta(msg, block, "tool_output", snapshotTail(previous, text));
+          if (emitted) yield { frame: "event", event: emitted };
+        }
+      }
+    } else if (type === "message_end") {
       const message = record(event["message"]);
       if (!message) continue;
       if (stringField(message, "role") === "assistant") {
@@ -105,7 +188,8 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
         if (failure !== undefined && fresh(failure)) {
           yield { frame: "event", event: { type: "reasoning", text: `omp error: ${failure}` } };
         }
-        for (const emitted of messageToEvents(message)) {
+        const msg = assistantId ?? stringField(message, "id") ?? stringField(message, "responseId") ?? crypto.randomUUID();
+        for (const emitted of messageToEvents(message, msg)) {
           if (emitted["type"] === "text" && typeof emitted["text"] === "string") {
             lastAssistantText = emitted["text"] as string;
           }
@@ -115,6 +199,7 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
           }
           yield { frame: "event", event: emitted };
         }
+        assistantId = undefined;
       } else if (stringField(message, "role") === "toolResult") {
         const callId = stringField(message, "toolCallId") ?? "unknown";
         if (results.has(callId)) continue;
@@ -146,29 +231,28 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
     } else if (type === "agent_settled") {
       break;
     }
-    // Deliberately ignored: session header, agent_start/turn_start/turn_end,
-    // message_start, message_update deltas (message_end is authoritative),
-    // tool_execution_update partials, queue/compaction/retry bookkeeping.
+    // Deliberately ignored: session header, agent/turn lifecycle,
+    // queue/compaction/retry bookkeeping and non-delta message updates.
   }
   yield { frame: "result", result: lastAssistantText ?? "" };
 }
 
-function messageToEvents(message: Record<string, unknown>): Array<Record<string, unknown>> {
+function messageToEvents(message: Record<string, unknown>, msg: string): Array<Record<string, unknown>> {
   const events: Array<Record<string, unknown>> = [];
   const content = message["content"];
   if (typeof content === "string") {
-    if (content) events.push({ type: "text", text: content });
+    if (content) events.push({ type: "text", text: content, msg, block: 0 });
     return events;
   }
   if (!Array.isArray(content)) return events;
-  for (const block of content) {
-    const b = record(block);
+  for (const [block, value] of content.entries()) {
+    const b = record(value);
     if (!b) continue;
     const kind = stringField(b, "type");
     if (kind === "text" && typeof b["text"] === "string") {
-      events.push({ type: "text", text: b["text"] as string });
+      events.push({ type: "text", text: b["text"] as string, msg, block });
     } else if (kind === "thinking" && typeof b["thinking"] === "string" && b["thinking"]) {
-      events.push({ type: "reasoning", text: b["thinking"] as string });
+      events.push({ type: "reasoning", text: b["thinking"] as string, msg, block });
     } else if (kind === "toolCall") {
       events.push({
         type: "tool_call",
@@ -288,7 +372,7 @@ function codexFileKind(kind: string | undefined): "create" | "modify" | "delete"
 
 /**
  * Claude Code `claude -p --output-format stream-json --verbose` events:
- * `system`, `assistant`, `user`, `stream_event` (deltas, skipped),
+ * `system`, `assistant`, `user`, `stream_event` (live deltas),
  * `result` (terminal).
  *
  * Assistant `tool_use` blocks map to `tool_call`; the matching user-side
@@ -296,10 +380,15 @@ function codexFileKind(kind: string | undefined): "create" | "modify" | "delete"
  * (subtype `success`) carries the task's result text. Empty thinking blocks
  * are dropped, and a failed model call Claude Code retries (`api_retry`) is
  * reported once per distinct error as `reasoning`.
+ * Stream message IDs and content block indices are retained on authoritative
+ * text/reasoning finals, including Claude's one-block assistant records.
  */
 export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput> {
   let finalResult: unknown = "";
   const fresh = distinctErrors();
+  const delta = deltaEmitter();
+  let assistantId: string | undefined;
+  const streamedBlocks = new Map<string, Map<number, { kind: string; finalized: boolean }>>();
   for await (const line of lines) {
     const event = record(line);
     if (!event) continue;
@@ -307,19 +396,68 @@ export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): Asyn
     const failure = claudeModelError(event);
     if (failure !== undefined) {
       if (fresh(failure)) yield { frame: "event", event: { type: "reasoning", text: `claude error: ${failure}` } };
+    } else if (type === "stream_event") {
+      const stream = record(event["event"]);
+      if (!stream) continue;
+      if (stream["type"] === "message_start") {
+        const message = record(stream["message"]);
+        assistantId = (message ? stringField(message, "id") : undefined) ?? crypto.randomUUID();
+        streamedBlocks.set(assistantId, new Map());
+      } else if (stream["type"] === "content_block_start" || stream["type"] === "content_block_delta") {
+        const block = blockIndex(stream["index"]);
+        if (block === undefined) continue;
+        assistantId ??= crypto.randomUUID();
+        let blocks = streamedBlocks.get(assistantId);
+        if (!blocks) {
+          blocks = new Map();
+          streamedBlocks.set(assistantId, blocks);
+        }
+        if (stream["type"] === "content_block_start") {
+          const content = record(stream["content_block"]);
+          const kind = content ? stringField(content, "type") : undefined;
+          if (kind) blocks.set(block, { kind, finalized: false });
+          continue;
+        }
+        const change = record(stream["delta"]);
+        if (!change) continue;
+        const kind = change["type"] === "text_delta" ? "text"
+          : change["type"] === "thinking_delta" ? "reasoning"
+          : change["type"] === "input_json_delta" ? "tool_args" : undefined;
+        const text = kind === "text" ? stringField(change, "text")
+          : kind === "reasoning" ? stringField(change, "thinking")
+          : kind === "tool_args" ? stringField(change, "partial_json") : undefined;
+        if (kind && text !== undefined) {
+          if (!blocks.has(block)) blocks.set(block, { kind: kind === "reasoning" ? "thinking" : kind === "tool_args" ? "tool_use" : "text", finalized: false });
+          const emitted = delta(assistantId, block, kind, text);
+          if (emitted) yield { frame: "event", event: emitted };
+        }
+      }
     } else if (type === "assistant") {
       const message = record(event["message"]);
       const blocks = message ? message["content"] : undefined;
       if (!Array.isArray(blocks)) continue;
-      for (const block of blocks) {
-        const b = record(block);
+      const msg = (message ? stringField(message, "id") : undefined) ?? assistantId ?? crypto.randomUUID();
+      const streamed = streamedBlocks.get(msg);
+      for (const [index, value] of blocks.entries()) {
+        const b = record(value);
         if (!b) continue;
         const kind = stringField(b, "type");
+        let block = index;
+        // Claude can emit one assistant record per completed streamed block.
+        if (streamed) {
+          for (const [candidate, state] of streamed) {
+            if (state.kind === kind && !state.finalized) {
+              block = candidate;
+              state.finalized = true;
+              break;
+            }
+          }
+        }
         if (kind === "text" && typeof b["text"] === "string") {
           const text = b["text"] as string;
-          if (text) yield { frame: "event", event: { type: "text", text } };
+          if (text) yield { frame: "event", event: { type: "text", text, msg, block } };
         } else if (kind === "thinking" && typeof b["thinking"] === "string" && b["thinking"]) {
-          yield { frame: "event", event: { type: "reasoning", text: b["thinking"] as string } };
+          yield { frame: "event", event: { type: "reasoning", text: b["thinking"] as string, msg, block } };
         } else if (kind === "tool_use") {
           const id = stringField(b, "id") ?? crypto.randomUUID();
           const name = stringField(b, "name") ?? "tool";
@@ -353,8 +491,7 @@ export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): Asyn
       break;
     }
     // Deliberately ignored: system/init and other system notices,
-    // stream_event deltas (assistant messages are authoritative),
-    // file-history snapshots.
+    // signature deltas, stream lifecycle notices and file-history snapshots.
   }
   yield { frame: "result", result: finalResult };
 }
