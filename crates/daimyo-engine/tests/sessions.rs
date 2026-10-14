@@ -7387,7 +7387,7 @@ async fn a_forks_first_message_delivers_its_files() {
         .expect("forked");
     let (engine, shutdown) = start(deps);
     until_turn(&harness, &forked.id, |turn| {
-        turn.turn == Some(3) && turn.state.is_terminal()
+        turn.turn == Some(2) && turn.state.is_terminal()
     })
     .await;
     shutdown.cancel();

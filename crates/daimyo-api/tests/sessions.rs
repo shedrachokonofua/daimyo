@@ -1986,6 +1986,34 @@ async fn rewind(
         .insert("idempotency-key", key.parse().unwrap());
     fixture.call(request).await
 }
+/// Runs the session engine until `task` reaches a terminal state, then stops
+/// it. A rewind refuses while a turn is queued or running (§11a.7).
+async fn finish_turn(fixture: &Fixture, task: &str) {
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let engine = daimyo_engine::session::SessionEngine::new(fixture.engine.clone());
+    let engine_shutdown = shutdown.clone();
+    let running = tokio::spawn(async move { engine.run(engine_shutdown).await });
+    let task_id: TaskId = task.parse().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn did not finish"
+        );
+        let mut conn = fixture.store.engine_conn().await.unwrap();
+        let row = daimyo_store::tasks::get(&mut conn, &task_id)
+            .await
+            .unwrap()
+            .expect("the turn exists");
+        conn.close().await.unwrap();
+        if row.state.is_terminal() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    shutdown.cancel();
+    running.await.expect("the session engine stops");
+}
 
 #[tokio::test]
 async fn rewinding_a_session_supersedes_and_replays_once() {
@@ -1993,6 +2021,7 @@ async fn rewinding_a_session_supersedes_and_replays_once() {
     let token = fixture.token("alice");
     let session = create_session(&fixture, &token, "rewind-create").await;
     let first = send_message(&fixture, &token, &session, "rewind-turn-1").await;
+    finish_turn(&fixture, &first).await;
     let response = rewind(
         &fixture,
         &token,
@@ -2041,6 +2070,8 @@ async fn listing_sessions_filters_by_forked_from() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     let session = create_session(&fixture, &token, "fork-create").await;
+    let turn = send_message(&fixture, &token, &session, "fork-turn").await;
+    finish_turn(&fixture, &turn).await;
     let mut fork = request(
         "POST",
         &format!("/v1/sessions/{session}:fork"),
@@ -2073,7 +2104,8 @@ async fn the_session_stream_delivers_a_rewind_with_a_monotone_cursor() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     let session = create_session(&fixture, &token, "sse-rewind-create").await;
-    let _ = send_message(&fixture, &token, &session, "sse-rewind-turn").await;
+    let turn = send_message(&fixture, &token, &session, "sse-rewind-turn").await;
+    finish_turn(&fixture, &turn).await;
     let response = rewind(
         &fixture,
         &token,
