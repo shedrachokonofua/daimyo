@@ -81,6 +81,13 @@ printf '%s\n' "$bare" | grep -Fqx "          image: $sidecar" \
 if printf '%s\n' "$bare" | grep -Fq 'harness-'; then
   fail "bare render pulls a harness image although none is configured"
 fi
+
+# The pause image's sleep is copied into the distroless sidecar, so it must be
+# a static build. The glibc tag (busybox:1.37) fails there with GLIBC_2.38 not
+# found; -musl and -uclibc are static.
+printf '%s\n' "$bare" | grep -Eq 'image: busybox:1\.37-(musl|uclibc)$' \
+  || fail "default pause image is not a static busybox (want tag -musl or -uclibc)"
+
 # A digest change shows up in the pod template, which is what rolls the DaemonSet.
 other="registry.example/daimyo-harness-omp@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 bumped="$(prepull --set-json "config.harness.images={\"omp\":\"$other\"}")"

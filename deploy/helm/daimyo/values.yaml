@@ -28,12 +28,15 @@ imagePullSecrets: []
 # secrets, not `imagePullSecrets` above) and rolls whenever a digest changes.
 prepull:
   enabled: true
-  # -- Image that supplies the static `/bin/sleep` the initContainers run
-  # inside the distroless sidecar and the harness images, and that the pause
-  # container sleeps in. Must contain `/bin/sleep` and run as non-root.
+  # -- Image that supplies `/bin/sleep`. The initContainers copy it into an
+  # emptyDir and run it inside the distroless sidecar and the harness images,
+  # and the pause container sleeps in this image. The binary must be STATIC:
+  # it is executed from images that do not ship its loader (`busybox:1.37`,
+  # the glibc build, fails in the sidecar with `GLIBC_2.38 not found`).
+  # `1.37-musl` is static; a `-uclibc` tag is too. It must also run as non-root.
   pause:
     repository: busybox
-    tag: "1.37"
+    tag: "1.37-musl"
     pullPolicy: IfNotPresent
   # -- Requests and limits for every pre-pull container. The initContainers
   # exit immediately; the pause container holds the pod.
