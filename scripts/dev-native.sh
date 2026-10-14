@@ -3,14 +3,39 @@
 # SeaweedFS S3 gateway as user processes from nixpkgs, on the same ports and
 # credentials as deploy/dev/compose.yaml.
 #
+# Cluster mode (DAIMYO_DEV_SERVICES=cluster) runs those services in the cluster
+# instead, from deploy/dev/k8s (kustomize) in namespace daimyo-dev. `up` applies
+# them and waits for the rollouts, `down` deletes them, and `env` prints the
+# same variable names pointed at the ClusterIP services. The workspace pod's
+# ServiceAccount (default, namespace coder) holds the Role that allows this;
+# kubectl uses its mounted token, so no kubeconfig is needed.
+#
+# Set the variable in the workspace shell profile (~/.profile and ~/.bashrc) so
+# `eval "$(scripts/dev-native.sh env)"` — including the flake dev-shell hook —
+# keeps working unchanged:
+#
+#   export DAIMYO_DEV_SERVICES=cluster
+#
+# S3 credentials are generated once into the daimyo-dev-s3 Secret and never
+# committed; `env` reads them back with kubectl. A worktree on an older
+# checkout can source this script directly:
+#
+#   eval "$(DAIMYO_DEV_SERVICES=cluster ~/src/daimyo-wt-devsvc/scripts/dev-native.sh env)"
+#
 #   scripts/dev-native.sh up | down | status | env
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE="${DAIMYO_DEV_STATE:-$HOME/.local/share/daimyo-dev}"
+NS=daimyo-dev
+PG_HOST="daimyo-dev-pg.${NS}.svc.cluster.local"
+NATS_HOST="daimyo-dev-nats.${NS}.svc.cluster.local"
+S3_HOST="daimyo-dev-s3.${NS}.svc.cluster.local"
 PKGS=(nixpkgs#postgresql_17 nixpkgs#nats-server nixpkgs#seaweedfs)
 
 in_nix() { nix shell "${PKGS[@]}" -c "$@"; }
+
+cluster_mode() { [ "${DAIMYO_DEV_SERVICES:-}" = "cluster" ]; }
 
 wait_for() { # name, command...
   local name="$1"; shift
@@ -19,7 +44,46 @@ wait_for() { # name, command...
   return 1
 }
 
+ensure_s3_secret() {
+  if kubectl get secret -n "$NS" daimyo-dev-s3 >/dev/null 2>&1; then
+    return 0
+  fi
+  local key secret
+  key="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+  secret="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+  kubectl create secret generic daimyo-dev-s3 -n "$NS" \
+    --from-literal=AWS_ACCESS_KEY_ID="$key" \
+    --from-literal=AWS_SECRET_ACCESS_KEY="$secret" \
+    --from-literal=AWS_DEFAULT_REGION=us-east-1 >/dev/null
+}
+
+cluster_up() {
+  ensure_s3_secret
+  { cat "$ROOT/deploy/dev/initdb.sql"; echo; cat "$ROOT/deploy/dev/k8s/createdb.sql"; } \
+    >"$ROOT/deploy/dev/k8s/.init.sql"
+  kubectl create configmap daimyo-dev-pg-init -n "$NS" \
+    --from-file=10-daimyo-roles.sql="$ROOT/deploy/dev/k8s/.init.sql" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  rm -f "$ROOT/deploy/dev/k8s/.init.sql"
+  kubectl apply -k "$ROOT/deploy/dev/k8s" -n "$NS"
+  kubectl rollout status statefulset/daimyo-dev-pg -n "$NS" --timeout=300s
+  kubectl rollout status statefulset/daimyo-dev-nats -n "$NS" --timeout=180s
+  kubectl rollout status statefulset/daimyo-dev-s3 -n "$NS" --timeout=180s
+  kubectl delete job -n "$NS" daimyo-dev-s3-init --ignore-not-found
+  kubectl apply -k "$ROOT/deploy/dev/k8s" -n "$NS"
+  kubectl wait -n "$NS" --for=condition=complete job/daimyo-dev-s3-init --timeout=180s
+  status
+}
+
+cluster_down() {
+  kubectl delete -k "$ROOT/deploy/dev/k8s" -n "$NS" --ignore-not-found
+  echo "deleted the dev services in namespace $NS (the daimyo-dev-s3 Secret is kept)"
+}
 up() {
+  if cluster_mode; then
+    cluster_up
+    return
+  fi
   mkdir -p "$STATE"/{pg,nats,s3,logs}
 
   if [ ! -f "$STATE/pg/PG_VERSION" ]; then
@@ -68,6 +132,10 @@ JSON
 }
 
 down() {
+  if cluster_mode; then
+    cluster_down
+    return
+  fi
   for svc in nats s3; do
     if [ -f "$STATE/$svc.pid" ]; then pkill -P "$(cat "$STATE/$svc.pid")" 2>/dev/null || true; kill "$(cat "$STATE/$svc.pid")" 2>/dev/null || true; rm -f "$STATE/$svc.pid"; fi
   done
@@ -76,12 +144,37 @@ down() {
 }
 
 status() {
+  if cluster_mode; then
+    printf 'mode     cluster\n'
+    kubectl get pods -n "$NS" -l 'app in (daimyo-dev-pg,daimyo-dev-nats,daimyo-dev-s3)' --no-headers 2>/dev/null ||
+      echo "no dev pods in $NS"
+    return
+  fi
   printf 'postgres %s\n' "$(in_nix pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1 && echo up || echo down)"
   printf 'nats     %s\n' "$(curl -fsS -o /dev/null http://127.0.0.1:8222/healthz 2>/dev/null && echo up || echo down)"
   printf 's3       %s\n' "$(curl -fsS -o /dev/null http://127.0.0.1:9000/status 2>/dev/null && echo up || echo down)"
 }
 
 env_vars() {
+  if cluster_mode; then
+    local key secret
+    key="$(kubectl get secret -n "$NS" daimyo-dev-s3 -o jsonpath='{.data.AWS_ACCESS_KEY_ID}' | base64 -d)"
+    secret="$(kubectl get secret -n "$NS" daimyo-dev-s3 -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d)"
+    if [ -z "$key" ] || [ -z "$secret" ]; then
+      echo "daimyo-dev-s3 Secret is missing; run scripts/dev-native.sh up first" >&2
+      return 1
+    fi
+    cat <<EOF
+export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@${PG_HOST}:5432/daimyo
+export DATABASE_URL=postgres://daimyo:daimyo@${PG_HOST}:5432/daimyo
+export DAIMYO_TEST_NATS_URL=nats://${NATS_HOST}:4222
+export DAIMYO_TEST_S3_URL=http://${S3_HOST}:9000
+export AWS_ACCESS_KEY_ID=${key}
+export AWS_SECRET_ACCESS_KEY=${secret}
+export AWS_DEFAULT_REGION=us-east-1
+EOF
+    return
+  fi
   cat <<'ENV'
 export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@127.0.0.1:5432/daimyo
 export DATABASE_URL=postgres://daimyo:daimyo@127.0.0.1:5432/daimyo

@@ -1,0 +1,95 @@
+# Single Postgres 17 for workspace tests. The role `daimyo` has CREATEDB
+# because every test creates its own database. Data is disposable.
+apiVersion: v1
+kind: Service
+metadata:
+  name: daimyo-dev-pg
+  labels:
+    app: daimyo-dev-pg
+spec:
+  type: ClusterIP
+  selector:
+    app: daimyo-dev-pg
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: daimyo-dev-pg
+  labels:
+    app: daimyo-dev-pg
+spec:
+  serviceName: daimyo-dev-pg
+  replicas: 1
+  selector:
+    matchLabels:
+      app: daimyo-dev-pg
+  template:
+    metadata:
+      labels:
+        app: daimyo-dev-pg
+    spec:
+      # The official image starts as root to run initdb, then drops to 999.
+      # The namespace enforces baseline (not restricted) for that reason.
+      securityContext:
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:17
+          args:
+            - -c
+            - max_connections=400
+            - -c
+            - dynamic_shared_memory_type=mmap
+            - -c
+            - max_parallel_workers_per_gather=0
+          env:
+            - name: POSTGRES_USER
+              value: daimyo
+            - name: POSTGRES_PASSWORD
+              value: daimyo
+            - name: POSTGRES_DB
+              value: daimyo
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "daimyo", "-d", "daimyo"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          # No container securityContext: the official entrypoint must start
+          # as root (CHOWN, SETUID, SETGID) to initdb and then drop to 999.
+          # Baseline policy allows that; restricted would not.
+      volumes:
+        - name: init
+          configMap:
+            name: daimyo-dev-pg-init
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: ceph-rbd
+        resources:
+          requests:
+            storage: 10Gi
