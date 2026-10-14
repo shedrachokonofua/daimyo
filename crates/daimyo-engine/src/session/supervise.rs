@@ -403,6 +403,10 @@ struct Guard {
     revoke_superseded_at: Option<Instant>,
     /// No renewal is tried before this, after one failed.
     renew_after: Option<Instant>,
+    /// The idle loop asks the backend whether the pod is still there no more
+    /// often than the lease heartbeat (§11a.2). A turn in flight does not
+    /// use this: it already confirms a vanished pod on its own path.
+    pod_watch_after: Option<Instant>,
     /// Policies are polled on the lease heartbeat, also while a turn streams.
     policy_refresh_after: Option<Instant>,
     /// The `files` of the turn whose inputs the live pod fetched, so a later
@@ -457,6 +461,7 @@ impl Guard {
             grants_set: None,
             revoke_superseded_at: None,
             renew_after: None,
+            pod_watch_after: None,
             policy_refresh_after: None,
             inputs_loaded: None,
             adopt: Vec::new(),
@@ -544,12 +549,43 @@ impl Guard {
                         };
                         url = relaunched;
                     }
-                    self.drive_turn(&url, turn, delivery, shutdown).await?;
-                    // The cold-resume span's first turn is over (§15.4): if
-                    // no agent event ended it — a canceled turn, a lost pod —
-                    // the resume records nothing, and a later turn of the hot
-                    // session never does.
-                    self.cold_resume = None;
+                    match self
+                        .drive_turn(&url, turn.clone(), delivery, shutdown)
+                        .await
+                    {
+                        Ok(()) => {
+                            // The cold-resume span's first turn is over (§15.4): if
+                            // no agent event ended it — a canceled turn, a lost pod —
+                            // the resume records nothing, and a later turn of the hot
+                            // session never does. A delivery that found the pod gone
+                            // leaves the stamp: the relaunched turn is still that resume.
+                            self.cold_resume = None;
+                        }
+                        // The cached URL did not answer. A locate that finds
+                        // the pod gone is the vanished-pod path, not a
+                        // supervision failure. The turn just driven never
+                        // reached an agent, so it is queued again before the
+                        // cold decision and delivered on the relaunch
+                        // (§11a.2, §8.5).
+                        Err(err) if self.delivery_pod_gone(&err).await? => {
+                            warn!(
+                                session = %self.row.id,
+                                error = %err,
+                                "the session pod did not answer; locating it again"
+                            );
+                            self.requeue_undelivered(std::slice::from_ref(&turn))
+                                .await?;
+                            self.note_pod_gone().await?;
+                            if self.go_cold_unless_queued(None).await? {
+                                return Ok(());
+                            }
+                            let Some(relaunched) = self.ensure_pod().await? else {
+                                return Ok(());
+                            };
+                            url = relaunched;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 None if self.evict_requested() => match self.go_cold().await? {
                     IdleExit::Cold => return Ok(()),
@@ -559,6 +595,17 @@ impl Guard {
                     IdleExit::Cold => return Ok(()),
                     IdleExit::Pod => {}
                 },
+                None if self.pod_vanished().await? => {
+                    // The pod is already gone: the same lost-pod path a turn
+                    // takes (D-K2-4), not a snapshot of a pod that is not there.
+                    // A turn queued since the check keeps the session hot and
+                    // relaunches; otherwise the session goes cold and the next
+                    // message cold-resumes from the journal.
+                    self.note_pod_gone().await?;
+                    if self.go_cold_unless_queued(None).await? {
+                        return Ok(());
+                    }
+                }
                 None => tokio::time::sleep(self.deps.cfg.poll_interval).await,
             }
         }
@@ -2131,11 +2178,20 @@ impl Guard {
     }
 
     /// Ends the turns a vanished pod left in flight and clears the handle (X3).
-    /// `true` when no turn is queued behind them: the session has nothing to
+    ///
+    /// Only a turn the dead pod accepted (`a2a_task_id` set, so the agent
+    /// opened its stream) is ended `lost`. A turn still `admitted` or
+    /// `starting`, or otherwise unacknowledged, never reached an agent: it
+    /// goes back to `pending` and is delivered on the relaunched pod. `true`
+    /// when nothing is queued behind the loss: the session has nothing to
     /// relaunch a pod for (D-K2-4).
     async fn lose_inflight(&mut self) -> Result<bool, String> {
         let turns = self.in_flight_turns().await?;
-        self.lose_turns(&turns, None).await?;
+        let (accepted, undelivered): (Vec<_>, Vec<_>) = turns
+            .into_iter()
+            .partition(|turn| turn.a2a_task_id.is_some());
+        self.lose_turns(&accepted, None).await?;
+        self.requeue_undelivered(&undelivered).await?;
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -2153,6 +2209,118 @@ impl Guard {
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.pod_handle = None;
         Ok(!queued)
+    }
+
+    /// Puts turns the vanished pod never accepted back in the queue (§8.5).
+    ///
+    /// The delivery context saved before the send is cleared with the agent
+    /// task id, so the relaunch delivers the turn again rather than treating
+    /// the unacknowledged attempt as the pod's. This is not a §8.1 edge —
+    /// `starting` has none back to `pending` — so the row is updated in
+    /// place, and only while it is still the unacknowledged state just read.
+    async fn requeue_undelivered(&self, turns: &[tasks::TaskRow]) -> Result<(), String> {
+        if turns.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        for turn in turns {
+            sqlx::query(
+                "UPDATE tasks SET state = 'pending', a2a_task_id = NULL, \
+                 backend_handle = NULL, updated_at = now() \
+                 WHERE id = $1 AND state = $2 AND a2a_task_id IS NULL",
+            )
+            .bind(&turn.id)
+            .bind(turn.state.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Whether `error` from delivering a turn is the session pod being gone.
+    ///
+    /// A connection failure to the cached URL is not proof by itself (§8.5).
+    /// It is when `locate` then answers none. A locate error leaves the
+    /// delivery failure as a supervision error, retried by the next holder.
+    async fn delivery_pod_gone(&self, error: &str) -> Result<bool, String> {
+        if !delivery_unreachable(error) {
+            return Ok(false);
+        }
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return Ok(false);
+        };
+        match self.deps.backend.locate(&handle).await {
+            Ok(None) => Ok(true),
+            Ok(Some(_)) => Ok(false),
+            Err(err) => {
+                warn!(
+                    session = %self.row.id,
+                    error = %err,
+                    "locating the session pod after a delivery failure failed"
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// Whether an idle hot session's pod has vanished (§11a.2).
+    ///
+    /// Asked at most once per lease heartbeat, and only when no turn is in
+    /// flight: a running turn confirms a lost pod on its own path. `Ok(None)`
+    /// is a loss. A locate error is not: it is logged and the session stays
+    /// hot until the next heartbeat. `false` also when the check is not due
+    /// yet, so the idle loop keeps sleeping on the poll interval.
+    async fn pod_vanished(&mut self) -> Result<bool, String> {
+        if self.pod_watch_after.is_some_and(|at| Instant::now() < at) {
+            return Ok(false);
+        }
+        self.pod_watch_after = Some(Instant::now() + self.deps.cfg.lease_renew);
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return Ok(false);
+        };
+        match self.deps.backend.locate(&handle).await {
+            Ok(Some(_)) => Ok(false),
+            Ok(None) => Ok(true),
+            Err(err) => {
+                warn!(
+                    session = %self.row.id,
+                    error = %err,
+                    "checking whether the idle session pod still exists failed"
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// Records that the idle watch confirmed the pod gone, the same way a
+    /// turn's launch does: durable resume when a running turn is eligible,
+    /// otherwise end in-flight turns `lost` and clear the handle. The caller
+    /// then goes cold unless a turn is queued (§11a.2, D-K2-4).
+    async fn note_pod_gone(&mut self) -> Result<(), String> {
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return Ok(());
+        };
+        let resuming = self.prepare_resume().await?;
+        if !resuming {
+            self.lose_inflight().await?;
+        }
+        // Leftover pod objects go before a relaunch reuses the names. The
+        // grants of a session that goes cold are revoked by that path.
+        if let Err(err) = self.deps.backend.finish(&handle).await {
+            warn!(
+                session = %self.row.id,
+                error = %err,
+                "cleaning up the gone idle session pod failed"
+            );
+        }
+        Ok(())
     }
 
     /// Clears the durable cleanup intent only after pod finish and grant
@@ -3339,6 +3507,27 @@ async fn load_compiled(
 
 fn chrono_duration(duration: Duration) -> chrono::Duration {
     chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX)
+}
+
+/// Whether delivering a turn failed before the agent could answer, so the
+/// cached pod URL is worth locating again (§8.5). A protocol or agent error
+/// is not: the pod answered.
+fn delivery_unreachable(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "error sending request",
+        "connection refused",
+        "connection reset",
+        "connect error",
+        "tcp connect",
+        "dns error",
+        "timed out",
+        "operation timed out",
+        "network is unreachable",
+        "no route to host",
+        "broken pipe",
+    ];
+    MARKERS.iter().any(|marker| error.contains(marker))
 }
 
 #[cfg(test)]
