@@ -14,7 +14,7 @@ ALTER TABLE tasks ADD COLUMN superseded_by text;
 COMMENT ON COLUMN tasks.turn IS
     'The stored turn number, handed out once from sessions.next_turn and never reused (§11a.7); null for a task that is not a session turn';
 COMMENT ON COLUMN tasks.parent_turn IS
-    'The active turn this one follows; null for a session's first turn and for a task that is not a session turn';
+    'The active turn this one follows; null for the first turn of a session and for a task that is not a session turn';
 COMMENT ON COLUMN tasks.superseded_at IS
     'When a rewind dropped this turn; null while the turn is on the active chain (§11a.7)';
 COMMENT ON COLUMN tasks.superseded_by IS
