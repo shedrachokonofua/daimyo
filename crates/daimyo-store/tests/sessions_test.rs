@@ -90,6 +90,8 @@ fn new_turn(id: &str, session: &str, state: TaskState) -> NewTask {
         endpoint: None,
         config_version: 0,
         fingerprint: None,
+        turn: None,
+        parent_turn: None,
     }
 }
 
@@ -128,6 +130,7 @@ async fn session_crud_round_trips() {
             org: Some(&org),
             agent: None,
             state: None,
+            forked_from: None,
             cursor: None,
             limit: 10,
         },
@@ -502,6 +505,7 @@ async fn rls_denies_cross_org_access_to_session_tables() {
                 org: None,
                 agent: None,
                 state: None,
+                forked_from: None,
                 cursor: None,
                 limit: 10,
             }

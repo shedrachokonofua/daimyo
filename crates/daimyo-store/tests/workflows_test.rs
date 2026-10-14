@@ -513,6 +513,8 @@ async fn step_tasks_report_the_revision_each_task_pinned() {
                 endpoint: None,
                 config_version: 0,
                 fingerprint: None,
+        turn: None,
+        parent_turn: None,
             },
         )
         .await

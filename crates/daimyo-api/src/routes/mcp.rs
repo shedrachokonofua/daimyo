@@ -1931,6 +1931,7 @@ struct SessionsListArgs {
     agent: Option<AgentName>,
     #[cfg_attr(test, schemars(with = "Option<String>"))]
     state: Option<daimyo_types::session::SessionState>,
+    forked_from: Option<daimyo_types::ids::SessionId>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
@@ -1948,6 +1949,7 @@ async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value
                 org: args.org,
                 agent: args.agent,
                 state: args.state,
+                forked_from: args.forked_from,
                 limit: args.limit.unwrap_or(50).clamp(1, 200),
                 cursor,
             },

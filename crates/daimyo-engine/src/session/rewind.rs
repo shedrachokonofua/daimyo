@@ -1,0 +1,344 @@
+//! `POST /v1/sessions/{id}:rewind` — drop a session's turns after a point
+//! and restart it there (§11a.7).
+//!
+//! A rewind supersedes every active turn after `toTurn`, appends one
+//! `daimyo.session.v1` event naming them, and optionally queues the next
+//! turn. The event log stays append-only: nothing is deleted or renumbered.
+//! `restore: both` cuts the journal manifest at `toTurn`, the same filter a
+//! fork uses, and the supervisor relaunches the pod from it.
+
+use std::sync::Arc;
+
+use daimyo_archive::journal::{self, MANIFEST_KEY, Manifest};
+use daimyo_authz::Action;
+use daimyo_store::audit::Decision;
+use daimyo_store::{audit, idempotency, sessions, tasks};
+use daimyo_types::events::{CloudEvent, SESSION_V1, session_resource, session_subject, source};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, SessionId, TaskId};
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::session::SessionState;
+use daimyo_types::principal::Principal;
+use serde_json::{Value, json};
+
+use super::{
+    SessionView, Sessions, TurnView, authorize_session, closed, load_row, load_view, not_found,
+    row_unreadable, unavailable,
+};
+use crate::deps::EngineDeps;
+
+/// How much of the session a rewind restores (§11a.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restore {
+    /// The workspace returns to its journal state at `toTurn`, and the
+    /// transcript is cut there.
+    Both,
+    /// Only the transcript is cut; the workspace stays as it is.
+    Conversation,
+}
+
+impl Restore {
+    /// The wire value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Conversation => "conversation",
+        }
+    }
+
+    /// Parses the body's `restore`, defaulting to [`Restore::Both`].
+    pub fn parse(value: Option<&str>) -> Result<Self, Problem> {
+        match value {
+            None | Some("both") => Ok(Self::Both),
+            Some("conversation") => Ok(Self::Conversation),
+            Some(other) => Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "restore {other:?} is neither \"both\" nor \"conversation\""
+            ))),
+        }
+    }
+}
+
+/// The body of `POST /v1/sessions/{id}:rewind` (§11a.7).
+pub struct RewindSession {
+    /// The turn that becomes the session's last active turn; `0` is the
+    /// point before the first turn.
+    pub to_turn: u32,
+    /// What the rewind restores.
+    pub restore: Restore,
+    /// Queued atomically as the next turn when present: the same input a
+    /// `POST /v1/sessions/{id}/messages` would carry.
+    pub message: Option<RewindMessage>,
+    /// Caller-supplied key making the rewind at-most-once.
+    pub idempotency_key: String,
+}
+
+/// A turn queued by a rewind or a fork (§11a.7). It carries the same input
+/// and files a session message does.
+pub struct RewindMessage {
+    /// The turn's input.
+    pub input: Value,
+    /// Objects copied into `/workspace/inputs` before the turn runs.
+    pub files: Vec<daimyo_types::files::FileInput>,
+}
+
+/// What [`Sessions::rewind`] did.
+pub struct Rewind {
+    /// The session after the rewind.
+    pub session: SessionView,
+    /// The turn the rewind queued, when its body carried a message.
+    pub turn: Option<TurnView>,
+}
+
+/// The `conflict` a `both` rewind below the latest turn gets from a journal
+/// without turn tags, the same detail a fork gives (§8.7, §11a.7).
+const NO_TURN_BOUNDARIES: &str =
+    "the session's journal has no turn boundaries; this agent cannot be forked at a turn";
+
+/// The scope a rewind's idempotency key is recorded under. The turn it
+/// queues uses the task scope, under the same key with `:turn` appended.
+const REWIND_SCOPE: &str = "session-rewind";
+
+impl Sessions {
+    /// Rewinds `id` so `req.to_turn` is its last active turn (§11a.7).
+    ///
+    /// Refused while a turn is running or queued, and on a closed session.
+    /// A replay of `req.idempotency_key` returns the first call's session
+    /// and, when the body carries a message, the turn the first call queued.
+    pub async fn rewind(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        req: &RewindSession,
+    ) -> Result<Rewind, Problem> {
+        let deps = &self.deps;
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        let row = load_row(&mut tx, id).await?;
+        if row.state.is_terminal() {
+            return Err(closed(id));
+        }
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let decision =
+            authorize_session(deps, principal, Action::SessionRewind, &row, &caller).await?;
+        let org = decision.org.clone();
+
+        let replay = idempotency::get(&mut tx, org.as_str(), REWIND_SCOPE, &req.idempotency_key)
+            .await
+            .map_err(unavailable)?
+            .is_some();
+        if replay {
+            let session = load_view(&mut tx, id).await?;
+            tx.commit().await.map_err(unavailable)?;
+            let turn = self.queue_message(principal, id, req).await?;
+            return Ok(Rewind { session, turn });
+        }
+
+        // The row lock serializes the rewind with a turn being queued and
+        // with the supervisor going cold.
+        let (state, _) = sessions::lock_state(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(id))?;
+        if state.is_terminal() {
+            return Err(closed(id));
+        }
+        if sessions::busy(&mut tx, id).await.map_err(unavailable)? {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                "session {id} has a turn running or queued; interrupt it before rewinding"
+            )));
+        }
+
+        let turns = sessions::turns(&mut tx, id).await.map_err(unavailable)?;
+        let latest = turns.iter().filter_map(|turn| turn.turn).max().unwrap_or(0);
+        if i64::from(req.to_turn) > i64::from(latest) {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "toTurn {} is past the session's latest turn {latest}",
+                req.to_turn
+            )));
+        }
+
+        // Cutting the workspace needs the journal's turn tags, exactly as a
+        // fork below the latest turn does. A session with no journal yet has
+        // nothing to cut.
+        if req.restore == Restore::Both && i64::from(req.to_turn) < i64::from(latest) {
+            cut_manifest(deps, &row, req.to_turn).await?;
+        }
+
+        let dropped: Vec<&tasks::TaskRow> = turns
+            .iter()
+            .filter(|turn| {
+                turn.superseded_at.is_none()
+                    && i64::from(turn.turn.unwrap_or(0)) > i64::from(req.to_turn)
+            })
+            .collect();
+        let rewind_id = TaskId::generate();
+        for turn in &dropped {
+            let task = turn.task_id().map_err(row_unreadable)?;
+            tasks::supersede(&mut tx, &task, rewind_id.as_str())
+                .await
+                .map_err(unavailable)?;
+        }
+        let superseded: Vec<Value> = dropped
+            .iter()
+            .map(|turn| json!({ "turn": turn.turn.unwrap_or(0), "task": turn.id }))
+            .collect();
+        let project = decision.project.clone();
+        let agent = decision.agent.clone();
+        let event = emit_rewound(
+            &mut tx, &org, &project, &agent, id, state, req.to_turn, req.restore, &superseded,
+        )
+        .await?;
+
+        // The live pod is taken off the row before the commit, so the
+        // supervisor cannot start another turn on it. It is deleted once
+        // the rewind has committed; the supervisor relaunches from the
+        // manifest the rewind left (§11a.7).
+        let pod = sessions::take_pod_handle(&mut tx, id)
+            .await
+            .map_err(unavailable)?;
+        idempotency::insert(
+            &mut tx,
+            org.as_str(),
+            REWIND_SCOPE,
+            &req.idempotency_key,
+            event.id.as_str(),
+        )
+        .await
+        .map_err(unavailable)?;
+        audit::append_in(
+            &mut tx,
+            &audit::AuditRecord {
+                org: org.clone(),
+                principal: principal.sub(),
+                act: daimyo_authz::act_chain(principal),
+                action: Action::SessionRewind.cedar_id().to_owned(),
+                resource: format!("agents/{}/sessions/{id}", row.agent),
+                decision: Decision::Allow,
+                policy_ids: Vec::new(),
+                request_id: None,
+                detail: json!({
+                    "toTurn": req.to_turn,
+                    "restore": req.restore.as_str(),
+                    "superseded": superseded,
+                }),
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+
+        if let Some(handle) = pod {
+            let _ = deps.backend.finish(&crate::launcher::Handle(handle)).await;
+        }
+        let turn = self.queue_message(principal, id, req).await?;
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        let session = load_view(&mut tx, id).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(Rewind { session, turn })
+    }
+
+    /// Queues the rewind's message, or returns the turn an earlier replay of
+    /// the same rewind queued. Nothing is queued when the body has no message.
+    async fn queue_message(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        req: &RewindSession,
+    ) -> Result<Option<TurnView>, Problem> {
+        let Some(message) = &req.message else {
+            return Ok(None);
+        };
+        let turn = self
+            .send(
+                principal,
+                id,
+                &super::SendMessage {
+                    input: message.input.clone(),
+                    interrupt: false,
+                    idempotency_key: format!("{}:turn", req.idempotency_key),
+                    trigger: daimyo_types::task::TriggerKind::Api,
+                    files: message.files.clone(),
+                    outcome: None,
+                },
+            )
+            .await?;
+        Ok(Some(turn))
+    }
+}
+
+/// Writes the session's manifest filtered at `to_turn`, the cut a fork makes
+/// (§8.7). A journal that cannot be read, or that has no turn tags, refuses
+/// the rewind: restoring the latest state for an earlier turn would keep the
+/// turns the caller dropped. A session with no journal yet has nothing to cut.
+async fn cut_manifest(
+    deps: &Arc<EngineDeps>,
+    row: &sessions::SessionRow,
+    to_turn: u32,
+) -> Result<(), Problem> {
+    let Some(archive) = deps.archive.as_ref() else {
+        return Ok(());
+    };
+    let Some(bucket) = crate::journal::org_bucket(deps, &row.org_id)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(());
+    };
+    let prefix = journal::session_prefix(&row.project, &row.agent, &row.id);
+    let key = format!("{prefix}{MANIFEST_KEY}");
+    let Some(bytes) = journal::read_object(archive.stores(), &bucket, &key)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(());
+    };
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|err| {
+        unavailable(format!(
+            "the session's journal manifest did not parse: {err}"
+        ))
+    })?;
+    if !manifest.has_turn_tags() {
+        return Err(Problem::new(ProblemKind::Conflict).with_detail(NO_TURN_BOUNDARIES));
+    }
+    let body = serde_json::to_vec(&manifest.forked(to_turn)).expect("a manifest serializes");
+    journal::write_object(archive.stores(), &bucket, &key, body.into())
+        .await
+        .map_err(unavailable)?;
+    Ok(())
+}
+
+/// The rewind's log event: the session's current state plus the turns it
+/// dropped (§11a.7). Returns the event as stored, whose id names the rewind.
+async fn emit_rewound(
+    conn: &mut sqlx::PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &AgentName,
+    session: &SessionId,
+    state: SessionState,
+    to_turn: u32,
+    restore: Restore,
+    superseded: &[Value],
+) -> Result<CloudEvent, Problem> {
+    let event = CloudEvent::new(
+        source(org, project),
+        session_resource(agent, session),
+        SESSION_V1,
+        0,
+        json!({
+            "state": state.as_str(),
+            "session": session.to_string(),
+            "rewound": {
+                "toTurn": to_turn,
+                "restore": restore.as_str(),
+                "superseded": superseded,
+            },
+        }),
+    );
+    sessions::append_event(
+        conn,
+        session,
+        event,
+        Some(&session_subject(org, project, agent, session)),
+    )
+    .await
+    .map_err(unavailable)
+}

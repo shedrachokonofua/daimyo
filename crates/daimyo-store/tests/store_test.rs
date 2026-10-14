@@ -74,6 +74,8 @@ fn new_task(state: TaskState) -> NewTask {
         endpoint: None,
         config_version: 0,
         fingerprint: None,
+        turn: None,
+        parent_turn: None,
     }
 }
 

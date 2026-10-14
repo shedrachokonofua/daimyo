@@ -5239,6 +5239,7 @@ async fn forking_a_session_at_a_turn_copies_its_context() {
             &created.id,
             &daimyo_engine::session::fork::ForkSession {
                 at_turn: Some(1),
+                message: None,
                 idempotency_key: "fork-1".into(),
             },
         )
@@ -5675,6 +5676,7 @@ async fn a_fork_below_the_latest_turn_of_an_untagged_journal_is_refused() {
             &created.id,
             &daimyo_engine::session::fork::ForkSession {
                 at_turn: Some(1),
+                message: None,
                 idempotency_key: "fork-untagged-1".into(),
             },
         )
@@ -5692,6 +5694,7 @@ async fn a_fork_below_the_latest_turn_of_an_untagged_journal_is_refused() {
             &created.id,
             &daimyo_engine::session::fork::ForkSession {
                 at_turn: Some(2),
+                message: None,
                 idempotency_key: "fork-untagged-2".into(),
             },
         )

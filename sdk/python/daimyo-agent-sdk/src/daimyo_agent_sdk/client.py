@@ -271,6 +271,76 @@ class AgentClient:
         response.raise_for_status()
         return response.json()
 
+
+    def rewind_session(
+        self,
+        session: str,
+        to_turn: int,
+        *,
+        message: dict[str, Any] | None = None,
+        restore: str = "both",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/sessions/{id}:rewind`` (§11a.7).
+
+        ``message`` is the body of a session message, ``{"input", "files"}``,
+        queued as the next turn. Returns ``{"session", "turn"}``.
+        """
+        body: dict[str, Any] = {"toTurn": to_turn, "restore": restore}
+        if message is not None:
+            body["message"] = message
+        response = self._client.post(
+            f"/v1/sessions/{_quote(session)}:rewind",
+            json=body,
+            headers={"Idempotency-Key": idempotency_key or str(uuid.uuid4())},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def fork_session(
+        self,
+        session: str,
+        *,
+        at_turn: int | None = None,
+        message: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/sessions/{id}:fork`` (§8.7, §11a.7).
+
+        ``message`` is queued as the fork's first turn. Returns the new session.
+        """
+        body: dict[str, Any] = {}
+        if at_turn is not None:
+            body["atTurn"] = at_turn
+        if message is not None:
+            body["message"] = message
+        response = self._client.post(
+            f"/v1/sessions/{_quote(session)}:fork",
+            json=body,
+            headers={"Idempotency-Key": idempotency_key or str(uuid.uuid4())},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def list_sessions(
+        self,
+        org: str,
+        *,
+        forked_from: str | None = None,
+        agent: str | None = None,
+        state: str | None = None,
+    ) -> dict[str, Any]:
+        """``GET /v1/sessions`` (§11a.7). ``forked_from`` lists one session's forks."""
+        params = {"org": org}
+        if forked_from is not None:
+            params["forkedFrom"] = forked_from
+        if agent is not None:
+            params["agent"] = agent
+        if state is not None:
+            params["state"] = state
+        response = self._client.get("/v1/sessions", params=params)
+        response.raise_for_status()
+        return response.json()
     def call(
         self,
         agent: str,

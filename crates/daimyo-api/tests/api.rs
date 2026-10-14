@@ -527,6 +527,8 @@ async fn seed(store: &Store, issuer: &Url) {
             endpoint: None,
             config_version: 0,
             fingerprint: None,
+        turn: None,
+        parent_turn: None,
         },
     )
     .await

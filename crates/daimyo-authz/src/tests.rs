@@ -876,7 +876,7 @@ fn task_principal_creates_sessions_only_on_agents_in_calls() {
 fn session_use_read_close_are_owner_only() {
     let authz = authorizer(&[(
         "org-widen-sessions",
-        r#"permit(principal, action in [Action::"session::use", Action::"session::read", Action::"session::close"], resource is Session);"#,
+        r#"permit(principal, action in [Action::"session::use", Action::"session::read", Action::"session::close", Action::"session::rewind"], resource is Session);"#,
     )]);
     let mine = || session_resource("seven30", "user:shdrch", "marrow.say");
     for action in [

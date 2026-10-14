@@ -190,7 +190,9 @@ pub struct SessionFilter<'a> {
     pub agent: Option<&'a AgentName>,
     /// Restrict to one state.
     pub state: Option<SessionState>,
-    /// Keyset cursor: return sessions with a smaller id.
+    /// Restrict to sessions forked from this one (§11a.7).
+    pub forked_from: Option<&'a SessionId>,
+    /// Keyset cursor: sessions with a smaller id.
     pub cursor: Option<&'a str>,
     /// Maximum number of rows.
     pub limit: i64,
@@ -239,7 +241,7 @@ pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Sessi
 /// Lists sessions newest first, filtered and paginated by keyset on the session id.
 pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result<Vec<SessionRow>> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
+                "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
                 idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
@@ -249,11 +251,16 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
          WHERE ($1::text IS NULL OR org_id = $1) \
            AND ($2::text IS NULL OR agent = $2) \
            AND ($3::text IS NULL OR state = $3) \
-           AND ($4::text IS NULL OR id < $4) \
-         ORDER BY id DESC LIMIT $5",
+           AND ($4::text IS NULL OR forked_from = $4) \
+           AND ($5::text IS NULL OR id < $5) \
+         ORDER BY CASE WHEN $4::text IS NULL THEN 0 ELSE 1 END, \
+                  CASE WHEN $4::text IS NULL THEN id END DESC, \
+                  created_at ASC, id ASC \
+         LIMIT $6",
         filter.org.map(OrgName::as_str),
         filter.agent.map(AgentName::as_str),
         filter.state.map(|state| state.to_string()),
+        filter.forked_from.map(SessionId::as_str),
         filter.cursor,
         filter.limit
     )
@@ -559,6 +566,42 @@ pub async fn bump_next_turn(conn: &mut PgConnection, id: &SessionId) -> Result<O
     Ok(turn)
 }
 
+
+/// The highest stored turn number still on the active chain, or `None`
+/// when the session has no active turn (§11a.7).
+///
+/// A rewind drops turns without handing their numbers back, so the turn a
+/// new one follows is the greatest unsuperseded number, not one less than
+/// `next_turn`.
+pub async fn active_tail(conn: &mut PgConnection, id: &SessionId) -> Result<Option<i32>> {
+    let turn = sqlx::query_scalar!(
+        r#"SELECT max(turn) AS "tail" FROM tasks
+         WHERE session_id = $1 AND superseded_at IS NULL"#,
+        id.as_str()
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(turn)
+}
+
+/// Whether the session has a turn running or queued (§11a.7).
+///
+/// A rewind is refused while one is: the caller interrupts first, the way a
+/// message update waits out the running turn.
+pub async fn busy(conn: &mut PgConnection, id: &SessionId) -> Result<bool> {
+    let busy = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM tasks
+               WHERE session_id = $1
+                 AND state IN ('pending', 'admitted', 'starting', 'running', 'canceling')
+           ) AS "busy!""#,
+        id.as_str()
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(busy)
+}
+
 /// Locks the session row until the transaction ends and returns its state
 /// and eviction stamp, or `None` when there is no such session. A writer
 /// that decides on a session's state takes this lock first, so the
@@ -839,7 +882,7 @@ pub async fn next_pending_turn(
         "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
                 input, result, blocked, trigger, principal, act, deadline, lease_owner, \
                 lease_expires_at, backend_handle, session_id, created_at, updated_at, \
-                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint \
+                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by \
          FROM tasks \
          WHERE session_id = $1 AND state = 'pending' \
          ORDER BY created_at, id LIMIT 1",
@@ -859,8 +902,51 @@ pub async fn turns(conn: &mut PgConnection, session: &SessionId) -> Result<Vec<T
         "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
                 input, result, blocked, trigger, principal, act, deadline, lease_owner, \
                 lease_expires_at, backend_handle, session_id, created_at, updated_at, \
-                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint \
+                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by \
          FROM tasks WHERE session_id = $1 ORDER BY created_at, id",
+        session.as_str()
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| crate::task_row!(row)).collect()
+}
+
+/// The turn task that carries stored number `turn`, or `None` when the
+/// session never queued it (§11a.7).
+///
+/// A superseded turn is returned like an active one: a fork addresses a
+/// stored number, and a superseded number is a valid fork point.
+pub async fn turn_at(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    turn: i32,
+) -> Result<Option<TaskRow>> {
+    let row = sqlx::query!(
+        "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
+                input, result, blocked, trigger, principal, act, deadline, lease_owner, \
+                lease_expires_at, backend_handle, session_id, created_at, updated_at, \
+                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, \
+                outcome, endpoint, config_version, fingerprint, turn, parent_turn, \
+                superseded_at, superseded_by \
+         FROM tasks WHERE session_id = $1 AND turn = $2",
+        session.as_str(),
+        turn
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| crate::task_row!(row)).transpose()
+}
+
+/// The active turns of a session, in chain order (§11a.7).
+pub async fn active_turns(conn: &mut PgConnection, session: &SessionId) -> Result<Vec<TaskRow>> {
+    let rows = sqlx::query!(
+        "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
+                input, result, blocked, trigger, principal, act, deadline, lease_owner, \
+                lease_expires_at, backend_handle, session_id, created_at, updated_at, \
+                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, \
+                outcome, endpoint, config_version, fingerprint, turn, parent_turn, \
+                superseded_at, superseded_by \
+         FROM tasks WHERE session_id = $1 AND superseded_at IS NULL ORDER BY turn",
         session.as_str()
     )
     .fetch_all(conn)

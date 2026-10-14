@@ -77,6 +77,9 @@ pub enum Action {
     SessionRead,
     /// `session::close` — close a session.
     SessionClose,
+    /// `session::rewind` — drop a session's turns after a point and
+    /// restart it there (§11a.7).
+    SessionRewind,
     /// `audit::verify` — verify the org audit hash chain. No baseline
     /// policy permits it: org admins get it from an org Policy.
     AuditVerify,
@@ -127,6 +130,7 @@ impl Action {
             Self::SessionUse => "session::use",
             Self::SessionRead => "session::read",
             Self::SessionClose => "session::close",
+            Self::SessionRewind => "session::rewind",
             Self::AuditVerify => "audit::verify",
             Self::ScheduleRead => "schedule::read",
             Self::SchedulePause => "schedule::pause",

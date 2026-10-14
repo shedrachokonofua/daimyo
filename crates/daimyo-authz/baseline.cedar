@@ -397,7 +397,7 @@ permit (
 @id("baseline-default-session-owner")
 permit (
   principal,
-  action in [Action::"session::use", Action::"session::read", Action::"session::close"],
+  action in [Action::"session::use", Action::"session::read", Action::"session::close", Action::"session::rewind"],
   resource is Session
 )
 when {
