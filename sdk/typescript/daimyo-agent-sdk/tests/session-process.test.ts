@@ -63,6 +63,12 @@ function textOf(outputs: AdapterOutput[]) {
 
 for (const kind of ["claude-code", "omp"] as const) {
   describe(`${kind} real SessionProcess`, () => {
+    // One fixture CLI serves both turns: each streams its delta, then waits
+    // on a filesystem watch for the release file before the boundary. Bun's
+    // default 5 s kills that on a cold, loaded CI runner — it SIGTERMs the
+    // process mid-turn — so this budgets the cold start. The assertions still
+    // require the delta before the boundary and exactly one spawn, so a stall
+    // fails the test rather than passing inside the budget.
     test("two turns share one live process and stream deltas before the boundary", async () => {
       const driver = driverFor(kind);
       const child = spawnSession(kind, driver, { prompt: "first", persist: true });
@@ -81,7 +87,7 @@ for (const kind of ["claude-code", "omp"] as const) {
       expect(textOf(second.outputs)).toBe("answer second");
       expect(child.alive).toBe(true);
       expect(records().filter((entry) => entry.type === "spawn")).toHaveLength(1);
-    });
+    }, 60_000);
 
     test("cancel interrupts the active turn without killing the reusable process", async () => {
       const driver = driverFor(kind);
