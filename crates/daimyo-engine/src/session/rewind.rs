@@ -15,9 +15,9 @@ use daimyo_store::audit::Decision;
 use daimyo_store::{audit, idempotency, sessions, tasks};
 use daimyo_types::events::{CloudEvent, SESSION_V1, session_resource, session_subject, source};
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, SessionId, TaskId};
+use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::session::SessionState;
-use daimyo_types::principal::Principal;
 use serde_json::{Value, json};
 
 use super::{
@@ -117,8 +117,7 @@ impl Sessions {
             return Err(closed(id));
         }
         let caller = crate::admission::caller_context(&mut tx, principal).await;
-        let view =
-            authorize_session(deps, principal, Action::SessionRewind, &row, &caller).await?;
+        let view = authorize_session(deps, principal, Action::SessionRewind, &row, &caller).await?;
         let org = view.org.clone();
 
         let replay = idempotency::get(&mut tx, org.as_str(), REWIND_SCOPE, &req.idempotency_key)
@@ -184,7 +183,15 @@ impl Sessions {
         let project = view.project.clone();
         let agent = view.agent.clone();
         let event = emit_rewound(
-            &mut tx, &org, &project, &agent, id, state, req.to_turn, req.restore, &superseded,
+            &mut tx,
+            &org,
+            &project,
+            &agent,
+            id,
+            state,
+            req.to_turn,
+            req.restore,
+            &superseded,
         )
         .await?;
 

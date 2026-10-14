@@ -2008,8 +2008,8 @@ async fn a_session_turns_writes_are_attributed_to_the_session_and_turn() {
             endpoint: None,
             config_version: 0,
             fingerprint: None,
-        turn: None,
-        parent_turn: None,
+            turn: None,
+            parent_turn: None,
         },
     )
     .await

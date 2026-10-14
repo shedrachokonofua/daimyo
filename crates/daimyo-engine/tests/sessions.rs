@@ -6856,7 +6856,13 @@ async fn corrupt_journal_restore_with_older_or_unproven_snapshot_fails_cold_with
 /// The journal is written the way the fork test writes one: objects in the
 /// org bucket, a manifest with turn tags, and a recording backend that keeps
 /// every launch spec so the restored transcript can be read back.
-async fn rewind_setup() -> (Harness, Arc<RecordingBackend>, Arc<EngineDeps>, Sessions, SessionId) {
+async fn rewind_setup() -> (
+    Harness,
+    Arc<RecordingBackend>,
+    Arc<EngineDeps>,
+    Sessions,
+    SessionId,
+) {
     let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
     let backend = RecordingBackend::new();
     let deps0 = deps_with(&harness, backend.clone(), true).await;
@@ -6911,8 +6917,16 @@ async fn journal_two_turns(id: &SessionId) {
             .unwrap();
         }
     };
-    put(format!("{prefix}state/base-1.tar.zst"), json!({"kept": true})).await;
-    put(format!("{prefix}state/inc-1-1.tar.zst"), json!({"dropped": true})).await;
+    put(
+        format!("{prefix}state/base-1.tar.zst"),
+        json!({"kept": true}),
+    )
+    .await;
+    put(
+        format!("{prefix}state/inc-1-1.tar.zst"),
+        json!({"dropped": true}),
+    )
+    .await;
     put(
         format!("{prefix}manifest.json"),
         json!({
@@ -6951,7 +6965,12 @@ fn launched_history(backend: &RecordingBackend, id: &SessionId) -> Vec<u32> {
         .specs()
         .iter()
         .rev()
-        .find(|spec| spec.task.session.as_ref().is_some_and(|session| &session.id == id))
+        .find(|spec| {
+            spec.task
+                .session
+                .as_ref()
+                .is_some_and(|session| &session.id == id)
+        })
         .and_then(|spec| spec.task.session.as_ref())
         .and_then(|session| session.history.clone())
         .unwrap_or_default()
@@ -6981,15 +7000,26 @@ async fn rewinding_drops_later_turns_and_continues_monotone() {
         .await
         .expect("rewound");
     let turn = rewound.turn.expect("the edit queued a turn");
-    assert_eq!(turn.task.turn, Some(3), "the next turn continues past the dropped one");
-    assert_eq!(turn.task.parent_turn, Some(1), "it follows the turn the rewind kept");
+    assert_eq!(
+        turn.task.turn,
+        Some(3),
+        "the next turn continues past the dropped one"
+    );
+    assert_eq!(
+        turn.task.parent_turn,
+        Some(1),
+        "it follows the turn the rewind kept"
+    );
     let manifest = manifest_of(&id).await;
     assert!(
         manifest.chains[0].increments.is_empty(),
         "restore=both drops the journal of the superseded turn"
     );
     let (engine, shutdown) = start(deps.clone());
-    until_turn(&harness, &id, |turn| turn.turn == Some(3) && turn.state.is_terminal()).await;
+    until_turn(&harness, &id, |turn| {
+        turn.turn == Some(3) && turn.state.is_terminal()
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
     assert_eq!(
@@ -7031,7 +7061,10 @@ async fn rewinding_drops_later_turns_and_continues_monotone() {
         )
         .await
         .expect("deleted");
-    assert!(deleted.turn.is_none(), "a rewind without a message queues nothing");
+    assert!(
+        deleted.turn.is_none(),
+        "a rewind without a message queues nothing"
+    );
 }
 
 #[tokio::test]
@@ -7103,7 +7136,10 @@ async fn a_cold_rewind_restores_from_the_journal_alone() {
         .await
         .expect("rewound");
     let (engine, shutdown) = start(deps);
-    until_turn(&harness, &id, |turn| turn.turn == Some(9) && turn.state.is_terminal()).await;
+    until_turn(&harness, &id, |turn| {
+        turn.turn == Some(9) && turn.state.is_terminal()
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
     let launch = backend
@@ -7135,9 +7171,18 @@ async fn replaying_a_rewind_returns_the_first_result() {
         }),
         idempotency_key: "rewind-replay".into(),
     };
-    let first = sessions.rewind(&harness.principal(), &id, &req).await.expect("first");
-    let second = sessions.rewind(&harness.principal(), &id, &req).await.expect("replay");
-    assert_eq!(first.turn.as_ref().map(|turn| turn.task.id.clone()), second.turn.as_ref().map(|turn| turn.task.id.clone()));
+    let first = sessions
+        .rewind(&harness.principal(), &id, &req)
+        .await
+        .expect("first");
+    let second = sessions
+        .rewind(&harness.principal(), &id, &req)
+        .await
+        .expect("replay");
+    assert_eq!(
+        first.turn.as_ref().map(|turn| turn.task.id.clone()),
+        second.turn.as_ref().map(|turn| turn.task.id.clone())
+    );
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     let turns = daimyo_store::sessions::turns(&mut conn, &id).await.unwrap();
     conn.close().await.unwrap();
@@ -7176,7 +7221,10 @@ async fn forking_a_fork_keeps_the_whole_lineage() {
         .await
         .expect("forked again");
     let (engine, shutdown) = start(deps);
-    until_turn(&harness, &second.id, |turn| turn.turn == Some(5) && turn.state.is_terminal()).await;
+    until_turn(&harness, &second.id, |turn| {
+        turn.turn == Some(5) && turn.state.is_terminal()
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
     assert_eq!(

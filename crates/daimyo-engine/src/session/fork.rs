@@ -99,7 +99,9 @@ impl Sessions {
         // the parent's last active turn.
         let turns = sessions::turns(&mut tx, id).await.map_err(unavailable)?;
         let latest = turns.iter().filter_map(|turn| turn.turn).max().unwrap_or(0);
-        let active = sessions::active_tail(&mut tx, id).await.map_err(unavailable)?;
+        let active = sessions::active_tail(&mut tx, id)
+            .await
+            .map_err(unavailable)?;
         let at_turn = req.at_turn.unwrap_or(active.unwrap_or(0) as u32);
         if at_turn < 1 || i32::try_from(at_turn).unwrap_or(i32::MAX) > latest {
             return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
@@ -343,8 +345,9 @@ async fn checkpoint_at(
     at_turn: u32,
 ) -> Option<SessionCheckpoint> {
     let mut checkpoint = None;
-    for turn in turns.iter().filter(|turn| turn.turn.unwrap_or(0) <= at_turn as i32
-        && turn.superseded_at.is_none())
+    for turn in turns
+        .iter()
+        .filter(|turn| turn.turn.unwrap_or(0) <= at_turn as i32 && turn.superseded_at.is_none())
     {
         let Ok(task) = turn.task_id() else { continue };
         let Ok(mut tx) = deps.store.engine_tx().await else {

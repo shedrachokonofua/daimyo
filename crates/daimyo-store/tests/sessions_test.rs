@@ -700,10 +700,9 @@ async fn the_turn_backfill_numbers_existing_rows_in_queue_order() {
         .collect();
     assert_eq!(numbers, vec![(1, None), (2, Some(1)), (3, Some(2))]);
     // The unique index refuses a second task with the same stored number.
-    let duplicate = sqlx::query(
-        "UPDATE tasks SET turn = 1 WHERE id = '01JA0EXK2CHVARG90P8QW3S7D2'",
-    )
-    .execute(&mut conn)
-    .await;
+    let duplicate =
+        sqlx::query("UPDATE tasks SET turn = 1 WHERE id = '01JA0EXK2CHVARG90P8QW3S7D2'")
+            .execute(&mut conn)
+            .await;
     assert!(duplicate.is_err(), "one number per session");
 }

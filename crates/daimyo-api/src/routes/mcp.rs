@@ -2073,10 +2073,12 @@ async fn session_rewind(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
             &daimyo_engine::session::RewindSession {
                 to_turn: args.to_turn,
                 restore,
-                message: args.message.map(|input| daimyo_engine::session::RewindMessage {
-                    input,
-                    files: args.files,
-                }),
+                message: args
+                    .message
+                    .map(|input| daimyo_engine::session::RewindMessage {
+                        input,
+                        files: args.files,
+                    }),
                 idempotency_key: args
                     .idempotency_key
                     .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
@@ -2111,10 +2113,12 @@ async fn session_fork(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
             &args.session_id,
             &daimyo_engine::session::ForkSession {
                 at_turn: args.at_turn,
-                message: args.message.map(|input| daimyo_engine::session::RewindMessage {
-                    input,
-                    files: args.files,
-                }),
+                message: args
+                    .message
+                    .map(|input| daimyo_engine::session::RewindMessage {
+                        input,
+                        files: args.files,
+                    }),
                 idempotency_key: args
                     .idempotency_key
                     .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),

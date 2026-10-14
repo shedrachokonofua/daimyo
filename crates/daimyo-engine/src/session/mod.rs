@@ -192,8 +192,14 @@ impl SessionView {
             created_at: row.created_at,
             updated_at: row.updated_at,
             ended_at: row.ended_at,
-            forked_from: row.forked_from.as_deref().map(|id| parse("session", id)).transpose()?,
-            forked_at_turn: row.forked_at_turn.map(|turn| u32::try_from(turn).unwrap_or(0)),
+            forked_from: row
+                .forked_from
+                .as_deref()
+                .map(|id| parse("session", id))
+                .transpose()?,
+            forked_at_turn: row
+                .forked_at_turn
+                .map(|turn| u32::try_from(turn).unwrap_or(0)),
         })
     }
 }

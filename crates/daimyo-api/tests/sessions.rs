@@ -1968,7 +1968,13 @@ async fn session_turn_agent_deltas_reach_open_sse_without_durable_storage() {
 }
 
 /// `POST /v1/sessions/{id}:rewind` (§11a.7).
-async fn rewind(fixture: &Fixture, token: &str, session: &str, key: &str, body: Value) -> axum::response::Response {
+async fn rewind(
+    fixture: &Fixture,
+    token: &str,
+    session: &str,
+    key: &str,
+    body: Value,
+) -> axum::response::Response {
     let mut request = request(
         "POST",
         &format!("/v1/sessions/{session}:rewind"),
@@ -2041,8 +2047,7 @@ async fn listing_sessions_filters_by_forked_from() {
         Some(&token),
         Some(json!({ "message": { "input": { "n": 1 } } })),
     );
-    fork
-        .headers_mut()
+    fork.headers_mut()
         .insert("idempotency-key", "fork-1".parse().unwrap());
     let response = fixture.call(fork).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -2099,7 +2104,10 @@ async fn the_session_stream_delivers_a_rewind_with_a_monotone_cursor() {
             text.push_str(&String::from_utf8_lossy(&bytes));
         }
     }
-    assert!(text.contains("rewound"), "the rewind event is delivered: {text}");
+    assert!(
+        text.contains("rewound"),
+        "the rewind event is delivered: {text}"
+    );
     let ids: Vec<i64> = text
         .lines()
         .filter_map(|line| line.strip_prefix("id: "))
@@ -2108,5 +2116,8 @@ async fn the_session_stream_delivers_a_rewind_with_a_monotone_cursor() {
     let mut sorted = ids.clone();
     sorted.sort();
     sorted.dedup();
-    assert_eq!(ids, sorted, "the cursor stays monotone across the rewind: {ids:?}");
+    assert_eq!(
+        ids, sorted,
+        "the cursor stays monotone across the rewind: {ids:?}"
+    );
 }

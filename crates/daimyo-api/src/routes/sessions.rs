@@ -729,10 +729,12 @@ pub async fn rewind_session(
         Ok(restore) => restore,
         Err(problem) => return crate::problem_response(problem),
     };
-    let message = request.message.map(|message| daimyo_engine::session::RewindMessage {
-        input: message.input,
-        files: message.files,
-    });
+    let message = request
+        .message
+        .map(|message| daimyo_engine::session::RewindMessage {
+            input: message.input,
+            files: message.files,
+        });
     match state
         .sessions()
         .rewind(
@@ -938,7 +940,10 @@ pub async fn fork_session(
         return crate::problem_response(missing_key());
     };
     let request: ForkSessionRequest = if body.0.is_empty() {
-        ForkSessionRequest { at_turn: None, message: None }
+        ForkSessionRequest {
+            at_turn: None,
+            message: None,
+        }
     } else {
         match serde_json::from_slice(&body.0) {
             Ok(request) => request,
@@ -957,12 +962,12 @@ pub async fn fork_session(
             &session,
             &daimyo_engine::session::fork::ForkSession {
                 at_turn: request.at_turn,
-                message: request.message.map(|message| {
-                    daimyo_engine::session::RewindMessage {
+                message: request
+                    .message
+                    .map(|message| daimyo_engine::session::RewindMessage {
                         input: message.input,
                         files: message.files,
-                    }
-                }),
+                    }),
                 idempotency_key: key,
             },
         )

@@ -864,7 +864,11 @@ pub async fn sessions(
                 println!("session {} upgraded", session.id);
             }
         }
-        SessionsAction::Fork { id, at_turn, message } => {
+        SessionsAction::Fork {
+            id,
+            at_turn,
+            message,
+        } => {
             let mut body = serde_json::Map::new();
             if let Some(at_turn) = at_turn {
                 body.insert("atTurn".to_owned(), serde_json::json!(at_turn));
@@ -918,7 +922,6 @@ fn message_input(message: Option<String>) -> Result<Option<serde_json::Value>> {
         serde_json::from_str(&message).context("--message is not JSON")?;
     Ok(Some(serde_json::json!({"input": input})))
 }
-
 
 /// Renders one streamed CloudEvent: a human line under `table`, the raw
 /// event document under `json`.

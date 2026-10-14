@@ -566,7 +566,6 @@ pub async fn bump_next_turn(conn: &mut PgConnection, id: &SessionId) -> Result<O
     Ok(turn)
 }
 
-
 /// The highest stored turn number still on the active chain, or `None`
 /// when the session has no active turn (§11a.7).
 ///
