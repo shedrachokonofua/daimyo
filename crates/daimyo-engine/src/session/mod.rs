@@ -767,14 +767,31 @@ impl Sessions {
 /// same ids every time and `after` resumes exactly after an event. The log is
 /// append-only, so following it by sequence delivers every event once. The
 /// stream stays open while the session does and ends after its close.
+///
+/// A commit that appends to the log `NOTIFY`s, and the stream wakes on it.
+/// `backstop` is how often it re-reads anyway, covering a notification missed
+/// while the listener was reconnecting.
 pub fn session_event_stream(
     store: daimyo_store::Store,
     session: SessionId,
     after: Option<i64>,
 ) -> impl futures::Stream<Item = Result<CloudEvent, Problem>> {
+    session_event_stream_with(store, session, after, LOG_BACKSTOP)
+}
+
+/// [`session_event_stream`] with the backstop interval chosen by the caller.
+///
+/// Tests pass an interval longer than the test so a stored event can only
+/// arrive through the wake, never through the backstop read.
+pub fn session_event_stream_with(
+    store: daimyo_store::Store,
+    session: SessionId,
+    after: Option<i64>,
+    backstop: Duration,
+) -> impl futures::Stream<Item = Result<CloudEvent, Problem>> {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
-        if let Err(err) = drive_events(store, session, after, tx.clone()).await {
+        if let Err(err) = drive_events(store, session, after, backstop, tx.clone()).await {
             let _ = tx.send(Err(err)).await;
         }
     });
@@ -784,17 +801,22 @@ pub fn session_event_stream(
 /// How many log events one pass of [`drive_events`] reads.
 const LOG_PAGE: i64 = 500;
 
-/// How long [`drive_events`] waits when it has caught up with the log.
-const LOG_POLL: Duration = Duration::from_secs(1);
+/// How often [`drive_events`] re-reads a caught-up log when no `NOTIFY` arrived.
+///
+/// The wake is the prompt path. This only covers a notification missed while
+/// the replica's one listener was reconnecting.
+const LOG_BACKSTOP: Duration = Duration::from_secs(30);
 
 /// Pages the session log after `after` until the session closes.
 async fn drive_events(
     store: daimyo_store::Store,
     session: SessionId,
     after: Option<i64>,
+    backstop: Duration,
     tx: tokio::sync::mpsc::Sender<Result<CloudEvent, Problem>>,
 ) -> Result<(), Problem> {
     let mut sent = after.unwrap_or(0);
+    let mut wake = daimyo_store::log_wake::LogWake::session(&store, session.as_str());
     loop {
         let (closed, page) = session_log_page(&store, &session, sent, LOG_PAGE).await?;
         let full = page.len() as i64 == LOG_PAGE;
@@ -810,10 +832,12 @@ async fn drive_events(
         if closed {
             return Ok(());
         }
-        tokio::time::sleep(LOG_POLL).await;
+        tokio::select! {
+            _ = wake.changed() => {}
+            () = tokio::time::sleep(backstop) => {}
+        }
     }
 }
-
 /// Reads one page of a session's log after `after` (exclusive), oldest first.
 ///
 /// Copies any turn events not yet in the log first, so the page is current.

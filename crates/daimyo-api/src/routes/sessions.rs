@@ -11,6 +11,14 @@ use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::session::SessionState;
 use serde_json::json;
 
+/// How often a caught-up session stream re-reads the log when no
+/// `NOTIFY` arrived (§11a.6).
+///
+/// The wake is the prompt path. This only covers a notification missed while
+/// the replica's one listener was reconnecting, so it is far slower than the
+/// old one-second poll and an idle stream costs one read per interval.
+pub const LOG_BACKSTOP: Duration = Duration::from_secs(30);
+
 use crate::dto::{Page, TaskView as TaskDoc};
 use crate::extract::{Bytes, Json, Path, Query};
 use crate::state::{ApiState, not_found};
@@ -387,6 +395,7 @@ pub async fn session_events(
         headers,
         Query(query),
         Duration::from_secs(15),
+        LOG_BACKSTOP,
     )
     .await
 }
@@ -400,6 +409,7 @@ pub async fn session_events_with_ping(
     headers: HeaderMap,
     Query(query): Query<crate::routes::tasks::AfterQuery>,
     ping_period: Duration,
+    backstop_period: Duration,
 ) -> Response {
     let view = match state.sessions().get(&principal, &session).await {
         Ok(view) => view,
@@ -438,10 +448,13 @@ pub async fn session_events_with_ping(
     let frames = async_stream::stream! {
         use futures::StreamExt;
         let mut finalized = std::collections::HashMap::<(u32, u32), std::collections::HashSet<String>>::new();
-        let mut poll = tokio::time::interval(Duration::from_secs(1));
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The log grows by NOTIFY (§11a.6). This interval only backstops a
+        // notification missed while the replica's listener was reconnecting.
+        let mut backstop = tokio::time::interval(backstop_period);
+        backstop.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut wake = daimyo_store::log_wake::LogWake::session(state.store(), session.as_str());
         let mut replay = true;
         loop {
             if replay {
@@ -458,7 +471,7 @@ pub async fn session_events_with_ping(
                         if full { continue; }
                         if closed { break; }
                         replay = false;
-                        poll.reset();
+                        backstop.reset();
                     }
                     Err(error) => {
                         tracing::warn!(error = ?error, "session event stream failed");
@@ -468,7 +481,8 @@ pub async fn session_events_with_ping(
                 }
             }
             tokio::select! {
-                _ = poll.tick() => { replay = true; }
+                _ = backstop.tick() => { replay = true; }
+                _ = wake.changed() => { replay = true; }
                 _ = ping.tick() => { yield Ok(sse_comment("ping")); }
                 message = async {
                     match live.as_mut() {

@@ -466,3 +466,120 @@ async fn failed_outbox_rows_back_off_without_hiding_later_rows() {
     );
     tx.commit().await.expect("commit");
 }
+
+/// Appends a session event and returns it, as the session routes do.
+async fn append_session_event(
+    conn: &mut PgConnection,
+    session: &daimyo_types::ids::SessionId,
+    text: &str,
+) -> daimyo_types::events::CloudEvent {
+    let event = daimyo_types::events::CloudEvent::new(
+        "/test",
+        format!("agents/marrow/sessions/{session}"),
+        daimyo_types::events::SESSION_V1,
+        0,
+        json!({"state": text}),
+    );
+    daimyo_store::sessions::append_event(conn, session, event, None)
+        .await
+        .expect("append session event")
+}
+
+/// Inserts a session row the log can append to.
+async fn insert_session(conn: &mut PgConnection, id: &daimyo_types::ids::SessionId) {
+    daimyo_store::sessions::insert(
+        conn,
+        &daimyo_store::sessions::NewSession {
+            id: id.clone(),
+            org: OrgName::new("seven30").unwrap(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("marrow").unwrap(),
+            revision: RevisionId::new("r-1").unwrap(),
+            turn_operation: OperationName::new("shape").unwrap(),
+            owner: "user:shdrch".to_owned(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 600,
+            max_lifetime_s: 86_400,
+            expires_at: Utc::now() + ChronoDuration::hours(1),
+        },
+    )
+    .await
+    .expect("insert session");
+}
+
+#[tokio::test]
+async fn one_listener_wakes_every_stream_of_the_named_session_only() {
+    let owner_url = fresh_database().await;
+    Store::migrate(&owner_url).await.expect("migrate");
+    let store = Store::connect(&owner_url, &owner_url)
+        .await
+        .expect("connect");
+    let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+    let first = daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V1").unwrap();
+    let second = daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V2").unwrap();
+    insert_session(&mut conn, &first).await;
+    insert_session(&mut conn, &second).await;
+
+    assert_eq!(daimyo_store::log_wake::listener_count(), 0);
+    let mut a = daimyo_store::log_wake::LogWake::session(&store, first.as_str());
+    let mut b = daimyo_store::log_wake::LogWake::session(&store, first.as_str());
+    let mut other = daimyo_store::log_wake::LogWake::session(&store, second.as_str());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        daimyo_store::log_wake::listener_attached(),
+    )
+    .await
+    .expect("the shared listener connects");
+
+    let seen = daimyo_store::log_wake::dispatched();
+    append_session_event(&mut conn, &second, "other").await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        daimyo_store::log_wake::dispatched_past(seen),
+    )
+    .await
+    .expect("the other session's notification was delivered");
+    // The backstop is not in this test: only a notification can resolve
+    // `changed`, and the one just delivered names the other session.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), a.changed())
+            .await
+            .is_err(),
+        "a notification for another session wakes nothing here"
+    );
+    // That notification does wake the stream that subscribed to it.
+    tokio::time::timeout(std::time::Duration::from_secs(5), other.changed())
+        .await
+        .expect("the other session's own stream wakes");
+
+    append_session_event(&mut conn, &first, "mine").await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), a.changed())
+        .await
+        .expect("the named session's stream wakes");
+    tokio::time::timeout(std::time::Duration::from_secs(5), b.changed())
+        .await
+        .expect("a second stream on the same replica wakes from the same listener");
+    assert_eq!(
+        daimyo_store::log_wake::listener_count(),
+        1,
+        "both streams share the one listener"
+    );
+
+    drop(a);
+    drop(b);
+    drop(other);
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if daimyo_store::log_wake::listener_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "the listener closes once no stream is subscribed"
+    );
+    store.close().await;
+}

@@ -471,6 +471,8 @@ pub async fn transition(
     )
     .execute(&mut *conn)
     .await?;
+    // The same transaction, so a listener sees the event the moment it commits.
+    crate::log_wake::notify_task(&mut *conn, task.as_str()).await?;
 
     let sequence = row.sequence;
     let task = task_row!(row)?;

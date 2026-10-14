@@ -23,6 +23,11 @@ use crate::nats::{NatsRouter, ensure_streams, stream_name};
 const PAGE: i64 = 100;
 /// How long a tail waits for the next live event before rechecking the task.
 const TAIL_WAIT: Duration = Duration::from_secs(2);
+/// How many quiet tail waits pass before the log is re-read anyway.
+///
+/// `TAIL_WAIT` times this is the backstop for a missed `NOTIFY` (§12.5): the
+/// wake re-reads at once, so an idle stream no longer re-reads every 2 seconds.
+const BACKSTOP_EVERY: u32 = 15;
 /// How long the server keeps a tail's consumer after its reader stops pulling.
 /// A closed tail deletes its consumer at once; this only reaps consumers whose
 /// delete never ran (the process died mid-stream).
@@ -169,45 +174,62 @@ async fn drive(
         return Ok(());
     }
     let mut tail = open_tail(&nats, &org, &task, &row).await?;
+    let mut wake = daimyo_store::log_wake::LogWake::task(&store, task.as_str());
+    // How many backstop intervals have passed since the log was last re-read.
+    // The wake is the prompt path; the backstop only covers a NOTIFY missed
+    // while this replica's listener was reconnecting (§12.5).
+    let mut quiet = 0u32;
     loop {
-        match tail.next().await {
-            Some(Some(Ok(message))) => {
-                let event: CloudEvent = serde_json::from_slice(&message.payload)?;
-                // A message published while the replay was reading can still
-                // arrive on the tail. Anything at or below the replay cursor
-                // was already yielded from PostgreSQL.
-                if cursor.is_some_and(|seen_up_to| event.sequence <= seen_up_to)
-                    || !seen.insert(event.sequence)
-                {
-                    continue;
-                }
-                cursor = Some(event.sequence);
-                let terminal = is_terminal_state(&event);
-                if tx.send(Ok(event)).await.is_err() {
-                    return Ok(());
-                }
-                if terminal {
-                    return Ok(());
-                }
-            }
-            Some(Some(Err(err))) => return Err(err),
-            Some(None) => return Ok(()),
-            None => {
-                if tx.is_closed() {
-                    return Ok(());
-                }
-                // Nothing live arrived. A terminal event committed before the
-                // consumer attached is still only in PostgreSQL. The state is
-                // read before that replay, so an ended task is fully replayed.
-                let ended = task_row(&store, &task).await?.state.is_terminal();
-                if replay_new(&store, &task, &mut cursor, &mut seen, &tx).await? || ended {
-                    return Ok(());
+        tokio::select! {
+            biased;
+            changed = wake.changed() => { let _ = changed; }
+            message = tail.next() => {
+                match message {
+                    Some(Some(Ok(message))) => {
+                        let event: CloudEvent = serde_json::from_slice(&message.payload)?;
+                        // A message published while the replay was reading can still
+                        // arrive on the tail. Anything at or below the replay cursor
+                        // was already yielded from PostgreSQL.
+                        if cursor.is_some_and(|seen_up_to| event.sequence <= seen_up_to)
+                            || !seen.insert(event.sequence)
+                        {
+                            continue;
+                        }
+                        cursor = Some(event.sequence);
+                        let terminal = is_terminal_state(&event);
+                        if tx.send(Ok(event)).await.is_err() {
+                            return Ok(());
+                        }
+                        if terminal {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    Some(Some(Err(err))) => return Err(err),
+                    Some(None) => return Ok(()),
+                    None => {
+                        quiet += 1;
+                        if quiet < BACKSTOP_EVERY {
+                            continue;
+                        }
+                        quiet = 0;
+                    }
                 }
             }
         }
+        if tx.is_closed() {
+            return Ok(());
+        }
+        // A wake, or the backstop: the log is the source of truth either way.
+        // A terminal event committed before the consumer attached is still
+        // only in PostgreSQL. The state is read before that replay, so an
+        // ended task is fully replayed.
+        let ended = task_row(&store, &task).await?.state.is_terminal();
+        if replay_new(&store, &task, &mut cursor, &mut seen, &tx).await? || ended {
+            return Ok(());
+        }
     }
 }
-
 /// Yields events committed past `cursor`. Returns whether a terminal event ended the task.
 async fn replay_new(
     store: &Store,

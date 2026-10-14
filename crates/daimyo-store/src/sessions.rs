@@ -896,6 +896,8 @@ pub async fn append_event(
     .execute(&mut *conn)
     .await?;
     set_next_sequence(conn, session, next + 1).await?;
+    // The same transaction, so a listener sees the row the moment it commits.
+    crate::log_wake::notify_session(conn, session.as_str()).await?;
     if let Some(subject) = subject {
         sqlx::query!(
             "INSERT INTO outbox (org_id, subject, event) VALUES ($1, $2, $3)",
@@ -1040,6 +1042,8 @@ async fn copy_turn_events(
         .await?;
         next += 1;
     }
+    // Once, for the whole copy: a listener re-reads and finds every row.
+    crate::log_wake::notify_session(conn, session.as_str()).await?;
     Ok(next)
 }
 

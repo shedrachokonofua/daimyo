@@ -58,7 +58,10 @@ impl Routes {
 }
 
 /// The bearer-authenticated `/v1` and A2A routes.
-fn authenticated_routes(session_ping: std::time::Duration) -> Routes {
+fn authenticated_routes(
+    session_ping: std::time::Duration,
+    session_backstop: std::time::Duration,
+) -> Routes {
     Routes::new()
         .route(
             "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks",
@@ -105,6 +108,7 @@ fn authenticated_routes(session_ping: std::time::Duration) -> Routes {
                         headers,
                         query,
                         session_ping,
+                        session_backstop,
                     )
                     .await
                 },
@@ -364,16 +368,27 @@ pub fn mounted_paths() -> Vec<&'static str> {
 /// orchestrators reach them before any token exists. A handler panic is
 /// answered with a 500 `internal` problem.
 pub fn router(state: ApiState) -> Router {
-    router_with_session_ping(state, std::time::Duration::from_secs(15))
+    router_with_session_ping(
+        state,
+        std::time::Duration::from_secs(15),
+        sessions::LOG_BACKSTOP,
+    )
 }
 
 /// Builds the API with an injectable session keepalive period for acceptance tests.
 #[doc(hidden)]
-pub fn router_with_session_ping(state: ApiState, session_ping: std::time::Duration) -> Router {
+pub fn router_with_session_ping(
+    state: ApiState,
+    session_ping: std::time::Duration,
+    session_backstop: std::time::Duration,
+) -> Router {
     let shared = Arc::new(state);
-    let api = authenticated_routes(session_ping).router.route_layer(
-        axum::middleware::from_fn_with_state(shared.clone(), authenticate),
-    );
+    let api = authenticated_routes(session_ping, session_backstop)
+        .router
+        .route_layer(axum::middleware::from_fn_with_state(
+            shared.clone(),
+            authenticate,
+        ));
     let routes = Router::new()
         .merge(api)
         .merge(mcp_routes().router)

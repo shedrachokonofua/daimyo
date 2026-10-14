@@ -204,12 +204,33 @@ impl Fixture {
     }
 
     async fn build(archive: bool, ping_period: std::time::Duration) -> Self {
-        Self::build_with_agent(archive, ping_period, None).await
+        Self::build_with(
+            archive,
+            ping_period,
+            daimyo_api::routes::sessions::LOG_BACKSTOP,
+            None,
+        )
+        .await
     }
 
     async fn build_with_agent(
         archive: bool,
         ping_period: std::time::Duration,
+        agent: Option<Url>,
+    ) -> Self {
+        Self::build_with(
+            archive,
+            ping_period,
+            daimyo_api::routes::sessions::LOG_BACKSTOP,
+            agent,
+        )
+        .await
+    }
+
+    async fn build_with(
+        archive: bool,
+        ping_period: std::time::Duration,
+        backstop: std::time::Duration,
         agent: Option<Url>,
     ) -> Self {
         let admin = database_url();
@@ -299,7 +320,7 @@ impl Fixture {
         .expect("the api state builds");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = daimyo_api::routes::router_with_session_ping(state, ping_period);
+        let app = daimyo_api::routes::router_with_session_ping(state, ping_period, backstop);
         let served = app.clone();
         tokio::spawn(async move {
             axum::serve(listener, served).await.ok();
@@ -1755,6 +1776,115 @@ async fn replayed_finals_drop_only_the_matching_delta_triple() {
         frames.contains("\"type\":\"text\"") && frames.contains("\"type\":\"reasoning\""),
         "{frames}"
     );
+}
+
+#[tokio::test]
+async fn a_stored_event_reaches_an_open_stream_by_wake_not_by_poll() {
+    use futures::StreamExt;
+
+    // The backstop is an hour out, so the only way the appended event arrives
+    // inside this test is the NOTIFY waking the stream.
+    let fixture = Fixture::build_with(
+        false,
+        std::time::Duration::from_secs(3600),
+        std::time::Duration::from_secs(3600),
+        None,
+    )
+    .await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "wake-one").await;
+    let other = create_session(&fixture, &token, "wake-other").await;
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/events?after=1000000"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // A second stream of the same session: both must share the one listener.
+    let second = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/events?after=1000000"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        daimyo_store::log_wake::listener_attached(),
+    )
+    .await
+    .expect("the replica's one listener attaches");
+    assert_eq!(
+        daimyo_store::log_wake::subscribers(&session),
+        2,
+        "both open streams share the one fan-out entry"
+    );
+    assert_eq!(daimyo_store::log_wake::subscribers(&other), 0);
+
+    let seen = daimyo_store::log_wake::dispatched();
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let foreign = daimyo_types::events::CloudEvent::new(
+        "/test",
+        "/test",
+        daimyo_types::events::SESSION_V1,
+        0,
+        json!({"state": "other"}),
+    );
+    daimyo_store::sessions::append_event(&mut tx, &other.parse().unwrap(), foreign, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        daimyo_store::log_wake::dispatched_past(seen),
+    )
+    .await
+    .expect("the other session's notification was delivered");
+
+    let mut body = response.into_body().into_data_stream();
+    let mut second_body = second.into_body().into_data_stream();
+    // The other session's notification must not produce a frame here. Nothing
+    // else can: the ping and the backstop are both an hour out.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), body.next())
+            .await
+            .is_err(),
+        "a notification for another session emits nothing"
+    );
+
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let event = daimyo_types::events::CloudEvent::new(
+        "/test",
+        "/test",
+        daimyo_types::events::SESSION_V1,
+        0,
+        json!({"state": "woken"}),
+    );
+    daimyo_store::sessions::append_event(&mut tx, &session.parse().unwrap(), event, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), body.next())
+        .await
+        .expect("the wake delivers the stored event well inside the old 1s poll")
+        .unwrap()
+        .unwrap();
+    let frame = String::from_utf8(frame.to_vec()).unwrap();
+    assert!(frame.contains("\"state\":\"woken\""), "{frame}");
+    let again = tokio::time::timeout(std::time::Duration::from_secs(5), second_body.next())
+        .await
+        .expect("the second stream wakes from the same listener")
+        .unwrap()
+        .unwrap();
+    let again = String::from_utf8(again.to_vec()).unwrap();
+    assert!(again.contains("\"state\":\"woken\""), "{again}");
+    assert_eq!(daimyo_store::log_wake::subscribers(&session), 2);
 }
 
 #[tokio::test]

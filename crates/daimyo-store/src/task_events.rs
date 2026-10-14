@@ -104,6 +104,8 @@ pub async fn append_progress(
     )
     .execute(&mut *conn)
     .await?;
+    // The same transaction, so a listener sees the event the moment it commits.
+    crate::log_wake::notify_task(conn, task.as_str()).await?;
     Ok(row.sequence)
 }
 
