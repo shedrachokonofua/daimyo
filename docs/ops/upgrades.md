@@ -29,6 +29,15 @@ same answer where skopeo is installed. Set the chart values to
 can move; a digest cannot. Not every SHA has every image tagged: deploy a SHA
 that CI tagged for all the images you need.
 
+## Agent pod priority
+
+Task, session and script-runner pods take `priorityClassName` from
+`config.launcher.priorityClass` (empty by default, which omits the field).
+Without it they get the cluster default and higher-priority batch work can
+preempt them. On aether set `config.launcher.priorityClass` to `aether-app`.
+The class must already exist; creating a pod with the name needs no extra
+RBAC.
+
 ## CRDs
 
 The CRDs in `deploy/helm/daimyo/crds/` are installed by Helm on the first

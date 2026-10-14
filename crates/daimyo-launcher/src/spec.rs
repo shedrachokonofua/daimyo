@@ -109,6 +109,11 @@ impl std::fmt::Debug for LaunchSpec {
 pub struct KataConfig {
     /// `runtimeClassName` for task pods.
     pub runtime_class: String,
+    /// `priorityClassName` for task and session pods.
+    ///
+    /// Empty leaves the field unset, so the pod takes the cluster default
+    /// priority and can be preempted by higher-priority work.
+    pub priority_class: String,
     /// Default image of the `daimyo-sidecar` native sidecar.
     pub sidecar_image: String,
     /// `imagePullPolicy` applied to the sidecar and the agent.
@@ -129,6 +134,7 @@ impl Default for KataConfig {
     fn default() -> Self {
         Self {
             runtime_class: "kata".to_owned(),
+            priority_class: String::new(),
             sidecar_image: String::new(),
             image_pull_policy: "IfNotPresent".to_owned(),
             image_pull_secrets: Vec::new(),

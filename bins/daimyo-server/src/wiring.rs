@@ -590,6 +590,7 @@ async fn backend(config: &Config) -> Result<Arc<dyn Backend>, Error> {
         LauncherKind::Kata => {
             let mut cfg = KataConfig {
                 runtime_class: config.launcher.runtime_class.clone(),
+                priority_class: config.launcher.priority_class.clone(),
                 sidecar_image: config.launcher.sidecar_image.clone(),
                 ..KataConfig::default()
             };
@@ -626,6 +627,11 @@ async fn sandbox_service(config: &Config, store: &Store) -> Arc<daimyo_sandbox::
             .runtime_class
             .clone()
             .unwrap_or_else(|| config.launcher.runtime_class.clone()),
+        priority_class: config
+            .sandbox
+            .priority_class
+            .clone()
+            .unwrap_or_else(|| config.launcher.priority_class.clone()),
         image_pull_policy: config
             .sandbox
             .image_pull_policy

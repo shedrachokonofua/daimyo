@@ -128,6 +128,9 @@ data:
     [launcher]
     kind = {{ .Values.config.launcher.kind | quote }}
     runtimeClass = {{ .Values.config.launcher.runtimeClass | quote }}
+    {{- with .Values.config.launcher.priorityClass }}
+    priorityClass = {{ . | quote }}
+    {{- end }}
     sidecarImage = {{ default (include "daimyo.sidecarImage" .) .Values.config.launcher.sidecarImage | quote }}
     {{- with .Values.config.launcher.imagePullSecrets }}
     imagePullSecrets = {{ . | toJson }}

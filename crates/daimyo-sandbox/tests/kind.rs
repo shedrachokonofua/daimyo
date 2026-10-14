@@ -200,6 +200,7 @@ fn service(store: Store) -> SandboxService {
         store,
         SandboxConfig {
             runtime_class: "kata".to_owned(),
+            priority_class: String::new(),
             image_pull_policy: "IfNotPresent".to_owned(),
             image_pull_secrets: Vec::new(),
         },

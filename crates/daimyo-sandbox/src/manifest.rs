@@ -79,6 +79,8 @@ pub fn sandbox_pod(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Pod {
         },
         spec: Some(PodSpec {
             runtime_class_name: Some(cfg.runtime_class.clone()),
+            priority_class_name: (!cfg.priority_class.is_empty())
+                .then(|| cfg.priority_class.clone()),
             restart_policy: Some("Never".to_owned()),
             automount_service_account_token: Some(false),
             active_deadline_seconds: Some(req.ttl_seconds.max(1)),

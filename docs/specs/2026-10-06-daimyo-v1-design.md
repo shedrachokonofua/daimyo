@@ -455,7 +455,7 @@ Rejections return RFC 9457 problems (§16) and are audited; no task row is creat
 
 1. Before a fresh launch without a recorded backend handle, remove any deterministic pod, grants Secret and config ConfigMap left by an interrupted start. Broker then mints grants (§9) and writes them to a per-task Kubernetes Secret `task-<id>-grants` in `<org>-tasks`.
 2. Launcher creates the task pod:
-   - `runtimeClassName: kata`, `restartPolicy: Never`, `automountServiceAccountToken: false`, `activeDeadlineSeconds` = deadline + 300.
+   - `runtimeClassName: kata`, `restartPolicy: Never`, `automountServiceAccountToken: false`, `activeDeadlineSeconds` = deadline + 300. `priorityClassName` is `launcher.priorityClass` when that is set (Helm `config.launcher.priorityClass`); unset, the field is omitted and the pod takes the cluster default priority, which batch work can preempt.
    - Native sidecar `daimyo-sidecar` (init container with `restartPolicy: Always`) mounting the grants Secret; the agent container does not mount it. The sidecar and the sidecar-image init steps request 50m CPU and 64Mi but may burst to 500m CPU: under Kata the micro-VM boots within the pod's CPU quota, the sum of its containers' limits, so a tight limit stretches every start by seconds.
    - Agent container: revision image by digest, non-secret environment (§13.3), `/workspace` emptyDir sized by `resources.workspace`, `/run/config/bundle.json` from a per-revision ConfigMap, restricted security context, no privilege escalation.
    - Labels `daimyo.shdr.ch/org`, `/project`, `/agent`, `/task`; no owner reference, so tasks survive Daimyo restarts.
@@ -1203,7 +1203,7 @@ An org-scoped CR (every kind but `Org`) is refused unless its org is one this in
 
 - Read/watch the Daimyo CRDs in `org-*` namespaces; patch their status; patch the metadata of `Org`s (the deletion finalizer, §6.1).
 - In each org config namespace: `configmaps` get/list/watch, so `systemPrompt.configMap` and `configmap://` schema refs resolve; `agents` and `projects` create/patch/update/delete for API-managed writes. These write verbs are granted by namespaced Roles only, never the ClusterRole; no other configuration kinds gain write permissions. Ownership labels are enforced by the API, not Kubernetes RBAC.
-- In `*-tasks` namespaces only: `pods` create/get/list/watch/delete, `pods/exec` create/get (exec runs over a WebSocket, an HTTP GET), `pods/log` get, `secrets` create/get/delete, `configmaps` create/get/delete.
+- In `*-tasks` namespaces only: `pods` create/get/list/watch/delete, `pods/exec` create/get (exec runs over a WebSocket, an HTTP GET), `pods/log` get, `secrets` create/get/delete, `configmaps` create/get/delete. Setting `priorityClassName` on a pod needs no extra permission: the class is a name on the pod, not a resource the server reads.
 - No cluster-admin; no access to other namespaces.
 
 ### 18.3 External dependencies and the aether changes they need

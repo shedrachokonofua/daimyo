@@ -213,6 +213,13 @@ config:
     kind: kata
     # -- `runtimeClassName` for task pods.
     runtimeClass: kata
+    # -- `priorityClassName` for every agent pod (tasks, sessions, script
+    # runners). Empty leaves the field unset, so pods take the cluster
+    # default priority and can be preempted by higher-priority batch work.
+    # Set this to a class above that work (for example `aether-app`) so a
+    # running session is not evicted for a CI job. The class must already
+    # exist; setting it needs no extra RBAC beyond creating the pod.
+    priorityClass: ""
     # -- `daimyo-sidecar` image; defaults to `sidecarImage.*` when empty.
     sidecarImage: ""
     # -- `imagePullSecrets` set on every task pod (private registries).
