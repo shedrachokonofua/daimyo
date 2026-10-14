@@ -1191,7 +1191,7 @@ Live `text_delta` events are excluded from the event size/count limits (64 KiB /
 | `org-<org>` | `guest` | The org's CRDs, schema ConfigMaps; written by the org's repos via GitLab Agent `ci_access`, and API-managed Agents/Projects by `daimyo-server` |
 | `<org>-tasks` | `sandbox` | Task pods and sandbox pods (Kata), grants Secrets |
 
-Task namespaces use aether's existing `sandbox` tier (Kata required, no standing credentials). The tier's egress declarations for each `<org>-tasks` namespace list LiteLLM, GitLab, package registries, and the org's staging domains (`*.seven30.dev` for Seven30). Daimyo builds no egress feature of its own in v1 (D5).
+Task namespaces use aether's existing `sandbox` tier (Kata required, no standing credentials). The chart's pre-pull DaemonSet (`prepull.enabled`, on by default) pulls the sidecar image and every `[harness.images]` entry onto each node ahead of the first agent pod, using the launcher's `imagePullSecrets`; a new digest rolls it. See `docs/ops/upgrades.md`. The tier's egress declarations for each `<org>-tasks` namespace list LiteLLM, GitLab, package registries, and the org's staging domains (`*.seven30.dev` for Seven30). Daimyo builds no egress feature of its own in v1 (D5).
 
 API exposure: cluster DNS `daimyo-api.daimyo-system.svc` for in-cluster callers on the host; `https://daimyo.home.shdr.ch` through the LAN Caddy for vcluster callers (added to the vcluster SNI allowlist) and humans.
 

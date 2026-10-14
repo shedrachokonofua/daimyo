@@ -1,0 +1,119 @@
+{{- /* DaemonSet that pulls the sidecar and every configured harness image
+       onto each node an agent pod can land on, before a user-facing cold
+       start pays for the pull. One initContainer per image runs a STATIC
+       sleep copied out of the pause image (`prepull.pause`, busybox musl):
+       the sidecar is distroless (no shell, and its entrypoint serves the
+       proxy) and a harness image has no binary the chart can rely on. A
+       glibc busybox is dynamically linked and fails there (`GLIBC_2.38 not
+       found`); only a static build (`-musl`, `-uclibc`) runs. The pause
+       container holds the pod
+       so the pulled layers stay. A new digest changes the pod template, so
+       each deploy rolls the DaemonSet and pulls again. */ -}}
+{{- if .Values.prepull.enabled }}
+{{- $images := list (dict "name" "sidecar" "image" (default (include "daimyo.sidecarImage" .) .Values.config.launcher.sidecarImage)) }}
+{{- range $kind, $image := (.Values.config.harness).images }}
+{{- $images = append $images (dict "name" (printf "harness-%s" $kind) "image" $image) }}
+{{- end }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "daimyo.fullname" . }}-prepull
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+    app.kubernetes.io/component: prepull
+spec:
+  selector:
+    matchLabels:
+      {{- include "daimyo.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: prepull
+  template:
+    metadata:
+      labels:
+        {{- include "daimyo.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: prepull
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.config.launcher.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: pause-bin
+          image: {{ printf "%s:%s" .Values.prepull.pause.repository .Values.prepull.pause.tag }}
+          imagePullPolicy: {{ .Values.prepull.pause.pullPolicy }}
+          command: ["cp", "/bin/sleep", "/pause/sleep"]
+          volumeMounts:
+            - name: pause
+              mountPath: /pause
+          resources:
+            {{- toYaml .Values.prepull.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65534
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+        {{- range $images }}
+        - name: {{ .name | trunc 63 | trimSuffix "-" }}
+          image: {{ .image }}
+          imagePullPolicy: IfNotPresent
+          command: ["/pause/sleep", "0"]
+          volumeMounts:
+            - name: pause
+              mountPath: /pause
+              readOnly: true
+          resources:
+            {{- toYaml $.Values.prepull.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65534
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+        {{- end }}
+      containers:
+        - name: pause
+          image: {{ printf "%s:%s" .Values.prepull.pause.repository .Values.prepull.pause.tag }}
+          imagePullPolicy: {{ .Values.prepull.pause.pullPolicy }}
+          command: ["/bin/sleep", "infinity"]
+          resources:
+            {{- toYaml .Values.prepull.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65534
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+      volumes:
+        - name: pause
+          emptyDir: {}
+      {{- with .Values.prepull.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.prepull.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
