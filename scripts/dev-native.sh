@@ -37,6 +37,19 @@ in_nix() { nix shell "${PKGS[@]}" -c "$@"; }
 
 cluster_mode() { [ "${DAIMYO_DEV_SERVICES:-}" = "cluster" ]; }
 
+# Creates the dev bucket at the S3 endpoint `$1` with key `$2` and secret `$3`
+# (idempotent: an existing bucket is confirmed by a listing), with a
+# SigV4-signed request, so no AWS CLI is needed. The cluster store keeps its
+# data in an emptyDir, so every `env` re-runs this instead of trusting the
+# one-time init Job.
+ensure_bucket() {
+  local url="$1" key="$2" secret="$3"
+  curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$key:$secret" \
+    -X PUT "$url/daimyo-dev" 2>/dev/null ||
+    curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$key:$secret" \
+      "$url/daimyo-dev?list-type=2"
+}
+
 wait_for() { # name, command...
   local name="$1"; shift
   for _ in $(seq 1 60); do "$@" >/dev/null 2>&1 && return 0; sleep 0.5; done
@@ -123,11 +136,7 @@ JSON
     echo $! >"$STATE/s3.pid"
   fi
   wait_for s3 curl -fsS -o /dev/null "http://127.0.0.1:9000/status"
-  # Create the dev bucket (idempotent) with a SigV4-signed PUT; no AWS CLI needed.
-  curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user minioadmin:minioadmin \
-    -X PUT "http://127.0.0.1:9000/daimyo-dev" 2>/dev/null ||
-    curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user minioadmin:minioadmin \
-      "http://127.0.0.1:9000/daimyo-dev?list-type=2"
+  ensure_bucket http://127.0.0.1:9000 minioadmin minioadmin
   status
 }
 
@@ -162,6 +171,10 @@ env_vars() {
     secret="$(kubectl get secret -n "$NS" daimyo-dev-s3 -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d)"
     if [ -z "$key" ] || [ -z "$secret" ]; then
       echo "daimyo-dev-s3 Secret is missing; run scripts/dev-native.sh up first" >&2
+      return 1
+    fi
+    if ! ensure_bucket "http://${S3_HOST}:9000" "$key" "$secret"; then
+      echo "the dev bucket daimyo-dev could not be created at ${S3_HOST}; run scripts/dev-native.sh up" >&2
       return 1
     fi
     cat <<EOF
