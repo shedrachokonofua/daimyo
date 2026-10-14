@@ -126,7 +126,7 @@ pub(crate) async fn judge(
         Ok(task) => task,
         Err(err) => return Verdict::Fail(format!("task id: {err}")),
     };
-    let grade = match run_grader(deps, row, &task, &resolved, result, heart).await {
+    let grade = match Box::pin(run_grader(deps, row, &task, &resolved, result, heart)).await {
         Ok(Grading::Graded(grade)) => grade,
         Ok(Grading::Canceled) => return Verdict::Canceled,
         Err(message) => return Verdict::Fail(message),
@@ -151,7 +151,7 @@ pub(crate) async fn judge(
     if same_pod(deps, row).await {
         Verdict::RetrySamePod { feedback }
     } else {
-        match start_follow_up(deps, row, &resolved, feedback, heart).await {
+        match Box::pin(start_follow_up(deps, row, &resolved, feedback, heart)).await {
             Ok(task) => Verdict::RetryFollowUp { task },
             Err(message) => Verdict::Fail(message),
         }
@@ -508,7 +508,7 @@ async fn admit_child(
     let mut wait = ADMIT_RETRY_FIRST;
     loop {
         let request = build()?;
-        let problem = match admission.create_task(&principal, &request).await {
+        let problem = match Box::pin(admission.create_task(&principal, &request)).await {
             Ok(view) => return Ok(view),
             Err(problem) => problem,
         };

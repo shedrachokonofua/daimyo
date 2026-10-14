@@ -3495,10 +3495,13 @@ async fn an_adopted_canceling_task_waits_out_the_rest_of_its_grace() {
         elapsed >= grace - Duration::from_millis(500),
         "the adopter ended the task {elapsed:?} into a {grace:?} grace"
     );
-    // Adoption waits for the lease to expire, so a restarted grace would
-    // end at least a lease TTL after the original one.
+    // Adoption waits for the lease to expire before the adopter even starts,
+    // so a grace it restarted ends at least a lease TTL later than one it
+    // continued. The quarter second covers the scheduling between the
+    // terminal transition and this read; a restarted grace still ends about
+    // 350 ms past the bound.
     assert!(
-        elapsed < grace + LEASE_TTL,
+        elapsed < grace + LEASE_TTL + Duration::from_millis(250),
         "the adopter restarted the grace: {elapsed:?}"
     );
     assert_eq!(tasks_total(&metrics), 1.0);
