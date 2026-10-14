@@ -3408,7 +3408,10 @@ async fn a_second_engine_supervises_a_session_whose_supervisor_failed() {
     engine_b.await.expect("stops");
     let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
     let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
-    assert_eq!(first.state, TaskState::Lost, "{first:?}");
+    // A died before the agent accepted turn 1 (still `starting`, no
+    // `a2a_task_id`), so B delivers it on the relaunched pod instead of
+    // ending it `lost` (§8.5). Only a turn the dead pod accepted is lost.
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
     assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
 }
 
