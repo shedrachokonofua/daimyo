@@ -204,6 +204,7 @@ helm-test:
     - sh deploy/helm/storage-secret-test.sh
     - sh deploy/helm/rbac-test.sh
     - sh deploy/helm/operations-test.sh
+    - sh deploy/helm/prepull-test.sh
     - sh deploy/helm/networkpolicy-test.sh
 
 # Operations script tests, no cluster: the NATS restart gate against a fake

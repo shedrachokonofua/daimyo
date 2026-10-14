@@ -22,6 +22,34 @@ image:
 # Task pods get theirs from `config.launcher.imagePullSecrets` instead.
 imagePullSecrets: []
 
+# -- DaemonSet that pulls the sidecar and every `config.harness.images` entry
+# onto each node before the first agent pod on that node pays for it. Enabled
+# by default. It uses `config.launcher.imagePullSecrets` (the task pods' pull
+# secrets, not `imagePullSecrets` above) and rolls whenever a digest changes.
+prepull:
+  enabled: true
+  # -- Image that supplies the static `/bin/sleep` the initContainers run
+  # inside the distroless sidecar and the harness images, and that the pause
+  # container sleeps in. Must contain `/bin/sleep` and run as non-root.
+  pause:
+    repository: busybox
+    tag: "1.37"
+    pullPolicy: IfNotPresent
+  # -- Requests and limits for every pre-pull container. The initContainers
+  # exit immediately; the pause container holds the pod.
+  resources:
+    requests:
+      cpu: 1m
+      memory: 4Mi
+    limits:
+      cpu: 50m
+      memory: 16Mi
+  # -- Node selector for the DaemonSet. Task pods set none, so the default
+  # pulls onto every schedulable node. Set it to the nodes agents run on.
+  nodeSelector: {}
+  # -- Tolerations for the DaemonSet. Task pods set none.
+  tolerations: []
+
 # -- `daimyo-sidecar` image injected into every task pod (`launcher.sidecarImage`).
 sidecarImage:
   repository: registry.gitlab.home.shdr.ch/so/daimyo/daimyo-sidecar
