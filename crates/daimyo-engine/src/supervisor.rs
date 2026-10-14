@@ -54,6 +54,32 @@ fn resume_backoff(attempt: i32) -> Duration {
         .min(RESUME_RETRY_MAX)
 }
 
+/// The first wait before reopening a severed stream whose instance is still
+/// alive (§8.5).
+const SEVER_BACKOFF_FIRST: Duration = Duration::from_millis(500);
+
+/// The longest wait between two reopens of a severed stream.
+const SEVER_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Consecutive severings with no relayed progress after which a still-alive
+/// instance is treated as unresponsive (§8.5).
+///
+/// The wait before attempt `n` (1-based) is 0.5 s doubled, capped at 30 s.
+/// The waits before the reopens — attempts 1 through 25 — sum to 601.5 s,
+/// about ten minutes. The next severing with still no progress, the 26th,
+/// ends the task through `lost_or_resume` instead of reopening again. The
+/// task deadline bounds the wait regardless.
+const SEVER_UNRESPONSIVE: u32 = 26;
+
+/// The wait before reopening a stream severed `attempt` times in a row with no
+/// relayed progress (1-based): 0.5 s, 1 s, 2 s, … capped at [`SEVER_BACKOFF_MAX`].
+fn sever_backoff(attempt: u32) -> Duration {
+    let doublings = attempt.saturating_sub(1).min(16);
+    SEVER_BACKOFF_FIRST
+        .saturating_mul(1_u32 << doublings)
+        .min(SEVER_BACKOFF_MAX)
+}
+
 /// How often a supervisor looks for a cancellation request while streaming.
 const CANCEL_POLL: Duration = Duration::from_millis(250);
 
@@ -82,10 +108,11 @@ pub enum SuperviseOutcome {
     LostLease,
     /// The replica is shutting down; the lease is released for adoption.
     Shutdown,
-    /// An adoption stream was severed while the retry is still unspent.
+    /// A stream was severed while the instance is still alive (§8.5).
     ///
-    /// Internal to [`Supervisor::reattach`]: the loop re-locates the instance
-    /// and opens a fresh resubscribe. Never escapes a single supervision.
+    /// Internal to [`Supervisor::reattach`]: the loop waits out the sever
+    /// backoff, re-locates the instance and opens a fresh resubscribe. Never
+    /// escapes a single supervision.
     RetryReattach,
     /// The outcome loop kept the task running for another attempt in the same
     /// pod (§6.4). The supervisor sends the next message instead of ending.
@@ -187,12 +214,19 @@ struct Supervisor {
     /// so every agent event lands in `task_events` exactly once, however many
     /// times the task is adopted or reattached.
     skip_replayed: u64,
-    /// Reattach attempts already spent on this supervision (§8.5).
+    /// Consecutive severings of this supervision with no relayed progress
+    /// between them (§8.5).
     ///
-    /// The adopter retries a severed resubscribe stream exactly once when the
-    /// backend still reports the instance alive; steady-state consumption
-    /// never retries and treats a break as the instance being gone.
-    reattached: u8,
+    /// While the backend still reports the instance alive, each severing
+    /// reopens the recorded A2A task's stream after a backoff. Any relayed
+    /// event resets the streak. After [`SEVER_UNRESPONSIVE`] severings with
+    /// no progress the agent is treated as unresponsive.
+    reattached: u32,
+    /// The sever bound was reached while the instance was still alive (§8.5).
+    ///
+    /// Counts as gone for [`Self::lost_or_resume`]: a durable task resumes,
+    /// and that resume finishes this pod before it starts the next one.
+    unresponsive: bool,
     /// The resume context the relaunched agent receives (§8.7); `None` on a
     /// first launch.
     resume: Option<TaskResume>,
@@ -233,6 +267,7 @@ impl Supervisor {
             relayed: 0,
             skip_replayed: 0,
             reattached: 0,
+            unresponsive: false,
             resume: None,
         })
     }
@@ -451,7 +486,11 @@ impl Supervisor {
                     // instead of opening a second agent task. Anything else flows
                     // through unchanged.
                     if matches!(outcome, SuperviseOutcome::RetryReattach) {
-                        return self.reattach(shutdown).await;
+                        // `reattach` owns the reopen loop. Boxing it keeps
+                        // that state machine off this frame: a stream that
+                        // breaks until the deadline would otherwise overflow
+                        // the task's stack.
+                        return Box::pin(self.reattach(shutdown)).await;
                     }
                     if matches!(outcome, SuperviseOutcome::RetryOutcome) {
                         continue;
@@ -603,23 +642,29 @@ impl Supervisor {
 
     /// Adopts a task whose instance is still there (§8.5).
     ///
-    /// A stream severed while the backend still reports the instance alive
-    /// is retried exactly once, by reopening the recorded A2A task's stream
-    /// (never a fresh `message_stream`, which would execute the agent twice).
-    /// The resubscribe identity check guards against split-brain replay, so
-    /// reopening distinguishes a transient RST from a dead agent. A second
-    /// severing, a missing instance, or an unknown task id means `lost` as
-    /// before. `consume_stream` reports a severed tail back here through
-    /// [`SuperviseOutcome::RetryReattach`] only when the retry is still
-    /// unspent.
+    /// A stream severed while the backend still reports the instance alive is
+    /// reopened — the recorded A2A task's stream, never a fresh
+    /// `message_stream`, which would execute the agent twice — after a backoff
+    /// that doubles while no progress arrives. The resubscribe identity check
+    /// guards against split-brain replay. A missing instance, an unknown task
+    /// id, or [`SEVER_UNRESPONSIVE`] severings with no progress means `lost`
+    /// (a durable task resumes). `consume_stream` reports a severed tail back
+    /// here through [`SuperviseOutcome::RetryReattach`].
     async fn reattach(
         &mut self,
         shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
-        // The counter survives across the retry: a second severing means the
-        // instance is really gone, not flapping.
         loop {
-            let outcome = self.reattach_once(shutdown).await?;
+            // A severing already counted in `reattached` waits out its
+            // backoff before the reopen. Adoption enters with a zero streak
+            // and resubscribes at once.
+            if self.reattached > 0 {
+                let wait = sever_backoff(self.reattached);
+                if let Some(ended) = Box::pin(self.wait_for_resume(wait, shutdown)).await? {
+                    return Ok(ended);
+                }
+            }
+            let outcome = Box::pin(self.reattach_once(shutdown)).await?;
             if !matches!(outcome, SuperviseOutcome::RetryReattach) {
                 return Ok(outcome);
             }
@@ -632,11 +677,12 @@ impl Supervisor {
         shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
         let Some(handle) = self.row.backend_handle.clone().map(Handle) else {
-            return self.lost_or_resume(None).await;
+            // Settlement does not fit in this frame (§8.7).
+            return Box::pin(self.lost_or_resume(None)).await;
         };
         let url = match self.deps.backend.locate(&handle).await {
             Ok(Some(url)) => url,
-            Ok(None) => return self.lost_or_resume(None).await,
+            Ok(None) => return Box::pin(self.lost_or_resume(None)).await,
             Err(err) => return Err(StepError::Failed(err.to_string())),
         };
         let client = A2aClient::new(self.deps.a2a_http.clone(), url)
@@ -655,8 +701,10 @@ impl Supervisor {
         let mut opened = match opened {
             Ok(stream) => stream,
             Err(err) => {
-                warn!(error = %err, "reattach failed; the instance is treated as gone");
-                return self.lost_or_resume(None).await;
+                // The instance was just located alive; a refused reopen is
+                // another severing, not proof it is gone (§8.5).
+                warn!(error = %err, "reattach failed; checking whether the instance is still alive");
+                return Box::pin(self.stream_severed(err)).await;
             }
         };
         // The resubscribe's opening item is the replayed A2A task, already
@@ -692,7 +740,7 @@ impl Supervisor {
             self.skip_replayed = stored;
             self.relayed = stored;
         }
-        self.consume_stream(client, opened, shutdown).await
+        Box::pin(self.consume_stream(client, opened, shutdown)).await
     }
 
     /// Relays the stream until a terminal event, a cap, a cancel, or shutdown.
@@ -701,8 +749,9 @@ impl Supervisor {
     /// Daimyo task's current state (§8.5): only the tail's terminal event may move
     /// the Daimyo task, and a verdict the Daimyo task already holds is acknowledged
     /// without moving it. A severed tail with a committed A2A task id and a live
-    /// instance reports [`SuperviseOutcome::RetryReattach`] once; callers divert that
-    /// into [`Self::reattach`], which reopens the recorded A2A task's stream.
+    /// instance reports [`SuperviseOutcome::RetryReattach`]; callers divert that
+    /// into [`Self::reattach`], which reopens the recorded A2A task's stream
+    /// after a backoff.
     async fn consume_stream(
         &mut self,
         client: A2aClient,
@@ -761,57 +810,64 @@ impl Supervisor {
                             malformed += 1;
                             if malformed > MALFORMED_BOUND {
                                 warn!(error = %err, consecutive = malformed, "too many malformed agent events in a row; treating the stream as severed");
-                                return self.stream_severed(err).await;
+                                return Box::pin(self.stream_severed(err)).await;
                             }
                             warn!(error = %err, "skipping malformed agent event");
                         }
                         Some(Err(err)) => {
-                            return self.stream_severed(err).await;
+                            return Box::pin(self.stream_severed(err)).await;
                         }
-                        None => return self.lost_or_resume(None).await,
+                        // Boxed so settlement stays out of the stream loop's frame.
+                        None => return Box::pin(self.lost_or_resume(None)).await,
                     }
                 }
             }
         }
     }
 
-    /// Handles a severed tail: retry once when the instance is alive and the
-    /// task id is known, else `lost` as before.
+    /// Handles a severed tail (§8.5).
     ///
-    /// `relayed` counts the replay events already persisted, so the log shows
-    /// whether the open and replay worked before the break: a nonzero count
-    /// means the severing is mid-tail (pod restart or network RST), not a bad
-    /// open. The retry reopens the RECORDED task's stream — never a fresh
-    /// `message_stream` — so the agent is not executed twice. It fires for
-    /// any consumer (launch or adoption) because a launch stream whose task
-    /// id is already committed is observationally identical to a resubscribe:
-    /// same task, same replay, same identity check on reopen.
+    /// Every severing locates the instance. Alive, and still under
+    /// [`SEVER_UNRESPONSIVE`] consecutive severings with no relayed progress,
+    /// reopens the recorded A2A task's stream after a backoff — never a fresh
+    /// `message_stream`, so the agent is not executed twice. Only `Ok(None)`
+    /// (the instance is gone), a severing before the A2A task id was recorded,
+    /// or a missing backend handle goes to [`Self::lost_or_resume`]. A locate
+    /// error fails the step so adoption retries it; it is not treated as loss.
+    ///
+    /// `relayed` counts the events already persisted, so the log shows whether
+    /// the open and replay worked before the break: a nonzero count means the
+    /// severing is mid-tail (pod restart or network RST), not a bad open. It
+    /// fires for any consumer (launch or adoption) because a launch stream
+    /// whose task id is already committed is observationally identical to a
+    /// resubscribe: same task, same replay, same identity check on reopen.
     async fn stream_severed(
         &mut self,
         err: daimyo_a2a::A2aError,
     ) -> Result<SuperviseOutcome, StepError> {
         let relayed = self.relayed;
-        if self.reattached > 0 {
-            warn!(error = %err, relayed, "stream failed; the instance is treated as gone");
-            return self.lost_or_resume(None).await;
-        }
         if self.row.a2a_task_id.is_none() {
             warn!(error = %err, relayed, "stream failed before the A2A task id was recorded; the instance is treated as gone");
-            return self.lost_or_resume(None).await;
+            return Box::pin(self.lost_or_resume(None)).await;
         }
         let alive = match self.row.backend_handle.clone().map(Handle) {
             Some(handle) => self.deps.backend.locate(&handle).await,
-            None => return self.lost_or_resume(None).await,
+            None => return Box::pin(self.lost_or_resume(None)).await,
         };
         match alive {
+            Ok(Some(_)) if self.reattached + 1 >= SEVER_UNRESPONSIVE => {
+                warn!(error = %err, relayed, attempt = self.reattached, "stream severed {SEVER_UNRESPONSIVE} times with no progress; the agent is unresponsive");
+                self.unresponsive = true;
+                Box::pin(self.lost_or_resume(None)).await
+            }
             Ok(Some(_)) => {
-                self.reattached += 1;
-                warn!(error = %err, relayed, attempt = self.reattached, "stream severed but the instance is alive; reopening the recorded task's stream once");
+                self.reattached = self.reattached.saturating_add(1);
+                warn!(error = %err, relayed, attempt = self.reattached, "stream severed but the instance is alive; reopening the recorded task's stream");
                 Ok(SuperviseOutcome::RetryReattach)
             }
             Ok(None) => {
                 warn!(error = %err, relayed, "stream failed and the instance is gone");
-                self.lost_or_resume(None).await
+                Box::pin(self.lost_or_resume(None)).await
             }
             Err(locate_err) => Err(StepError::Failed(locate_err.to_string())),
         }
@@ -864,6 +920,9 @@ impl Supervisor {
             return Ok(());
         }
         self.relayed += 1;
+        // A stored event is progress: the next severing starts its backoff
+        // over instead of counting toward the unresponsive bound (§8.5).
+        self.reattached = 0;
         let data = serde_json::to_value(&event).expect("agent event serializes");
         let bytes = serde_json::to_vec(&data)
             .expect("agent event serializes")
@@ -1285,9 +1344,10 @@ impl Supervisor {
     ///
     /// `relaunch` names the relaunch that failed, when the loss is one: a task
     /// with no spare budget then says why it ended instead of only that its pod
-    /// disappeared. Only a confirmed-gone instance resumes — a live one whose
-    /// stream broke reattaches or ends `lost` exactly as before, so an agent is
-    /// never executed twice.
+    /// disappeared. A live instance whose stream broke is reattached, never
+    /// resumed from here, so an agent is never executed twice; only a
+    /// confirmed-gone instance, or one that stayed silent through the sever
+    /// bound, reaches this path.
     async fn lost_or_resume(
         &mut self,
         relaunch: Option<String>,
@@ -1323,6 +1383,11 @@ impl Supervisor {
     /// the instance is re-checked for up to `GONE_WAIT`. Any error, or an instance
     /// still present at the end of the wait, counts as not gone.
     async fn instance_gone(&self) -> bool {
+        // The sever bound already decided this live agent is unresponsive.
+        // Waiting out `GONE_WAIT` would still see the pod and refuse a resume.
+        if self.unresponsive {
+            return true;
+        }
         let Some(handle) = self.row.backend_handle.clone().map(Handle) else {
             return true;
         };
@@ -1358,6 +1423,9 @@ impl Supervisor {
         &mut self,
         shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
+        // The replacement pod is a new instance: a later loss checks it
+        // instead of treating this bound as still in force.
+        self.unresponsive = false;
         let task = self.task_id()?;
         let used = {
             let mut tx = self
@@ -2187,7 +2255,7 @@ enum StepError {
 
 #[cfg(test)]
 mod tests {
-    use super::resume_backoff;
+    use super::{SEVER_UNRESPONSIVE, resume_backoff, sever_backoff};
     use daimyo_types::contract::TaskContext;
     use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
     use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
@@ -2202,6 +2270,22 @@ mod tests {
         assert_eq!(resume_backoff(3), Duration::from_secs(4));
         assert_eq!(resume_backoff(7), Duration::from_secs(60));
         assert_eq!(resume_backoff(i32::MAX), Duration::from_secs(60));
+    }
+
+    /// The waits through the unresponsive bound cover about ten minutes, and
+    /// the schedule saturates at its cap instead of overflowing (§8.5).
+    #[test]
+    fn the_sever_backoff_doubles_from_half_a_second_to_its_cap() {
+        assert_eq!(sever_backoff(1), Duration::from_millis(500));
+        assert_eq!(sever_backoff(2), Duration::from_secs(1));
+        assert_eq!(sever_backoff(3), Duration::from_secs(2));
+        assert_eq!(sever_backoff(7), Duration::from_secs(30));
+        assert_eq!(sever_backoff(u32::MAX), Duration::from_secs(30));
+        let window: Duration = (1..SEVER_UNRESPONSIVE).map(sever_backoff).sum();
+        assert!(
+            window >= Duration::from_secs(10 * 60) && window < Duration::from_secs(11 * 60),
+            "the unresponsive window is about ten minutes, got {window:?}"
+        );
     }
 
     /// Every `http` grant reaches the agent as `DAIMYO_HTTP_<GRANT>_URL`, the

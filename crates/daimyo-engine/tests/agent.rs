@@ -37,6 +37,12 @@ pub enum Mode {
     Garbage,
     /// Emit one event, then end the stream inside the next event.
     Truncated,
+    /// End the body mid-frame `sever` times, then finish the stream.
+    ///
+    /// The instance stays up the whole time, so a supervisor that checks it
+    /// finds it alive and reopens the recorded task. `0` runs straight to
+    /// the verdict; `u32::MAX` never runs out of breaks.
+    Flap { sever: u32 },
     /// Complete with `{"blocked": {reason, details}}`.
     Blocked,
     /// End the task in state `failed`.
@@ -251,6 +257,7 @@ async fn rpc_with_gate(
     if mode == Mode::Garbage {
         return garbage_sse();
     }
+    let flap_id = scripted_task_id(&message.input);
     let mut stream = events(mode, message.input);
     if let Some((gate, gate_index)) = gate {
         stream = stream
@@ -268,6 +275,10 @@ async fn rpc_with_gate(
     }
     if mode == Mode::Truncated {
         return truncated_sse(request.id, stream);
+    }
+    if let Mode::Flap { sever } = mode {
+        arm_sever(&flap_id, sever);
+        return flap_sse(request.id, stream, sever);
     }
     sse(request.id, stream, mode == Mode::Malformed)
 }
@@ -287,6 +298,13 @@ fn mode_of(input: &Value) -> Mode {
         Some("malformed") => Mode::Malformed,
         Some("garbage") => Mode::Garbage,
         Some("truncated") => Mode::Truncated,
+        Some("flap") => Mode::Flap {
+            sever: input
+                .get("sever")
+                .and_then(Value::as_u64)
+                .and_then(|sever| u32::try_from(sever).ok())
+                .unwrap_or(0),
+        },
         _ if input.get("rubric").is_some() => Mode::Grade,
         _ => Mode::Echo,
     }
@@ -315,11 +333,22 @@ fn resubscribe(request: &JsonRpcRequest<Value>) -> Response {
         return failure(request.id.clone(), -32001, "task not found");
     };
     let mode = mode_of(&input);
-    sse(
-        request.id.clone(),
-        events(mode, input),
-        mode == Mode::Malformed,
-    )
+    let stream = events(mode, input);
+    if mode == Mode::Truncated {
+        return truncated_sse(request.id.clone(), stream);
+    }
+    if let Mode::Flap { .. } = mode {
+        // Each reopen spends one severing of this task. `u32::MAX` never runs
+        // out: the agent stays alive and never reaches a verdict.
+        let id = request
+            .params
+            .as_ref()
+            .and_then(|params| params.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return flap_sse(request.id.clone(), stream, take_sever(id));
+    }
+    sse(request.id.clone(), stream, mode == Mode::Malformed)
 }
 
 /// The stream one mode produces: the opening task, one event, one terminal.
@@ -350,14 +379,17 @@ fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, Strea
         false,
     );
     let terminal = match mode {
-        Mode::Echo | Mode::Malformed | Mode::Refuse | Mode::Garbage | Mode::Truncated => {
-            status_event(
-                &task_id,
-                TaskState::Completed,
-                json!({"result": {"echo": input}}),
-                true,
-            )
-        }
+        Mode::Echo
+        | Mode::Malformed
+        | Mode::Refuse
+        | Mode::Garbage
+        | Mode::Truncated
+        | Mode::Flap { .. } => status_event(
+            &task_id,
+            TaskState::Completed,
+            json!({"result": {"echo": input}}),
+            true,
+        ),
         Mode::Blocked => status_event(
             &task_id,
             TaskState::Completed,
@@ -543,4 +575,42 @@ fn truncated_sse(
         .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
         .body(Body::from_stream(body))
         .expect("response")
+}
+
+/// Severings each flapping task still owes, shared by its first stream and
+/// every resubscribe of it. Keyed by the scripted task id so parallel tests
+/// do not spend each other's breaks.
+static SEVERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn arm_sever(task_id: &str, sever: u32) {
+    SEVERS
+        .lock()
+        .expect("sever lock")
+        .insert(task_id.to_owned(), sever);
+}
+
+/// The severings still owed after spending one reopen. `u32::MAX` never spends.
+fn take_sever(task_id: &str) -> u32 {
+    let mut severs = SEVERS.lock().expect("sever lock");
+    let left = severs.get(task_id).copied().unwrap_or(0);
+    if left == u32::MAX {
+        return u32::MAX;
+    }
+    let next = left.saturating_sub(1);
+    severs.insert(task_id.to_owned(), next);
+    next
+}
+
+/// A stream that ends mid-frame while `sever` is still owed, and runs to its
+/// verdict once nothing is owed. `u32::MAX` ends mid-frame on every open.
+fn flap_sse(
+    id: Value,
+    events: impl futures::Stream<Item = StreamResult> + Send + 'static,
+    sever: u32,
+) -> Response {
+    if sever == 0 {
+        return sse(id, events, false);
+    }
+    truncated_sse(id, events)
 }

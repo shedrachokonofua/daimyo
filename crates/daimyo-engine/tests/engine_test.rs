@@ -1020,6 +1020,7 @@ async fn cancellation_drains_final_events_past_live_deltas() {
     let backend = Arc::new(ScriptedBackend {
         agent,
         calls: Mutex::new(Vec::new()),
+        located: Mutex::new(Vec::new()),
         gone: std::sync::atomic::AtomicBool::new(false),
     });
     let base = harness.deps_with_backend(Duration::from_secs(30), backend);
@@ -2875,6 +2876,8 @@ async fn listing_tasks_pages_newest_first() {
 struct ScriptedBackend {
     agent: ScriptedAgent,
     calls: Mutex<Vec<String>>,
+    /// When each `locate` ran, on the tokio clock.
+    located: Mutex<Vec<tokio::time::Instant>>,
     gone: std::sync::atomic::AtomicBool,
 }
 
@@ -2888,6 +2891,7 @@ impl ScriptedBackend {
         Self {
             agent: ScriptedAgent::spawn().await,
             calls: Mutex::new(Vec::new()),
+            located: Mutex::new(Vec::new()),
             gone: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -2919,6 +2923,10 @@ impl Backend for ScriptedBackend {
 
     async fn locate(&self, _handle: &Handle) -> Result<Option<Url>, LaunchError> {
         self.calls.lock().expect("lock").push("locate".to_owned());
+        self.located
+            .lock()
+            .expect("lock")
+            .push(tokio::time::Instant::now());
         if self.gone.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(None);
         }
@@ -5013,6 +5021,149 @@ async fn a_stream_ending_inside_an_event_with_the_pod_gone_ends_lost() {
     assert!(
         backend.count("locate") >= 1,
         "a transport failure checks whether the instance is still there"
+    );
+}
+
+/// The same transport failure with the instance still alive reopens the
+/// recorded task instead of ending it (§8.5). This agent truncates every
+/// stream and stores no progress, so the task ends when its deadline passes
+/// during the sever backoff, not on the second severing.
+#[tokio::test]
+async fn a_live_stream_that_keeps_breaking_waits_out_its_deadline() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Truncated).await);
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let mut request = harness.request(AGENT, json!({"mode": "truncated"}));
+    request.deadline = Some(Duration::from_secs(3));
+    let created = Admission::new(deps.clone())
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::TimedOut);
+    assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
+    assert!(
+        backend.count("locate") >= 1,
+        "a live instance is checked before the stream is reopened"
+    );
+}
+
+/// Three transport failures with the instance alive reopen the recorded task
+/// and the task finishes (§8.5). Each agent event is stored once: the replay
+/// on every resubscribe is skipped. A fresh `message/stream` would re-arm the
+/// sever count and never reach the verdict, so finishing is the reopen.
+#[tokio::test]
+async fn a_live_stream_severed_three_times_finishes_with_each_event_once() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Echo).await);
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let nonce = ulid::Ulid::generate().to_string();
+    let input = json!({"mode": "flap", "sever": 3, "nonce": nonce});
+    let created = Admission::new(deps.clone())
+        .create_task(&harness.principal(), &harness.request(AGENT, input.clone()))
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(row.result, Some(json!({"echo": input})));
+    let progress = harness.progress(&created.id).await;
+    assert_eq!(
+        progress.len(),
+        1,
+        "the replay of each reopen is stored once"
+    );
+    assert_eq!(progress[0]["text"], json!("working"));
+    assert_eq!(
+        backend.count("start"),
+        1,
+        "the agent was not launched again"
+    );
+    assert!(
+        backend.count("locate") >= 3,
+        "each severing located the live instance, got {}",
+        backend.count("locate")
+    );
+}
+
+/// A severing whose instance is gone ends the task `lost` (§8.5).
+#[tokio::test]
+async fn a_severed_stream_with_the_instance_gone_ends_lost() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Echo).await);
+    backend.vanish();
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let nonce = ulid::Ulid::generate().to_string();
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "flap", "sever": 3, "nonce": nonce})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Lost);
+    assert_eq!(row.failure_reason, Some(FailureReason::Lost));
+    assert!(backend.count("locate") >= 1, "the loss checks the instance");
+    assert_eq!(
+        backend.count("start"),
+        1,
+        "a gone instance is not relaunched"
+    );
+}
+
+/// Severing with no progress while the instance stays alive ends the task once
+/// the unresponsive bound is reached (§8.5), and not on the second break.
+#[tokio::test]
+async fn a_live_stream_that_never_makes_progress_ends_after_the_bound() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Echo).await);
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let nonce = ulid::Ulid::generate().to_string();
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(
+                AGENT,
+                json!({"mode": "flap", "sever": u32::MAX, "nonce": nonce}),
+            ),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20 * 60);
+    let row = loop {
+        let row = harness.row(&created.id).await;
+        if row.state.is_terminal() {
+            break row;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the unresponsive bound never ended the task"
+        );
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    };
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Lost);
+    assert_eq!(row.failure_reason, Some(FailureReason::Lost));
+    assert!(
+        harness.progress(&created.id).await.is_empty(),
+        "no progress arrived between the severings"
+    );
+    assert!(
+        backend.count("locate") >= 26,
+        "every severing located the live instance, got {}",
+        backend.count("locate")
     );
 }
 
