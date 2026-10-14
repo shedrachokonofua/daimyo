@@ -6962,17 +6962,11 @@ async fn manifest_of(id: &SessionId) -> daimyo_archive::journal::Manifest {
 /// The user turns of the newest launch of `id`.
 fn launched_history(backend: &RecordingBackend, id: &SessionId) -> Vec<u32> {
     backend
-        .specs()
-        .iter()
+        .messages()
+        .into_iter()
         .rev()
-        .find(|spec| {
-            spec.task
-                .session
-                .as_ref()
-                .is_some_and(|session| &session.id == id)
-        })
-        .and_then(|spec| spec.task.session.as_ref())
-        .and_then(|session| session.history.clone())
+        .find_map(|message| message.task.session.filter(|session| session.id == *id))
+        .and_then(|session| session.history)
         .unwrap_or_default()
         .iter()
         .filter(|entry| entry.role == daimyo_types::contract::SessionRole::User)
@@ -7025,9 +7019,15 @@ async fn rewinding_drops_later_turns_and_continues_monotone() {
     assert_eq!(
         launched_history(&backend, &id),
         vec![1],
-        "the relaunch's transcript hides the superseded turn"
+        "the relaunch transcript hides the superseded turn"
     );
-    // Regenerating is the same call with the dropped turn's own input.
+}
+
+/// Regenerating is the same call with the dropped turn's own input, and
+/// deleting queues nothing (§11a.7).
+#[tokio::test]
+async fn rewinding_regenerates_a_turn_and_deletes_without_queueing() {
+    let (harness, _, _, sessions, id) = rewind_setup().await;
     let regenerated = sessions
         .rewind(
             &harness.principal(),
@@ -7045,9 +7045,14 @@ async fn rewinding_drops_later_turns_and_continues_monotone() {
         .await
         .expect("regenerated");
     let again = regenerated.turn.expect("regenerate queued a turn");
-    assert_eq!(again.task.turn, Some(4));
+    assert_eq!(again.task.turn, Some(3));
     assert_eq!(again.task.parent_turn, Some(1));
-    // Deleting queues nothing.
+}
+
+/// A rewind without a message ends the chain and queues nothing (§11a.7).
+#[tokio::test]
+async fn rewinding_without_a_message_queues_nothing() {
+    let (harness, _, _, sessions, id) = rewind_setup().await;
     let deleted = sessions
         .rewind(
             &harness.principal(),
@@ -7121,14 +7126,9 @@ async fn a_cold_session_rewinds_from_the_journal_without_a_pod() {
     let (harness, backend, deps, sessions, id) = rewind_setup().await;
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     assert!(
-        daimyo_store::sessions::transition(
-            &mut conn,
-            &id,
-            SessionState::Hot,
-            SessionState::Cold
-        )
-        .await
-        .unwrap()
+        daimyo_store::sessions::transition(&mut conn, &id, SessionState::Hot, SessionState::Cold)
+            .await
+            .unwrap()
     );
     conn.close().await.unwrap();
     let before = backend.specs().len();
@@ -7171,16 +7171,15 @@ async fn a_cold_session_rewinds_from_the_journal_without_a_pod() {
         )
         .await
         .expect("the message queues");
-    assert_eq!(resumed.turn.expect("queued").task.turn, Some(8));
+    assert_eq!(resumed.turn.expect("queued").task.turn, Some(3));
     let (engine, shutdown) = start(deps);
     until_turn(&harness, &id, |turn| {
-        turn.turn == Some(8) && turn.state.is_terminal()
+        turn.turn == Some(3) && turn.state.is_terminal()
     })
     .await;
     shutdown.cancel();
     engine.await.expect("stops");
 }
-
 
 #[tokio::test]
 async fn a_cold_rewind_restores_from_the_journal_alone() {
@@ -7205,7 +7204,7 @@ async fn a_cold_rewind_restores_from_the_journal_alone() {
         .expect("rewound");
     let (engine, shutdown) = start(deps);
     until_turn(&harness, &id, |turn| {
-        turn.turn == Some(9) && turn.state.is_terminal()
+        turn.turn == Some(3) && turn.state.is_terminal()
     })
     .await;
     shutdown.cancel();
@@ -7388,7 +7387,7 @@ async fn a_forks_first_message_delivers_its_files() {
         .expect("forked");
     let (engine, shutdown) = start(deps);
     until_turn(&harness, &forked.id, |turn| {
-        turn.turn == Some(4) && turn.state.is_terminal()
+        turn.turn == Some(3) && turn.state.is_terminal()
     })
     .await;
     shutdown.cancel();
