@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM tasks\n               WHERE session_id = $1\n                 AND state IN ('pending', 'admitted', 'starting', 'running', 'canceling')\n           ) AS \"busy!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "busy!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "14903b71782e3c71881c2c57cb07e0de4a1ee73f7fbaea4af0a5afd93b9dd262"
+}

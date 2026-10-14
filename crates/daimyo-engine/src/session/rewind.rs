@@ -81,6 +81,7 @@ pub struct RewindMessage {
 }
 
 /// What [`Sessions::rewind`] did.
+#[derive(Debug)]
 pub struct Rewind {
     /// The session after the rewind.
     pub session: SessionView,

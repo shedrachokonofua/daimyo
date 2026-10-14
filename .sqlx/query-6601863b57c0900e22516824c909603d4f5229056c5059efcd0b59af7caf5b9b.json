@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint\n        FROM tasks\n        WHERE ($1::text IS NULL OR org_id = $1)\n          AND ($2::text IS NULL OR project = $2)\n          AND ($3::text IS NULL OR agent = $3)\n          AND ($4::text IS NULL OR state = $4)\n          AND ($5::text IS NULL OR id < $5)\n        ORDER BY id DESC\n        LIMIT $6\n        ",
+  "query": "\n        UPDATE tasks\n        SET lease_owner = $1, lease_expires_at = $2, updated_at = now()\n        WHERE id IN (\n            SELECT id\n            FROM tasks\n            WHERE state = $3 AND deadline > now()\n              AND (lease_expires_at IS NULL OR lease_expires_at < now())\n            ORDER BY id\n            FOR UPDATE SKIP LOCKED\n            LIMIT $4\n        )\n        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,\n                  input, result, blocked, trigger, principal, act, deadline, lease_owner,\n                  lease_expires_at, backend_handle, session_id, created_at, updated_at,\n                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by\n        ",
   "describe": {
     "columns": [
       {
@@ -343,14 +343,56 @@
             "name": "fingerprint"
           }
         }
+      },
+      {
+        "ordinal": 31,
+        "name": "turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "turn"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "parent_turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "parent_turn"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "superseded_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "superseded_at"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "superseded_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "superseded_by"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Text",
-        "Text",
-        "Text",
-        "Text",
+        "Timestamptz",
         "Text",
         "Int8"
       ]
@@ -386,8 +428,12 @@
       true,
       true,
       false,
+      true,
+      true,
+      true,
+      true,
       true
     ]
   },
-  "hash": "f77acc57fd029ea147dc8ff7a51699816995659acff3deb4429add1a5efdca75"
+  "hash": "6601863b57c0900e22516824c909603d4f5229056c5059efcd0b59af7caf5b9b"
 }

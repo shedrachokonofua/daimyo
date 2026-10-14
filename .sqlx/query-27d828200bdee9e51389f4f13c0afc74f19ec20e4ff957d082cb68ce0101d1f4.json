@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint FROM tasks WHERE session_id = $1 AND state = 'pending' ORDER BY created_at, id LIMIT 1",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by\n        FROM tasks\n        WHERE id = $1\n        FOR UPDATE\n        ",
   "describe": {
     "columns": [
       {
@@ -343,6 +343,50 @@
             "name": "fingerprint"
           }
         }
+      },
+      {
+        "ordinal": 31,
+        "name": "turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "turn"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "parent_turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "parent_turn"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "superseded_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "superseded_at"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "superseded_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "superseded_by"
+          }
+        }
       }
     ],
     "parameters": {
@@ -381,8 +425,12 @@
       true,
       true,
       false,
+      true,
+      true,
+      true,
+      true,
       true
     ]
   },
-  "hash": "5613eee4cad6509cd39ca59fd11fe7804256a8af3af84cc3be477e117b01dfb1"
+  "hash": "27d828200bdee9e51389f4f13c0afc74f19ec20e4ff957d082cb68ce0101d1f4"
 }

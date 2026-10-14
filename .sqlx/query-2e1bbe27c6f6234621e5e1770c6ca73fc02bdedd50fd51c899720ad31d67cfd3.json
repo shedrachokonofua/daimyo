@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tasks SET superseded_at = now(), superseded_by = $2, updated_at = now() WHERE id = $1 AND superseded_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2e1bbe27c6f6234621e5e1770c6ca73fc02bdedd50fd51c899720ad31d67cfd3"
+}

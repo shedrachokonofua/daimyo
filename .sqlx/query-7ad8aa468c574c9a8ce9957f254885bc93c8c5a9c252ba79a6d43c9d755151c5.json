@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO tasks (\n            id, org_id, project, agent, operation, revision, state,\n            input, trigger, principal, act, deadline, session_id, files, outcome, endpoint, config_version, fingerprint, turn, parent_turn\n        )\n        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Jsonb",
+        "Timestamptz",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Int8",
+        "Text",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7ad8aa468c574c9a8ce9957f254885bc93c8c5a9c252ba79a6d43c9d755151c5"
+}

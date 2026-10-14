@@ -199,7 +199,7 @@ impl SessionView {
 }
 
 /// The turn [`Sessions::send`] queued, with the task it created.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TurnView {
     /// The session after the turn was queued.
     pub session: SessionView,

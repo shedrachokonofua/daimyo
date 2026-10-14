@@ -2035,16 +2035,16 @@ async fn listing_sessions_filters_by_forked_from() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     let session = create_session(&fixture, &token, "fork-create").await;
-    let mut request = request(
+    let mut fork = request(
         "POST",
         &format!("/v1/sessions/{session}:fork"),
         Some(&token),
         Some(json!({ "message": { "input": { "n": 1 } } })),
     );
-    request
+    fork
         .headers_mut()
         .insert("idempotency-key", "fork-1".parse().unwrap());
-    let response = fixture.call(request).await;
+    let response = fixture.call(fork).await;
     assert_eq!(response.status(), StatusCode::OK);
     let forked = json_body(response).await;
     assert_eq!(forked["forkedFrom"], session);
