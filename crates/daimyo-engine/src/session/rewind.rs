@@ -184,14 +184,16 @@ impl Sessions {
         let agent = view.agent.clone();
         let event = emit_rewound(
             &mut tx,
-            &org,
-            &project,
-            &agent,
-            id,
-            state,
-            req.to_turn,
-            req.restore,
-            &superseded,
+            &Rewound {
+                org: &org,
+                project: &project,
+                agent: &agent,
+                session: id,
+                state,
+                to_turn: req.to_turn,
+                restore: req.restore,
+                superseded: &superseded,
+            },
         )
         .await?;
 
@@ -313,39 +315,49 @@ async fn cut_manifest(
     Ok(())
 }
 
+/// The coordinates and body of one rewind's log event (§11a.7).
+struct Rewound<'a> {
+    org: &'a OrgName,
+    project: &'a ProjectName,
+    agent: &'a AgentName,
+    session: &'a SessionId,
+    state: SessionState,
+    to_turn: u32,
+    restore: Restore,
+    superseded: &'a [Value],
+}
+
 /// The rewind's log event: the session's current state plus the turns it
 /// dropped (§11a.7). Returns the event as stored, whose id names the rewind.
 async fn emit_rewound(
     conn: &mut sqlx::PgConnection,
-    org: &OrgName,
-    project: &ProjectName,
-    agent: &AgentName,
-    session: &SessionId,
-    state: SessionState,
-    to_turn: u32,
-    restore: Restore,
-    superseded: &[Value],
+    rewound: &Rewound<'_>,
 ) -> Result<CloudEvent, Problem> {
     let event = CloudEvent::new(
-        source(org, project),
-        session_resource(agent, session),
+        source(rewound.org, rewound.project),
+        session_resource(rewound.agent, rewound.session),
         SESSION_V1,
         0,
         json!({
-            "state": state.as_str(),
-            "session": session.to_string(),
+            "state": rewound.state.as_str(),
+            "session": rewound.session.to_string(),
             "rewound": {
-                "toTurn": to_turn,
-                "restore": restore.as_str(),
-                "superseded": superseded,
+                "toTurn": rewound.to_turn,
+                "restore": rewound.restore.as_str(),
+                "superseded": rewound.superseded,
             },
         }),
     );
     sessions::append_event(
         conn,
-        session,
+        rewound.session,
         event,
-        Some(&session_subject(org, project, agent, session)),
+        Some(&session_subject(
+            rewound.org,
+            rewound.project,
+            rewound.agent,
+            rewound.session,
+        )),
     )
     .await
     .map_err(unavailable)
