@@ -151,6 +151,19 @@ async def test_stream_yields_status_updates_then_final_result(client: httpx.Asyn
     assert artifact["artifact"]["parts"][0]["data"] == {"result": {"echo": {"text": "hi"}}}
 
 
+async def test_a_quiet_handler_keeps_the_stream_alive_with_comments() -> None:
+    # The supervisor reads agent streams with an idle timeout: a handler that
+    # emits nothing for a while (a long model call) must still send bytes.
+    app = build_agent(keepalive=0.05).asgi()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
+        async with http.stream("POST", "/", json=stream_request({"sleepMs": 300})) as response:
+            lines = [line async for line in response.aiter_lines()]
+    assert sum(1 for line in lines if line == ": keepalive") >= 2
+    frames = [json.loads(line.removeprefix("data:").strip()) for line in lines if line.startswith("data:")]
+    final = frames[-1]["result"]
+    assert final["final"] is True
+    assert final["status"]["state"] == "completed"
+
 async def test_status_is_busy_while_running() -> None:
     # httpx's ASGI transport buffers a streaming body until the app returns,
     # so /status can only be observed busy from inside the running handler.
