@@ -1966,3 +1966,147 @@ async fn session_turn_agent_deltas_reach_open_sse_without_durable_storage() {
     shutdown.cancel();
     engine.await.expect("session engine stops");
 }
+
+/// `POST /v1/sessions/{id}:rewind` (§11a.7).
+async fn rewind(fixture: &Fixture, token: &str, session: &str, key: &str, body: Value) -> axum::response::Response {
+    let mut request = request(
+        "POST",
+        &format!("/v1/sessions/{session}:rewind"),
+        Some(token),
+        Some(body),
+    );
+    request
+        .headers_mut()
+        .insert("idempotency-key", key.parse().unwrap());
+    fixture.call(request).await
+}
+
+#[tokio::test]
+async fn rewinding_a_session_supersedes_and_replays_once() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "rewind-create").await;
+    let first = send_message(&fixture, &token, &session, "rewind-turn-1").await;
+    let response = rewind(
+        &fixture,
+        &token,
+        &session,
+        "rewind-1",
+        json!({ "toTurn": 0, "message": { "input": { "n": 2 } } }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["session"]["id"], session);
+    let turn = body["turn"]["task"]["turn"].as_u64().unwrap();
+    assert!(turn > 0, "the queued turn has a stored number");
+    // The same key returns the same turn and does not queue another.
+    let again = rewind(
+        &fixture,
+        &token,
+        &session,
+        "rewind-1",
+        json!({ "toTurn": 0, "message": { "input": { "n": 2 } } }),
+    )
+    .await;
+    let replayed = json_body(again).await;
+    assert_eq!(replayed["turn"]["task"]["id"], body["turn"]["task"]["id"]);
+    let _ = first;
+}
+
+#[tokio::test]
+async fn rewinding_past_the_latest_turn_is_invalid() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "rewind-past").await;
+    let response = rewind(
+        &fixture,
+        &token,
+        &session,
+        "rewind-past-1",
+        json!({ "toTurn": 5 }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn listing_sessions_filters_by_forked_from() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "fork-create").await;
+    let mut request = request(
+        "POST",
+        &format!("/v1/sessions/{session}:fork"),
+        Some(&token),
+        Some(json!({ "message": { "input": { "n": 1 } } })),
+    );
+    request
+        .headers_mut()
+        .insert("idempotency-key", "fork-1".parse().unwrap());
+    let response = fixture.call(request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let forked = json_body(response).await;
+    assert_eq!(forked["forkedFrom"], session);
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions?org={ORG}&forkedFrom={session}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = json_body(response).await;
+    assert_eq!(page["items"][0]["id"], forked["id"]);
+}
+
+/// The session stream across a rewind keeps a monotone cursor and delivers
+/// the rewind event (§11a.7).
+#[tokio::test]
+async fn the_session_stream_delivers_a_rewind_with_a_monotone_cursor() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "sse-rewind-create").await;
+    let _ = send_message(&fixture, &token, &session, "sse-rewind-turn").await;
+    let response = rewind(
+        &fixture,
+        &token,
+        &session,
+        "sse-rewind-1",
+        json!({ "toTurn": 0 }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/events"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = http_body_util::BodyExt::into_data_stream(response.into_body());
+    use futures::StreamExt;
+    let mut text = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !text.contains("rewound") && std::time::Instant::now() < deadline {
+        if let Ok(Some(chunk)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), body.next()).await
+            && let Some(bytes) = chunk.ok()
+        {
+            text.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(text.contains("rewound"), "the rewind event is delivered: {text}");
+    let ids: Vec<i64> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("id: "))
+        .filter_map(|id| id.parse().ok())
+        .collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(ids, sorted, "the cursor stays monotone across the rewind: {ids:?}");
+}

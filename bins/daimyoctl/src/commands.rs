@@ -460,9 +460,6 @@ pub async fn tasks(
             if let Some(state) = state {
                 query.push_str(&format!("&state={state}"));
             }
-            if let Some(forked_from) = forked_from {
-                query.push_str(&format!("&forkedFrom={forked_from}"));
-            }
             let page: Page<TaskDoc> = client.get(&query).await?;
             print(
                 &Page::from_items(page.items),
@@ -826,6 +823,9 @@ pub async fn sessions(
             }
             if let Some(state) = state {
                 query.push_str(&format!("&state={state}"));
+            }
+            if let Some(forked_from) = forked_from {
+                query.push_str(&format!("&forkedFrom={forked_from}"));
             }
             let page: Page<SessionDoc> = client.get(&query).await?;
             print(

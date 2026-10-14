@@ -868,6 +868,8 @@ fn turn_doc(turn: &daimyo_engine::session::TurnView) -> TurnDoc {
             endpoint: turn.task.endpoint.clone(),
             config_version: turn.task.config_version,
             fingerprint: turn.task.fingerprint.clone(),
+            turn: turn.task.turn,
+            parent_turn: turn.task.parent_turn,
         },
         turn: turn.turn,
     }

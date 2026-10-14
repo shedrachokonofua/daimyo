@@ -336,6 +336,8 @@ fn task_doc(view: &TaskView) -> TaskDoc {
         endpoint: view.endpoint.clone(),
         config_version: view.config_version,
         fingerprint: view.fingerprint.clone(),
+        turn: view.turn,
+        parent_turn: view.parent_turn,
     }
 }
 

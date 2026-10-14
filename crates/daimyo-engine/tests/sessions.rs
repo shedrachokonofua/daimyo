@@ -6850,3 +6850,437 @@ async fn corrupt_journal_restore_with_older_or_unproven_snapshot_fails_cold_with
         engine.await.unwrap();
     }
 }
+
+/// Rewind, edit and branch of a session (§11a.7).
+///
+/// The journal is written the way the fork test writes one: objects in the
+/// org bucket, a manifest with turn tags, and a recording backend that keeps
+/// every launch spec so the restored transcript can be read back.
+async fn rewind_setup() -> (Harness, Arc<RecordingBackend>, Arc<EngineDeps>, Sessions, SessionId) {
+    let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let deps0 = deps_with(&harness, backend.clone(), true).await;
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
+        backend: backend.clone(),
+        broker: storage_broker(&harness),
+        archive: deps0.archive.clone(),
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg: deps0.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    send(&sessions, &harness, &created.id, 2).await;
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    journal_two_turns(&created.id).await;
+    (harness, backend, deps, sessions, created.id)
+}
+
+/// A two-turn journal: turn 1 writes `kept`, turn 2 writes `dropped`.
+async fn journal_two_turns(id: &SessionId) {
+    let prefix = daimyo_archive::journal::session_prefix("marrow", "marrow", id.as_str());
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let put = |key: String, value: Value| {
+        let stores = stores.clone();
+        async move {
+            daimyo_archive::journal::write_object(
+                &stores,
+                "daimyo-dev",
+                &key,
+                bytes::Bytes::from(serde_json::to_vec(&value).unwrap()),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    put(format!("{prefix}state/base-1.tar.zst"), json!({"kept": true})).await;
+    put(format!("{prefix}state/inc-1-1.tar.zst"), json!({"dropped": true})).await;
+    put(
+        format!("{prefix}manifest.json"),
+        json!({
+            "version": 1,
+            "lastSequence": 4,
+            "segments": [],
+            "chains": [{
+                "generation": 1,
+                "base": {"key": format!("{prefix}state/base-1.tar.zst"), "bytes": 1, "sha256": "00", "turn": 1},
+                "increments": [{"key": format!("{prefix}state/inc-1-1.tar.zst"), "bytes": 1, "sha256": "01", "turn": 2}]
+            }],
+            "updated": "2026-10-10T00:00:00Z"
+        }),
+    )
+    .await;
+}
+
+/// The manifest the session's bucket holds.
+async fn manifest_of(id: &SessionId) -> daimyo_archive::journal::Manifest {
+    let prefix = daimyo_archive::journal::session_prefix("marrow", "marrow", id.as_str());
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let bytes = daimyo_archive::journal::read_object(
+        &stores,
+        "daimyo-dev",
+        &format!("{prefix}manifest.json"),
+    )
+    .await
+    .unwrap()
+    .expect("manifest");
+    serde_json::from_slice(&bytes).expect("manifest parses")
+}
+
+/// The user turns of the newest launch of `id`.
+fn launched_history(backend: &RecordingBackend, id: &SessionId) -> Vec<u32> {
+    backend
+        .specs()
+        .iter()
+        .rev()
+        .find(|spec| spec.task.session.as_ref().is_some_and(|session| &session.id == id))
+        .and_then(|spec| spec.task.session.as_ref())
+        .and_then(|session| session.history.clone())
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| entry.role == daimyo_types::contract::SessionRole::User)
+        .map(|entry| entry.turn)
+        .collect()
+}
+
+#[tokio::test]
+async fn rewinding_drops_later_turns_and_continues_monotone() {
+    let (harness, backend, deps, sessions, id) = rewind_setup().await;
+    let rewound = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Both,
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 3}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "rewind-edit".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    let turn = rewound.turn.expect("the edit queued a turn");
+    assert_eq!(turn.task.turn, Some(3), "the next turn continues past the dropped one");
+    assert_eq!(turn.task.parent_turn, Some(1), "it follows the turn the rewind kept");
+    let manifest = manifest_of(&id).await;
+    assert!(
+        manifest.chains[0].increments.is_empty(),
+        "restore=both drops the journal of the superseded turn"
+    );
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &id, |turn| turn.turn == Some(3) && turn.state.is_terminal()).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(
+        launched_history(&backend, &id),
+        vec![1],
+        "the relaunch's transcript hides the superseded turn"
+    );
+    // Regenerating is the same call with the dropped turn's own input.
+    let regenerated = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 3}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "rewind-regenerate".into(),
+            },
+        )
+        .await
+        .expect("regenerated");
+    let again = regenerated.turn.expect("regenerate queued a turn");
+    assert_eq!(again.task.turn, Some(4));
+    assert_eq!(again.task.parent_turn, Some(1));
+    // Deleting queues nothing.
+    let deleted = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: None,
+                idempotency_key: "rewind-delete".into(),
+            },
+        )
+        .await
+        .expect("deleted");
+    assert!(deleted.turn.is_none(), "a rewind without a message queues nothing");
+}
+
+#[tokio::test]
+async fn a_conversation_rewind_keeps_the_workspace() {
+    let (harness, _, _, sessions, id) = rewind_setup().await;
+    sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: None,
+                idempotency_key: "rewind-keep".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    let manifest = manifest_of(&id).await;
+    assert_eq!(
+        manifest.chains[0].increments.len(),
+        1,
+        "restore=conversation leaves the journal where it was"
+    );
+}
+
+#[tokio::test]
+async fn rewinding_while_a_turn_runs_conflicts() {
+    let (harness, _, deps, sessions, id) = rewind_setup().await;
+    let (engine, shutdown) = start(deps);
+    send(&sessions, &harness, &id, 3).await;
+    let problem = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: None,
+                idempotency_key: "rewind-busy".into(),
+            },
+        )
+        .await
+        .expect_err("a running turn refuses the rewind");
+    assert_eq!(problem.kind, ProblemKind::Conflict);
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn a_cold_rewind_restores_from_the_journal_alone() {
+    let (harness, backend, deps, sessions, id) = rewind_setup().await;
+    // The setup stopped the engine, so the session is still hot but the
+    // rewind takes its pod; the next launch is the cold one.
+    sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Both,
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 9}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "rewind-cold".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &id, |turn| turn.turn == Some(9) && turn.state.is_terminal()).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let launch = backend
+        .specs()
+        .into_iter()
+        .rev()
+        .find(|spec| {
+            spec.task
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == id)
+        })
+        .expect("the turn launched");
+    assert!(
+        launch.journal_restore.is_some(),
+        "the cold launch restores the journal the rewind cut"
+    );
+}
+
+#[tokio::test]
+async fn replaying_a_rewind_returns_the_first_result() {
+    let (harness, _, _, sessions, id) = rewind_setup().await;
+    let req = daimyo_engine::session::RewindSession {
+        to_turn: 1,
+        restore: daimyo_engine::session::Restore::Conversation,
+        message: Some(daimyo_engine::session::RewindMessage {
+            input: json!({"n": 7}),
+            files: Vec::new(),
+        }),
+        idempotency_key: "rewind-replay".into(),
+    };
+    let first = sessions.rewind(&harness.principal(), &id, &req).await.expect("first");
+    let second = sessions.rewind(&harness.principal(), &id, &req).await.expect("replay");
+    assert_eq!(first.turn.as_ref().map(|turn| turn.task.id.clone()), second.turn.as_ref().map(|turn| turn.task.id.clone()));
+    let turns = until_turn(&harness, &id, |_| false).await;
+    let queued = turns.iter().filter(|turn| turn.turn == Some(7)).count();
+    assert_eq!(queued, 1, "the replay queues nothing a second time");
+}
+
+#[tokio::test]
+async fn forking_a_fork_keeps_the_whole_lineage() {
+    let (harness, backend, deps, sessions, id) = rewind_setup().await;
+    let first = sessions
+        .fork(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::ForkSession {
+                at_turn: Some(2),
+                message: None,
+                idempotency_key: "fork-a".into(),
+            },
+        )
+        .await
+        .expect("forked");
+    let second = sessions
+        .fork(
+            &harness.principal(),
+            &first.id,
+            &daimyo_engine::session::ForkSession {
+                at_turn: Some(2),
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 5}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "fork-b".into(),
+            },
+        )
+        .await
+        .expect("forked again");
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &second.id, |turn| turn.turn == Some(5) && turn.state.is_terminal()).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(
+        launched_history(&backend, &second.id),
+        vec![1, 2],
+        "a fork of a fork replays the grandparent's turns too"
+    );
+}
+
+#[tokio::test]
+async fn forking_at_a_superseded_turn_keeps_it() {
+    let (harness, _, _, sessions, id) = rewind_setup().await;
+    sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: None,
+                idempotency_key: "rewind-then-fork".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    let forked = sessions
+        .fork(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::ForkSession {
+                at_turn: Some(2),
+                message: None,
+                idempotency_key: "fork-old".into(),
+            },
+        )
+        .await
+        .expect("forked at the superseded turn");
+    assert_eq!(forked.forked_at_turn, Some(2));
+}
+
+/// A fork's first message delivers its files into the fork's first launch
+/// (§11a.7, §11c.2).
+#[tokio::test]
+async fn a_forks_first_message_delivers_its_files() {
+    let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
+    let key = format!("users/shdrch/{}", ulid::Ulid::generate());
+    upload_owned(&harness, &key, b"for the fork").await;
+    let backend = RecordingBackend::new();
+    let deps0 = deps_with(&harness, backend.clone(), true).await;
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
+        backend: backend.clone(),
+        broker: storage_broker(&harness),
+        archive: deps0.archive.clone(),
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg: deps0.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let forked = sessions
+        .fork(
+            &harness.principal(),
+            &created.id,
+            &daimyo_engine::session::ForkSession {
+                at_turn: Some(1),
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 4}),
+                    files: vec![daimyo_types::files::FileInput {
+                        key: Some(key.clone()),
+                        prefix: None,
+                        path: "notes/fork.txt".to_owned(),
+                    }],
+                }),
+                idempotency_key: "fork-files".into(),
+            },
+        )
+        .await
+        .expect("forked");
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &forked.id, |turn| {
+        turn.turn == Some(4) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let files = backend
+        .specs()
+        .iter()
+        .rev()
+        .find_map(|spec| spec.files.clone())
+        .expect("the fork's launch carried the file");
+    let parsed: Value = serde_json::from_str(&files).expect("a JSON list");
+    assert_eq!(parsed[0]["path"], json!("notes/fork.txt"));
+}

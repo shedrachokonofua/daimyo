@@ -5,6 +5,7 @@
 //! `task_create`, `task_get`, `task_cancel`, `task_events_tail`,
 //! `session_create`, `session_send`, `session_events_tail`, `sessions_list`,
 //! `session_close`, `session_warm`, `workflow_start`, `workflow_run_get`, `approvals_list`,
+//! `session_rewind`, `session_fork`,
 //! `approval_resolve`, `attestation_revoke`, `sandbox_create`, `sandbox_exec`,
 //! `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
 //!
@@ -61,6 +62,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "sessions_list",
     "session_close",
     "session_warm",
+    "session_rewind",
+    "session_fork",
     "workflow_start",
     "workflow_run_get",
     "workflow_run_script",
@@ -638,6 +641,12 @@ fn handler_for(name: &str) -> Handler {
         "session_warm" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_warm(ctx)) as _)
         }
+        "session_rewind" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_rewind(ctx)) as _)
+        }
+        "session_fork" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_fork(ctx)) as _)
+        }
         "workflow_start" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(workflow_start(ctx)) as _)
         }
@@ -1052,6 +1061,35 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
             json!({
                 "type": "object",
                 "properties": { "sessionId": { "type": "string" } },
+                "required": ["sessionId"],
+            }),
+        ),
+        "session_rewind" => (
+            "Rewinds a session so a turn is its last active one: later turns are superseded and hidden, the workspace is restored to that turn unless restore is conversation, and an optional message is queued as the next turn. Refused while a turn is running or the session is closed.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "toTurn": { "type": "integer" },
+                    "restore": { "type": "string", "enum": ["both", "conversation"] },
+                    "message": { "type": "object" },
+                    "files": { "type": "array", "items": { "type": "object" } },
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["sessionId", "toTurn"],
+            }),
+        ),
+        "session_fork" => (
+            "Forks a session into a new independent session at a turn, optionally queuing a message as the fork's first turn.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "atTurn": { "type": "integer" },
+                    "message": { "type": "object" },
+                    "files": { "type": "array", "items": { "type": "object" } },
+                    "idempotencyKey": { "type": "string" },
+                },
                 "required": ["sessionId"],
             }),
         ),
@@ -1998,6 +2036,93 @@ async fn session_warm(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
     Ok(serde_json::to_value(&warmed.view).unwrap_or(Value::Null))
 }
 
+/// Arguments of `session_rewind` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionRewindArgs {
+    session_id: daimyo_types::ids::SessionId,
+    to_turn: u32,
+    #[serde(default)]
+    restore: Option<String>,
+    message: Option<Value>,
+    #[serde(default)]
+    files: Vec<daimyo_types::files::FileInput>,
+    idempotency_key: Option<String>,
+}
+/// `session_rewind {sessionId, toTurn, restore?, message?, files?, idempotencyKey?}`.
+///
+/// The same operation as `POST /v1/sessions/{id}:rewind` (§11a.7): `toTurn`
+/// becomes the last active turn, and `message` is queued as the next one.
+async fn session_rewind(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SessionRewindArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let restore = match args.restore.as_deref() {
+        None | Some("both") => daimyo_engine::session::Restore::Both,
+        Some("conversation") => daimyo_engine::session::Restore::Conversation,
+        Some(other) => {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail(format!("restore must be both or conversation, not {other}")));
+        }
+    };
+    let rewound = state
+        .sessions()
+        .rewind(
+            principal,
+            &args.session_id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: args.to_turn,
+                restore,
+                message: args.message.map(|input| daimyo_engine::session::RewindMessage {
+                    input,
+                    files: args.files,
+                }),
+                idempotency_key: args
+                    .idempotency_key
+                    .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
+            },
+        )
+        .await?;
+    Ok(json!({ "session": rewound.session, "turn": rewound.turn }))
+}
+/// Arguments of `session_fork` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionForkArgs {
+    session_id: daimyo_types::ids::SessionId,
+    at_turn: Option<u32>,
+    message: Option<Value>,
+    #[serde(default)]
+    files: Vec<daimyo_types::files::FileInput>,
+    idempotency_key: Option<String>,
+}
+/// `session_fork {sessionId, atTurn?, message?, files?, idempotencyKey?}`.
+///
+/// The same operation as `POST /v1/sessions/{id}:fork` (§8.7, §11a.7): the
+/// fork is a new session, and `message` is queued as its first turn.
+async fn session_fork(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SessionForkArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let forked = state
+        .sessions()
+        .fork(
+            principal,
+            &args.session_id,
+            &daimyo_engine::session::ForkSession {
+                at_turn: args.at_turn,
+                message: args.message.map(|input| daimyo_engine::session::RewindMessage {
+                    input,
+                    files: args.files,
+                }),
+                idempotency_key: args
+                    .idempotency_key
+                    .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
+            },
+        )
+        .await?;
+    Ok(serde_json::to_value(&forked).unwrap_or(Value::Null))
+}
 /// Parses an optional Kubernetes-style duration from a tool argument.
 fn parse_tool_duration(value: Option<&str>, field: &str) -> Result<Option<Duration>, Problem> {
     match value {
@@ -2559,6 +2684,8 @@ mod tests {
             "sessions_list" => SessionsListArgs,
             "session_close" => SessionCloseArgs,
             "session_warm" => SessionWarmArgs,
+            "session_rewind" => SessionRewindArgs,
+            "session_fork" => SessionForkArgs,
             "workflow_start" => WorkflowStartArgs,
             "workflow_run_get" => WorkflowRunGetArgs,
             "workflow_run_script" => WorkflowRunScriptArgs,

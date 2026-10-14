@@ -116,9 +116,9 @@ impl Sessions {
             return Err(closed(id));
         }
         let caller = crate::admission::caller_context(&mut tx, principal).await;
-        let decision =
+        let view =
             authorize_session(deps, principal, Action::SessionRewind, &row, &caller).await?;
-        let org = decision.org.clone();
+        let org = view.org.clone();
 
         let replay = idempotency::get(&mut tx, org.as_str(), REWIND_SCOPE, &req.idempotency_key)
             .await
@@ -180,8 +180,8 @@ impl Sessions {
             .iter()
             .map(|turn| json!({ "turn": turn.turn.unwrap_or(0), "task": turn.id }))
             .collect();
-        let project = decision.project.clone();
-        let agent = decision.agent.clone();
+        let project = view.project.clone();
+        let agent = view.agent.clone();
         let event = emit_rewound(
             &mut tx, &org, &project, &agent, id, state, req.to_turn, req.restore, &superseded,
         )
@@ -226,7 +226,7 @@ impl Sessions {
         tx.commit().await.map_err(unavailable)?;
 
         if let Some(handle) = pod {
-            let _ = deps.backend.finish(&crate::launcher::Handle(handle)).await;
+            let _ = deps.backend.finish(&daimyo_launcher::Handle(handle)).await;
         }
         let turn = self.queue_message(principal, id, req).await?;
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;

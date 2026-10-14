@@ -256,6 +256,36 @@ describe("AgentClient", () => {
     }
   });
 
+
+  test("rewind, fork and list sessions post the documented bodies", async () => {
+    const fake = serve();
+    try {
+      const client = new AgentClient({ baseUrl: fake.baseUrl });
+      await client.rewindSession({
+        session: "s-1",
+        toTurn: 2,
+        message: { input: { n: 3 } },
+        idempotencyKey: "rw-1",
+      });
+      await client.forkSession({
+        session: "s-1",
+        atTurn: 2,
+        message: { input: { n: 4 } },
+        idempotencyKey: "fk-1",
+      });
+      await client.listSessions({ org: "seven30", forkedFrom: "s-1" });
+      const paths = fake.seen.map((call) => `${call.method} ${call.path}${call.query}`);
+      expect(paths).toContain("POST /v1/sessions/s-1:rewind");
+      expect(paths).toContain("POST /v1/sessions/s-1:fork");
+      expect(paths).toContain("GET /v1/sessions?org=seven30&forkedFrom=s-1");
+      const rewind = fake.seen.find((call) => call.path.endsWith(":rewind"));
+      const body = JSON.parse(new TextDecoder().decode(rewind!.body));
+      expect(body).toEqual({ toTurn: 2, restore: "both", message: { input: { n: 3 } } });
+      expect(rewind!.headers.get("idempotency-key")).toBe("rw-1");
+    } finally {
+      fake.close();
+    }
+  });
   test("terminal states match the spec list", () => {
     expect(TERMINAL_STATES).toEqual({
       succeeded: true,
