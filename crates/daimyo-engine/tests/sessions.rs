@@ -1849,6 +1849,299 @@ async fn a_turn_whose_pod_is_gone_is_lost_and_the_session_goes_cold() {
     );
 }
 
+/// A backend whose `locate` fails until told otherwise, then delegates.
+/// Removing the pod is [`FakeBackend::finish`], as a preemption is.
+struct LocateFail {
+    inner: FakeBackend,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl LocateFail {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: FakeBackend::new(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn fail_locate(&self, fail: bool) {
+        self.fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Backend for LocateFail {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.inner.start(spec).await
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(LaunchError::Handle(
+                "the node did not answer the pod lookup".to_owned(),
+            ));
+        }
+        self.inner.locate(handle).await
+    }
+
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, args, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// An idle hot session whose pod disappears (preempted, deleted) leaves
+/// `hot` on the lease heartbeat, not at the next message: the handle and
+/// the grants go with it (§11a.2).
+#[tokio::test]
+async fn an_idle_hot_session_whose_pod_vanishes_goes_cold() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.lease_renew = Duration::from_millis(200);
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let hot = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let handle = hot.pod_handle.clone().expect("the session has a pod");
+    assert_eq!(hot.state, SessionState::Hot);
+    assert!(
+        !open_model_keys(&harness, &created.id).await.is_empty(),
+        "the hot session holds grants"
+    );
+    backend.finish(&Handle(handle.clone())).await.expect("pod removed");
+
+    // The watch rides the lease heartbeat, not the idle window (10 min here).
+    let row = until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert!(
+        row.pod_handle.is_none(),
+        "the dead pod handle is cleared: {row:?}"
+    );
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let retiring = daimyo_store::sessions::retiring_pod(&mut conn, &created.id)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert!(retiring.is_none(), "no retiring handle is left: {retiring:?}");
+    assert!(
+        open_model_keys(&harness, &created.id).await.is_empty(),
+        "the vanished pod's grants are revoked"
+    );
+    assert!(
+        backend.locate(&Handle(handle)).await.unwrap().is_none(),
+        "the pod is gone"
+    );
+}
+
+/// The message after that watch cold-resumes: a new pod restores the saved
+/// workspace and the turn succeeds (§11a.2).
+#[tokio::test]
+async fn the_next_message_after_an_idle_pod_vanishes_cold_resumes() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), true).await, |cfg| {
+        cfg.lease_renew = Duration::from_millis(200);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"n": 1}))),
+        )
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let hot = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let handle = Handle(hot.pod_handle.expect("a pod"));
+    // Going cold on a live pod is what saves the workspace. A vanished pod
+    // has nothing to snapshot, so the save has to have happened first; the
+    // watch then finds the pod gone and leaves the saved object in place.
+    let saved = daimyo_archive::session_workspace_key(PROJECT, AGENT, created.id.as_ref(), 1);
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::sessions::set_workspace(&mut conn, &created.id, &saved, 1, Some(0))
+        .await
+        .expect("record workspace");
+    conn.close().await.unwrap();
+    backend.finish(&handle).await.expect("pod removed");
+    until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    send(&sessions, &harness, &created.id, 2).await;
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    let resumed: Vec<_> = backend
+        .specs()
+        .into_iter()
+        .filter(|spec| spec.restore.is_some())
+        .collect();
+    assert_eq!(
+        resumed.len(),
+        1,
+        "the message after the vanished pod cold-resumes the saved workspace"
+    );
+}
+
+/// A message sent while the pod is already gone, before the idle watch
+/// fires, is not lost: the delivery to the cached URL fails, a locate finds
+/// the pod gone, and the turn — which the agent never accepted — runs on
+/// the relaunched pod with the saved workspace restored (§11a.2, §8.5).
+#[tokio::test]
+async fn a_message_to_a_vanished_pod_relaunches_instead_of_losing_the_turn() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    // No archive while the first turn runs, so it writes no journal. The
+    // archive is attached before the pod goes, and the saved workspace is
+    // what the relaunch restores. The lease heartbeat is longer than this
+    // test, so the idle watch is not what notices the pod.
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.lease_renew = Duration::from_secs(600);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"n": 1}))),
+        )
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let hot = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let handle = Handle(hot.pod_handle.expect("a pod"));
+    let saved = daimyo_archive::session_workspace_key(PROJECT, AGENT, created.id.as_ref(), 1);
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::sessions::set_workspace(&mut conn, &created.id, &saved, 1, Some(0))
+        .await
+        .expect("record workspace");
+    conn.close().await.unwrap();
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), true).await, |cfg| {
+        cfg.lease_renew = Duration::from_secs(600);
+    });
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    backend.finish(&handle).await.expect("pod removed");
+    let (engine, shutdown) = start(deps.clone());
+    let sessions = Sessions::new(deps);
+    send(&sessions, &harness, &created.id, 2).await;
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    let row = harness.row(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert!(
+        turns.iter().all(|turn| turn.state != TaskState::Lost),
+        "a turn the dead pod never accepted is not lost: {turns:?}"
+    );
+    assert_eq!(row.state, SessionState::Hot, "the relaunch keeps the session hot");
+    let restored = backend
+        .specs()
+        .into_iter()
+        .filter(|spec| spec.restore.is_some())
+        .count();
+    assert_eq!(restored, 1, "the relaunch restores the saved workspace");
+}
+
+
+/// A locate error is not a vanished pod: the session stays hot, handle and
+/// grants included, and the next heartbeat tries again (§11a.2).
+#[tokio::test]
+async fn a_locate_error_while_idle_keeps_the_session_hot() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = LocateFail::new();
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.lease_renew = Duration::from_millis(50);
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    let hot = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let handle = hot.pod_handle.clone().expect("a pod");
+    backend.fail_locate(true);
+    // Several heartbeats of a failing lookup must not cool the session.
+    tokio::time::sleep(deps.cfg.lease_renew * 6).await;
+    let row = harness.row(&created.id).await;
+    assert_eq!(row.state, SessionState::Hot, "{row:?}");
+    assert_eq!(row.pod_handle.as_ref(), Some(&handle), "{row:?}");
+    assert_eq!(
+        open_model_keys(&harness, &created.id).await,
+        vec!["key-1".to_owned()],
+        "a failed lookup revokes nothing"
+    );
+    backend.fail_locate(false);
+    assert!(
+        backend.locate(&Handle(handle)).await.unwrap().is_some(),
+        "the pod is still there once the lookup works"
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+
 #[tokio::test]
 async fn a_crashed_engine_is_adopted() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
