@@ -1043,6 +1043,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "org": { "type": "string" },
                     "agent": { "type": "string" },
                     "state": { "type": "string", "enum": ["hot", "cold", "closed"] },
+                    "forkedFrom": { "type": "string" },
                     "limit": { "type": "integer" },
                     "cursor": { "type": "string" },
                 },
@@ -1974,7 +1975,7 @@ struct SessionsListArgs {
     cursor: Option<String>,
 }
 
-/// `sessions_list {org?, agent?, state?, limit?, cursor?}`.
+/// `sessions_list {org?, agent?, state?, forkedFrom?, limit?, cursor?}`.
 async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: SessionsListArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
