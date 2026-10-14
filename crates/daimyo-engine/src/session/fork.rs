@@ -98,7 +98,30 @@ impl Sessions {
         // version without losing the current chain (§11a.7). Absent, it is
         // the parent's last active turn.
         let turns = sessions::turns(&mut tx, id).await.map_err(unavailable)?;
-        let latest = turns.iter().filter_map(|turn| turn.turn).max().unwrap_or(0);
+        // A fork of a fork has no turn tasks of its own, so the bound is the
+        // highest turn its transcript can replay: its own tasks, plus each
+        // ancestor's turns up to the turn the child forked at (§11a.7).
+        let latest: i32 = sqlx::query_scalar(
+            r#"WITH RECURSIVE lineage AS (
+                   SELECT id, forked_from, forked_at_turn,
+                          NULL::integer AS child_at_turn
+                   FROM sessions WHERE id = $1
+                   UNION ALL
+                   SELECT parent.id, parent.forked_from, parent.forked_at_turn,
+                          lineage.forked_at_turn
+                   FROM sessions parent
+                   JOIN lineage ON parent.id = lineage.forked_from
+               )
+               SELECT COALESCE(MAX(tasks.turn), 0)
+               FROM lineage
+               JOIN tasks ON tasks.session_id = lineage.id
+               WHERE lineage.child_at_turn IS NULL
+                  OR tasks.turn <= lineage.child_at_turn"#,
+        )
+        .bind(id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         let active = sessions::active_tail(&mut tx, id)
             .await
             .map_err(unavailable)?;

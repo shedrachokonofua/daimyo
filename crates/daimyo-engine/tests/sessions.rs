@@ -7114,6 +7114,74 @@ async fn rewinding_while_a_turn_runs_conflicts() {
     engine.await.expect("stops");
 }
 
+/// A cold session rewinds from its rows and journal: no pod is started to
+/// cut the chain, and a message then cold-resumes it (§11a.7).
+#[tokio::test]
+async fn a_cold_session_rewinds_from_the_journal_without_a_pod() {
+    let (harness, backend, deps, sessions, id) = rewind_setup().await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    assert!(
+        daimyo_store::sessions::transition(
+            &mut conn,
+            &id,
+            SessionState::Hot,
+            SessionState::Cold
+        )
+        .await
+        .unwrap()
+    );
+    conn.close().await.unwrap();
+    let before = backend.specs().len();
+    // No message: the rewind only cuts. Nothing launches.
+    let rewound = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Both,
+                message: None,
+                idempotency_key: "rewind-cold-cut".into(),
+            },
+        )
+        .await
+        .expect("a cold session rewinds");
+    assert!(rewound.turn.is_none(), "no message, so nothing is queued");
+    assert_eq!(rewound.session.state, SessionState::Cold);
+    assert_eq!(backend.specs().len(), before, "the cut starts no pod");
+    let manifest = manifest_of(&id).await;
+    assert!(
+        manifest.chains[0].increments.is_empty(),
+        "the journal is cut from the stored manifest"
+    );
+    // A message to the cold session resumes it, the way any cold message does.
+    let resumed = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 8}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "rewind-cold-message".into(),
+            },
+        )
+        .await
+        .expect("the message queues");
+    assert_eq!(resumed.turn.expect("queued").task.turn, Some(8));
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &id, |turn| {
+        turn.turn == Some(8) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+
 #[tokio::test]
 async fn a_cold_rewind_restores_from_the_journal_alone() {
     let (harness, backend, deps, sessions, id) = rewind_setup().await;
@@ -7222,7 +7290,7 @@ async fn forking_a_fork_keeps_the_whole_lineage() {
         .expect("forked again");
     let (engine, shutdown) = start(deps);
     until_turn(&harness, &second.id, |turn| {
-        turn.turn == Some(5) && turn.state.is_terminal()
+        turn.turn == Some(3) && turn.state.is_terminal()
     })
     .await;
     shutdown.cancel();

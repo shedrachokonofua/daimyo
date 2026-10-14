@@ -1824,11 +1824,12 @@ impl Guard {
             .map_err(|e| e.to_string())?;
         let rows = sqlx::query!(
             r#"WITH RECURSIVE lineage AS (
-                   SELECT id, forked_from, forked_at_turn, 0 AS depth
+                   SELECT id, forked_from, forked_at_turn,
+                          NULL::integer AS child_at_turn, 0 AS depth
                    FROM sessions WHERE id = $1
                    UNION ALL
                    SELECT parent.id, parent.forked_from, parent.forked_at_turn,
-                          lineage.depth + 1
+                          lineage.forked_at_turn, lineage.depth + 1
                    FROM sessions parent
                    JOIN lineage ON parent.id = lineage.forked_from
                )
@@ -1837,7 +1838,8 @@ impl Guard {
                JOIN tasks ON tasks.session_id = lineage.id
                WHERE tasks.superseded_at IS NULL
                  AND tasks.state IN ('succeeded', 'needs_review')
-                 AND (lineage.depth = 0 OR tasks.turn <= lineage.forked_at_turn)
+                 AND (lineage.child_at_turn IS NULL
+                      OR tasks.turn <= lineage.child_at_turn)
                ORDER BY lineage.depth DESC, tasks.turn"#,
             session.as_str(),
         )

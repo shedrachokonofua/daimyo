@@ -88,6 +88,15 @@ function serve(
       if (req.method === "GET" && url.pathname === `/v1/tasks/${TASK_RUNNING.id}`) {
         return Response.json(terminal);
       }
+      if (req.method === "POST" && url.pathname.endsWith(":rewind")) {
+        return Response.json({ session: { id: "s-1" }, turn: null });
+      }
+      if (req.method === "POST" && url.pathname.endsWith(":fork")) {
+        return Response.json({ id: "s-2", forkedFrom: "s-1" });
+      }
+      if (req.method === "GET" && url.pathname === "/v1/sessions") {
+        return Response.json({ items: [{ id: "s-2" }] });
+      }
       return new Response(JSON.stringify({ title: "not found" }), { status: 404 });
     },
   });
