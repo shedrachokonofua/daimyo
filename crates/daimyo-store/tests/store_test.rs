@@ -37,20 +37,61 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
 
-/// Creates an empty database and returns its owner URL.
-async fn fresh_database() -> String {
-    let base = base_url();
-    let name = format!(
-        "daimyo_test_{}",
-        ulid::Ulid::generate().to_string().to_lowercase()
-    );
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
-        .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    url_for(&base, "daimyo", &name)
+/// An empty, unmigrated database, dropped when the test ends.
+///
+/// Stays a raw `CREATE DATABASE` (not [`daimyo_store::TestDatabase`]) because
+/// `migrations_apply_to_an_empty_database` asserts that `Store::migrate` applies
+/// the schema to a database that has none. The template copy is already migrated.
+struct EmptyDb {
+    admin_url: String,
+    name: String,
+    url: String,
+}
+
+impl EmptyDb {
+    async fn create() -> Self {
+        let admin_url = base_url();
+        let name = format!(
+            "daimyo_test_{}",
+            ulid::Ulid::generate().to_string().to_lowercase()
+        );
+        let mut conn = PgConnection::connect(&admin_url).await.expect("connect");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&mut conn)
+            .await
+            .expect("create database");
+        conn.close().await.expect("close");
+        Self {
+            url: url_for(&admin_url, "daimyo", &name),
+            admin_url,
+            name,
+        }
+    }
+}
+
+impl Drop for EmptyDb {
+    fn drop(&mut self) {
+        let admin_url = self.admin_url.clone();
+        let name = self.name.clone();
+        std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                let Ok(mut conn) = PgConnection::connect(&admin_url).await else {
+                    return;
+                };
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                )))
+                .execute(&mut conn)
+                .await;
+            });
+        });
+    }
 }
 
 /// Builds a task row ready to insert.
@@ -104,7 +145,8 @@ fn subject(task: &TaskId) -> String {
 
 #[tokio::test]
 async fn migrations_apply_to_an_empty_database() {
-    let owner_url = fresh_database().await;
+    let db = EmptyDb::create().await;
+    let owner_url = db.url.clone();
     Store::migrate(&owner_url).await.expect("migrate");
 
     let store = Store::connect(
@@ -123,7 +165,8 @@ async fn migrations_apply_to_an_empty_database() {
 
 #[tokio::test]
 async fn rls_keeps_the_api_role_inside_its_org() {
-    let owner_url = fresh_database().await;
+    let empty = EmptyDb::create().await;
+    let owner_url = empty.url.clone();
     let db = db_name(&owner_url);
     Store::migrate(&owner_url).await.expect("migrate");
 
@@ -190,7 +233,8 @@ async fn rls_keeps_the_api_role_inside_its_org() {
 
 #[tokio::test]
 async fn transition_rejects_stale_state_and_writes_event_and_outbox_atomically() {
-    let owner_url = fresh_database().await;
+    let db = EmptyDb::create().await;
+    let owner_url = db.url.clone();
     Store::migrate(&owner_url).await.expect("migrate");
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
 
@@ -254,7 +298,8 @@ async fn transition_rejects_stale_state_and_writes_event_and_outbox_atomically()
 
 #[tokio::test]
 async fn sequences_are_gapless_per_task() {
-    let owner_url = fresh_database().await;
+    let db = EmptyDb::create().await;
+    let owner_url = db.url.clone();
     Store::migrate(&owner_url).await.expect("migrate");
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
 
@@ -308,7 +353,8 @@ async fn sequences_are_gapless_per_task() {
 
 #[tokio::test]
 async fn advisory_lock_is_exclusive_across_pools() {
-    let owner_url = fresh_database().await;
+    let db = EmptyDb::create().await;
+    let owner_url = db.url.clone();
     Store::migrate(&owner_url).await.expect("migrate");
     let api_url = url_for(&owner_url, "daimyo_api", &db_name(&owner_url));
 
@@ -354,7 +400,8 @@ async fn advisory_lock_is_exclusive_across_pools() {
 /// stops instead of running beside the new holder.
 #[tokio::test]
 async fn a_guard_whose_session_dies_reports_the_lock_lost() {
-    let owner_url = fresh_database().await;
+    let db = EmptyDb::create().await;
+    let owner_url = db.url.clone();
     Store::migrate(&owner_url).await.expect("migrate");
     let api_url = url_for(&owner_url, "daimyo_api", &db_name(&owner_url));
     let holder = Store::connect(&api_url, &owner_url).await.expect("connect");
@@ -413,7 +460,8 @@ fn db_name(url: &str) -> String {
 async fn failed_outbox_rows_back_off_without_hiding_later_rows() {
     use daimyo_store::outbox;
 
-    let owner_url = fresh_database().await;
+    let db = EmptyDb::create().await;
+    let owner_url = db.url.clone();
     Store::migrate(&owner_url).await.expect("migrate");
     let api_url = url_for(&owner_url, "daimyo_api", &db_name(&owner_url));
     let store = Store::connect(&api_url, &owner_url).await.expect("connect");

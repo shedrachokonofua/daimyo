@@ -87,35 +87,20 @@ fn base_url() -> String {
     })
 }
 
-/// Rewrites a `postgres://user:pass@host:port/db` URL for another role and database.
-fn url_for(base: &str, role: &str, database: &str) -> String {
-    let (scheme, rest) = base.split_once("://").expect("url with scheme");
-    let (creds, tail) = rest.split_once('@').expect("url with credentials");
-    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
-    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
-    format!("{scheme}://{role}:{password}@{hostport}/{database}")
-}
-
-/// Creates an empty migrated database and returns a store and a connection
-/// on it, both as the owner.
-async fn fresh_db() -> (Store, PgConnection) {
-    let base = base_url();
-    let name = format!("daimyo_test_{}", TaskId::generate().as_str().to_lowercase());
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
+/// Copies a migrated database and returns a store and a connection on it,
+/// both as the owner. The guard drops the database when the test ends.
+async fn fresh_db() -> (daimyo_store::TestDatabase, Store, PgConnection) {
+    let db = daimyo_store::TestDatabase::create(&base_url())
         .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    let owner = url_for(&base, "daimyo", &name);
-    Store::migrate(&owner).await.expect("migrate");
+        .expect("create test database");
+    let owner = db.url.clone();
     let store = Store::connect(&owner, &owner)
         .await
         .expect("connect test store");
     let conn = PgConnection::connect(&owner)
         .await
         .expect("connect test db");
-    (store, conn)
+    (db.with_pools(&store), store, conn)
 }
 
 fn parse<T: std::str::FromStr>(value: &str) -> T
@@ -269,7 +254,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
     let expected_seconds = (task.deadline + Duration::minutes(5) - Utc::now())
         .num_seconds()
         .max(0);
-    let (store, mut conn) = fresh_db().await;
+    let (_db, store, mut conn) = fresh_db().await;
 
     let file = fix
         .broker
@@ -389,7 +374,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
 async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
     let fix = fixture().await;
     let task = context();
-    let (store, mut conn) = fresh_db().await;
+    let (_db, store, mut conn) = fresh_db().await;
     fix.broker
         .mint(&store, &task, None, &[model_grant()], &operation(), None)
         .await
@@ -439,7 +424,7 @@ async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
 async fn mint_rejects_a_grant_that_sets_two_kinds() {
     let fix = fixture().await;
     let task = context();
-    let (store, _conn) = fresh_db().await;
+    let (_db, store, _conn) = fresh_db().await;
     let mut grant = model_grant();
     grant.git = Some(GitGrant {
         repo: "seven30/plan-artifacts".into(),
@@ -495,7 +480,7 @@ async fn gateway_calls(fix: &Fixture, route: &str) -> usize {
 async fn a_failed_mint_deletes_the_key_it_minted() {
     let fix = fixture().await;
     let task = context();
-    let (store, mut conn) = fresh_db().await;
+    let (_db, store, mut conn) = fresh_db().await;
 
     let err = fix
         .broker
@@ -532,7 +517,7 @@ async fn a_failed_mint_deletes_the_key_it_minted() {
 #[tokio::test]
 async fn mint_refuses_a_secret_outside_the_org_path() {
     let fix = fixture().await;
-    let (store, mut conn) = fresh_db().await;
+    let (_db, store, mut conn) = fresh_db().await;
     daimyo_store::orgs::upsert(
         &mut conn,
         "seven30",
@@ -579,7 +564,7 @@ async fn mint_refuses_a_secret_outside_the_org_path() {
 async fn a_second_mint_for_the_same_task_records_its_own_key() {
     let fix = fixture().await;
     let task = context();
-    let (store, mut conn) = fresh_db().await;
+    let (_db, store, mut conn) = fresh_db().await;
     for _ in 0..2 {
         fix.broker
             .mint(&store, &task, None, &[model_grant()], &operation(), None)
@@ -608,7 +593,7 @@ async fn a_second_mint_for_the_same_task_records_its_own_key() {
 async fn revoking_superseded_sets_keeps_the_current_one() {
     let fix = fixture().await;
     let task = context();
-    let (store, mut conn) = fresh_db().await;
+    let (_db, store, mut conn) = fresh_db().await;
     let mut sets = Vec::new();
     for _ in 0..3 {
         sets.push(
