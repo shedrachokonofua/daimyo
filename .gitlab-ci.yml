@@ -292,10 +292,10 @@ scripts-test:
 #   cargo test --workspace --exclude daimyo-engine
 #     lib tests of every other library, bin tests of daimyo-server,
 #     daimyo-sidecar and daimyoctl, their integration binaries and doctests
-#   cargo test -p daimyo-engine --lib --test agent --test canary
+#   cargo test -p daimyo-engine --lib --doc --test agent --test canary
 #     --test durable --test session_files --test sessions
-#     (the crate's lib tests and every integration binary but engine_test;
-#     it has no [[bin]] and no doctests)
+#     (the crate's lib tests, doctests and every integration binary but
+#     engine_test; it has no [[bin]])
 # rust-test-engine runs `cargo test -p daimyo-engine --test engine_test`.
 # tests/outcomes/mod.rs is a module of engine_test, not its own target, so it
 # runs there. daimyo-sandbox's kind binary is cfg(feature = "kind-tests") and
@@ -308,10 +308,10 @@ rust-test:
     policy: pull-push
   script:
     # Cargo 1.97 has no --exclude-test. Naming the other integration
-    # binaries (and --lib) is the workspace engine set minus engine_test;
-    # the crate has no [[bin]] and no doctests.
+    # binaries (plus --lib and --doc) is the workspace engine set minus
+    # engine_test; the crate has no [[bin]].
     - cargo test --workspace --exclude daimyo-engine
-    - cargo test -p daimyo-engine --lib --test agent --test canary --test durable --test session_files --test sessions
+    - cargo test -p daimyo-engine --lib --doc --test agent --test canary --test durable --test session_files --test sessions
 
 # The slow engine integration binary, in parallel with rust-test. Pull-only:
 # rust-test owns the cache push, and two writers of one cache key race.
