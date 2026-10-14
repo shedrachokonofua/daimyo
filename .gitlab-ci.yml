@@ -3,7 +3,8 @@
 # Stages:
 #   prepare — the CI base image (deploy/ci), rebuilt when its inputs change.
 #   check   — fmt, clippy -D warnings, SQLX_OFFLINE build.
-#   test    — cargo test --workspace against postgres:17 + nats:2.11 (-js) +
+#   test    — cargo test --workspace, split across rust-test and
+#             rust-test-engine, against postgres:17 + nats from the CI image +
 #             rustfs S3 services; pytest for the Python SDK; bun test + tsc
 #             for the TypeScript SDK.
 #   images  — buildah builds of the deployable images (server, sidecar, CLI,
@@ -170,6 +171,67 @@ build:ci:
     - job: build:ci
       optional: true
 
+# rust-test and rust-test-engine both talk to postgres:17 and rustfs, and
+# both start nats-server from the CI image. The template is pull-only: the
+# two jobs compile the same workspace into one cache, so only rust-test
+# pushes it.
+.rust-test-base:
+  extends: .cargo-job
+  cache:
+    key:
+      files:
+        - Cargo.lock
+      prefix: cargo
+    fallback_keys:
+      - cargo-main
+    paths:
+      - .cargo-home/
+      - .cargo-target/
+    policy: pull
+  services:
+    - name: postgres:17
+      alias: postgres
+    - name: rustfs/rustfs:latest
+      alias: minio
+      command: ["/data"]
+  variables:
+    POSTGRES_USER: daimyo
+    POSTGRES_PASSWORD: daimyo
+    POSTGRES_DB: daimyo
+    RUSTFS_ACCESS_KEY: minioadmin
+    RUSTFS_SECRET_KEY: minioadmin
+    RUSTFS_VOLUMES: /data
+    RUSTFS_ADDRESS: ":9000"
+    RUSTFS_CONSOLE_ENABLE: "false"
+    DAIMYO_TEST_DATABASE_URL: "postgres://daimyo:daimyo@postgres:5432/daimyo"
+    DAIMYO_TEST_NATS_URL: "nats://127.0.0.1:4222"
+    DAIMYO_TEST_S3_URL: "http://minio:9000"
+    AWS_ACCESS_KEY_ID: minioadmin
+    AWS_SECRET_ACCESS_KEY: minioadmin
+    AWS_DEFAULT_REGION: us-east-1
+    AWS_EC2_METADATA_DISABLED: "true"
+  before_script:
+    - export PGPASSWORD="$POSTGRES_PASSWORD"
+    # Postgres answers pg_isready once it accepts connections.
+    - for i in $(seq 1 60); do pg_isready -h postgres -U daimyo -d daimyo && break || sleep 2; done
+    - pg_isready -h postgres -U daimyo -d daimyo
+    # NATS runs inside the job from the CI image's own nats-server, not as a
+    # service container: the nats service intermittently never started on the
+    # runner, and the tests failed with "nats connects: Connection refused".
+    # JetStream readiness as scripts/dev-native.sh checks it, then a final
+    # check that fails the job, as pg_isready does for Postgres.
+    - mkdir -p /tmp/nats-js && (nats-server -js -sd /tmp/nats-js -a 127.0.0.1 -p 4222 -m 8222 >/tmp/nats.log 2>&1 &)
+    - for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" && break || sleep 1; done
+    - curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" || { cat /tmp/nats.log; exit 1; }
+    # The API and engine database roles, exactly as deploy/dev/initdb.sql does.
+    - psql "$DAIMYO_TEST_DATABASE_URL" -f deploy/dev/initdb.sql
+    # The dev object store bucket, exactly like deploy/dev/compose.yaml's
+    # minio-init service (idempotent when the bucket exists), then a listing
+    # that fails the job while the store is still coming up.
+    - for i in $(seq 1 60); do aws --endpoint-url="$DAIMYO_TEST_S3_URL" s3 mb "s3://daimyo-dev" && break || sleep 2; done
+    - aws --endpoint-url="$DAIMYO_TEST_S3_URL" s3 ls "s3://daimyo-dev"
+
+
 fmt:
   stage: check
   needs:
@@ -218,53 +280,48 @@ scripts-test:
     - bash scripts/tests/nats-coordinated-restart-test.sh
     - bash scripts/tests/e2e-aether-test.sh
 
+# Everything `cargo test --workspace` runs except the engine_test integration
+# binary, which is slow enough to deserve its own job. Cargo 1.97 has no
+# --exclude-test, so rust-test is three commands whose union is that set:
+#   cargo test --workspace --exclude daimyo-engine
+#     lib tests of every other library, bin tests of daimyo-server,
+#     daimyo-sidecar and daimyoctl, their integration binaries and doctests
+#   cargo test -p daimyo-engine --lib --test agent --test canary
+#     --test durable --test session_files --test sessions
+#   cargo test -p daimyo-engine --doc
+#     and every integration binary but engine_test. --doc can't be combined
+#     with --test, so it is its own command. The crate has no [[bin]].
+# rust-test-engine runs `cargo test -p daimyo-engine --test engine_test`.
+# tests/outcomes/mod.rs is a module of engine_test, not its own target, so it
+# runs there. daimyo-sandbox's kind binary is cfg(feature = "kind-tests") and
+# is not in the default set, so neither job runs it and neither does
+# `cargo test --workspace`.
 rust-test:
   stage: test
-  extends: .cargo-job
-  services:
-    - name: postgres:17
-      alias: postgres
-    - name: rustfs/rustfs:latest
-      alias: minio
-      command: ["/data"]
-  variables:
-    POSTGRES_USER: daimyo
-    POSTGRES_PASSWORD: daimyo
-    POSTGRES_DB: daimyo
-    RUSTFS_ACCESS_KEY: minioadmin
-    RUSTFS_SECRET_KEY: minioadmin
-    RUSTFS_VOLUMES: /data
-    RUSTFS_ADDRESS: ":9000"
-    RUSTFS_CONSOLE_ENABLE: "false"
-    DAIMYO_TEST_DATABASE_URL: "postgres://daimyo:daimyo@postgres:5432/daimyo"
-    DAIMYO_TEST_NATS_URL: "nats://127.0.0.1:4222"
-    DAIMYO_TEST_S3_URL: "http://minio:9000"
-    AWS_ACCESS_KEY_ID: minioadmin
-    AWS_SECRET_ACCESS_KEY: minioadmin
-    AWS_DEFAULT_REGION: us-east-1
-    AWS_EC2_METADATA_DISABLED: "true"
-  before_script:
-    - export PGPASSWORD="$POSTGRES_PASSWORD"
-    # Postgres answers pg_isready once it accepts connections.
-    - for i in $(seq 1 60); do pg_isready -h postgres -U daimyo -d daimyo && break || sleep 2; done
-    - pg_isready -h postgres -U daimyo -d daimyo
-    # NATS runs inside the job from the CI image's own nats-server, not as a
-    # service container: the nats service intermittently never started on the
-    # runner, and the tests failed with "nats connects: Connection refused".
-    # JetStream readiness as scripts/dev-native.sh checks it, then a final
-    # check that fails the job, as pg_isready does for Postgres.
-    - mkdir -p /tmp/nats-js && (nats-server -js -sd /tmp/nats-js -a 127.0.0.1 -p 4222 -m 8222 >/tmp/nats.log 2>&1 &)
-    - for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" && break || sleep 1; done
-    - curl -fsS -o /dev/null "http://127.0.0.1:8222/healthz?js-enabled-only=true" || { cat /tmp/nats.log; exit 1; }
-    # The API and engine database roles, exactly as deploy/dev/initdb.sql does.
-    - psql "$DAIMYO_TEST_DATABASE_URL" -f deploy/dev/initdb.sql
-    # The dev object store bucket, exactly like deploy/dev/compose.yaml's
-    # minio-init service (idempotent when the bucket exists), then a listing
-    # that fails the job while the store is still coming up.
-    - for i in $(seq 1 60); do aws --endpoint-url="$DAIMYO_TEST_S3_URL" s3 mb "s3://daimyo-dev" && break || sleep 2; done
-    - aws --endpoint-url="$DAIMYO_TEST_S3_URL" s3 ls "s3://daimyo-dev"
+  extends: .rust-test-base
+  # Both jobs stay at the runner default of 2 CPU / 4Gi. neo is the only node
+  # that could take more, and it can't: its 32 CPUs are held by the game
+  # server and the Coder workspace (8 each) plus the platform, leaving about
+  # 5, and the two test pods run at the same time. A 6 CPU pod pended with
+  # "Insufficient cpu". The overwrite maxima (8 / 16Gi) are there for when
+  # neo has room.
+  cache:
+    policy: pull-push
   script:
-    - cargo test --workspace
+    # Cargo 1.97 has no --exclude-test, and --doc can't be combined with
+    # --test. The two engine commands are its lib tests, doctests and every
+    # integration binary but engine_test; the crate has no [[bin]].
+    - cargo test --workspace --exclude daimyo-engine
+    - cargo test -p daimyo-engine --lib --test agent --test canary --test durable --test session_files --test sessions
+    - cargo test -p daimyo-engine --doc
+
+# The slow engine integration binary, in parallel with rust-test. Pull-only:
+# rust-test owns the cache push, and two writers of one cache key race.
+rust-test-engine:
+  stage: test
+  extends: .rust-test-base
+  script:
+    - cargo test -p daimyo-engine --test engine_test
 
 # Conformance template (M5): agent repos include this job to check their image
 # against the agent contract and post the report as an attestation.
