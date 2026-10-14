@@ -1865,8 +1865,7 @@ impl LocateFail {
     }
 
     fn fail_locate(&self, fail: bool) {
-        self.fail
-            .store(fail, std::sync::atomic::Ordering::SeqCst);
+        self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1936,7 +1935,10 @@ async fn an_idle_hot_session_whose_pod_vanishes_goes_cold() {
         !open_model_keys(&harness, &created.id).await.is_empty(),
         "the hot session holds grants"
     );
-    backend.finish(&Handle(handle.clone())).await.expect("pod removed");
+    backend
+        .finish(&Handle(handle.clone()))
+        .await
+        .expect("pod removed");
 
     // The watch rides the lease heartbeat, not the idle window (10 min here).
     let row = until_row(&harness, &created.id, |row| {
@@ -1954,7 +1956,10 @@ async fn an_idle_hot_session_whose_pod_vanishes_goes_cold() {
         .await
         .unwrap();
     conn.close().await.unwrap();
-    assert!(retiring.is_none(), "no retiring handle is left: {retiring:?}");
+    assert!(
+        retiring.is_none(),
+        "no retiring handle is left: {retiring:?}"
+    );
     assert!(
         open_model_keys(&harness, &created.id).await.is_empty(),
         "the vanished pod's grants are revoked"
@@ -1976,10 +1981,7 @@ async fn the_next_message_after_an_idle_pod_vanishes_cold_resumes() {
     });
     let sessions = Sessions::new(deps.clone());
     let created = sessions
-        .create(
-            &harness.principal(),
-            &harness.create(Some(json!({"n": 1}))),
-        )
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
         .await
         .expect("created");
     let (engine, shutdown) = start(deps.clone());
@@ -2045,10 +2047,7 @@ async fn a_message_to_a_vanished_pod_relaunches_instead_of_losing_the_turn() {
     });
     let sessions = Sessions::new(deps.clone());
     let created = sessions
-        .create(
-            &harness.principal(),
-            &harness.create(Some(json!({"n": 1}))),
-        )
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
         .await
         .expect("created");
     let (engine, shutdown) = start(deps.clone());
@@ -2070,13 +2069,11 @@ async fn a_message_to_a_vanished_pod_relaunches_instead_of_losing_the_turn() {
         cfg.lease_renew = Duration::from_secs(600);
     });
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
-    sqlx::query(
-        "UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1",
-    )
-    .bind(created.id.as_str())
-    .execute(&mut conn)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
     conn.close().await.unwrap();
     backend.finish(&handle).await.expect("pod removed");
     let (engine, shutdown) = start(deps.clone());
@@ -2095,7 +2092,11 @@ async fn a_message_to_a_vanished_pod_relaunches_instead_of_losing_the_turn() {
         turns.iter().all(|turn| turn.state != TaskState::Lost),
         "a turn the dead pod never accepted is not lost: {turns:?}"
     );
-    assert_eq!(row.state, SessionState::Hot, "the relaunch keeps the session hot");
+    assert_eq!(
+        row.state,
+        SessionState::Hot,
+        "the relaunch keeps the session hot"
+    );
     let restored = backend
         .specs()
         .into_iter()
@@ -2103,7 +2104,6 @@ async fn a_message_to_a_vanished_pod_relaunches_instead_of_losing_the_turn() {
         .count();
     assert_eq!(restored, 1, "the relaunch restores the saved workspace");
 }
-
 
 /// A locate error is not a vanished pod: the session stays hot, handle and
 /// grants included, and the next heartbeat tries again (§11a.2).
@@ -2140,7 +2140,6 @@ async fn a_locate_error_while_idle_keeps_the_session_hot() {
     shutdown.cancel();
     engine.await.expect("stops");
 }
-
 
 #[tokio::test]
 async fn a_crashed_engine_is_adopted() {

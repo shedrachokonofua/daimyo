@@ -549,7 +549,10 @@ impl Guard {
                         };
                         url = relaunched;
                     }
-                    match self.drive_turn(&url, turn.clone(), delivery, shutdown).await {
+                    match self
+                        .drive_turn(&url, turn.clone(), delivery, shutdown)
+                        .await
+                    {
                         Ok(()) => {
                             // The cold-resume span's first turn is over (§15.4): if
                             // no agent event ended it — a canceled turn, a lost pod —
@@ -3526,7 +3529,6 @@ fn delivery_unreachable(error: &str) -> bool {
     ];
     MARKERS.iter().any(|marker| error.contains(marker))
 }
-
 
 #[cfg(test)]
 mod tests {
