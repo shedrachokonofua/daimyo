@@ -2,7 +2,7 @@
 //!
 //! These need the dev stack:
 //! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo
-//! cargo test -p daimyo-workflow`. Each test migrates its own database.
+//! cargo test -p daimyo-workflow`. Each test copies a migrated database.
 //!
 //! The test parses `deploy/examples/evaluate.yaml`, mirrors it, and runs it
 //! over five rows with an in-memory launcher: `stable` answers the prompt
@@ -26,8 +26,6 @@ use daimyo_workflow::{
     WorkflowEngine,
 };
 use serde_json::{Value, json};
-use sqlx::Connection;
-use sqlx::postgres::PgConnection;
 
 const ORG: &str = "seven30";
 const PROJECT: &str = "marrow";
@@ -48,24 +46,24 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
+/// One test's store: the guard drops the database when the test ends.
+struct TestStore {
+    _db: daimyo_store::TestDatabase,
+    store: Store,
+}
 
-async fn fresh_store() -> Store {
-    let base = base_url();
-    let name = format!(
-        "daimyo_test_{}",
-        ulid::Ulid::generate().to_string().to_lowercase()
-    );
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
+async fn fresh_store() -> TestStore {
+    // Copied from the migrated template (`TestDatabase::create`), not
+    // created+migrated from scratch.
+    let db = daimyo_store::TestDatabase::create(&base_url())
         .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    let owner = url_for(&base, "daimyo", &name);
-    Store::migrate(&owner).await.expect("migrate");
-    Store::connect(&url_for(&base, "daimyo_api", &name), &owner)
+        .expect("create test database");
+    let name = db.url.rsplit('/').next().unwrap_or("daimyo").to_owned();
+    let store = Store::connect(&url_for(&base_url(), "daimyo_api", &name), &db.url)
         .await
-        .expect("connect pools")
+        .expect("connect pools");
+    let db = db.with_pools(&store);
+    TestStore { _db: db, store }
 }
 
 /// The five dataset rows the fake `dataset-reader/read` serves.
@@ -262,6 +260,7 @@ fn user() -> Principal {
 }
 
 struct World {
+    _db: daimyo_store::TestDatabase,
     store: Store,
     launcher: Arc<EvalLauncher>,
     deps: Arc<WorkflowDeps>,
@@ -269,7 +268,7 @@ struct World {
 
 impl World {
     async fn new() -> Self {
-        let store = fresh_store().await;
+        let TestStore { _db, store } = fresh_store().await;
         let launcher = EvalLauncher::new();
         let deps = Arc::new(WorkflowDeps {
             store: store.share(),
@@ -277,6 +276,7 @@ impl World {
             replica_id: "test".to_owned(),
         });
         Self {
+            _db,
             store,
             launcher,
             deps,

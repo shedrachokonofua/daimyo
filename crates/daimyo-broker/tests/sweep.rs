@@ -23,7 +23,6 @@ use daimyo_types::grants::SecretString;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
-use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -101,74 +100,32 @@ fn base_url() -> String {
         .expect("DAIMYO_TEST_DATABASE_URL; start the dev stack with `task dev:up`")
 }
 
-/// Swaps the database segment of a `postgres://user:pass@host:port/db` URL.
-fn replace_database(url: &str, database: &str) -> String {
-    match url.rsplit_once('/') {
-        Some((prefix, _)) => format!("{prefix}/{database}"),
-        None => url.to_owned(),
-    }
-}
-
 /// A migrated test database, dropped when the test ends so tasks never leak one.
+///
+/// Copied from the migrated template (`TestDatabase`), not created and migrated
+/// from scratch.
 struct TestDb {
-    admin_url: String,
-    name: String,
+    inner: daimyo_store::TestDatabase,
 }
 
 impl TestDb {
-    /// Creates and migrates a fresh database.
+    /// Copies a migrated database.
     async fn new() -> Self {
-        let admin_url = base_url();
-        let name = format!("daimyo_test_{}", TaskId::generate().as_str().to_lowercase());
-        let mut conn = PgConnection::connect(&admin_url).await.expect("connect");
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&mut conn)
+        let inner = daimyo_store::TestDatabase::create(&base_url())
             .await
-            .expect("create database");
-        conn.close().await.expect("close");
-        let url = replace_database(&admin_url, &name);
-        Store::migrate(&url).await.expect("migrate");
-        Self { admin_url, name }
+            .expect("create test database");
+        Self { inner }
     }
 
     /// The database's URL, as the owner role.
     fn url(&self) -> String {
-        replace_database(&self.admin_url, &self.name)
+        self.inner.url.clone()
     }
 
     /// A store whose engine and api pools point at the test database.
     async fn store(&self) -> Store {
         let url = self.url();
         Store::connect(&url, &url).await.expect("connect test db")
-    }
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        // Dropping needs its own connection: the test's are already gone.
-        let admin_url = self.admin_url.clone();
-        let name = self.name.clone();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("runtime");
-            runtime.block_on(async move {
-                let Ok(mut conn) = PgConnection::connect(&admin_url).await else {
-                    return;
-                };
-                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}'"
-                )))
-                .execute(&mut conn)
-                .await;
-                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "DROP DATABASE IF EXISTS {name}"
-                )))
-                .execute(&mut conn)
-                .await;
-            });
-        });
     }
 }
 

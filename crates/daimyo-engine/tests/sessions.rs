@@ -1,7 +1,7 @@
 //! Session engine tests (§11a, plan Task C).
 //!
-//! These need the dev stack, like the task engine tests: each one migrates its
-//! own database and drives a [`FakeBackend`].
+//! These need the dev stack, like the task engine tests: each one copies a
+//! migrated database and drives a [`FakeBackend`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,20 +50,14 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
-
-async fn fresh_database() -> String {
-    let base = base_url();
-    let name = format!(
-        "daimyo_test_{}",
-        ulid::Ulid::generate().to_string().to_lowercase()
-    );
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
+/// Copies a migrated database and returns its owner URL plus the guard that
+/// drops it when the test ends. Already migrated (copied from the template).
+async fn fresh_database() -> (daimyo_store::TestDatabase, String) {
+    let db = daimyo_store::TestDatabase::create(&base_url())
         .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    url_for(&base, "daimyo", &name)
+        .expect("create test database");
+    let owner_url = db.url.clone();
+    (db, owner_url)
 }
 
 /// A model gateway that counts what the broker mints and deletes: every
@@ -119,8 +113,10 @@ impl AuthzSource for Baseline {
     }
 }
 
-/// One test's database and a session-enabled agent.
 struct Harness {
+    // Owns the test database: dropped (and the database with it) when the
+    // test ends.
+    _db: daimyo_store::TestDatabase,
     owner_url: String,
     deps: Arc<EngineDeps>,
     org: OrgName,
@@ -153,8 +149,7 @@ impl Harness {
         extra: Vec<GrantSpec>,
         mounts: Vec<MemoryMount>,
     ) -> Self {
-        let owner_url = fresh_database().await;
-        Store::migrate(&owner_url).await.expect("migrate");
+        let (db, owner_url) = fresh_database().await;
         let store = Store::connect(
             &url_for(
                 &owner_url,
@@ -165,6 +160,7 @@ impl Harness {
         )
         .await
         .expect("connect");
+        let db = db.with_pools(&store);
         let org = OrgName::new(ORG).unwrap();
         let project = ProjectName::new(PROJECT).unwrap();
 
@@ -237,6 +233,7 @@ impl Harness {
             workflow: None,
         });
         Self {
+            _db: db,
             owner_url,
             deps,
             org,

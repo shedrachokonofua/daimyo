@@ -2,7 +2,7 @@
 //! the journal, path rules and owner authorization.
 //!
 //! These need the dev stack (postgres + SeaweedFS), like the other session
-//! tests: each migrates its own database, journals under a unique session
+//! tests: each copies a migrated database, journals under a unique session
 //! prefix in the dev bucket, and drives a [`FakeBackend`] plus a live-pod
 //! reader double (the launcher/exec test double for this seam).
 
@@ -52,20 +52,6 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
 
-async fn fresh_database() -> String {
-    let base = base_url();
-    let name = format!(
-        "daimyo_test_{}",
-        ulid::Ulid::generate().to_string().to_lowercase()
-    );
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
-        .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    url_for(&base, "daimyo", &name)
-}
 
 struct Baseline(Arc<Authorizer>);
 #[async_trait]
@@ -162,6 +148,9 @@ impl LiveWorkspace for LiveDouble {
 }
 
 struct Harness {
+    // Owns the test database: dropped (and the database with it) when the
+    // test ends.
+    _db: daimyo_store::TestDatabase,
     owner_url: String,
     deps: Arc<EngineDeps>,
     org: OrgName,
@@ -185,8 +174,12 @@ impl Harness {
     }
 
     async fn build(cfg: EngineConfig) -> Self {
-        let owner_url = fresh_database().await;
-        Store::migrate(&owner_url).await.expect("migrate");
+        // `TestDatabase` is already migrated (copied from the template); only
+        // connect and seed. The guard drops the database when the test ends.
+        let db = daimyo_store::TestDatabase::create(&base_url())
+            .await
+            .expect("create test database");
+        let owner_url = db.url.clone();
         let store = Store::connect(
             &url_for(
                 &owner_url,
@@ -197,6 +190,7 @@ impl Harness {
         )
         .await
         .expect("connect");
+        let db = db.with_pools(&store);
         let org = OrgName::new(ORG).unwrap();
         let project = ProjectName::new(PROJECT).unwrap();
         let mut spec = serde_json::to_value(OrgSpec {
@@ -269,6 +263,7 @@ impl Harness {
             workflow: None,
         });
         Self {
+            _db: db,
             owner_url,
             deps,
             org,
