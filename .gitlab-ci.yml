@@ -195,13 +195,6 @@ build:ci:
       alias: minio
       command: ["/data"]
   variables:
-    # 6 CPU / 12Gi sits inside the runner overwrite maxima (8 / 16Gi). The
-    # default 2 CPU / 4Gi left cargo test --workspace running for ~22 min,
-    # most of it engine_test.
-    KUBERNETES_CPU_REQUEST: "6"
-    KUBERNETES_CPU_LIMIT: "6"
-    KUBERNETES_MEMORY_REQUEST: "12Gi"
-    KUBERNETES_MEMORY_LIMIT: "12Gi"
     POSTGRES_USER: daimyo
     POSTGRES_PASSWORD: daimyo
     POSTGRES_DB: daimyo
@@ -304,6 +297,15 @@ scripts-test:
 rust-test:
   stage: test
   extends: .rust-test-base
+  # 6 CPU / 12Gi, inside the runner overwrite maxima (8 / 16Gi). Only neo can
+  # take a pod this size (32 alloc CPU; trinity and niobe are 8 CPU nodes at
+  # ~98% requests), so rust-test-engine stays at the runner default of
+  # 2 CPU / 4Gi and runs on another node.
+  variables:
+    KUBERNETES_CPU_REQUEST: "6"
+    KUBERNETES_CPU_LIMIT: "6"
+    KUBERNETES_MEMORY_REQUEST: "12Gi"
+    KUBERNETES_MEMORY_LIMIT: "12Gi"
   cache:
     policy: pull-push
   script:
