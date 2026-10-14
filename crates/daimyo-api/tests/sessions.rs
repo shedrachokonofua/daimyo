@@ -2027,7 +2027,7 @@ async fn rewinding_past_the_latest_turn_is_invalid() {
         json!({ "toTurn": 5 }),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

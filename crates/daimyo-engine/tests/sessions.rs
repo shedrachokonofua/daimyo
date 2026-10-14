@@ -7138,8 +7138,10 @@ async fn replaying_a_rewind_returns_the_first_result() {
     let first = sessions.rewind(&harness.principal(), &id, &req).await.expect("first");
     let second = sessions.rewind(&harness.principal(), &id, &req).await.expect("replay");
     assert_eq!(first.turn.as_ref().map(|turn| turn.task.id.clone()), second.turn.as_ref().map(|turn| turn.task.id.clone()));
-    let turns = until_turn(&harness, &id, |_| false).await;
-    let queued = turns.iter().filter(|turn| turn.turn == Some(7)).count();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &id).await.unwrap();
+    conn.close().await.unwrap();
+    let queued = turns.iter().filter(|turn| numbered(turn, 7)).count();
     assert_eq!(queued, 1, "the replay queues nothing a second time");
 }
 
