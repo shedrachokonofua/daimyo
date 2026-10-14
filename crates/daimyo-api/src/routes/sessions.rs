@@ -445,6 +445,10 @@ pub async fn session_events_with_ping(
         .or_else(|| last_event_id(&headers))
         .unwrap_or(0)
         .max(0);
+    // Subscribe before the body is built. The stream is only polled once
+    // its first byte is read, and a test (or a client) appends the moment the
+    // response comes back; the listener has to be up by then.
+    let mut wake = daimyo_store::log_wake::LogWake::session(state.store(), session.as_str());
     let frames = async_stream::stream! {
         use futures::StreamExt;
         let mut finalized = std::collections::HashMap::<(u32, u32), std::collections::HashSet<String>>::new();
@@ -454,7 +458,6 @@ pub async fn session_events_with_ping(
         backstop.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut wake = daimyo_store::log_wake::LogWake::session(state.store(), session.as_str());
         let mut replay = true;
         loop {
             if replay {
@@ -472,6 +475,7 @@ pub async fn session_events_with_ping(
                         if closed { break; }
                         replay = false;
                         backstop.reset();
+                        wake.drain();
                     }
                     Err(error) => {
                         tracing::warn!(error = ?error, "session event stream failed");

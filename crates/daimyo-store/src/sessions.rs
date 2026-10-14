@@ -933,9 +933,15 @@ pub async fn sync_log(conn: &mut PgConnection, session: &SessionId) -> Result<()
     if !due {
         return Ok(());
     }
-    let (org, next) = lock_log(conn, session).await?;
-    let next = copy_turn_events(conn, session, &org, next).await?;
-    set_next_sequence(conn, session, next).await
+    let (org, start) = lock_log(conn, session).await?;
+    let next = copy_turn_events(conn, session, &org, start).await?;
+    set_next_sequence(conn, session, next).await?;
+    // A reader waiting on the session log has to hear about the copied rows.
+    // Nothing was copied when the sequence did not move, so nothing is announced.
+    if next != start {
+        crate::log_wake::notify_session(conn, session.as_str()).await?;
+    }
+    Ok(())
 }
 
 /// The session log after `after`, oldest first, at most `limit` events.

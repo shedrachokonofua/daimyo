@@ -139,6 +139,10 @@ async fn drive(
     after: Option<i64>,
     tx: tokio::sync::mpsc::Sender<Result<CloudEvent>>,
 ) -> Result<()> {
+    // Before the replay, so a commit that lands while the replay reads is
+    // still delivered: the replay reads first, and the wake only prompts the
+    // re-reads after it.
+    let mut wake = daimyo_store::log_wake::LogWake::task(&store, task.as_str());
     let mut seen = HashSet::new();
     let mut cursor = after;
     // Read before the replay: the terminal state event commits in the same
@@ -174,7 +178,6 @@ async fn drive(
         return Ok(());
     }
     let mut tail = open_tail(&nats, &org, &task, &row).await?;
-    let mut wake = daimyo_store::log_wake::LogWake::task(&store, task.as_str());
     // How many backstop intervals have passed since the log was last re-read.
     // The wake is the prompt path; the backstop only covers a NOTIFY missed
     // while this replica's listener was reconnecting (§12.5).
@@ -182,7 +185,7 @@ async fn drive(
     loop {
         tokio::select! {
             biased;
-            changed = wake.changed() => { let _ = changed; }
+            () = wake.changed() => {}
             message = tail.next() => {
                 match message {
                     Some(Some(Ok(message))) => {

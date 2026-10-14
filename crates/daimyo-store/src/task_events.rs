@@ -106,9 +106,22 @@ pub async fn append_progress(
     .await?;
     // The same transaction, so a listener sees the event the moment it commits.
     crate::log_wake::notify_task(conn, task.as_str()).await?;
+    // Progress of a session's turn belongs in the session stream too; see the
+    // same announcement on a task's state transition.
+    if let Some(session) = task_session(conn, task).await? {
+        crate::log_wake::notify_session(conn, &session).await?;
+    }
     Ok(row.sequence)
 }
 
+/// The session a task belongs to, if it is one of a session's turns.
+async fn task_session(conn: &mut PgConnection, task: &TaskId) -> Result<Option<String>> {
+    sqlx::query_scalar("SELECT session_id FROM tasks WHERE id = $1")
+        .bind(task.as_str())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(Into::into)
+}
 /// Counts a task's stored events of CloudEvent type `event_type`.
 ///
 /// The engine counts the agent events it already relayed, so a resubscribed

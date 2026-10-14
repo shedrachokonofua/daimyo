@@ -473,6 +473,12 @@ pub async fn transition(
     .await?;
     // The same transaction, so a listener sees the event the moment it commits.
     crate::log_wake::notify_task(&mut *conn, task.as_str()).await?;
+    // A session stream follows the session log, and this event lands in it the
+    // next time the log is read. Announcing the session here is what makes that
+    // read happen: the log is only copied on read, so nothing else would wake it.
+    if let Some(session) = row.session_id.as_deref() {
+        crate::log_wake::notify_session(&mut *conn, session).await?;
+    }
 
     let sequence = row.sequence;
     let task = task_row!(row)?;

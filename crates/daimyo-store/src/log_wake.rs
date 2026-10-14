@@ -127,6 +127,13 @@ pub fn subscribers(id: &str) -> usize {
 pub async fn listener_attached() {
     let attached = hub().lock().expect("log-wake hub").attached.clone();
     let mut rx = attached.subscribe();
+    // The counter moves only when a listener finishes connecting, so a
+    // listener already up resolves at once and one still connecting is waited
+    // out. Returning on the spawn instead would let a commit land before the
+    // connection was listening, and that notification is lost.
+    if *rx.borrow() > 0 {
+        return;
+    }
     let now = *rx.borrow();
     while *rx.borrow() == now {
         if rx.changed().await.is_err() {
@@ -207,7 +214,7 @@ impl LogWake {
         };
         if start {
             let store = store.share();
-            tokio::spawn(async move { listen(store).await });
+            tokio::spawn(run(store));
         }
         Self {
             id: id.to_owned(),
@@ -232,6 +239,16 @@ impl LogWake {
             }
         }
     }
+
+    /// Drops notifications already queued.
+    ///
+    /// A stream calls this after a re-read that found nothing new. The
+    /// notification is a hint that the log grew, and once the log has been
+    /// read the hint is spent; leaving it queued would make [`changed`] ready
+    /// at once and starve whatever else the stream waits on.
+    pub fn drain(&mut self) {
+        while self.rx.try_recv().is_ok() {}
+    }
 }
 
 impl Drop for LogWake {
@@ -251,22 +268,27 @@ impl Drop for LogWake {
 
 /// Listens on [`LOG_CHANNEL`] and fans notifications out until the connection
 /// dies, then lets the next subscriber open a fresh one.
-fn listen(store: Store) -> impl std::future::Future<Output = ()> + Send {
-    async move {
-        let result = drive(&store).await;
-        if let Err(err) = result {
-            tracing::warn!(
-                error = %err,
-                "session/task log listener stopped; the next stream opens another"
-            );
-        }
-        // A stream that subscribed while this listener was shutting down found
-        // the count still at 1 and did not start its own. Start one for it now,
-        // decided before the spawn so no mutex guard crosses this await.
-        if took_over() {
-            tokio::spawn(listen(store));
-        }
+/// The listener task. Separate from [`drive`] so a replacement can be spawned
+/// without [`drive`] calling itself.
+async fn run(store: Store) {
+    if let Err(err) = drive(&store).await {
+        tracing::warn!(
+            error = %err,
+            "session/task log listener stopped; the next stream opens another"
+        );
     }
+    // A stream that subscribed while this listener was shutting down found
+    // the count still at 1 and did not start its own. Start one for it now,
+    // decided before the spawn so no mutex guard crosses this await.
+    if took_over() {
+        // Spawned from a function that does not await, so `run`'s future is
+        // not asked to be Send from inside itself.
+        replace(store);
+    }
+}
+
+fn replace(store: Store) {
+    tokio::spawn(run(store));
 }
 
 /// Counts this listener as gone and, when streams are still subscribed,
@@ -296,7 +318,7 @@ async fn drive(store: &Store) -> crate::error::Result<()> {
         // beat as the last unsubscribe must still be delivered.
         let notification = tokio::time::timeout(LISTENER_LINGER, listener.recv()).await;
         if let Ok(notification) = notification {
-            dispatch(&notification?.payload());
+            dispatch(notification?.payload());
         }
         if idle() {
             return Ok(());

@@ -1797,7 +1797,7 @@ async fn a_stored_event_reaches_an_open_stream_by_wake_not_by_poll() {
     let response = fixture
         .call(request(
             "GET",
-            &format!("/v1/sessions/{session}/events?after=1000000"),
+            &format!("/v1/sessions/{session}/events?after=1"),
             Some(&token),
             None,
         ))
@@ -1807,7 +1807,7 @@ async fn a_stored_event_reaches_an_open_stream_by_wake_not_by_poll() {
     let second = fixture
         .call(request(
             "GET",
-            &format!("/v1/sessions/{session}/events?after=1000000"),
+            &format!("/v1/sessions/{session}/events?after=1"),
             Some(&token),
             None,
         ))

@@ -507,6 +507,11 @@ async fn insert_session(conn: &mut PgConnection, id: &daimyo_types::ids::Session
     .expect("insert session");
 }
 
+/// Commits `conn` and opens a fresh one: `pg_notify` fires at commit.
+async fn commit_and_reopen(conn: PgConnection, url: &str) -> PgConnection {
+    conn.close().await.expect("commit");
+    PgConnection::connect(url).await.expect("reopen")
+}
 #[tokio::test]
 async fn one_listener_wakes_every_stream_of_the_named_session_only() {
     let owner_url = fresh_database().await;
@@ -532,7 +537,10 @@ async fn one_listener_wakes_every_stream_of_the_named_session_only() {
     .expect("the shared listener connects");
 
     let seen = daimyo_store::log_wake::dispatched();
+    // pg_notify is delivered at commit, so the append has to commit.
+    conn = commit_and_reopen(conn, &owner_url).await;
     append_session_event(&mut conn, &second, "other").await;
+    conn = commit_and_reopen(conn, &owner_url).await;
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         daimyo_store::log_wake::dispatched_past(seen),
@@ -553,6 +561,7 @@ async fn one_listener_wakes_every_stream_of_the_named_session_only() {
         .expect("the other session's own stream wakes");
 
     append_session_event(&mut conn, &first, "mine").await;
+    commit_and_reopen(conn, &owner_url).await;
     tokio::time::timeout(std::time::Duration::from_secs(5), a.changed())
         .await
         .expect("the named session's stream wakes");

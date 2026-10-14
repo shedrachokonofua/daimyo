@@ -352,7 +352,7 @@ fn public_routes() -> Routes {
 /// Every path the router mounts, in axum syntax (`{*rest}` for wildcards).
 pub fn mounted_paths() -> Vec<&'static str> {
     [
-        authenticated_routes(std::time::Duration::from_secs(15)),
+        authenticated_routes(std::time::Duration::from_secs(15), sessions::LOG_BACKSTOP),
         mcp_routes(),
         public_routes(),
     ]

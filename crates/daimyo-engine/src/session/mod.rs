@@ -832,6 +832,7 @@ async fn drive_events(
         if closed {
             return Ok(());
         }
+        wake.drain();
         tokio::select! {
             _ = wake.changed() => {}
             () = tokio::time::sleep(backstop) => {}
