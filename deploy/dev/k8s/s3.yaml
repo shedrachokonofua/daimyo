@@ -1,0 +1,149 @@
+# RustFS, the same server CI's rust-test job uses, pinned off :latest.
+# Credentials come from the daimyo-dev-s3 Secret, which scripts/dev-native.sh
+# creates once; this manifest only reads it. Object data is disposable.
+apiVersion: v1
+kind: Service
+metadata:
+  name: daimyo-dev-s3
+  labels:
+    app: daimyo-dev-s3
+spec:
+  type: ClusterIP
+  selector:
+    app: daimyo-dev-s3
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: s3
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: daimyo-dev-s3
+  labels:
+    app: daimyo-dev-s3
+spec:
+  serviceName: daimyo-dev-s3
+  replicas: 1
+  selector:
+    matchLabels:
+      app: daimyo-dev-s3
+  template:
+    metadata:
+      labels:
+        app: daimyo-dev-s3
+    spec:
+      # The image runs as uid 10001. The workspace Role cannot set fsGroup, so
+      # the store is an emptyDir rather than a PVC it could not write.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rustfs
+          image: rustfs/rustfs@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c
+          env:
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: daimyo-dev-s3
+                  key: AWS_ACCESS_KEY_ID
+            - name: RUSTFS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: daimyo-dev-s3
+                  key: AWS_SECRET_ACCESS_KEY
+            - name: RUSTFS_ADDRESS
+              value: ":9000"
+            - name: RUSTFS_VOLUMES
+              value: /data
+            - name: RUSTFS_CONSOLE_ENABLE
+              value: "false"
+          ports:
+            - name: s3
+              containerPort: 9000
+          readinessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: s3
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 5Gi
+---
+# Creates the daimyo-dev bucket, the same one deploy/dev/compose.yaml creates
+# and the tests write to. Recreated on every apply; the create is idempotent.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: daimyo-dev-s3-init
+  labels:
+    app: daimyo-dev-s3
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: init
+          image: amazon/aws-cli:2.27.50
+          env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: daimyo-dev-s3
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: daimyo-dev-s3
+                  key: AWS_SECRET_ACCESS_KEY
+            - name: AWS_DEFAULT_REGION
+              value: us-east-1
+            - name: AWS_EC2_METADATA_DISABLED
+              value: "true"
+          command:
+            - aws
+            - --endpoint-url=http://daimyo-dev-s3:9000
+            - s3
+            - mb
+            - s3://daimyo-dev
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
