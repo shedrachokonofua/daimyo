@@ -37,9 +37,11 @@ const NO_TURN_BOUNDARIES: &str =
 
 /// The body of `POST /v1/sessions/{id}:fork` (§8.7).
 pub struct ForkSession {
-    /// The parent turn the fork's context ends at; the parent's last queued
+    /// The parent turn the fork's context ends at; the parent's last active
     /// turn when absent.
     pub at_turn: Option<u32>,
+    /// Queued as the fork's first turn when present (§11a.7).
+    pub message: Option<super::RewindMessage>,
     /// Caller-supplied key making the fork at-most-once.
     pub idempotency_key: String,
 }
@@ -91,14 +93,42 @@ impl Sessions {
             return Err(super::denied(decision));
         }
 
-        // The fork point: the parent's turns are its turn tasks in queue
-        // order; `atTurn` counts them from 1.
+        // The fork point addresses a stored turn number, including one a
+        // rewind superseded: that is how a client switches back to an old
+        // version without losing the current chain (§11a.7). Absent, it is
+        // the parent's last active turn.
         let turns = sessions::turns(&mut tx, id).await.map_err(unavailable)?;
-        let count = u32::try_from(turns.len()).unwrap_or(u32::MAX);
-        let at_turn = req.at_turn.unwrap_or(count);
-        if at_turn < 1 || at_turn > count {
+        // A fork of a fork has no turn tasks of its own, so the bound is the
+        // highest turn its transcript can replay: its own tasks, plus each
+        // ancestor's turns up to the turn the child forked at (§11a.7).
+        let latest: i32 = sqlx::query_scalar(
+            r#"WITH RECURSIVE lineage AS (
+                   SELECT id, forked_from, forked_at_turn,
+                          NULL::integer AS child_at_turn
+                   FROM sessions WHERE id = $1
+                   UNION ALL
+                   SELECT parent.id, parent.forked_from, parent.forked_at_turn,
+                          lineage.forked_at_turn
+                   FROM sessions parent
+                   JOIN lineage ON parent.id = lineage.forked_from
+               )
+               SELECT COALESCE(MAX(tasks.turn), 0)
+               FROM lineage
+               JOIN tasks ON tasks.session_id = lineage.id
+               WHERE lineage.child_at_turn IS NULL
+                  OR tasks.turn <= lineage.child_at_turn"#,
+        )
+        .bind(id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let active = sessions::active_tail(&mut tx, id)
+            .await
+            .map_err(unavailable)?;
+        let at_turn = req.at_turn.unwrap_or(active.unwrap_or(0) as u32);
+        if at_turn < 1 || i32::try_from(at_turn).unwrap_or(i32::MAX) > latest {
             return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
-                "atTurn {at_turn} is outside the parent's {count} turns"
+                "atTurn {at_turn} is outside the parent's turns 1..={latest}"
             )));
         }
 
@@ -115,6 +145,24 @@ impl Sessions {
             let forked = parse::<SessionId>("session", &existing)?;
             let view = load_view(&mut tx, &forked).await?;
             tx.commit().await.map_err(unavailable)?;
+            // The first turn, when the first call queued one, comes back
+            // from the same send: its key is the fork's, so a replay
+            // queues nothing (§11a.7).
+            if let Some(message) = &req.message {
+                self.send(
+                    principal,
+                    &forked,
+                    &super::SendMessage {
+                        input: message.input.clone(),
+                        interrupt: false,
+                        idempotency_key: format!("{}:turn", req.idempotency_key),
+                        trigger: daimyo_types::task::TriggerKind::Api,
+                        files: message.files.clone(),
+                        outcome: None,
+                    },
+                )
+                .await?;
+            }
             return Ok(view);
         }
 
@@ -126,7 +174,7 @@ impl Sessions {
         let parent_prefix = journal::session_prefix(&parent.project, &parent.agent, id.as_str());
         let fork_prefix =
             journal::session_prefix(&parent.project, &parent.agent, forked_id.as_str());
-        let below_latest = at_turn < count;
+        let below_latest = i64::from(at_turn) < i64::from(latest);
         let parent_manifest = match parent_journal(deps, &parent, &parent_prefix).await {
             Ok(journal) => journal,
             // A fork at the latest turn cuts nothing, so an unreadable journal
@@ -228,6 +276,21 @@ impl Sessions {
         .map_err(unavailable)?;
         let view = load_view(&mut tx, &forked_id).await?;
         tx.commit().await.map_err(unavailable)?;
+        if let Some(message) = &req.message {
+            self.send(
+                principal,
+                &forked_id,
+                &super::SendMessage {
+                    input: message.input.clone(),
+                    interrupt: false,
+                    idempotency_key: format!("{}:turn", req.idempotency_key),
+                    trigger: daimyo_types::task::TriggerKind::Api,
+                    files: message.files.clone(),
+                    outcome: None,
+                },
+            )
+            .await?;
+        }
         Ok(view)
     }
 }
@@ -305,7 +368,10 @@ async fn checkpoint_at(
     at_turn: u32,
 ) -> Option<SessionCheckpoint> {
     let mut checkpoint = None;
-    for turn in turns.iter().take(at_turn as usize) {
+    for turn in turns
+        .iter()
+        .filter(|turn| turn.turn.unwrap_or(0) <= at_turn as i32 && turn.superseded_at.is_none())
+    {
         let Ok(task) = turn.task_id() else { continue };
         let Ok(mut tx) = deps.store.engine_tx().await else {
             break;

@@ -142,6 +142,11 @@ pub struct SessionDoc {
     /// When the session reached `closed`.
     #[schema(value_type = Option<String>, format = DateTime)]
     pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The session this one was forked from (§11a.7); absent for an original.
+    #[schema(value_type = Option<String>)]
+    pub forked_from: Option<SessionId>,
+    /// The parent turn the fork's context ends at (§11a.7).
+    pub forked_at_turn: Option<u32>,
 }
 
 /// Query parameters of `GET /v1/sessions`.
@@ -161,6 +166,10 @@ pub struct ListSessionsQuery {
     #[serde(default)]
     #[param(value_type = Option<String>)]
     pub state: Option<SessionState>,
+    /// Restrict to sessions forked from this one (§11a.7).
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    pub forked_from: Option<SessionId>,
     /// Maximum number of sessions; defaults to 50, capped at 200.
     #[serde(default)]
     pub limit: Option<u32>,
@@ -252,6 +261,7 @@ pub async fn list_sessions(
         org: query.org,
         agent: query.agent,
         state: query.state,
+        forked_from: query.forked_from,
         limit: query.limit.unwrap_or(50).clamp(1, 200),
         cursor: match crate::dto::decode_cursor(query.cursor) {
             Ok(cursor) => cursor,
@@ -516,6 +526,9 @@ pub async fn session_action(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if session.ends_with(":rewind") {
+        return rewind_session(state, principal, Path(session), headers, body).await;
+    }
     if session.ends_with(":fork") {
         return fork_session(state, principal, Path(session), headers, body).await;
     }
@@ -640,6 +653,121 @@ pub async fn warm_session(
     }
 }
 
+/// The body of `POST /v1/sessions/{id}:rewind` (§11a.7).
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindSessionRequest {
+    /// The turn that becomes the session's last active turn; `0` is the
+    /// point before the first turn.
+    pub to_turn: u32,
+    /// `both` (default) restores the workspace to the journal at `toTurn`;
+    /// `conversation` cuts only the transcript.
+    #[serde(default)]
+    pub restore: Option<String>,
+    /// Queued as the next turn. The same body as
+    /// `POST /v1/sessions/{id}/messages`: `input` and `files`.
+    #[serde(default)]
+    pub message: Option<RewindMessageBody>,
+}
+
+/// A message queued by a rewind or a fork (§11a.7).
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindMessageBody {
+    /// The turn's input.
+    #[schema(value_type = Object)]
+    pub input: serde_json::Value,
+    /// Objects copied into `/workspace/inputs` before the turn runs (§11c.2).
+    #[serde(default)]
+    #[schema(value_type = Array<Object>)]
+    pub files: Vec<daimyo_types::files::FileInput>,
+}
+
+/// `POST /v1/sessions/{id}:rewind`.
+///
+/// Makes `toTurn` the session's last active turn and appends a
+/// `daimyo.session.v1` event naming the turns it dropped (§11a.7).
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}:rewind",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    request_body = RewindSessionRequest,
+    responses(
+        (status = 200, description = "The rewound session, with the queued turn when a message was sent.", body = RewindDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "A turn is running or queued, or the session is closed.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "toTurn is past the session's turns, or the Idempotency-Key is missing.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn rewind_session(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(session) = action_target(&session, ":rewind") else {
+        return crate::problem_response(not_found("session", session));
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return crate::problem_response(missing_key());
+    };
+    let request: RewindSessionRequest = match serde_json::from_slice(&body.0) {
+        Ok(request) => request,
+        Err(error) => {
+            return crate::problem_response(
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(format!("the body is not a rewind request: {error}")),
+            );
+        }
+    };
+    let restore = match daimyo_engine::session::Restore::parse(request.restore.as_deref()) {
+        Ok(restore) => restore,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    let message = request
+        .message
+        .map(|message| daimyo_engine::session::RewindMessage {
+            input: message.input,
+            files: message.files,
+        });
+    match state
+        .sessions()
+        .rewind(
+            &principal,
+            &session,
+            &daimyo_engine::session::RewindSession {
+                to_turn: request.to_turn,
+                restore,
+                message,
+                idempotency_key: key,
+            },
+        )
+        .await
+    {
+        Ok(rewound) => Json(RewindDoc {
+            session: session_doc(&rewound.session),
+            turn: rewound.turn.as_ref().map(turn_doc),
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// The answer of `POST /v1/sessions/{id}:rewind` (§11a.7).
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindDoc {
+    /// The session after the rewind.
+    pub session: SessionDoc,
+    /// The turn the rewind queued, when the body carried a message.
+    pub turn: Option<TurnDoc>,
+}
+
 /// The session an action request addresses, or `None` when the segment is not
 /// a session id followed by `suffix`.
 fn action_target(segment: &str, suffix: &str) -> Option<SessionId> {
@@ -713,6 +841,8 @@ fn session_doc(view: &SessionView) -> SessionDoc {
         created_at: view.created_at,
         updated_at: view.updated_at,
         ended_at: view.ended_at,
+        forked_from: view.forked_from.clone(),
+        forked_at_turn: view.forked_at_turn,
     }
 }
 
@@ -740,6 +870,8 @@ fn turn_doc(turn: &daimyo_engine::session::TurnView) -> TurnDoc {
             endpoint: turn.task.endpoint.clone(),
             config_version: turn.task.config_version,
             fingerprint: turn.task.fingerprint.clone(),
+            turn: turn.task.turn,
+            parent_turn: turn.task.parent_turn,
         },
         turn: turn.turn,
     }
@@ -764,10 +896,14 @@ fn sse_comment(text: &str) -> String {
 #[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ForkSessionRequest {
-    /// The parent turn the fork's context ends at; the parent's last queued
+    /// The parent turn the fork's context ends at; the parent's last active
     /// turn when absent.
     #[serde(default)]
     pub at_turn: Option<u32>,
+    /// Queued as the fork's first turn (§11a.7). The same body as a
+    /// session message: `input` and `files`.
+    #[serde(default)]
+    pub message: Option<RewindMessageBody>,
 }
 
 /// `POST /v1/sessions/{id}:fork`.
@@ -804,7 +940,10 @@ pub async fn fork_session(
         return crate::problem_response(missing_key());
     };
     let request: ForkSessionRequest = if body.0.is_empty() {
-        ForkSessionRequest { at_turn: None }
+        ForkSessionRequest {
+            at_turn: None,
+            message: None,
+        }
     } else {
         match serde_json::from_slice(&body.0) {
             Ok(request) => request,
@@ -823,6 +962,12 @@ pub async fn fork_session(
             &session,
             &daimyo_engine::session::fork::ForkSession {
                 at_turn: request.at_turn,
+                message: request
+                    .message
+                    .map(|message| daimyo_engine::session::RewindMessage {
+                        input: message.input,
+                        files: message.files,
+                    }),
                 idempotency_key: key,
             },
         )

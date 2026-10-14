@@ -17,8 +17,10 @@
 #![allow(clippy::result_large_err)]
 
 pub mod fork;
+pub mod rewind;
 pub mod workspace;
 pub use fork::ForkSession;
+pub use rewind::{Restore, Rewind, RewindMessage, RewindSession};
 mod supervise;
 mod transcript;
 
@@ -164,6 +166,10 @@ pub struct SessionView {
     pub updated_at: DateTime<Utc>,
     /// When the session reached `closed`.
     pub ended_at: Option<DateTime<Utc>>,
+    /// The session this one was forked from (§11a.7); absent for an original.
+    pub forked_from: Option<SessionId>,
+    /// The parent turn the fork's context ends at (§11a.7).
+    pub forked_at_turn: Option<u32>,
 }
 
 impl SessionView {
@@ -186,12 +192,20 @@ impl SessionView {
             created_at: row.created_at,
             updated_at: row.updated_at,
             ended_at: row.ended_at,
+            forked_from: row
+                .forked_from
+                .as_deref()
+                .map(|id| parse("session", id))
+                .transpose()?,
+            forked_at_turn: row
+                .forked_at_turn
+                .map(|turn| u32::try_from(turn).unwrap_or(0)),
         })
     }
 }
 
 /// The turn [`Sessions::send`] queued, with the task it created.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TurnView {
     /// The session after the turn was queued.
     pub session: SessionView,
@@ -225,6 +239,8 @@ pub struct ListSessions {
     pub agent: Option<AgentName>,
     /// Restrict to one state.
     pub state: Option<SessionState>,
+    /// Restrict to sessions forked from this one (§11a.7).
+    pub forked_from: Option<SessionId>,
     /// Page size.
     pub limit: u32,
     /// Keyset cursor: sessions with a smaller id.
@@ -579,6 +595,7 @@ impl Sessions {
                     org: Some(&org),
                     agent: query.agent.as_ref(),
                     state: query.state,
+                    forked_from: query.forked_from.as_ref(),
                     cursor: cursor.as_deref(),
                     limit: limit as i64,
                 },
@@ -964,6 +981,8 @@ async fn queue_turn(
             endpoint: None,
             config_version: i64::from(compiled.config_version()),
             fingerprint: Some(compiled.content_hash.clone()),
+            turn: None,
+            parent_turn: None,
         },
     )
     .await
@@ -975,10 +994,19 @@ async fn queue_turn(
         .await
         .map_err(unavailable)?
         .unwrap_or(1);
+    // The turn follows the latest active turn; a rewind's chain ends
+    // earlier than the highest stored number, so the parent is read, not
+    // counted (§11a.7).
+    let parent = sessions::active_tail(conn, &session)
+        .await
+        .map_err(unavailable)?;
+    tasks::set_turn(conn, &task, turn, parent)
+        .await
+        .map_err(unavailable)?;
     sessions::append_event(
         conn,
         &session,
-        queued_event(&org, &project, &agent, &task, turn),
+        queued_event(&org, &project, &agent, &task, turn, parent),
         None,
     )
     .await
@@ -1323,6 +1351,7 @@ fn queued_event(
     agent: &AgentName,
     task: &TaskId,
     turn: i32,
+    parent: Option<i32>,
 ) -> CloudEvent {
     CloudEvent::new(
         source(org, project),
@@ -1334,6 +1363,7 @@ fn queued_event(
             "reason": null,
             "task": task.to_string(),
             "turn": turn,
+            "parentTurn": parent,
         }),
     )
 }

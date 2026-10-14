@@ -66,6 +66,8 @@ const EXPECTED_TOOLS: &[&str] = &[
     "sessions_list",
     "session_close",
     "session_warm",
+    "session_rewind",
+    "session_fork",
     "workflow_start",
     "workflow_run_get",
     "workflow_run_script",

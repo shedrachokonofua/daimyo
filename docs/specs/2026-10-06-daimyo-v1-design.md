@@ -726,7 +726,7 @@ Decisions recorded while building M8, where §11.5 left the mechanism open:
 
 A **session** is one long-lived instance of an agent that a principal converses with. A task is a one-shot instance (one input, one result); a session spans many **turns**, and every turn is a task with `tasks.session_id` set, so turns reuse admission, authorization, quotas, budgets, events, the ledger, the archive, and idempotency unchanged. An agent can have many sessions; sessions never share state.
 
-Session fields: `id` (ULID), org, project, agent, `revision` (pinned at creation), owner principal, `state` (`hot`, `cold`, `closed`), `idle_ttl`, `max_lifetime`, `expires_at`, `workspace_ref` (S3 key of the latest saved workspace), `checkpoint` (the agent's last `checkpoint` event state), `next_turn`, timestamps.
+Session fields: `id` (ULID), org, project, agent, `revision` (pinned at creation), owner principal, `state` (`hot`, `cold`, `closed`), `idle_ttl`, `max_lifetime`, `expires_at`, `workspace_ref` (S3 key of the latest saved workspace), `checkpoint` (the agent's last `checkpoint` event state), `next_turn`, `forked_from`, `forked_at_turn`, timestamps. A turn task stores its `turn`, `parent_turn`, `superseded_at` and `superseded_by` (§11a.7).
 
 Agents opt in with `Agent.spec.sessions: {enabled: true, idleTtl, maxLifetime}`; operations stay one-shot tasks. A session is created against one operation (its *turn operation*), and every turn invokes that operation.
 
@@ -809,6 +809,56 @@ After emitting or replaying a final `text` or `reasoning` event tagged with `msg
 
 The session supervisor also stamps `data.turn` on durable final `text` and `reasoning` CloudEvents, even when live publication is disabled, so final-block correlation survives replay. Live publishing is a direct core-NATS publish through the org's routed client. If its connection state is not `Connected` (including `Pending`), the supervisor drops the delta before building or serializing its live envelope, without buffering or retrying it. Connected publishes are bounded to 100 ms each; a publish error or timeout is warned about and ignored rather than failing the turn or creating a retry/outbox row. For one-shot tasks, `TextDelta` is discarded before relay, replay, event counting, or byte-limit checks.
 
+### 11a.7 Rewind and branch
+
+A session's transcript is a chain of turns, and a turn can be dropped, replaced or continued from as a new session. Two operations do it: **rewind** rewrites the active chain of the same session, and **branch** is the existing fork (§8.7) with an optional first message. Both keep the event log append-only (§12.1): nothing in `session_events` or `task_events` is deleted or renumbered, sequences stay monotone and are never reused, and an SSE stream open across a rewind keeps its cursor. `Last-Event-ID` resumes after the rewind exactly as after any other event: the rewind event takes the next session sequence, and a reconnect replays from there.
+
+**Turns are stored, not counted.** A turn task carries its own `turn` number, assigned once from `sessions.next_turn` when the turn is queued and never reused, plus `parent_turn` (the active turn it follows; null for the first), `superseded_at` and `superseded_by` (the rewind that dropped it). `sessions.next_turn` only ever grows, so rewinding a five-turn session to turn 3 leaves turns 4 and 5 superseded and the next turn is 6 with `parentTurn: 3`. The transcript is the chain of turns whose `superseded_at` is null, walked by `parent_turn` from the earliest active turn. Existing rows are backfilled from the positional order those columns replace: turn `n` is the `n`th turn task of its session in queue order, `parent_turn` is `n - 1` (null for the first), and none are superseded. A fork's `next_turn` still starts at `atTurn + 1`, so a fork's own turns continue the parent's numbers as before.
+
+`turn` and `parentTurn` are part of every view of a turn: the turn task view and the `pending` `daimyo.task.state.v1` a queued turn contributes to the session log (§14.1) both carry them (`parentTurn` null when the turn follows nothing).
+
+**What a turn the agent saw is.** History — the `history` a resumed turn carries (§11a.4) and the transcript a fork replays — includes a turn only when the agent finished it: the turn reached `succeeded` or `needs_review`. A turn that ended `failed`, `lost` or `canceled` before any result was delivered, or that is still queued, is not a turn the agent saw and is left out; its task row and events stay. A rewind may still target it by its stored number, and superseding it drops it from the chain like any other turn.
+
+**A fork of a fork keeps the lineage.** History and a fork's replayed transcript walk `forked_from` to the root, not just the immediate parent: every ancestor's active turns at or below the turn that child forked at, oldest ancestor first, then the session's own active turns. Turns an ancestor superseded stay superseded; the child never sees them.
+
+#### Rewind
+
+`POST /v1/sessions/{id}:rewind` makes turn `toTurn` the session's last active turn. The body is `{toTurn, message?, restore?, idempotencyKey?}`. `toTurn: 0` is the point before the first turn. Every active turn whose number is greater than `toTurn` becomes superseded by this rewind: `superseded_at` is set and `superseded_by` names the rewind. `toTurn` outside `0..=` the latest stored turn number is `invalid-input`.
+
+The idempotency key is carried exactly as `:fork` carries it: the `Idempotency-Key` header, with the body's `idempotencyKey` accepted the same way the fork body accepts its key. A replay returns the first call's result — the session, and the queued turn when the first call queued one — and does not rewind again.
+
+`restore` chooses what happens to the workspace:
+
+- `both` (default) restores the workspace to its journal state at the end of `toTurn`, exactly as a fork at `atTurn = toTurn` restores its fork point (§8.7), and restarts the harness with the transcript up to `toTurn`. `toTurn: 0` restores the empty workspace from before the first turn.
+- `conversation` cuts only the transcript. The workspace stays as it is and the restarted harness sees the shortened history against the current files.
+
+The rewind is itself an appended `daimyo.session.v1` event (§12.1), not a new type. Its data keeps the session's current `state` and adds a `rewound` object naming every dropped turn together with the turn task that ran it, so a client holding its own copy of the log can hide exactly those events without recomputing the chain:
+
+```json
+{ "state": "hot", "session": "01JA…",
+  "rewound": { "toTurn": 3, "restore": "both",
+               "superseded": [ { "turn": 4, "task": "01JB…" },
+                                { "turn": 5, "task": "01JC…" } ] } }
+```
+
+`superseded` lists the dropped turns in increasing turn order. A UI folds the log by hiding every turn named there; the event stays in the log forever, and a later rewind appends its own event rather than editing this one.
+
+With `message`, the rewind atomically queues it as the next turn. `message` has exactly the body of `POST /v1/sessions/{id}/messages` — the same `input` and the same `files` — and is stored the same way, so a turn queued by a rewind carries `tasks.files` like a turn queued by a message and the pod receives those files through the ordinary input path (§11c.2). The client sends the edited input, or the dropped turn's original input when it wants a regenerate. The new turn takes the next `sessions.next_turn` value, never a number a superseded turn held, and its `parent_turn` is `toTurn` (null when `toTurn` is 0). Without `message` the call only deletes: the chain ends at `toTurn` and nothing is queued. The answer is the session view; when a message was queued it also carries the queued turn's task, as `POST /v1/sessions/{id}/messages` returns it.
+
+A rewind is refused with `409 conflict` while any turn is `running` or `queued` — the caller interrupts first (§11a.3) — and with `409 conflict` on a closed session. It is authorized as `session::rewind`, granted to the session's owner by the same baseline policy that grants `session::use`, and writes an audit record of that action.
+
+A rewind does not need a pod. On a `cold` session it cuts the journal manifest (`restore: both`) or leaves it (`restore: conversation`), marks the dropped turns superseded and appends the event, all from the journal and the rows; no pod is started. When the body carries `message`, that turn is queued and cold-resumes the session exactly as any other message to a cold session does (§11a.2). On a `hot` session the rewind replaces the pod: the engine drops the live pod and restarts cold from the journal the way a cold resume does, so the harness comes back with the shortened transcript. `restore: both` installs the manifest filtered at `toTurn` (§8.7's fork filter) as the session's current manifest, and later turns append new generation objects after it; `restore: conversation` keeps the current manifest and the restarted pod restores it unchanged. Superseded objects stay in the bucket, immutable, so a fork at a superseded turn still resolves. Restoring the workspace inside the running pod, without the restart, is a later optimisation. Turn tags written after the change use the stored turn number, not a position in the queue.
+
+A journal with no turn tags cannot be cut at a turn: a `both` rewind below the latest stored turn is `409 conflict` with the same detail a fork gives (`the session's journal has no turn boundaries; this agent cannot be forked at a turn`). `conversation` does not read the journal and never hits that refusal. A cold session with no journal yet has nothing to cut: `both` rewinds it with an empty manifest.
+
+#### Branch
+
+Branching is forking (§8.7). `POST /v1/sessions/{id}:fork` gains an optional `message` with exactly the body of a session message, `input` and `files` included, queued atomically as the fork's first turn — so an edit or a regenerate starts a new branch while the original session stays intact. The fork's own prefix receives the new turn, and `files` on that message are delivered to the fork's first turn the same way a session's first message delivers them (§11c.2): the fork being a different session does not change how its turn's `tasks.files` are staged. The fork's other rules are unchanged — `session::read` on the parent, `session::create` on its operation, idempotent under the caller's key, `atTurn` defaulting to the parent's last active turn. A fork of a cold parent keeps working from the journal alone, pod or not.
+
+A fork at a superseded turn is allowed. `atTurn` addresses a stored turn number, not a position among active turns, and a superseded turn is a valid point: it is how a client switches back to an old version without losing the current chain. The fork's history is that turn's chain — the active lineage up to and including it — and its manifest is filtered at that turn.
+
+The `:fork` response is the new session's view and carries `forkedFrom` and `forkedAtTurn`. `GET /v1/sessions` accepts `forkedFrom=<session id>` and returns only the sessions forked from it, ordered by creation time ascending with the session id as a tie-break, so a client can list the versions of one conversation in a stable order. A session view carries `forkedFrom` and `forkedAtTurn` for any session (both null when it was not forked).
+
 ## 11b. No machines
 
 Daimyo has no machines: no machine API, no machine classes, no SSH or port tunnelling, no sharing or fork of persistent computers. Persistent dev environments, desktops, browsers, and computer use are external systems reached as MCP servers, granted per agent with `mcp` grants (§9.1) — for example Coder for dev workspaces, or Deskplane for desktop and browser sessions with watch and takeover URLs. Daimyo has no API specific to any of them. Their tools get the same per-tool allowlists and tool permission policies (§9.4) as any MCP server; where the allowlist must be a hard boundary, use the server's own auth to enforce it as well (§9.1). On aether, `<org>-tasks` egress is opened to each MCP server an org grants.
@@ -876,7 +926,7 @@ A **memory store** is a named, versioned directory of text documents (markdown b
 | `daimyo.workflow.step.v1` | A workflow step changes state |
 | `daimyo.approval.v1` | An approval is created, resolved, or expires |
 | `daimyo.sandbox.v1` | A sandbox changes state |
-| `daimyo.session.v1` | A session changes state (§11a) |
+| `daimyo.session.v1` | A session changes state (§11a), or is rewound: data carries `rewound: {toTurn, restore, superseded: [{turn, task}]}` (§11a.7) |
 | `daimyo.audit.v1` | An audit record is written |
 
 `source` is `/orgs/<org>/projects/<project>`, `subject` is the resource path (for example `agents/marrow/tasks/01J…`, `agents/marrow/sessions/01J…`, `workflows/release/runs/01J…`, `workflows/release/runs/01J…/steps/steps.deploy`, `approvals/01J…`), `id` is a ULID, extension `sequence` is the per-resource event sequence: it starts at 1 and increases with every event of the resource. A workflow run's state and step events share the run's sequence, as a task's state, progress and artifact events share the task's; a session's events take their position in the session's event log (§14.1).
@@ -1060,11 +1110,11 @@ The kit runs in-cluster as a Job in the org's `<org>-tasks` namespace. Its pod c
 | `GET` | `/v1/orgs/{org}/agents?limit=&cursor=` (name order), `/v1/orgs/{org}/agents/{agent}` (with revisions, endpoints and operations: each operation's name and input and output schemas, from the `stable` revision) |
 | `GET` | `/orgs/{org}/.well-known/openid-configuration`, `/orgs/{org}/jwks.json` |
 | `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions` (body `{operation, endpoint?, idleTtl?, maxLifetime?, message?}`) |
-| `GET` | `/v1/sessions?org=&agent=&state=`, `/v1/sessions/{id}` |
+| `GET` | `/v1/sessions?org=&agent=&state=&forkedFrom=`, `/v1/sessions/{id}` (the view carries `forkedFrom` and `forkedAtTurn`, §11a.7) |
 | `POST` | `/v1/sessions/{id}/messages` (body `{input, interrupt?}`; returns the turn's task) |
 | `GET` | `/v1/sessions/{id}/files/{path}` (one file's bytes, §11a), `/v1/sessions/{id}/files?path=&recursive=` (directory listing), `/v1/sessions/{id}/archive?path=` (tar of a directory) |
 | `GET` | `/v1/sessions/{id}/events` (SSE across all turns; durable `id` = session-wide sequence). Durable frames replay the session's append-only event log: its `daimyo.session.v1` events, a `pending` `daimyo.task.state.v1` per queued turn (`data.turn` = turn number), and each turn's task events in turn order, each turn's in its own sequence. Events keep their stored ids, so replays and the published events deduplicate. Live `delta` and `ping` frames have no `id` and do not affect replay (§11a.6) |
-| `POST` | `/v1/sessions/{id}:close`, `/v1/sessions/{id}:upgrade`, `/v1/sessions/{id}:fork` (body `{atTurn?}`, §8.7), `/v1/sessions/{id}:warm` (no body; wakes a `cold` session without a message, §11a.2; `202` when it admits a cold session, `200` when already `hot`, `409` when `closed`) |
+| `POST` | `/v1/sessions/{id}:close`, `/v1/sessions/{id}:upgrade`, `/v1/sessions/{id}:fork` (body `{atTurn?, message?}`, §8.7, §11a.7), `/v1/sessions/{id}:warm` (no body; wakes a `cold` session without a message, §11a.2; `202` when it admits a cold session, `200` when already `hot`, `409` when `closed`), `/v1/sessions/{id}:rewind` (body `{toTurn, message?, restore?}`, §11a.7; `409` while a turn is running or queued, or the session is closed) |
 
 An OpenAPI 3.1 document is generated from the Rust types and served at `/v1/openapi.json`; every operation documents its 4xx problem responses.
 
@@ -1076,7 +1126,7 @@ Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated 
 
 ### 14.3 MCP
 
-Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `task_create`, `task_get`, `task_cancel`, `task_events_tail`, `session_create`, `session_send` (optionally waits up to 30 s for the turn's result; `timedOut: true` says the wait ran out with the turn still running), `session_events_tail`, `sessions_list`, `session_close`, `session_warm` (warms a cold session without sending a message, §11a.2), `workflow_start`, `workflow_run_get`, `approvals_list`, `approval_resolve` (by `approvalId`), `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`, `schedules_list`, `files_upload` (stores an inline base64 body to the 10 MiB cap, else answers with the presigned PUT), `files_list`, `files_get`. `task_create` and `session_send` take `files` (\x{a7}11c.2). `task_events_tail` and `session_events_tail` return the stored events after `after` (exclusive, oldest first, at most 200) at once; only when there are none do they long-poll for up to `waitSeconds` (default 0, at most 30) for the first new one.
+Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `task_create`, `task_get`, `task_cancel`, `task_events_tail`, `session_create`, `session_send` (optionally waits up to 30 s for the turn's result; `timedOut: true` says the wait ran out with the turn still running), `session_events_tail`, `sessions_list`, `session_close`, `session_warm` (warms a cold session without sending a message, §11a.2), `session_rewind` and `session_fork` (§11a.7), `workflow_start`, `workflow_run_get`, `approvals_list`, `approval_resolve` (by `approvalId`), `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`, `schedules_list`, `files_upload` (stores an inline base64 body to the 10 MiB cap, else answers with the presigned PUT), `files_list`, `files_get`, `files_delete`. The same tools are the agent's built-in MCP server (stdio, loopback), minus `task_create` and `session_create`, which a task must not start for itself.
 
 Configuration tools: `project_create` creates an API-managed Project; `agent_create` creates or replaces an API-managed Agent through PUT; `agent_update` uses PUT by default or JSON Merge Patch when `patch=true`; `agent_delete` deletes an API-managed Agent. All use the REST ownership and asynchronous compilation rules in §6.1.
 
@@ -1088,7 +1138,7 @@ The connection then acts in that one org and says so: the server instructions na
 
 ### 14.4 `daimyoctl`
 
-`daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl tasks ls|get|events|cancel`, `daimyoctl chat <org>/<project>/<agent>.<op>` (interactive session; `--session <id>` to continue one), `daimyoctl sessions ls|get|close|upgrade`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl approvals ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`, `daimyoctl audit verify <org>`, `daimyoctl schedules ls|get|pause|resume|run-now`.
+`daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl tasks ls|get|events|cancel`, `daimyoctl chat <org>/<project>/<agent>.<op>` (interactive session; `--session <id>` to continue one), `daimyoctl sessions ls|get|close|upgrade|fork|rewind` (`ls --forked-from`, `fork --at-turn --message`, `rewind --to-turn --restore --message`, §11a.7), `daimyoctl workflows start|get|events|cancel`, `daimyoctl approvals ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`, `daimyoctl audit verify <org>`, `daimyoctl schedules ls|get|pause|resume|run-now`.
 
 Configuration commands: `daimyoctl agents apply -f <spec.json>` applies a complete Agent spec, `daimyoctl agents delete` deletes an API-managed Agent, and `daimyoctl projects create` creates an API-managed Project. They use the REST write routes and do not adopt GitOps-managed resources.
 

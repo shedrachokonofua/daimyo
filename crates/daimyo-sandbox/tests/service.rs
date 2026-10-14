@@ -169,6 +169,8 @@ async fn seed_task(store: &Store, task: &str) {
             endpoint: None,
             config_version: 0,
             fingerprint: None,
+            turn: None,
+            parent_turn: None,
         },
     )
     .await

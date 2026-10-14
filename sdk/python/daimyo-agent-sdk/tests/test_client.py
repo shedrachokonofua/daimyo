@@ -289,3 +289,32 @@ def test_client_reads_base_url_from_env(monkeypatch: pytest.MonkeyPatch) -> None
     finally:
         sandbox.close()
         agent.close()
+
+def test_session_rewind_fork_and_list() -> None:
+    """The session methods post the documented bodies (§11a.7)."""
+    seen: list[httpx.Request] = []
+    routes = {
+        ("POST", "/v1/sessions/s-1:rewind"): json_response({"session": {"id": "s-1"}, "turn": None}),
+        ("POST", "/v1/sessions/s-1:fork"): json_response({"id": "s-2", "forkedFrom": "s-1"}),
+        ("GET", "/v1/sessions"): json_response({"items": [{"id": "s-2"}]}),
+    }
+    client = AgentClient(base_url="http://api", transport=make_transport(routes, seen))
+    rewound = client.rewind_session(
+        "s-1", 2, message={"input": {"n": 3}}, idempotency_key="rw-1"
+    )
+    forked = client.fork_session(
+        "s-1", at_turn=2, message={"input": {"n": 4}}, idempotency_key="fk-1"
+    )
+    listed = client.list_sessions("seven30", forked_from="s-1")
+    assert rewound["session"]["id"] == "s-1"
+    assert forked["forkedFrom"] == "s-1"
+    assert listed["items"][0]["id"] == "s-2"
+    rewind = next(request for request in seen if request.url.path.endswith(":rewind"))
+    assert json.loads(rewind.content) == {
+        "toTurn": 2,
+        "restore": "both",
+        "message": {"input": {"n": 3}},
+    }
+    assert rewind.headers["idempotency-key"] == "rw-1"
+    listing = next(request for request in seen if request.url.path == "/v1/sessions")
+    assert listing.url.params["forkedFrom"] == "s-1"

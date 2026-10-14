@@ -278,6 +278,71 @@ export class AgentClient {
   }
 
   /**
+   * `POST /v1/sessions/{id}:rewind` (§11a.7). `message` is the body of a
+   * session message, `{input, files}`, queued as the next turn.
+   */
+  async rewindSession(opts: {
+    session: string;
+    toTurn: number;
+    restore?: "both" | "conversation";
+    message?: { input: unknown; files?: unknown[] };
+    idempotencyKey?: string;
+  }): Promise<{ session: unknown; turn?: unknown }> {
+    const res = await fetch(`${this.base}/v1/sessions/${encodeURIComponent(opts.session)}:rewind`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "Idempotency-Key": opts.idempotencyKey ?? crypto.randomUUID(),
+      },
+      body: JSON.stringify({
+        toTurn: opts.toTurn,
+        restore: opts.restore ?? "both",
+        message: opts.message,
+      }),
+    });
+    await raiseForStatus(res, "session rewind");
+    return (await res.json()) as { session: unknown; turn?: unknown };
+  }
+
+  /**
+   * `POST /v1/sessions/{id}:fork` (§8.7, §11a.7). `message` is queued as the
+   * fork's first turn.
+   */
+  async forkSession(opts: {
+    session: string;
+    atTurn?: number;
+    message?: { input: unknown; files?: unknown[] };
+    idempotencyKey?: string;
+  }): Promise<unknown> {
+    const res = await fetch(`${this.base}/v1/sessions/${encodeURIComponent(opts.session)}:fork`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "Idempotency-Key": opts.idempotencyKey ?? crypto.randomUUID(),
+      },
+      body: JSON.stringify({ atTurn: opts.atTurn, message: opts.message }),
+    });
+    await raiseForStatus(res, "session fork");
+    return (await res.json()) as unknown;
+  }
+
+  /** `GET /v1/sessions` (§11a.7). `forkedFrom` lists one session's forks. */
+  async listSessions(opts: {
+    org: string;
+    forkedFrom?: string;
+    agent?: string;
+    state?: string;
+  }): Promise<{ items: unknown[] }> {
+    const query = new URLSearchParams({ org: opts.org });
+    if (opts.forkedFrom) query.set("forkedFrom", opts.forkedFrom);
+    if (opts.agent) query.set("agent", opts.agent);
+    if (opts.state) query.set("state", opts.state);
+    const res = await fetch(`${this.base}/v1/sessions?${query}`);
+    await raiseForStatus(res, "session list");
+    return (await res.json()) as { items: unknown[] };
+  }
+
+  /**
    * Starts a child task for `agent` (`"org/project/name"`) and, with `wait`,
    * follows `GET /v1/tasks/{id}/events` to a terminal state, returning the
    * terminal task's `result`. Rejects with an `AgentCallError` when the

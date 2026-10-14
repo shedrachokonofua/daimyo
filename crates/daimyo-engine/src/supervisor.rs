@@ -1777,6 +1777,15 @@ impl Supervisor {
                 patch.failure_message = Some(message);
             }
         }
+        // A session turn names itself on every state event, the same way
+        // the queued event does (§11a.7). A one-shot task has neither.
+        if let Some(turn) = self.row.turn {
+            event.data["turn"] = Value::from(turn);
+            event.data["parentTurn"] = match self.row.parent_turn {
+                Some(parent) => Value::from(parent),
+                None => Value::Null,
+            };
+        }
         let subject = self.events.state_subject();
         let task = self.task_id()?;
         let mut tx = self

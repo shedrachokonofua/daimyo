@@ -130,6 +130,7 @@ action
   "session::use",
   "session::read",
   "session::close",
+  "session::rewind",
   "audit::verify",
   "schedule::read",
   "schedule::pause",

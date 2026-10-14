@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE tasks\n        SET state = $2::text,\n            failure_reason = COALESCE($3::text, failure_reason),\n            result = COALESCE($4::jsonb, result),\n            blocked = COALESCE($5::jsonb, blocked),\n            backend_handle = COALESCE($6::jsonb, backend_handle),\n            lease_owner = COALESCE($7::text, lease_owner),\n            session_id = COALESCE($8::text, session_id),\n            failure_message = COALESCE($12::text, failure_message),\n            lease_expires_at = CASE\n                WHEN $9::timestamptz IS NULL THEN lease_expires_at ELSE $9::timestamptz\n            END,\n            updated_at = now(),\n            ended_at = CASE WHEN $10::boolean THEN now() ELSE ended_at END,\n            next_sequence = next_sequence + 1\n        WHERE id = $1 AND state = $11::text\n        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,\n                  input, result, blocked, trigger, principal, act, deadline, lease_owner,\n                  lease_expires_at, backend_handle, session_id, created_at, updated_at,\n                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint,\n                  next_sequence - 1 AS \"sequence!\"\n        ",
+  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by FROM tasks WHERE session_id = $1 AND turn = $2",
   "describe": {
     "columns": [
       {
@@ -346,25 +346,53 @@
       },
       {
         "ordinal": 31,
-        "name": "sequence!",
-        "type_info": "Int8",
-        "origin": "Expression"
+        "name": "turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "turn"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "parent_turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "parent_turn"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "superseded_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "superseded_at"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "superseded_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "superseded_by"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Text",
-        "Text",
-        "Text",
-        "Jsonb",
-        "Jsonb",
-        "Jsonb",
-        "Text",
-        "Text",
-        "Timestamptz",
-        "Bool",
-        "Text",
-        "Text"
+        "Int4"
       ]
     },
     "nullable": [
@@ -399,8 +427,11 @@
       true,
       false,
       true,
-      null
+      true,
+      true,
+      true,
+      true
     ]
   },
-  "hash": "ee7e791ca188723a47f5ae9c2a4b42a143ba158a9ca24f3abc711391707b6737"
+  "hash": "d54fd364a82a8730ce4923d8dc50242f9ea876ce97ae3be52b884c3010ad89b3"
 }

@@ -1821,8 +1821,15 @@ impl Guard {
         })
     }
 
-    /// The turn number, counted from the session's earlier turns.
+    /// The turn number stored on the turn task (§11a.7).
+    ///
+    /// A turn queued before the number was stored falls back to its
+    /// position, so a supervisor running through a migration still numbers
+    /// the turn it was handed.
     async fn turn_number(&self, turn: &tasks::TaskRow) -> Result<u32, String> {
+        if let Some(stored) = turn.turn {
+            return Ok(u32::try_from(stored).unwrap_or(0));
+        }
         let mut tx = self
             .deps
             .store
@@ -1837,8 +1844,6 @@ impl Guard {
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-        // A fork numbers its turns after the parent's fork point, so the
-        // transcript it replays stays monotone (§8.7).
         let offset = self
             .row
             .forked_from
@@ -1850,6 +1855,12 @@ impl Guard {
     }
 
     /// The transcript, oldest turns dropped until it fits 256 KiB (§11a.4).
+    ///
+    /// A turn the agent finished — `succeeded` or `needs_review` — is what
+    /// the transcript carries; a turn that ended `failed`, `lost` or
+    /// `canceled` before a result, or that is still queued, is not a turn
+    /// the agent saw and is left out (§11a.7). A forked session replays its
+    /// whole lineage, oldest ancestor first, not only its immediate parent.
     async fn history(&self) -> Result<Vec<SessionHistoryEntry>, String> {
         let session = self.session()?;
         let mut tx = self
@@ -1858,47 +1869,33 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
-        // A forked session replays the parent's turns up to the fork point
-        // before its own, so the transcript the agent sees is the context the
-        // fork copied (§8.7).
-        /// One turn's transcript fields; both queries below map into it, so
-        // the parent's rows and the session's own can share one vec.
-        struct TurnRow {
-            input: Value,
-            result: Option<Value>,
-        }
-        let mut rows: Vec<TurnRow> = Vec::new();
-        if let (Some(from), Some(at_turn)) = (&self.row.forked_from, self.row.forked_at_turn) {
-            let parent = sqlx::query!(
-                "SELECT input, result, created_at FROM tasks WHERE session_id = $1 AND state NOT IN ('pending') \
-                 ORDER BY created_at, id LIMIT $2",
-                from,
-                i64::from(at_turn),
-            )
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-            rows.extend(parent.into_iter().map(|row| TurnRow {
-                input: row.input,
-                result: row.result,
-            }));
-        }
-        let own = sqlx::query!(
-            "SELECT input, result, created_at FROM tasks WHERE session_id = $1 AND state NOT IN ('pending') \
-             ORDER BY created_at, id LIMIT $2",
+        let rows = sqlx::query!(
+            r#"WITH RECURSIVE lineage AS (
+                   SELECT id, forked_from, forked_at_turn,
+                          NULL::integer AS child_at_turn, 0 AS depth
+                   FROM sessions WHERE id = $1
+                   UNION ALL
+                   SELECT parent.id, parent.forked_from, parent.forked_at_turn,
+                          lineage.forked_at_turn, lineage.depth + 1
+                   FROM sessions parent
+                   JOIN lineage ON parent.id = lineage.forked_from
+               )
+               SELECT tasks.turn, tasks.input, tasks.result
+               FROM lineage
+               JOIN tasks ON tasks.session_id = lineage.id
+               WHERE tasks.superseded_at IS NULL
+                 AND tasks.state IN ('succeeded', 'needs_review')
+                 AND (lineage.child_at_turn IS NULL
+                      OR tasks.turn <= lineage.child_at_turn)
+               ORDER BY lineage.depth DESC, tasks.turn"#,
             session.as_str(),
-            i64::MAX,
         )
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-        rows.extend(own.into_iter().map(|row| TurnRow {
-            input: row.input,
-            result: row.result,
-        }));
         let mut entries = Vec::new();
-        for (index, row) in rows.iter().enumerate() {
-            let turn = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        for row in &rows {
+            let turn = u32::try_from(row.turn.unwrap_or(0)).unwrap_or(0);
             entries.push(SessionHistoryEntry {
                 turn,
                 role: SessionRole::User,
@@ -1924,7 +1921,6 @@ impl Guard {
         }
         Ok(entries)
     }
-
     /// The checkpoint the row stores, when it has the contract shape.
     fn checkpoint(&self) -> Option<SessionCheckpoint> {
         self.row

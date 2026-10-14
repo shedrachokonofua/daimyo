@@ -97,6 +97,14 @@ pub struct TaskView {
     /// The revision the task pins, by fingerprint: its content hash (§15.1).
     /// Absent only for a task that predates the column with no readable revision.
     pub fingerprint: Option<String>,
+    /// The stored turn number (§11a.7); absent for a task that is not a
+    /// session turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u32>,
+    /// The active turn this one follows (§11a.7); absent for a session's
+    /// first turn and for a task that is not a session turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_turn: Option<u32>,
 }
 
 impl TaskView {
@@ -135,6 +143,14 @@ impl TaskView {
             config_version: parse_config_version(row.config_version)?,
             fingerprint: row.fingerprint.clone(),
             grades: Vec::new(),
+            turn: row
+                .turn
+                .map(|turn| u32::try_from(turn).map_err(|err| format!("turn {turn}: {err}")))
+                .transpose()?,
+            parent_turn: row
+                .parent_turn
+                .map(|turn| u32::try_from(turn).map_err(|err| format!("parent turn {turn}: {err}")))
+                .transpose()?,
         })
     }
 }

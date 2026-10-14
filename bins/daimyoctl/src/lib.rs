@@ -407,6 +407,9 @@ pub enum SessionsAction {
         /// Restrict to a state.
         #[arg(long)]
         state: Option<String>,
+        /// Restrict to sessions forked from this one (§11a.7).
+        #[arg(long)]
+        forked_from: Option<String>,
         /// Maximum number of rows.
         #[arg(long, default_value = "50")]
         limit: u32,
@@ -433,6 +436,24 @@ pub enum SessionsAction {
         /// The parent turn the fork ends at; the last queued turn when absent.
         #[arg(long)]
         at_turn: Option<u32>,
+        /// JSON input queued as the fork's first turn (§11a.7).
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Rewind a session so a turn is its last active one (§11a.7).
+    Rewind {
+        /// The session id.
+        id: String,
+        /// The turn that becomes the last active one; 0 is before the first.
+        #[arg(long)]
+        to_turn: u32,
+        /// `both` (default) restores the workspace; `conversation` cuts
+        /// only the transcript.
+        #[arg(long, default_value = "both")]
+        restore: String,
+        /// JSON input queued as the next turn.
+        #[arg(long)]
+        message: Option<String>,
     },
 }
 

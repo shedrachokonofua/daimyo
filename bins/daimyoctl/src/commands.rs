@@ -264,8 +264,6 @@ pub async fn agents(
     }
     Ok(ExitCode::SUCCESS)
 }
-
-/// Resolves an Agent manifest or a bare spec into the API write target and body.
 fn agent_apply_document(
     document: Value,
     agent: Option<String>,
@@ -815,6 +813,7 @@ pub async fn sessions(
             org: action,
             agent,
             state,
+            forked_from,
             limit,
         } => {
             let org = crate::resolve_org(action, org)?;
@@ -824,6 +823,9 @@ pub async fn sessions(
             }
             if let Some(state) = state {
                 query.push_str(&format!("&state={state}"));
+            }
+            if let Some(forked_from) = forked_from {
+                query.push_str(&format!("&forkedFrom={forked_from}"));
             }
             let page: Page<SessionDoc> = client.get(&query).await?;
             print(
@@ -862,11 +864,19 @@ pub async fn sessions(
                 println!("session {} upgraded", session.id);
             }
         }
-        SessionsAction::Fork { id, at_turn } => {
-            let body = match at_turn {
-                Some(at_turn) => serde_json::json!({ "atTurn": at_turn }),
-                None => serde_json::json!({}),
-            };
+        SessionsAction::Fork {
+            id,
+            at_turn,
+            message,
+        } => {
+            let mut body = serde_json::Map::new();
+            if let Some(at_turn) = at_turn {
+                body.insert("atTurn".to_owned(), serde_json::json!(at_turn));
+            }
+            if let Some(message) = message_input(message)? {
+                body.insert("message".to_owned(), message);
+            }
+            let body = serde_json::Value::Object(body);
             let key = ulid::Ulid::generate().to_string();
             let session: SessionDoc = client
                 .post_with_key(&format!("/v1/sessions/{id}:fork"), Some(&body), &key)
@@ -877,8 +887,40 @@ pub async fn sessions(
                 println!("forked {id} into {}", session.id);
             }
         }
+        SessionsAction::Rewind {
+            id,
+            to_turn,
+            restore,
+            message,
+        } => {
+            let mut body = serde_json::Map::new();
+            body.insert("toTurn".to_owned(), serde_json::json!(to_turn));
+            body.insert("restore".to_owned(), serde_json::json!(restore));
+            if let Some(message) = message_input(message)? {
+                body.insert("message".to_owned(), message);
+            }
+            let body = serde_json::Value::Object(body);
+            let key = ulid::Ulid::generate().to_string();
+            let rewound: serde_json::Value = client
+                .post_with_key(&format!("/v1/sessions/{id}:rewind"), Some(&body), &key)
+                .await?;
+            if format == Format::Json {
+                print_json(&rewound, format);
+            } else {
+                println!("rewound {id} to turn {to_turn}");
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn message_input(message: Option<String>) -> Result<Option<serde_json::Value>> {
+    let Some(message) = message else {
+        return Ok(None);
+    };
+    let input: serde_json::Value =
+        serde_json::from_str(&message).context("--message is not JSON")?;
+    Ok(Some(serde_json::json!({"input": input})))
 }
 
 /// Renders one streamed CloudEvent: a human line under `table`, the raw

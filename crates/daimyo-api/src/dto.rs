@@ -76,6 +76,12 @@ pub struct TaskView {
     /// The revision the task pins, by fingerprint: its content hash (§15.1).
     #[schema(value_type = Option<String>)]
     pub fingerprint: Option<String>,
+    /// The stored turn number (§11a.7); absent for a task that is not a session turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u32>,
+    /// The active turn this one follows (§11a.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_turn: Option<u32>,
 }
 
 /// An arbitrary JSON document, for endpoints whose body is not a fixed shape.
