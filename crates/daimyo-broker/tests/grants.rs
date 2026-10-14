@@ -59,7 +59,6 @@ fn base_url() -> String {
         .expect("DAIMYO_TEST_DATABASE_URL; start the dev stack with `task dev:up`")
 }
 
-
 /// A migrated test database, dropped when the test ends so tasks never leak one.
 ///
 /// Copied from the migrated template (`TestDatabase`), not created and migrated

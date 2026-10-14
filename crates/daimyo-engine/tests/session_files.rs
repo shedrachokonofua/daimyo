@@ -52,7 +52,6 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
 
-
 struct Baseline(Arc<Authorizer>);
 #[async_trait]
 impl AuthzSource for Baseline {
