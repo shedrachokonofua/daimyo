@@ -47,6 +47,12 @@ CANCEL_GRACE_SECONDS = 10.0
 #: loopback, so this only bounds a sidecar that never came up.
 JOURNAL_CONNECT_SECONDS = 5.0
 
+#: Seconds between SSE keepalive comments on a quiet event stream. The
+#: supervisor reads agent streams with a 300 s idle timeout (a liveness check),
+#: so a handler busy for minutes without events (a long model call) must still
+#: keep bytes flowing; the TypeScript SDK uses the same 15 s.
+KEEPALIVE_SECONDS = 15.0
+
 #: A resume hook: ``on_resume(checkpoint, history)`` runs before the handler
 #: when ``session.resumed`` is true (spec §11a.4).
 ResumeHook = Callable[
@@ -143,6 +149,7 @@ class Agent:
         config: Any = None,
         job: bool = False,
         cancel_grace: float = CANCEL_GRACE_SECONDS,
+        keepalive: float = KEEPALIVE_SECONDS,
     ) -> None:
         self.name = name
         self.description = description
@@ -151,6 +158,7 @@ class Agent:
         self._config = config
         self._job = job
         self._cancel_grace = cancel_grace
+        self._keepalive = keepalive
         self._operations: dict[str, Operation] = {}
         self._tasks: dict[str, _Task] = {}
         self._lock = asyncio.Lock()
@@ -356,7 +364,13 @@ class Agent:
         async def body() -> AsyncIterator[bytes]:
             try:
                 while True:
-                    frame = await queue.get()
+                    try:
+                        frame = await asyncio.wait_for(queue.get(), timeout=self._keepalive)
+                    except TimeoutError:
+                        # An SSE comment: ignored by clients, but it keeps the
+                        # supervisor's idle read timeout from firing (§13.4).
+                        yield b": keepalive\n\n"
+                        continue
                     if frame is None:
                         return
                     yield frame
