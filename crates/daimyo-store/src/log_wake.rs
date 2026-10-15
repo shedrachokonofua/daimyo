@@ -74,8 +74,13 @@ struct Hub {
     /// stream is open; a listener that lost its connection is replaced by
     /// the next subscriber, never stacked on top of a live one.
     listeners: usize,
-    /// Bumped each time a listener finishes `LISTEN`, so a subscriber can
-    /// tell a notification it sends now will be received.
+    /// The live listener task. The last subscriber aborts it, because a
+    /// `LISTEN` socket with nothing to read does not wake on its own and the
+    /// task would otherwise keep the count at 1 forever.
+    listener: Option<tokio::task::JoinHandle<()>>,
+    /// Bumped each time a listener finishes `LISTEN` and back to the value it
+    /// had before when that listener stops, so a subscriber can tell a
+    /// notification it sends now will be received by a listener that is up.
     attached: tokio::sync::watch::Sender<u64>,
     /// How many notifications the listener has handed to the fan-out.
     dispatched: tokio::sync::watch::Sender<u64>,
@@ -87,9 +92,14 @@ impl Hub {
             sessions: HashMap::new(),
             tasks: HashMap::new(),
             listeners: 0,
+            listener: None,
             attached: tokio::sync::watch::channel(0).0,
             dispatched: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    fn subscribed(&self) -> bool {
+        !self.sessions.is_empty() || !self.tasks.is_empty()
     }
 }
 
@@ -130,12 +140,14 @@ pub async fn listener_attached() {
     // The counter moves only when a listener finishes connecting, so a
     // listener already up resolves at once and one still connecting is waited
     // out. Returning on the spawn instead would let a commit land before the
-    // connection was listening, and that notification is lost.
-    if *rx.borrow() > 0 {
+    // connection was listening, and that notification is lost. A listener
+    // that has since stopped moved the counter back, so a caller that arrives
+    // in between waits for the next one.
+    let now = *rx.borrow();
+    if now > 0 && !now.is_multiple_of(2) {
         return;
     }
-    let now = *rx.borrow();
-    while *rx.borrow() == now {
+    while *rx.borrow() == now || (*rx.borrow()).is_multiple_of(2) {
         if rx.changed().await.is_err() {
             return;
         }
@@ -214,7 +226,8 @@ impl LogWake {
         };
         if start {
             let store = store.share();
-            tokio::spawn(run(store));
+            let task = tokio::spawn(run(store));
+            hub().lock().expect("log-wake hub").listener = Some(task);
         }
         Self {
             id: id.to_owned(),
@@ -263,13 +276,24 @@ impl Drop for LogWake {
         if map.get(&self.id).is_some_and(|tx| tx.receiver_count() <= 1) {
             map.remove(&self.id);
         }
+        // The listener task blocks on a socket that only wakes for a
+        // notification or a broken connection, so it cannot notice it has
+        // nobody left. The last subscriber stops it here. The count drops
+        // and the attach counter moves back to even, so the next subscriber
+        // waits for its own listener. The task is aborted and never reaches
+        // its own accounting.
+        if !hub.subscribed() && hub.listeners > 0 {
+            hub.listeners = 0;
+            hub.attached.send_modify(|n| *n += 1);
+            if let Some(task) = hub.listener.take() {
+                task.abort();
+            }
+        }
     }
 }
 
 /// Listens on [`LOG_CHANNEL`] and fans notifications out until the connection
-/// dies, then lets the next subscriber open a fresh one.
-/// The listener task. Separate from [`drive`] so a replacement can be spawned
-/// without [`drive`] calling itself.
+/// dies or the last subscriber aborts it.
 async fn run(store: Store) {
     if let Err(err) = drive(&store).await {
         tracing::warn!(
@@ -279,7 +303,8 @@ async fn run(store: Store) {
     }
     // A stream that subscribed while this listener was shutting down found
     // the count still at 1 and did not start its own. Start one for it now,
-    // decided before the spawn so no mutex guard crosses this await.
+    // decided before the spawn so no mutex guard crosses an await. An abort
+    // skips this: the last subscriber already did the accounting.
     if took_over() {
         // Spawned from a function that does not await, so `run`'s future is
         // not asked to be Send from inside itself.
@@ -288,15 +313,32 @@ async fn run(store: Store) {
 }
 
 fn replace(store: Store) {
-    tokio::spawn(run(store));
+    let task = tokio::spawn(run(store));
+    hub().lock().expect("log-wake hub").listener = Some(task);
 }
 
 /// Counts this listener as gone and, when streams are still subscribed,
 /// counts the replacement. Returns whether a replacement should start.
+///
+/// An aborted listener never gets here. The last subscriber has already set
+/// the count to 0, and a subscriber that arrived since started its own
+/// listener, so a late call would double-count. The count being 0 means
+/// someone else owns the accounting now.
 fn took_over() -> bool {
     let mut hub = hub().lock().expect("log-wake hub");
+    if hub.listeners == 0 {
+        return false;
+    }
     hub.listeners = hub.listeners.saturating_sub(1);
-    let restart = !hub.sessions.is_empty() || !hub.tasks.is_empty();
+    // This listener is the one the hub points at. A replacement spawned below
+    // overwrites it; leaving the finished handle would let a later drop abort
+    // a task that already ended and then miss the live one.
+    hub.listener = None;
+    // The counter goes back by one, so an odd value means a listener is up
+    // and an even value means the last one stopped. A caller waiting for a
+    // listener sees the stop and keeps waiting for the next one.
+    hub.attached.send_modify(|n| *n += 1);
+    let restart = hub.subscribed();
     if restart {
         hub.listeners += 1;
     }
@@ -310,15 +352,30 @@ async fn drive(store: &Store) -> crate::error::Result<()> {
         .expect("log-wake hub")
         .attached
         .send_modify(|n| *n += 1);
+    // `recv` hides a dropped connection: it reconnects and waits forever, so a
+    // listener whose database went away would keep the count at 1 and no stream
+    // could ever start another. `try_recv` reports the loss instead, and a few
+    // losses in a row means the connection is gone.
+    let mut lost = 0_u32;
     loop {
-        // `recv` waits inside the driver, so a replica whose last stream just
-        // ended would hold the connection until the next notification. Waking
-        // every few seconds lets it notice it has nobody left and close.
-        // The idle check comes first: a notification that arrived in the same
-        // beat as the last unsubscribe must still be delivered.
-        let notification = tokio::time::timeout(LISTENER_LINGER, listener.recv()).await;
-        if let Ok(notification) = notification {
-            dispatch(notification?.payload());
+        let notification = tokio::time::timeout(LISTENER_LINGER, listener.try_recv()).await;
+        match notification {
+            Ok(Ok(Some(notification))) => {
+                lost = 0;
+                dispatch(notification.payload());
+            }
+            Ok(Ok(None)) => {
+                lost += 1;
+                if lost >= LISTENER_LOST_LIMIT {
+                    return Err(sqlx::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "the log listener lost its connection",
+                    ))
+                    .into());
+                }
+            }
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => {}
         }
         if idle() {
             return Ok(());
@@ -327,10 +384,13 @@ async fn drive(store: &Store) -> crate::error::Result<()> {
 }
 
 /// How long the listener waits for a notification before checking it still
-/// has a subscriber. Short enough that a finished test releases the
-/// connection well inside its own teardown; long enough that an idle replica
-/// does not poll the socket.
+/// has a subscriber. The last subscriber aborts the task itself; this only
+/// catches a listener whose subscribers were leaked.
 const LISTENER_LINGER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Dropped connections in a row before the listener gives up and lets the next
+/// subscriber open a fresh one. One is a blip; several mean the database is gone.
+const LISTENER_LOST_LIMIT: u32 = 3;
 
 /// Whether no stream is subscribed.
 fn idle() -> bool {

@@ -115,13 +115,20 @@ pub async fn append_progress(
 }
 
 /// The session a task belongs to, if it is one of a session's turns.
+///
+/// A one-shot task has no session, so the answer is `None`. `session_id` is a
+/// nullable column; the cast is what lets that NULL decode as `None` instead of
+/// failing the read.
 async fn task_session(conn: &mut PgConnection, task: &TaskId) -> Result<Option<String>> {
-    sqlx::query_scalar("SELECT session_id FROM tasks WHERE id = $1")
-        .bind(task.as_str())
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(Into::into)
+    let found: Option<Option<String>> =
+        sqlx::query_scalar("SELECT session_id::text FROM tasks WHERE id = $1")
+            .bind(task.as_str())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(Into::<crate::error::StoreError>::into)?;
+    Ok(found.flatten())
 }
+
 /// Counts a task's stored events of CloudEvent type `event_type`.
 ///
 /// The engine counts the agent events it already relayed, so a resubscribed
