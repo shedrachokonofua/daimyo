@@ -3861,7 +3861,7 @@ mod tests {
     fn missed_deferred_claim_gets_a_bounded_follow_up_without_busy_polling() {
         let now = tokio::time::Instant::now();
         let due = now + Duration::from_millis(250);
-        let session = daimyo_types::ids::SessionId::new("retry-session").unwrap();
+        let session = daimyo_types::ids::SessionId::new(ulid::Ulid::generate().to_string()).unwrap();
         let mut deferred = std::collections::HashMap::from([(session, due)]);
         let backstop = Duration::from_secs(60);
         assert_eq!(
