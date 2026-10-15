@@ -947,6 +947,8 @@ async fn insert_task(
             endpoint: Some(endpoint.to_owned()),
             config_version: i64::from(compiled.config_version()),
             fingerprint: Some(compiled.content_hash.clone()),
+            turn: None,
+            parent_turn: None,
         },
     )
     .await

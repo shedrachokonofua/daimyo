@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint\n        FROM tasks\n        WHERE lease_expires_at IS NOT NULL\n          AND lease_expires_at < $1\n          AND state <> ALL($2::text[])\n        ORDER BY lease_expires_at\n        ",
+  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by FROM tasks WHERE session_id = $1 AND state = 'pending' ORDER BY created_at, id LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -343,12 +343,55 @@
             "name": "fingerprint"
           }
         }
+      },
+      {
+        "ordinal": 31,
+        "name": "turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "turn"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "parent_turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "parent_turn"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "superseded_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "superseded_at"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "superseded_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "superseded_by"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Timestamptz",
-        "TextArray"
+        "Text"
       ]
     },
     "nullable": [
@@ -382,8 +425,12 @@
       true,
       true,
       false,
+      true,
+      true,
+      true,
+      true,
       true
     ]
   },
-  "hash": "733335d6bbc3aaea122b9798373ebfda3aa1b1c74a233f15b6786b39f63491a1"
+  "hash": "8c2e1ae10daec0ee0c859b7379b6a6b4dbb63dc59c50c052c7987b163c6b5901"
 }

@@ -69,6 +69,10 @@ macro_rules! task_row {
             endpoint: row.endpoint,
             config_version: row.config_version,
             fingerprint: row.fingerprint,
+            turn: row.turn,
+            parent_turn: row.parent_turn,
+            superseded_at: row.superseded_at,
+            superseded_by: row.superseded_by.clone(),
         })
     }};
 }
@@ -144,6 +148,16 @@ pub struct TaskRow {
     /// The pinned revision's fingerprint, its content hash (§15.1); `None`
     /// for a task that predates the column without a readable revision.
     pub fingerprint: Option<String>,
+    /// The stored turn number (§11a.7); `None` for a task that is not a
+    /// session turn.
+    pub turn: Option<i32>,
+    /// The active turn this one follows (§11a.7); `None` for a session's
+    /// first turn and for a task that is not a session turn.
+    pub parent_turn: Option<i32>,
+    /// When a rewind dropped this turn (§11a.7); `None` while it is active.
+    pub superseded_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The session-log event id of the rewind that dropped this turn.
+    pub superseded_by: Option<String>,
 }
 
 impl TaskRow {
@@ -199,6 +213,11 @@ pub struct NewTask {
     pub config_version: i64,
     /// The pinned revision's fingerprint, its content hash (§15.1).
     pub fingerprint: Option<String>,
+    /// The stored turn number (§11a.7); `None` until the session hands one
+    /// out, and for a task that is not a session turn.
+    pub turn: Option<i32>,
+    /// The active turn this one follows (§11a.7).
+    pub parent_turn: Option<i32>,
 }
 
 /// The optional columns a transition may set.
@@ -259,9 +278,9 @@ pub async fn insert(conn: &mut PgConnection, task: &NewTask) -> Result<()> {
         r#"
         INSERT INTO tasks (
             id, org_id, project, agent, operation, revision, state,
-            input, trigger, principal, act, deadline, session_id, files, outcome, endpoint, config_version, fingerprint
+            input, trigger, principal, act, deadline, session_id, files, outcome, endpoint, config_version, fingerprint, turn, parent_turn
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
         "#,
         task.id.as_str(),
         task.org.as_str(),
@@ -280,7 +299,9 @@ pub async fn insert(conn: &mut PgConnection, task: &NewTask) -> Result<()> {
         task.outcome,
         task.endpoint,
         task.config_version,
-        task.fingerprint
+        task.fingerprint,
+        task.turn,
+        task.parent_turn
     )
     .execute(conn)
     .await?;
@@ -294,7 +315,7 @@ pub async fn get(conn: &mut PgConnection, task: &TaskId) -> Result<Option<TaskRo
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint
+               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
         FROM tasks
         WHERE id = $1
         "#,
@@ -315,7 +336,7 @@ pub async fn get_for_update(conn: &mut PgConnection, task: &TaskId) -> Result<Op
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint
+               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
         FROM tasks
         WHERE id = $1
         FOR UPDATE
@@ -334,7 +355,7 @@ pub async fn list(conn: &mut PgConnection, filter: &TaskFilter<'_>) -> Result<Ve
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint
+               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
         FROM tasks
         WHERE ($1::text IS NULL OR org_id = $1)
           AND ($2::text IS NULL OR project = $2)
@@ -399,7 +420,7 @@ pub async fn transition(
         RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,
                   input, result, blocked, trigger, principal, act, deadline, lease_owner,
                   lease_expires_at, backend_handle, session_id, created_at, updated_at,
-                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint,
+                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by,
                   next_sequence - 1 AS "sequence!"
         "#,
         task.as_str(),
@@ -665,7 +686,7 @@ pub async fn expired_leases(conn: &mut PgConnection, now: DateTime<Utc>) -> Resu
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint
+               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
         FROM tasks
         WHERE lease_expires_at IS NOT NULL
           AND lease_expires_at < $1
@@ -829,7 +850,7 @@ pub async fn claim_admitted(
         RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,
                   input, result, blocked, trigger, principal, act, deadline, lease_owner,
                   lease_expires_at, backend_handle, session_id, created_at, updated_at,
-                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint
+                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
         "#,
         owner,
         expires_at,
@@ -882,7 +903,7 @@ pub async fn expired_unleased(conn: &mut PgConnection) -> Result<Vec<TaskRow>> {
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint
+               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
         FROM tasks
         WHERE state = ANY($1::text[])
           AND (
@@ -1052,6 +1073,40 @@ pub async fn release_lease(conn: &mut PgConnection, task: &TaskId, owner: &str) 
         "#,
         task.as_str(),
         owner
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records the stored turn number a session turn was handed and the active
+/// turn it follows (§11a.7).
+pub async fn set_turn(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    turn: i32,
+    parent: Option<i32>,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE tasks SET turn = $2, parent_turn = $3, updated_at = now() WHERE id = $1",
+        task.as_str(),
+        turn,
+        parent
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+/// Marks a turn superseded by the rewind `rewind_id` names (§11a.7).
+///
+/// The turn's task row, events and number stay; only the chain membership
+/// changes. A turn already superseded is left as the earlier rewind left it.
+pub async fn supersede(conn: &mut PgConnection, task: &TaskId, rewind_id: &str) -> Result<()> {
+    sqlx::query!(
+        "UPDATE tasks SET superseded_at = now(), superseded_by = $2, updated_at = now() \
+         WHERE id = $1 AND superseded_at IS NULL",
+        task.as_str(),
+        rewind_id
     )
     .execute(conn)
     .await?;

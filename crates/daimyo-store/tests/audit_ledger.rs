@@ -35,26 +35,17 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
-
-/// Creates an empty, migrated database and returns its owner URL.
-async fn fresh_database() -> String {
-    let base = base_url();
-    let name = format!(
-        "daimyo_test_{}",
-        ulid::Ulid::generate().to_string().to_lowercase()
-    );
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
+/// Copies a migrated database and returns the guard plus its owner URL.
+///
+/// The guard drops the database when the test ends. The copy is already
+/// migrated; tests that call `Store::migrate` again are exercising a second
+/// pass, not the initial schema.
+async fn fresh_database() -> (daimyo_store::TestDatabase, String) {
+    let db = daimyo_store::TestDatabase::create(&base_url())
         .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    let (scheme, rest) = base.split_once("://").expect("url with scheme");
-    let tail = rest.split_once('@').expect("url with credentials").1;
-    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
-    let owner_url = format!("{scheme}://daimyo:daimyo@{hostport}/{name}");
-    Store::migrate(&owner_url).await.expect("migrate");
-    owner_url
+        .expect("create test database");
+    let owner_url = db.url.clone();
+    (db, owner_url)
 }
 
 /// An admission decision to record.
@@ -74,7 +65,7 @@ fn record(org: &str, action: &str) -> AuditRecord {
 
 #[tokio::test]
 async fn chain_links_across_appends() {
-    let owner_url = fresh_database().await;
+    let (_db, owner_url) = fresh_database().await;
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
     let org = OrgName::new("seven30").unwrap();
 
@@ -110,7 +101,7 @@ async fn chain_links_across_appends() {
 
 #[tokio::test]
 async fn concurrent_appends_produce_one_linear_chain() {
-    let owner_url = fresh_database().await;
+    let (_db, owner_url) = fresh_database().await;
     let url = Arc::new(owner_url);
 
     let mut handles = Vec::new();
@@ -154,7 +145,7 @@ async fn concurrent_appends_produce_one_linear_chain() {
 
 #[tokio::test]
 async fn verify_detects_a_modified_row() {
-    let owner_url = fresh_database().await;
+    let (_db, owner_url) = fresh_database().await;
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
 
     audit::append(&mut conn, &record("seven30", "agent::invoke"))
@@ -193,7 +184,7 @@ async fn verify_detects_a_modified_row() {
 
 #[tokio::test]
 async fn append_joins_the_callers_transaction() {
-    let owner_url = fresh_database().await;
+    let (_db, owner_url) = fresh_database().await;
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
 
     let mut tx = conn.begin().await.expect("begin");
@@ -218,7 +209,7 @@ async fn append_joins_the_callers_transaction() {
 
 #[tokio::test]
 async fn month_total_sums_by_scope() {
-    let owner_url = fresh_database().await;
+    let (_db, owner_url) = fresh_database().await;
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
     let org = OrgName::new("seven30").unwrap();
     let marrow = ProjectName::new("marrow").unwrap();
@@ -314,7 +305,7 @@ async fn month_total_sums_by_scope() {
 
 #[tokio::test]
 async fn verify_from_anchors_a_segment_on_the_previous_record() {
-    let owner_url = fresh_database().await;
+    let (_db, owner_url) = fresh_database().await;
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
     let org = OrgName::new("seven30").unwrap();
     let day = Utc::now().date_naive();
@@ -358,7 +349,7 @@ async fn verify_from_anchors_a_segment_on_the_previous_record() {
 
 #[tokio::test]
 async fn rls_confines_audit_and_ledger_to_the_org() {
-    let owner_url = fresh_database().await;
+    let (_db, owner_url) = fresh_database().await;
     let mut owner = PgConnection::connect(&owner_url).await.expect("connect");
     audit::append(&mut owner, &record("seven30", "agent::invoke"))
         .await
@@ -443,7 +434,7 @@ fn record_with_detail(org: &str, index: usize) -> AuditRecord {
 
 #[tokio::test]
 async fn a_chain_read_back_verifies_whatever_the_detail_key_order() {
-    let owner_url = fresh_database().await;
+    let (_db, owner_url) = fresh_database().await;
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
     let org = OrgName::new("seven30").unwrap();
     for index in 0..3 {
@@ -482,7 +473,7 @@ async fn a_chain_read_back_verifies_whatever_the_detail_key_order() {
 
 #[tokio::test]
 async fn verify_org_reports_the_first_tampered_record() {
-    let owner_url = fresh_database().await;
+    let (_db, owner_url) = fresh_database().await;
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
     let org = OrgName::new("seven30").unwrap();
     // Another org's records interleave; the index counts only seven30's.
@@ -525,7 +516,7 @@ async fn verify_org_reports_the_first_tampered_record() {
 
 #[tokio::test]
 async fn the_app_roles_cannot_update_or_delete_audit_rows() {
-    let owner_url = fresh_database().await;
+    let (_db, owner_url) = fresh_database().await;
     let mut owner = PgConnection::connect(&owner_url).await.expect("connect");
     let row = audit::append(&mut owner, &record("seven30", "agent::invoke"))
         .await
@@ -595,7 +586,7 @@ async fn the_app_roles_cannot_update_or_delete_audit_rows() {
 
 #[tokio::test]
 async fn migrate_rehashes_rows_from_the_legacy_chain_version() {
-    let owner_url = fresh_database().await;
+    let (_db, owner_url) = fresh_database().await;
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
     let org = OrgName::new("seven30").unwrap();
     let first = audit::append(&mut conn, &record_with_detail("seven30", 0))

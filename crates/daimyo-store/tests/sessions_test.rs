@@ -90,6 +90,8 @@ fn new_turn(id: &str, session: &str, state: TaskState) -> NewTask {
         endpoint: None,
         config_version: 0,
         fingerprint: None,
+        turn: None,
+        parent_turn: None,
     }
 }
 
@@ -128,6 +130,7 @@ async fn session_crud_round_trips() {
             org: Some(&org),
             agent: None,
             state: None,
+            forked_from: None,
             cursor: None,
             limit: 10,
         },
@@ -502,6 +505,7 @@ async fn rls_denies_cross_org_access_to_session_tables() {
                 org: None,
                 agent: None,
                 state: None,
+                forked_from: None,
                 cursor: None,
                 limit: 10,
             }
@@ -650,4 +654,55 @@ async fn eviction_pick_skips_a_row_locked_by_a_racing_turn() {
     assert_eq!(victim.id, free);
     held_tx.rollback().await.expect("release");
     holder.close().await.expect("close holder");
+}
+
+#[tokio::test]
+async fn the_turn_backfill_numbers_existing_rows_in_queue_order() {
+    let (_url, mut conn) = fresh_conn().await;
+    let session = "01JA0EXK2CHVARG90P8QW3S7D6";
+    sessions::insert(&mut conn, &new_session(session, "seven30"))
+        .await
+        .expect("session");
+    // Inserted newest first, so created_at order differs from insertion
+    // order only by the clock; the ids are chosen so the tie-break is the
+    // queue order the migration documents.
+    for (id, _n) in [
+        ("01JA0EXK2CHVARG90P8QW3S7D1", 1),
+        ("01JA0EXK2CHVARG90P8QW3S7D2", 2),
+        ("01JA0EXK2CHVARG90P8QW3S7D3", 3),
+    ] {
+        tasks::insert(&mut conn, &new_turn(id, session, TaskState::Succeeded))
+            .await
+            .expect("turn");
+    }
+    // The migration already ran, so the columns exist but these rows were
+    // inserted without numbers. Re-running the backfill is what a database
+    // upgraded from 0040 does.
+    sqlx::query(
+        "UPDATE tasks AS t \
+         SET turn = numbered.turn, \
+             parent_turn = CASE WHEN numbered.turn = 1 THEN NULL ELSE numbered.turn - 1 END \
+         FROM ( \
+             SELECT id, row_number() OVER (PARTITION BY session_id ORDER BY created_at, id)::int AS turn \
+             FROM tasks WHERE session_id IS NOT NULL AND turn IS NULL \
+         ) AS numbered \
+         WHERE t.id = numbered.id",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("backfill");
+    let turns = sessions::turns(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("turns");
+    let numbers: Vec<(i32, Option<i32>)> = turns
+        .iter()
+        .map(|turn| (turn.turn.unwrap(), turn.parent_turn))
+        .collect();
+    assert_eq!(numbers, vec![(1, None), (2, Some(1)), (3, Some(2))]);
+    // The unique index refuses a second task with the same stored number.
+    let duplicate =
+        sqlx::query("UPDATE tasks SET turn = 1 WHERE id = '01JA0EXK2CHVARG90P8QW3S7D2'")
+            .execute(&mut conn)
+            .await;
+    assert!(duplicate.is_err(), "one number per session");
 }

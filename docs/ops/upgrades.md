@@ -29,6 +29,42 @@ same answer where skopeo is installed. Set the chart values to
 can move; a digest cannot. Not every SHA has every image tagged: deploy a SHA
 that CI tagged for all the images you need.
 
+## Agent pod priority
+
+Task, session and script-runner pods take `priorityClassName` from
+`config.launcher.priorityClass` (empty by default, which omits the field).
+Without it they get the cluster default and higher-priority batch work can
+preempt them. On aether set `config.launcher.priorityClass` to `aether-app`.
+The class must already exist; creating a pod with the name needs no extra
+RBAC.
+
+## Image pre-pull
+
+The first agent pod on a node otherwise pays the whole image pull during a
+user-facing cold start (the 444 MB omp harness took 29.6 s). With
+`prepull.enabled` (the default) the chart runs a DaemonSet,
+`<release>-daimyo-prepull`, that pulls the sidecar image and every image in
+`config.harness.images` onto each node, then idles. One initContainer per
+image runs a static `sleep` copied out of `prepull.pause` (`busybox:1.37-musl`)
+into an emptyDir, because the sidecar image is distroless — no shell, and its
+entrypoint serves the proxy — and a harness image has no binary the chart can
+rely on. The binary must be static: the glibc `busybox:1.37` is dynamically
+linked and fails in the sidecar (`GLIBC_2.38 not found`); a `-musl` or
+`-uclibc` tag is. A pause container holds the pod so the layers stay cached.
+
+It pulls exactly the references the task pods use: `config.launcher.sidecarImage`
+when set, otherwise `sidecarImage.*`, plus each `config.harness.images` entry.
+Pull credentials come from `config.launcher.imagePullSecrets` (the task pods'
+secrets, a list of Secret names), not from the server's `imagePullSecrets`.
+Those Secrets must exist in the release namespace and be readable by the
+kubelet on the nodes the DaemonSet lands on; the chart does not create them.
+Task pods set no node selector and no tolerations, so the DaemonSet does
+neither unless `prepull.nodeSelector` / `prepull.tolerations` narrow it to the
+nodes agents actually run on.
+
+A deploy that pins a new digest changes the pod template, and the DaemonSet
+rolls and pulls the new images. `prepull.enabled: false` renders nothing.
+
 ## CRDs
 
 The CRDs in `deploy/helm/daimyo/crds/` are installed by Helm on the first

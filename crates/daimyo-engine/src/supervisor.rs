@@ -541,7 +541,11 @@ impl Supervisor {
             let started = loop {
                 tokio::select! {
                     started = &mut start => break started,
-                    _ = heartbeat.tick() => self.touch_lease().await,
+                    _ = heartbeat.tick() => {
+                        if !self.touch_lease().await {
+                            return Ok(Launch::Ended(SuperviseOutcome::LostLease));
+                        }
+                    },
                 }
             };
             let err = match started {
@@ -598,7 +602,11 @@ impl Supervisor {
                     return Ok(Some(SuperviseOutcome::Shutdown));
                 }
                 _ = &mut wake => return Ok(None),
-                _ = heartbeat.tick() => self.touch_lease().await,
+                _ = heartbeat.tick() => {
+                    if !self.touch_lease().await {
+                        return Ok(Some(SuperviseOutcome::LostLease));
+                    }
+                },
                 _ = cancel_poll.tick() => {
                     if self.cancel_requested().await? {
                         return self.end_without_agent(false).await.map(Some);
@@ -630,7 +638,11 @@ impl Supervisor {
                     return Ok(Some(SuperviseOutcome::Shutdown));
                 }
                 _ = &mut wake => return Ok(None),
-                _ = heartbeat.tick() => self.touch_lease().await,
+                _ = heartbeat.tick() => {
+                    if !self.touch_lease().await {
+                        return Ok(Some(SuperviseOutcome::LostLease));
+                    }
+                },
                 _ = cancel_poll.tick() => {
                     if self.cancel_requested().await? {
                         return self.cancel_unlaunched().await.map(Some);
@@ -776,8 +788,10 @@ impl Supervisor {
                     return Ok(SuperviseOutcome::Shutdown);
                 }
                 _ = heartbeat.tick() => {
-                    self.touch_lease().await;
-                }
+                    if !self.touch_lease().await {
+                        return Ok(SuperviseOutcome::LostLease);
+                    }
+                },
                 _ = &mut deadline_sleep, if matches!(self.row.state, TaskState::Starting | TaskState::Running) => {
                     // A cancel the caller requested settles `canceled` even
                     // when the deadline ran out too (§8.5).
@@ -1141,8 +1155,10 @@ impl Supervisor {
                     return Ok(Awaited::Left(SuperviseOutcome::Shutdown));
                 }
                 _ = heartbeat.tick() => {
-                    self.touch_lease().await;
-                }
+                    if !self.touch_lease().await {
+                        return Ok(Awaited::Left(SuperviseOutcome::LostLease));
+                    }
+                },
                 _ = cancel_poll.tick() => {
                     let deadline = self.past_deadline();
                     if deadline || self.cancel_requested().await? {
@@ -1310,7 +1326,11 @@ impl Supervisor {
                     return Ok(SuperviseOutcome::Shutdown);
                 }
                 _ = &mut expired => break,
-                _ = heartbeat.tick() => self.touch_lease().await,
+                _ = heartbeat.tick() => {
+                    if !self.touch_lease().await {
+                        return Ok(SuperviseOutcome::LostLease);
+                    }
+                },
                 sent = &mut cancel, if !cancel_sent => {
                     cancel_sent = true;
                     if let Err(err) = sent {
@@ -1757,6 +1777,15 @@ impl Supervisor {
                 patch.failure_message = Some(message);
             }
         }
+        // A session turn names itself on every state event, the same way
+        // the queued event does (§11a.7). A one-shot task has neither.
+        if let Some(turn) = self.row.turn {
+            event.data["turn"] = Value::from(turn);
+            event.data["parentTurn"] = match self.row.parent_turn {
+                Some(parent) => Value::from(parent),
+                None => Value::Null,
+            };
+        }
         let subject = self.events.state_subject();
         let task = self.task_id()?;
         let mut tx = self
@@ -1934,15 +1963,21 @@ impl Supervisor {
     }
 
     /// Extends the task's lease while this supervisor owns it.
-    async fn touch_lease(&self) {
+    ///
+    /// `false` means the lease left this replica's hands — a newer claim, a
+    /// release, or a terminal clear — so the caller must stop writing the
+    /// task. A store that cannot answer counts as held: one failed read must
+    /// not hand the task to another replica while this one still runs it.
+    async fn touch_lease(&self) -> bool {
         // The heartbeat extends only the claim this supervisor wrote: the row
-        // is reread first, and a lease that left this replica's hands — to a
-        // newer claim, a release, or a terminal clear — is left alone instead
-        // of being revived.
+        // is reread first, and a lease that left this replica's hands is left
+        // alone instead of being revived.
         let owner = self.row.lease_owner.clone().unwrap_or_default();
-        let Ok(task) = self.task_id() else { return };
+        let Ok(task) = self.task_id() else {
+            return true;
+        };
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
-            return;
+            return true;
         };
         let held = tasks::get(&mut tx, &task)
             .await
@@ -1964,6 +1999,7 @@ impl Supervisor {
         {
             warn!(task_id = %task, error = %err, "refreshing the task's tool policies failed");
         }
+        held
     }
 
     /// Clears the lease by owner, so the row can never read as supervised

@@ -59,6 +59,7 @@ fn principal_pod() -> Value {
         },
         &SandboxConfig {
             runtime_class: "runc".to_owned(),
+            priority_class: String::new(),
             image_pull_policy: "Always".to_owned(),
             image_pull_secrets: vec!["gitlab-registry".to_owned()],
         },
@@ -82,6 +83,7 @@ fn the_pod_carries_the_spec_invariants() {
     let spec = &pod["spec"];
     assert_eq!(spec["runtimeClassName"], "kata");
     assert_eq!(spec["restartPolicy"], "Never");
+    assert!(spec.get("priorityClassName").is_none());
     assert_eq!(spec["automountServiceAccountToken"], false);
     // TTL seconds, exactly.
     assert_eq!(spec["activeDeadlineSeconds"], 3600);

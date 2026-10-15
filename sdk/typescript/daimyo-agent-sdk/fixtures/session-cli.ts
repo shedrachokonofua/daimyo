@@ -57,7 +57,12 @@ function begin(prompt: string, requestId?: unknown) {
   release();
 }
 
-// The consumer releases a boundary explicitly after observing live output.
+// The consumer releases a boundary explicitly after observing live output,
+// by writing the prompt into the gate file. The directory watch delivers
+// that promptly, but a watch on some filesystems never fires at all, which
+// stalls the turn until the test's own timeout kills the process. The poll
+// is the backstop: a missed event still ends the turn within 50 ms, and a
+// turn that is genuinely held never matches the gate.
 function release() {
   const gate = process.env["SESSION_CLI_GATE"]!;
   if (!active || !existsSync(gate) || readFileSync(gate, "utf8") !== active.prompt) return;
@@ -65,6 +70,7 @@ function release() {
   if (!active.prompt.includes("[hold]")) finish();
 }
 watch(process.cwd(), release);
+setInterval(release, 50).unref();
 
 if (kind === "omp") emit({ type: "ready" });
 createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {

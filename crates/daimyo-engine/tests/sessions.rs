@@ -1,7 +1,7 @@
 //! Session engine tests (§11a, plan Task C).
 //!
-//! These need the dev stack, like the task engine tests: each one migrates its
-//! own database and drives a [`FakeBackend`].
+//! These need the dev stack, like the task engine tests: each one copies a
+//! migrated database and drives a [`FakeBackend`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,20 +50,14 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
-
-async fn fresh_database() -> String {
-    let base = base_url();
-    let name = format!(
-        "daimyo_test_{}",
-        ulid::Ulid::generate().to_string().to_lowercase()
-    );
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
+/// Copies a migrated database and returns its owner URL plus the guard that
+/// drops it when the test ends. Already migrated (copied from the template).
+async fn fresh_database() -> (daimyo_store::TestDatabase, String) {
+    let db = daimyo_store::TestDatabase::create(&base_url())
         .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    url_for(&base, "daimyo", &name)
+        .expect("create test database");
+    let owner_url = db.url.clone();
+    (db, owner_url)
 }
 
 /// A model gateway that counts what the broker mints and deletes: every
@@ -119,8 +113,10 @@ impl AuthzSource for Baseline {
     }
 }
 
-/// One test's database and a session-enabled agent.
 struct Harness {
+    // Owns the test database: dropped (and the database with it) when the
+    // test ends.
+    _db: daimyo_store::TestDatabase,
     owner_url: String,
     deps: Arc<EngineDeps>,
     org: OrgName,
@@ -153,8 +149,7 @@ impl Harness {
         extra: Vec<GrantSpec>,
         mounts: Vec<MemoryMount>,
     ) -> Self {
-        let owner_url = fresh_database().await;
-        Store::migrate(&owner_url).await.expect("migrate");
+        let (db, owner_url) = fresh_database().await;
         let store = Store::connect(
             &url_for(
                 &owner_url,
@@ -165,6 +160,7 @@ impl Harness {
         )
         .await
         .expect("connect");
+        let db = db.with_pools(&store);
         let org = OrgName::new(ORG).unwrap();
         let project = ProjectName::new(PROJECT).unwrap();
 
@@ -237,6 +233,7 @@ impl Harness {
             workflow: None,
         });
         Self {
+            _db: db,
             owner_url,
             deps,
             org,
@@ -1849,6 +1846,298 @@ async fn a_turn_whose_pod_is_gone_is_lost_and_the_session_goes_cold() {
     );
 }
 
+/// A backend whose `locate` fails until told otherwise, then delegates.
+/// Removing the pod is [`FakeBackend::finish`], as a preemption is.
+struct LocateFail {
+    inner: FakeBackend,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl LocateFail {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: FakeBackend::new(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn fail_locate(&self, fail: bool) {
+        self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Backend for LocateFail {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.inner.start(spec).await
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(LaunchError::Handle(
+                "the node did not answer the pod lookup".to_owned(),
+            ));
+        }
+        self.inner.locate(handle).await
+    }
+
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, args, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// An idle hot session whose pod disappears (preempted, deleted) leaves
+/// `hot` on the lease heartbeat, not at the next message: the handle and
+/// the grants go with it (§11a.2).
+#[tokio::test]
+async fn an_idle_hot_session_whose_pod_vanishes_goes_cold() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.lease_renew = Duration::from_millis(200);
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let hot = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let handle = hot.pod_handle.clone().expect("the session has a pod");
+    assert_eq!(hot.state, SessionState::Hot);
+    assert!(
+        !open_model_keys(&harness, &created.id).await.is_empty(),
+        "the hot session holds grants"
+    );
+    backend
+        .finish(&Handle(handle.clone()))
+        .await
+        .expect("pod removed");
+
+    // The watch rides the lease heartbeat, not the idle window (10 min here).
+    let row = until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert!(
+        row.pod_handle.is_none(),
+        "the dead pod handle is cleared: {row:?}"
+    );
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let retiring = daimyo_store::sessions::retiring_pod(&mut conn, &created.id)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert!(
+        retiring.is_none(),
+        "no retiring handle is left: {retiring:?}"
+    );
+    assert!(
+        open_model_keys(&harness, &created.id).await.is_empty(),
+        "the vanished pod's grants are revoked"
+    );
+    assert!(
+        backend.locate(&Handle(handle)).await.unwrap().is_none(),
+        "the pod is gone"
+    );
+}
+
+/// The message after that watch cold-resumes: a new pod restores the saved
+/// workspace and the turn succeeds (§11a.2).
+#[tokio::test]
+async fn the_next_message_after_an_idle_pod_vanishes_cold_resumes() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), true).await, |cfg| {
+        cfg.lease_renew = Duration::from_millis(200);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let hot = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let handle = Handle(hot.pod_handle.expect("a pod"));
+    // Going cold on a live pod is what saves the workspace. A vanished pod
+    // has nothing to snapshot, so the save has to have happened first; the
+    // watch then finds the pod gone and leaves the saved object in place.
+    let saved = daimyo_archive::session_workspace_key(PROJECT, AGENT, created.id.as_ref(), 1);
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::sessions::set_workspace(&mut conn, &created.id, &saved, 1, Some(0))
+        .await
+        .expect("record workspace");
+    conn.close().await.unwrap();
+    backend.finish(&handle).await.expect("pod removed");
+    until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    send(&sessions, &harness, &created.id, 2).await;
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    let resumed: Vec<_> = backend
+        .specs()
+        .into_iter()
+        .filter(|spec| spec.restore.is_some())
+        .collect();
+    assert_eq!(
+        resumed.len(),
+        1,
+        "the message after the vanished pod cold-resumes the saved workspace"
+    );
+}
+
+/// A message sent while the pod is already gone, before the idle watch
+/// fires, is not lost: the delivery to the cached URL fails, a locate finds
+/// the pod gone, and the turn — which the agent never accepted — runs on
+/// the relaunched pod with the saved workspace restored (§11a.2, §8.5).
+#[tokio::test]
+async fn a_message_to_a_vanished_pod_relaunches_instead_of_losing_the_turn() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    // No archive while the first turn runs, so it writes no journal. The
+    // archive is attached before the pod goes, and the saved workspace is
+    // what the relaunch restores. The lease heartbeat is longer than this
+    // test, so the idle watch is not what notices the pod.
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.lease_renew = Duration::from_secs(600);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let hot = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let handle = Handle(hot.pod_handle.expect("a pod"));
+    let saved = daimyo_archive::session_workspace_key(PROJECT, AGENT, created.id.as_ref(), 1);
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::sessions::set_workspace(&mut conn, &created.id, &saved, 1, Some(0))
+        .await
+        .expect("record workspace");
+    conn.close().await.unwrap();
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), true).await, |cfg| {
+        cfg.lease_renew = Duration::from_secs(600);
+    });
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    backend.finish(&handle).await.expect("pod removed");
+    let (engine, shutdown) = start(deps.clone());
+    let sessions = Sessions::new(deps);
+    send(&sessions, &harness, &created.id, 2).await;
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    let row = harness.row(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert!(
+        turns.iter().all(|turn| turn.state != TaskState::Lost),
+        "a turn the dead pod never accepted is not lost: {turns:?}"
+    );
+    assert_eq!(
+        row.state,
+        SessionState::Hot,
+        "the relaunch keeps the session hot"
+    );
+    let restored = backend
+        .specs()
+        .into_iter()
+        .filter(|spec| spec.restore.is_some())
+        .count();
+    assert_eq!(restored, 1, "the relaunch restores the saved workspace");
+}
+
+/// A locate error is not a vanished pod: the session stays hot, handle and
+/// grants included, and the next heartbeat tries again (§11a.2).
+#[tokio::test]
+async fn a_locate_error_while_idle_keeps_the_session_hot() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = LocateFail::new();
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.lease_renew = Duration::from_millis(50);
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    let hot = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let handle = hot.pod_handle.clone().expect("a pod");
+    backend.fail_locate(true);
+    // Several heartbeats of a failing lookup must not cool the session.
+    tokio::time::sleep(deps.cfg.lease_renew * 6).await;
+    let row = harness.row(&created.id).await;
+    assert_eq!(row.state, SessionState::Hot, "{row:?}");
+    assert_eq!(row.pod_handle.as_ref(), Some(&handle), "{row:?}");
+    assert_eq!(
+        open_model_keys(&harness, &created.id).await,
+        vec!["key-1".to_owned()],
+        "a failed lookup revokes nothing"
+    );
+    backend.fail_locate(false);
+    assert!(
+        backend.locate(&Handle(handle)).await.unwrap().is_some(),
+        "the pod is still there once the lookup works"
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
 #[tokio::test]
 async fn a_crashed_engine_is_adopted() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
@@ -3116,7 +3405,10 @@ async fn a_second_engine_supervises_a_session_whose_supervisor_failed() {
     engine_b.await.expect("stops");
     let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
     let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
-    assert_eq!(first.state, TaskState::Lost, "{first:?}");
+    // A died before the agent accepted turn 1 (still `starting`, no
+    // `a2a_task_id`), so B delivers it on the relaunched pod instead of
+    // ending it `lost` (§8.5). Only a turn the dead pod accepted is lost.
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
     assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
 }
 
@@ -5239,6 +5531,7 @@ async fn forking_a_session_at_a_turn_copies_its_context() {
             &created.id,
             &daimyo_engine::session::fork::ForkSession {
                 at_turn: Some(1),
+                message: None,
                 idempotency_key: "fork-1".into(),
             },
         )
@@ -5675,6 +5968,7 @@ async fn a_fork_below_the_latest_turn_of_an_untagged_journal_is_refused() {
             &created.id,
             &daimyo_engine::session::fork::ForkSession {
                 at_turn: Some(1),
+                message: None,
                 idempotency_key: "fork-untagged-1".into(),
             },
         )
@@ -5692,6 +5986,7 @@ async fn a_fork_below_the_latest_turn_of_an_untagged_journal_is_refused() {
             &created.id,
             &daimyo_engine::session::fork::ForkSession {
                 at_turn: Some(2),
+                message: None,
                 idempotency_key: "fork-untagged-2".into(),
             },
         )
@@ -6846,4 +7141,555 @@ async fn corrupt_journal_restore_with_older_or_unproven_snapshot_fails_cold_with
         shutdown.cancel();
         engine.await.unwrap();
     }
+}
+
+/// Rewind, edit and branch of a session (§11a.7).
+///
+/// The journal is written the way the fork test writes one: objects in the
+/// org bucket, a manifest with turn tags, and a recording backend that keeps
+/// every launch spec so the restored transcript can be read back.
+async fn rewind_setup() -> (
+    Harness,
+    Arc<RecordingBackend>,
+    Arc<EngineDeps>,
+    Sessions,
+    SessionId,
+) {
+    let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let deps0 = deps_with(&harness, backend.clone(), true).await;
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
+        backend: backend.clone(),
+        broker: storage_broker(&harness),
+        archive: deps0.archive.clone(),
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg: deps0.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    send(&sessions, &harness, &created.id, 2).await;
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    journal_two_turns(&created.id).await;
+    (harness, backend, deps, sessions, created.id)
+}
+
+/// A two-turn journal: turn 1 writes `kept`, turn 2 writes `dropped`.
+async fn journal_two_turns(id: &SessionId) {
+    let prefix = daimyo_archive::journal::session_prefix("marrow", "marrow", id.as_str());
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let put = |key: String, value: Value| {
+        let stores = stores.clone();
+        async move {
+            daimyo_archive::journal::write_object(
+                &stores,
+                "daimyo-dev",
+                &key,
+                bytes::Bytes::from(serde_json::to_vec(&value).unwrap()),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    put(
+        format!("{prefix}state/base-1.tar.zst"),
+        json!({"kept": true}),
+    )
+    .await;
+    put(
+        format!("{prefix}state/inc-1-1.tar.zst"),
+        json!({"dropped": true}),
+    )
+    .await;
+    put(
+        format!("{prefix}manifest.json"),
+        json!({
+            "version": 1,
+            "lastSequence": 4,
+            "segments": [],
+            "chains": [{
+                "generation": 1,
+                "base": {"key": format!("{prefix}state/base-1.tar.zst"), "bytes": 1, "sha256": "00", "turn": 1},
+                "increments": [{"key": format!("{prefix}state/inc-1-1.tar.zst"), "bytes": 1, "sha256": "01", "turn": 2}]
+            }],
+            "updated": "2026-10-10T00:00:00Z"
+        }),
+    )
+    .await;
+}
+
+/// The manifest the session's bucket holds.
+async fn manifest_of(id: &SessionId) -> daimyo_archive::journal::Manifest {
+    let prefix = daimyo_archive::journal::session_prefix("marrow", "marrow", id.as_str());
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let bytes = daimyo_archive::journal::read_object(
+        &stores,
+        "daimyo-dev",
+        &format!("{prefix}manifest.json"),
+    )
+    .await
+    .unwrap()
+    .expect("manifest");
+    serde_json::from_slice(&bytes).expect("manifest parses")
+}
+
+/// The user turns of the newest launch of `id`.
+fn launched_history(backend: &RecordingBackend, id: &SessionId) -> Vec<u32> {
+    backend
+        .messages()
+        .into_iter()
+        .rev()
+        .find_map(|message| message.task.session.filter(|session| session.id == *id))
+        .and_then(|session| session.history)
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| entry.role == daimyo_types::contract::SessionRole::User)
+        .map(|entry| entry.turn)
+        .collect()
+}
+
+#[tokio::test]
+async fn rewinding_drops_later_turns_and_continues_monotone() {
+    let (harness, backend, deps, sessions, id) = rewind_setup().await;
+    let rewound = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Both,
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 3}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "rewind-edit".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    let turn = rewound.turn.expect("the edit queued a turn");
+    assert_eq!(
+        turn.task.turn,
+        Some(3),
+        "the next turn continues past the dropped one"
+    );
+    assert_eq!(
+        turn.task.parent_turn,
+        Some(1),
+        "it follows the turn the rewind kept"
+    );
+    let manifest = manifest_of(&id).await;
+    assert!(
+        manifest.chains[0].increments.is_empty(),
+        "restore=both drops the journal of the superseded turn"
+    );
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &id, |turn| {
+        turn.turn == Some(3) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(
+        launched_history(&backend, &id),
+        vec![1],
+        "the relaunch transcript hides the superseded turn"
+    );
+}
+
+/// Regenerating is the same call with the dropped turn's own input, and
+/// deleting queues nothing (§11a.7).
+#[tokio::test]
+async fn rewinding_regenerates_a_turn_and_deletes_without_queueing() {
+    let (harness, _, _, sessions, id) = rewind_setup().await;
+    let regenerated = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 3}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "rewind-regenerate".into(),
+            },
+        )
+        .await
+        .expect("regenerated");
+    let again = regenerated.turn.expect("regenerate queued a turn");
+    assert_eq!(again.task.turn, Some(3));
+    assert_eq!(again.task.parent_turn, Some(1));
+}
+
+/// A rewind without a message ends the chain and queues nothing (§11a.7).
+#[tokio::test]
+async fn rewinding_without_a_message_queues_nothing() {
+    let (harness, _, _, sessions, id) = rewind_setup().await;
+    let deleted = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: None,
+                idempotency_key: "rewind-delete".into(),
+            },
+        )
+        .await
+        .expect("deleted");
+    assert!(
+        deleted.turn.is_none(),
+        "a rewind without a message queues nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_conversation_rewind_keeps_the_workspace() {
+    let (harness, _, _, sessions, id) = rewind_setup().await;
+    sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: None,
+                idempotency_key: "rewind-keep".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    let manifest = manifest_of(&id).await;
+    assert_eq!(
+        manifest.chains[0].increments.len(),
+        1,
+        "restore=conversation leaves the journal where it was"
+    );
+}
+
+#[tokio::test]
+async fn rewinding_while_a_turn_runs_conflicts() {
+    let (harness, _, deps, sessions, id) = rewind_setup().await;
+    let (engine, shutdown) = start(deps);
+    send(&sessions, &harness, &id, 3).await;
+    let problem = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: None,
+                idempotency_key: "rewind-busy".into(),
+            },
+        )
+        .await
+        .expect_err("a running turn refuses the rewind");
+    assert_eq!(problem.kind, ProblemKind::Conflict);
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// A cold session rewinds from its rows and journal: no pod is started to
+/// cut the chain, and a message then cold-resumes it (§11a.7).
+#[tokio::test]
+async fn a_cold_session_rewinds_from_the_journal_without_a_pod() {
+    let (harness, backend, deps, sessions, id) = rewind_setup().await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    assert!(
+        daimyo_store::sessions::transition(&mut conn, &id, SessionState::Hot, SessionState::Cold)
+            .await
+            .unwrap()
+    );
+    conn.close().await.unwrap();
+    let before = backend.specs().len();
+    // No message: the rewind only cuts. Nothing launches.
+    let rewound = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Both,
+                message: None,
+                idempotency_key: "rewind-cold-cut".into(),
+            },
+        )
+        .await
+        .expect("a cold session rewinds");
+    assert!(rewound.turn.is_none(), "no message, so nothing is queued");
+    assert_eq!(rewound.session.state, SessionState::Cold);
+    assert_eq!(backend.specs().len(), before, "the cut starts no pod");
+    let manifest = manifest_of(&id).await;
+    assert!(
+        manifest.chains[0].increments.is_empty(),
+        "the journal is cut from the stored manifest"
+    );
+    // A message to the cold session resumes it, the way any cold message does.
+    let resumed = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 8}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "rewind-cold-message".into(),
+            },
+        )
+        .await
+        .expect("the message queues");
+    assert_eq!(resumed.turn.expect("queued").task.turn, Some(3));
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &id, |turn| {
+        turn.turn == Some(3) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn a_cold_rewind_restores_from_the_journal_alone() {
+    let (harness, backend, deps, sessions, id) = rewind_setup().await;
+    // The setup stopped the engine, so the session is still hot but the
+    // rewind takes its pod; the next launch is the cold one.
+    sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Both,
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 9}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "rewind-cold".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &id, |turn| {
+        turn.turn == Some(3) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let launch = backend
+        .specs()
+        .into_iter()
+        .rev()
+        .find(|spec| {
+            spec.task
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == id)
+        })
+        .expect("the turn launched");
+    assert!(
+        launch.journal_restore.is_some(),
+        "the cold launch restores the journal the rewind cut"
+    );
+}
+
+#[tokio::test]
+async fn replaying_a_rewind_returns_the_first_result() {
+    let (harness, _, _, sessions, id) = rewind_setup().await;
+    let req = daimyo_engine::session::RewindSession {
+        to_turn: 1,
+        restore: daimyo_engine::session::Restore::Conversation,
+        message: Some(daimyo_engine::session::RewindMessage {
+            input: json!({"n": 7}),
+            files: Vec::new(),
+        }),
+        idempotency_key: "rewind-replay".into(),
+    };
+    let first = sessions
+        .rewind(&harness.principal(), &id, &req)
+        .await
+        .expect("first");
+    let second = sessions
+        .rewind(&harness.principal(), &id, &req)
+        .await
+        .expect("replay");
+    assert_eq!(
+        first.turn.as_ref().map(|turn| turn.task.id.clone()),
+        second.turn.as_ref().map(|turn| turn.task.id.clone())
+    );
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &id).await.unwrap();
+    conn.close().await.unwrap();
+    let queued = turns.iter().filter(|turn| numbered(turn, 7)).count();
+    assert_eq!(queued, 1, "the replay queues nothing a second time");
+}
+
+#[tokio::test]
+async fn forking_a_fork_keeps_the_whole_lineage() {
+    let (harness, backend, deps, sessions, id) = rewind_setup().await;
+    let first = sessions
+        .fork(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::ForkSession {
+                at_turn: Some(2),
+                message: None,
+                idempotency_key: "fork-a".into(),
+            },
+        )
+        .await
+        .expect("forked");
+    let second = sessions
+        .fork(
+            &harness.principal(),
+            &first.id,
+            &daimyo_engine::session::ForkSession {
+                at_turn: Some(2),
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 5}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "fork-b".into(),
+            },
+        )
+        .await
+        .expect("forked again");
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &second.id, |turn| {
+        turn.turn == Some(3) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(
+        launched_history(&backend, &second.id),
+        vec![1, 2],
+        "a fork of a fork replays the grandparent's turns too"
+    );
+}
+
+#[tokio::test]
+async fn forking_at_a_superseded_turn_keeps_it() {
+    let (harness, _, _, sessions, id) = rewind_setup().await;
+    sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: None,
+                idempotency_key: "rewind-then-fork".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    let forked = sessions
+        .fork(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::ForkSession {
+                at_turn: Some(2),
+                message: None,
+                idempotency_key: "fork-old".into(),
+            },
+        )
+        .await
+        .expect("forked at the superseded turn");
+    assert_eq!(forked.forked_at_turn, Some(2));
+}
+
+/// A fork's first message delivers its files into the fork's first launch
+/// (§11a.7, §11c.2).
+#[tokio::test]
+async fn a_forks_first_message_delivers_its_files() {
+    let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
+    let key = format!("users/shdrch/{}", ulid::Ulid::generate());
+    upload_owned(&harness, &key, b"for the fork").await;
+    let backend = RecordingBackend::new();
+    let deps0 = deps_with(&harness, backend.clone(), true).await;
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
+        backend: backend.clone(),
+        broker: storage_broker(&harness),
+        archive: deps0.archive.clone(),
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg: deps0.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let forked = sessions
+        .fork(
+            &harness.principal(),
+            &created.id,
+            &daimyo_engine::session::ForkSession {
+                at_turn: Some(1),
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 4}),
+                    files: vec![daimyo_types::files::FileInput {
+                        key: Some(key.clone()),
+                        prefix: None,
+                        path: "notes/fork.txt".to_owned(),
+                    }],
+                }),
+                idempotency_key: "fork-files".into(),
+            },
+        )
+        .await
+        .expect("forked");
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &forked.id, |turn| {
+        turn.turn == Some(2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let files = backend
+        .specs()
+        .iter()
+        .rev()
+        .find_map(|spec| spec.files.clone())
+        .expect("the fork's launch carried the file");
+    let parsed: Value = serde_json::from_str(&files).expect("a JSON list");
+    assert_eq!(parsed[0]["path"], json!("notes/fork.txt"));
 }

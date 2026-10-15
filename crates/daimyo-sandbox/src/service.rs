@@ -95,6 +95,10 @@ impl PolicySource for StaticPolicies {
 pub struct SandboxConfig {
     /// `runtimeClassName` for sandbox pods; `kata` in production (§10.1).
     pub runtime_class: String,
+    /// `priorityClassName` for sandbox pods.
+    ///
+    /// Empty leaves the field unset, so the pod takes the cluster default.
+    pub priority_class: String,
     /// `imagePullPolicy` applied to the class image.
     pub image_pull_policy: String,
     /// `imagePullSecrets` set on the pod so private registries resolve.
@@ -108,6 +112,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             runtime_class: "kata".to_owned(),
+            priority_class: String::new(),
             image_pull_policy: "IfNotPresent".to_owned(),
             image_pull_secrets: Vec::new(),
         }

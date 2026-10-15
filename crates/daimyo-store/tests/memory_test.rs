@@ -30,23 +30,14 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
-
-/// Creates an empty migrated database and returns its owner URL.
-async fn fresh_database() -> String {
-    let base = base_url();
-    let name = format!(
-        "daimyo_test_{}",
-        ulid::Ulid::generate().to_string().to_lowercase()
-    );
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
+/// Copies a migrated database and returns the guard plus its owner URL.
+/// The guard drops the database when the test ends.
+async fn fresh_database() -> (daimyo_store::TestDatabase, String) {
+    let db = daimyo_store::TestDatabase::create(&base_url())
         .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    let owner_url = url_for(&base, "daimyo", &name);
-    Store::migrate(&owner_url).await.expect("migrate");
-    owner_url
+        .expect("create test database");
+    let owner_url = db.url.clone();
+    (db, owner_url)
 }
 
 /// The database name of a URL.
@@ -71,10 +62,11 @@ fn version(path: &str, sha: &str, author: &str) -> NewVersion {
 /// A store is created once; a second writer keeps the first's project.
 #[tokio::test]
 async fn a_store_is_created_once_and_listed_by_project() {
-    let owner_url = fresh_database().await;
+    let (db, owner_url) = fresh_database().await;
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
 
     let created = memory::insert_store(
@@ -144,10 +136,11 @@ async fn a_store_is_created_once_and_listed_by_project() {
 /// Two writers of one document get two versions, in order, never one.
 #[tokio::test]
 async fn concurrent_writes_are_versioned() {
-    let owner_url = fresh_database().await;
+    let (db, owner_url) = fresh_database().await;
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
     memory::ensure_store(&mut tx, "seven30", "notes", "marrow", "user:ada")
         .await
@@ -213,10 +206,11 @@ async fn concurrent_writes_are_versioned() {
 /// A deletion is a tombstone version; restoring records the old body again.
 #[tokio::test]
 async fn a_deletion_and_a_restore_are_versions() {
-    let owner_url = fresh_database().await;
+    let (db, owner_url) = fresh_database().await;
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
     memory::ensure_store(&mut tx, "seven30", "notes", "marrow", "user:ada")
         .await
@@ -283,10 +277,11 @@ async fn a_deletion_and_a_restore_are_versions() {
 /// A per-user namespace is a different document from the shared one.
 #[tokio::test]
 async fn a_per_user_namespace_is_its_own_document() {
-    let owner_url = fresh_database().await;
+    let (db, owner_url) = fresh_database().await;
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
     memory::ensure_store(&mut tx, "seven30", "notes", "marrow", "user:ada")
         .await
@@ -333,10 +328,11 @@ async fn a_per_user_namespace_is_its_own_document() {
 /// version by someone else replaces it.
 #[tokio::test]
 async fn a_document_carries_the_attribution_of_its_current_version() {
-    let owner_url = fresh_database().await;
+    let (db, owner_url) = fresh_database().await;
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
     memory::ensure_store(&mut tx, "seven30", "notes", "marrow", "user:ada")
         .await
@@ -396,10 +392,11 @@ async fn a_document_carries_the_attribution_of_its_current_version() {
 /// an embedding is still found by text.
 #[tokio::test]
 async fn search_ranks_text_and_vectors() {
-    let owner_url = fresh_database().await;
+    let (db, owner_url) = fresh_database().await;
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
     memory::ensure_store(&mut tx, "seven30", "notes", "marrow", "user:ada")
         .await
@@ -491,10 +488,11 @@ async fn search_ranks_text_and_vectors() {
 /// applied, and is found by its dreamer task.
 #[tokio::test]
 async fn a_dream_moves_from_running_to_applied() {
-    let owner_url = fresh_database().await;
+    let (db, owner_url) = fresh_database().await;
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
     memory::insert_dream(
         &mut tx,
@@ -614,10 +612,11 @@ async fn claim_candidate(store: &Store, id: &str) -> bool {
 /// a deny or a second apply after that finds nothing to move.
 #[tokio::test]
 async fn two_approvals_of_one_candidate_cannot_both_apply_it() {
-    let owner_url = fresh_database().await;
+    let (db, owner_url) = fresh_database().await;
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
     memory::insert_dream(
         &mut tx,
@@ -700,10 +699,11 @@ async fn two_approvals_of_one_candidate_cannot_both_apply_it() {
 /// Versions page newest first, and a cursor does not skip or repeat a row.
 #[tokio::test]
 async fn version_history_pages_without_skipping() {
-    let owner_url = fresh_database().await;
+    let (db, owner_url) = fresh_database().await;
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
     memory::ensure_store(&mut tx, "seven30", "notes", "marrow", "user:ada")
         .await
@@ -742,10 +742,11 @@ async fn version_history_pages_without_skipping() {
 /// Deleting a store removes its documents, versions, chunks and dreams.
 #[tokio::test]
 async fn deleting_a_store_removes_everything() {
-    let owner_url = fresh_database().await;
+    let (db, owner_url) = fresh_database().await;
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
     memory::ensure_store(&mut tx, "seven30", "notes", "marrow", "user:ada")
         .await
@@ -797,11 +798,12 @@ async fn deleting_a_store_removes_everything() {
 /// The API role sees only the org its transaction names.
 #[tokio::test]
 async fn row_level_security_keeps_a_stores_memories_in_its_org() {
-    let owner_url = fresh_database().await;
-    let db = db_name(&owner_url);
+    let (db, owner_url) = fresh_database().await;
+    let database = db_name(&owner_url);
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
     for org in ["orga", "orgb"] {
         memory::ensure_store(&mut tx, org, "notes", "marrow", "user:ada")
@@ -813,7 +815,7 @@ async fn row_level_security_keeps_a_stores_memories_in_its_org() {
     }
     tx.commit().await.expect("commit");
 
-    let api_url = url_for(&owner_url, "daimyo_api", &db);
+    let api_url = url_for(&owner_url, "daimyo_api", &database);
     let mut api = PgConnection::connect(&api_url)
         .await
         .expect("connect as api");
@@ -846,10 +848,11 @@ async fn row_level_security_keeps_a_stores_memories_in_its_org() {
 /// the bound is not listed.
 #[tokio::test]
 async fn a_stale_applying_dream_is_listed_and_returns_to_candidate() {
-    let owner_url = fresh_database().await;
+    let (db, owner_url) = fresh_database().await;
     let store = Store::connect(&owner_url, &owner_url)
         .await
         .expect("connect");
+    let _db = db.with_pools(&store);
     let mut tx = store.engine_tx().await.expect("tx");
     memory::insert_dream(
         &mut tx,

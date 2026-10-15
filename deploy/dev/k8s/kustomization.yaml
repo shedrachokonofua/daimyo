@@ -1,0 +1,13 @@
+# Cluster dev stack: the same Postgres, NATS and RustFS that deploy/dev/compose.yaml
+# runs locally and that CI's rust-test job runs as services. Applied by
+# scripts/dev-native.sh (DAIMYO_DEV_SERVICES=cluster) into namespace daimyo-dev.
+#
+# The daimyo-dev-s3 Secret is created once by that script and deliberately not
+# listed here, so a re-apply cannot rotate the credentials.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - postgres.yaml
+  - nats.yaml
+  - s3.yaml
+

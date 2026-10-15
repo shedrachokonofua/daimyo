@@ -194,6 +194,7 @@ fn the_pod_carries_the_spec_invariants() {
     let pod = objects.pod.spec.unwrap();
 
     assert_eq!(pod.runtime_class_name.as_deref(), Some("kata"));
+    assert_eq!(pod.priority_class_name, None);
     assert_eq!(pod.restart_policy.as_deref(), Some("Never"));
     assert_eq!(pod.automount_service_account_token, Some(false));
     assert!(pod.active_deadline_seconds.unwrap() > 0);
@@ -261,6 +262,22 @@ fn pull_secrets_land_on_the_pod() {
         .unwrap();
     assert_eq!(secrets.len(), 1);
     assert_eq!(secrets[0].name, "gitlab-registry");
+}
+
+#[test]
+fn the_pod_carries_the_configured_priority_class() {
+    let mut cfg = config();
+    cfg.priority_class = "aether-app".to_owned();
+    let pod = manifest::task_objects(&spec(), &cfg).pod.spec.unwrap();
+    assert_eq!(pod.priority_class_name.as_deref(), Some("aether-app"));
+
+    let mut session = spec();
+    session.workspace_readonly_in_sidecar = true;
+    let session_pod = manifest::task_objects(&session, &cfg).pod.spec.unwrap();
+    assert_eq!(
+        session_pod.priority_class_name.as_deref(),
+        Some("aether-app")
+    );
 }
 
 #[test]

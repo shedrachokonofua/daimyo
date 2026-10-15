@@ -3282,12 +3282,15 @@ fn replica_of(
 
 /// How many terminal tasks `metrics` counted in `daimyo_tasks_total`.
 fn tasks_total(metrics: &daimyo_engine::Metrics) -> f64 {
+    // Seed with positive zero: on this toolchain the `Sum` impl for `f64`
+    // returns negative zero for an empty iterator, and `assert_eq!` prints
+    // that as `-0.0`, hiding a count that simply has not been recorded yet.
     metrics
         .render()
         .lines()
         .filter(|line| line.starts_with("daimyo_tasks_total{"))
         .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
-        .sum()
+        .fold(0.0_f64, |total, sample| total + sample)
 }
 
 /// The data of every `daimyo.task.state.v1` event of a task, oldest first.
@@ -3386,6 +3389,20 @@ async fn a_canceling_task_keeps_its_lease_until_the_agent_stops() {
     let row = harness.terminal(&created.id).await;
     let elapsed = canceling_at.elapsed();
     poll_count(|| backend.count("finish"), 1).await;
+    // `finish` is counted inside `finish_backend`, but the terminal metric is
+    // recorded only after that clears the backend handle and writes the
+    // archive. Shutting down at the finish count aborts the supervisor in
+    // those awaits, so the observation is lost and the counter stays empty.
+    // Wait for the observation itself, which is what proves the task was
+    // counted exactly once.
+    let counted = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tasks_total(&metrics) < 1.0 {
+        assert!(
+            tokio::time::Instant::now() < counted,
+            "the terminal metric was never recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     shutdown.cancel();
     other_shutdown.cancel();
     engine.await.expect("engine stops");
@@ -3458,6 +3475,17 @@ async fn an_adopted_canceling_task_waits_out_the_rest_of_its_grace() {
     ));
     let row = harness.terminal(&created.id).await;
     let elapsed = canceling_at.elapsed();
+    // As in the lease test: `terminal` returns when the grants are revoked,
+    // which is before the adopter records the terminal metric. Shutting down
+    // here aborts it first, so wait for the observation.
+    let counted = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tasks_total(&metrics) < 1.0 {
+        assert!(
+            tokio::time::Instant::now() < counted,
+            "the terminal metric was never recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     second_shutdown.cancel();
     second.await.expect("engine stops");
 
@@ -3467,10 +3495,13 @@ async fn an_adopted_canceling_task_waits_out_the_rest_of_its_grace() {
         elapsed >= grace - Duration::from_millis(500),
         "the adopter ended the task {elapsed:?} into a {grace:?} grace"
     );
-    // Adoption waits for the lease to expire, so a restarted grace would
-    // end at least a lease TTL after the original one.
+    // Adoption waits for the lease to expire before the adopter even starts,
+    // so a grace it restarted ends at least a lease TTL later than one it
+    // continued. The quarter second covers the scheduling between the
+    // terminal transition and this read; a restarted grace still ends about
+    // 350 ms past the bound.
     assert!(
-        elapsed < grace + LEASE_TTL,
+        elapsed < grace + LEASE_TTL + Duration::from_millis(250),
         "the adopter restarted the grace: {elapsed:?}"
     );
     assert_eq!(tasks_total(&metrics), 1.0);

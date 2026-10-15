@@ -379,6 +379,11 @@ pub struct LauncherSection {
     /// `runtimeClassName` for task pods.
     #[serde(default = "default_runtime_class")]
     pub runtime_class: String,
+    /// `priorityClassName` for every agent pod (tasks, sessions, script
+    /// runners). Empty leaves the field unset, so pods take the cluster
+    /// default priority and can be preempted by higher-priority work.
+    #[serde(default)]
+    pub priority_class: String,
     /// Image of the `daimyo-sidecar` native sidecar.
     pub sidecar_image: String,
     /// `imagePullSecrets` set on every task pod (private registries).
@@ -400,6 +405,9 @@ pub struct SandboxSection {
     /// `runtimeClassName` for sandbox pods; the launcher's when absent.
     #[serde(default)]
     pub runtime_class: Option<String>,
+    /// `priorityClassName` for sandbox pods; the launcher's when absent.
+    #[serde(default)]
+    pub priority_class: Option<String>,
     /// `imagePullPolicy` for the class image; `IfNotPresent` when absent.
     #[serde(default)]
     pub image_pull_policy: Option<String>,
@@ -1053,6 +1061,21 @@ mod tests {
                 .any(|doc| doc["kind"] == "NetworkPolicy"
                     && doc["metadata"]["name"] == "daimyo-nats")
         );
+    }
+
+    #[test]
+    fn chart_omits_the_priority_class_until_it_is_set() {
+        let unset = rendered_config(&render_chart(&[]));
+        assert!(
+            unset.launcher.priority_class.is_empty(),
+            "an empty value must not render, or pods would take a blank class"
+        );
+
+        let set = rendered_config(&render_chart(&[
+            "--set",
+            "config.launcher.priorityClass=aether-app",
+        ]));
+        assert_eq!(set.launcher.priority_class, "aether-app");
     }
 
     #[test]

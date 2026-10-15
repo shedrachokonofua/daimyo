@@ -2,8 +2,8 @@
 //!
 //! These need the dev stack: `task dev:up`, then
 //! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo
-//! cargo test -p daimyo-engine --test canary`. Each test migrates its own
-//! database.
+//! cargo test -p daimyo-engine --test canary`. Each test copies a migrated
+//! database from the template.
 //!
 //! `daimyo-config` already proves the boundary draws of
 //! `resolve_endpoint` with seeded RNGs (weight 0 never selects the canary,
@@ -59,20 +59,15 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
 
-/// Creates an empty database and returns its owner URL.
-async fn fresh_database() -> String {
-    let base = base_url();
-    let name = format!(
-        "daimyo_test_{}",
-        ulid::Ulid::generate().to_string().to_lowercase()
-    );
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
-        .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    url_for(&base, "daimyo", &name)
+/// One test's database, admission wiring and seed data.
+struct Harness {
+    // Owns the test database: dropped (and the database with it) when the
+    // test ends.
+    _db: daimyo_store::TestDatabase,
+    owner_url: String,
+    admission: Admission,
+    org: OrgName,
+    project: ProjectName,
 }
 
 /// A model gateway that answers but never spends.
@@ -103,23 +98,20 @@ impl AuthzSource for BaselineAuthz {
     }
 }
 
-/// One test's database, admission wiring and seed data.
-struct Harness {
-    owner_url: String,
-    admission: Admission,
-    org: OrgName,
-    project: ProjectName,
-}
-
 impl Harness {
-    /// Migrates a fresh database, seeds the org, the agent and both revisions.
+    /// Copies a migrated database, seeds the org, the agent and both revisions.
     async fn new() -> Self {
-        let owner_url = fresh_database().await;
-        Store::migrate(&owner_url).await.expect("migrate");
+        // `TestDatabase` is already migrated (copied from the template); only
+        // connect and seed. The guard drops the database when the test ends.
+        let db = daimyo_store::TestDatabase::create(&base_url())
+            .await
+            .expect("create test database");
+        let owner_url = db.url.clone();
         let db_name = owner_url.rsplit('/').next().unwrap_or("daimyo").to_owned();
         let store = Store::connect(&url_for(&owner_url, "daimyo_api", &db_name), &owner_url)
             .await
             .expect("connect");
+        let db = db.with_pools(&store);
         let org = OrgName::new(ORG).unwrap();
         let project = ProjectName::new(PROJECT).unwrap();
 
@@ -173,6 +165,7 @@ impl Harness {
             workflow: None,
         });
         Self {
+            _db: db,
             owner_url,
             admission: Admission::new(deps),
             org,
