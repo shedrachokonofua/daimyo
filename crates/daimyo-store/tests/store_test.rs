@@ -576,25 +576,25 @@ async fn one_listener_wakes_every_stream_of_the_named_session_only() {
     insert_session(&mut conn, &first).await;
     insert_session(&mut conn, &second).await;
 
-    assert_eq!(daimyo_store::log_wake::listener_count(), 0);
+    assert_eq!(daimyo_store::log_wake::listener_count_for(&store), 0);
     let mut a = daimyo_store::log_wake::LogWake::session(&store, first.as_str());
     let mut b = daimyo_store::log_wake::LogWake::session(&store, first.as_str());
     let mut other = daimyo_store::log_wake::LogWake::session(&store, second.as_str());
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        daimyo_store::log_wake::listener_attached(),
+        daimyo_store::log_wake::listener_attached_for(&store),
     )
     .await
     .expect("the shared listener connects");
 
-    let seen = daimyo_store::log_wake::dispatched();
+    let seen = daimyo_store::log_wake::dispatched_for(&store);
     // pg_notify is delivered at commit, so the append has to commit.
     conn = commit_and_reopen(conn, &owner_url).await;
     append_session_event(&mut conn, &second, "other").await;
     conn = commit_and_reopen(conn, &owner_url).await;
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        daimyo_store::log_wake::dispatched_past(seen),
+        daimyo_store::log_wake::dispatched_past_for(&store, seen),
     )
     .await
     .expect("the other session's notification was delivered");
@@ -620,7 +620,7 @@ async fn one_listener_wakes_every_stream_of_the_named_session_only() {
         .await
         .expect("a second stream on the same replica wakes from the same listener");
     assert_eq!(
-        daimyo_store::log_wake::listener_count(),
+        daimyo_store::log_wake::listener_count_for(&store),
         1,
         "both streams share the one listener"
     );
@@ -630,7 +630,7 @@ async fn one_listener_wakes_every_stream_of_the_named_session_only() {
     drop(other);
     let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if daimyo_store::log_wake::listener_count() == 0 {
+            if daimyo_store::log_wake::listener_count_for(&store) == 0 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

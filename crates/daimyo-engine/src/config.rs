@@ -40,9 +40,9 @@ pub struct EngineConfig {
     pub deadline_max: Duration,
     /// Output caps (§8.5).
     pub caps: Caps,
-    /// How often the claim loop looks for admitted tasks.
+    /// Idle scan backstop when a wake is missed; expiry scans cap it by half the lease TTL.
     pub poll_interval: Duration,
-    /// How often the adoption loop looks for expired leases.
+    /// Maximum adoption recovery delay, also bounded by half the lease TTL.
     pub adoption_interval: Duration,
     /// Concurrent tasks assumed when the org row carries no quota (§17).
     pub quota_default_concurrent_tasks: u32,
@@ -102,7 +102,7 @@ impl Default for EngineConfig {
             deadline_default: Duration::from_secs(60 * 60),
             deadline_max: Duration::from_secs(8 * 60 * 60),
             caps: Caps::default(),
-            poll_interval: Duration::from_millis(250),
+            poll_interval: Duration::from_secs(5),
             adoption_interval: Duration::from_secs(1),
             quota_default_concurrent_tasks: 10,
             sidecar_image: String::new(),

@@ -18,6 +18,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use daimyo_store::approvals::{self, ApprovalState, NewApproval};
 use daimyo_store::event_waits::{self, EventWaitRow};
+use daimyo_store::log_wake::LogWake;
 use daimyo_store::timers::{self, KIND_WORKFLOW_STEP};
 use daimyo_store::workflow_runs::{self, NewWorkflowRun, WorkflowRunRow, WorkflowRunState};
 use daimyo_store::workflow_steps::{self, NewWorkflowStep, WorkflowStepRow, WorkflowStepState};
@@ -47,8 +48,8 @@ const ADVANCE_BATCH: i64 = 8;
 const TIMER_BATCH: i64 = 32;
 /// How long an advance lease is held.
 const LEASE: Duration = Duration::from_secs(30);
-/// How often the loops poll when idle.
-const POLL: Duration = Duration::from_millis(200);
+/// Default idle safety scan when a notification is missed.
+const BACKSTOP: Duration = Duration::from_secs(5);
 
 /// The first wait before a quota-refused `agent` step asks admission again;
 /// each later refusal doubles the wait, up to `QUOTA_RETRY_MAX_SECS` (§8.3).
@@ -69,12 +70,22 @@ pub struct WorkflowDeps {
 /// Advances workflow runs, fires timers and resumes after crashes (§11.3).
 pub struct WorkflowEngine {
     deps: Arc<WorkflowDeps>,
+    backstop: Duration,
 }
 
 impl WorkflowEngine {
     /// An engine over `deps`.
     pub fn new(deps: Arc<WorkflowDeps>) -> Self {
-        Self { deps }
+        Self {
+            deps,
+            backstop: BACKSTOP,
+        }
+    }
+
+    /// Sets the global idle safety scan interval.
+    pub fn with_backstop(mut self, backstop: Duration) -> Self {
+        self.backstop = backstop;
+        self
     }
 
     /// Runs the advance, timer and reconciliation loops until `shutdown`.
@@ -87,11 +98,13 @@ impl WorkflowEngine {
         // when the advance loop panics; a panic inside either loop restarts
         // only that loop.
         let mut loops = JoinSet::new();
+        let backstop = self.backstop;
+        let mut wake = LogWake::work(&self.deps.store, "workflows");
         let timer_deps = self.deps.clone();
         let timer_shutdown = shutdown.clone();
         loops.spawn(async move {
             daimyo_supervise::supervise("workflow timer loop", &timer_shutdown, || {
-                timer_loop(timer_deps.clone(), timer_shutdown.clone())
+                timer_loop(timer_deps.clone(), timer_shutdown.clone(), backstop)
             })
             .await;
         });
@@ -107,9 +120,19 @@ impl WorkflowEngine {
             if shutdown.is_cancelled() {
                 break;
             }
+            wake.drain();
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                _ = advance_round(&self.deps) => {}
+                count = advance_round(&self.deps) => {
+                    if count < ADVANCE_BATCH as usize {
+                        let deadline = next_advance_wait(&self.deps, backstop).await;
+                        tokio::select! {
+                            _ = shutdown.cancelled() => break,
+                            _ = wake.changed() => {},
+                            _ = tokio::time::sleep(deadline) => {},
+                        }
+                    }
+                }
             }
         }
         loops.abort_all();
@@ -261,56 +284,100 @@ async fn complete_wait(
     Ok(true)
 }
 
-async fn advance_round(deps: &WorkflowDeps) {
-    tokio::time::sleep(POLL).await;
+async fn advance_round(deps: &WorkflowDeps) -> usize {
     let Ok(mut tx) = deps.store.engine_tx().await else {
-        return;
+        return 0;
     };
     let expires =
         Utc::now() + chrono::Duration::from_std(LEASE).unwrap_or(chrono::Duration::minutes(1));
     let Ok(rows) =
         workflow_runs::claim_for_advance(&mut tx, &deps.replica_id, expires, ADVANCE_BATCH).await
     else {
-        return;
+        return 0;
     };
     if tx.commit().await.is_err() {
-        return;
+        return 0;
     }
+    let count = rows.len();
     for row in rows {
         if let Err(err) = advance_one(deps, &row.id).await {
             warn!(run = %row.id, error = %err.detail.unwrap_or(err.title), "workflow advance failed");
         }
     }
+    count
 }
 
-async fn timer_loop(deps: Arc<WorkflowDeps>, shutdown: CancellationToken) {
+async fn next_advance_wait(deps: &WorkflowDeps, backstop: Duration) -> Duration {
+    let Ok(mut tx) = deps.store.engine_tx().await else {
+        return backstop;
+    };
+    deadline_wait(
+        workflow_runs::next_advance_expiry(&mut tx)
+            .await
+            .ok()
+            .flatten(),
+        backstop,
+    )
+}
+
+fn deadline_wait(deadline: Option<DateTime<Utc>>, backstop: Duration) -> Duration {
+    deadline.map_or(backstop, |due| {
+        (due - Utc::now())
+            .to_std()
+            .unwrap_or_default()
+            .max(Duration::from_millis(200))
+            .min(backstop)
+    })
+}
+
+async fn timer_loop(deps: Arc<WorkflowDeps>, shutdown: CancellationToken, backstop: Duration) {
+    let mut wake = LogWake::work(&deps.store, "timers");
     loop {
         if shutdown.is_cancelled() {
             break;
         }
+        wake.drain();
+        let count = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            count = timer_round(&deps) => count,
+        };
+        if count.is_some_and(|count| count >= TIMER_BATCH as usize) {
+            continue;
+        }
+        let wait = if count.is_none() {
+            backstop
+        } else {
+            match deps.store.engine_tx().await {
+                Ok(mut tx) => {
+                    deadline_wait(timers::next_due(&mut tx).await.ok().flatten(), backstop)
+                }
+                Err(_) => backstop,
+            }
+        };
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            _ = timer_round(&deps) => {}
+            _ = wake.changed() => {},
+            _ = tokio::time::sleep(wait) => {},
         }
     }
 }
 
-/// Takes [`LockKey::Timers`] for one round and fires due timers under it.
-///
-/// A round whose lock is lost mid-way (its session died) abandons its
-/// uncommitted transaction; the next round competes for the lock again.
-async fn timer_round(deps: &WorkflowDeps) {
-    tokio::time::sleep(POLL).await;
-    let Ok(guard) = deps.store.try_advisory_lock(LockKey::Timers).await else {
-        return;
-    };
-    let Some(guard) = guard else {
-        return;
+/// Fires one batch while holding the timer lock; preserve the lost-lock guard.
+async fn timer_round(deps: &WorkflowDeps) -> Option<usize> {
+    let Ok(Some(guard)) = deps.store.try_advisory_lock(LockKey::Timers).await else {
+        return None;
     };
     tokio::select! {
-        () = guard.lost() => warn!("workflow timer lock lost; abandoning this round"),
-        fired = fire_due_timers(deps) => if let Err(err) = fired {
-            warn!(error = %err.detail.unwrap_or(err.title), "workflow timers failed to fire");
+        () = guard.lost() => {
+            warn!("workflow timer lock lost; abandoning this round");
+            None
+        },
+        fired = fire_due_timers(deps) => match fired {
+            Ok(count) => Some(count),
+            Err(err) => {
+                warn!(error = %err.detail.unwrap_or(err.title), "workflow timers failed to fire");
+                None
+            }
         },
     }
 }
@@ -345,20 +412,14 @@ pub async fn fire_due_timers(deps: &WorkflowDeps) -> Result<usize, Problem> {
     Ok(fired)
 }
 
-/// How often the reconciliation loop scans for steps the hook missed.
+/// Coarse crash-recovery maintenance; normal completions flag their run directly.
 const RECONCILE_EVERY: Duration = Duration::from_secs(10);
 
 async fn reconcile_loop(deps: Arc<WorkflowDeps>, shutdown: CancellationToken) {
     loop {
-        if shutdown.is_cancelled() {
-            break;
-        }
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            _ = tokio::time::sleep(RECONCILE_EVERY) => {}
-        }
-        if shutdown.is_cancelled() {
-            break;
+            _ = tokio::time::sleep(RECONCILE_EVERY) => {},
         }
         if let Err(err) = reconcile_terminal_tasks(&deps).await {
             warn!(error = %err.detail.unwrap_or(err.title), "workflow reconcile failed");

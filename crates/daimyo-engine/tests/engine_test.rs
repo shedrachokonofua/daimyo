@@ -32,6 +32,7 @@ use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{FailureReason, TaskState, TriggerInfo, TriggerKind};
 use object_store::ObjectStoreExt;
 use serde_json::{Value, json};
+use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -925,6 +926,104 @@ fn start_engine(
     let token = shutdown.clone();
     let handle = tokio::spawn(async move { Engine::new(deps).run(token).await });
     (handle, shutdown)
+}
+
+#[tokio::test]
+async fn task_claim_wakes_with_a_sixty_second_backstop() {
+    task_claim_after_idle(false).await;
+}
+
+#[tokio::test]
+async fn task_claim_backstop_recovers_a_missing_notification() {
+    task_claim_after_idle(true).await;
+}
+
+async fn task_claim_after_idle(miss_notification: bool) {
+    let harness = Harness::new(None).await;
+    let mut deps = harness.deps(Duration::from_secs(120));
+    let cfg = &mut Arc::get_mut(&mut deps).expect("unique deps").cfg;
+    cfg.poll_interval = if miss_notification {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(60)
+    };
+    cfg.adoption_interval = Duration::from_secs(60);
+    let admission = Admission::new(deps.clone());
+    let _listener = daimyo_store::log_wake::LogWake::work(&deps.store, "tasks");
+    daimyo_store::log_wake::listener_attached_for(&deps.store).await;
+    let (engine, shutdown) = start_engine(deps);
+    // Let the subscribed engine finish its empty initial scan.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut owner = PgConnection::connect(&harness._db.url)
+        .await
+        .expect("owner");
+    if miss_notification {
+        sqlx::query("ALTER TABLE tasks DISABLE TRIGGER tasks_work_insert")
+            .execute(&mut owner)
+            .await
+            .expect("disable work notify");
+    }
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"sleepMs": 5_000})),
+        )
+        .await
+        .expect("admitted");
+    if miss_notification {
+        sqlx::query("ALTER TABLE tasks ENABLE TRIGGER tasks_work_insert")
+            .execute(&mut owner)
+            .await
+            .expect("enable work notify");
+    }
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        harness.wait_for_state(&created.id, TaskState::Running),
+    )
+    .await
+    .expect("idle task engine claims promptly");
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn task_adoption_bounds_expiry_with_a_sixty_second_backstop() {
+    let harness = Harness::new(None).await;
+    let mut deps = harness.deps(LEASE_TTL);
+    let cfg = &mut Arc::get_mut(&mut deps).expect("unique deps").cfg;
+    cfg.poll_interval = Duration::from_secs(60);
+    cfg.adoption_interval = Duration::from_secs(60);
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"sleepMs": 5_000})),
+        )
+        .await
+        .expect("admitted");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let rows = tasks::claim_admitted(
+        &mut tx,
+        "dead-replica",
+        chrono::Utc::now() + chrono::Duration::from_std(LEASE_TTL).unwrap(),
+        1,
+    )
+    .await
+    .expect("dead replica claims");
+    assert_eq!(rows.len(), 1);
+    tx.commit().await.expect("commit claim");
+    let (engine, shutdown) = start_engine(deps);
+    tokio::time::timeout(
+        LEASE_TTL + Duration::from_secs(2),
+        harness.wait_for_state(&created.id, TaskState::Running),
+    )
+    .await
+    .expect("expiry adoption does not wait sixty seconds");
+    assert_ne!(
+        harness.row(&created.id).await.lease_owner.as_deref(),
+        Some("dead-replica")
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
 }
 
 /// A problem's status and extra member.

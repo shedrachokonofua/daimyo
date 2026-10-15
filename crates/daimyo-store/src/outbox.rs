@@ -195,3 +195,9 @@ pub async fn make_due_all(conn: &mut PgConnection) -> Result<()> {
     .await?;
     Ok(())
 }
+
+/// Earliest publish retry or unattempted row, excluding published/dead rows.
+pub async fn next_due(conn: &mut PgConnection) -> Result<Option<DateTime<Utc>>> {
+    Ok(sqlx::query_scalar("SELECT min(COALESCE(next_attempt_at, created_at)) FROM outbox WHERE published_at IS NULL AND dead_at IS NULL")
+        .fetch_one(conn).await?)
+}

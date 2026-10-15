@@ -124,7 +124,9 @@ Campaign 1 defects, status now: D1 snapshot binary, D2 restore binary, D3 unsupe
 
 ## Post-terminal archive isolation (2026-10-13)
 
-The session supervisor discovers queued messages by polling, not by a notification.
+At the time of this regression, the session supervisor discovered queued messages
+by polling. It now wakes on transactional work notifications, with a configurable
+backstop re-read; the archive-isolation requirement remains unchanged.
 A terminal task state is committed before terminal settlement finishes. Previously,
 settlement awaited four S3 archive PUTs on the turn-driving path. A blocked PUT
 therefore left the next message pending while the concurrent lease heartbeat kept

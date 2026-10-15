@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::jetstream::context::PublishErrorKind;
+use daimyo_store::log_wake::LogWake;
 use daimyo_store::outbox::{self, OutboxRow};
 use daimyo_store::{LockKey, Store};
 use daimyo_types::events::{CloudEvent, is_valid_subject};
@@ -20,8 +21,10 @@ use crate::nats::{NatsRouter, ensure_streams};
 
 /// Rows published in one pass.
 const BATCH: i64 = 100;
-/// How long to wait when the outbox is empty or the lock is held elsewhere.
-const IDLE: Duration = Duration::from_millis(200);
+/// Default safety scan when the outbox is empty or another replica holds the lock.
+const BACKSTOP: Duration = Duration::from_secs(5);
+/// First retry after a transient store or lock error.
+const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 /// Upper bound on the backoff after a store failure.
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// Delay before a row's first retry; it doubles with every failed attempt.
@@ -50,6 +53,7 @@ pub struct OutboxPublisher {
     store: Store,
     nats: NatsRouter,
     observer: Option<Arc<dyn PublishObserver>>,
+    backstop: Duration,
 }
 
 impl OutboxPublisher {
@@ -59,12 +63,19 @@ impl OutboxPublisher {
             store,
             nats,
             observer: None,
+            backstop: BACKSTOP,
         }
     }
 
     /// Reports every published and dead-lettered row to `observer`.
     pub fn with_observer(mut self, observer: Arc<dyn PublishObserver>) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    /// Sets the global idle safety scan interval.
+    pub fn with_backstop(mut self, backstop: Duration) -> Self {
+        self.backstop = backstop;
         self
     }
 
@@ -80,7 +91,8 @@ impl OutboxPublisher {
     /// or dead-lettered when no retry can fix it, and never holds up the
     /// others (see [`publish_batch`]).
     pub async fn run(self, shutdown: CancellationToken) {
-        let mut backoff = IDLE;
+        let mut backoff = INITIAL_BACKOFF;
+        let mut wake = LogWake::work(&self.store, "outbox");
         loop {
             if shutdown.is_cancelled() {
                 return;
@@ -88,9 +100,8 @@ impl OutboxPublisher {
             let guard = match self.store.try_advisory_lock(LockKey::Outbox).await {
                 Ok(Some(guard)) => guard,
                 Ok(None) => {
-                    // A standby polls this every few hundred ms: DEBUG only.
                     debug!("outbox lock held elsewhere; waiting");
-                    sleep_or_shutdown(&shutdown, IDLE).await;
+                    sleep_or_shutdown(&shutdown, self.backstop).await;
                     continue;
                 }
                 Err(err) => {
@@ -101,10 +112,10 @@ impl OutboxPublisher {
                 }
             };
             info!("outbox publisher holds the lock");
-            backoff = IDLE;
+            backoff = INITIAL_BACKOFF;
             let lost = tokio::select! {
                 () = guard.lost() => true,
-                () = self.publish_until(&shutdown) => false,
+                () = self.publish_until(&shutdown, &mut wake) => false,
             };
             if lost {
                 warn!("outbox publisher lost its lock; stopping and re-acquiring");
@@ -118,12 +129,30 @@ impl OutboxPublisher {
     }
 
     /// Publishes batches until `shutdown` is cancelled; the caller holds the lock.
-    async fn publish_until(&self, shutdown: &CancellationToken) {
-        let mut backoff = IDLE;
+    async fn publish_until(&self, shutdown: &CancellationToken, wake: &mut LogWake) {
+        let mut backoff = INITIAL_BACKOFF;
         while !shutdown.is_cancelled() {
+            wake.drain();
             match publish_batch(&self.store, &self.nats, self.observer.as_deref()).await {
-                Ok(0) => sleep_or_shutdown(shutdown, IDLE).await,
-                Ok(_) => backoff = IDLE,
+                Ok(count) => {
+                    backoff = INITIAL_BACKOFF;
+                    if count >= BATCH as usize {
+                        continue;
+                    }
+                    let wait = match self.store.engine_tx().await {
+                        Ok(mut tx) => outbox::next_due(&mut tx).await.ok().flatten().map_or(
+                            self.backstop,
+                            |due| {
+                                (due - chrono::Utc::now())
+                                    .to_std()
+                                    .unwrap_or_default()
+                                    .min(self.backstop)
+                            },
+                        ),
+                        Err(_) => self.backstop,
+                    };
+                    wait_for_work(shutdown, wake, wait).await;
+                }
                 Err(err) => {
                     warn!(error = %err, "outbox batch failed; backing off");
                     sleep_or_shutdown(shutdown, backoff).await;
@@ -320,6 +349,14 @@ async fn sleep_or_shutdown(shutdown: &CancellationToken, duration: Duration) {
     }
 }
 
+async fn wait_for_work(shutdown: &CancellationToken, wake: &mut LogWake, duration: Duration) {
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        _ = wake.changed() => {}
+        () = sleep(duration) => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +369,19 @@ mod tests {
         assert_eq!(retry_delay(9), Duration::from_secs(256));
         assert_eq!(retry_delay(10), RETRY_CAP);
         assert_eq!(retry_delay(i32::MAX), RETRY_CAP);
+    }
+
+    #[test]
+    fn transient_store_backoff_is_independent_of_idle_backstop() {
+        assert_eq!(INITIAL_BACKOFF, Duration::from_millis(200));
+        assert_eq!(
+            (INITIAL_BACKOFF * 2).min(MAX_BACKOFF),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            (INITIAL_BACKOFF * 32).min(MAX_BACKOFF),
+            Duration::from_secs(5)
+        );
+        assert_eq!(BACKSTOP, Duration::from_secs(5));
     }
 }

@@ -28,7 +28,8 @@ pub use engine::{
 pub use error::TriggerError;
 pub use launcher::{CreateTaskRequest, TaskLauncher, TaskRef, TaskSnapshot};
 pub use schedule::{
-    Fire, ScheduleDeps, ScheduleMetrics, Skip, fire_due, run as run_schedules, schedule_principal,
+    Fire, ScheduleDeps, ScheduleMetrics, Skip, fire_due, run as run_schedules,
+    run_with_backstop as run_schedules_with_backstop, schedule_principal,
 };
 pub use script::{ScriptCall, ScriptCallOutcome, ScriptCallSite, poll_call, report_call};
 pub use triggers::TriggerConsumer;

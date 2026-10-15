@@ -745,3 +745,100 @@ async fn crashed_hook_still_advances_through_reconciliation() {
         daimyo_store::workflow_runs::WorkflowRunState::Succeeded
     );
 }
+
+async fn trigger_inventory_wake_case(missing_wake: bool) {
+    let world = World::new(&[("siege/revise", json!({"ok": true}))]).await;
+    let subject = format!("daimyo.{}.ext.inventory", world.org);
+    world
+        .mirror_agent(
+            "siege",
+            "siege",
+            json!([{
+                "subject": subject,
+                "operation": "revise",
+            }]),
+        )
+        .await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let _cancel_on_drop = shutdown.clone().drop_guard();
+    let _probe = daimyo_store::log_wake::LogWake::work(&world.store, "triggers");
+    let backstop = if missing_wake {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(60)
+    };
+    let handle = tokio::spawn(
+        world
+            .consumer()
+            .with_backstop(backstop)
+            .run(shutdown.clone()),
+    );
+    daimyo_store::log_wake::listener_attached_for(&world.store).await;
+    // The first inventory scan happens after the unchanged 500ms broker cadence.
+    // No org exists yet, so the next discovery needs a work hint or backstop.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let event = CloudEvent::new(
+        format!("/orgs/{}/webhooks/inventory", world.org),
+        subject.clone(),
+        "daimyo.ext.v1",
+        1,
+        json!({"new_org": true}),
+    );
+    world.publish(&event, &subject).await;
+    assert_eq!(
+        world.launcher.starts(),
+        0,
+        "an undiscovered org has no pull consumer"
+    );
+    let mut tx = world.store.engine_tx().await.unwrap();
+    if missing_wake {
+        sqlx::query("ALTER TABLE orgs DISABLE TRIGGER USER")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    daimyo_store::orgs::upsert(&mut tx, world.org.as_str(), &json!({}), 1)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while world.launcher.starts() < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the running consumer must discover the org and consume its queued external event");
+    if !missing_wake {
+        // External NATS writes emit no PostgreSQL notification. An already
+        // discovered org must still be consumed without waiting the 60s backstop.
+        // Let the first one-second pull expire so this needs a later round.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let next = CloudEvent::new(
+            format!("/orgs/{}/webhooks/inventory", world.org),
+            subject.clone(),
+            "daimyo.ext.v1",
+            2,
+            json!({"existing_org": true}),
+        );
+        world.publish(&next, &subject).await;
+        timeout(Duration::from_secs(5), async {
+            while world.launcher.starts() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("cached org broker pulls must retain their existing cadence");
+    }
+    shutdown.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn trigger_inventory_wakes_with_sixty_second_backstop() {
+    trigger_inventory_wake_case(false).await;
+}
+
+#[tokio::test]
+async fn trigger_inventory_backstop_covers_missing_notification() {
+    trigger_inventory_wake_case(true).await;
+}

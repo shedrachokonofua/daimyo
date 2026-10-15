@@ -1,19 +1,19 @@
-//! One `LISTEN` per process, fanned out to every open event stream (§11a.6, §14.1).
+//! One `LISTEN` per logical database per process, shared by streams and work loops.
 //!
 //! Stored events (a session's log, a task's events) commit in PostgreSQL and
 //! become visible to other replicas only then. Each append `NOTIFY`s on the
 //! shared [`LOG_CHANNEL`] in that same transaction, so a listener sees the row
 //! the moment it commits — no outbox hop, no per-stream database connection.
 //!
-//! The payload is `<kind>:<id>` (`s:` a session, `t:` a task). `NOTIFY` carries
-//! at most 8000 bytes and a session or task id is far smaller, so one channel
+//! The payload is `<kind>:<id>` (`s:` a session, `t:` a task, `w:` a work
+//! topic). `NOTIFY` carries at most 8000 bytes, so one channel
 //! names every resource. A replica opens one listener and hands each
 //! notification to the streams waiting on that id; a notification that names
 //! nobody waiting is dropped. Notifications sent while the listener is
 //! reconnecting are lost, so every stream also keeps a slow backstop poll.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use tokio::sync::broadcast;
 
@@ -65,11 +65,12 @@ async fn notify(conn: &mut sqlx::PgConnection, payload: &str) -> crate::error::R
 /// log, which is the source of truth.
 const FANOUT_CAPACITY: usize = 64;
 
-/// The process-wide fan-out: one PostgreSQL `LISTEN` connection, shared by
-/// every stream on this replica.
+/// The database-wide fan-out: one PostgreSQL `LISTEN` connection, shared by
+/// every stream and worker using that database on this replica.
 struct Hub {
     sessions: HashMap<String, broadcast::Sender<String>>,
     tasks: HashMap<String, broadcast::Sender<String>>,
+    work: HashMap<String, broadcast::Sender<String>>,
     /// `LISTEN` connections this process currently holds. One while any
     /// stream is open; a listener that lost its connection is replaced by
     /// the next subscriber, never stacked on top of a live one.
@@ -82,7 +83,7 @@ struct Hub {
     /// had before when that listener stops, so a subscriber can tell a
     /// notification it sends now will be received by a listener that is up.
     attached: tokio::sync::watch::Sender<u64>,
-    /// How many notifications the listener has handed to the fan-out.
+    is_attached: bool,
     dispatched: tokio::sync::watch::Sender<u64>,
 }
 
@@ -91,81 +92,108 @@ impl Hub {
         Self {
             sessions: HashMap::new(),
             tasks: HashMap::new(),
+            work: HashMap::new(),
             listeners: 0,
             listener: None,
             attached: tokio::sync::watch::channel(0).0,
+            is_attached: false,
             dispatched: tokio::sync::watch::channel(0).0,
         }
     }
 
     fn subscribed(&self) -> bool {
-        !self.sessions.is_empty() || !self.tasks.is_empty()
+        !self.sessions.is_empty() || !self.tasks.is_empty() || !self.work.is_empty()
     }
-}
 
-fn hub() -> &'static Mutex<Hub> {
-    static HUB: OnceLock<Mutex<Hub>> = OnceLock::new();
-    HUB.get_or_init(|| Mutex::new(Hub::new()))
-}
-
-/// How many `LISTEN` connections this process currently holds for [`LOG_CHANNEL`].
-///
-/// Every open stream on one replica shares the one listener, so this is 1
-/// however many streams subscribe, and 0 when none do.
-pub fn listener_count() -> usize {
-    hub().lock().expect("log-wake hub").listeners
-}
-
-/// How many streams are subscribed to `id`'s notifications right now.
-///
-/// A replica's streams of one resource share one entry, so two open streams
-/// of one session count as two here and still as one in [`listener_count`].
-pub fn subscribers(id: &str) -> usize {
-    let hub = hub().lock().expect("log-wake hub");
-    hub.sessions
-        .get(id)
-        .or_else(|| hub.tasks.get(id))
-        .map(|tx| tx.receiver_count())
-        .unwrap_or(0)
-}
-
-/// Resolves once a listener is attached that was not attached at the call.
-///
-/// A notification sent after this returns is delivered to every subscriber
-/// that was already subscribed when the listener attached. Tests use it to
-/// append only once the wake path can see the commit.
-pub async fn listener_attached() {
-    let attached = hub().lock().expect("log-wake hub").attached.clone();
-    let mut rx = attached.subscribe();
-    // The counter moves only when a listener finishes connecting, so a
-    // listener already up resolves at once and one still connecting is waited
-    // out. Returning on the spawn instead would let a commit land before the
-    // connection was listening, and that notification is lost. A listener
-    // that has since stopped moved the counter back, so a caller that arrives
-    // in between waits for the next one.
-    let now = *rx.borrow();
-    if now > 0 && !now.is_multiple_of(2) {
-        return;
-    }
-    while *rx.borrow() == now || (*rx.borrow()).is_multiple_of(2) {
-        if rx.changed().await.is_err() {
-            return;
+    fn detach(&mut self) {
+        if self.is_attached {
+            self.is_attached = false;
+            self.attached.send_modify(|n| *n += 1);
         }
     }
 }
 
-/// How many notifications the listener has handed to the fan-out.
-///
-/// A test appends, waits for this to move, and only then checks that a stream
-/// of a different resource did not wake.
-pub fn dispatched() -> u64 {
-    *hub().lock().expect("log-wake hub").dispatched.borrow()
+type SharedHub = Arc<Mutex<Hub>>;
+
+fn hubs() -> &'static Mutex<HashMap<String, SharedHub>> {
+    static HUBS: LazyLock<Mutex<HashMap<String, SharedHub>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &HUBS
 }
 
-/// Resolves once [`dispatched`] has moved past `seen`.
-pub async fn dispatched_past(seen: u64) {
-    let dispatched = hub().lock().expect("log-wake hub").dispatched.clone();
-    let mut rx = dispatched.subscribe();
+fn hub_for(store: &Store) -> Option<SharedHub> {
+    hubs()
+        .lock()
+        .expect("log-wake hubs")
+        .get(&store.wake_database_key())
+        .cloned()
+}
+
+/// How many `LISTEN` connections this process currently holds for [`LOG_CHANNEL`].
+///
+/// Each logical database has one shared listener; a normal replica uses one
+/// database. Counts aggregate across databases used by integration fixtures.
+pub fn listener_count() -> usize {
+    hubs()
+        .lock()
+        .expect("log-wake hubs")
+        .values()
+        .map(|hub| hub.lock().expect("log-wake hub").listeners)
+        .sum()
+}
+
+/// How many listeners are held for this store's logical database.
+pub fn listener_count_for(store: &Store) -> usize {
+    hub_for(store)
+        .map(|hub| hub.lock().expect("log-wake hub").listeners)
+        .unwrap_or(0)
+}
+
+/// How many event streams subscribe to `id` in this store's database.
+pub fn subscribers_for(store: &Store, id: &str) -> usize {
+    hub_for(store)
+        .map(|hub| {
+            let hub = hub.lock().expect("log-wake hub");
+            hub.sessions
+                .get(id)
+                .or_else(|| hub.tasks.get(id))
+                .map(|tx| tx.receiver_count())
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+/// Waits until this store's shared database listener is attached.
+/// Subscribe before calling; unrelated databases do not affect readiness.
+pub async fn listener_attached_for(store: &Store) {
+    let attached = hubs()
+        .lock()
+        .expect("log-wake hubs")
+        .get(&store.wake_database_key())
+        .map(|hub| hub.lock().expect("log-wake hub").attached.subscribe());
+    if let Some(mut rx) = attached {
+        while (*rx.borrow()).is_multiple_of(2) {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// How many notifications this store's listener has handed to its fan-out.
+pub fn dispatched_for(store: &Store) -> u64 {
+    hub_for(store)
+        .map(|hub| *hub.lock().expect("log-wake hub").dispatched.borrow())
+        .unwrap_or(0)
+}
+
+/// Resolves once this store's dispatch count has moved past `seen`.
+/// Keep a subscription alive across taking the count and waiting on it.
+pub async fn dispatched_past_for(store: &Store, seen: u64) {
+    let Some(hub) = hub_for(store) else {
+        return;
+    };
+    let mut rx = hub.lock().expect("log-wake hub").dispatched.subscribe();
     while *rx.borrow() <= seen {
         if rx.changed().await.is_err() {
             return;
@@ -182,12 +210,15 @@ pub async fn dispatched_past(seen: u64) {
 pub struct LogWake {
     id: String,
     kind: Kind,
-    rx: broadcast::Receiver<String>,
+    rx: Option<broadcast::Receiver<String>>,
+    hub: SharedHub,
+    database: String,
 }
 
 enum Kind {
     Session,
     Task,
+    Work,
 }
 
 impl LogWake {
@@ -202,13 +233,26 @@ impl LogWake {
         Self::open(store, Kind::Task, task)
     }
 
+    /// Subscribes to transactional work hints on `topic` using the same
+    /// process-wide listener as event streams. Subscribe before the initial
+    /// work query, then use [`Self::changed`] and a slow recovery poll.
+    pub fn work(store: &Store, topic: &str) -> Self {
+        Self::open(store, Kind::Work, topic)
+    }
+
     fn open(store: &Store, kind: Kind, id: &str) -> Self {
-        let mut start = false;
+        let database = store.wake_database_key();
+        let mut registry = hubs().lock().expect("log-wake hubs");
+        let shared = registry
+            .entry(database.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(Hub::new())))
+            .clone();
         let rx = {
-            let mut hub = hub().lock().expect("log-wake hub");
+            let mut hub = shared.lock().expect("log-wake hub");
             let map = match kind {
                 Kind::Session => &mut hub.sessions,
                 Kind::Task => &mut hub.tasks,
+                Kind::Work => &mut hub.work,
             };
             let tx = map.entry(id.to_owned()).or_insert_with(|| {
                 let (tx, _) = broadcast::channel(FANOUT_CAPACITY);
@@ -220,19 +264,18 @@ impl LogWake {
             // to a hub that nobody has subscribed to yet.
             if hub.listeners == 0 {
                 hub.listeners = 1;
-                start = true;
+                let task = tokio::spawn(run(store.share(), shared.clone()));
+                hub.listener = Some(task);
             }
             rx
         };
-        if start {
-            let store = store.share();
-            let task = tokio::spawn(run(store));
-            hub().lock().expect("log-wake hub").listener = Some(task);
-        }
+        drop(registry);
         Self {
             id: id.to_owned(),
             kind,
-            rx,
+            rx: Some(rx),
+            hub: shared,
+            database,
         }
     }
 
@@ -244,7 +287,13 @@ impl LogWake {
     /// notification, decides what is new.
     pub async fn changed(&mut self) {
         loop {
-            match self.rx.recv().await {
+            match self
+                .rx
+                .as_mut()
+                .expect("live log-wake receiver")
+                .recv()
+                .await
+            {
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => return,
                 Err(broadcast::error::RecvError::Closed) => {
                     std::future::pending::<()>().await;
@@ -253,27 +302,41 @@ impl LogWake {
         }
     }
 
-    /// Drops notifications already queued.
+    /// Drops queued notifications, returning whether any hint was consumed.
     ///
     /// A stream calls this after a re-read that found nothing new. The
     /// notification is a hint that the log grew, and once the log has been
     /// read the hint is spent; leaving it queued would make [`changed`] ready
     /// at once and starve whatever else the stream waits on.
-    pub fn drain(&mut self) {
-        while self.rx.try_recv().is_ok() {}
+    pub fn drain(&mut self) -> bool {
+        let mut drained = false;
+        let rx = self.rx.as_mut().expect("live log-wake receiver");
+        loop {
+            match rx.try_recv() {
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => drained = true,
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => {
+                    return drained;
+                }
+            }
+        }
     }
 }
 
 impl Drop for LogWake {
     fn drop(&mut self) {
-        let mut hub = hub().lock().expect("log-wake hub");
+        let mut registry = hubs().lock().expect("log-wake hubs");
+        let mut hub = self.hub.lock().expect("log-wake hub");
+        drop(self.rx.take());
         let map = match self.kind {
             Kind::Session => &mut hub.sessions,
             Kind::Task => &mut hub.tasks,
+            Kind::Work => &mut hub.work,
         };
-        // `receiver_count` includes `self.rx` until this drop finishes, so 1
-        // means no other stream is waiting on this id.
-        if map.get(&self.id).is_some_and(|tx| tx.receiver_count() <= 1) {
+        // Remove our receiver while serialized with every other drop, so the
+        // final concurrent drop sees zero receivers rather than stale counts.
+        if map.get(&self.id).is_some_and(|tx| tx.receiver_count() == 0) {
             map.remove(&self.id);
         }
         // The listener task blocks on a socket that only wakes for a
@@ -284,18 +347,19 @@ impl Drop for LogWake {
         // its own accounting.
         if !hub.subscribed() && hub.listeners > 0 {
             hub.listeners = 0;
-            hub.attached.send_modify(|n| *n += 1);
+            hub.detach();
             if let Some(task) = hub.listener.take() {
                 task.abort();
             }
+            registry.remove(&self.database);
         }
     }
 }
 
 /// Listens on [`LOG_CHANNEL`] and fans notifications out until the connection
 /// dies or the last subscriber aborts it.
-async fn run(store: Store) {
-    if let Err(err) = drive(&store).await {
+async fn run(store: Store, hub: SharedHub) {
+    if let Err(err) = drive(&store, &hub).await {
         tracing::warn!(
             error = %err,
             "session/task log listener stopped; the next stream opens another"
@@ -305,16 +369,20 @@ async fn run(store: Store) {
     // the count still at 1 and did not start its own. Start one for it now,
     // decided before the spawn so no mutex guard crosses an await. An abort
     // skips this: the last subscriber already did the accounting.
-    if took_over() {
+    if took_over(&hub) {
         // Spawned from a function that does not await, so `run`'s future is
         // not asked to be Send from inside itself.
-        replace(store);
+        replace(store, hub);
     }
 }
 
-fn replace(store: Store) {
-    let task = tokio::spawn(run(store));
-    hub().lock().expect("log-wake hub").listener = Some(task);
+fn replace(store: Store, hub: SharedHub) {
+    let mut state = hub.lock().expect("log-wake hub");
+    if state.listeners == 0 || !state.subscribed() {
+        return;
+    }
+    let task = tokio::spawn(run(store, hub.clone()));
+    state.listener = Some(task);
 }
 
 /// Counts this listener as gone and, when streams are still subscribed,
@@ -324,8 +392,8 @@ fn replace(store: Store) {
 /// the count to 0, and a subscriber that arrived since started its own
 /// listener, so a late call would double-count. The count being 0 means
 /// someone else owns the accounting now.
-fn took_over() -> bool {
-    let mut hub = hub().lock().expect("log-wake hub");
+fn took_over(hub: &SharedHub) -> bool {
+    let mut hub = hub.lock().expect("log-wake hub");
     if hub.listeners == 0 {
         return false;
     }
@@ -337,7 +405,7 @@ fn took_over() -> bool {
     // The counter goes back by one, so an odd value means a listener is up
     // and an even value means the last one stopped. A caller waiting for a
     // listener sees the stop and keeps waiting for the next one.
-    hub.attached.send_modify(|n| *n += 1);
+    hub.detach();
     let restart = hub.subscribed();
     if restart {
         hub.listeners += 1;
@@ -345,13 +413,13 @@ fn took_over() -> bool {
     restart
 }
 
-async fn drive(store: &Store) -> crate::error::Result<()> {
+async fn drive(store: &Store, hub: &SharedHub) -> crate::error::Result<()> {
     let mut listener = store.listen(LOG_CHANNEL).await?;
-    hub()
-        .lock()
-        .expect("log-wake hub")
-        .attached
-        .send_modify(|n| *n += 1);
+    {
+        let mut hub = hub.lock().expect("log-wake hub");
+        hub.is_attached = true;
+        hub.attached.send_modify(|n| *n += 1);
+    }
     // `recv` hides a dropped connection: it reconnects and waits forever, so a
     // listener whose database went away would keep the count at 1 and no stream
     // could ever start another. `try_recv` reports the loss instead, and a few
@@ -362,7 +430,7 @@ async fn drive(store: &Store) -> crate::error::Result<()> {
         match notification {
             Ok(Ok(Some(notification))) => {
                 lost = 0;
-                dispatch(notification.payload());
+                dispatch(hub, notification.payload());
             }
             Ok(Ok(None)) => {
                 lost += 1;
@@ -377,7 +445,7 @@ async fn drive(store: &Store) -> crate::error::Result<()> {
             Ok(Err(err)) => return Err(err.into()),
             Err(_) => {}
         }
-        if idle() {
+        if idle(hub) {
             return Ok(());
         }
     }
@@ -393,25 +461,22 @@ const LISTENER_LINGER: std::time::Duration = std::time::Duration::from_secs(2);
 const LISTENER_LOST_LIMIT: u32 = 3;
 
 /// Whether no stream is subscribed.
-fn idle() -> bool {
-    let hub = hub().lock().expect("log-wake hub");
-    hub.sessions.is_empty() && hub.tasks.is_empty()
+fn idle(hub: &SharedHub) -> bool {
+    let hub = hub.lock().expect("log-wake hub");
+    !hub.subscribed()
 }
 
 /// Hands `payload` to the streams waiting on the resource it names.
-fn dispatch(payload: &str) {
-    hub()
-        .lock()
-        .expect("log-wake hub")
-        .dispatched
-        .send_modify(|n| *n += 1);
+fn dispatch(hub: &SharedHub, payload: &str) {
     let Some((prefix, id)) = payload.split_once(':') else {
         return;
     };
-    let hub = hub().lock().expect("log-wake hub");
+    let hub = hub.lock().expect("log-wake hub");
+    hub.dispatched.send_modify(|n| *n += 1);
     let map = match prefix {
         "s" => &hub.sessions,
         "t" => &hub.tasks,
+        "w" => &hub.work,
         _ => return,
     };
     if let Some(tx) = map.get(id) {
@@ -419,5 +484,74 @@ fn dispatch(payload: &str) {
         // id not being in the map: a stream that ended between the lookup and
         // the send. Nothing is owed to it.
         let _ = tx.send(payload.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_initial_attach_does_not_signal_readiness() {
+        let shared = Arc::new(Mutex::new(Hub::new()));
+        {
+            let mut hub = shared.lock().unwrap();
+            hub.listeners = 1;
+            hub.work
+                .insert("tasks".to_owned(), broadcast::channel(FANOUT_CAPACITY).0);
+        }
+        assert!(took_over(&shared));
+        assert_eq!(*shared.lock().unwrap().attached.borrow(), 0);
+        {
+            let mut hub = shared.lock().unwrap();
+            hub.is_attached = true;
+            hub.attached.send_modify(|n| *n += 1);
+        }
+        assert!(took_over(&shared));
+        assert_eq!(*shared.lock().unwrap().attached.borrow(), 2);
+        assert!(!shared.lock().unwrap().is_attached);
+    }
+
+    #[test]
+    fn concurrent_final_receivers_remove_the_hub() {
+        let database = "concurrent-drop-regression".to_owned();
+        let shared = Arc::new(Mutex::new(Hub::new()));
+        let (tx, rx) = broadcast::channel(FANOUT_CAPACITY);
+        let second_rx = tx.subscribe();
+        {
+            let mut hub = shared.lock().unwrap();
+            hub.listeners = 1;
+            hub.work.insert("tasks".to_owned(), tx);
+        }
+        hubs()
+            .lock()
+            .unwrap()
+            .insert(database.clone(), shared.clone());
+        let start = Arc::new(std::sync::Barrier::new(3));
+        let threads: Vec<_> = [rx, second_rx]
+            .into_iter()
+            .map(|rx| {
+                let wake = LogWake {
+                    id: "tasks".to_owned(),
+                    kind: Kind::Work,
+                    rx: Some(rx),
+                    hub: shared.clone(),
+                    database: database.clone(),
+                };
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    drop(wake);
+                })
+            })
+            .collect();
+        start.wait();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(!hubs().lock().unwrap().contains_key(&database));
+        let hub = shared.lock().unwrap();
+        assert!(!hub.subscribed());
+        assert_eq!(hub.listeners, 0);
     }
 }

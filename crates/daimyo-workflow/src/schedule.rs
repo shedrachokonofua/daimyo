@@ -11,8 +11,9 @@ use crate::engine::WorkflowDeps;
 use crate::launcher::{CreateTaskRequest, TaskLauncher};
 use crate::view::StartWorkflow;
 use chrono::{DateTime, Utc};
-use daimyo_cron::{Schedule as Cron, jitter_delay, parse_slot_key, slot_key};
+use daimyo_cron::{Due, Schedule as Cron, jitter_delay, parse_slot_key, slot_key};
 use daimyo_expr::{Expr, Scope};
+use daimyo_store::log_wake::LogWake;
 use daimyo_store::schedules::{self, KIND_WORKFLOW, ScheduleRow};
 use daimyo_store::{LockKey, Store};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName};
@@ -20,16 +21,15 @@ use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 /// How many due schedules one round fires.
 const BATCH: i64 = 32;
-/// How often the loop looks for due schedules.
-const POLL: Duration = Duration::from_secs(1);
-/// How long the loop waits before competing for the lock again.
-const RETRY: Duration = Duration::from_secs(5);
+/// Default idle safety scan interval.
+const BACKSTOP: Duration = Duration::from_secs(5);
 /// Why one schedule's fire produced no run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Skip {
@@ -103,41 +103,93 @@ pub trait ScheduleMetrics: Send + Sync {
 /// The lock is held only for one round, then released, so a replica that
 /// loses its session stops within a round and another takes over.
 pub async fn run(deps: Arc<ScheduleDeps>, shutdown: CancellationToken) {
+    run_with_backstop(deps, shutdown, BACKSTOP).await;
+}
+
+/// Runs with the global idle safety scan interval.
+pub async fn run_with_backstop(
+    deps: Arc<ScheduleDeps>,
+    shutdown: CancellationToken,
+    backstop: Duration,
+) {
+    let mut wake = LogWake::work(&deps.store, "schedules");
+    let mut pending = BTreeMap::new();
+    let mut refresh_at = tokio::time::Instant::now() + backstop;
     loop {
         if shutdown.is_cancelled() {
             return;
         }
+        if wake.drain() {
+            pending.clear();
+        }
+        if tokio::time::Instant::now() >= refresh_at {
+            pending.clear();
+            refresh_at = tokio::time::Instant::now() + backstop;
+        }
+        let now = Utc::now();
+        pending.retain(|_, deadline| *deadline > now);
         let guard = match deps.store.try_advisory_lock(LockKey::Schedules).await {
             Ok(Some(guard)) => guard,
             Ok(None) => {
-                sleep_or_shutdown(&shutdown, RETRY).await;
+                wait_for_work(&shutdown, &mut wake, backstop).await;
+                pending.clear();
                 continue;
             }
             Err(err) => {
                 warn!(error = %err, "schedule lock failed");
-                sleep_or_shutdown(&shutdown, RETRY).await;
+                wait_for_work(&shutdown, &mut wake, backstop).await;
+                pending.clear();
                 continue;
             }
         };
-        tokio::select! {
+        let claimed = tokio::select! {
             () = guard.lost() => {
                 warn!("schedule lock lost; abandoning this round");
+                pending.clear();
                 continue;
             }
             () = shutdown.cancelled() => {
                 let _ = guard.release().await;
                 return;
             }
-            fired = fire_due(&deps, Utc::now()) => {
-                if let Err(err) = fired {
-                    warn!(error = %err, "schedule round failed");
+            result = fire_due_round(&deps, Utc::now(), &mut pending, backstop) => {
+                match result {
+                    Ok((_, claimed)) => claimed,
+                    Err(err) => {
+                        warn!(error = %err, "schedule round failed");
+                        0
+                    }
                 }
             }
-        }
+        };
         if guard.release().await.is_err() {
             warn!("releasing the schedule lock failed");
         }
-        sleep_or_shutdown(&shutdown, POLL).await;
+        if claimed >= BATCH as usize {
+            continue;
+        }
+        let excluded: Vec<&str> = pending.keys().map(String::as_str).collect();
+        let deadline = match deps.store.engine_tx().await {
+            Ok(mut tx) => schedules::next_due_excluding(&mut tx, &excluded)
+                .await
+                .ok()
+                .flatten(),
+            Err(_) => None,
+        };
+        let deadline = deadline.into_iter().chain(pending.values().copied()).min();
+        let wait = deadline
+            .map_or(backstop, |due| {
+                (due - Utc::now())
+                    .to_std()
+                    .unwrap_or(Duration::from_secs(1))
+                    .min(backstop)
+            })
+            .min(refresh_at.saturating_duration_since(tokio::time::Instant::now()));
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            _ = wake.changed() => pending.clear(),
+            () = tokio::time::sleep(wait) => {},
+        }
     }
 }
 /// Fires every schedule due at `now`.
@@ -148,21 +200,62 @@ pub async fn run(deps: Arc<ScheduleDeps>, shutdown: CancellationToken) {
 /// schedule that fails to fire is logged and skipped; it does not stop the
 /// round.
 pub async fn fire_due(deps: &ScheduleDeps, now: DateTime<Utc>) -> Result<usize, String> {
+    fire_due_round(deps, now, &mut BTreeMap::new(), BACKSTOP)
+        .await
+        .map(|(fired, _)| fired)
+}
+
+/// Keeps jittered and failed slots out of subsequent batches until their deadline.
+async fn fire_due_round(
+    deps: &ScheduleDeps,
+    now: DateTime<Utc>,
+    pending: &mut BTreeMap<String, DateTime<Utc>>,
+    backstop: Duration,
+) -> Result<(usize, usize), String> {
     let mut tx = deps
         .store
         .engine_tx()
         .await
         .map_err(|err| err.to_string())?;
-    let due = schedules::claim_due(&mut tx, now, BATCH)
+    let excluded: Vec<&str> = pending.keys().map(String::as_str).collect();
+    let due = schedules::claim_due_excluding(&mut tx, now, BATCH, &excluded)
         .await
         .map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
+    let claimed = due.len();
     let mut fired = 0;
+    let retry_at = now
+        + chrono::Duration::from_std(backstop.min(Duration::from_secs(1)))
+            .unwrap_or(chrono::Duration::seconds(1));
     for schedule in due {
-        let outcome = match fire_one(deps, &schedule, now).await {
+        let key = identity(&schedule);
+        let cron = match Cron::parse(&schedule.cron, &schedule.timezone) {
+            Ok(cron) => cron,
+            Err(err) => {
+                warn!(schedule = %schedule.name, error = %err, "schedule cron is invalid");
+                pending.insert(key, retry_at);
+                continue;
+            }
+        };
+        let Some((due, next)) = owed_slot(&schedule, &cron, now) else {
+            pending.insert(key, retry_at);
+            continue;
+        };
+        let delay = jitter_delay(
+            &key,
+            due.slot,
+            u64::try_from(schedule.jitter_secs).unwrap_or(0),
+        );
+        let deadline = due.slot + delay;
+        if !schedule.paused && deadline > now {
+            pending.insert(key, deadline.min(next));
+            continue;
+        }
+        let outcome = match fire_one(deps, &schedule, next, due, delay, now).await {
             Ok(outcome) => outcome,
             Err(err) => {
                 warn!(schedule = %schedule.name, error = %err, "schedule fire failed");
+                pending.insert(key, retry_at);
                 continue;
             }
         };
@@ -186,10 +279,39 @@ pub async fn fire_due(deps: &ScheduleDeps, now: DateTime<Utc>) -> Result<usize, 
                 );
                 observe(deps, &schedule, skip_result(reason));
             }
-            Fire::Pending => {}
+            Fire::Pending => {
+                pending.insert(key, retry_at);
+            }
         }
     }
-    Ok(fired)
+    Ok((fired, claimed))
+}
+
+/// Walk only slots owed since the durable cursor, never a year of cron history.
+/// The same result supplies jitter, missed counts and firing for this round.
+fn owed_slot(
+    schedule: &ScheduleRow,
+    cron: &Cron,
+    now: DateTime<Utc>,
+) -> Option<(Due, DateTime<Utc>)> {
+    let origin = schedule
+        .last_slot
+        .as_deref()
+        .and_then(parse_slot_key)
+        .unwrap_or(schedule.next_fire_at - chrono::Duration::nanoseconds(1));
+    let mut slot = cron.next_after(origin);
+    if slot > now {
+        return None;
+    }
+    let mut skipped = 0;
+    loop {
+        let next = cron.next_after(slot);
+        if next > now {
+            return Some((Due { slot, skipped }, next));
+        }
+        slot = next;
+        skipped += 1;
+    }
 }
 /// Records one slot outcome.
 fn observe(deps: &ScheduleDeps, schedule: &ScheduleRow, result: &str) {
@@ -229,31 +351,12 @@ fn skip_result(skip: Skip) -> &'static str {
 async fn fire_one(
     deps: &ScheduleDeps,
     schedule: &ScheduleRow,
+    next: DateTime<Utc>,
+    due: Due,
+    delay: chrono::Duration,
     now: DateTime<Utc>,
 ) -> Result<Outcome, String> {
-    let cron = Cron::parse(&schedule.cron, &schedule.timezone).map_err(|err| err.to_string())?;
-    let last = schedule.last_slot.as_deref().and_then(parse_slot_key);
-    let Some(due) = cron.due_slot(now, last) else {
-        // The newest slot was already taken by an earlier or concurrent
-        // round; that round owns the outcome.
-        return Ok(PENDING);
-    };
-    let delay = jitter_delay(
-        &identity(schedule),
-        due.slot,
-        u64::try_from(schedule.jitter_secs).unwrap_or(0),
-    );
-    // A slot whose jitter has not elapsed waits for a later round. A paused
-    // schedule's slots are consumed at once below, so they do not wait.
-    if !schedule.paused && due.slot + delay > now {
-        return Ok(PENDING);
-    }
-    let missed = match last {
-        Some(_) => due.skipped,
-        // Never fired: every slot from `next_fire_at` up to the one being
-        // fired was dropped by the missed-slot rule.
-        None => cron.slots_in(schedule.next_fire_at, due.slot),
-    };
+    let missed = due.skipped;
     let slot = slot_key(due.slot);
     let mut tx = deps
         .store
@@ -286,7 +389,7 @@ async fn fire_one(
                 &schedule.name,
                 &slot,
                 None,
-                cron.next_after(due.slot),
+                next,
             )
             .await
             .map_err(|err| err.to_string())?;
@@ -322,7 +425,7 @@ async fn fire_one(
         &schedule.name,
         &slot,
         None,
-        cron.next_after(due.slot),
+        next,
     )
     .await
     .map_err(|err| err.to_string())?;
@@ -495,10 +598,11 @@ fn identity(schedule: &ScheduleRow) -> String {
         schedule.org_id, schedule.kind, schedule.owner, schedule.name
     )
 }
-/// Waits for `duration` or returns early when `shutdown` is cancelled.
-async fn sleep_or_shutdown(shutdown: &CancellationToken, duration: Duration) {
+/// Waits without draining notifications after the scan, preserving write races.
+async fn wait_for_work(shutdown: &CancellationToken, wake: &mut LogWake, duration: Duration) {
     tokio::select! {
         () = shutdown.cancelled() => {}
+        _ = wake.changed() => {}
         () = tokio::time::sleep(duration) => {}
     }
 }

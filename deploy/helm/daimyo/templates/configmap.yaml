@@ -30,6 +30,8 @@ data:
     {{- if hasKey .Values.config "requireAttestations" }}
     requireAttestations = {{ .Values.config.requireAttestations }}
     {{- end }}
+    [polling]
+    backstopMs = {{ .Values.config.polling.backstopMs }}
     [controller]
     instance = {{ include "daimyo.instance" . | quote }}
     [database]

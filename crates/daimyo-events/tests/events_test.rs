@@ -1108,3 +1108,142 @@ async fn workflow_run_read_resume_and_reread_each_get_their_events() {
         "each closed stream deletes its consumer"
     );
 }
+
+async fn outbox_wake_case(missing_wake: bool) {
+    let store = migrated_store().await;
+    let nats = router().await;
+    let org = unique_org();
+    let observer = std::sync::Arc::new(Recorded::default());
+    let shutdown = CancellationToken::new();
+    let backstop = if missing_wake {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(60)
+    };
+    let _probe = daimyo_store::log_wake::LogWake::work(&store, "outbox");
+    let handle = tokio::spawn(
+        OutboxPublisher::new(store.share(), nats)
+            .with_observer(observer.clone())
+            .with_backstop(backstop)
+            .run(shutdown.clone()),
+    );
+    daimyo_store::log_wake::listener_attached_for(&store).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    if missing_wake {
+        let mut tx = store.engine_tx().await.unwrap();
+        sqlx::query("ALTER TABLE outbox DISABLE TRIGGER USER")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    insert_rows(
+        &store,
+        &org,
+        &[(
+            format!("daimyo.{org}.tasks.marrow.marrow.test.state"),
+            state_event(&org, &TaskId::generate(), "running"),
+        )],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while observer.0.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("publisher must process the newly committed row");
+    shutdown.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn outbox_wakes_with_sixty_second_backstop() {
+    outbox_wake_case(false).await;
+}
+
+#[tokio::test]
+async fn outbox_backstop_covers_missing_notification() {
+    outbox_wake_case(true).await;
+}
+
+#[tokio::test]
+async fn outbox_retry_deadline_precedes_sixty_second_backstop() {
+    let store = migrated_store().await;
+    let org = unique_org();
+    let ids = insert_rows(
+        &store,
+        &org,
+        &[(
+            format!("daimyo.{org}.unroutable"),
+            state_event(&org, &TaskId::generate(), "running"),
+        )],
+    )
+    .await;
+    let shutdown = CancellationToken::new();
+    let handle = tokio::spawn(
+        OutboxPublisher::new(store.share(), router().await)
+            .with_backstop(Duration::from_secs(60))
+            .run(shutdown.clone()),
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if outbox_row(&store, ids[0]).await.attempts >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("row retry deadline must wake the publisher before the backstop");
+    shutdown.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn outbox_standby_ignores_work_wakes_until_backstop() {
+    let store = migrated_store().await;
+    let org = unique_org();
+    let held = store
+        .try_advisory_lock(LockKey::Outbox)
+        .await
+        .unwrap()
+        .unwrap();
+    let observer = std::sync::Arc::new(Recorded::default());
+    let shutdown = CancellationToken::new();
+    let _probe = daimyo_store::log_wake::LogWake::work(&store, "outbox");
+    let handle = tokio::spawn(
+        OutboxPublisher::new(store.share(), router().await)
+            .with_observer(observer.clone())
+            .with_backstop(Duration::from_secs(2))
+            .run(shutdown.clone()),
+    );
+    daimyo_store::log_wake::listener_attached_for(&store).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    held.release().await.unwrap();
+    for _ in 0..10 {
+        insert_rows(
+            &store,
+            &org,
+            &[(
+                format!("daimyo.{org}.tasks.marrow.marrow.test.state"),
+                state_event(&org, &TaskId::generate(), "running"),
+            )],
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        observer.0.lock().is_empty(),
+        "work hints must not drive standby lock reconnects"
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while observer.0.lock().len() < 10 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("standby must still take over at the backstop");
+    shutdown.cancel();
+    handle.await.unwrap();
+}

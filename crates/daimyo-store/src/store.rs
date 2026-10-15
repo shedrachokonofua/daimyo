@@ -142,6 +142,18 @@ impl Store {
         }
     }
 
+    pub(crate) fn wake_database_key(&self) -> String {
+        let options = self.engine.connect_options();
+        format!(
+            "{:?}",
+            (
+                options.get_host(),
+                options.get_port(),
+                options.get_database()
+            )
+        )
+    }
+
     /// A `LISTEN` connection on `channel`, as the engine role.
     ///
     /// The listener opens its own connection rather than holding one of the

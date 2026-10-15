@@ -11,7 +11,7 @@
 //! its vanished-pod path (§8.5) and relaunches the pod from the cut.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use daimyo_launcher::Handle;
 use tracing::warn;
@@ -382,7 +382,7 @@ async fn stop_pod(deps: &Arc<EngineDeps>, pod: &Value) -> Result<(), Problem> {
                 "the session pod did not stop in time; retry the rewind",
             ));
         }
-        tokio::time::sleep(deps.cfg.poll_interval.min(deadline - now)).await;
+        tokio::time::sleep(Duration::from_millis(250).min(deadline - now)).await;
     }
 }
 

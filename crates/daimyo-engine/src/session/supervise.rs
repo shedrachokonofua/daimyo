@@ -17,7 +17,7 @@ use daimyo_a2a::{A2aClient, A2aStream, StreamItem, Terminal};
 use daimyo_broker::MintedSet;
 use daimyo_config::CompiledRevision;
 use daimyo_launcher::Handle;
-use daimyo_store::{revisions, sessions, tasks};
+use daimyo_store::{log_wake::LogWake, revisions, sessions, tasks};
 use daimyo_types::contract::{
     SessionCheckpoint, SessionContext, SessionHistoryEntry, SessionRole, TaskContext, TaskMessage,
     TaskResume, env, ports,
@@ -150,11 +150,11 @@ const CANCEL_POLL: Duration = Duration::from_millis(250);
 /// Live traffic must not hold up durable turn supervision during a NATS outage.
 const LIVE_PUBLISH_TIMEOUT: Duration = Duration::from_millis(100);
 /// The longest a session waits before it is claimed again after its
-/// supervisor failed; the wait doubles from the poll interval per failure.
+/// supervisor failed; the base is capped at 250 ms and doubles per failure.
 const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// How many times in a row a session's pod may fail to start before its
-/// queued turns fail (`start`). With the default 250 ms poll the retries
-/// span about two minutes.
+/// queued turns fail (`start`). Retry bases remain at most 250 ms even when
+/// the idle scan backstop is configured much longer.
 const START_ATTEMPTS: u32 = 10;
 /// How long a grant renewal that failed waits before it is tried again.
 const RENEW_RETRY: Duration = Duration::from_secs(60);
@@ -183,14 +183,49 @@ impl SessionEngine {
         let mut held: HashMap<tokio::task::Id, SessionId> = HashMap::new();
         // Consecutive failed supervisions per session, reset by a clean end.
         let mut failures: HashMap<SessionId, u32> = HashMap::new();
-        let mut poll = tokio::time::interval(self.deps.cfg.poll_interval);
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut deferred: HashMap<SessionId, Instant> = HashMap::new();
+        let mut wake = LogWake::work(&self.deps.store, "sessions");
+        let backstop = self
+            .deps
+            .cfg
+            .poll_interval
+            .min((self.deps.cfg.lease_ttl / 2).max(Duration::from_nanos(1)));
+        let mut scan = true;
+        let wait = tokio::time::sleep(backstop);
+        tokio::pin!(wait);
         loop {
+            if scan {
+                wake.drain();
+                let excluded: Vec<&str> = held.values().map(|id| id.as_str()).collect();
+                let batch = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    batch = self.claim(&excluded) => batch,
+                };
+                scan = batch.len() as i64 >= CLAIM_BATCH;
+                for session in batch {
+                    deferred.remove(&session);
+                    let failed = failures.get(&session).copied().unwrap_or(0);
+                    let task = supervisors.spawn(supervise(
+                        self.deps.clone(),
+                        session.clone(),
+                        shutdown.clone(),
+                        failed,
+                        completed_tx.clone(),
+                    ));
+                    held.insert(task.id(), session);
+                }
+                let next = deferred_claim_deadline(&mut deferred, Instant::now(), backstop);
+                wait.as_mut().reset(next);
+                continue;
+            }
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 Some((id, outcome)) = completed_rx.recv() => {
                     if let Some(session) = held.remove(&id) {
-                        self.finished(&mut failures, session, outcome).await;
+                        if let Some(due) = self.finished(&mut failures, session.clone(), outcome).await {
+                            deferred.insert(session, due);
+                        }
+                        scan = true;
                     }
                 }
                 Some(done) = supervisors.join_next_with_id() => {
@@ -201,22 +236,13 @@ impl SessionEngine {
                     let Some(session) = held.remove(&id) else {
                         continue;
                     };
-                    self.finished(&mut failures, session, outcome).await;
-                }
-                _ = poll.tick() => {
-                    let excluded: Vec<&str> = held.values().map(|id| id.as_str()).collect();
-                    for session in self.claim(&excluded).await {
-                        let failed = failures.get(&session).copied().unwrap_or(0);
-                        let task = supervisors.spawn(supervise(
-                            self.deps.clone(),
-                            session.clone(),
-                            shutdown.clone(),
-                            failed,
-                            completed_tx.clone(),
-                        ));
-                        held.insert(task.id(), session);
+                    if let Some(due) = self.finished(&mut failures, session.clone(), outcome).await {
+                        deferred.insert(session, due);
                     }
+                    scan = true;
                 }
+                _ = wake.changed() => scan = true,
+                _ = &mut wait => scan = true,
             }
         }
         if tokio::time::timeout(ARCHIVE_DRAIN_GRACE, async {
@@ -227,7 +253,7 @@ impl SessionEngine {
         {
             warn!("session shutdown grace expired; aborting remaining work");
         }
-        supervisors.abort_all();
+        supervisors.shutdown().await;
     }
 
     async fn finished(
@@ -235,17 +261,19 @@ impl SessionEngine {
         failures: &mut HashMap<SessionId, u32>,
         session: SessionId,
         outcome: Result<(), String>,
-    ) {
+    ) -> Option<Instant> {
         match outcome {
             Ok(()) => {
                 failures.remove(&session);
+                None
             }
             Err(err) => {
                 let attempt = failures.entry(session.clone()).or_default();
                 *attempt += 1;
-                let backoff = retry_backoff(self.deps.cfg.poll_interval, *attempt);
+                let base = self.deps.cfg.poll_interval.min(Duration::from_millis(250));
+                let backoff = retry_backoff(base, *attempt);
                 warn!(%session, error = %err, attempt = *attempt, ?backoff, "session supervision failed, retrying");
-                self.defer(&session, backoff).await;
+                self.defer(&session, backoff).await
             }
         }
     }
@@ -291,13 +319,20 @@ impl SessionEngine {
     /// Lets this replica's lease on `session` run out `backoff` from now, so
     /// the session is claimable again then and not before. A lease another
     /// replica took meanwhile is left alone.
-    async fn defer(&self, session: &SessionId, backoff: Duration) {
+    async fn defer(&self, session: &SessionId, backoff: Duration) -> Option<Instant> {
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
-            return;
+            return None;
         };
         let until = Utc::now() + chrono_duration(backoff);
-        let _ = sessions::renew_lease(&mut tx, session, &self.deps.cfg.replica_id, until).await;
-        let _ = tx.commit().await;
+        let due = Instant::now() + backoff;
+        if !sessions::renew_lease(&mut tx, session, &self.deps.cfg.replica_id, until)
+            .await
+            .ok()?
+        {
+            return None;
+        }
+        tx.commit().await.ok()?;
+        Some(due)
     }
 }
 
@@ -306,6 +341,22 @@ impl SessionEngine {
 fn retry_backoff(base: Duration, attempt: u32) -> Duration {
     let doublings = attempt.saturating_sub(1).min(16);
     base.saturating_mul(1 << doublings).min(RETRY_BACKOFF_CAP)
+}
+
+fn deferred_claim_deadline(
+    deferred: &mut HashMap<SessionId, Instant>,
+    now: Instant,
+    backstop: Duration,
+) -> Instant {
+    // A just-expired lease can miss PostgreSQL's transaction clock or a failed
+    // claim. Keep one bounded follow-up scan instead of losing the deadline.
+    let grace = Duration::from_millis(250);
+    deferred.retain(|_, due| now < *due + grace);
+    deferred
+        .values()
+        .map(|due| if *due > now { *due } else { *due + grace })
+        .min()
+        .map_or(now + backstop, |due| due.min(now + backstop))
 }
 
 /// Supervises one session until it goes cold or closed, or the lease is lost.
@@ -503,12 +554,15 @@ impl Guard {
         let Some(mut url) = self.ensure_pod().await? else {
             return Ok(());
         };
+        // Subscribe before the first reload/pending-turn scan.
+        let mut wake = LogWake::work(&self.deps.store, "sessions");
         loop {
             if shutdown.is_cancelled() {
                 self.release_lease().await;
                 return Ok(());
             }
             self.check_lease()?;
+            wake.drain();
             self.reload().await?;
             if self.row.state == SessionState::Closed {
                 // The closing call releases the pod as well; whichever side
@@ -629,7 +683,46 @@ impl Guard {
                         return Ok(());
                     }
                 }
-                None => tokio::time::sleep(self.deps.cfg.poll_interval).await,
+                None => {
+                    let now = Utc::now();
+                    let mut deadline = self.row.expires_at;
+                    if self.row.idle_ttl_s > 0 {
+                        deadline = deadline.min(
+                            self.row.last_activity_at
+                                + chrono::Duration::seconds(self.row.idle_ttl_s),
+                        );
+                    }
+                    if let Some(expires) = self.row.grants_expires_at {
+                        let renewal = expires - chrono_duration(GRANT_RENEW_LEAD);
+                        if expires < self.row.expires_at && renewal > now {
+                            deadline = deadline.min(renewal);
+                        }
+                    }
+                    let mut wait = self
+                        .deps
+                        .cfg
+                        .poll_interval
+                        .min((deadline - now).to_std().unwrap_or(Duration::ZERO));
+                    let clock = Instant::now();
+                    for maintenance in [
+                        self.renew_after,
+                        self.revoke_superseded_at,
+                        self.pod_watch_after,
+                        self.policy_refresh_after,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|at| *at > clock)
+                    {
+                        wait = wait.min(maintenance.saturating_duration_since(clock));
+                    }
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {}
+                        _ = self.lost.cancelled() => {}
+                        _ = wake.changed() => {}
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
             }
         }
     }
@@ -3763,6 +3856,36 @@ mod tests {
     use super::{RETRY_BACKOFF_CAP, grant_expiry, renewal_due, retry_backoff};
     use chrono::{Duration as Span, Utc};
     use std::time::Duration;
+
+    #[test]
+    fn missed_deferred_claim_gets_a_bounded_follow_up_without_busy_polling() {
+        let now = tokio::time::Instant::now();
+        let due = now + Duration::from_millis(250);
+        let session =
+            daimyo_types::ids::SessionId::new(ulid::Ulid::generate().to_string()).unwrap();
+        let mut deferred = std::collections::HashMap::from([(session, due)]);
+        let backstop = Duration::from_secs(60);
+        assert_eq!(
+            super::deferred_claim_deadline(&mut deferred, now, backstop),
+            due
+        );
+        let missed = due + Duration::from_millis(1);
+        assert_eq!(
+            super::deferred_claim_deadline(&mut deferred, missed, backstop),
+            due + Duration::from_millis(250)
+        );
+        assert_eq!(
+            deferred.len(),
+            1,
+            "an elapsed deadline survives a missed claim"
+        );
+        let expired = due + Duration::from_millis(250);
+        assert_eq!(
+            super::deferred_claim_deadline(&mut deferred, expired, backstop),
+            expired + backstop
+        );
+        assert!(deferred.is_empty(), "retry grace is bounded");
+    }
 
     #[test]
     fn journal_restore_fallback_requires_covering_snapshot_bound_to_object() {

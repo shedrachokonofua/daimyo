@@ -401,3 +401,12 @@ pub async fn next_sequence(conn: &mut PgConnection, id: &str) -> Result<i64> {
         id: id.to_owned(),
     })
 }
+
+/// Earliest claimable work, including flagged rows temporarily skipped by a lock.
+pub async fn next_advance_expiry(conn: &mut PgConnection) -> Result<Option<DateTime<Utc>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT min(CASE WHEN needs_advance AND lease_expires_at IS NULL THEN now() ELSE lease_expires_at END) FROM workflow_runs WHERE state IN ('pending', 'running')",
+    )
+    .fetch_one(conn)
+    .await?)
+}
