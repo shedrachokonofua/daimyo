@@ -4,10 +4,17 @@
 //! A rewind supersedes every active turn after `toTurn`, appends one
 //! `daimyo.session.v1` event naming them, and optionally queues the next
 //! turn. The event log stays append-only: nothing is deleted or renumbered.
-//! `restore: both` cuts the journal manifest at `toTurn`, the same filter a
-//! fork uses, and the supervisor relaunches the pod from it.
+//! On a hot session the live pod is stopped and confirmed gone before the
+//! rewind changes anything — its sidecar must stop writing the journal
+//! before `restore: both` cuts the manifest at `toTurn`, the same filter a
+//! fork uses — and the handle stays on the row, so the supervisor takes
+//! its vanished-pod path (§8.5) and relaunches the pod from the cut.
 
 use std::sync::Arc;
+use std::time::Instant;
+
+use daimyo_launcher::Handle;
+use tracing::warn;
 
 use daimyo_archive::journal::{self, MANIFEST_KEY, Manifest};
 use daimyo_authz::Action;
@@ -131,6 +138,20 @@ impl Sessions {
             return Ok(Rewind { session, turn });
         }
 
+        // The live pod is stopped before the rewind opens its transaction:
+        // the wait never holds the row lock, which the supervisor needs to
+        // record a replacement pod or go cold while it runs — the same rule
+        // the file routes' pod waits follow (§11a.5). The pod's sidecar
+        // stops writing the session journal with it, so it cannot
+        // resurrect the turns the rewind is about to drop. Nothing has
+        // changed yet when the pod does not go away within the bound.
+        let pod = row.pod_handle.clone();
+        drop(tx);
+        if let Some(pod) = pod {
+            stop_pod(deps, &pod).await?;
+        }
+
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
         // The row lock serializes the rewind with a turn being queued and
         // with the supervisor going cold.
         let (state, _) = sessions::lock_state(&mut tx, id)
@@ -153,6 +174,33 @@ impl Sessions {
                 "toTurn {} is past the session's latest turn {latest}",
                 req.to_turn
             )));
+        }
+
+        // The pod the row names now that the rewind holds the lock: writes
+        // before the lock have settled, and none can land until it commits.
+        // The stopped pod's handle stays — the supervisor follows the
+        // vanished-pod path (§8.5) and relaunches from what the cut leaves,
+        // or goes cold when nothing is queued. A pod that is live again —
+        // a turn ran to completion, a warm relaunch won the race — refuses
+        // the rewind with nothing changed.
+        let pod = sessions::get(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .and_then(|current| current.pod_handle);
+        if let Some(pod) = pod {
+            match deps.backend.locate(&Handle(pod)).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                        "session {id} regained a live pod while the rewind waited; retry it"
+                    )));
+                }
+                Err(err) => {
+                    return Err(unavailable(format!(
+                        "the session pod could not be located: {err}"
+                    )));
+                }
+            }
         }
 
         // Cutting the workspace needs the journal's turn tags, exactly as a
@@ -197,13 +245,6 @@ impl Sessions {
         )
         .await?;
 
-        // The live pod is taken off the row before the commit, so the
-        // supervisor cannot start another turn on it. It is deleted once
-        // the rewind has committed; the supervisor relaunches from the
-        // manifest the rewind left (§11a.7).
-        let pod = sessions::take_pod_handle(&mut tx, id)
-            .await
-            .map_err(unavailable)?;
         idempotency::insert(
             &mut tx,
             org.as_str(),
@@ -234,10 +275,6 @@ impl Sessions {
         .await
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
-
-        if let Some(handle) = pod {
-            let _ = deps.backend.finish(&daimyo_launcher::Handle(handle)).await;
-        }
         let turn = self.queue_message(principal, id, req).await?;
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
         let session = load_view(&mut tx, id).await?;
@@ -313,6 +350,40 @@ async fn cut_manifest(
         .await
         .map_err(unavailable)?;
     Ok(())
+}
+
+/// Stops the session's live pod and waits until the backend no longer knows
+/// it (§11a.7), on no connection and no lock of the rewind's: the supervisor
+/// must stay free to record a replacement pod while the wait runs (§11a.5).
+/// Nothing else in the rewind has happened yet — no cut, no supersede, no
+/// event — so a pod that stays past the configured bound refuses the call
+/// with the session exactly as it was, ready to retry.
+async fn stop_pod(deps: &Arc<EngineDeps>, pod: &Value) -> Result<(), Problem> {
+    let handle = Handle(pod.clone());
+    if let Err(err) = deps.backend.finish(&handle).await {
+        warn!(error = %err, "stopping the session pod for a rewind failed");
+    }
+    let deadline = Instant::now() + deps.cfg.session_pod_wait;
+    let mut locate_error;
+    loop {
+        locate_error = match deps.backend.locate(&handle).await {
+            Ok(None) => return Ok(()),
+            // A locate error is not proof the pod is alive; it is retried
+            // until the bound, the same way the supervisor treats one.
+            Ok(Some(_)) => None,
+            Err(err) => Some(err.to_string()),
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            if let Some(err) = &locate_error {
+                warn!(error = %err, "locating the stopped session pod kept failing");
+            }
+            return Err(unavailable(
+                "the session pod did not stop in time; retry the rewind",
+            ));
+        }
+        tokio::time::sleep(deps.cfg.poll_interval.min(deadline - now)).await;
+    }
 }
 
 /// The coordinates and body of one rewind's log event (§11a.7).

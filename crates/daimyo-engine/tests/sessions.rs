@@ -3,6 +3,7 @@
 //! These need the dev stack, like the task engine tests: each one copies a
 //! migrated database and drives a [`FakeBackend`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2237,6 +2238,248 @@ impl Backend for RecordingBackend {
     ) -> Result<std::process::Output, LaunchError> {
         self.inner.exec_in_sidecar(handle, argv, timeout).await
     }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// The task a backend handle names.
+fn task_of(handle: &Handle) -> Result<String, LaunchError> {
+    handle
+        .0
+        .get("task")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| LaunchError::Handle("the handle names no task".to_owned()))
+}
+
+/// A recording backend whose pods die with `finish`: the URL a launch hands
+/// out is a local forwarder into the agent, so the URL a supervisor cached
+/// refuses connections once the pod is deleted, the way a deleted
+/// container's does.
+struct DyingBackend {
+    inner: Arc<RecordingBackend>,
+    forwarders: std::sync::Mutex<HashMap<String, Forwarded>>,
+}
+
+/// One forwarded pod: its URL, its copied connections, and the accept loop
+/// serving them.
+type Forwarded = (
+    Url,
+    std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    tokio::task::JoinHandle<()>,
+);
+
+impl DyingBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: RecordingBackend::new(),
+            forwarders: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl Backend for DyingBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        let (handle, agent) = self.inner.start(spec).await?;
+        let task = task_of(&handle)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|err| LaunchError::Fake(Box::new(err)))?;
+        let port = listener.local_addr().expect("local addr").port();
+        let url: Url = format!("http://127.0.0.1:{port}").parse().expect("url");
+        let streams = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let forwarder = tokio::spawn(forward(listener, socket_of(&agent), streams.clone()));
+        self.forwarders
+            .lock()
+            .expect("fake backend lock")
+            .insert(task, (url.clone(), streams, forwarder));
+        Ok((handle, url))
+    }
+
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        Ok(self
+            .forwarders
+            .lock()
+            .expect("fake backend lock")
+            .get(&task_of(handle)?)
+            .map(|(url, _, _)| url.clone()))
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        let task = task_of(handle)?;
+        let forwarder = self
+            .forwarders
+            .lock()
+            .expect("fake backend lock")
+            .remove(&task);
+        if let Some((_, streams, forwarder)) = forwarder {
+            // No new connections, then none of the copied ones either: a
+            // deleted container breaks its open sockets, pooled HTTP
+            // connections included.
+            forwarder.abort();
+            let _ = forwarder.await;
+            let copied = streams
+                .lock()
+                .expect("fake backend lock")
+                .drain(..)
+                .collect::<Vec<_>>();
+            for stream in copied {
+                stream.abort();
+                let _ = stream.await;
+            }
+        }
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// Where a pod URL's agent listens.
+fn socket_of(url: &Url) -> std::net::SocketAddr {
+    format!(
+        "{}:{}",
+        url.host_str().expect("host"),
+        url.port_or_known_default().expect("port")
+    )
+    .parse()
+    .expect("socket address")
+}
+
+/// Copies a caller of a pod URL both ways into the agent behind it. Each
+/// connection is its own task, registered so [`DyingBackend::finish`] can
+/// break it — the listener alone would leave pooled connections alive.
+async fn forward(
+    listener: tokio::net::TcpListener,
+    upstream: std::net::SocketAddr,
+    streams: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+) {
+    loop {
+        let (mut client, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(_) => return,
+        };
+        let Ok(mut pod) = tokio::net::TcpStream::connect(upstream).await else {
+            continue;
+        };
+        let copied = tokio::spawn(async move {
+            let (mut reader, mut writer) = client.split();
+            let (mut pod_reader, mut pod_writer) = pod.split();
+            tokio::select! {
+                _ = tokio::io::copy(&mut reader, &mut pod_writer) => {}
+                _ = tokio::io::copy(&mut pod_reader, &mut writer) => {}
+            }
+        });
+        streams.lock().expect("fake backend lock").push(copied);
+    }
+}
+
+/// A recording backend whose pods keep writing the session's journal
+/// manifest until they are deleted: the dying pod of a rewind, whose
+/// sidecar would otherwise overwrite the cut (§11a.7).
+struct JournalWritingBackend {
+    inner: Arc<RecordingBackend>,
+    writers: std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+}
+
+impl JournalWritingBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: RecordingBackend::new(),
+            writers: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl Backend for JournalWritingBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        let started = self.inner.start(spec).await?;
+        let session = task_of(&started.0)?;
+        let prefix = daimyo_archive::journal::session_prefix(PROJECT, AGENT, &session);
+        let writer = tokio::spawn(async move {
+            let stores =
+                daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+            let manifest = serde_json::to_vec(&two_turn_manifest(&prefix)).expect("manifest");
+            loop {
+                let _ = daimyo_archive::journal::write_object(
+                    &stores,
+                    "daimyo-dev",
+                    &format!("{prefix}manifest.json"),
+                    bytes::Bytes::from(manifest.clone()),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        self.writers
+            .lock()
+            .expect("fake backend lock")
+            .insert(session, writer);
+        Ok(started)
+    }
+
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        let task = task_of(handle)?;
+        let writer = self
+            .writers
+            .lock()
+            .expect("fake backend lock")
+            .remove(&task);
+        if let Some(writer) = writer {
+            writer.abort();
+            let _ = writer.await;
+        }
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+
     async fn replace_grants(
         &self,
         handle: &Handle,
@@ -7148,15 +7391,10 @@ async fn corrupt_journal_restore_with_older_or_unproven_snapshot_fails_cold_with
 /// The journal is written the way the fork test writes one: objects in the
 /// org bucket, a manifest with turn tags, and a recording backend that keeps
 /// every launch spec so the restored transcript can be read back.
-async fn rewind_setup() -> (
-    Harness,
-    Arc<RecordingBackend>,
-    Arc<EngineDeps>,
-    Sessions,
-    SessionId,
-) {
+async fn rewind_setup_over<B: Backend + 'static>(
+    backend: Arc<B>,
+) -> (Harness, Arc<B>, Arc<EngineDeps>, Sessions, SessionId) {
     let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
-    let backend = RecordingBackend::new();
     let deps0 = deps_with(&harness, backend.clone(), true).await;
     let deps = Arc::new(EngineDeps {
         store: harness.deps.store.share(),
@@ -7192,6 +7430,17 @@ async fn rewind_setup() -> (
     (harness, backend, deps, sessions, created.id)
 }
 
+/// The rewind setup over a plain recording backend.
+async fn rewind_setup() -> (
+    Harness,
+    Arc<RecordingBackend>,
+    Arc<EngineDeps>,
+    Sessions,
+    SessionId,
+) {
+    rewind_setup_over(RecordingBackend::new()).await
+}
+
 /// A two-turn journal: turn 1 writes `kept`, turn 2 writes `dropped`.
 async fn journal_two_turns(id: &SessionId) {
     let prefix = daimyo_archive::journal::session_prefix("marrow", "marrow", id.as_str());
@@ -7219,21 +7468,24 @@ async fn journal_two_turns(id: &SessionId) {
         json!({"dropped": true}),
     )
     .await;
-    put(
-        format!("{prefix}manifest.json"),
-        json!({
-            "version": 1,
-            "lastSequence": 4,
-            "segments": [],
-            "chains": [{
-                "generation": 1,
-                "base": {"key": format!("{prefix}state/base-1.tar.zst"), "bytes": 1, "sha256": "00", "turn": 1},
-                "increments": [{"key": format!("{prefix}state/inc-1-1.tar.zst"), "bytes": 1, "sha256": "01", "turn": 2}]
-            }],
-            "updated": "2026-10-10T00:00:00Z"
-        }),
-    )
-    .await;
+    put(format!("{prefix}manifest.json"), two_turn_manifest(&prefix)).await;
+}
+
+/// The manifest of a two-turn journal: turn 1's base and turn 2's
+/// increment. The pods of a [`JournalWritingBackend`] keep writing it
+/// until they are deleted.
+fn two_turn_manifest(prefix: &str) -> Value {
+    json!({
+        "version": 1,
+        "lastSequence": 4,
+        "segments": [],
+        "chains": [{
+            "generation": 1,
+            "base": {"key": format!("{prefix}state/base-1.tar.zst"), "bytes": 1, "sha256": "00", "turn": 1},
+            "increments": [{"key": format!("{prefix}state/inc-1-1.tar.zst"), "bytes": 1, "sha256": "01", "turn": 2}]
+        }],
+        "updated": "2026-10-10T00:00:00Z"
+    })
 }
 
 /// The manifest the session's bucket holds.
@@ -7263,6 +7515,31 @@ fn launched_history(backend: &RecordingBackend, id: &SessionId) -> Vec<u32> {
         .iter()
         .filter(|entry| entry.role == daimyo_types::contract::SessionRole::User)
         .map(|entry| entry.turn)
+        .collect()
+}
+
+/// The launches of one session, oldest first.
+fn launches_of(backend: &RecordingBackend, id: &SessionId) -> Vec<LaunchSpec> {
+    backend
+        .specs()
+        .into_iter()
+        .filter(|spec| {
+            spec.task
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == *id)
+        })
+        .collect()
+}
+
+/// The journal archives a launch restored, as URL strings.
+fn restored_objects(spec: &LaunchSpec) -> Vec<String> {
+    spec.journal_restore
+        .as_ref()
+        .expect("the launch restores the journal")
+        .objects
+        .iter()
+        .map(Url::to_string)
         .collect()
 }
 
@@ -7476,8 +7753,9 @@ async fn a_cold_session_rewinds_from_the_journal_without_a_pod() {
 #[tokio::test]
 async fn a_cold_rewind_restores_from_the_journal_alone() {
     let (harness, backend, deps, sessions, id) = rewind_setup().await;
-    // The setup stopped the engine, so the session is still hot but the
-    // rewind takes its pod; the next launch is the cold one.
+    // The setup stopped the engine, so the session is still hot; the
+    // rewind stops its pod and leaves the handle, and the supervisor the
+    // next start launches follows the vanished-pod path to the relaunch.
     sessions
         .rewind(
             &harness.principal(),
@@ -7515,6 +7793,277 @@ async fn a_cold_rewind_restores_from_the_journal_alone() {
     assert!(
         launch.journal_restore.is_some(),
         "the cold launch restores the journal the rewind cut"
+    );
+}
+
+/// A `both` rewind of a hot session stops the pod before cutting, leaves
+/// the handle on the row for the supervisor's vanished-pod path, and the
+/// turn the rewind queues runs on the relaunched pod: the journal it
+/// restores keeps turn 1's archive — the `kept` file — and drops turn 2's —
+/// the `dropped` one — and no turn is lost or left starting (§11a.7, §8.5).
+#[tokio::test]
+async fn a_hot_both_rewind_runs_the_queued_turn_on_a_relaunched_pod() {
+    let (harness, backend, deps, sessions, id) = rewind_setup().await;
+    let handle = Handle(
+        harness
+            .row(&id)
+            .await
+            .pod_handle
+            .expect("the hot session has a pod"),
+    );
+    let rewound = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Both,
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 3}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "rewind-hot-both".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    assert_eq!(
+        rewound.turn.expect("the message queued a turn").task.turn,
+        Some(3)
+    );
+    let row = harness.row(&id).await;
+    assert!(
+        row.pod_handle.is_some(),
+        "the gone pod's handle stays for the supervisor: {row:?}"
+    );
+    assert!(
+        backend.locate(&handle).await.unwrap().is_none(),
+        "the pod the rewind stopped is gone"
+    );
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &id, |turn| {
+        numbered(turn, 3) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let third = turns.iter().find(|turn| numbered(turn, 3)).unwrap();
+    assert_eq!(third.state, TaskState::Succeeded, "{third:?}");
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.state.is_terminal() && turn.state != TaskState::Lost),
+        "no turn is lost or left starting: {turns:?}"
+    );
+    let restored = restored_objects(launches_of(&backend, &id).last().expect("relaunched"));
+    assert!(
+        restored
+            .iter()
+            .any(|url| url.contains("state/base-1.tar.zst")),
+        "the restored workspace keeps turn 1's file: {restored:?}"
+    );
+    assert!(
+        restored
+            .iter()
+            .all(|url| !url.contains("state/inc-1-1.tar.zst")),
+        "the restored workspace drops turn 2's file: {restored:?}"
+    );
+    assert_eq!(
+        launched_history(&backend, &id),
+        vec![1],
+        "the relaunch transcript hides the superseded turn"
+    );
+}
+
+/// The same rewind under a supervisor that is running and holds the pod's
+/// URL cached: the delivery to the dead URL fails, the vanished-pod path
+/// puts the unacknowledged turn back in the queue and relaunches from the
+/// cut journal, so nothing is left `starting` and no supervision retry is
+/// needed (§11a.7, §8.5).
+#[tokio::test]
+async fn a_rewind_under_a_running_supervisor_heals_its_cached_pod() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = DyingBackend::new();
+    let deps = deps_with(&harness, backend.clone(), true).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    send(&sessions, &harness, &created.id, 2).await;
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    journal_two_turns(&created.id).await;
+    // The session idles hot under the running supervisor, which holds the
+    // pod's URL cached for the next turn.
+    let hot = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    assert_eq!(hot.state, SessionState::Hot);
+    sessions
+        .rewind(
+            &harness.principal(),
+            &created.id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Both,
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 3}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "rewind-live-supervisor".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 3) && turn.state.is_terminal()
+    })
+    .await;
+    let row = harness.row(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let third = turns.iter().find(|turn| numbered(turn, 3)).unwrap();
+    assert_eq!(third.state, TaskState::Succeeded, "{third:?}");
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.state.is_terminal() && turn.state != TaskState::Lost),
+        "no turn is lost or left starting: {turns:?}"
+    );
+    assert_eq!(
+        row.state,
+        SessionState::Hot,
+        "the relaunch keeps the session hot"
+    );
+    let launches = launches_of(&backend.inner, &created.id);
+    assert_eq!(launches.len(), 2, "the pod was relaunched, not reused");
+    let restored = restored_objects(launches.last().unwrap());
+    assert!(
+        restored
+            .iter()
+            .all(|url| !url.contains("state/inc-1-1.tar.zst")),
+        "the relaunch restores the cut journal: {restored:?}"
+    );
+}
+
+/// A `conversation` rewind of a hot session restarts the pod — the harness
+/// holds the dropped turns in process — but leaves the journal alone: the
+/// relaunch restores the whole chain, base and increment both, while the
+/// transcript is cut (§11a.7).
+#[tokio::test]
+async fn a_hot_conversation_rewind_restarts_the_pod_and_keeps_the_files() {
+    let (harness, backend, deps, sessions, id) = rewind_setup().await;
+    let before = launches_of(&backend, &id).len();
+    let rewound = sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: Some(daimyo_engine::session::RewindMessage {
+                    input: json!({"n": 3}),
+                    files: Vec::new(),
+                }),
+                idempotency_key: "rewind-hot-conversation".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    assert_eq!(
+        rewound.turn.expect("the message queued a turn").task.turn,
+        Some(3)
+    );
+    let row = harness.row(&id).await;
+    assert!(
+        row.pod_handle.is_some(),
+        "the gone pod's handle stays for the supervisor: {row:?}"
+    );
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &id, |turn| {
+        numbered(turn, 3) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let third = turns.iter().find(|turn| numbered(turn, 3)).unwrap();
+    assert_eq!(third.state, TaskState::Succeeded, "{third:?}");
+    let launches = launches_of(&backend, &id);
+    assert_eq!(launches.len(), before + 1, "the pod restarted");
+    let restored = restored_objects(launches.last().unwrap());
+    assert!(
+        restored
+            .iter()
+            .any(|url| url.contains("state/base-1.tar.zst")),
+        "turn 1's file is kept: {restored:?}"
+    );
+    assert!(
+        restored
+            .iter()
+            .any(|url| url.contains("state/inc-1-1.tar.zst")),
+        "turn 2's file is kept: {restored:?}"
+    );
+    assert_eq!(
+        launched_history(&backend, &id),
+        vec![1],
+        "the restarted harness sees the shortened transcript"
+    );
+}
+
+/// The cut lands only once the pod is gone: a pod that keeps writing the
+/// manifest until it is deleted — the dying pod of a rewind, whose sidecar
+/// would otherwise resurrect the dropped turns — cannot overwrite the cut
+/// (§11a.7).
+#[tokio::test]
+async fn the_manifest_is_cut_only_after_the_pod_stops_writing_it() {
+    let (harness, backend, _deps, sessions, id) =
+        rewind_setup_over(JournalWritingBackend::new()).await;
+    let handle = Handle(
+        harness
+            .row(&id)
+            .await
+            .pod_handle
+            .expect("the hot session has a pod"),
+    );
+    sessions
+        .rewind(
+            &harness.principal(),
+            &id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Both,
+                message: None,
+                idempotency_key: "rewind-cut-order".into(),
+            },
+        )
+        .await
+        .expect("rewound");
+    let cut = manifest_of(&id).await;
+    assert!(
+        cut.chains[0].increments.is_empty(),
+        "the cut lands on the stopped pod's last write"
+    );
+    // And it still holds once any straggling write would have landed.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let still = manifest_of(&id).await;
+    assert!(
+        still.chains[0].increments.is_empty(),
+        "the dead pod wrote nothing after the cut"
+    );
+    let row = harness.row(&id).await;
+    assert!(
+        row.pod_handle.is_some(),
+        "the handle stays for the supervisor: {row:?}"
+    );
+    assert!(
+        backend.inner.locate(&handle).await.unwrap().is_none(),
+        "the writing pod is gone"
     );
 }
 
