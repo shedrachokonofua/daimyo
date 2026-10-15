@@ -564,7 +564,8 @@ async fn commit_and_reopen(conn: PgConnection, url: &str) -> PgConnection {
 }
 #[tokio::test]
 async fn one_listener_wakes_every_stream_of_the_named_session_only() {
-    let owner_url = fresh_database().await;
+    let db = EmptyDb::create().await;
+    let owner_url = db.url.clone();
     Store::migrate(&owner_url).await.expect("migrate");
     let store = Store::connect(&owner_url, &owner_url)
         .await
