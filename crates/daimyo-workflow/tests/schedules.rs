@@ -743,7 +743,11 @@ async fn schedule_wake_case(missing_wake: bool) {
         "wake",
         "* * * * *",
         false,
-        Utc::now().with_second(0).unwrap().with_nanosecond(0).unwrap(),
+        Utc::now()
+            .with_second(0)
+            .unwrap()
+            .with_nanosecond(0)
+            .unwrap(),
     )
     .await;
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -851,7 +855,11 @@ async fn schedule_jitter_sleeps_and_does_not_hide_due_backlog() {
             endpoint: None,
             overlap: "skip".to_owned(),
             jitter_secs: 0,
-            next_fire_at: Utc::now().with_second(0).unwrap().with_nanosecond(0).unwrap(),
+            next_fire_at: Utc::now()
+                .with_second(0)
+                .unwrap()
+                .with_nanosecond(0)
+                .unwrap(),
         }],
     )
     .await
@@ -873,7 +881,18 @@ async fn schedule_errors_retry_before_sixty_second_backstop() {
     use std::time::Duration;
     let fresh = fresh_store().await;
     let launcher = RecordingLauncher::new();
-    seed(&fresh.store, "retry", "invalid-cron", false, Utc::now().with_second(0).unwrap().with_nanosecond(0).unwrap()).await;
+    seed(
+        &fresh.store,
+        "retry",
+        "invalid-cron",
+        false,
+        Utc::now()
+            .with_second(0)
+            .unwrap()
+            .with_nanosecond(0)
+            .unwrap(),
+    )
+    .await;
     let shutdown = tokio_util::sync::CancellationToken::new();
     let _probe = daimyo_store::log_wake::LogWake::work(&fresh.store, "schedules");
     let handle = tokio::spawn(daimyo_workflow::run_schedules_with_backstop(

@@ -241,7 +241,11 @@ async fn fire_due_round(
             pending.insert(key, retry_at);
             continue;
         };
-        let delay = jitter_delay(&key, due.slot, u64::try_from(schedule.jitter_secs).unwrap_or(0));
+        let delay = jitter_delay(
+            &key,
+            due.slot,
+            u64::try_from(schedule.jitter_secs).unwrap_or(0),
+        );
         let deadline = due.slot + delay;
         if !schedule.paused && deadline > now {
             pending.insert(key, deadline.min(next));
@@ -285,15 +289,26 @@ async fn fire_due_round(
 
 /// Walk only slots owed since the durable cursor, never a year of cron history.
 /// The same result supplies jitter, missed counts and firing for this round.
-fn owed_slot(schedule: &ScheduleRow, cron: &Cron, now: DateTime<Utc>) -> Option<(Due, DateTime<Utc>)> {
-    let origin = schedule.last_slot.as_deref().and_then(parse_slot_key)
+fn owed_slot(
+    schedule: &ScheduleRow,
+    cron: &Cron,
+    now: DateTime<Utc>,
+) -> Option<(Due, DateTime<Utc>)> {
+    let origin = schedule
+        .last_slot
+        .as_deref()
+        .and_then(parse_slot_key)
         .unwrap_or(schedule.next_fire_at - chrono::Duration::nanoseconds(1));
     let mut slot = cron.next_after(origin);
-    if slot > now { return None; }
+    if slot > now {
+        return None;
+    }
     let mut skipped = 0;
     loop {
         let next = cron.next_after(slot);
-        if next > now { return Some((Due { slot, skipped }, next)); }
+        if next > now {
+            return Some((Due { slot, skipped }, next));
+        }
         slot = next;
         skipped += 1;
     }

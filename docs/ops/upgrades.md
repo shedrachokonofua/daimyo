@@ -107,9 +107,9 @@ not counted:
 | Version | Start | End | Commits / 60 s | Transactions / s |
 |---|---:|---:|---:|---:|
 | Baseline `1fd79374` | 836 | 2953 | 2117 | 35.28 |
-| Push-wake loops | 12148 | 12396 | 248 | 4.13 |
+| Push-wake loops | 13032 | 13287 | 255 | 4.25 |
 
-This is an 88.3% reduction (8.54 times fewer transactions) for one idle replica.
+This is an 88.0% reduction (8.30 times fewer transactions) for one idle replica.
 The probe query was `SELECT xact_commit FROM pg_stat_database WHERE datname =
 'wakeloops_measure'`. These are local dev-cluster observations, not a production
 load benchmark.
