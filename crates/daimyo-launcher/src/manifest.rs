@@ -265,6 +265,16 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec, memory: &[MemoryVol
             read_only: Some(true),
             ..VolumeMount::default()
         });
+        // Live inputs commit here without granting writes to the rest of the
+        // workspace. Kubelet creates a missing subPath with the emptyDir's
+        // fsGroup-compatible mode before starting even an input-free pod.
+        mounts.push(VolumeMount {
+            name: WORKSPACE_VOLUME.to_owned(),
+            mount_path: INPUTS_MOUNT.to_owned(),
+            sub_path: Some("inputs".to_owned()),
+            read_only: Some(false),
+            ..VolumeMount::default()
+        });
         mounts.push(VolumeMount {
             name: SPOOL_VOLUME.to_owned(),
             mount_path: SPOOL_MOUNT.to_owned(),

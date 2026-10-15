@@ -55,6 +55,12 @@ enum Delivery {
     Adopt,
 }
 
+enum LiveInputs {
+    Loaded,
+    Restart,
+    Failed,
+}
+
 /// The cold resume in flight (§15.4): the session moved `cold` → `hot`, and
 /// this supervisor is serving the wake. Stamped by [`crate::session::warm`]
 /// in the store before the claim; the pod its launch serves owes an
@@ -409,8 +415,7 @@ struct Guard {
     pod_watch_after: Option<Instant>,
     /// Policies are polled on the lease heartbeat, also while a turn streams.
     policy_refresh_after: Option<Instant>,
-    /// The `files` of the turn whose inputs the live pod fetched, so a later
-    /// turn carrying different inputs restarts it instead of losing them.
+    /// The `files` most recently fetched successfully by the live pod.
     inputs_loaded: Option<Value>,
     /// Turns a dead supervisor left in flight on the pod this supervisor
     /// found, oldest first: they finish here before any queued turn (§8.5).
@@ -536,18 +541,36 @@ impl Guard {
             };
             match next {
                 Some((turn, delivery)) => {
-                    // A turn carrying inputs the live pod never fetched
-                    // restarts it: the copies happen before the agent starts,
-                    // so an input is never silently dropped (§11c.2).
                     if delivery == Delivery::Fresh && self.inputs_stale(&turn) {
-                        self.snapshot().await?;
-                        self.tear_down().await;
-                        self.row.pod_handle = None;
-                        self.inputs_loaded = None;
-                        let Some(relaunched) = self.ensure_pod().await? else {
-                            return Ok(());
-                        };
-                        url = relaunched;
+                        match self.load_live_inputs(&turn, shutdown).await? {
+                            LiveInputs::Loaded => {}
+                            LiveInputs::Failed => {
+                                self.cold_resume = None;
+                                continue;
+                            }
+                            LiveInputs::Restart => {
+                                if shutdown.is_cancelled()
+                                    || !self.input_turn_pending(&turn).await?
+                                {
+                                    continue;
+                                }
+                                if self.row.pod_handle.is_some() {
+                                    self.snapshot().await?;
+                                    if shutdown.is_cancelled()
+                                        || !self.input_turn_pending(&turn).await?
+                                    {
+                                        continue;
+                                    }
+                                    self.tear_down().await;
+                                }
+                                self.row.pod_handle = None;
+                                self.inputs_loaded = None;
+                                let Some(relaunched) = self.ensure_pod().await? else {
+                                    return Ok(());
+                                };
+                                url = relaunched;
+                            }
+                        }
                     }
                     match self
                         .drive_turn(&url, turn.clone(), delivery, shutdown)
@@ -990,15 +1013,9 @@ impl Guard {
                     .await;
             }
         }
-        if delivery == Delivery::Fresh {
-            self.transition_turn(
-                &task,
-                &mut turn,
-                &events,
-                TaskInput::Admit,
-                TaskPatch::default(),
-            )
-            .await?;
+        if delivery == Delivery::Fresh && !self.admit_pending_input_turn(&mut turn, &events).await?
+        {
+            return Ok(());
         }
         if turn.state == TaskState::Admitted {
             self.transition_turn(
@@ -2771,6 +2788,221 @@ impl Guard {
     /// The task id the session's grants are recorded under: the session id.
     fn grants_task(&self) -> Result<TaskId, String> {
         TaskId::new(self.session()?.to_string()).map_err(|e| e.to_string())
+    }
+
+    /// Re-sign each attempt: queued inputs or a slow download may outlive a URL.
+    /// Only unsupported images or a confirmed lost pod justify a relaunch.
+    async fn load_live_inputs(
+        &mut self,
+        turn: &tasks::TaskRow,
+        shutdown: &CancellationToken,
+    ) -> Result<LiveInputs, String> {
+        let handle = self
+            .row
+            .pod_handle
+            .clone()
+            .map(Handle)
+            .ok_or_else(|| "live input delivery has no pod handle".to_owned())?;
+        let mut error = String::new();
+        for attempt in 0..3 {
+            self.check_lease()?;
+            if shutdown.is_cancelled() || !self.input_turn_pending(turn).await? {
+                return Ok(LiveInputs::Failed);
+            }
+            let operation = async {
+                match crate::files::presign_inputs(&self.deps, &self.org()?, &turn.files).await {
+                    Ok(Some(files)) => match serde_json::from_str::<Value>(&files) {
+                        Ok(files) => self.deps.backend.fetch_inputs(&handle, &files).await,
+                        Err(_) => Err(daimyo_launcher::LaunchError::Inputs(
+                            "invalid presigned input list".into(),
+                        )),
+                    },
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(daimyo_launcher::LaunchError::Inputs(error)),
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                _ = self.lost.cancelled() => return self.check_lease().map(|_| LiveInputs::Failed),
+                _ = shutdown.cancelled() => return Ok(LiveInputs::Failed),
+                result = operation => result,
+            };
+            self.check_lease()?;
+            if !self.input_turn_pending(turn).await? {
+                return Ok(LiveInputs::Failed);
+            }
+            match result {
+                Ok(()) => {
+                    self.inputs_loaded = Some(turn.files.clone());
+                    return Ok(LiveInputs::Loaded);
+                }
+                Err(daimyo_launcher::LaunchError::InputsUnsupported) => {
+                    return Ok(LiveInputs::Restart);
+                }
+                Err(err) => error = err.to_string(),
+            }
+            let located = tokio::select! {
+                biased;
+                _ = self.lost.cancelled() => return self.check_lease().map(|_| LiveInputs::Failed),
+                _ = shutdown.cancelled() => return Ok(LiveInputs::Failed),
+                result = self.deps.backend.locate(&handle) => result,
+            };
+            self.check_lease()?;
+            if !self.input_turn_pending(turn).await? {
+                return Ok(LiveInputs::Failed);
+            }
+            if matches!(located, Ok(None)) {
+                self.check_lease()?;
+                self.note_pod_gone().await?;
+                return Ok(LiveInputs::Restart);
+            }
+            if attempt < 2 {
+                tokio::select! {
+                    biased;
+                    _ = self.lost.cancelled() => return self.check_lease().map(|_| LiveInputs::Failed),
+                    _ = shutdown.cancelled() => return Ok(LiveInputs::Failed),
+                    _ = tokio::time::sleep(Duration::from_secs(1 << attempt)) => {}
+                }
+            }
+        }
+        let paths = turn
+            .files
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|file| file["path"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = crate::redact::failure_message(&format!(
+            "input delivery failed after 3 attempts for {paths}: {error}"
+        ));
+        self.fail_pending_input_turn(turn, &message).await?;
+        Ok(LiveInputs::Failed)
+    }
+
+    async fn input_turn_pending(&self, turn: &tasks::TaskRow) -> Result<bool, String> {
+        self.check_lease()?;
+        let task = turn.task_id().map_err(|error| error.to_string())?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|error| error.to_string())?;
+        let current = tasks::get(&mut tx, &task)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.check_lease()?;
+        Ok(current.is_some_and(|turn| turn.state == TaskState::Pending))
+    }
+
+    async fn admit_pending_input_turn(
+        &self,
+        turn: &mut tasks::TaskRow,
+        events: &TaskEvents,
+    ) -> Result<bool, String> {
+        let task = turn.task_id().map_err(|error| error.to_string())?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some(current) = tasks::get(&mut tx, &task)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
+        if current.state != TaskState::Pending {
+            return Ok(false);
+        }
+        self.check_lease()?;
+        let (to, reason) =
+            next_state(TaskState::Pending, TaskInput::Admit).map_err(|error| error.to_string())?;
+        let transitioned = match tasks::transition(
+            &mut tx,
+            &task,
+            TaskState::Pending,
+            to,
+            reason,
+            TaskPatch::default(),
+            events.state(to, reason),
+            &events.state_subject(),
+        )
+        .await
+        {
+            Ok(transitioned) => transitioned,
+            Err(daimyo_store::StoreError::StaleState) => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
+        self.check_lease()?;
+        tx.commit().await.map_err(|error| error.to_string())?;
+        crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls).await;
+        turn.state = to;
+        Ok(true)
+    }
+
+    /// All failure edges commit together: adoption must never see a half-failed turn.
+    async fn fail_pending_input_turn(
+        &self,
+        turn: &tasks::TaskRow,
+        message: &str,
+    ) -> Result<(), String> {
+        let task = turn.task_id().map_err(|error| error.to_string())?;
+        let events = turn_events(turn)?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|error| error.to_string())?;
+        let current = tasks::get(&mut tx, &task)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !current.is_some_and(|turn| turn.state == TaskState::Pending) {
+            return Ok(());
+        }
+        let mut state = TaskState::Pending;
+        let mut admitted_calls = Vec::new();
+        for input in [
+            TaskInput::Admit,
+            TaskInput::Launched,
+            TaskInput::StartFailed,
+        ] {
+            self.check_lease()?;
+            let (to, reason) = next_state(state, input).map_err(|error| error.to_string())?;
+            let transitioned = match tasks::transition(
+                &mut tx,
+                &task,
+                state,
+                to,
+                reason,
+                TaskPatch {
+                    ended: to.is_terminal(),
+                    failure_message: to.is_terminal().then(|| message.to_owned()),
+                    ..TaskPatch::default()
+                },
+                events.state(to, reason),
+                &events.state_subject(),
+            )
+            .await
+            {
+                Ok(transitioned) => transitioned,
+                Err(daimyo_store::StoreError::StaleState) => return Ok(()),
+                Err(error) => return Err(error.to_string()),
+            };
+            admitted_calls.extend(transitioned.admitted_calls);
+            state = to;
+        }
+        sessions::touch(&mut tx, &self.session()?)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.check_lease()?;
+        tx.commit().await.map_err(|error| error.to_string())?;
+        crate::completion::settle_admitted_calls(&self.deps, &admitted_calls).await;
+        self.settle_terminal(&task).await;
+        Ok(())
     }
 
     /// Whether `turn` carries file inputs the live pod did not fetch.

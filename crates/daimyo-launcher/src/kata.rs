@@ -187,6 +187,26 @@ impl Backend for KataPodBackend {
         }
     }
 
+    async fn fetch_inputs(
+        &self,
+        handle: &Handle,
+        files: &serde_json::Value,
+    ) -> Result<(), LaunchError> {
+        let args = live_inputs_args(files);
+        let output = self
+            .exec_in_sidecar(handle, &args, Duration::from_secs(315))
+            .await
+            .map_err(classify_live_inputs_exec_error)?;
+        #[derive(Deserialize)]
+        struct Response {
+            status: u16,
+            body: serde_json::Value,
+        }
+        let response: Response = serde_json::from_slice(&output.stdout)
+            .map_err(|_| LaunchError::Inputs("invalid inputs --live response".into()))?;
+        parse_live_inputs_response(response.status, response.body, files)
+    }
+
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
         self.remove(&PodHandle::from_handle(handle)?).await
     }
@@ -818,6 +838,90 @@ fn terminated(pod: &Pod) -> Option<&ContainerStateTerminated> {
         })
 }
 
+fn live_inputs_args(files: &serde_json::Value) -> Vec<String> {
+    vec![
+        "inputs".into(),
+        "--live".into(),
+        "--list".into(),
+        files.to_string(),
+    ]
+}
+
+fn classify_live_inputs_exec_error(error: LaunchError) -> LaunchError {
+    if let LaunchError::Handle(detail) = &error {
+        // --live must be first: old inputs parsers reject it before any
+        // filesystem or network effects, unlike an unknown top-level command.
+        if !detail.contains("delivering inputs:")
+            && detail.contains("unknown inputs argument --live")
+        {
+            return LaunchError::InputsUnsupported;
+        }
+    }
+    error
+}
+
+#[cfg(test)]
+async fn check_inputs_response(
+    response: reqwest::Response,
+    files: &serde_json::Value,
+) -> Result<(), LaunchError> {
+    let status = response.status().as_u16();
+    let body = if status == 200 {
+        response
+            .json()
+            .await
+            .map_err(|_| LaunchError::Inputs("invalid sidecar response".into()))?
+    } else {
+        serde_json::Value::Null
+    };
+    parse_live_inputs_response(status, body, files)
+}
+
+/// Validate the complete per-file acknowledgement before delivering a turn.
+fn parse_live_inputs_response(
+    status: u16,
+    body: serde_json::Value,
+    files: &serde_json::Value,
+) -> Result<(), LaunchError> {
+    match status {
+        404 | 405 | 501 => return Err(LaunchError::InputsUnsupported),
+        200 => {}
+        status => {
+            return Err(LaunchError::Inputs(format!(
+                "sidecar answered HTTP {status}"
+            )));
+        }
+    }
+    #[derive(Deserialize)]
+    struct FileResult {
+        path: String,
+        bytes: u64,
+        error: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Results {
+        files: Vec<FileResult>,
+    }
+    let result: Results = serde_json::from_value(body)
+        .map_err(|_| LaunchError::Inputs("invalid sidecar response".into()))?;
+    let expected = files
+        .as_array()
+        .ok_or_else(|| LaunchError::Inputs("inputs are not a list".into()))?;
+    if result.files.len() != expected.len() {
+        return Err(LaunchError::Inputs("incomplete sidecar response".into()));
+    }
+    for (file, expected) in result.files.iter().zip(expected) {
+        if expected["path"].as_str() != Some(file.path.as_str()) {
+            return Err(LaunchError::Inputs("sidecar response path mismatch".into()));
+        }
+        if let Some(error) = &file.error {
+            return Err(LaunchError::Inputs(format!("{}: {error}", file.path)));
+        }
+        let _ = file.bytes;
+    }
+    Ok(())
+}
+
 fn failure_detail(pod: &Pod) -> String {
     match terminated(pod) {
         Some(state) => format!(
@@ -846,6 +950,101 @@ impl From<String> for LaunchError {
 mod pod_state_tests {
     use super::*;
     use k8s_openapi::api::core::v1::{ContainerState, ContainerStatus, PodStatus};
+
+    #[test]
+    fn live_inputs_exec_uses_sidecar_binary_and_safe_live_flag() {
+        let files = serde_json::json!([{"url":"https://example.invalid/object","path":"n.txt"}]);
+        let command = manifest::sidecar_argv(&live_inputs_args(&files));
+        assert_eq!(
+            command,
+            vec![
+                crate::SIDECAR_BIN.to_owned(),
+                "inputs".into(),
+                "--live".into(),
+                "--list".into(),
+                files.to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn live_inputs_exec_only_old_live_argument_error_is_unsupported() {
+        assert!(matches!(
+            classify_live_inputs_exec_error(LaunchError::Handle(
+                "sidecar exited 1: snapshot request: unknown inputs argument --live".into()
+            )),
+            LaunchError::InputsUnsupported
+        ));
+        for error in [
+            "sidecar exited 1: delivering inputs: connection refused",
+            "sidecar exited 1: delivering inputs: unknown inputs argument --live",
+            "sidecar exited 1: address already in use",
+            "sidecar exited 1: unknown command",
+            "sidecar exited 1: unexpected failure",
+        ] {
+            assert!(matches!(
+                classify_live_inputs_exec_error(LaunchError::Handle(error.into())),
+                LaunchError::Handle(_)
+            ));
+        }
+    }
+
+    fn input_response(status: u16, body: &str) -> reqwest::Response {
+        http::Response::builder()
+            .status(status)
+            .body(body.to_owned())
+            .unwrap()
+            .into()
+    }
+
+    #[tokio::test]
+    async fn live_inputs_response_requires_every_file_success() {
+        let files = serde_json::json!([
+            {"url": "https://example.invalid/one", "path": "one.txt"},
+            {"url": "https://example.invalid/two", "path": "two.txt"}
+        ]);
+        check_inputs_response(
+            input_response(
+                200,
+                r#"{"files":[{"path":"one.txt","bytes":4},{"path":"two.txt","bytes":0}]}"#,
+            ),
+            &files,
+        )
+        .await
+        .unwrap();
+        let error = check_inputs_response(input_response(200,
+            r#"{"files":[{"path":"one.txt","bytes":4},{"path":"two.txt","bytes":0,"error":"download failed"}]}"#
+        ), &files).await.unwrap_err();
+        assert!(matches!(error, LaunchError::Inputs(_)));
+        assert!(error.to_string().contains("two.txt"));
+        for body in [
+            r#"{"files":[{"path":"one.txt","bytes":4}]}"#,
+            r#"{"files":[{"path":"wrong.txt","bytes":4},{"path":"two.txt","bytes":0}]}"#,
+            r#"{"files":[{"path":"one.txt"},{"path":"two.txt","bytes":0}]}"#,
+            "not json",
+        ] {
+            assert!(matches!(
+                check_inputs_response(input_response(200, body), &files).await,
+                Err(LaunchError::Inputs(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn live_inputs_response_only_unsupported_statuses_allow_fallback() {
+        for status in [404, 405, 501] {
+            assert!(matches!(
+                check_inputs_response(input_response(status, ""), &serde_json::json!([])).await,
+                Err(LaunchError::InputsUnsupported)
+            ));
+        }
+        for status in [400, 401, 403, 408, 429, 500, 503] {
+            assert!(matches!(
+                check_inputs_response(input_response(status, ""), &serde_json::json!([])).await,
+                Err(LaunchError::Inputs(_))
+            ));
+        }
+    }
 
     /// A pod in `phase` whose agent container is in `state`.
     fn pod_in(phase: &str, state: ContainerState) -> Pod {

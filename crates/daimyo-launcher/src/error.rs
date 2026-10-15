@@ -52,6 +52,12 @@ pub enum LaunchError {
     /// A sidecar command was still running when its timeout ran out.
     #[error("sidecar command did not finish within {0:?}")]
     ExecTimeout(Duration),
+    /// The backend or sidecar image does not support live input delivery.
+    #[error("live input delivery is unsupported")]
+    InputsUnsupported,
+    /// A live input request failed without proving the pod unusable.
+    #[error("live input delivery: {0}")]
+    Inputs(String),
 }
 
 impl LaunchError {

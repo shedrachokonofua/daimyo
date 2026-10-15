@@ -146,7 +146,8 @@ fn install_crypto_provider() {
 /// `snapshot` and `restore` are one-shot: the engine runs `snapshot` through
 /// `pods/exec`, and `restore` is the session init container. `memory-sync` is
 /// one-shot too: the engine runs it at task and turn end and before a session
-/// snapshot (§11c.3). `conformance` serves the conformance kit's fake
+/// snapshot (§11c.3). `inputs --live` forwards a live input list to the guest's
+/// loopback HTTP endpoint through exec. `conformance` serves the conformance kit's fake
 /// upstreams behind in-memory grants (§13.7). With no subcommand the process
 /// is the native sidecar.
 async fn run() -> Result<(), Error> {

@@ -1,15 +1,107 @@
-//! Fetches a task's file inputs into `/workspace/inputs` before the agent
-//! starts (§11c.2).
+//! Fetches initial and live file inputs into `/workspace/inputs` (§11c.2).
 //!
 //! The engine passes a list of presigned GETs and the relative path each
 //! lands at. Every path is checked to stay inside the destination, so a
 //! `..` segment cannot write elsewhere in the workspace.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use tokio::time::Instant;
 
 use url::Url;
 
 use crate::error::Error;
+
+const MAX_BYTES: u64 = 1024 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(5 * 60);
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(serde::Serialize)]
+struct FileResult {
+    path: String,
+    bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Shares the journal's loopback-only HTTP surface; no separate credentials.
+pub async fn serve<B>(request: Request<B>) -> Response<Full<Bytes>>
+where
+    B: hyper::body::Body<Data = Bytes>,
+{
+    serve_at(request, Path::new("/workspace/inputs"), MAX_BYTES, TIMEOUT).await
+}
+
+async fn serve_at<B>(
+    request: Request<B>,
+    dir: &Path,
+    limit: u64,
+    timeout: Duration,
+) -> Response<Full<Bytes>>
+where
+    B: hyper::body::Body<Data = Bytes>,
+{
+    if request.method() != Method::POST {
+        return json_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            serde_json::json!({"error": "POST required"}),
+        );
+    }
+    let deadline = Instant::now() + timeout;
+    let body = match tokio::time::timeout_at(deadline, request.into_body().collect()).await {
+        Ok(Ok(body)) => body.to_bytes(),
+        Ok(Err(_)) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error": "unreadable body"}),
+            );
+        }
+        Err(_) => {
+            return json_response(
+                StatusCode::REQUEST_TIMEOUT,
+                serde_json::json!({"error": "input request timed out"}),
+            );
+        }
+    };
+    let files: Vec<InputFile> = match serde_json::from_slice(&body) {
+        Ok(files) => files,
+        Err(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error": "expected input list of {url,path}"}),
+            );
+        }
+    };
+    let client = reqwest::Client::new();
+    let mut remaining = limit;
+    let mut results = Vec::with_capacity(files.len());
+    for file in files {
+        let result = fetch(&client, &file, dir, &mut remaining, deadline).await;
+        let (bytes, error) = match result {
+            Ok(bytes) => (bytes, None),
+            Err(error) => (0, Some(error.to_string())),
+        };
+        results.push(FileResult {
+            path: file.path,
+            bytes,
+            error,
+        });
+    }
+    json_response(StatusCode::OK, serde_json::json!({"files": results}))
+}
+
+fn json_response(status: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .expect("static response is valid")
+}
 
 /// One file to fetch.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -20,22 +112,63 @@ pub struct InputFile {
     pub path: String,
 }
 
-/// Runs `inputs --list <json> --dir <path>`.
+/// Runs initial `inputs --list <json> --dir <path>` or live `inputs --live --list <json>`.
 pub async fn inputs_command(args: &[String]) -> std::result::Result<(), Error> {
+    // Old images reject --live in their existing parser before doing any I/O.
+    if args.first().is_some_and(|arg| arg == "--live") {
+        return live_inputs_command(&args[1..]).await;
+    }
     let (list, dir) = parse(args)?;
     let files: Vec<InputFile> =
         serde_json::from_str(&list).map_err(|error| Error::SnapshotRequest(error.to_string()))?;
+    let client = reqwest::Client::new();
+    let mut remaining = MAX_BYTES;
+    let deadline = Instant::now() + TIMEOUT;
     for file in &files {
-        let target = safe_join(&dir, &file.path)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                Error::SnapshotRequest(format!("creating {}: {error}", parent.display()))
-            })?;
-        }
-        download(&file.url, &target).await?;
+        fetch(&client, file, &dir, &mut remaining, deadline).await?;
     }
     tracing::info!(count = files.len(), dir = %dir.display(), "fetched file inputs");
     Ok(())
+}
+
+/// Forwards `inputs --live --list <json>` to the guest's loopback sidecar.
+/// Prints `{status,body}` even for HTTP errors; only transport/protocol failures exit nonzero.
+async fn live_inputs_command(args: &[String]) -> Result<(), Error> {
+    let list = match args {
+        [flag, list] if flag == "--list" => list,
+        _ => {
+            return Err(Error::SnapshotRequest(
+                "delivering inputs: expected --list <json>".to_owned(),
+            ));
+        }
+    };
+    let result = deliver_inputs_at(list, "http://127.0.0.1:15000/inputs").await?;
+    println!("{result}");
+    Ok(())
+}
+
+async fn deliver_inputs_at(list: &str, endpoint: &str) -> Result<serde_json::Value, Error> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(310))
+        .build()
+        .map_err(|error| {
+            Error::SnapshotRequest(format!("delivering inputs: {}", error.without_url()))
+        })?;
+    let response = client
+        .post(endpoint)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(list.to_owned())
+        .send()
+        .await
+        .map_err(|error| {
+            Error::SnapshotRequest(format!("delivering inputs: {}", error.without_url()))
+        })?;
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.map_err(|_| {
+        Error::SnapshotRequest("delivering inputs: invalid JSON response".to_owned())
+    })?;
+    Ok(serde_json::json!({"status": status, "body": body}))
 }
 
 /// `--list` is the JSON list; `--dir` is where the files land.
@@ -88,34 +221,121 @@ fn safe_join(dir: &Path, path: &str) -> std::result::Result<PathBuf, Error> {
     Ok(out)
 }
 
-/// Downloads `url` into `target`.
-async fn download(url: &Url, target: &Path) -> std::result::Result<(), Error> {
-    let response = reqwest::get(url.clone())
-        .await
-        .map_err(|error| Error::SnapshotRequest(format!("fetching {url}: {error}")))?;
+async fn fetch(
+    client: &reqwest::Client,
+    file: &InputFile,
+    dir: &Path,
+    remaining: &mut u64,
+    deadline: Instant,
+) -> Result<u64, Error> {
+    let target = safe_join(dir, &file.path)?;
+    match tokio::time::timeout_at(
+        deadline,
+        download(client, &file.url, &target, remaining, deadline),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(Error::SnapshotRequest("input request timed out".to_owned())),
+    }
+}
+
+/// Removes the sibling temporary file on errors, timeout, or cancellation.
+struct Temporary(PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Streams into a private sibling, then replaces the destination in one rename.
+async fn download(
+    client: &reqwest::Client,
+    url: &Url,
+    target: &Path,
+    remaining: &mut u64,
+    deadline: Instant,
+) -> Result<u64, Error> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    if Instant::now() >= deadline {
+        return Err(Error::SnapshotRequest("input request timed out".to_owned()));
+    }
+    let response = client.get(url.clone()).send().await.map_err(|error| {
+        Error::SnapshotRequest(format!("fetching input: {}", error.without_url()))
+    })?;
     if !response.status().is_success() {
         return Err(Error::SnapshotRequest(format!(
-            "fetching {url}: {}",
+            "fetching input: {}",
             response.status()
         )));
     }
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::File::create(target).await.map_err(|error| {
-        Error::SnapshotRequest(format!("creating {}: {error}", target.display()))
-    })?;
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|error| Error::SnapshotRequest(format!("reading {url}: {error}")))?;
-        file.write_all(&chunk).await.map_err(|error| {
-            Error::SnapshotRequest(format!("writing {}: {error}", target.display()))
-        })?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > *remaining)
+    {
+        return Err(Error::SnapshotRequest(
+            "input byte limit exceeded".to_owned(),
+        ));
     }
-    file.flush().await.map_err(|error| {
-        Error::SnapshotRequest(format!("flushing {}: {error}", target.display()))
-    })?;
-    Ok(())
+    let parent = target.parent().expect("joined input has a parent");
+    std::fs::create_dir_all(parent)
+        .map_err(|error| Error::SnapshotRequest(format!("creating input directory: {error}")))?;
+    // create_new prevents following a pre-existing temporary-file symlink.
+    let (temporary, file) = loop {
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(
+            ".daimyo-input-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => break (Temporary(path), file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(Error::SnapshotRequest(format!(
+                    "creating input temporary file: {error}"
+                )));
+            }
+        }
+    };
+    let mut file = tokio::fs::File::from_std(file);
+    let mut stream = response.bytes_stream();
+    let mut bytes = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| {
+            Error::SnapshotRequest(format!("reading input: {}", error.without_url()))
+        })?;
+        let length = chunk.len() as u64;
+        if length > *remaining {
+            *remaining = 0;
+            return Err(Error::SnapshotRequest(
+                "input byte limit exceeded".to_owned(),
+            ));
+        }
+        // Failed transfers still consume their share of the request's byte budget.
+        *remaining -= length;
+        file.write_all(&chunk)
+            .await
+            .map_err(|error| Error::SnapshotRequest(format!("writing input: {error}")))?;
+        bytes += length;
+    }
+    file.flush()
+        .await
+        .map_err(|error| Error::SnapshotRequest(format!("flushing input: {error}")))?;
+    drop(file);
+    if Instant::now() >= deadline {
+        return Err(Error::SnapshotRequest("input request timed out".to_owned()));
+    }
+    // Synchronous rename has no cancellation point that could commit after timeout.
+    std::fs::rename(&temporary.0, target)
+        .map_err(|error| Error::SnapshotRequest(format!("replacing input: {error}")))?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -137,7 +357,16 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let target = std::env::temp_dir().join(format!("daimyo-input-{}", ulid::Ulid::generate()));
-        download(&url, &target).await.unwrap();
+        let mut remaining = MAX_BYTES;
+        download(
+            &reqwest::Client::new(),
+            &url,
+            &target,
+            &mut remaining,
+            Instant::now() + TIMEOUT,
+        )
+        .await
+        .unwrap();
         use std::io::Read;
         let mut file = std::fs::File::open(&target).unwrap();
         let mut buffer = [0; 64 * 1024];
@@ -169,5 +398,337 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("daimyo-inputs-{}", ulid::Ulid::generate()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn assert_no_temporary_files(&self) {
+            for entry in std::fs::read_dir(&self.0).unwrap() {
+                assert!(
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".daimyo-input-")
+                );
+            }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn upstream(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, server)
+    }
+
+    async fn post(
+        dir: &Path,
+        body: serde_json::Value,
+        limit: u64,
+        timeout: Duration,
+    ) -> serde_json::Value {
+        let request = Request::post("/inputs")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap();
+        let response = serve_at(request, dir, limit, timeout).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn endpoint_writes_expanded_inputs_and_reports_traversal_per_file() {
+        let dir = TestDir::new();
+        let (url, server) =
+            upstream(axum::Router::new().route("/file", axum::routing::get(|| async { "new" })))
+                .await;
+        // A single prefix can expand beyond the spec's 32 input-entry limit.
+        let mut files: Vec<_> = (0..40).map(|index| serde_json::json!({"url": format!("{url}/file"), "path": format!("nested/{index}.txt")})).collect();
+        files.push(serde_json::json!({"url": format!("{url}/file"), "path": "../outside"}));
+        let result = post(&dir.0, serde_json::json!(files), MAX_BYTES, TIMEOUT).await;
+        assert_eq!(result["files"].as_array().unwrap().len(), 41);
+        for index in 0..40 {
+            assert_eq!(result["files"][index]["bytes"], 3);
+            assert!(result["files"][index].get("error").is_none());
+            assert_eq!(
+                std::fs::read(dir.0.join(format!("nested/{index}.txt"))).unwrap(),
+                b"new"
+            );
+        }
+        assert_eq!(result["files"][40]["path"], "../outside");
+        assert_eq!(result["files"][40]["bytes"], 0);
+        assert!(
+            result["files"][40]["error"]
+                .as_str()
+                .unwrap()
+                .contains("escapes")
+        );
+        dir.assert_no_temporary_files();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn endpoint_rejects_bad_request_and_wrong_method() {
+        let dir = TestDir::new();
+        let request = Request::post("/inputs")
+            .body(Full::new(Bytes::from_static(b"not JSON")))
+            .unwrap();
+        assert_eq!(
+            serve_at(request, &dir.0, MAX_BYTES, TIMEOUT).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let request = Request::get("/inputs")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            serve_at(request, &dir.0, MAX_BYTES, TIMEOUT).await.status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
+    #[tokio::test]
+    async fn total_limit_and_http_errors_preserve_old_files_without_urls() {
+        let dir = TestDir::new();
+        std::fs::write(dir.0.join("old"), b"old").unwrap();
+        let app = axum::Router::new()
+            .route("/file", axum::routing::get(|| async { "1234" }))
+            .route(
+                "/failed",
+                axum::routing::get(|| async { StatusCode::FORBIDDEN }),
+            );
+        let (url, server) = upstream(app).await;
+        let result = post(
+            &dir.0,
+            serde_json::json!([
+                {"url": format!("{url}/file"), "path": "first"},
+                {"url": format!("{url}/file"), "path": "old"},
+                {"url": format!("{url}/failed?secret=credential"), "path": "old"}
+            ]),
+            6,
+            TIMEOUT,
+        )
+        .await;
+        assert_eq!(result["files"][0]["bytes"], 4);
+        assert!(
+            result["files"][1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("byte limit")
+        );
+        let error = result["files"][2]["error"].as_str().unwrap();
+        assert!(error.contains("403"));
+        assert!(!error.contains("credential"));
+        assert!(!error.contains(&url));
+        assert_eq!(std::fs::read(dir.0.join("old")).unwrap(), b"old");
+        dir.assert_no_temporary_files();
+        server.abort();
+    }
+
+    async fn streamed_case(finish: &str) {
+        let dir = TestDir::new();
+        std::fs::write(dir.0.join("old"), b"old").unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        let receiver = std::sync::Arc::new(tokio::sync::Mutex::new(Some(receiver)));
+        let app = axum::Router::new().route(
+            "/file",
+            axum::routing::get(move || {
+                let receiver = receiver.clone();
+                async move {
+                    let receiver = receiver.lock().await.take().unwrap();
+                    axum::body::Body::from_stream(futures_util::stream::unfold(
+                        receiver,
+                        |mut receiver| async move {
+                            receiver.recv().await.map(|chunk| (chunk, receiver))
+                        },
+                    ))
+                }
+            }),
+        );
+        let (url, server) = upstream(app).await;
+        let path = dir.0.clone();
+        let timeout = if finish == "timeout" {
+            Duration::from_secs(2)
+        } else {
+            TIMEOUT
+        };
+        let limit = if finish == "limit" { 4 } else { MAX_BYTES };
+        let pending = tokio::spawn(async move {
+            post(&path, serde_json::json!([{"url": format!("{url}/file?secret=credential"), "path": "old"}]), limit, timeout).await
+        });
+        sender.send(Ok(Bytes::from_static(b"new"))).await.unwrap();
+        // Wait for the first chunk to actually reach the sibling temporary file.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let written = std::fs::read_dir(&dir.0).unwrap().any(|entry| {
+                    let entry = entry.unwrap();
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".daimyo-input-")
+                        && entry.metadata().unwrap().len() == 3
+                });
+                if written {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(dir.0.join("old")).unwrap(), b"old");
+        match finish {
+            "success" => drop(sender),
+            "failure" => {
+                sender
+                    .send(Err(std::io::Error::other("broken upstream")))
+                    .await
+                    .unwrap();
+                drop(sender);
+            }
+            "limit" => {
+                sender
+                    .send(Ok(Bytes::from_static(b"too much")))
+                    .await
+                    .unwrap();
+                drop(sender);
+            }
+            "timeout" => {}
+            _ => unreachable!(),
+        }
+        let result = pending.await.unwrap();
+        if finish == "success" {
+            assert_eq!(result["files"][0]["bytes"], 3);
+            assert_eq!(std::fs::read(dir.0.join("old")).unwrap(), b"new");
+        } else {
+            let error = result["files"][0]["error"].as_str().unwrap();
+            assert!(!error.contains("credential"));
+            assert_eq!(result["files"][0]["bytes"], 0);
+            assert_eq!(std::fs::read(dir.0.join("old")).unwrap(), b"old");
+            if finish == "limit" {
+                assert!(error.contains("byte limit"));
+            }
+            if finish == "timeout" {
+                assert!(error.contains("timed out"));
+            }
+        }
+        dir.assert_no_temporary_files();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn replaces_old_file_only_after_complete_download() {
+        streamed_case("success").await;
+    }
+
+    #[tokio::test]
+    async fn broken_stream_preserves_old_file_and_cleans_temporary_file() {
+        streamed_case("failure").await;
+    }
+
+    #[tokio::test]
+    async fn streaming_limit_preserves_old_file_and_cleans_temporary_file() {
+        streamed_case("limit").await;
+    }
+
+    #[tokio::test]
+    async fn deadline_preserves_old_file_and_cleans_temporary_file() {
+        streamed_case("timeout").await;
+    }
+
+    #[tokio::test]
+    async fn request_body_must_arrive_before_deadline() {
+        let dir = TestDir::new();
+        let body = axum::body::Body::from_stream(futures_util::stream::pending::<
+            Result<Bytes, std::io::Error>,
+        >());
+        let request = Request::post("/inputs").body(body).unwrap();
+        let response = serve_at(request, &dir.0, MAX_BYTES, Duration::from_millis(10)).await;
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        dir.assert_no_temporary_files();
+    }
+
+    #[tokio::test]
+    async fn delivery_helper_forwards_to_http_endpoint_and_preserves_status() {
+        let dir = TestDir::new();
+        let (source, source_server) = upstream(
+            axum::Router::new().route("/file", axum::routing::get(|| async { "delivered" })),
+        )
+        .await;
+        let directory = dir.0.clone();
+        let app = axum::Router::new().route(
+            "/inputs",
+            axum::routing::post(move |request: Request<axum::body::Body>| {
+                let directory = directory.clone();
+                async move { serve_at(request, &directory, MAX_BYTES, TIMEOUT).await }
+            }),
+        );
+        let (sidecar, sidecar_server) = upstream(app).await;
+        let endpoint = format!("{sidecar}/inputs");
+        let list =
+            serde_json::json!([{"url": format!("{source}/file"), "path": "forwarded"}]).to_string();
+        let result = deliver_inputs_at(&list, &endpoint).await.unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({"status": 200, "body": {"files": [{"path": "forwarded", "bytes": 9}]}})
+        );
+        assert_eq!(
+            std::fs::read(dir.0.join("forwarded")).unwrap(),
+            b"delivered"
+        );
+        let malformed = deliver_inputs_at("not JSON", &endpoint).await.unwrap();
+        assert_eq!(malformed["status"], 400);
+        assert!(malformed["body"]["error"].is_string());
+        dir.assert_no_temporary_files();
+        sidecar_server.abort();
+        source_server.abort();
+    }
+
+    #[tokio::test]
+    async fn delivery_helper_distinguishes_transport_and_non_json_failures() {
+        let (url, server) = upstream(
+            axum::Router::new().route("/inputs", axum::routing::post(|| async { "not JSON" })),
+        )
+        .await;
+        let error = deliver_inputs_at("[]", &format!("{url}/inputs"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("delivering inputs: invalid JSON response"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = format!("http://{}/inputs", listener.local_addr().unwrap());
+        drop(listener);
+        let error = deliver_inputs_at("[]", &unreachable)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("delivering inputs:"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn live_flag_dispatches_before_initial_input_parser() {
+        let error = inputs_command(&["--live".to_owned()])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("delivering inputs: expected --list <json>"));
+        let legacy_error = parse(&["--live".to_owned(), "--list".to_owned(), "[]".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(legacy_error.contains("unknown inputs argument --live"));
     }
 }

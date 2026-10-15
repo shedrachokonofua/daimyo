@@ -64,6 +64,13 @@ pub trait Backend: Send + Sync {
     /// Deletes everything `start` created. A second call is a no-op.
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError>;
 
+    /// Fetches presigned `{url,path}` inputs into the live pod before a turn.
+    /// Success means every file was committed; older images/backends explicitly
+    /// answer unsupported so the engine can use the init-container fallback.
+    async fn fetch_inputs(&self, _handle: &Handle, _files: &Value) -> Result<(), LaunchError> {
+        Err(LaunchError::InputsUnsupported)
+    }
+
     /// Runs the sidecar binary ([`crate::SIDECAR_BIN`]) with `args` inside
     /// the sidecar container and returns its output.
     ///

@@ -324,6 +324,69 @@ fn a_session_pod_restores_then_mounts_the_workspace_read_only() {
     insta::assert_yaml_snapshot!("session-pod", pod);
 }
 
+#[test]
+fn a_session_sidecar_can_write_only_the_inputs_subdirectory() {
+    for files in [
+        None,
+        Some(
+            json!([{
+                "url": "https://s3.example/n.txt", "path": "n.txt"
+            }])
+            .to_string(),
+        ),
+    ] {
+        let mut spec = spec();
+        spec.workspace_readonly_in_sidecar = true;
+        spec.files = files;
+        let pod = manifest::task_objects(&spec, &config()).pod.spec.unwrap();
+        let security = pod.security_context.unwrap();
+        assert_eq!(security.fs_group, security.run_as_group);
+        assert!(
+            security.fs_group.is_some(),
+            "new subPath inherits group-writable emptyDir mode"
+        );
+        let init = pod.init_containers.unwrap();
+        let sidecar = init
+            .iter()
+            .find(|container| container.name == SIDECAR_CONTAINER)
+            .unwrap();
+        assert_eq!(
+            sidecar
+                .security_context
+                .as_ref()
+                .unwrap()
+                .read_only_root_filesystem,
+            Some(true)
+        );
+        let mounts = sidecar.volume_mounts.as_ref().unwrap();
+        let workspace = mounts
+            .iter()
+            .find(|mount| mount.mount_path == "/workspace")
+            .unwrap();
+        assert_eq!(workspace.read_only, Some(true));
+        assert_eq!(workspace.sub_path, None);
+        let inputs = mounts
+            .iter()
+            .find(|mount| mount.mount_path == "/workspace/inputs")
+            .unwrap();
+        assert_eq!(
+            inputs.name, workspace.name,
+            "same volume as the agent's workspace"
+        );
+        assert_eq!(inputs.sub_path.as_deref(), Some("inputs"));
+        assert_eq!(inputs.read_only, Some(false));
+        let writable_workspace: Vec<_> = mounts
+            .iter()
+            .filter(|mount| mount.name == workspace.name && mount.read_only != Some(true))
+            .map(|mount| mount.mount_path.as_str())
+            .collect();
+        assert_eq!(writable_workspace, vec!["/workspace/inputs"]);
+        if spec.files.is_none() {
+            assert_eq!(init.len(), 1, "empty-input pods need no extra init command");
+        }
+    }
+}
+
 #[tokio::test]
 async fn fake_backend_serves_the_echo_agent() {
     let backend = FakeBackend::new();

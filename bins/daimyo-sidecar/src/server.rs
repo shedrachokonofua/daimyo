@@ -433,6 +433,9 @@ async fn readiness_response(
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     // The journal shares the readiness port (section 8.7): the agent reaches it
     // at 127.0.0.1:15000 and nothing else binds there.
+    if request.uri().path() == "/inputs" {
+        return Ok(crate::inputs::serve(request).await);
+    }
     if request.uri().path().starts_with("/journal/") {
         return Ok(journal::serve(&journal, request).await);
     }

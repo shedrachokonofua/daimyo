@@ -2184,6 +2184,12 @@ struct RecordingBackend {
     specs: std::sync::Mutex<Vec<LaunchSpec>>,
     seen: std::sync::Arc<std::sync::Mutex<Vec<daimyo_types::contract::TaskMessage>>>,
     ids: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    live_inputs: parking_lot::Mutex<Vec<(Value, usize)>>,
+    input_mode: std::sync::atomic::AtomicUsize,
+    finishes: std::sync::atomic::AtomicUsize,
+    input_started: tokio::sync::Notify,
+    input_release: tokio::sync::Notify,
+    input_finished: tokio::sync::Notify,
 }
 
 impl RecordingBackend {
@@ -2193,6 +2199,12 @@ impl RecordingBackend {
             specs: std::sync::Mutex::new(Vec::new()),
             seen: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             ids: Default::default(),
+            live_inputs: Default::default(),
+            input_mode: Default::default(),
+            finishes: Default::default(),
+            input_started: Default::default(),
+            input_release: Default::default(),
+            input_finished: Default::default(),
         })
     }
 
@@ -2227,7 +2239,57 @@ impl Backend for RecordingBackend {
     ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
         self.inner.read_grants(handle).await
     }
+    async fn fetch_inputs(&self, handle: &Handle, files: &Value) -> Result<(), LaunchError> {
+        self.live_inputs
+            .lock()
+            .push((files.clone(), self.messages().len()));
+        match self.input_mode.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => return Err(LaunchError::InputsUnsupported),
+            2 => {
+                return Err(LaunchError::Inputs(
+                    "notes/n.txt: object download failed".into(),
+                ));
+            }
+            3 => {
+                self.inner.finish(handle).await?;
+                return Err(LaunchError::Inputs("sidecar disappeared".into()));
+            }
+            4 => {
+                struct Finished<'a>(&'a tokio::sync::Notify);
+                impl Drop for Finished<'_> {
+                    fn drop(&mut self) {
+                        self.0.notify_one();
+                    }
+                }
+                let _finished = Finished(&self.input_finished);
+                self.input_started.notify_one();
+                self.input_release.notified().await;
+                return Err(LaunchError::Inputs(
+                    "notes/n.txt: held download failed".into(),
+                ));
+            }
+            _ => {}
+        }
+        for file in files.as_array().expect("input list") {
+            let response = reqwest::get(file["url"].as_str().expect("presigned url"))
+                .await
+                .map_err(|_| LaunchError::Inputs("download failed".into()))?;
+            if !response.status().is_success() {
+                return Err(LaunchError::Inputs(format!(
+                    "{}: download failed",
+                    file["path"]
+                )));
+            }
+            response
+                .bytes()
+                .await
+                .map_err(|_| LaunchError::Inputs("download body failed".into()))?;
+        }
+        Ok(())
+    }
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.finishes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.finish(handle).await
     }
     async fn exec_in_sidecar(
@@ -5607,6 +5669,241 @@ async fn a_session_turn_file_inputs_reach_the_pod() {
         url.contains("X-Amz-Signature") || url.contains("Signature"),
         "the url is presigned: {url}"
     );
+}
+
+#[tokio::test]
+async fn hot_live_inputs_second_and_third_turns_do_not_relaunch() {
+    hot_live_inputs_scenario(0).await;
+}
+
+#[tokio::test]
+async fn hot_live_inputs_unsupported_endpoint_relaunches() {
+    hot_live_inputs_scenario(1).await;
+}
+
+#[tokio::test]
+async fn hot_live_inputs_download_failure_is_bounded_and_keeps_pod() {
+    hot_live_inputs_scenario(2).await;
+}
+
+#[tokio::test]
+async fn hot_live_inputs_confirmed_gone_pod_relaunches() {
+    hot_live_inputs_scenario(3).await;
+}
+
+#[tokio::test]
+async fn hot_live_inputs_cancelled_pending_turn_is_skipped_without_retry() {
+    interrupted_hot_live_inputs(false).await;
+}
+
+#[tokio::test]
+async fn hot_live_inputs_lease_loss_aborts_fetch_without_touching_turn() {
+    interrupted_hot_live_inputs(true).await;
+}
+
+async fn interrupted_hot_live_inputs(lose_lease: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
+    let key = format!("users/shdrch/{}", ulid::Ulid::generate());
+    upload_owned(&harness, &key, b"held attachment").await;
+    let (deps, backend) = deps_with_capture(&harness, RecordingBackend::new());
+    let deps = with_cfg(&deps, |cfg| {
+        cfg.lease_renew = Duration::from_millis(50);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(deps.clone());
+    send(&sessions, &harness, &created.id, 1).await;
+    until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
+    backend.input_mode.store(4, SeqCst);
+    let turn = sessions
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: false,
+                idempotency_key: "held-inputs".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: vec![daimyo_types::files::FileInput {
+                    key: Some(key),
+                    prefix: None,
+                    path: "notes/n.txt".into(),
+                }],
+                outcome: None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), backend.input_started.notified())
+        .await
+        .unwrap();
+    if lose_lease {
+        freeze_lease(&harness, &created.id).await;
+        tokio::time::timeout(Duration::from_secs(10), backend.input_finished.notified())
+            .await
+            .expect("lease loss drops the in-flight download without waiting for it");
+    } else {
+        daimyo_engine::Admission::new(deps.clone())
+            .cancel(&principal, &turn.task.id, None)
+            .await
+            .unwrap();
+        backend.input_mode.store(0, SeqCst);
+        backend.input_release.notify_one();
+        send(&sessions, &harness, &created.id, 3).await;
+        until_turn(&harness, &created.id, |turn| {
+            numbered(turn, 3) && turn.state.is_terminal()
+        })
+        .await;
+    }
+    shutdown.cancel();
+    engine.await.unwrap();
+    assert_eq!(
+        backend.live_inputs.lock().len(),
+        1,
+        "no retries after cancellation or lease loss"
+    );
+    assert_eq!(backend.specs().len(), 1);
+    assert_eq!(backend.finishes.load(SeqCst), 0);
+    assert_eq!(backend.messages().len(), if lose_lease { 1 } else { 2 });
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let state: String = sqlx::query_scalar("SELECT state::text FROM tasks WHERE id = $1")
+        .bind(turn.task.id.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(state, if lose_lease { "pending" } else { "canceled" });
+}
+
+async fn hot_live_inputs_scenario(mode: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
+    let key = format!("users/shdrch/{}", ulid::Ulid::generate());
+    let other = format!("users/shdrch/{}", ulid::Ulid::generate());
+    upload_owned(&harness, &key, b"second attachment").await;
+    upload_owned(&harness, &other, b"third attachment").await;
+    let (deps, backend) = deps_with_capture(&harness, RecordingBackend::new());
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(deps.clone());
+    let mut failed_id = None;
+    for n in 1..=4 {
+        if n == 2 {
+            backend.input_mode.store(mode, SeqCst);
+        } else if n == 3 {
+            backend.input_mode.store(0, SeqCst);
+        }
+        let files = if n == 1 {
+            vec![]
+        } else {
+            vec![daimyo_types::files::FileInput {
+                key: Some(if n == 2 { key.clone() } else { other.clone() }),
+                prefix: None,
+                path: if n == 2 {
+                    "notes/n.txt"
+                } else {
+                    "notes/other.txt"
+                }
+                .into(),
+            }]
+        };
+        let sent = sessions
+            .send(
+                &principal,
+                &created.id,
+                &SendMessage {
+                    input: json!({"n": n}),
+                    interrupt: false,
+                    idempotency_key: format!("hot-input-{n}"),
+                    trigger: daimyo_types::task::TriggerKind::Api,
+                    files,
+                    outcome: None,
+                },
+            )
+            .await
+            .unwrap();
+        until_turn(&harness, &created.id, |turn| {
+            turn.id == sent.task.id.as_str() && turn.state.is_terminal()
+        })
+        .await;
+        if mode == 2 && n == 2 {
+            failed_id = Some(sent.task.id.to_string());
+            assert_eq!(
+                backend.messages().len(),
+                1,
+                "failed inputs must never reach the agent"
+            );
+            assert_eq!(
+                backend.live_inputs.lock().len(),
+                3,
+                "exactly three attempts"
+            );
+            assert_eq!(backend.specs().len(), 1);
+            assert_eq!(backend.finishes.load(SeqCst), 0, "usable pod retained");
+        }
+    }
+    shutdown.cancel();
+    engine.await.unwrap();
+    {
+        let calls = backend.live_inputs.lock();
+        if mode == 1 || mode == 3 {
+            assert_eq!(
+                backend.specs().len(),
+                2,
+                "only unsupported delivery or a confirmed gone pod restarts"
+            );
+            let files: Value =
+                serde_json::from_str(backend.specs()[1].files.as_ref().unwrap()).unwrap();
+            assert_eq!(files[0]["path"], "notes/n.txt");
+            assert_eq!(calls.len(), 2);
+        } else {
+            assert_eq!(
+                backend.specs().len(),
+                1,
+                "attachments must not relaunch the pod"
+            );
+            assert_eq!(backend.finishes.load(SeqCst), 0);
+            assert_eq!(
+                calls.len(),
+                if mode == 2 { 4 } else { 2 },
+                "fourth turn reuses successfully loaded inputs"
+            );
+        }
+        assert_eq!(calls[0].0[0]["path"], "notes/n.txt");
+        assert_eq!(
+            calls[0].1, 1,
+            "second inputs fetched before the second message"
+        );
+        let last = calls.last().unwrap();
+        assert_eq!(last.0[0]["path"], "notes/other.txt");
+        assert_eq!(
+            last.1,
+            if mode == 2 { 1 } else { 2 },
+            "third inputs fetched before its message"
+        );
+        assert_eq!(backend.messages().len(), if mode == 2 { 3 } else { 4 });
+    }
+    if let Some(id) = failed_id {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        let (state, message): (String, Option<String>) =
+            sqlx::query_as("SELECT state::text, failure_message FROM tasks WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(state, "failed");
+        let message = message.unwrap();
+        assert!(message.contains("3 attempts"), "{message}");
+        assert!(message.contains("notes/n.txt"), "{message}");
+    }
 }
 
 /// A turn whose inputs the caller may not read is refused and queues nothing,
