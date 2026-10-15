@@ -38,6 +38,104 @@ preempt them. On aether set `config.launcher.priorityClass` to `aether-app`.
 The class must already exist; creating a pod with the name needs no extra
 RBAC.
 
+## Work discovery and polling
+
+The server uses transactional PostgreSQL notifications for latency-sensitive
+work discovery. Table triggers publish `w:tasks`, `w:sessions`, `w:workflows`,
+`w:timers`, `w:outbox`, `w:schedules` and `w:triggers` on the existing
+`daimyo_log` channel. One process-wide `LISTEN` connection per logical database
+(host, port and database name) fans them out alongside durable log notifications;
+the production single-database deployment shares one listener per replica, while
+concurrent test databases remain isolated. Loops do not open their own listeners.
+A notification is a hint to re-read authoritative rows, not a claim or a delivery
+guarantee. Claims,
+lease ownership, advisory locks and transactional idempotency remain unchanged.
+
+Set Helm `config.polling.backstopMs` to a positive integer number of milliseconds
+(default `5000`). The chart renders:
+
+```toml
+[polling]
+backstopMs = 5000
+```
+
+The server deserializes this as a nonzero unsigned 64-bit value; zero is invalid.
+The shared duration bounds fallback discovery when a notification is lost or the
+listener reconnects. It is not an intentional delay after every notification:
+ready work wakes its loop immediately, and batches with more work continue
+without sleeping. These are idle-wait bounds, not completion-time promises under
+load or during database outages. Raising the backstop reduces idle scans but
+increases missed-notification recovery latency.
+
+| Loop | Wake source and timing |
+|---|---|
+| Task admission/claim | `w:tasks`; fallback at the backstop (5 s by default). |
+| Task adoption | `w:tasks` plus a lease-expiry scan; wait is the minimum of backstop, adoption interval (default 1 s), and half the lease TTL. |
+| Session hot/retiring claims | `w:sessions`, local supervisor completion, or the minimum of backstop and half the lease TTL; default 5 s. Claim exclusion remains in force until the old supervisor joins. |
+| Idle session supervision | `w:sessions` for turns, close and eviction requests; fallback bounded by backstop, session lifetime and idle-TTL deadlines. Active lease and backend-health supervision remain independent. |
+| Workflow advance | `w:workflows`; fallback at backstop or the next advance-lease expiry, whichever is earlier. |
+| Workflow timers | `w:timers`; earliest due timer or backstop, whichever is earlier. |
+| Schedule firing | `w:schedules`; earliest `next_fire_at` or backstop, whichever is earlier. |
+| Outbox publish | `w:outbox`; earliest retry/due row or backstop, whichever is earlier. Publish failures retain their existing per-row retry policy. |
+| Trigger consumers | NATS rounds retain their 500 ms cadence. Cached `orgs::list` inventory refreshes on `w:triggers` from org INSERT/UPDATE/DELETE or the shared backstop (default 5 s), rather than querying the database every round. |
+| Durable SSE replay | Log notifications on the same listener; separate 30 s fallback re-read, not `polling.backstopMs`. |
+
+The engine defaults are a 30 s lease TTL and renewal every 10 s
+(`crates/daimyo-engine/src/config.rs`). Time passing emits no notification: a
+crashed owner's lease can expire without a database write. Lease-sensitive scans
+therefore never wait longer than half the TTL, even if the configured backstop
+is much larger. Task adoption also retains its shorter 1 s default interval;
+session claim discovery defaults to 5 s. Expiry must occur before another owner
+may adopt; the scan bound is additional discovery latency after expiry, not a
+replacement for the TTL. Workflow advance leases are also 30 s; their earliest
+expiry is included in the next wake deadline.
+
+With default settings, dead-replica task takeover is discovered within 1 s
+after lease expiry, and session takeover within 5 s: at most 31 s and 35 s
+respectively after the last successful renewal of a 30 s lease. These bounds
+exclude database outages and the time spent processing a scan.
+
+### Idle transaction measurement
+
+A 60 s comparison against the dev cluster PostgreSQL database used one server
+with API, engine and outbox roles, a fake launcher, no workload, and the
+controller disabled. Both versions used the same isolated database and
+configuration. After a 5 s settling period, `pg_stat_database.xact_commit`
+was sampled from the separate `postgres` database so probe transactions were
+not counted:
+
+| Version | Start | End | Commits / 60 s | Transactions / s |
+|---|---:|---:|---:|---:|
+| Baseline `1fd79374` | 836 | 2953 | 2117 | 35.28 |
+| Push-wake loops | 12148 | 12396 | 248 | 4.13 |
+
+This is an 88.3% reduction (8.54 times fewer transactions) for one idle replica.
+The probe query was `SELECT xact_commit FROM pg_stat_database WHERE datname =
+'wakeloops_measure'`. These are local dev-cluster observations, not a production
+load benchmark.
+
+### Maintenance remains periodic
+
+These slower recovery and housekeeping passes are intentionally unchanged by
+the push-wake path. They handle elapsed time, missed hooks and external state
+(pods, grants and object storage), not only transactions that could emit a work
+notification. Making them notification-only would lose cleanup after a crash or
+an external change.
+
+| Maintenance loop | Existing cadence |
+|---|---|
+| Workflow terminal-step reconciliation | 10 s; repairs terminal hooks missed during failure. Normal terminal hooks wake workflow advance immediately without a global scan per task transition. |
+| Tool-approval expiry/cancellation sweep | 30 s under `LockKey::ToolApprovals`. |
+| Sandbox expiry, orphan and lost-pod reaping | 15 s. |
+| Memory search indexing | 30 s by default (`config.memory.indexIntervalSecs`); bounded batches of documents whose index lags. |
+| Broker grants/terminal-resource sweep and expired files | 5 minutes under `LockKey::Sweeps`. |
+| Provisional ledger reconciliation and orphan task-object reaping | 5 minutes; provisional rows must be older than 5 minutes. |
+| Audit export | Daily at 00:15 UTC for the previous UTC day. |
+
+Active task/session heartbeats, pod readiness and health checks, and memory-mount
+syncs likewise retain their own lifecycle clocks. `polling.backstopMs` is not a
+global replacement for supervision, maintenance, or SSE timing.
+
 ## Image pre-pull
 
 The first agent pod on a node otherwise pays the whole image pull during a

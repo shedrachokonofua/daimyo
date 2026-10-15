@@ -2366,3 +2366,133 @@ async fn state_changes_land_in_the_outbox() {
         }
     }
 }
+
+async fn idle_engine(
+    world: &World,
+    backstop: Duration,
+) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    let shutdown = CancellationToken::new();
+    let _probe = daimyo_store::log_wake::LogWake::work(&world.store, "workflows");
+    let handle = tokio::spawn(world.engine().with_backstop(backstop).run(shutdown.clone()));
+    daimyo_store::log_wake::listener_attached_for(&world.store).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    (shutdown, handle)
+}
+
+async fn advance_wake_case(missing_wake: bool) {
+    let world = World::new(&[("siege/run", json!({}))]).await;
+    world.launcher.hold("siege/run");
+    world
+        .mirror("wake", spec(json!([agent("first", "run", "input")])))
+        .await;
+    let backstop = if missing_wake {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(60)
+    };
+    let (shutdown, handle) = idle_engine(&world, backstop).await;
+    if missing_wake {
+        let mut tx = world.store.engine_tx().await.unwrap();
+        sqlx::query("ALTER TABLE workflow_runs DISABLE TRIGGER USER")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let id = world.start("wake", json!({})).await;
+    world
+        .task_of(&id, "steps.first", Duration::from_secs(2))
+        .await;
+    shutdown.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn advance_wakes_with_sixty_second_backstop() {
+    advance_wake_case(false).await;
+}
+
+#[tokio::test]
+async fn advance_backstop_covers_missing_notification() {
+    advance_wake_case(true).await;
+}
+
+async fn timer_wake_case(missing_wake: bool) {
+    let world = World::new(&[]).await;
+    let backstop = if missing_wake {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(60)
+    };
+    let (shutdown, handle) = idle_engine(&world, backstop).await;
+    let mut tx = world.store.engine_tx().await.unwrap();
+    if missing_wake {
+        sqlx::query("ALTER TABLE timers DISABLE TRIGGER USER")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let id = ulid::Ulid::generate().to_string();
+    daimyo_store::timers::insert(
+        &mut tx,
+        &id,
+        ORG,
+        chrono::Utc::now() + chrono::Duration::milliseconds(250),
+        "workflow_step",
+        "absent/steps.wait",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut tx = world.store.engine_tx().await.unwrap();
+            let row = daimyo_store::timers::get(&mut tx, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            if row.fired_at.is_some() {
+                break;
+            }
+            drop(tx);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timer loop must wake and honor the new earlier deadline");
+    shutdown.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn timers_wake_and_wait_for_due_with_sixty_second_backstop() {
+    timer_wake_case(false).await;
+}
+
+#[tokio::test]
+async fn timers_backstop_covers_missing_notification() {
+    timer_wake_case(true).await;
+}
+
+#[tokio::test]
+async fn flagged_locked_workflow_retries_before_sixty_second_backstop() {
+    let world = World::new(&[("siege/run", json!({}))]).await;
+    world.launcher.hold("siege/run");
+    world
+        .mirror("wake", spec(json!([agent("first", "run", "input")])))
+        .await;
+    let id = world.start("wake", json!({})).await;
+    // The first flag is committed. A concurrent true-to-true flag holds the row
+    // lock but produces no second wake when it commits.
+    let mut blocker = world.store.engine_tx().await.unwrap();
+    workflow_runs::flag_for_advance(&mut blocker, &id)
+        .await
+        .unwrap();
+    let (shutdown, handle) = idle_engine(&world, Duration::from_secs(60)).await;
+    blocker.commit().await.unwrap();
+    world
+        .task_of(&id, "steps.first", Duration::from_secs(2))
+        .await;
+    shutdown.cancel();
+    handle.await.unwrap();
+}

@@ -159,3 +159,12 @@ pub async fn claim_due(
         })
         .collect())
 }
+
+/// Earliest unfired timer, including already due work.
+pub async fn next_due(conn: &mut PgConnection) -> Result<Option<DateTime<Utc>>> {
+    Ok(
+        sqlx::query_scalar("SELECT min(due_at) FROM timers WHERE fired_at IS NULL")
+            .fetch_one(conn)
+            .await?,
+    )
+}

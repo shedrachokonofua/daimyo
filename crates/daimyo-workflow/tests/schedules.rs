@@ -5,7 +5,7 @@
 //! cargo test -p daimyo-workflow --test schedules`.
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use daimyo_store::schedules::{self, KIND_AGENT, NewSchedule};
 use daimyo_store::{Store, tasks};
 use daimyo_types::ids::OrgName;
@@ -710,4 +710,199 @@ async fn a_quota_refused_fire_counts_as_skipped_quota_and_consumes_its_slot() {
         .expect("get")
         .expect("row");
     assert_eq!(row.last_slot.as_deref(), Some("20260101T010000Z"));
+}
+
+async fn schedule_wake_case(missing_wake: bool) {
+    use std::time::Duration;
+    let fresh = fresh_store().await;
+    let launcher = RecordingLauncher::new();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let backstop = if missing_wake {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(60)
+    };
+    let _probe = daimyo_store::log_wake::LogWake::work(&fresh.store, "schedules");
+    let handle = tokio::spawn(daimyo_workflow::run_schedules_with_backstop(
+        Arc::new(deps(&fresh.store, launcher.clone())),
+        shutdown.clone(),
+        backstop,
+    ));
+    daimyo_store::log_wake::listener_attached_for(&fresh.store).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    if missing_wake {
+        let mut tx = fresh.store.engine_tx().await.unwrap();
+        sqlx::query("ALTER TABLE schedules DISABLE TRIGGER USER")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    seed(
+        &fresh.store,
+        "wake",
+        "* * * * *",
+        false,
+        Utc::now().with_second(0).unwrap().with_nanosecond(0).unwrap(),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while launcher.starts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("schedule loop must process the new due slot");
+    shutdown.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn schedules_wake_with_sixty_second_backstop() {
+    schedule_wake_case(false).await;
+}
+
+#[tokio::test]
+async fn schedules_backstop_covers_missing_notification() {
+    schedule_wake_case(true).await;
+}
+
+#[tokio::test]
+async fn schedule_jitter_sleeps_and_does_not_hide_due_backlog() {
+    use std::time::Duration;
+    let fresh = fresh_store().await;
+    let launcher = RecordingLauncher::new();
+    let mut now = Utc::now();
+    if now.minute() == 59 && now.second() >= 55 {
+        tokio::time::sleep(Duration::from_secs(u64::from(61 - now.second()))).await;
+        now = Utc::now();
+    }
+    let slot = now
+        .date_naive()
+        .and_hms_opt(now.hour(), 0, 0)
+        .unwrap()
+        .and_utc();
+    let entries: Vec<NewSchedule> = (0..)
+        .filter_map(|i| {
+            let name = format!("jitter-{i}");
+            let delay =
+                daimyo_cron::jitter_delay(&format!("{ORG}/{KIND_AGENT}/echo/{name}"), slot, 3600);
+            (slot + delay > now + chrono::Duration::seconds(5)).then_some(NewSchedule {
+                name,
+                cron: "0 * * * *".to_owned(),
+                timezone: "UTC".to_owned(),
+                input: None,
+                operation: Some("say".to_owned()),
+                endpoint: None,
+                overlap: "skip".to_owned(),
+                jitter_secs: 3600,
+                next_fire_at: slot,
+            })
+        })
+        .take(32)
+        .collect();
+    let mut tx = fresh.store.engine_tx().await.unwrap();
+    schedules::replace_owner(&mut tx, ORG, KIND_AGENT, "echo", "marrow", &entries)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let _probe = daimyo_store::log_wake::LogWake::work(&fresh.store, "schedules");
+    let handle = tokio::spawn(daimyo_workflow::run_schedules_with_backstop(
+        Arc::new(deps(&fresh.store, launcher.clone())),
+        shutdown.clone(),
+        Duration::from_secs(60),
+    ));
+    daimyo_store::log_wake::listener_attached_for(&fresh.store).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut blocker = fresh.store.engine_tx().await.unwrap();
+    sqlx::query("LOCK TABLE schedules IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let mut inspect = fresh.store.engine_tx().await.unwrap();
+    let blocked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%schedules%' AND pid <> pg_backend_pid()",
+    ).fetch_one(&mut *inspect).await.unwrap();
+    assert_eq!(
+        blocked, 0,
+        "jittered slots must not start another DB round every 200ms"
+    );
+    inspect.commit().await.unwrap();
+    blocker.commit().await.unwrap();
+    assert!(launcher.starts().is_empty());
+
+    // All 32 older raw slots are still pending. A newly inserted due schedule
+    // must be found behind them rather than waiting for their jitter deadlines.
+    let mut tx = fresh.store.engine_tx().await.unwrap();
+    schedules::replace_owner(
+        &mut tx,
+        ORG,
+        KIND_AGENT,
+        "new-agent",
+        "marrow",
+        &[NewSchedule {
+            name: "now".to_owned(),
+            cron: "* * * * *".to_owned(),
+            timezone: "UTC".to_owned(),
+            input: None,
+            operation: Some("say".to_owned()),
+            endpoint: None,
+            overlap: "skip".to_owned(),
+            jitter_secs: 0,
+            next_fire_at: Utc::now().with_second(0).unwrap().with_nanosecond(0).unwrap(),
+        }],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while launcher.starts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an earlier new schedule must wake and drain behind pending jitter slots");
+    shutdown.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn schedule_errors_retry_before_sixty_second_backstop() {
+    use std::time::Duration;
+    let fresh = fresh_store().await;
+    let launcher = RecordingLauncher::new();
+    seed(&fresh.store, "retry", "invalid-cron", false, Utc::now().with_second(0).unwrap().with_nanosecond(0).unwrap()).await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let _probe = daimyo_store::log_wake::LogWake::work(&fresh.store, "schedules");
+    let handle = tokio::spawn(daimyo_workflow::run_schedules_with_backstop(
+        Arc::new(deps(&fresh.store, launcher.clone())),
+        shutdown.clone(),
+        Duration::from_secs(60),
+    ));
+    daimyo_store::log_wake::listener_attached_for(&fresh.store).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(launcher.starts().is_empty());
+    // Repair the failed row without a work hint: the per-row error retry must
+    // remain prompt even when the global idle backstop is longer than a slot.
+    let mut tx = fresh.store.engine_tx().await.unwrap();
+    sqlx::query("ALTER TABLE schedules DISABLE TRIGGER USER")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE schedules SET cron = '* * * * *' WHERE name = 'retry'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while launcher.starts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("failed slots must retry within one second, not the 60s idle backstop");
+    shutdown.cancel();
+    handle.await.unwrap();
 }

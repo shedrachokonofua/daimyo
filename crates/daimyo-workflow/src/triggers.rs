@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use async_nats::jetstream::consumer::pull::Config as PullConfig;
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy};
+use daimyo_store::log_wake::LogWake;
 use daimyo_store::{agents, orgs, workflows};
 use daimyo_types::crd::{AgentSpec, WorkflowSpec};
 use daimyo_types::events::CloudEvent;
@@ -82,6 +83,7 @@ pub struct TriggerConsumer {
     deps: Arc<WorkflowDeps>,
     authz: Arc<dyn AuthzSource>,
     nats: daimyo_events::NatsRouter,
+    backstop: Duration,
 }
 
 impl TriggerConsumer {
@@ -91,38 +93,61 @@ impl TriggerConsumer {
         authz: Arc<dyn AuthzSource>,
         nats: daimyo_events::NatsRouter,
     ) -> Self {
-        Self { deps, authz, nats }
+        Self {
+            deps,
+            authz,
+            nats,
+            backstop: Duration::from_secs(5),
+        }
+    }
+
+    /// Sets the interval for refreshing the org inventory, not NATS pulls.
+    pub fn with_backstop(mut self, backstop: Duration) -> Self {
+        self.backstop = backstop;
+        self
     }
 
     /// Runs the poll loop until `shutdown` is cancelled.
     pub async fn run(self, shutdown: CancellationToken) {
         let this = Arc::new(self);
+        let mut wake = LogWake::work(&this.deps.store, "triggers");
+        let mut orgs = Vec::new();
+        let mut refresh_at = tokio::time::Instant::now();
         loop {
             if shutdown.is_cancelled() {
                 break;
             }
+            // Do not interrupt a broker round: an external publisher needs no DB wake.
+            tokio::select! {
+                biased;
+                _ = wake.changed() => {
+                    wake.drain();
+                    refresh_at = tokio::time::Instant::now();
+                },
+                _ = std::future::ready(()) => {},
+            }
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                _ = this.round() => {}
+                _ = this.round(&mut orgs, &mut refresh_at) => {}
             }
         }
     }
 
     /// One pass over every org the store knows: ensure consumers, pull, handle.
-    async fn round(&self) {
+    async fn round(&self, known_orgs: &mut Vec<OrgName>, refresh_at: &mut tokio::time::Instant) {
         tokio::time::sleep(POLL).await;
-        let Ok(mut tx) = self.deps.store.engine_tx().await else {
-            return;
-        };
-        let Ok(orgs) = orgs::list(&mut tx).await else {
-            return;
-        };
-        drop(tx);
-        for row in orgs {
-            let Ok(org) = row.org_id.parse::<OrgName>() else {
-                continue;
-            };
-            if let Err(err) = self.poll_org(&org).await {
+        if tokio::time::Instant::now() >= *refresh_at
+            && let Ok(mut tx) = self.deps.store.engine_tx().await
+            && let Ok(rows) = orgs::list(&mut tx).await
+        {
+            *known_orgs = rows
+                .into_iter()
+                .filter_map(|row| row.org_id.parse().ok())
+                .collect();
+            *refresh_at = tokio::time::Instant::now() + self.backstop;
+        }
+        for org in known_orgs.iter() {
+            if let Err(err) = self.poll_org(org).await {
                 warn!(org = %org, error = %err, "trigger poll failed");
             }
         }

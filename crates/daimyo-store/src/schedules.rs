@@ -14,7 +14,7 @@ pub const KIND_AGENT: &str = "agent";
 pub const KIND_WORKFLOW: &str = "workflow";
 
 /// One mirrored schedule (§12.6).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
 pub struct ScheduleRow {
     /// Owning org.
     pub org_id: String,
@@ -481,4 +481,35 @@ pub async fn previous_active(
         .await?
     };
     Ok(active)
+}
+
+/// Claims due slots except identities temporarily waiting for jitter or retry.
+/// Identities are `org/kind/owner/name`, matching the scheduler's jitter key.
+pub async fn claim_due_excluding(
+    conn: &mut PgConnection,
+    now: DateTime<Utc>,
+    limit: i64,
+    excluded: &[&str],
+) -> Result<Vec<ScheduleRow>> {
+    Ok(sqlx::query_as(
+        "SELECT org_id, kind, owner, project, name, cron, timezone, input, operation, endpoint, overlap, jitter_secs, paused, next_fire_at, last_slot, last_run_id, updated_at FROM schedules WHERE next_fire_at <= $1 AND NOT ((org_id || '/' || kind || '/' || owner || '/' || name) = ANY($3::text[])) ORDER BY next_fire_at LIMIT $2 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(now)
+    .bind(limit)
+    .bind(excluded)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Earliest slot outside the scheduler's temporary jitter/retry exclusions.
+pub async fn next_due_excluding(
+    conn: &mut PgConnection,
+    excluded: &[&str],
+) -> Result<Option<DateTime<Utc>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT min(next_fire_at) FROM schedules WHERE NOT ((org_id || '/' || kind || '/' || owner || '/' || name) = ANY($1::text[]))",
+    )
+    .bind(excluded)
+    .fetch_one(conn)
+    .await?)
 }

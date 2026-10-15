@@ -479,6 +479,231 @@ fn start(deps: Arc<EngineDeps>) -> (tokio::task::JoinHandle<()>, CancellationTok
 }
 
 #[tokio::test]
+async fn session_claim_and_idle_turn_wake_with_a_sixty_second_backstop() {
+    session_work_after_idle(false).await;
+}
+
+#[tokio::test]
+async fn session_claim_and_idle_turn_backstop_recover_missing_notifications() {
+    session_work_after_idle(true).await;
+}
+
+async fn session_work_after_idle(miss_notification: bool) {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let deps = with_cfg(&harness.deps, |cfg| {
+        cfg.poll_interval = if miss_notification {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(60)
+        };
+        cfg.lease_ttl = Duration::from_secs(120);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let _listener = daimyo_store::log_wake::LogWake::work(&deps.store, "sessions");
+    daimyo_store::log_wake::listener_attached_for(&deps.store).await;
+    let (engine, shutdown) = start(deps);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner");
+    if miss_notification {
+        sqlx::query("ALTER TABLE sessions DISABLE TRIGGER sessions_work_insert")
+            .execute(&mut owner)
+            .await
+            .expect("disable session work notify");
+        sqlx::query("ALTER TABLE tasks DISABLE TRIGGER tasks_sessions_insert")
+            .execute(&mut owner)
+            .await
+            .expect("disable queued turn notify");
+    }
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    if miss_notification {
+        sqlx::query("ALTER TABLE sessions ENABLE TRIGGER sessions_work_insert")
+            .execute(&mut owner)
+            .await
+            .expect("enable session work notify");
+        sqlx::query("ALTER TABLE tasks ENABLE TRIGGER tasks_sessions_insert")
+            .execute(&mut owner)
+            .await
+            .expect("enable queued turn notify");
+    }
+    until_turn_within(&harness, &created.id, Duration::from_secs(2), |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Succeeded
+    })
+    .await;
+    // Exercise the already-owned idle supervisor, not only session claiming.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    if miss_notification {
+        sqlx::query("ALTER TABLE tasks DISABLE TRIGGER tasks_sessions_insert")
+            .execute(&mut owner)
+            .await
+            .expect("disable queued turn notify");
+    }
+    send(&sessions, &harness, &created.id, 2).await;
+    if miss_notification {
+        sqlx::query("ALTER TABLE tasks ENABLE TRIGGER tasks_sessions_insert")
+            .execute(&mut owner)
+            .await
+            .expect("enable queued turn notify");
+    }
+    until_turn_within(&harness, &created.id, Duration::from_secs(2), |turn| {
+        numbered(turn, 2) && turn.state == TaskState::Succeeded
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn session_adoption_bounds_expiry_with_a_sixty_second_backstop() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let ttl = Duration::from_millis(600);
+    let deps = with_cfg(&harness.deps, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60);
+        cfg.lease_ttl = ttl;
+        cfg.lease_renew = ttl / 4;
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner");
+    sqlx::query(
+        "UPDATE sessions SET lease_owner = 'dead-replica', lease_expires_at = $2 WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .bind(chrono::Utc::now() + chrono::Duration::from_std(ttl).unwrap())
+    .execute(&mut owner)
+    .await
+    .expect("future lease");
+    let (engine, shutdown) = start(deps);
+    until_turn_within(
+        &harness,
+        &created.id,
+        ttl + Duration::from_secs(2),
+        |turn| numbered(turn, 1) && turn.state == TaskState::Succeeded,
+    )
+    .await;
+    assert_ne!(
+        harness.row(&created.id).await.lease_owner.as_deref(),
+        Some("dead-replica")
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn idle_session_deadline_does_not_wait_for_a_sixty_second_backstop() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let deps = with_cfg(&harness.deps, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60)
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while harness.row(&created.id).await.state != SessionState::Cold {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("idle TTL is a deadline, not the scan backstop");
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn session_lifetime_deadline_does_not_wait_for_a_sixty_second_backstop() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(3), 5).await;
+    let deps = with_cfg(&harness.deps, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60);
+        cfg.lease_renew = Duration::from_secs(10);
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let hot = tokio::time::timeout(
+        Duration::from_secs(2),
+        until_row(&harness, &created.id, |row| {
+            row.state == SessionState::Hot && row.pod_handle.is_some()
+        }),
+    )
+    .await
+    .expect("session becomes hot before its lifetime ends");
+    assert!(chrono::Utc::now() < hot.expires_at);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while harness.row(&created.id).await.state != SessionState::Closed {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("session lifetime is a deadline, not the scan backstop");
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn session_grant_deadlines_do_not_wait_for_a_sixty_second_backstop() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60);
+        cfg.lease_renew = Duration::from_secs(10);
+        cfg.grant_handoff = Duration::from_millis(200);
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let _listener = daimyo_store::log_wake::LogWake::work(&deps.store, "sessions");
+    daimyo_store::log_wake::listener_attached_for(&deps.store).await;
+    let (engine, shutdown) = start(deps);
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner");
+    sqlx::query("UPDATE sessions SET grants_expires_at = now() + interval '30 minutes 1 second' WHERE id = $1")
+        .bind(created.id.as_str()).execute(&mut owner).await.expect("set renewal deadline");
+    // Reload the changed deadline once; its later expiry has no notification.
+    sqlx::query("SELECT pg_notify($1, 'w:sessions')")
+        .bind(daimyo_store::log_wake::LOG_CHANNEL)
+        .execute(&mut owner)
+        .await
+        .expect("announce changed session metadata");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(harness.keys.created(), 1, "renewal is not due yet");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while harness.keys.created() < 2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("grant renewal wakes before the ten-second health deadline");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while harness.keys.deleted() != ["key-1"] {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("grant handoff wakes before the scan backstop");
+    assert_eq!(
+        pod_model_token(&backend, &created.id).as_deref(),
+        Some("sk-test-2")
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
 async fn create_makes_a_hot_session_and_three_turns_share_its_context() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let sessions = harness.sessions();
@@ -1919,6 +2144,7 @@ async fn an_idle_hot_session_whose_pod_vanishes_goes_cold() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let backend = Arc::new(FakeBackend::new());
     let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60);
         cfg.lease_renew = Duration::from_millis(200);
     });
     let created = Sessions::new(deps.clone())
@@ -3749,13 +3975,31 @@ async fn a_pod_the_quota_refuses_is_retried_until_it_starts() {
 async fn a_session_pod_refused_by_the_quota_twice_starts_on_the_third_try() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let backend = FlakyBackend::quota_refusing(2);
-    let deps = deps_with(&harness, backend.clone(), false).await;
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60);
+    });
     let created = Sessions::new(deps.clone())
         .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
         .await
         .expect("created");
     let (engine, shutdown) = start(deps);
-    let turns = until_turn(&harness, &created.id, |turn| {
+    tokio::time::timeout(Duration::from_secs(2), backend.quota_refused.notified())
+        .await
+        .expect("first start is refused");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        backend.starts(),
+        1,
+        "retry must not claim before its deferred deadline"
+    );
+    tokio::time::timeout(Duration::from_millis(900), async {
+        while backend.starts() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first deferred retry is sub-second despite the sixty-second backstop");
+    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(4), |turn| {
         numbered(turn, 1) && turn.state.is_terminal()
     })
     .await;
@@ -4366,7 +4610,9 @@ async fn warming_during_cleanup_waits_for_the_old_pod_and_grants() {
         pending_turn: parking_lot::Mutex::new(None),
         live: Arc::new(CoolingWorkspace::default()),
     });
-    let deps = deps_with(&harness, racing.clone(), true).await;
+    let deps = with_cfg(&deps_with(&harness, racing.clone(), true).await, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60);
+    });
     assert!(racing.deps.set(deps.clone()).is_ok());
     let sessions = Sessions::new(deps.clone());
     let created = sessions
@@ -4410,6 +4656,7 @@ async fn held_cleanup_is_excluded_from_claims_until_its_supervisor_joins() {
     let mut deps = deps_with(&harness, racing.clone(), true).await;
     // Renewal must not mask a claim during this bounded, gated test.
     Arc::get_mut(&mut deps).unwrap().cfg.lease_renew = Duration::from_secs(60);
+    Arc::get_mut(&mut deps).unwrap().cfg.poll_interval = Duration::from_secs(60);
     assert!(racing.deps.set(deps.clone()).is_ok());
     let sessions = Sessions::new(deps.clone());
     let created = sessions
@@ -4460,6 +4707,16 @@ async fn held_cleanup_is_excluded_from_claims_until_its_supervisor_joins() {
         assert!(row.pod_handle.is_none());
     }
 
+    // Suppress release notifications: only removing the local held-session
+    // exclusion may trigger the prompt replacement claim in this test.
+    sqlx::query("ALTER TABLE sessions DISABLE TRIGGER sessions_work_update")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE tasks DISABLE TRIGGER tasks_sessions_update")
+        .execute(&mut conn)
+        .await
+        .unwrap();
     // Restore the old supervisor's cleanup intent before letting it finish.
     sqlx::query(
         "UPDATE sessions SET lease_owner = $2, lease_expires_at = now() + interval '30 seconds', \
@@ -4471,13 +4728,21 @@ async fn held_cleanup_is_excluded_from_claims_until_its_supervisor_joins() {
     .execute(&mut conn)
     .await
     .unwrap();
-    conn.close().await.unwrap();
     gate.notify_one();
-    // The ordinary ten-second row wait is shorter than the thirty-second
-    // claim TTL: join removal must make the warmed row available next poll.
+    // The ten-second bound is shorter than the fifteen-second claim backstop.
+    // Completion must rescan even though cleanup's NOTIFY is suppressed.
     let resumed = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
     assert_eq!(resumed.state, SessionState::Hot);
     assert_ne!(resumed.pod_handle.as_ref(), Some(&original));
+    sqlx::query("ALTER TABLE sessions ENABLE TRIGGER sessions_work_update")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE tasks ENABLE TRIGGER tasks_sessions_update")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
     shutdown.cancel();
     engine.await.expect("stops");
 }
@@ -6382,7 +6647,10 @@ async fn a_memory_mount_grants_no_s3_prefix() {
 async fn org_tool_policies_refresh_idle_sessions_and_active_turns() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let backend = Arc::new(FakeBackend::new());
-    let deps = deps_with(&harness, backend.clone(), false).await;
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60);
+        cfg.lease_renew = Duration::from_millis(200);
+    });
     let sessions = Sessions::new(deps.clone());
     let created = sessions
         .create(&harness.principal(), &harness.create(None))

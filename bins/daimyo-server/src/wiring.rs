@@ -53,6 +53,7 @@ fn broker_config(config: &Config) -> Result<BrokerConfig, Error> {
 
 /// Starts every selected role and returns when they have all stopped.
 pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) -> Result<(), Error> {
+    let work_backstop = config.polling.backstop();
     let store = Store::connect(&config.database.api_url, &config.database.engine_url).await?;
     let nats = NatsRouter::connect(&nats_config(&config))
         .await
@@ -97,6 +98,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     ));
 
     let engine_cfg = EngineConfig {
+        poll_interval: work_backstop,
         sidecar_image: config.launcher.sidecar_image.clone(),
         runner_image: config.harness.runner_image(),
         snapshot_timeout: std::time::Duration::from_secs(
@@ -303,7 +305,8 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         let engine_workflow_deps = workflow_deps.clone();
         spawn_supervised(&mut tasks, "workflow engine", &shutdown, move |shutdown| {
             let workflow_engine =
-                daimyo_workflow::WorkflowEngine::new(engine_workflow_deps.clone());
+                daimyo_workflow::WorkflowEngine::new(engine_workflow_deps.clone())
+                    .with_backstop(work_backstop);
             async move {
                 workflow_engine.run(shutdown).await;
                 Ok(())
@@ -327,7 +330,8 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 ))),
             });
             async move {
-                daimyo_workflow::run_schedules(schedules, shutdown).await;
+                daimyo_workflow::run_schedules_with_backstop(schedules, shutdown, work_backstop)
+                    .await;
                 Ok(())
             }
         });
@@ -351,7 +355,8 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 trigger_deps.clone(),
                 trigger_authz.clone(),
                 trigger_nats.clone(),
-            );
+            )
+            .with_backstop(work_backstop);
             async move {
                 triggers.run(shutdown).await;
                 Ok(())
@@ -452,6 +457,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         spawn_supervised(&mut tasks, "outbox publisher", &shutdown, move |shutdown| {
             // Every acknowledged row moves outbox lag and the workflow-step counter (§15.4).
             let publisher = OutboxPublisher::new(outbox_store.share(), outbox_nats.clone())
+                .with_backstop(work_backstop)
                 .with_observer(Arc::new(outbox_metrics.clone()));
             async move {
                 publisher.run(shutdown).await;

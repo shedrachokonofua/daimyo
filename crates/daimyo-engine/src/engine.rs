@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use daimyo_store::{AdvisoryLockGuard, LockKey};
+use daimyo_store::{AdvisoryLockGuard, LockKey, log_wake::LogWake};
 use daimyo_types::ids::TaskId;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -56,31 +56,57 @@ impl Engine {
         });
 
         let mut supervisors = JoinSet::new();
+        let mut wake = LogWake::work(&self.deps.store, "tasks");
+        let mut scan = true;
+        let backstop = self.deps.cfg.poll_interval;
+        let wait = tokio::time::sleep(backstop);
+        tokio::pin!(wait);
         loop {
+            if scan {
+                // Clear only before reading; commits racing the scan stay pending.
+                wake.drain();
+                let claimed = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    claimed = self.claim_round() => claimed,
+                };
+                scan = claimed.len() as i64 == CLAIM_BATCH;
+                spawn(
+                    &mut supervisors,
+                    self.deps.clone(),
+                    shutdown.clone(),
+                    claimed,
+                );
+                while let Ok(task) = adopted_tasks.try_recv() {
+                    spawn(
+                        &mut supervisors,
+                        self.deps.clone(),
+                        shutdown.clone(),
+                        vec![task],
+                    );
+                }
+                wait.as_mut().reset(tokio::time::Instant::now() + backstop);
+                continue;
+            }
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                claimed = self.claim_round() => {
-                    // The adoption loop reports through the same channel, so
-                    // drain it on every claim round without waiting for it.
-                    let mut batch = claimed;
-                    while let Ok(task) = adopted_tasks.try_recv() {
-                        batch.push(task);
-                    }
-                    spawn(&mut supervisors, self.deps.clone(), shutdown.clone(), batch);
+                Some(task) = adopted_tasks.recv() => {
+                    spawn(&mut supervisors, self.deps.clone(), shutdown.clone(), vec![task]);
                 }
+                Some(_) = supervisors.join_next() => {}
+                _ = wake.changed() => scan = true,
+                _ = &mut wait => scan = true,
             }
         }
         // Releasing the leases lets another replica adopt the tasks at once
         // instead of waiting out the lease TTL. Dropping `loops` aborts the
         // adoption loop, which drops its advisory-lock guard.
-        supervisors.abort_all();
-        loops.abort_all();
+        supervisors.shutdown().await;
+        loops.shutdown().await;
         info!(replica = %self.deps.cfg.replica_id, "engine stopped");
     }
 
-    /// One round: wait out the poll interval, then claim admitted tasks.
+    /// One round: claim admitted tasks without waiting between full batches.
     async fn claim_round(&self) -> Vec<TaskId> {
-        tokio::time::sleep(self.deps.cfg.poll_interval).await;
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             return Vec::new();
         };
@@ -127,7 +153,7 @@ async fn adoption_loop(
             }
             tokio::select! {
                 _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(deps.cfg.adoption_interval) => {}
+                _ = tokio::time::sleep(adoption_backstop(&deps)) => {}
             }
         };
         info!(replica = %deps.cfg.replica_id, "holding the adoption lock");
@@ -139,7 +165,7 @@ async fn adoption_loop(
     }
 }
 
-/// Scans and adopts every adoption interval while `guard` holds the lock.
+/// Scans on task changes or the backstop, bounded by the lease TTL.
 ///
 /// Returns `true` once the lock is lost and `false` on shutdown. Loss is
 /// checked between scans, never inside one: a scan whose claims committed
@@ -153,6 +179,8 @@ async fn adopt_while_held(
     // The first scan runs immediately: a task whose lease already expired
     // must not wait out a full interval before it is adopted.
     let mut first = true;
+    let mut wake = LogWake::work(&deps.store, "tasks");
+    let backstop = adoption_backstop(deps);
     loop {
         if first {
             first = false;
@@ -160,12 +188,14 @@ async fn adopt_while_held(
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 () = guard.lost() => return true,
-                _ = tokio::time::sleep(deps.cfg.adoption_interval) => {}
+                _ = wake.changed() => {}
+                _ = tokio::time::sleep(backstop) => {}
             }
         }
         if guard.is_lost() {
             return true;
         }
+        wake.drain();
         let mut tx = match deps.store.engine_tx().await {
             Ok(tx) => tx,
             Err(err) => {
@@ -241,6 +271,13 @@ fn spawn(
             info!(task_id = %task, terminal = ?outcome.terminal_state(), "supervision ended");
         });
     }
+}
+
+fn adoption_backstop(deps: &EngineDeps) -> std::time::Duration {
+    deps.cfg
+        .poll_interval
+        .min(deps.cfg.adoption_interval)
+        .min((deps.cfg.lease_ttl / 2).max(std::time::Duration::from_nanos(1)))
 }
 
 fn chrono_duration(duration: std::time::Duration) -> chrono::Duration {

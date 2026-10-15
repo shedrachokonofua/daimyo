@@ -170,6 +170,10 @@ config:
   # -- Require a passing conformance attestation before a revision is Ready
   # (M5); the server defaults to true when unset.
   requireAttestations: true
+  polling:
+    # -- Positive milliseconds between fallback work-discovery scans when a
+    # notification is missed. Timers and schedules also wake at their next deadline.
+    backstopMs: 5000
   controller:
     # -- This install's controller instance. The controller reconciles only
     # Org/Project/Agent/ConfigBundle/SandboxClass/Workflow/Policy CRs labelled

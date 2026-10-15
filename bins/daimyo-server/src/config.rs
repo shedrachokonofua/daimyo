@@ -72,7 +72,34 @@ pub struct Config {
     /// Memory store indexing and dreams (§11c.3).
     #[serde(default)]
     pub memory: MemorySection,
+    /// Lost-notification backstop shared by the database work loops.
+    #[serde(default)]
+    pub polling: PollingSection,
 }
+
+/// Idle database polling is a backstop; transactional notifications wake work immediately.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct PollingSection {
+    /// Maximum idle wait in milliseconds when a work notification is lost.
+    pub backstop_ms: std::num::NonZeroU64,
+}
+
+impl Default for PollingSection {
+    fn default() -> Self {
+        Self {
+            backstop_ms: std::num::NonZeroU64::new(5_000).expect("positive backstop"),
+        }
+    }
+}
+
+impl PollingSection {
+    /// The configured lost-notification polling bound.
+    pub fn backstop(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.backstop_ms.get())
+    }
+}
+
 /// PostgreSQL connection URLs.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -742,6 +769,20 @@ mod tests {
     }
 
     #[test]
+    fn polling_backstop_defaults_and_overrides() {
+        assert_eq!(dev("").unwrap().polling.backstop().as_millis(), 5_000);
+        assert_eq!(
+            dev("[polling]\nbackstopMs = 60000\n")
+                .unwrap()
+                .polling
+                .backstop()
+                .as_secs(),
+            60
+        );
+        assert!(dev("[polling]\nbackstopMs = 0\n").is_err());
+    }
+
+    #[test]
     fn harness_images_default_to_none() {
         let config = dev("").unwrap();
         assert!(config.harness.images.is_empty());
@@ -892,6 +933,24 @@ mod tests {
     }
 
     const CHART_ORGS: [&str; 3] = ["seven30", "attaining", "personal"];
+
+    #[test]
+    fn chart_renders_default_and_overridden_polling_backstop() {
+        assert_eq!(
+            rendered_config(&render_chart(&[]))
+                .polling
+                .backstop()
+                .as_millis(),
+            5_000
+        );
+        assert_eq!(
+            rendered_config(&render_chart(&["--set", "config.polling.backstopMs=60000"]))
+                .polling
+                .backstop()
+                .as_secs(),
+            60
+        );
+    }
 
     #[test]
     fn chart_renders_an_account_per_org() {

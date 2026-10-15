@@ -1815,18 +1815,21 @@ async fn a_stored_event_reaches_an_open_stream_by_wake_not_by_poll() {
     assert_eq!(second.status(), StatusCode::OK);
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        daimyo_store::log_wake::listener_attached(),
+        daimyo_store::log_wake::listener_attached_for(&fixture.store),
     )
     .await
     .expect("the replica's one listener attaches");
     assert_eq!(
-        daimyo_store::log_wake::subscribers(&session),
+        daimyo_store::log_wake::subscribers_for(&fixture.store, &session),
         2,
         "both open streams share the one fan-out entry"
     );
-    assert_eq!(daimyo_store::log_wake::subscribers(&other), 0);
+    assert_eq!(
+        daimyo_store::log_wake::subscribers_for(&fixture.store, &other),
+        0
+    );
 
-    let seen = daimyo_store::log_wake::dispatched();
+    let seen = daimyo_store::log_wake::dispatched_for(&fixture.store);
     let mut tx = fixture.store.engine_tx().await.unwrap();
     let foreign = daimyo_types::events::CloudEvent::new(
         "/test",
@@ -1841,7 +1844,7 @@ async fn a_stored_event_reaches_an_open_stream_by_wake_not_by_poll() {
     tx.commit().await.unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        daimyo_store::log_wake::dispatched_past(seen),
+        daimyo_store::log_wake::dispatched_past_for(&fixture.store, seen),
     )
     .await
     .expect("the other session's notification was delivered");
@@ -1884,7 +1887,10 @@ async fn a_stored_event_reaches_an_open_stream_by_wake_not_by_poll() {
         .unwrap();
     let again = String::from_utf8(again.to_vec()).unwrap();
     assert!(again.contains("\"state\":\"woken\""), "{again}");
-    assert_eq!(daimyo_store::log_wake::subscribers(&session), 2);
+    assert_eq!(
+        daimyo_store::log_wake::subscribers_for(&fixture.store, &session),
+        2
+    );
 }
 
 #[tokio::test]
