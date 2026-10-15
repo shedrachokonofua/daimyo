@@ -325,7 +325,7 @@ fn a_session_pod_restores_then_mounts_the_workspace_read_only() {
 }
 
 #[test]
-fn a_session_sidecar_can_write_only_the_inputs_subdirectory() {
+fn a_session_sidecar_mounts_the_live_workspace_separately() {
     for files in [
         None,
         Some(
@@ -343,7 +343,7 @@ fn a_session_sidecar_can_write_only_the_inputs_subdirectory() {
         assert_eq!(security.fs_group, security.run_as_group);
         assert!(
             security.fs_group.is_some(),
-            "new subPath inherits group-writable emptyDir mode"
+            "the workspace inherits group-writable emptyDir mode"
         );
         let init = pod.init_containers.unwrap();
         let sidecar = init
@@ -365,24 +365,98 @@ fn a_session_sidecar_can_write_only_the_inputs_subdirectory() {
             .unwrap();
         assert_eq!(workspace.read_only, Some(true));
         assert_eq!(workspace.sub_path, None);
-        let inputs = mounts
+        let live_workspace = mounts
             .iter()
-            .find(|mount| mount.mount_path == "/workspace/inputs")
+            .find(|mount| mount.mount_path == "/live-workspace")
             .unwrap();
         assert_eq!(
-            inputs.name, workspace.name,
+            live_workspace.name, workspace.name,
             "same volume as the agent's workspace"
         );
-        assert_eq!(inputs.sub_path.as_deref(), Some("inputs"));
-        assert_eq!(inputs.read_only, Some(false));
+        assert_eq!(
+            live_workspace.sub_path, None,
+            "Kata must alias the whole workspace"
+        );
+        assert_eq!(live_workspace.read_only, Some(false));
         let writable_workspace: Vec<_> = mounts
             .iter()
             .filter(|mount| mount.name == workspace.name && mount.read_only != Some(true))
             .map(|mount| mount.mount_path.as_str())
             .collect();
-        assert_eq!(writable_workspace, vec!["/workspace/inputs"]);
+        assert_eq!(writable_workspace, vec!["/live-workspace"]);
         if spec.files.is_none() {
             assert_eq!(init.len(), 1, "empty-input pods need no extra init command");
+        }
+    }
+}
+
+fn mount_is_nested_under(child: &str, parent: &str) -> bool {
+    let child = std::path::Path::new(child);
+    let parent = std::path::Path::new(parent);
+    child != parent && child.starts_with(parent)
+}
+
+#[test]
+fn mount_nesting_compares_path_components() {
+    assert!(mount_is_nested_under("/workspace/inputs", "/workspace"));
+    assert!(mount_is_nested_under(
+        "/workspace/inputs/nested",
+        "/workspace/"
+    ));
+    assert!(!mount_is_nested_under("/workspace-inputs", "/workspace"));
+    assert!(!mount_is_nested_under("/inputs", "/workspace"));
+    assert!(!mount_is_nested_under("/workspace", "/workspace"));
+}
+
+#[test]
+fn rendered_pods_never_nest_writable_mounts_under_read_only_mounts() {
+    // Include the native sidecar and every fetch/restore init container,
+    // with and without the session workspace and read/write memory stores.
+    for with_memory in [false, true] {
+        for session in [false, true] {
+            for with_inputs in [false, true] {
+                for with_journal in [false, true] {
+                    let mut spec = if with_memory { memory_spec() } else { spec() };
+                    spec.workspace_readonly_in_sidecar = session;
+                    spec.files = with_inputs.then(|| {
+                        json!([{"url": "https://s3.example/n.txt", "path": "n.txt"}]).to_string()
+                    });
+                    if with_journal {
+                        spec.journal_restore = Some(crate::spec::JournalRestore {
+                            manifest: Url::parse("https://s3.example/journal/manifest.json")
+                                .unwrap(),
+                            objects: vec![
+                                Url::parse("https://s3.example/journal/1.tar.zst").unwrap(),
+                            ],
+                        });
+                    }
+                    let pod = manifest::task_objects(&spec, &config()).pod.spec.unwrap();
+                    for container in pod
+                        .containers
+                        .iter()
+                        .chain(pod.init_containers.iter().flatten())
+                    {
+                        let mounts = container.volume_mounts.as_deref().unwrap_or_default();
+                        for writable in mounts.iter().filter(|mount| mount.read_only != Some(true))
+                        {
+                            for read_only in
+                                mounts.iter().filter(|mount| mount.read_only == Some(true))
+                            {
+                                assert!(
+                                    !mount_is_nested_under(
+                                        &writable.mount_path,
+                                        &read_only.mount_path,
+                                    ),
+                                    "container {} nests writable {} under read-only {} (memory={with_memory}, session={session}, inputs={with_inputs}, journal={with_journal})",
+                                    container.name,
+                                    writable.mount_path,
+                                    read_only.mount_path,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

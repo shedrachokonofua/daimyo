@@ -1,8 +1,10 @@
-//! Fetches initial and live file inputs into `/workspace/inputs` (§11c.2).
+//! Fetches initial and live file inputs for the agent's `/workspace/inputs` (§11c.2).
 //!
 //! The engine passes a list of presigned GETs and the relative path each
 //! lands at. Every path is checked to stay inside the destination, so a
 //! `..` segment cannot write elsewhere in the workspace.
+//! Initial fetches use the CLI's `--dir`; live delivery writes only beneath
+//! `/live-workspace/inputs`, through a disjoint alias of the whole workspace.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +36,13 @@ pub async fn serve<B>(request: Request<B>) -> Response<Full<Bytes>>
 where
     B: hyper::body::Body<Data = Bytes>,
 {
-    serve_at(request, Path::new("/workspace/inputs"), MAX_BYTES, TIMEOUT).await
+    serve_at(
+        request,
+        Path::new("/live-workspace/inputs"),
+        MAX_BYTES,
+        TIMEOUT,
+    )
+    .await
 }
 
 async fn serve_at<B>(
@@ -386,15 +394,15 @@ mod tests {
 
     #[test]
     fn a_relative_path_lands_inside_the_directory() {
-        let joined = safe_join(Path::new("/workspace/inputs"), "notes/a.txt").unwrap();
-        assert_eq!(joined, Path::new("/workspace/inputs/notes/a.txt"));
+        let joined = safe_join(Path::new("/live-workspace/inputs"), "notes/a.txt").unwrap();
+        assert_eq!(joined, Path::new("/live-workspace/inputs/notes/a.txt"));
     }
 
     #[test]
     fn dotdot_and_absolute_paths_are_refused() {
         for path in ["../secret", "/etc/passwd", "notes/../../secret", "a//b"] {
             assert!(
-                safe_join(Path::new("/workspace/inputs"), path).is_err(),
+                safe_join(Path::new("/live-workspace/inputs"), path).is_err(),
                 "{path}"
             );
         }

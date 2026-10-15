@@ -70,6 +70,8 @@ const WORKSPACE_VOLUME: &str = "workspace";
 const WORKSPACE_MOUNT: &str = "/workspace";
 /// Where a task's file inputs land (§11c.2).
 const INPUTS_MOUNT: &str = "/workspace/inputs";
+/// Writable sidecar alias; Kata must share the whole workspace, not a subPath.
+const LIVE_WORKSPACE_MOUNT: &str = "/live-workspace";
 /// The sidecar's spool emptyDir: snapshot archives land here, never on the
 /// read-only workspace mount.
 const SPOOL_VOLUME: &str = "sidecar-spool";
@@ -265,13 +267,12 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec, memory: &[MemoryVol
             read_only: Some(true),
             ..VolumeMount::default()
         });
-        // Live inputs commit here without granting writes to the rest of the
-        // workspace. Kubelet creates a missing subPath with the emptyDir's
-        // fsGroup-compatible mode before starting even an input-free pod.
+        // Kata cannot create writable mounts under the read-only workspace,
+        // and a subPath gets a separate guest filesystem rather than aliasing
+        // the workspace. Live inputs use this disjoint whole-volume alias.
         mounts.push(VolumeMount {
             name: WORKSPACE_VOLUME.to_owned(),
-            mount_path: INPUTS_MOUNT.to_owned(),
-            sub_path: Some("inputs".to_owned()),
+            mount_path: LIVE_WORKSPACE_MOUNT.to_owned(),
             read_only: Some(false),
             ..VolumeMount::default()
         });

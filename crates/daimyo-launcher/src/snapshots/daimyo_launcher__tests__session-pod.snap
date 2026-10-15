@@ -155,10 +155,9 @@ spec:
         - mountPath: /workspace
           name: workspace
           readOnly: true
-        - mountPath: /workspace/inputs
+        - mountPath: /live-workspace
           name: workspace
           readOnly: false
-          subPath: inputs
         - mountPath: /sidecar-spool
           name: sidecar-spool
           readOnly: false
