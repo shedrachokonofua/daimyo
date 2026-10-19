@@ -6,6 +6,8 @@
 //! audited through `POST /v1/tasks/{id}/tool-calls`. The credential
 //! never leaves the sidecar: the client sends the API grant's task token
 //! itself, and the routes accept only the task's own token.
+//! The grants file's task identity may name a session; the API resolves its
+//! running turn while these request paths and payloads stay unchanged.
 //!
 //! A grants file without an API grant (the conformance kit's in-memory
 //! grants) has no client, and the policy engine fails every `ask` closed.
@@ -69,7 +71,7 @@ pub struct ApprovalApi {
     upstream: Url,
     /// The task token the API grant carries.
     token: String,
-    /// The task these approvals belong to.
+    /// The task or session identity in the grants file, not a resolved turn.
     task: String,
     client: reqwest::Client,
 }
@@ -227,6 +229,8 @@ impl ApprovalApi {
     ) -> Result<reqwest::Response, ApprovalError> {
         if response.status().is_success() {
             Ok(response)
+        } else if response.status() == reqwest::StatusCode::CONFLICT {
+            Err(ApprovalError::NoRunningTurn)
         } else {
             Err(ApprovalError::Status(response.status().as_u16()))
         }
@@ -242,6 +246,9 @@ pub enum ApprovalError {
     /// The API refused the call.
     #[error("the approval API answered {0}")]
     Status(u16),
+    /// The task or session has no running turn to receive the call.
+    #[error("the approval API answered 409: session/task has no running turn")]
+    NoRunningTurn,
     /// The API's answer was not the shape the sidecar reads.
     #[error("the approval API's answer was not the expected shape")]
     Shape,
@@ -256,7 +263,174 @@ impl ApprovalError {
         match self {
             ApprovalError::Transport(err) => !err.is_decode(),
             ApprovalError::Status(code) => *code >= 500,
-            ApprovalError::Shape => false,
+            ApprovalError::NoRunningTurn | ApprovalError::Shape => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::Arc;
+
+    use axum::extract::{OriginalUri, State};
+    use axum::http::{HeaderMap, Method, StatusCode};
+    use axum::routing::{get, post};
+    use daimyo_types::grants::SecretString;
+    use tokio::sync::Mutex;
+
+    const SESSION: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const TOKEN: &str = "session-token";
+
+    #[derive(Debug, PartialEq)]
+    struct RecordedRequest {
+        method: Method,
+        path: String,
+        authorization: String,
+        body: Value,
+    }
+
+    type Requests = Arc<Mutex<Vec<RecordedRequest>>>;
+
+    async fn record(
+        State(requests): State<Requests>,
+        method: Method,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
+        body: axum::body::Bytes,
+    ) -> axum::Json<Value> {
+        let response = if method == Method::GET {
+            json!({"id": "approval", "state": "resolved", "decision": "allow_once"})
+        } else if uri.path().ends_with("/tool-approvals") {
+            json!({"approvalId": "approval", "allowed": false})
+        } else {
+            json!({})
+        };
+        requests.lock().await.push(RecordedRequest {
+            method,
+            path: uri.path().to_owned(),
+            authorization: headers["authorization"].to_str().unwrap().to_owned(),
+            body: if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            },
+        });
+        axum::Json(response)
+    }
+
+    async fn spawn(app: axum::Router) -> (Url, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (upstream, handle)
+    }
+
+    fn grants(upstream: Url) -> GrantsFile {
+        GrantsFile {
+            task: SESSION.parse().unwrap(),
+            grants: vec![IssuedGrant::DaimyoApi {
+                name: "daimyo_api".into(),
+                upstream,
+                token: SecretString::new(TOKEN),
+            }],
+            tool_policies: None,
+            journal: None,
+            memory: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_grants_identity_is_used_for_park_poll_and_audit() {
+        let requests = Requests::default();
+        let app = axum::Router::new()
+            .route("/v1/tasks/{task}/tool-approvals", post(record))
+            .route("/v1/tasks/{task}/tool-approvals/{approval}", get(record))
+            .route("/v1/tasks/{task}/tool-calls", post(record))
+            .with_state(requests.clone());
+        let (upstream, server) = spawn(app).await;
+        let api = ApprovalApi::from_grants(&grants(upstream)).unwrap();
+        let args = json!({"path": "/workspace/example"});
+        let approval = api
+            .park(Some("mcp"), "read", &args, "ask", 60)
+            .await
+            .unwrap()
+            .unwrap();
+        let poll = api
+            .poll(
+                &approval,
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(poll.allows());
+        api.audit(Some("mcp"), "read", "ask", ToolDecision::Allow)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *requests.lock().await,
+            vec![
+                RecordedRequest {
+                    method: Method::POST,
+                    path: format!("/v1/tasks/{SESSION}/tool-approvals"),
+                    authorization: format!("Bearer {TOKEN}"),
+                    body: json!({"server": "mcp", "tool": "read", "args": args, "policy": "ask", "timeoutSecs": 60}),
+                },
+                RecordedRequest {
+                    method: Method::GET,
+                    path: format!("/v1/tasks/{SESSION}/tool-approvals/approval"),
+                    authorization: format!("Bearer {TOKEN}"),
+                    body: Value::Null,
+                },
+                RecordedRequest {
+                    method: Method::POST,
+                    path: format!("/v1/tasks/{SESSION}/tool-calls"),
+                    authorization: format!("Bearer {TOKEN}"),
+                    body: json!({"server": "mcp", "tool": "read", "policy": "ask", "decision": "allow"}),
+                },
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn conflict_reports_no_running_turn_without_exposing_problem_body_or_args() {
+        let app = axum::Router::new().route(
+            "/v1/tasks/{task}/tool-approvals",
+            post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    axum::Json(json!({"detail": "private problem body"})),
+                )
+            }),
+        );
+        let (upstream, server) = spawn(app).await;
+        let api = ApprovalApi::from_grants(&grants(upstream)).unwrap();
+        let error = api
+            .park(
+                None,
+                "read",
+                &json!({"secret": "private argument"}),
+                "ask",
+                60,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the approval API answered 409: session/task has no running turn"
+        );
+        assert!(!error.is_transient());
+        let debug = format!("{error:?}");
+        for secret in ["private problem body", "private argument", TOKEN] {
+            assert!(!debug.contains(secret));
+        }
+        server.abort();
     }
 }

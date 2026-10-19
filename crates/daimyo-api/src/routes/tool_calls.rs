@@ -6,6 +6,9 @@
 //! task-scoped and accept only the task's own token: the sidecar is the only
 //! caller, and it presents the task token the broker minted for it, so a task
 //! can never park, poll or audit another task's calls.
+//! A session pod uses its session id and token on these same routes. The
+//! workflow resolves park/audit to the running turn and binds polling to the
+//! approval's original turn in that session.
 //!
 //! Resolution itself is not here: it goes through the shared approval routes
 //! (`POST /v1/approvals/{id}:resolve`), `daimyoctl approvals resolve` and the
@@ -29,7 +32,7 @@ use crate::state::ApiState;
 /// The task a tool-approval route acts on.
 #[derive(serde::Deserialize, utoipa::IntoParams)]
 pub struct TaskPath {
-    /// The task whose tool call is parked.
+    /// The workload identity: a one-shot task id or session pod's session id.
     #[param(value_type = String)]
     pub id: TaskId,
 }
@@ -37,7 +40,7 @@ pub struct TaskPath {
 /// The approval a poll addresses.
 #[derive(serde::Deserialize, utoipa::IntoParams)]
 pub struct ToolApprovalPath {
-    /// The task the approval belongs to.
+    /// The task or session workload the approval belongs to.
     #[param(value_type = String)]
     pub id: TaskId,
     /// The approval the sidecar polls.
@@ -139,7 +142,7 @@ pub struct AuditToolCallRequest {
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "The token is not this task's.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
-        (status = 409, description = "The task has ended.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The task has ended or the session has no running turn.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -197,6 +200,7 @@ pub async fn park_tool_call(
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "The token is not this task's.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such approval of this task.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The session approval's original turn is no longer running.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -239,6 +243,7 @@ pub async fn poll_tool_approval(
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "The token is not this task's.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The session has no running turn.", body = crate::dto::ProblemDoc),
         (status = 422, description = "The decision is neither allow nor deny.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),

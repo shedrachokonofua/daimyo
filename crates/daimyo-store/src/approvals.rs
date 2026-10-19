@@ -511,30 +511,6 @@ pub async fn insert_tool(conn: &mut PgConnection, approval: &NewToolApproval) ->
     Ok(())
 }
 
-/// Reads one approval of `task`: the sidecar's poll of its own parked call
-/// (§9.4). An approval of another task reads back as missing.
-pub async fn get_for_task(
-    conn: &mut PgConnection,
-    id: &str,
-    task_id: &str,
-) -> Result<Option<ApprovalRow>> {
-    let row = sqlx::query!(
-        r#"
-        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
-               description, assignees, form, decisions, state, decision,
-               values, resolved_by, note, scope, task_id, session_id, server,
-               tool, arguments, expires_at, created_at, updated_at, resolved_at
-        FROM approvals
-        WHERE id = $1 AND task_id = $2
-        "#,
-        id,
-        task_id
-    )
-    .fetch_optional(conn)
-    .await?;
-    row.map(|row| approval_row!(row)).transpose()
-}
-
 /// The prior `allow_session` resolution that lets `tool` run without asking
 /// again (§9.4): one for the parked call's session, or for the task itself
 /// when the call is not a session turn.

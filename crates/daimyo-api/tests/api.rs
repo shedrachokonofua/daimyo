@@ -277,6 +277,17 @@ impl Fixture {
         Self::build(authz, default_signer()).await
     }
 
+    /// Builds a fixture whose workflow routes authorize with `authz`.
+    async fn with_workflow_authz(authz: Arc<dyn daimyo_workflow::AuthzSource>) -> Self {
+        Self::build_with_managed_and_workflow_authz(
+            Arc::new(BaselineAuthz),
+            default_signer(),
+            None,
+            authz,
+        )
+        .await
+    }
+
     /// Builds a fixture over a fresh database whose task tokens and JWKS come
     /// from `signer`.
     async fn with_signer(signer: Arc<dyn Signer>) -> Self {
@@ -298,6 +309,16 @@ impl Fixture {
         authz: Arc<dyn daimyo_engine::AuthzSource>,
         signer: Arc<dyn Signer>,
         managed: Option<Arc<dyn daimyo_api::routes::managed::ManagedCrStore>>,
+    ) -> Self {
+        Self::build_with_managed_and_workflow_authz(authz, signer, managed, Arc::new(BaselineAuthz))
+            .await
+    }
+
+    async fn build_with_managed_and_workflow_authz(
+        authz: Arc<dyn daimyo_engine::AuthzSource>,
+        signer: Arc<dyn Signer>,
+        managed: Option<Arc<dyn daimyo_api::routes::managed::ManagedCrStore>>,
+        workflow_authz: Arc<dyn daimyo_workflow::AuthzSource>,
     ) -> Self {
         let admin = database_url();
         let database = daimyo_store::create_test_database(&admin)
@@ -371,7 +392,7 @@ impl Fixture {
         };
         let state = api_state(daimyo_api::WorkflowSetup {
             deps: workflow_deps(&store),
-            authz: Arc::new(BaselineAuthz),
+            authz: workflow_authz.clone(),
             secrets: Arc::new(StaticSecrets::new()),
         })
         .await
@@ -384,7 +405,7 @@ impl Fixture {
         };
         let metrics_state = api_state(daimyo_api::WorkflowSetup {
             deps: workflow_deps(&store),
-            authz: Arc::new(BaselineAuthz),
+            authz: workflow_authz,
             secrets: Arc::new(StaticSecrets::new()),
         })
         .await
@@ -3761,6 +3782,349 @@ async fn a_scrape_reports_the_hot_sessions_the_store_holds() {
         sample(&body, r#"daimyo_active_sessions{org="seven30"}"#),
         Some(0.0),
         "the store holds no hot session, whatever this replica last set"
+    );
+}
+
+/// Supplies the org permit used by the workflow tests. Assignment only forbids
+/// non-assignees; resolving still needs an explicit permit under default deny.
+struct ApprovalResolvers;
+
+#[async_trait::async_trait]
+impl daimyo_workflow::AuthzSource for ApprovalResolvers {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<daimyo_authz::Authorizer>, daimyo_types::problem::Problem> {
+        let policies = [(
+            "approval-resolve".to_owned(),
+            r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#
+                .to_owned(),
+        )];
+        Ok(Arc::new(
+            daimyo_authz::Authorizer::new(&policies).expect("the policy parses"),
+        ))
+    }
+}
+
+/// A hot pod identifies itself by session, not by the turn's task id.
+#[tokio::test]
+async fn a_session_sidecar_parks_polls_and_audits_the_running_turn() {
+    let fixture = Fixture::with_workflow_authz(Arc::new(ApprovalResolvers)).await;
+    let turn = seeded_task(&fixture).await;
+    let session = daimyo_types::ids::SessionId::generate();
+    let other_session = daimyo_types::ids::SessionId::generate();
+    let other_identity = TaskId::new(other_session.to_string()).unwrap();
+    let other_pod = fixture.task_token(ORG, &other_identity).await;
+    let identity = TaskId::new(session.to_string()).unwrap();
+    let pod = fixture.task_token(ORG, &identity).await;
+    let user = fixture.token("alice");
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    for id in [&session, &other_session] {
+        daimyo_store::sessions::insert(
+            &mut tx,
+            &daimyo_store::sessions::NewSession {
+                id: id.clone(),
+                org: OrgName::new(ORG).unwrap(),
+                project: ProjectName::new(PROJECT).unwrap(),
+                agent: AgentName::new(AGENT).unwrap(),
+                revision: RevisionId::from_number(1).unwrap(),
+                turn_operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
+                owner: "user:alice".to_owned(),
+                state: daimyo_types::session::SessionState::Hot,
+                idle_ttl_s: 600,
+                max_lifetime_s: 3600,
+                expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // The session owner, not a service that submitted a turn, is assigned.
+    sqlx::query("UPDATE tasks SET session_id = $1, principal = 'service:sender' WHERE id = $2")
+        .bind(session.as_str())
+        .bind(turn.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let park = || {
+        request(
+            "POST",
+            &format!("/v1/tasks/{identity}/tool-approvals"),
+            Some(&pod),
+            Some(
+                json!({"server": "deskplane", "tool": "close_session", "args": {}, "policy": "default:mcp-ask"}),
+            ),
+        )
+    };
+    // Neither deny nor allow_once grants permission to a subsequent call.
+    for (decision, note) in [
+        ("deny", Some("Keep this session open")),
+        ("allow_once", None),
+    ] {
+        let parked = fixture.call(park()).await;
+        assert_eq!(parked.status(), StatusCode::OK);
+        let body = json_body(parked).await;
+        assert_ne!(body["allowed"], true);
+        let approval = body["approvalId"].as_str().expect("the call is parked");
+        let resolved = fixture
+            .call(request(
+                "POST",
+                &format!("/v1/approvals/{approval}:resolve"),
+                Some(&user),
+                Some(json!({"decision": decision, "values": {}, "note": note})),
+            ))
+            .await;
+        assert_eq!(resolved.status(), StatusCode::OK);
+        let polled = fixture
+            .call(request(
+                "GET",
+                &format!("/v1/tasks/{identity}/tool-approvals/{approval}"),
+                Some(&pod),
+                None,
+            ))
+            .await;
+        assert_eq!(polled.status(), StatusCode::OK);
+        let body = json_body(polled).await;
+        assert_eq!(body["state"], "resolved");
+        assert_eq!(body["decision"], decision);
+        assert_eq!(body["note"], json!(note));
+    }
+    let response = fixture.call(park()).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a session identity must resolve to its running turn"
+    );
+    // The preceding allow_once must not cover this new call.
+    let body = json_body(response).await;
+    assert_ne!(body["allowed"], true);
+    let approval = body["approvalId"].as_str().unwrap().to_owned();
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let row = daimyo_store::approvals::get(&mut tx, &approval)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.task_id.as_deref(), Some(turn.as_str()));
+    assert_eq!(row.session_id.as_deref(), Some(session.as_str()));
+    assert_eq!(row.assignees, vec!["user:alice"]);
+    drop(tx);
+    let listed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/approvals?org={ORG}&assignee=me"),
+            Some(&user),
+            None,
+        ))
+        .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    assert!(
+        json_body(listed).await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == approval)
+    );
+    let other_user = fixture.token("bob");
+    let listed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/approvals?org={ORG}&assignee=me"),
+            Some(&other_user),
+            None,
+        ))
+        .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    assert_eq!(json_body(listed).await["items"], json!([]));
+    let denied = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/approvals/{approval}:resolve"),
+            Some(&other_user),
+            Some(json!({"decision": "allow_session", "values": {}})),
+        ))
+        .await;
+    assert_eq!(
+        denied.status(),
+        StatusCode::FORBIDDEN,
+        "the assignment forbid overrides the org resolve permit"
+    );
+    let resolved = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/approvals/{approval}:resolve"),
+            Some(&user),
+            Some(json!({"decision": "allow_session", "values": {}})),
+        ))
+        .await;
+    assert_eq!(resolved.status(), StatusCode::OK);
+    let poll_path = format!("/v1/tasks/{identity}/tool-approvals/{approval}");
+    let polled = fixture
+        .call(request("GET", &poll_path, Some(&pod), None))
+        .await;
+    assert_eq!(polled.status(), StatusCode::OK);
+    assert_eq!(json_body(polled).await["decision"], "allow_session");
+    // A valid token for another session cannot poll this session's approval,
+    // even when it authenticates against its own route identity.
+    let isolated = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{other_identity}/tool-approvals/{approval}"),
+            Some(&other_pod),
+            None,
+        ))
+        .await;
+    assert_eq!(isolated.status(), StatusCode::NOT_FOUND);
+    let audit_path = format!("/v1/tasks/{identity}/tool-calls");
+    let reported = fixture
+        .call(request(
+            "POST",
+            &audit_path,
+            Some(&pod),
+            Some(json!({"tool": "close_session", "policy": "session-allow", "decision": "allow"})),
+        ))
+        .await;
+    assert_eq!(reported.status(), StatusCode::NO_CONTENT);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let resources: Vec<String> =
+        sqlx::query_scalar("SELECT resource FROM audit WHERE action = 'tool::call'")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(resources.len(), 4);
+    assert!(
+        resources
+            .iter()
+            .all(|resource| resource.contains(&format!("/tasks/{turn}/")))
+    );
+    drop(tx);
+    // A different workload may neither park nor poll this session's calls.
+    let other_id = TaskId::generate();
+    let other = fixture.task_token(ORG, &other_id).await;
+    let refused = fixture
+        .call(request("GET", &poll_path, Some(&other), None))
+        .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let foreign = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{other_id}/tool-approvals/{approval}"),
+            Some(&other),
+            None,
+        ))
+        .await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    let missing = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{other_id}/tool-approvals/missing"),
+            Some(&other),
+            None,
+        ))
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let foreign = json_body(foreign).await;
+    let missing = json_body(missing).await;
+    assert!(foreign["detail"].as_str().unwrap().starts_with("approval "));
+    assert!(missing["detail"].as_str().unwrap().starts_with("approval "));
+    end_seeded_task(&fixture).await;
+    let ended = fixture.call(park()).await;
+    assert_eq!(ended.status(), StatusCode::CONFLICT);
+    assert!(
+        json_body(ended).await["detail"]
+            .as_str()
+            .unwrap()
+            .contains("running turn")
+    );
+    let ended_audit = fixture
+        .call(request(
+            "POST",
+            &audit_path,
+            Some(&pod),
+            Some(json!({"tool": "close_session", "decision": "allow"})),
+        ))
+        .await;
+    assert_eq!(ended_audit.status(), StatusCode::CONFLICT);
+    // A late poll must not revive a call belonging to an ended turn.
+    assert_eq!(
+        fixture
+            .call(request("GET", &poll_path, Some(&pod), None))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    // A genuinely new running turn inherits the session allow, not the old task.
+    let second_turn = TaskId::generate();
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    daimyo_store::tasks::insert(
+        &mut tx,
+        &daimyo_store::tasks::NewTask {
+            id: second_turn.clone(),
+            org: OrgName::new(ORG).unwrap(),
+            project: ProjectName::new(PROJECT).unwrap(),
+            agent: AgentName::new(AGENT).unwrap(),
+            operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
+            revision: RevisionId::from_number(1).unwrap(),
+            state: TaskState::Running,
+            input: json!({"text": "next turn"}),
+            trigger: json!({"kind": "api", "by": "service:sender"}),
+            principal: "service:sender".to_owned(),
+            act: None,
+            deadline: chrono::Utc::now() + chrono::Duration::hours(1),
+            session_id: Some(session.to_string()),
+            files: json!([]),
+            outcome: None,
+            endpoint: None,
+            config_version: 0,
+            fingerprint: None,
+            turn: Some(2),
+            parent_turn: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let allowed = fixture.call(park()).await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(json_body(allowed).await["allowed"], true);
+    // A new running turn must not rebind the old approval to itself.
+    let polled = fixture
+        .call(request("GET", &poll_path, Some(&pod), None))
+        .await;
+    assert_eq!(polled.status(), StatusCode::CONFLICT);
+    let reported = fixture
+        .call(request(
+            "POST",
+            &audit_path,
+            Some(&pod),
+            Some(json!({"tool": "close_session", "policy": "session-allow", "decision": "allow"})),
+        ))
+        .await;
+    assert_eq!(reported.status(), StatusCode::NO_CONTENT);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let resources: Vec<String> =
+        sqlx::query_scalar("SELECT resource FROM audit WHERE action = 'tool::call'")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(
+        resources.len(),
+        5,
+        "the inherited allow adds only the sidecar audit"
+    );
+    assert_eq!(
+        resources
+            .iter()
+            .filter(|resource| resource.contains(&format!("/tasks/{second_turn}/")))
+            .count(),
+        1
+    );
+    assert_eq!(
+        resources
+            .iter()
+            .filter(|resource| resource.contains(&format!("/tasks/{turn}/")))
+            .count(),
+        4
     );
 }
 

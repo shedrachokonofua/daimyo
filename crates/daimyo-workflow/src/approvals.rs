@@ -23,8 +23,8 @@ use chrono::{DateTime, Utc};
 use daimyo_authz::{Action, AuthzRequest, ListDecision, Resource};
 use daimyo_store::approvals::{self, ApprovalKind, ApprovalRow, ApprovalState, NewToolApproval};
 use daimyo_store::audit::{self, AuditRecord, Decision as AuditDecision};
-use daimyo_store::{tasks, workflow_runs};
-use daimyo_types::ids::{ProjectName, TaskId};
+use daimyo_store::{sessions, tasks, workflow_runs};
+use daimyo_types::ids::{ProjectName, SessionId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::tool_policy::{
@@ -484,10 +484,9 @@ impl Approvals {
     ) -> Result<ToolCallOutcome, Problem> {
         self.check_task_principal(principal, task)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let row = tasks::get(&mut tx, task)
-            .await
-            .map_err(into_problem)?
-            .ok_or_else(|| not_found("task", task))?;
+        let (row, owner) = self.tool_call_task(&mut tx, principal, task).await?;
+        let task_id = row.task_id().map_err(into_problem)?;
+        let task = &task_id;
         if row.state.is_terminal() {
             return Err(conflict(format!("task {task} has ended")));
         }
@@ -528,7 +527,7 @@ impl Approvals {
                 tool: call.tool.clone(),
                 arguments: arguments.clone(),
                 title: format!("Tool approval: {}", call.identity()),
-                assignees: user_assignees(&row.principal),
+                assignees: user_assignees(&owner),
                 decisions: TOOL_APPROVAL_DECISIONS
                     .iter()
                     .map(|decision| (*decision).to_owned())
@@ -579,10 +578,35 @@ impl Approvals {
     ) -> Result<ToolApprovalView, Problem> {
         self.check_task_principal(principal, task)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let row = approvals::get_for_task(&mut tx, id, task.as_str())
+        let row = approvals::get(&mut tx, id)
             .await
             .map_err(into_problem)?
             .ok_or_else(|| not_found("approval", id))?;
+        if row.kind != ApprovalKind::Tool {
+            return Err(not_found("approval", id));
+        }
+        if row.task_id.as_deref() != Some(task.as_str()) {
+            if row.session_id.as_deref() != Some(task.as_str()) {
+                return Err(not_found("approval", id));
+            }
+            let session = self.tool_call_session(&mut tx, principal, task).await?;
+            let parked_task = row
+                .task_id
+                .as_deref()
+                .ok_or_else(|| not_found("approval", id))?
+                .parse()
+                .map_err(into_problem)?;
+            let running = tasks::get(&mut tx, &parked_task)
+                .await
+                .map_err(into_problem)?
+                .is_some_and(|task| task.state == daimyo_types::task::TaskState::Running);
+            if !running {
+                return Err(conflict(format!(
+                    "session {} no longer has the approval's running turn",
+                    session.id
+                )));
+            }
+        }
         if row.state == ApprovalState::Open && row.expires_at.is_some_and(|at| Utc::now() >= at) {
             let org = row.org_id.parse().map_err(into_problem)?;
             let project = row.project.parse().map_err(into_problem)?;
@@ -621,12 +645,14 @@ impl Approvals {
         decision: ToolDecision,
     ) -> Result<(), Problem> {
         self.check_task_principal(principal, task)?;
-        let record = tool_audit_record(principal, task, &call, decision, None, None)?;
-        self.deps
-            .store
-            .append_audit(&record)
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let (row, _) = self.tool_call_task(&mut tx, principal, task).await?;
+        let task = row.task_id().map_err(into_problem)?;
+        let record = tool_audit_record(principal, &task, &call, decision, None, None)?;
+        audit::append_in(&mut tx, &record)
             .await
             .map_err(into_problem)?;
+        tx.commit().await.map_err(into_problem)?;
         Ok(())
     }
 
@@ -739,6 +765,59 @@ impl Approvals {
         let record = tool_audit_record(principal, task, call, decision, approval, arguments)?;
         audit::append_in(tx, &record).await.map_err(into_problem)?;
         Ok(())
+    }
+
+    /// Session grants identify the long-lived pod, not an individual turn.
+    /// Resolve that identity here so every API transport uses the same scope.
+    async fn tool_call_task(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        identity: &TaskId,
+    ) -> Result<(tasks::TaskRow, String), Problem> {
+        if let Some(row) = tasks::get_for_update(tx, identity)
+            .await
+            .map_err(into_problem)?
+        {
+            let owner = row.principal.clone();
+            return Ok((row, owner));
+        }
+        let session = self.tool_call_session(tx, principal, identity).await?;
+        let id = session.session_id().map_err(into_problem)?;
+        let row = sessions::running_turn(tx, &id)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| conflict(format!("session {id} has no running turn")))?;
+        Ok((row, session.owner))
+    }
+
+    async fn tool_call_session(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        identity: &TaskId,
+    ) -> Result<sessions::SessionRow, Problem> {
+        let id = SessionId::new(identity.to_string()).map_err(into_problem)?;
+        let row = sessions::get(tx, &id)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("task", identity))?;
+        match principal {
+            Principal::Task {
+                org,
+                project,
+                agent,
+                ..
+            } if org.as_str() == row.org_id
+                && project.as_str() == row.project
+                && agent.as_str() == row.agent =>
+            {
+                Ok(row)
+            }
+            _ => Err(denied(&[
+                "the token does not identify this session's workload".to_owned(),
+            ])),
+        }
     }
 
     /// Refuses a caller that is not the task's own token: only a task parks,

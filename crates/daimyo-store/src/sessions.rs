@@ -906,6 +906,26 @@ pub async fn next_pending_turn(
     row.map(|row| crate::task_row!(row)).transpose()
 }
 
+/// The session's running, non-superseded turn, locked until the transaction ends.
+///
+/// The serial-turn invariant permits at most one matching task. Call this
+/// within a transaction to keep that turn from ending before dependent writes.
+pub async fn running_turn(conn: &mut PgConnection, session: &SessionId) -> Result<Option<TaskRow>> {
+    let row = sqlx::query!(
+        "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
+                input, result, blocked, trigger, principal, act, deadline, lease_owner, \
+                lease_expires_at, backend_handle, session_id, created_at, updated_at, \
+                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by \
+         FROM tasks \
+         WHERE session_id = $1 AND state = 'running' AND superseded_at IS NULL \
+         LIMIT 1 FOR UPDATE",
+        session.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| crate::task_row!(row)).transpose()
+}
+
 /// Every turn of a session, oldest first (§11a.3).
 ///
 /// The session event stream and the resume history both read a session's
