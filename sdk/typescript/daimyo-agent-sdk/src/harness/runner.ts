@@ -42,18 +42,18 @@ import { createInterface } from "node:readline";
 import Ajv from "ajv";
 import { Agent } from "../agent.ts";
 import type { TaskContext } from "../context.ts";
-import { journalEnabled, modelBaseUrl, workspace } from "../env.ts";
+import { journalEnabled, modelBaseUrl, SESSION_ID, workspace } from "../env.ts";
 import { TaskFailure } from "../events.ts";
 import { mcpServersFromEnv } from "../mcp.ts";
 import type { McpServer } from "../env.ts";
 import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type HarnessOperation } from "./config.ts";
-import { createDriver, newObservation, type HarnessDriver, type Observation } from "./drivers.ts";
+import { createDriver, newObservation, type HarnessDriver, type Observation, type Turn } from "./drivers.ts";
 import { parseStructured, renderPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
+import type { SessionProtocol } from "./session-protocol.ts";
 import { TextDeltaBatcher } from "./text-deltas.ts";
 import { SessionProcess, type SessionExit } from "./session-process.ts";
 
-/** Seconds between SIGTERM and SIGKILL when a task is canceled (§13.5 allows 60). */
 const KILL_GRACE_MS = 10_000;
 
 /**
@@ -116,6 +116,14 @@ export type HarnessRunnerOptions = {
   binary?: string;
   /** Failed model calls in a row after which a task fails; {@link DEFAULT_MAX_MODEL_ERRORS}. */
   maxModelErrors?: number;
+  /**
+   * The session whose CLI process is pre-spawned at startup, so the first
+   * turn reuses a ready process instead of paying the CLI's cold start.
+   * Defaults to `DAIMYO_SESSION_ID`, set on session pods: `:warm` launches
+   * them before any message. The first turn still re-checks liveness and
+   * compatibility, so permission-URL and schema changes respawn as before.
+   */
+  prewarmSession?: string;
   /**
    * The sidecar's tool-decision endpoint (§9.4), probed on every turn so a
    * sidecar that binds after the runner starts is still seen. `url` defaults
@@ -268,6 +276,11 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     waitMs: options.permission?.waitMs ?? PERMISSION_WAIT_MS,
     required: needsPermissionEndpoint(resolveTools(config.tools)),
   };
+  const prewarmSession = options.prewarmSession ?? env[SESSION_ID];
+  if (prewarmSession !== undefined && driver.sessionProtocol !== undefined) {
+    // Any spawn failure resurfaces on the first turn, which spawns its own.
+    prewarmSessionProcess(driver, sessions, hot, permission, prewarmSession).catch(() => undefined);
+  }
 
   const agent = new Agent(options.name ?? `daimyo-harness-${config.kind}`, {
     description: `A declarative ${config.kind} agent (${config.model}).`,
@@ -286,6 +299,49 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     proxy.stop();
   });
   return agent;
+}
+
+/**
+ * Pre-spawns `session`'s CLI while a warmed pod idles before its first
+ * message, so the first turn finds a ready process in `hot` and sends its
+ * prompt at once instead of paying the CLI's cold start.
+ *
+ * The warm turn mirrors the session's first turn — the same permission
+ * endpoint probe and the same persisted native resume — and records the
+ * native session the handshake discovers, so adoption is exact; a first
+ * turn that arrives first, resolves a different permission URL, or needs a
+ * launch-time schema keeps today's behavior and respawns as before.
+ */
+async function prewarmSessionProcess(
+  driver: HarnessDriver,
+  sessions: SessionMap,
+  hot: Map<string, { process: SessionProcess; compatibility: string }>,
+  permission: PermissionRequest,
+  session: string,
+): Promise<void> {
+  const permissionUrl = await awaitPermissionEndpoint(permission.url, permission.required ? permission.waitMs : 0);
+  if (hot.has(session)) return; // a turn beat the prewarm to it
+  const turn: Turn = { prompt: "", resume: sessions.get(session), persist: true, permissionUrl };
+  const protocol = driver.sessionProtocol?.(turn);
+  if (protocol === undefined) return;
+  const prewarmed: SessionProtocol = {
+    ...protocol,
+    receive(message, send) {
+      const output = protocol.receive(message, send);
+      // The handshake's session line arrives with no active turn to carry
+      // it; record the native session anyway, as a first turn would, so a
+      // pod that dies before any message still leaves the mapping behind.
+      for (const line of output.lines ?? []) {
+        if (line["type"] === "session" && typeof line["id"] === "string") sessions.set(session, line["id"]);
+      }
+      return output;
+    },
+  };
+  hot.set(session, {
+    process: new SessionProcess(prewarmed),
+    // An unstructured turn's key: a structured Claude turn still respawns.
+    compatibility: JSON.stringify([null, permissionUrl]),
+  });
 }
 
 type Limits = { maxTurns?: number; maxModelErrors: number };

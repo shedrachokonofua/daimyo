@@ -306,6 +306,10 @@ pub struct Blocked {
 pub mod env {
     /// The task ID.
     pub const TASK_ID: &str = "DAIMYO_TASK_ID";
+    /// The session ID, on session pods only: the harness pre-spawns that
+    /// session's CLI process at pod start (`:warm`), so the first turn
+    /// reuses it instead of paying the CLI's cold start (§11a.2).
+    pub const SESSION_ID: &str = "DAIMYO_SESSION_ID";
     /// OpenAI-compatible model endpoint, `http://127.0.0.1:15001/v1`.
     pub const MODEL_BASE_URL: &str = "DAIMYO_MODEL_BASE_URL";
     /// Git endpoint, `http://127.0.0.1:15002`.
@@ -678,6 +682,7 @@ mod tests {
     #[test]
     fn env_and_ports_match_the_spec() {
         assert_eq!(env::TASK_ID, "DAIMYO_TASK_ID");
+        assert_eq!(env::SESSION_ID, "DAIMYO_SESSION_ID");
         assert_eq!(env::MODEL_BASE_URL, "DAIMYO_MODEL_BASE_URL");
         assert_eq!(env::GIT_BASE_URL, "DAIMYO_GIT_BASE_URL");
         assert_eq!(env::API_URL, "DAIMYO_API_URL");

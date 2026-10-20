@@ -3350,6 +3350,10 @@ fn agent_env(
 ) -> std::collections::BTreeMap<String, String> {
     let mut vars = std::collections::BTreeMap::new();
     vars.insert(env::TASK_ID.to_owned(), session.to_string());
+    // Session pods also name the session: the harness pre-spawns that
+    // session's CLI at pod start, so the first message after `:warm`
+    // reuses a ready process instead of paying the CLI's cold start.
+    vars.insert(env::SESSION_ID.to_owned(), session.to_string());
     vars.insert(
         env::MODEL_BASE_URL.to_owned(),
         format!("http://127.0.0.1:{}/v1", ports::MODEL),
