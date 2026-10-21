@@ -71,6 +71,7 @@ mod tests {
                 cpu: "500m".to_owned(),
                 memory: "1Gi".to_owned(),
                 workspace: "2Gi".to_owned(),
+                requests: None,
             },
             default_ttl: CrdDuration::parse("1h").unwrap(),
             max_ttl: CrdDuration::parse("24h").unwrap(),

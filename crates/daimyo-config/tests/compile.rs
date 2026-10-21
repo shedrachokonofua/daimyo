@@ -57,6 +57,7 @@ fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
             cpu: "1".to_owned(),
             memory: "2Gi".to_owned(),
             workspace: "4Gi".to_owned(),
+            requests: None,
         },
         operations: vec![OperationSpec {
             name: OperationName::new("say").unwrap(),

@@ -439,6 +439,7 @@ fn agent_spec() -> AgentSpec {
             cpu: "1".to_owned(),
             memory: "2Gi".to_owned(),
             workspace: "4Gi".to_owned(),
+            requests: None,
         },
         operations: vec![OperationSpec {
             name: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),

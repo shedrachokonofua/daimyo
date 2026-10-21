@@ -222,7 +222,7 @@ spec:
     stable: { revision: latest }
 ```
 
-`spec.resources.workspace` sizes the `/workspace` volume. Each trigger names a NATS `subject`, a CEL `filter`, the `operation` to run, and a CEL `input` expression. `spec.endpoints` maps endpoint names to revisions; `canary` may carry `weight` (0–100) to split new tasks between two revisions (§15.3). `revision: latest` resolves to the newest `Ready` revision.
+`spec.resources.workspace` sizes the `/workspace` volume. `spec.resources.cpu` and `.memory` are the agent container's limits; `spec.resources.requests` (optional `cpu` and `memory`) lowers what the scheduler reserves, each request defaulting to its limit, and a request above its limit is refused. Each trigger names a NATS `subject`, a CEL `filter`, the `operation` to run, and a CEL `input` expression. `spec.endpoints` maps endpoint names to revisions; `canary` may carry `weight` (0–100) to split new tasks between two revisions (§15.3). `revision: latest` resolves to the newest `Ready` revision.
 
 ### 6.2 Revisions
 

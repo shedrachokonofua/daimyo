@@ -335,6 +335,7 @@ async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
             cpu: "1".into(),
             memory: "2Gi".into(),
             workspace: "4Gi".into(),
+            requests: None,
         },
         grants: vec![GrantSpec {
             name: "models".into(),

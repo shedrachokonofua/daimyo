@@ -15,6 +15,7 @@ pub mod memory;
 pub mod outcome;
 pub mod principal;
 pub mod problem;
+pub mod quantity;
 pub mod session;
 pub mod task;
 pub mod tool_policy;

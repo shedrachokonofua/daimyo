@@ -16,6 +16,7 @@ use daimyo_types::crd::{
 };
 use daimyo_types::ids::OperationName;
 use daimyo_types::memory::MemoryMount;
+use daimyo_types::quantity;
 use daimyo_types::tool_policy::ToolPolicyEntry;
 
 use crate::harness::{self, HarnessImages};
@@ -433,6 +434,14 @@ pub async fn compile_revision(
     harness_images: &HarnessImages,
 ) -> Result<CompiledRevision, Vec<Condition>> {
     let mut conditions = Vec::new();
+    if let Err(message) = agent.resources.validate() {
+        conditions.push(Condition::new(
+            "Ready",
+            "False",
+            reason::INVALID_SPEC,
+            message,
+        ));
+    }
 
     let image = match (&agent.image, &agent.harness) {
         (Some(_), Some(_)) => {
@@ -857,8 +866,9 @@ fn is_loopback_or_in_cluster(url: &url::Url) -> bool {
 /// A class is not ready when its image is not pinned to a digest
 /// (`ImageNotDigest`); when `maxTtl` exceeds 24 h, `resources.workspace`
 /// exceeds 20 GiB or `defaultTtl` exceeds `maxTtl` (`LimitExceeded`); or when
-/// the workspace size is not a quantity (`InvalidSpec`). The message names
-/// every failure; the reason is the first one's.
+/// the workspace size is not a quantity, or a resource request is malformed
+/// or above its limit (`InvalidSpec`). The message names every failure; the
+/// reason is the first one's.
 pub fn sandbox_class_not_ready(spec: &SandboxClassSpec) -> Option<Condition> {
     let mut failures: Vec<(&'static str, String)> = Vec::new();
     if !spec.image_is_digest() {
@@ -882,7 +892,7 @@ pub fn sandbox_class_not_ready(spec: &SandboxClassSpec) -> Option<Condition> {
         ));
     }
     let workspace = &spec.resources.workspace;
-    match quantity_bytes(workspace) {
+    match quantity::value(workspace) {
         None => failures.push((
             reason::INVALID_SPEC,
             format!("resources.workspace {workspace:?} is not a Kubernetes quantity"),
@@ -893,6 +903,9 @@ pub fn sandbox_class_not_ready(spec: &SandboxClassSpec) -> Option<Condition> {
         )),
         Some(_) => {}
     }
+    if let Err(message) = spec.resources.validate() {
+        failures.push((reason::INVALID_SPEC, message));
+    }
     let reason = failures.first()?.0;
     let message = failures
         .into_iter()
@@ -902,39 +915,12 @@ pub fn sandbox_class_not_ready(spec: &SandboxClassSpec) -> Option<Condition> {
     Some(Condition::new("Ready", "False", reason, message))
 }
 
-/// The bytes a Kubernetes quantity such as `20Gi`, `500M` or `1.5Gi` denotes;
-/// `None` when it does not parse.
-fn quantity_bytes(value: &str) -> Option<f64> {
-    let value = value.trim();
-    let split = value
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(value.len());
-    let (number, suffix) = value.split_at(split);
-    let number: f64 = number.parse().ok()?;
-    let scale = match suffix {
-        "" => 1.0,
-        "Ki" => 1024f64,
-        "Mi" => 1024f64.powi(2),
-        "Gi" => 1024f64.powi(3),
-        "Ti" => 1024f64.powi(4),
-        "Pi" => 1024f64.powi(5),
-        "Ei" => 1024f64.powi(6),
-        "m" => 1e-3,
-        "k" => 1e3,
-        "M" => 1e6,
-        "G" => 1e9,
-        "T" => 1e12,
-        "P" => 1e15,
-        "E" => 1e18,
-        _ => return None,
-    };
-    Some(number * scale)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     use daimyo_types::crd::{
-        ConfigMapKey, ConfigRef, HarnessSpec, HarnessTools, ModelGrant, PromptSource, Resources,
+        ConfigMapKey, ConfigRef, HarnessSpec, HarnessTools, ModelGrant, PromptSource,
+        ResourceRequests, Resources,
     };
     use daimyo_types::ids::{OperationName, ProjectName};
     use serde_json::json;
@@ -967,6 +953,7 @@ mod tests {
                 cpu: "1".to_owned(),
                 memory: "2Gi".to_owned(),
                 workspace: "4Gi".to_owned(),
+                requests: None,
             },
             operations: vec![OperationSpec {
                 name: OperationName::new("say").unwrap(),
@@ -1073,6 +1060,31 @@ mod tests {
         agent.operations[0].output_schema = None;
         let failure = compile(&agent).await.expect_err("missing schema");
         assert!(has_reason(&failure, reason::SCHEMA_MISSING), "{failure:?}");
+    }
+
+    /// A request above its limit keeps the revision out of `Ready` with
+    /// `InvalidSpec` (§6.1), naming the field.
+    #[tokio::test]
+    async fn a_resource_request_above_its_limit_is_invalid_spec() {
+        let mut agent = agent(&format!("registry.example/marrow@{DIGEST}"));
+        agent.resources.requests = Some(ResourceRequests {
+            cpu: Some("2".to_owned()),
+            memory: Some("1Gi".to_owned()),
+        });
+        let failure = compile(&agent).await.expect_err("request above limit");
+        let refused: Vec<&Condition> = failure
+            .iter()
+            .filter(|condition| condition.reason == reason::INVALID_SPEC)
+            .collect();
+        assert_eq!(refused.len(), 1, "{failure:?}");
+        assert_eq!(refused[0].r#type, "Ready");
+        assert_eq!(refused[0].status, "False");
+        assert!(
+            refused[0]
+                .message
+                .contains("resources.requests.cpu 2 exceeds resources.cpu 1"),
+            "{failure:?}"
+        );
     }
 
     #[tokio::test]
@@ -1501,6 +1513,7 @@ mod tests {
                 cpu: "500m".to_owned(),
                 memory: "1Gi".to_owned(),
                 workspace: workspace.to_owned(),
+                requests: None,
             },
             default_ttl: Duration::parse(default_ttl).unwrap(),
             max_ttl: Duration::parse(max_ttl).unwrap(),

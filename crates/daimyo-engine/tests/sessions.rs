@@ -325,6 +325,7 @@ async fn seed(
             cpu: "1".into(),
             memory: "2Gi".into(),
             workspace: "4Gi".into(),
+            requests: None,
         },
         grants: [
             vec![GrantSpec {
@@ -428,6 +429,7 @@ async fn seed_grader(conn: &mut PgConnection, org: &OrgName, project: &ProjectNa
             cpu: "1".into(),
             memory: "2Gi".into(),
             workspace: "4Gi".into(),
+            requests: None,
         },
         grants: Vec::new(),
         sandboxes: Vec::new(),

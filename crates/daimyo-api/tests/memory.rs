@@ -604,6 +604,7 @@ fn agent_spec(project: &str, operation: &str, mounts: &[MemoryMount]) -> AgentSp
             cpu: "1".to_owned(),
             memory: "2Gi".to_owned(),
             workspace: "4Gi".to_owned(),
+            requests: None,
         },
         operations: vec![OperationSpec {
             name: OperationName::new(operation).unwrap(),

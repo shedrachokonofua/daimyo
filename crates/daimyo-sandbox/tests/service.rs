@@ -119,6 +119,7 @@ async fn seed(store: &Store, ready: bool) {
                 cpu: "500m".to_owned(),
                 memory: "512Mi".to_owned(),
                 workspace: "1Gi".to_owned(),
+                requests: None,
             },
             default_ttl: CrdDuration::parse("1h").unwrap(),
             max_ttl: CrdDuration::parse("24h").unwrap(),

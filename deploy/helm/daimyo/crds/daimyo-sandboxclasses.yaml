@@ -36,11 +36,24 @@ spec:
                 description: CPU, memory and `/workspace` size for the sandbox pod.
                 properties:
                   cpu:
-                    description: CPU request/limit, e.g. `1`.
+                    description: CPU limit, e.g. `1`. Also the CPU request when `requests.cpu` is absent.
                     type: string
                   memory:
-                    description: Memory request/limit, e.g. `2Gi`.
+                    description: Memory limit, e.g. `2Gi`. Also the memory request when `requests.memory` is absent.
                     type: string
+                  requests:
+                    description: CPU and memory requests, each defaulting to its limit.
+                    nullable: true
+                    properties:
+                      cpu:
+                        description: CPU request, e.g. `250m`. Defaults to the `cpu` limit.
+                        nullable: true
+                        type: string
+                      memory:
+                        description: Memory request, e.g. `1Gi`. Defaults to the `memory` limit.
+                        nullable: true
+                        type: string
+                    type: object
                   workspace:
                     description: '`/workspace` emptyDir size, e.g. `4Gi`.'
                     type: string

@@ -461,6 +461,7 @@ spec:
                 cpu: "1".to_owned(),
                 memory: "2Gi".to_owned(),
                 workspace: "4Gi".to_owned(),
+                requests: None,
             }
         );
     }
