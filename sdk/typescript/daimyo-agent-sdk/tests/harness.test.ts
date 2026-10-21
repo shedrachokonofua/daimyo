@@ -4,7 +4,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Agent } from "../src/agent.ts";
@@ -144,6 +144,7 @@ function agentFor(
     modelBaseUrl?: string;
     modelCall?: boolean;
     permission?: { url: string; waitMs?: number };
+    prewarmSession?: string;
   } & Overrides = {},
 ): Agent {
   writeFileSync(control, JSON.stringify({ transcript, holdMs: opts.holdMs ?? 0 }));
@@ -154,6 +155,7 @@ function agentFor(
     binary,
     maxModelErrors: opts.maxModelErrors,
     permission: opts.permission,
+    prewarmSession: opts.prewarmSession,
     env: {
       PATH: process.env["PATH"],
       HOME: dir,
@@ -174,13 +176,24 @@ function agentFor(
   return agent;
 }
 
-type Recorded = { argv: string[]; stdin: string; pid: number; cwd: string; env: Record<string, string>; at: number };
+type Recorded = { boot?: boolean; argv: string[]; stdin: string; pid: number; cwd: string; env: Record<string, string>; at: number };
 
+/** The prompt records: one per turn, in order. */
 function recorded(): Recorded[] {
   return readFileSync(record, "utf-8")
     .trim()
     .split("\n")
-    .map((line) => JSON.parse(line) as Recorded);
+    .map((line) => JSON.parse(line) as Recorded)
+    .filter((entry) => entry.boot !== true);
+}
+
+/** The process starts so far, prewarmed or a turn's own spawn. */
+function boots(): Recorded[] {
+  return readFileSync(record, "utf-8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Recorded)
+    .filter((entry) => entry.boot === true);
 }
 
 function nextTranscript(transcript: string, holdMs = 0): void {
@@ -349,6 +362,79 @@ describe("persistent session lifecycle", () => {
     const second = recorded()[1];
     expect(second?.pid).not.toBe(first.pid);
     expect(second?.stdin).toBe("Continue");
+  });
+});
+
+describe("prewarmed session startup", () => {
+  const fixtures: Array<[HarnessKind, string]> = [
+    ["claude-code", "claude-harness.jsonl"],
+    ["omp", "pi-omp.jsonl"],
+  ];
+
+  test.each(fixtures)("%s: the first turn after warm reuses the process pre-spawned at startup", async (kind, fixture) => {
+    const session = { id: `warm-${kind}`, turn: 1, resumed: false };
+    const agent = agentFor(`${FIXTURES}/${fixture}`, { kind, prewarmSession: session.id });
+    await waitForFile(record);
+    expect(boots()).toHaveLength(1);
+    expect(recorded()).toHaveLength(0); // the prewarm sends no prompt
+    // omp's handshake names its native session before any message, so a pod
+    // that dies before the first turn still leaves the resume mapping.
+    if (kind === "omp") {
+      const sessionsFile = join(dir, "workspace", ".daimyo", "harness", "sessions.json");
+      await waitForFile(sessionsFile);
+      const map = JSON.parse(readFileSync(sessionsFile, "utf-8"));
+      expect(map).toEqual({ [session.id]: join(boots()[0]!.cwd, "native-session.jsonl") });
+    }
+    await run(agent, { prompt: "first" }, { session });
+    await run(agent, { prompt: "second" }, { session: { ...session, turn: 2 } });
+    expect(boots()).toHaveLength(1); // no respawn: same process as the prewarm
+    const [boot, first, second] = [boots()[0], ...recorded()];
+    expect(first?.pid).toBe(boot?.pid);
+    expect(second?.pid).toBe(boot?.pid);
+    await agent.shutdown();
+    expect(() => process.kill(boot!.pid, 0)).toThrow(); // the idle prewarm is not leaked
+  });
+
+  test("a prewarmed pod resumes the persisted native session", async () => {
+    const session = { id: "01JA0WARMRESUME00000000000A", turn: 1, resumed: false };
+    const native = join(dir, "workspace", "previous-native-session.jsonl");
+    mkdirSync(join(dir, "workspace", ".daimyo", "harness"), { recursive: true });
+    writeFileSync(native, "");
+    writeFileSync(join(dir, "workspace", ".daimyo", "harness", "sessions.json"), JSON.stringify({ [session.id]: native }));
+    const agent = agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp", prewarmSession: session.id });
+    await waitForFile(record);
+    expect(flag(boots()[0]?.argv ?? [], "--resume")).toBe(native);
+    await run(agent, { prompt: "continue" }, { session });
+    expect(recorded()[0]?.pid).toBe(boots()[0]?.pid); // adopted, not respawned
+  });
+
+  test("a permission URL that only appears after the prewarm respawns the process", async () => {
+    const url = decisionEndpoint(1); // 503 for the prewarm's probe, ready after
+    const session = { id: "01JA0WARMHOOK0000000000000A", turn: 1, resumed: false };
+    const agent = agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp", prewarmSession: session.id, permission: { url } });
+    await waitForFile(record);
+    const [prewarmed] = boots();
+    const outcome = await run(agent, { prompt: "hi" }, { session });
+    expect(outcome.state).toBe("completed");
+    expect(boots()).toHaveLength(2); // the turn found the URL and respawned
+    expect(recorded()[0]?.pid).not.toBe(prewarmed?.pid);
+    expect(recorded()[0]?.pid).toBe(boots()[1]?.pid);
+    expect(recorded()[0]?.argv).toContain("--extension"); // the respawn carries the permission hook
+  });
+
+  test("a runner without a session to prewarm spawns nothing until the first turn", async () => {
+    const agent = agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp" });
+    await run(agent, { prompt: "hi" }, { session: { id: "01JA0NOWARM00000000000000A", turn: 1, resumed: false } });
+    const [boot, first] = [boots()[0], recorded()[0]];
+    expect(first?.pid).toBe(boot?.pid); // the first turn spawned its own process
+    expect(boots()).toHaveLength(1);
+  });
+
+  test("the prewarm launches the configured model", async () => {
+    const agent = agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp", prewarmSession: "01JA0WARMMODEL00000000000A" });
+    await waitForFile(record);
+    expect(flag(boots()[0]?.argv ?? [], "--model")).toBe("daimyo/moira/strong");
+    await agent.shutdown();
   });
 });
 

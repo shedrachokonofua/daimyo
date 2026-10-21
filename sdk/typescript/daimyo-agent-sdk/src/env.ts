@@ -1,6 +1,9 @@
 /** Environment variables every agent container receives (spec §13.3, §11c.3). */
 
 export const TASK_ID = "DAIMYO_TASK_ID";
+/** The session a session pod serves; absent on task pods. The harness
+ * pre-spawns that session's CLI process at pod start (`:warm`). */
+export const SESSION_ID = "DAIMYO_SESSION_ID";
 export const MODEL_BASE_URL = "DAIMYO_MODEL_BASE_URL";
 export const GIT_BASE_URL = "DAIMYO_GIT_BASE_URL";
 export const API_URL = "DAIMYO_API_URL";

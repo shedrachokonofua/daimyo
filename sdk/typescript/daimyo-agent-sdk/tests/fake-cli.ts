@@ -13,7 +13,9 @@
  * `$ANTHROPIC_BASE_URL`, as Claude Code would. `$FAKE_CLI_LINGER_MS` keeps it
  * running that long after the transcript, like a CLI that has answered but
  * waits on a background shell.
- * Session invocations instead accept multiple prompts and interrupt messages.
+ * Session invocations instead accept multiple prompts and interrupt messages,
+ * and each process start appends a `{boot: true, ...}` record so tests can
+ * tell a pre-spawned (prewarmed) process from a turn's respawn.
  * `$FAKE_CLI_CONTROL_FILE` contains `{transcript, holdMs}` and is reread for
  * each turn; each prompt record also includes `pid` to distinguish reuse.
  */
@@ -35,6 +37,12 @@ if (termMs > 0) {
 // Session CLIs stay alive across prompts; one-shot replay below is unchanged.
 const argv = process.argv.slice(2);
 const persistentKind: "claude" | "omp" | undefined = argv.includes("rpc") ? "omp" : argv.includes("--input-format") ? "claude" : undefined;
+// `process.env` never changes over the CLI's life, so the filtered env the
+// records carry is computed once and shared by the boot and prompt records.
+const recordedEnv: Record<string, string> = {};
+for (const [key, value] of Object.entries(process.env)) {
+  if (value !== undefined && /^(ANTHROPIC_|CLAUDE_|MCP_|PI_|DAIMYO_|DISABLE_|HOME$|TMPDIR$)/.test(key)) recordedEnv[key] = value;
+}
 if (persistentKind !== undefined) {
   const emit = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
   const controls = () => {
@@ -74,9 +82,7 @@ if (persistentKind !== undefined) {
     turnId = `fake-turn-${generation}`;
     if (persistentKind === "omp") appendFileSync(sessionFile, `${JSON.stringify({ prompt })}\n`);
     if (record) {
-      const env: Record<string, string> = {};
-      for (const [key, value] of Object.entries(process.env)) if (value !== undefined && /^(ANTHROPIC_|CLAUDE_|MCP_|PI_|DAIMYO_|DISABLE_|HOME$|TMPDIR$)/.test(key)) env[key] = value;
-      appendFileSync(record, `${JSON.stringify({ argv, stdin: prompt, pid: process.pid, cwd: process.cwd(), env, at: Date.now() })}\n`);
+      appendFileSync(record, `${JSON.stringify({ argv, stdin: prompt, pid: process.pid, cwd: process.cwd(), env: recordedEnv, at: Date.now() })}\n`);
     }
     if (persistentKind === "omp") emit({ type: "response", command: "prompt", id, success: true });
     const lines = transcriptLines();
@@ -93,6 +99,11 @@ if (persistentKind !== undefined) {
     if (delay > 0) pending = setTimeout(deliver, delay);
     else deliver();
   };
+  // One `{boot: true}` record per process start, before any prompt: the
+  // prewarm tests tell a pre-spawned process from a turn's respawn by pid.
+  if (record) {
+    appendFileSync(record, `${JSON.stringify({ boot: true, argv, pid: process.pid, cwd: process.cwd(), env: recordedEnv, at: Date.now() })}\n`);
+  }
   if (persistentKind === "omp") emit({ type: "ready" });
   await new Promise<void>((resolve) => {
     const reader = createInterface({ input: process.stdin, crlfDelay: Infinity });
