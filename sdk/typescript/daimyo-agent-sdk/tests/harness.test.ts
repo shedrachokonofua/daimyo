@@ -216,6 +216,23 @@ async function waitForFile(path: string): Promise<void> {
   });
 }
 
+/** The `count`th prompt record, once the CLI has written it (boot records come first). */
+async function waitForPrompt(count = 1): Promise<Recorded> {
+  const prompt = () => (existsSync(record) ? recorded() : [])[count - 1];
+  const written = prompt();
+  if (written !== undefined) return written;
+  return new Promise<Recorded>((resolve) => {
+    const settle = () => {
+      const entry = prompt();
+      if (entry === undefined) return;
+      watcher.close();
+      resolve(entry);
+    };
+    const watcher = watch(dirname(record), settle);
+    settle();
+  });
+}
+
 function flag(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
   return index === -1 ? undefined : argv[index + 1];
@@ -349,10 +366,8 @@ describe("persistent session lifecycle", () => {
     const agent = agentFor(transcript, { kind, holdMs: 30_000 });
     const session = { id: `crash-${kind}`, turn: 1, resumed: false };
     const running = await start(agent, { prompt: "Wait. [hold]" }, { session });
-    await waitForFile(record);
+    const first = await waitForPrompt();
     await waitForFile(join(dir, "workspace", ".daimyo", "harness", "sessions.json"));
-    const first = recorded()[0];
-    if (first === undefined) throw new Error("the CLI did not record its prompt");
     process.kill(first.pid, "SIGKILL");
     const outcome = await running.finish();
     expect(outcome.state).toBe("failed");
