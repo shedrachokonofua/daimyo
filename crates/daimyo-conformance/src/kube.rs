@@ -593,15 +593,24 @@ fn small_resources() -> ResourceRequirements {
 }
 
 /// Requests and limits for the agent container: the resources' cpu and
-/// memory, declared as a task pod declares them (requests == limits).
+/// memory as a task pod declares them, requests from `requests` and
+/// defaulting to the limits.
 fn agent_resources(resources: &Resources) -> ResourceRequirements {
-    let quantities = BTreeMap::from([
-        ("cpu".to_owned(), Quantity(resources.cpu.clone())),
-        ("memory".to_owned(), Quantity(resources.memory.clone())),
-    ]);
     ResourceRequirements {
-        requests: Some(quantities.clone()),
-        limits: Some(quantities),
+        requests: Some(BTreeMap::from([
+            (
+                "cpu".to_owned(),
+                Quantity(resources.cpu_request().to_owned()),
+            ),
+            (
+                "memory".to_owned(),
+                Quantity(resources.memory_request().to_owned()),
+            ),
+        ])),
+        limits: Some(BTreeMap::from([
+            ("cpu".to_owned(), Quantity(resources.cpu.clone())),
+            ("memory".to_owned(), Quantity(resources.memory.clone())),
+        ])),
         ..Default::default()
     }
 }
@@ -1153,6 +1162,7 @@ mod tests {
                 cpu: "500m".to_owned(),
                 memory: "1Gi".to_owned(),
                 workspace: "4Gi".to_owned(),
+                requests: None,
             },
             ..test_config()
         };
@@ -1255,6 +1265,7 @@ mod tests {
                 cpu: "500m".to_owned(),
                 memory: "1Gi".to_owned(),
                 workspace: "4Gi".to_owned(),
+                requests: None,
             },
             ..test_config()
         };

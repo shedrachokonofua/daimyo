@@ -270,6 +270,7 @@ async fn seed_revisions(conn: &mut PgConnection, org: &OrgName) {
                 cpu: "1".to_owned(),
                 memory: "2Gi".to_owned(),
                 workspace: "4Gi".to_owned(),
+                requests: None,
             },
             grants: vec![GrantSpec {
                 name: "models".to_owned(),

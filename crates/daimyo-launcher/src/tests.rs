@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use daimyo_a2a::{A2aClient, StreamItem, Terminal};
 use daimyo_types::contract::{TaskContext, TaskMessage, env, ports};
-use daimyo_types::crd::Resources;
+use daimyo_types::crd::{ResourceRequests, Resources};
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::memory::{self, BaselineDoc, MemoryAccess, MemorySync, SyncMount};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures_util::StreamExt;
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -41,6 +42,7 @@ fn spec() -> LaunchSpec {
             cpu: "1".to_owned(),
             memory: "2Gi".to_owned(),
             workspace: "4Gi".to_owned(),
+            requests: None,
         },
         env: BTreeMap::from([
             (env::TASK_ID.to_owned(), TASK.to_owned()),
@@ -239,6 +241,38 @@ fn the_pod_carries_the_spec_invariants() {
             .unwrap(),
         ["ALL"]
     );
+}
+
+/// The agent container reserves what `resources.requests` asks for and keeps
+/// the limits unchanged; without explicit requests, each request is its limit.
+#[test]
+fn the_agent_container_requests_its_resources_without_changing_the_limits() {
+    let mut spec = spec();
+    let pod = manifest::task_objects(&spec, &config()).pod;
+    let resources = pod.spec.unwrap().containers[0]
+        .resources
+        .clone()
+        .expect("the agent has resources");
+    assert_eq!(
+        resources.requests, resources.limits,
+        "without requests, each request is its limit"
+    );
+
+    spec.resources.requests = Some(ResourceRequests {
+        cpu: Some("250m".to_owned()),
+        memory: Some("1Gi".to_owned()),
+    });
+    let pod = manifest::task_objects(&spec, &config()).pod;
+    let resources = pod.spec.unwrap().containers[0]
+        .resources
+        .clone()
+        .expect("the agent has resources");
+    let requests = resources.requests.expect("the pod has requests");
+    assert_eq!(requests["cpu"], Quantity("250m".to_owned()));
+    assert_eq!(requests["memory"], Quantity("1Gi".to_owned()));
+    let limits = resources.limits.expect("the pod has limits");
+    assert_eq!(limits["cpu"], Quantity("1".to_owned()));
+    assert_eq!(limits["memory"], Quantity("2Gi".to_owned()));
 }
 #[test]
 fn pull_secrets_land_on_the_pod() {

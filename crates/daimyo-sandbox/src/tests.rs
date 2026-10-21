@@ -22,6 +22,7 @@ fn class() -> SandboxClassSpec {
             cpu: "500m".to_owned(),
             memory: "1Gi".to_owned(),
             workspace: "4Gi".to_owned(),
+            requests: None,
         },
         default_ttl: daimyo_types::crd::Duration::parse("1h").unwrap(),
         max_ttl: daimyo_types::crd::Duration::parse("24h").unwrap(),

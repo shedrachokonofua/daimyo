@@ -134,7 +134,10 @@ fn container(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Container {
             ..VolumeMount::default()
         }]),
         resources: Some(ResourceRequirements {
-            requests: Some(quantities(&req.resources.cpu, &req.resources.memory)),
+            requests: Some(quantities(
+                req.resources.cpu_request(),
+                req.resources.memory_request(),
+            )),
             limits: Some(quantities(&req.resources.cpu, &req.resources.memory)),
             ..ResourceRequirements::default()
         }),

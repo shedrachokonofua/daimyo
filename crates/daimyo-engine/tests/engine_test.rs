@@ -875,6 +875,7 @@ async fn seed_operation(
             cpu: "1".to_owned(),
             memory: "2Gi".to_owned(),
             workspace: "4Gi".to_owned(),
+            requests: None,
         },
         grants,
         sandboxes: Vec::new(),
@@ -3268,6 +3269,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
             cpu: "1".to_owned(),
             memory: "2Gi".to_owned(),
             workspace: "4Gi".to_owned(),
+            requests: None,
         },
         grants: vec![
             GrantSpec {

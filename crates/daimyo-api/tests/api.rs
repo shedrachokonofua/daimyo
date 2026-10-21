@@ -572,6 +572,7 @@ fn agent_spec() -> AgentSpec {
             cpu: "1".to_owned(),
             memory: "2Gi".to_owned(),
             workspace: "4Gi".to_owned(),
+            requests: None,
         },
         operations: vec![OperationSpec {
             name: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
@@ -656,6 +657,7 @@ fn sandbox_class_spec() -> daimyo_types::crd::SandboxClassSpec {
             cpu: "500m".to_owned(),
             memory: "512Mi".to_owned(),
             workspace: "1Gi".to_owned(),
+            requests: None,
         },
         default_ttl: daimyo_types::crd::Duration::parse("1h").unwrap(),
         max_ttl: daimyo_types::crd::Duration::parse("24h").unwrap(),
@@ -4357,6 +4359,38 @@ async fn managed_agent_writes_reject_unknown_fields_and_ungranted_models() {
         ))
         .await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(managed.applied.lock().is_empty());
+    assert!(managed.object("Agent", "new-agent").is_none());
+}
+
+#[tokio::test]
+async fn managed_agent_writes_reject_requests_above_the_limits_or_malformed() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let mut above = managed_agent_spec();
+    above["resources"]["requests"] = json!({"cpu": "2", "memory": "1Gi"});
+    let mut malformed = managed_agent_spec();
+    malformed["resources"]["requests"] = json!({"memory": "2GB"});
+    for (spec, expected) in [
+        (above, "resources.requests.cpu 2 exceeds resources.cpu 1"),
+        (
+            malformed,
+            "resources.requests.memory \"2GB\" is not a Kubernetes resource quantity",
+        ),
+    ] {
+        let response = fixture
+            .call(request(
+                "PUT",
+                &managed_agent_path("new-agent"),
+                Some(&token),
+                Some(spec),
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json_body(response).await["detail"], expected);
+    }
     assert!(managed.applied.lock().is_empty());
     assert!(managed.object("Agent", "new-agent").is_none());
 }

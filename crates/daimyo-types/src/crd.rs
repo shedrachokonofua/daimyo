@@ -15,6 +15,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId};
+use crate::quantity;
 use crate::tool_policy::{HarnessTool, McpTool, ToolPolicyEntry};
 
 /// The API group every Daimyo resource belongs to.
@@ -369,25 +370,95 @@ pub struct ProjectSpec {
     pub budget: Option<Budget>,
 }
 
+/// CPU and memory requests, each defaulting to the matching limit in
+/// [`Resources`] when absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ResourceRequests {
+    /// CPU request, e.g. `250m`. Defaults to the `cpu` limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<String>,
+    /// Memory request, e.g. `1Gi`. Defaults to the `memory` limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+}
+
 /// Container resources for a task pod (§6.1).
+///
+/// `cpu` and `memory` are the container's limits; `requests` asks the
+/// scheduler to reserve less, each request defaulting to its limit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Resources {
-    /// CPU request/limit, e.g. `1`.
+    /// CPU limit, e.g. `1`. Also the CPU request when `requests.cpu` is absent.
     pub cpu: String,
-    /// Memory request/limit, e.g. `2Gi`.
+    /// Memory limit, e.g. `2Gi`. Also the memory request when `requests.memory` is absent.
     pub memory: String,
     /// `/workspace` emptyDir size, e.g. `4Gi`.
     pub workspace: String,
+    /// CPU and memory requests, each defaulting to its limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<ResourceRequests>,
 }
 
 impl Default for Resources {
-    /// One CPU, 2Gi of memory and the §17 default 2Gi workspace.
+    /// One CPU, 2Gi of memory and the §17 default 2Gi workspace; no separate
+    /// requests, so both requests default to the limits.
     fn default() -> Self {
         Self {
             cpu: "1".to_owned(),
             memory: "2Gi".to_owned(),
             workspace: "2Gi".to_owned(),
+            requests: None,
         }
+    }
+}
+
+impl Resources {
+    /// The CPU request: `requests.cpu` when set, else the `cpu` limit.
+    pub fn cpu_request(&self) -> &str {
+        self.requests
+            .as_ref()
+            .and_then(|requests| requests.cpu.as_deref())
+            .unwrap_or(&self.cpu)
+    }
+
+    /// The memory request: `requests.memory` when set, else the `memory` limit.
+    pub fn memory_request(&self) -> &str {
+        self.requests
+            .as_ref()
+            .and_then(|requests| requests.memory.as_deref())
+            .unwrap_or(&self.memory)
+    }
+
+    /// Refuses a request above its limit, or a request or limit that is not a
+    /// valid Kubernetes resource quantity.
+    ///
+    /// A field absent from `requests` takes its limit and needs no check.
+    pub fn validate(&self) -> Result<(), String> {
+        let Some(requests) = &self.requests else {
+            return Ok(());
+        };
+        for (name, request, limit) in [
+            ("cpu", requests.cpu.as_deref(), self.cpu.as_str()),
+            ("memory", requests.memory.as_deref(), self.memory.as_str()),
+        ] {
+            let Some(request) = request else {
+                continue;
+            };
+            let requested = quantity::value(request).ok_or_else(|| {
+                format!(
+                    "resources.requests.{name} {request:?} is not a Kubernetes resource quantity"
+                )
+            })?;
+            let allowed = quantity::value(limit).ok_or_else(|| {
+                format!("resources.{name} {limit:?} is not a Kubernetes resource quantity")
+            })?;
+            if requested > allowed {
+                return Err(format!(
+                    "resources.requests.{name} {request} exceeds resources.{name} {limit}"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1334,6 +1405,8 @@ pub struct AgentSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<HarnessSpec>,
     /// Container resources; defaults to 1 CPU, 2Gi memory, 2Gi workspace.
+    /// `cpu` and `memory` are the limits; `requests` may reserve less, each
+    /// request defaulting to its limit.
     #[serde(default)]
     pub resources: Resources,
     /// Operations the agent serves; a harness agent without any serves `ask`.
@@ -1575,6 +1648,96 @@ mod tests {
         }
         assert!(secret("orgs/qa/gitlab").check_in_org("").is_err());
         assert!(secret("orgs/qa/gitlab").check_in_org("/").is_err());
+    }
+
+    #[test]
+    fn resources_requests_default_to_the_limits_and_round_trip() {
+        let mut resources: Resources = serde_json::from_value(json!({
+            "cpu": "1",
+            "memory": "2Gi",
+            "workspace": "4Gi",
+        }))
+        .unwrap();
+        assert_eq!(resources.requests, None);
+        assert_eq!(resources.cpu_request(), "1");
+        assert_eq!(resources.memory_request(), "2Gi");
+        assert_eq!(resources.validate(), Ok(()));
+        assert_eq!(
+            serde_json::to_value(&resources).unwrap().get("requests"),
+            None,
+            "an absent requests block serializes to no key"
+        );
+
+        resources.requests = Some(ResourceRequests {
+            cpu: Some("250m".to_owned()),
+            memory: None,
+        });
+        assert_eq!(resources.cpu_request(), "250m");
+        assert_eq!(
+            resources.memory_request(),
+            "2Gi",
+            "an absent request takes its limit"
+        );
+        let rendered = serde_json::to_value(&resources).unwrap();
+        assert_eq!(rendered["requests"], json!({"cpu": "250m"}));
+        let reparsed: Resources = serde_json::from_value(rendered).unwrap();
+        assert_eq!(reparsed, resources, "requests round-trip");
+    }
+
+    #[test]
+    fn a_request_above_its_limit_or_a_malformed_quantity_is_refused() {
+        let resources =
+            |cpu: &str, memory: &str, request_cpu: &str, request_memory: &str| Resources {
+                cpu: cpu.to_owned(),
+                memory: memory.to_owned(),
+                workspace: "4Gi".to_owned(),
+                requests: Some(ResourceRequests {
+                    cpu: Some(request_cpu.to_owned()),
+                    memory: Some(request_memory.to_owned()),
+                }),
+            };
+        assert_eq!(resources("1", "2Gi", "100m", "768Mi").validate(), Ok(()));
+        assert_eq!(
+            resources("1", "2Gi", "1", "2Gi").validate(),
+            Ok(()),
+            "a request may equal its limit"
+        );
+        for (cpu, memory, request_cpu, request_memory) in [
+            ("1", "2Gi", "2", "2Gi"),
+            ("1", "2Gi", "1", "3Gi"),
+            ("500m", "1Gi", "600m", "1Gi"),
+            ("2", "1Gi", "3", "1Gi"),
+        ] {
+            let error = resources(cpu, memory, request_cpu, request_memory)
+                .validate()
+                .unwrap_err();
+            assert!(error.contains("exceeds resources."), "{error}");
+        }
+        for (request_cpu, request_memory) in [("lots", "1Gi"), ("1", "2GB"), ("-1", "1Gi")] {
+            let error = resources("1", "2Gi", request_cpu, request_memory)
+                .validate()
+                .unwrap_err();
+            assert!(
+                error.contains("is not a Kubernetes resource quantity"),
+                "{error}"
+            );
+        }
+        let bad_limit = Resources {
+            cpu: "one".to_owned(),
+            memory: "2Gi".to_owned(),
+            workspace: "4Gi".to_owned(),
+            requests: Some(ResourceRequests {
+                cpu: Some("1".to_owned()),
+                memory: None,
+            }),
+        };
+        assert!(
+            bad_limit
+                .validate()
+                .unwrap_err()
+                .contains("resources.cpu \"one\""),
+            "a request cannot be checked against a malformed limit"
+        );
     }
 
     #[test]

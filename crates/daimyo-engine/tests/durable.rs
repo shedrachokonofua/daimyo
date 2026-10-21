@@ -760,6 +760,7 @@ async fn seed_agent(
             cpu: "1".to_owned(),
             memory: "2Gi".to_owned(),
             workspace: "4Gi".to_owned(),
+            requests: None,
         },
         grants: vec![GrantSpec {
             name: "models".to_owned(),
@@ -2026,6 +2027,7 @@ async fn seed_grader(conn: &mut sqlx::PgConnection, org: &OrgName, project: &Pro
             cpu: "1".into(),
             memory: "2Gi".into(),
             workspace: "4Gi".into(),
+            requests: None,
         },
         grants: Vec::new(),
         sandboxes: Vec::new(),

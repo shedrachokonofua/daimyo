@@ -543,7 +543,12 @@ fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Contai
         security_context: Some(restricted_security_context()),
         volume_mounts: Some(mounts),
         resources: Some(ResourceRequirements {
-            requests: Some(quantities(&spec.resources.cpu, &spec.resources.memory)),
+            // Each request defaults to its limit, so a Resources without
+            // `requests` renders the same pod as before.
+            requests: Some(quantities(
+                spec.resources.cpu_request(),
+                spec.resources.memory_request(),
+            )),
             limits: Some(quantities(&spec.resources.cpu, &spec.resources.memory)),
             ..ResourceRequirements::default()
         }),

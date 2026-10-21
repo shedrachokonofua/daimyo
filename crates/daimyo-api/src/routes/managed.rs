@@ -582,6 +582,7 @@ pub(crate) async fn write_agent(
     )?;
     let typed: AgentSpec =
         serde_json::from_value(spec.clone()).map_err(|e| invalid(e.to_string()))?;
+    typed.resources.validate().map_err(invalid)?;
     if daimyo_config::is_platform_agent(agent.as_str()) {
         return Err(invalid(
             "agent name is reserved for a built-in platform agent",
