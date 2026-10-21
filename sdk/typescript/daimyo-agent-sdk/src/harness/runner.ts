@@ -54,6 +54,7 @@ import type { SessionProtocol } from "./session-protocol.ts";
 import { TextDeltaBatcher } from "./text-deltas.ts";
 import { SessionProcess, type SessionExit } from "./session-process.ts";
 
+/** Seconds between SIGTERM and SIGKILL when a task is canceled (§13.5 allows 60). */
 const KILL_GRACE_MS = 10_000;
 
 /**
