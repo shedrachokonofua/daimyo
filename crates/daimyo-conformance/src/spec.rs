@@ -216,7 +216,10 @@ pub fn spec_from_yaml(text: &str) -> Result<ConformanceSpec> {
 /// The CR's `spec.resources` become the spec's resources (the task-pod
 /// defaults when it omits them), so a kubernetes run declares them.
 pub fn spec_from_agent_yaml(yaml: &str) -> Result<ConformanceSpec> {
-    let agent: Agent = serde_yaml::from_str(yaml)
+    // Kubernetes submits YAML as JSON; decode grant enums in that same wire format.
+    let document: Value = serde_yaml::from_str(yaml)
+        .map_err(|error| Error::Spec(format!("not an Agent CR: {error}")))?;
+    let agent: Agent = serde_json::from_value(document)
         .map_err(|error| Error::Spec(format!("not an Agent CR: {error}")))?;
     let served = agent.spec.served_operations();
     let mut operations = Vec::with_capacity(served.len());
@@ -514,6 +517,16 @@ spec:
   grants:
     - name: models
       model: { models: [moira/strong], budgetUsd: 5 }
+    - name: deskplane
+      http:
+        baseUrl: https://deskplane.example
+        pathPrefixes: [/api/sessions]
+        auth: { taskToken: { audience: deskplane } }
+    - name: browser-tunnel
+      tunnel:
+        url: wss://deskplane.example/api/tunnel
+        ports: [4173]
+        auth: { taskToken: { audience: deskplane } }
 "#;
         let spec = spec_from_agent_yaml(yaml).expect("the harness CR builds a spec");
         assert_eq!(spec.operations.len(), 1);

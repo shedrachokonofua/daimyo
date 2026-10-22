@@ -6,6 +6,12 @@ the contract. With `--runtime kubernetes` it runs the image as a pod beside
 Inside the cluster it dials the pod IP instead, which is what a CI job or a
 Job needs. This page covers the in-cluster run.
 
+`--agent agent.yaml` accepts the same Agent manifest as `agents apply` or
+`kubectl apply`, including map-form grant auth such as
+`auth: {taskToken: {audience: deskplane}}`. Conformance decodes the manifest
+through JSON, matching the Kubernetes wire format; YAML enum tags are not
+required.
+
 The kit reaches the agent pod on port 8080. The chart's tasks NetworkPolicy
 (`deploy/helm/daimyo/templates/networkpolicy.yaml`) admits ingress on 8080 to
 every pod in `<org>-tasks` from `daimyo-system`, which is how the engine
