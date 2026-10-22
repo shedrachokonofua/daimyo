@@ -48,7 +48,7 @@ impl FakeServices {
     }
 
     /// Starts on `host`: the loopback interface for an agent beside the kit, or
-    /// the host address a container reaches through its runtime's NAT.
+    /// the host address a container reaches across its runtime's bridge.
     pub async fn start_on_host(
         host: &str,
         model_port: u16,

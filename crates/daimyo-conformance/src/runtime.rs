@@ -178,7 +178,8 @@ impl AgentInstance for UrlInstance {
     }
 }
 
-/// Starts the agent image with the local Docker daemon.
+/// Starts the agent image with the local Docker daemon or a `docker`-compatible
+/// CLI such as rootful Podman.
 pub struct DockerRuntime {
     program: String,
     fakes: std::sync::Mutex<Option<Arc<FakeServices>>>,
@@ -211,9 +212,13 @@ impl Default for DockerRuntime {
 
 #[async_trait::async_trait]
 impl AgentRuntime for DockerRuntime {
-    /// Starts the in-process fake services on the host's outbound address and
-    /// reports that address: the container reaches it through the runtime's
-    /// NAT, and no other host interface is exposed.
+    /// Starts the in-process fake services bound to the host's outbound
+    /// address and reports that address: a container reaches it across the
+    /// runtime's bridge because the address is host-local. Binding that one
+    /// address leaves every other host address unbound, but it sits on a
+    /// real network: anything on it can reach the unauthenticated fakes
+    /// until the run ends, so this runtime belongs on CI or disposable
+    /// hosts, not shared machines.
     async fn prepare(
         &self,
         canary: Canary,
@@ -288,9 +293,12 @@ impl AgentRuntime for DockerRuntime {
     }
 }
 
-/// The host address a container reaches through its runtime's NAT: the
-/// outbound interface's address. A connected UDP socket selects that route
-/// without sending a packet. Binding it keeps the fakes off other interfaces.
+/// The host address a container reaches: the outbound interface's address,
+/// which a connected UDP socket selects without sending a packet. Docker
+/// (Linux or Desktop) and rootful Podman deliver container traffic to that
+/// host-local address across their bridge. Rootless Podman's pasta default
+/// instead copies the host's addresses into the container, so the address
+/// would loop back to the container itself: that runtime is unsupported.
 fn container_host() -> Result<String> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|error| {
         Error::Runtime(format!(
@@ -489,5 +497,18 @@ mod tests {
             Some(("::1".to_owned(), 49153))
         );
         assert_eq!(parse_port_mapping("garbage"), None);
+    }
+
+    #[test]
+    fn the_advertised_host_is_a_bindable_routable_ip() {
+        // The seam binds exactly the address it advertises, and that address
+        // must be reachable from a container: an IP on a real interface, not
+        // loopback (unreachable across a bridge) or an alias name (binds
+        // nothing). The probe needs a default route, which any host able to
+        // run the docker runtime also has.
+        let host = container_host().expect("a default route selects an address");
+        let ip: std::net::IpAddr = host.parse().expect("the host address is an IP");
+        assert!(!ip.is_loopback());
+        assert!(!ip.is_unspecified());
     }
 }
