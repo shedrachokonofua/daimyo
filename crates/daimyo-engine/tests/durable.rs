@@ -1268,20 +1268,11 @@ async fn an_exhausted_budget_ends_lost() {
         tokio::spawn(async move { Engine::new(deps).run(token).await })
     };
     rig.wait_for_state(&created.id, TaskState::Running).await;
+    rig.wait_delivery(&created.id, 1).await;
     // The first pod dies; the task resumes within its budget of one.
     rig.backend.kill(created.id.as_str());
-    // Wait for the resume: the second launch is recorded before it stalls.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        if rig.backend.specs(created.id.as_str()).len() >= 2 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the task never resumed"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // A registered launch has not necessarily received the task yet.
+    rig.wait_delivery(&created.id, 2).await;
     let row = rig.row(&created.id).await;
     assert_eq!(row.resumes_used, 1, "the first loss was resumed");
     assert_eq!(row.state, TaskState::Running, "the resumed instance runs");
