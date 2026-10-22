@@ -625,17 +625,14 @@ fn runtime_default() -> SeccompProfile {
 /// inside it, so a 50m limit throttled every task's start by seconds (the
 /// sidecar alone took 5.5 s to log its first line). 500m keeps 20 small tasks
 /// (250m agents) within an org's `limits.cpu` quota of 16.
+///
+/// Memory reserves 64Mi and may grow to 256Mi: a long Cicada writer session
+/// (large model requests through the proxy) held the sidecar at 57Mi and a
+/// 64Mi limit killed it every few minutes (exit 137).
 fn small_resources() -> ResourceRequirements {
-    let memory = Quantity("64Mi".to_owned());
     ResourceRequirements {
-        requests: Some(BTreeMap::from([
-            ("cpu".to_owned(), Quantity("50m".to_owned())),
-            ("memory".to_owned(), memory.clone()),
-        ])),
-        limits: Some(BTreeMap::from([
-            ("cpu".to_owned(), Quantity("500m".to_owned())),
-            ("memory".to_owned(), memory),
-        ])),
+        requests: Some(quantities("50m", "64Mi")),
+        limits: Some(quantities("500m", "256Mi")),
         ..ResourceRequirements::default()
     }
 }

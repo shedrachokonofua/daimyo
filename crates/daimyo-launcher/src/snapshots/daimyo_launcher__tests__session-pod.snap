@@ -1,6 +1,5 @@
 ---
 source: crates/daimyo-launcher/src/tests.rs
-assertion_line: 307
 expression: pod
 ---
 apiVersion: v1
@@ -88,7 +87,7 @@ spec:
       resources:
         limits:
           cpu: 500m
-          memory: 64Mi
+          memory: 256Mi
         requests:
           cpu: 50m
           memory: 64Mi
@@ -131,7 +130,7 @@ spec:
       resources:
         limits:
           cpu: 500m
-          memory: 64Mi
+          memory: 256Mi
         requests:
           cpu: 50m
           memory: 64Mi
