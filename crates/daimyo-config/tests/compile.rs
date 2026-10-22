@@ -1015,6 +1015,84 @@ async fn harness_agent_is_ready_pinned_to_the_harness_digest() {
     );
 }
 
+/// A custom `harness.image` runs an org image, so it needs a passing
+/// attestation for that digest exactly as `spec.image` does (§6.3).
+#[tokio::test]
+async fn custom_harness_image_needs_an_attestation() {
+    let store = fresh_store().await;
+    let name = AgentName::new("researcher").unwrap();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let image = format!("registry.example/ivy@{digest}");
+    let mut spec = researcher("You research topics and write cited reports.");
+    spec.harness.as_mut().unwrap().image = Some(image.clone());
+
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &name,
+        1,
+        &spec,
+        None,
+        &harness_config(),
+    )
+    .await
+    .expect("reconcile");
+    let ReconcileOutcome::Compiled { revision, ready } = outcome else {
+        panic!("must compile, got {outcome:?}");
+    };
+    assert!(!ready, "the org's harness image needs an attestation");
+    assert!(
+        conditions.iter().any(|condition| {
+            condition.r#type == "Ready"
+                && condition.status == "False"
+                && condition.reason == reason::ATTESTATION_MISSING
+        }),
+        "{conditions:?}"
+    );
+
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::revisions::get(&mut tx, "seven30", "researcher", revision.as_str())
+        .await
+        .unwrap()
+        .expect("revision stored");
+    assert!(!row.ready);
+    let compiled: daimyo_config::CompiledRevision = serde_json::from_value(row.compiled).unwrap();
+    assert_eq!(compiled.image, image);
+    assert_eq!(compiled.harness, Some(HarnessKind::ClaudeCode));
+    assert!(compiled.harness_image_custom);
+    assert_eq!(compiled.config_contents["harness"]["model"], "moira/strong");
+
+    daimyo_store::attestations::insert(
+        &mut tx,
+        "seven30",
+        &digest,
+        "v1",
+        daimyo_store::attestations::AttestationResult::Pass,
+        "0.1.0",
+        "ci:seven30/ivy",
+        &serde_json::json!({}),
+        daimyo_store::attestations::AttestationSource::Manual,
+    )
+    .await
+    .expect("attestation inserts");
+    tx.commit().await.expect("commit");
+
+    let changed = daimyo_config::recheck_attestations(&store, &org(), &name, true)
+        .await
+        .expect("recheck");
+    assert_eq!(changed, 1);
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::revisions::get(&mut tx, "seven30", "researcher", revision.as_str())
+        .await
+        .unwrap()
+        .expect("revision stored");
+    assert!(
+        row.ready,
+        "the attestation flips the harness revision ready"
+    );
+}
+
 /// The `researcher` with `harness.models` merged in and a grant covering
 /// `moira/strong` and `moira/smol` (§6.3).
 fn researcher_with_slots(kind: &str, models: Value) -> daimyo_types::crd::AgentSpec {

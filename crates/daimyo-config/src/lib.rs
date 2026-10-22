@@ -6,8 +6,9 @@
 //! (§6.2). [`reconcile_agent`] is the same decision against the store, so the
 //! controller loop is testable without a cluster; [`Controller`] is only the
 //! kube watch plumbing around it. Declarative harness agents (§6.3) compile
-//! onto the server's [`HarnessImages`] with their rendered harness config as
-//! the revision's bundle.
+//! onto a harness image — the server's [`HarnessImages`], or the agent's
+//! `harness.image` — with their rendered harness config as the revision's
+//! bundle.
 #![warn(missing_docs)]
 
 mod cel;
@@ -32,7 +33,7 @@ pub use controller::{
     reconcile_agent, remove_deleted, resync_deleted, waits_on_dependency, watcher_config,
 };
 pub use forms::resolve_workflow_forms;
-pub use harness::{BUNDLE_FILES_KEY, HarnessImages};
+pub use harness::{BUNDLE_FILES_KEY, HarnessImages, render_harness_offline};
 pub use platform::{DREAMER_AGENT, DREAMER_OPERATION, RUNNER_AGENT, is_platform_agent};
 pub use resolve::{NotReadyReason, ResolveError, resolve_endpoint};
 pub use schedules::conditions as validate_agent_schedules;

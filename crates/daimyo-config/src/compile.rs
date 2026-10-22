@@ -44,7 +44,8 @@ pub mod reason {
     pub const HARNESS_AND_IMAGE: &str = "HarnessAndImage";
     /// The agent sets neither `image` nor `harness`.
     pub const IMAGE_MISSING: &str = "ImageMissing";
-    /// The server has no image configured for the harness kind (§6.3).
+    /// The server has no image configured for the harness kind and the agent
+    /// pins no `harness.image` (§6.3).
     pub const HARNESS_IMAGE_MISSING: &str = "HarnessImageMissing";
     /// The harness model alias is in no model grant (§6.3).
     pub const HARNESS_MODEL_NOT_GRANTED: &str = "HarnessModelNotGranted";
@@ -121,7 +122,8 @@ pub enum ConditionReason {
     HarnessAndImage,
     /// Neither `image` nor `harness` is set.
     ImageMissing,
-    /// No server-configured image exists for the harness kind.
+    /// No server-configured image exists for the harness kind and the agent
+    /// pins no `harness.image`.
     HarnessImageMissing,
     /// The harness model is in no model grant.
     HarnessModelNotGranted,
@@ -373,11 +375,17 @@ pub struct CompiledOperation {
 #[serde(rename_all = "camelCase")]
 pub struct CompiledRevision {
     /// Image reference, a digest once the revision is ready. For a harness
-    /// agent, the server's built-in image for its kind (§6.3).
+    /// agent, the agent's `harness.image` when set, else the server's
+    /// built-in image for its kind (§6.3).
     pub image: String,
     /// The harness kind of a declarative agent (§6.3); `None` for image agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<HarnessKind>,
+    /// Whether `image` is the agent's `harness.image` rather than the
+    /// server's built-in harness image (§6.3): only a custom image needs an
+    /// attestation for its digest.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub harness_image_custom: bool,
     /// Contract version, e.g. `v1`.
     pub contract: String,
     /// Operations with their schemas resolved.
@@ -423,10 +431,10 @@ impl CompiledRevision {
 /// Pure aside from ConfigMap lookups. `bundle_contents` is the pinned bundle
 /// version, `None` when it does not exist; an agent without a `config` ref
 /// compiles against an empty bundle. `harness_images` maps each harness kind
-/// to the server's built-in image. `Ok` is a ready revision; `Err` is the
-/// `Compiled`/`Ready` conditions that explain why it is not, one per
-/// failure. A resolver error is reported as a missing reference rather than
-/// panicking.
+/// to the server's built-in image; an agent's `harness.image` replaces it.
+/// `Ok` is a ready revision; `Err` is the `Compiled`/`Ready` conditions that
+/// explain why it is not, one per failure. A resolver error is reported as a
+/// missing reference rather than panicking.
 pub async fn compile_revision(
     agent: &AgentSpec,
     bundle_contents: Option<&Value>,
@@ -459,13 +467,19 @@ pub async fn compile_revision(
             None
         }
         (Some(image), None) => Some(image.clone()),
-        (None, Some(harness)) => match harness_images.get(&harness.kind) {
-            Some(image) => Some(image.clone()),
+        // A custom harness image runs in place of the server's built-in one,
+        // which the kind therefore need not configure (§6.3).
+        (None, Some(harness)) => match harness
+            .image
+            .clone()
+            .or_else(|| harness_images.get(&harness.kind).cloned())
+        {
+            Some(image) => Some(image),
             None => {
                 conditions.push(not_ready(
                     ConditionReason::HarnessImageMissing,
                     format!(
-                        "this server has no image configured for harness {}",
+                        "this server has no image configured for harness {} and the agent pins none",
                         harness.kind
                     ),
                 ));
@@ -586,6 +600,10 @@ pub async fn compile_revision(
     Ok(seal(CompiledRevision {
         image,
         harness: agent.harness.as_ref().map(|harness| harness.kind),
+        harness_image_custom: agent
+            .harness
+            .as_ref()
+            .is_some_and(|harness| harness.image.is_some()),
         contract: agent.contract.clone(),
         operations,
         resources: agent.resources.clone(),
@@ -676,6 +694,11 @@ fn is_digest_image(image: &str) -> bool {
         return false;
     };
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `skip_serializing_if` for the flags whose `false` is the norm.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 async fn compile_operation(
@@ -986,6 +1009,7 @@ mod tests {
         spec.config = None;
         spec.harness = Some(HarnessSpec {
             kind: HarnessKind::ClaudeCode,
+            image: None,
             model: "moira/strong".to_owned(),
             system_prompt: Some(PromptSource::Inline(
                 "You research topics and write cited reports.".to_owned(),
@@ -1229,6 +1253,41 @@ mod tests {
         assert_eq!(harness["maxTurns"], 200);
         assert_eq!(harness["operations"][0]["name"], "ask");
         assert_eq!(harness["operations"][0]["structured"], false);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_harness_image_replaces_the_servers_image() {
+        let mut spec = harness_agent();
+        let image = format!("registry.example/ivy@{DIGEST}");
+        spec.harness.as_mut().unwrap().image = Some(image.clone());
+        // No `[harness.images]` entry is needed: the agent supplies the image.
+        let compiled = compile_revision(
+            &spec,
+            Some(&json!({})),
+            &InMemorySchemas::new(),
+            &no_harness_images(),
+        )
+        .await
+        .expect("a custom harness image compiles without a configured one");
+        assert_eq!(compiled.image, image);
+        assert!(compiled.harness_image_custom);
+        assert_eq!(compiled.harness, Some(HarnessKind::ClaudeCode));
+        // The runner's config is the built-in rendering, unchanged.
+        let harness = &compiled.config_contents["harness"];
+        assert_eq!(harness["kind"], "claude-code");
+        assert_eq!(harness["model"], "moira/strong");
+        assert!(harness.get("image").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_tag_only_harness_image_is_not_ready() {
+        let mut spec = harness_agent();
+        spec.harness.as_mut().unwrap().image = Some("registry.example/ivy:latest".to_owned());
+        let failure = compile(&spec).await.expect_err("tag harness image");
+        assert!(
+            has_reason(&failure, reason::IMAGE_NOT_DIGEST),
+            "{failure:?}"
+        );
     }
 
     #[tokio::test]

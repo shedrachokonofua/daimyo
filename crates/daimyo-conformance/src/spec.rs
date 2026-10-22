@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use daimyo_config::{CompiledOperation, render_harness_offline};
 use daimyo_types::crd::{Agent, Resources, SchemaRef};
 use daimyo_types::ids::OperationName;
 use serde::{Deserialize, Serialize};
@@ -206,8 +207,11 @@ pub fn spec_from_yaml(text: &str) -> Result<ConformanceSpec> {
 /// Builds a spec from an Agent CR document (YAML), e.g. `kind: Agent`.
 ///
 /// Schemas must be inline: `configmap://` references cannot be resolved by an
-/// offline kit, so they are an error. A harness agent's operations carry the
-/// harness defaults (§6.3), so its CR checks the harness image directly.
+/// offline kit, so they are an error. A harness agent's `configBundle` is the
+/// harness config the launcher would mount (`{"harness": {…}}`, §6.3),
+/// rendered from the CR; bundle skills and `configmap://` prompts likewise
+/// need sources the kit does not have, so they are an error too. Its
+/// operations carry the harness defaults (§6.3).
 ///
 /// The CR's `spec.resources` become the spec's resources (the task-pod
 /// defaults when it omits them), so a kubernetes run declares them.
@@ -233,9 +237,34 @@ pub fn spec_from_agent_yaml(yaml: &str) -> Result<ConformanceSpec> {
             cancel_input: None,
         });
     }
+    let config_bundle = match &agent.spec.harness {
+        None => empty_object(),
+        Some(harness) => {
+            let compiled: Vec<CompiledOperation> = served
+                .iter()
+                .zip(&operations)
+                .map(|(operation, expected)| CompiledOperation {
+                    name: expected.name.clone(),
+                    input_schema: expected.input_schema.clone(),
+                    output_schema: expected.output_schema.clone(),
+                    deadline: operation.deadline,
+                })
+                .collect();
+            render_harness_offline(&agent.spec, harness, &compiled).map_err(|conditions| {
+                Error::Spec(format!(
+                    "the harness config cannot be rendered offline: {}",
+                    conditions
+                        .iter()
+                        .map(|condition| condition.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ))
+            })?
+        }
+    };
     Ok(ConformanceSpec {
         operations,
-        config_bundle: empty_object(),
+        config_bundle,
         resources: agent.spec.resources,
         call_results: BTreeMap::new(),
         calls: agent
@@ -463,6 +492,63 @@ spec:
                 workspace: "4Gi".to_owned(),
                 requests: None,
             }
+        );
+    }
+
+    #[test]
+    fn a_harness_agent_cr_carries_the_rendered_harness_config() {
+        let yaml = r#"
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: design
+spec:
+  project: ivy
+  harness:
+    kind: claude-code
+    image: registry.example/ivy@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    model: moira/strong
+    systemPrompt: You design products.
+    tools: { bash: true, files: true, web: false }
+    maxTurns: 200
+  grants:
+    - name: models
+      model: { models: [moira/strong], budgetUsd: 5 }
+"#;
+        let spec = spec_from_agent_yaml(yaml).expect("the harness CR builds a spec");
+        assert_eq!(spec.operations.len(), 1);
+        assert_eq!(spec.operations[0].name.as_str(), "ask");
+        let harness = &spec.config_bundle["harness"];
+        assert_eq!(harness["kind"], "claude-code");
+        assert_eq!(harness["model"], "moira/strong");
+        assert_eq!(harness["systemPrompt"], "You design products.");
+        assert_eq!(harness["tools"]["web"], false);
+        assert_eq!(harness["maxTurns"], 200);
+        assert_eq!(harness["operations"][0]["name"], "ask");
+    }
+
+    #[test]
+    fn a_harness_agent_cr_with_bundle_skills_is_refused_offline() {
+        let yaml = r#"
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: design
+spec:
+  project: ivy
+  harness:
+    kind: claude-code
+    image: registry.example/ivy@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    model: moira/strong
+    skills: [product-design]
+  grants:
+    - name: models
+      model: { models: [moira/strong], budgetUsd: 5 }
+"#;
+        let error = spec_from_agent_yaml(yaml).expect_err("skills need the bundle");
+        assert!(
+            error.to_string().contains("not available offline"),
+            "{error}"
         );
     }
 

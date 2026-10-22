@@ -1265,12 +1265,19 @@ impl HarnessTools {
     }
 }
 
-/// A declarative agent: a built-in harness image running a coding-agent CLI (§6.3).
+/// A declarative agent running a coding-agent CLI on a harness image (§6.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessSpec {
     /// The CLI to run.
     pub kind: HarnessKind,
+    /// Image to run instead of the built-in image for `kind` (§6.3), pinned
+    /// to a digest (`name@sha256:<hex>`). It must be built FROM that image;
+    /// skills it ships under `/opt/daimyo/skills/<name>/SKILL.md` are
+    /// installed like bundle skills. A custom image needs a passing
+    /// attestation for its digest, like an image agent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// Model alias resolved by the agent's model grant (LiteLLM).
     pub model: String,
     /// System prompt appended to the harness's own.
@@ -1401,7 +1408,7 @@ pub struct AgentSpec {
     /// and `harness` is set (condition `HarnessAndImage`, §6.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    /// A declarative agent compiled onto a built-in harness image (§6.3).
+    /// A declarative agent compiled onto a harness image (§6.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<HarnessSpec>,
     /// Container resources; defaults to 1 CPU, 2Gi memory, 2Gi workspace.
@@ -2155,6 +2162,24 @@ spec:
     }
 
     #[test]
+    fn harness_image_round_trips_and_stays_absent_when_unset() {
+        let mut agent = agent_from_yaml(RESEARCHER);
+        assert_eq!(agent.spec.harness.as_ref().unwrap().image, None);
+        let json = serde_json::to_value(&agent.spec).unwrap();
+        assert!(
+            json["harness"].get("image").is_none(),
+            "an absent harness image stays absent"
+        );
+
+        let image = "registry.example/ivy@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        agent.spec.harness.as_mut().unwrap().image = Some(image.to_owned());
+        let json = serde_json::to_value(&agent.spec).unwrap();
+        assert_eq!(json["harness"]["image"], image);
+        let reparsed: AgentSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(reparsed, agent.spec, "harness.image round-trips");
+    }
+
+    #[test]
     fn harness_system_prompt_accepts_a_configmap_ref() {
         let harness: HarnessSpec = serde_json::from_value(json!({
             "kind": "claude-code",
@@ -2257,6 +2282,10 @@ spec:
         );
         assert_eq!(models["properties"]["subagent"]["type"], "string");
         assert_eq!(models["properties"]["compaction"]["type"], "string");
+        assert_eq!(
+            harness["properties"]["image"]["type"], "string",
+            "harness.image is a plain string, digest-checked at compile time"
+        );
     }
 
     #[test]

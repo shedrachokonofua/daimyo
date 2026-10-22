@@ -1,7 +1,8 @@
 //! Declarative harness agents: the harness config a revision pins (§6.3).
 //!
-//! A harness agent compiles onto the server's built-in harness image for its
-//! kind. Everything the harness runner needs — model alias, system prompt,
+//! A harness agent compiles onto a harness image — the server's built-in
+//! image for its kind, or the agent's `harness.image` when it pins one.
+//! Everything the harness runner needs — model alias, system prompt,
 //! skills, enabled built-in tools, turn limit and the operations with their
 //! prompt templates and schemas — is rendered here into one JSON document.
 //! The document is the revision's `configContents`, so it is mounted at
@@ -19,7 +20,8 @@ use crate::compile::{CompiledOperation, ConditionReason, SchemaResolver, not_rea
 /// Built-in harness images by kind, each pinned to a digest (§6.3, Y5).
 ///
 /// Comes from the server config (`[harness.images]`); a kind without an
-/// entry cannot be compiled (`HarnessImageMissing`).
+/// entry can be compiled only when the agent pins its own `harness.image`
+/// (`HarnessImageMissing` otherwise).
 pub type HarnessImages = BTreeMap<HarnessKind, String>;
 
 /// The bundle key holding config files, `path -> text` (§6.3).
@@ -40,6 +42,97 @@ pub(crate) async fn render(
     bundle: &Value,
     schemas: &dyn SchemaResolver,
 ) -> Result<Value, Vec<Condition>> {
+    let mut conditions = validate(agent, harness);
+
+    let system_prompt = match &harness.system_prompt {
+        None => None,
+        Some(PromptSource::Inline(text)) => Some(text.clone()),
+        Some(PromptSource::ConfigMap(source)) => {
+            match schemas.resolve_text(&source.config_map, &source.key).await {
+                Ok(Some(text)) => Some(text),
+                Ok(None) => {
+                    conditions.push(not_ready(
+                        ConditionReason::PromptRefMissing,
+                        format!(
+                            "system prompt configmap {}/{} was not found",
+                            source.config_map, source.key
+                        ),
+                    ));
+                    None
+                }
+                Err(err) => {
+                    conditions.push(not_ready(
+                        ConditionReason::PromptRefMissing,
+                        format!("system prompt {err}"),
+                    ));
+                    None
+                }
+            }
+        }
+    };
+
+    let mut skills = Map::new();
+    for name in &harness.skills {
+        match skill_files(bundle, name) {
+            Ok(files) => {
+                skills.insert(name.clone(), Value::Object(files));
+            }
+            Err(message) => conditions.push(not_ready(ConditionReason::SkillInvalid, message)),
+        }
+    }
+
+    if !conditions.is_empty() {
+        return Err(conditions);
+    }
+    Ok(document(agent, harness, operations, system_prompt, skills))
+}
+
+/// Renders the harness config for a consumer that has the Agent CR alone —
+/// the conformance kit (§13.7) — and so neither the pinned ConfigBundle nor
+/// the org's ConfigMaps. Bundle skills and `configmap://` system prompts are
+/// conditions there, as a `configmap://` schema ref is.
+pub fn render_harness_offline(
+    agent: &AgentSpec,
+    harness: &HarnessSpec,
+    operations: &[CompiledOperation],
+) -> Result<Value, Vec<Condition>> {
+    let mut conditions = validate(agent, harness);
+
+    let system_prompt = match &harness.system_prompt {
+        None => None,
+        Some(PromptSource::Inline(text)) => Some(text.clone()),
+        Some(PromptSource::ConfigMap(source)) => {
+            conditions.push(not_ready(
+                ConditionReason::PromptRefMissing,
+                format!(
+                    "system prompt configmap {}/{} cannot be read offline",
+                    source.config_map, source.key
+                ),
+            ));
+            None
+        }
+    };
+    for name in &harness.skills {
+        conditions.push(not_ready(
+            ConditionReason::SkillInvalid,
+            format!("skill {name}: the config bundle is not available offline"),
+        ));
+    }
+
+    if !conditions.is_empty() {
+        return Err(conditions);
+    }
+    Ok(document(
+        agent,
+        harness,
+        operations,
+        system_prompt,
+        Map::new(),
+    ))
+}
+
+/// The model and model-slot checks every rendering needs (§6.3).
+fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
     let mut conditions = Vec::new();
 
     let granted = agent
@@ -85,47 +178,17 @@ pub(crate) async fn render(
         }
     }
 
-    let system_prompt = match &harness.system_prompt {
-        None => None,
-        Some(PromptSource::Inline(text)) => Some(text.clone()),
-        Some(PromptSource::ConfigMap(source)) => {
-            match schemas.resolve_text(&source.config_map, &source.key).await {
-                Ok(Some(text)) => Some(text),
-                Ok(None) => {
-                    conditions.push(not_ready(
-                        ConditionReason::PromptRefMissing,
-                        format!(
-                            "system prompt configmap {}/{} was not found",
-                            source.config_map, source.key
-                        ),
-                    ));
-                    None
-                }
-                Err(err) => {
-                    conditions.push(not_ready(
-                        ConditionReason::PromptRefMissing,
-                        format!("system prompt {err}"),
-                    ));
-                    None
-                }
-            }
-        }
-    };
+    conditions
+}
 
-    let mut skills = Map::new();
-    for name in &harness.skills {
-        match skill_files(bundle, name) {
-            Ok(files) => {
-                skills.insert(name.clone(), Value::Object(files));
-            }
-            Err(message) => conditions.push(not_ready(ConditionReason::SkillInvalid, message)),
-        }
-    }
-
-    if !conditions.is_empty() {
-        return Err(conditions);
-    }
-
+/// The rendered document from its resolved parts.
+fn document(
+    agent: &AgentSpec,
+    harness: &HarnessSpec,
+    operations: &[CompiledOperation],
+    system_prompt: Option<String>,
+    skills: Map<String, Value>,
+) -> Value {
     let rendered_operations: Vec<Value> = operations
         .iter()
         .map(|compiled| {
@@ -183,7 +246,7 @@ pub(crate) async fn render(
         document["models"] =
             serde_json::to_value(&harness.models).expect("harness model slots serialize");
     }
-    Ok(json!({ "harness": document }))
+    json!({ "harness": document })
 }
 
 /// The files of skill `name`: `relative path -> text` under `skills/<name>/`.

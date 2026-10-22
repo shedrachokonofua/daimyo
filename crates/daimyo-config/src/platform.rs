@@ -110,6 +110,7 @@ pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
         image: None,
         harness: Some(HarnessSpec {
             kind: HarnessKind::ClaudeCode,
+            image: None,
             model: model.to_owned(),
             system_prompt: Some(PromptSource::Inline(DREAMER_PROMPT.to_owned())),
             skills: Vec::new(),

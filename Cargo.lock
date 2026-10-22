@@ -1166,6 +1166,7 @@ dependencies = [
  "axum",
  "chrono",
  "daimyo-a2a",
+ "daimyo-config",
  "daimyo-types",
  "futures",
  "hex",

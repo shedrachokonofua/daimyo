@@ -10,7 +10,7 @@
  * session's native transcript survives going cold with the workspace.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, type Dirent } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -151,9 +151,38 @@ function writeTree(root: string, files: Record<string, string>): void {
   }
 }
 
-/** Installs every skill as `<root>/<name>/<path>`. */
-function writeSkills(root: string, config: HarnessConfig): void {
-  for (const [name, files] of Object.entries(config.skills)) writeTree(join(root, name), files);
+/** Where a harness image ships its own skills (§6.3). */
+export const IMAGE_SKILLS_DIR = "/opt/daimyo/skills";
+
+/**
+ * Installs the image's skills — every `<name>/` under `imageDir` holding a
+ * `SKILL.md` — as `<root>/<name>/…`, then the bundle's; a bundle skill of
+ * the same name replaces the image's directory. Idempotent.
+ */
+export function installSkills(
+  root: string,
+  config: HarnessConfig,
+  imageDir = IMAGE_SKILLS_DIR,
+): void {
+  let entries: Dirent[] = [];
+  try {
+    entries = readdirSync(imageDir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const from = join(imageDir, entry.name);
+    if (!existsSync(join(from, "SKILL.md"))) continue;
+    const to = join(root, entry.name);
+    rmSync(to, { recursive: true, force: true });
+    cpSync(from, to, { recursive: true });
+  }
+  for (const [name, files] of Object.entries(config.skills)) {
+    const to = join(root, name);
+    rmSync(to, { recursive: true, force: true });
+    writeTree(to, files);
+  }
 }
 
 function definedEnv(env: Record<string, string | undefined>): Record<string, string> {
@@ -239,7 +268,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
     nativeMaxTurns: true,
     prepare() {
       mkdirSync(home, { recursive: true });
-      writeSkills(join(home, "skills"), ctx.config);
+      installSkills(join(home, "skills"), ctx.config);
     },
     invocation(turn) {
       // With the sidecar's decision endpoint, every enabled group goes through
@@ -433,7 +462,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
       ];
       writeFileSync(join(agentDir, "config.yml"), config.join("\n"));
       writeFileSync(join(agentDir, "mcp.json"), piOmpMcpJson(ctx.mcpServers));
-      writeSkills(join(agentDir, "skills"), ctx.config);
+      installSkills(join(agentDir, "skills"), ctx.config);
     },
     invocation(turn) {
       const resolved = resolveTools(ctx.config.tools);

@@ -90,15 +90,16 @@ pub const DEFAULT_INSTANCE: &str = "daimyo";
 pub struct ControllerConfig {
     /// When true (the default), a revision is `Ready` only if a passing
     /// attestation exists for its image digest and contract; otherwise it
-    /// carries `Ready=False` with reason `AttestationMissing`. Harness
-    /// revisions run the server's own harness images and are not gated.
+    /// carries `Ready=False` with reason `AttestationMissing`. Revisions on
+    /// the server's own harness images are not gated; one on an agent's
+    /// `harness.image` is.
     pub require_attestations: bool,
     /// How often the controller re-evaluates revisions against newly arrived
     /// attestations, so revisions compiled before their attestation landed
     /// still become `Ready` without a spec change.
     pub attestation_recheck_interval: std::time::Duration,
-    /// The harness image per kind, pinned to a digest, that harness agents
-    /// compile onto (§6.3).
+    /// The built-in harness image per kind, pinned to a digest, that harness
+    /// agents compile onto when they pin no `harness.image` (§6.3).
     pub harness_images: HarnessImages,
     /// This install's instance: only CRs labelled [`INSTANCE_LABEL`] with
     /// this value are reconciled (§18). Must be a Kubernetes label value.
@@ -269,10 +270,12 @@ async fn mirror_agent(
             // the revision out of `Ready` until a passing attestation for its
             // image digest and contract arrives. The stored document is the
             // full compiled revision, so a later attestation flips the row
-            // ready without recompiling. A harness revision runs the
-            // server's own image (§6.3, §11.5), which no org attests.
+            // ready without recompiling. A revision on the server's own
+            // harness image (§6.3) or the built-in runner (§11.5) is not
+            // gated; one on an agent's `harness.image` is, like an image
+            // agent.
             let digest = image_digest(&revision.image);
-            let attested = revision.harness.is_some()
+            let attested = (revision.harness.is_some() && !revision.harness_image_custom)
                 || platform::is_platform_agent(agent_name.as_str())
                 || match digest.as_deref() {
                     Some(digest) => {
@@ -643,8 +646,10 @@ pub async fn recheck_attestations(
         let Some(digest) = image_digest(&compiled.image) else {
             continue;
         };
-        // Harness and runner images are the server's own: never gated (§6.3, §11.5).
-        let attested = compiled.harness.is_some()
+        // The server's harness and runner images are its own and never
+        // gated; an agent's `harness.image` needs an attestation (§6.3,
+        // §11.5).
+        let attested = (compiled.harness.is_some() && !compiled.harness_image_custom)
             || platform::is_platform_agent(agent_name.as_str())
             || daimyo_store::attestations::has_passing(
                 &mut tx,

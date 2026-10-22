@@ -150,3 +150,39 @@ fn call_result_flags_answer_child_calls_and_need_a_name() {
         assert!(refused.is_err(), "{bad} is refused");
     }
 }
+
+#[test]
+fn a_harness_agent_file_supplies_the_rendered_harness_config() {
+    let path = std::env::temp_dir().join(format!(
+        "conformance-harness-agent-{}.yaml",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        r#"
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: design
+spec:
+  project: ivy
+  harness:
+    kind: claude-code
+    image: registry.example/ivy@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    model: moira/strong
+  grants:
+    - name: models
+      model: { models: [moira/strong], budgetUsd: 5 }
+"#,
+    )
+    .unwrap();
+    let spec = daimyoctl::conformance::load_spec(&daimyoctl::conformance::SpecSource {
+        agent: Some(path.clone()),
+        ..Default::default()
+    });
+    std::fs::remove_file(&path).ok();
+    let spec = spec.expect("the harness CR loads");
+    assert_eq!(spec.config_bundle["harness"]["kind"], "claude-code");
+    assert_eq!(spec.config_bundle["harness"]["model"], "moira/strong");
+    assert_eq!(spec.operations[0].name.as_str(), "ask");
+}

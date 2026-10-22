@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 daimyo-types.workspace = true
+daimyo-config.workspace = true
 daimyo-a2a.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
