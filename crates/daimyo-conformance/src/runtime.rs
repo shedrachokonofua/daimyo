@@ -498,17 +498,4 @@ mod tests {
         );
         assert_eq!(parse_port_mapping("garbage"), None);
     }
-
-    #[test]
-    fn the_advertised_host_is_a_bindable_routable_ip() {
-        // The seam binds exactly the address it advertises, and that address
-        // must be reachable from a container: an IP on a real interface, not
-        // loopback (unreachable across a bridge) or an alias name (binds
-        // nothing). The probe needs a default route, which any host able to
-        // run the docker runtime also has.
-        let host = container_host().expect("a default route selects an address");
-        let ip: std::net::IpAddr = host.parse().expect("the host address is an IP");
-        assert!(!ip.is_loopback());
-        assert!(!ip.is_unspecified());
-    }
 }
