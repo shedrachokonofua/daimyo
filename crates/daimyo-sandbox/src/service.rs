@@ -214,6 +214,7 @@ struct RevisionPermits {
 }
 
 /// Creates, uses and deletes sandbox pods (§10).
+#[derive(Clone)]
 pub struct SandboxService {
     kube: kube::Client,
     store: Store,
@@ -598,10 +599,22 @@ impl SandboxService {
             },
             &self.cfg,
         );
-        if let Err(err) = self.launch(&id, org, pod).await {
-            self.fail(&id, org).await;
-            return Err(err);
-        }
+        // The launch runs in its own task: a caller that goes away (an MCP
+        // client timing out, a proxy closing the request) drops this future,
+        // and a launch dropped mid-way left the row `creating` with its pod
+        // running, holding quota and refusing deletion (409 "is creating").
+        let service = self.clone();
+        let (launch_id, launch_org) = (id.clone(), org.clone());
+        let launched = tokio::spawn(async move {
+            let result = service.launch(&launch_id, &launch_org, pod).await;
+            if result.is_err() {
+                service.fail(&launch_id, &launch_org).await;
+            }
+            result
+        })
+        .await
+        .map_err(|err| SandboxError::Exec(format!("sandbox launch task ended: {err}")))?;
+        launched?;
         let mut tx = self.store.org_tx(org).await?;
         let row = sandboxes::get(&mut tx, &id)
             .await?
