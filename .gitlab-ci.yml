@@ -195,6 +195,8 @@ build:ci:
       alias: minio
       command: ["/data"]
   variables:
+    # The runner pod has 2 CPUs; host-wide test concurrency starves lease renewals.
+    RUST_TEST_THREADS: "2"
     POSTGRES_USER: daimyo
     POSTGRES_PASSWORD: daimyo
     POSTGRES_DB: daimyo
