@@ -157,13 +157,15 @@ export const IMAGE_SKILLS_DIR = "/opt/daimyo/skills";
 /**
  * Installs the image's skills — every `<name>/` under `imageDir` holding a
  * `SKILL.md` — as `<root>/<name>/…`, then the bundle's; a bundle skill of
- * the same name replaces the image's directory. Idempotent.
+ * the same name replaces the image's directory. Returns whether any skill
+ * was installed. Idempotent.
  */
 export function installSkills(
   root: string,
   config: HarnessConfig,
   imageDir = IMAGE_SKILLS_DIR,
-): void {
+): boolean {
+  let installed = false;
   let entries: Dirent[] = [];
   try {
     entries = readdirSync(imageDir, { withFileTypes: true });
@@ -177,12 +179,15 @@ export function installSkills(
     const to = join(root, entry.name);
     rmSync(to, { recursive: true, force: true });
     cpSync(from, to, { recursive: true });
+    installed = true;
   }
   for (const [name, files] of Object.entries(config.skills)) {
     const to = join(root, name);
     rmSync(to, { recursive: true, force: true });
     writeTree(to, files);
+    installed = true;
   }
+  return installed;
 }
 
 function definedEnv(env: Record<string, string | undefined>): Record<string, string> {
@@ -207,16 +212,19 @@ export const CLAUDE_TOOL_GROUPS = {
   web: ["WebFetch", "WebSearch"],
 } as const;
 
-/** Claude Code built-ins enabled for `config`, always with `TodoWrite` and, with skills, `Skill`. */
-export function claudeBuiltins(config: HarnessConfig): string[] {
-  return [...claudeAlwaysTools(config), ...claudeGroupTools(config)];
+/** Claude Code built-ins enabled for `config`, plus the always-on and skill tools. */
+export function claudeBuiltins(config: HarnessConfig, hasSkills: boolean): string[] {
+  return [...claudeAlwaysTools(hasSkills), ...claudeGroupTools(config)];
 }
 
-/** The built-ins Claude Code always gets: `TodoWrite` and, with skills, `Skill`. */
-export function claudeAlwaysTools(config: HarnessConfig): string[] {
-  const tools: string[] = ["TodoWrite"];
-  if (Object.keys(config.skills).length > 0) tools.push("Skill");
-  return tools;
+/**
+ * The built-ins every Claude Code harness gets: `Agent` (the only way to
+ * delegate; its subagents inherit `--tools` and the permission mode, so they
+ * can call only what the parent allows) and `TodoWrite`, plus `Skill` when
+ * skills are installed from the image or the bundle.
+ */
+export function claudeAlwaysTools(hasSkills: boolean): string[] {
+  return hasSkills ? ["Agent", "TodoWrite", "Skill"] : ["Agent", "TodoWrite"];
 }
 
 /** The enabled groups' Claude Code tool names; a denied group contributes
@@ -262,13 +270,14 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
   const mcpPath = join(ctx.stateDir, "claude-mcp.json");
   const systemPromptPath = join(ctx.stateDir, "claude-system-prompt.md");
   const baseUrl = ctx.modelBaseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
+  let skillsInstalled = false;
   return {
     kind: "claude-code",
     schemaInPrompt: false,
     nativeMaxTurns: true,
     prepare() {
       mkdirSync(home, { recursive: true });
-      installSkills(join(home, "skills"), ctx.config);
+      skillsInstalled = installSkills(join(home, "skills"), ctx.config);
     },
     invocation(turn) {
       // With the sidecar's decision endpoint, every enabled group goes through
@@ -283,7 +292,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
       if (servers.length > 0) writeFileSync(mcpPath, claudeMcpConfig(servers));
       // `--json-schema` answers through the synthetic `StructuredOutput` tool,
       // which `--tools` would otherwise filter out.
-      const always = claudeAlwaysTools(ctx.config);
+      const always = claudeAlwaysTools(skillsInstalled);
       const builtins = [...always, ...claudeGroupTools(ctx.config)];
       if (turn.outputSchema !== undefined) {
         builtins.push("StructuredOutput");

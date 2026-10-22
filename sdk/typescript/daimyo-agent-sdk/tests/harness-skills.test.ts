@@ -49,7 +49,7 @@ describe("image skills", () => {
         operations: [{ name: "ask", inputSchema: {}, outputSchema: {} }],
       },
     });
-    installSkills(root, config, imageDir);
+    expect(installSkills(root, config, imageDir)).toBe(true);
 
     expect(readFileSync(join(root, "image-only", "SKILL.md"), "utf8")).toBe("only in the image");
     expect(readFileSync(join(root, "product-design", "SKILL.md"), "utf8")).toBe("bundle skill");
@@ -58,7 +58,7 @@ describe("image skills", () => {
     expect(existsSync(join(root, "not-a-skill"))).toBe(false);
 
     // A second prepare rewrites the same tree.
-    installSkills(root, config, imageDir);
+    expect(installSkills(root, config, imageDir)).toBe(true);
     expect(readFileSync(join(root, "product-design", "SKILL.md"), "utf8")).toBe("bundle skill");
     expect(readFileSync(join(root, "image-only", "SKILL.md"), "utf8")).toBe("only in the image");
   });
@@ -74,7 +74,19 @@ describe("image skills", () => {
         operations: [{ name: "ask", inputSchema: {}, outputSchema: {} }],
       },
     });
-    installSkills(root, config, join(dir, "absent"));
+    expect(installSkills(root, config, join(dir, "absent"))).toBe(true);
     expect(readFileSync(join(root, "bundled", "SKILL.md"), "utf8")).toBe("bundle");
+  });
+
+  test("reports no skills when neither the image nor the bundle has one", () => {
+    dir = mkdtempSync(join(tmpdir(), "daimyo-image-skills-"));
+    const config = parseHarnessConfig({
+      harness: {
+        kind: "claude-code",
+        model: "moira/strong",
+        operations: [{ name: "ask", inputSchema: {}, outputSchema: {} }],
+      },
+    });
+    expect(installSkills(join(dir, "skills"), config, join(dir, "absent"))).toBe(false);
   });
 });

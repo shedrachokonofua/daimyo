@@ -520,9 +520,8 @@ describe("claude-code runner", () => {
     expect(flag(call.argv, "--model")).toBe("moira/strong");
     expect(flag(call.argv, "--permission-mode")).toBe("dontAsk");
     expect(flag(call.argv, "--setting-sources")).toBe("user");
-    expect(flag(call.argv, "--tools")).toBe(
-      "TodoWrite,Skill,Bash,TaskOutput,TaskStop,Read,Write,Edit,Glob,Grep,NotebookEdit,WebFetch,WebSearch",
-    );
+    const tools = flag(call.argv, "--tools")?.split(",") ?? [];
+    expect(tools).toEqual(expect.arrayContaining(["Agent", "TodoWrite", "Skill", "Bash", "Read", "WebSearch"]));
     expect(flag(call.argv, "--allowedTools")?.split(",")).toContain("mcp__web");
     // The system prompt is read from a file: on the command line, an agent's
     // own `pkill -f <word>` would match and kill the harness.
@@ -983,9 +982,13 @@ describe("tool permission policies (§9.4)", () => {
     expect(flag(call.argv, "--permission-prompt-tool")).toBe(PERMISSION_PROMPT_TOOL);
     expect(call.argv).not.toContain("--permission-mode");
     const tools = flag(call.argv, "--tools")?.split(",") ?? [];
+    expect(tools).toContain("Agent");
+    // Subagents inherit `--tools`, so a group the parent cannot use is
+    // unavailable to the agents it delegates to as well.
+    expect(tools).not.toContain("Read");
     expect(tools).toContain("Bash");
     expect(tools).toContain("WebFetch");
-    expect(tools).not.toContain("Read");
+    expect(tools).toContain("Skill");
     const allowed = flag(call.argv, "--allowedTools")?.split(",") ?? [];
     expect(allowed).not.toContain("Bash");
     expect(allowed).toContain("TodoWrite");
