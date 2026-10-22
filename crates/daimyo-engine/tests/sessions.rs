@@ -313,6 +313,7 @@ async fn seed(
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.example/marrow@sha256:4f".to_owned(),
         harness: None,
+        harness_image_custom: false,
         tool_policies: None,
         contract: "v1".to_owned(),
         operations: vec![CompiledOperation {
@@ -418,6 +419,7 @@ async fn seed_grader(conn: &mut PgConnection, org: &OrgName, project: &ProjectNa
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.example/grader@sha256:4f".to_owned(),
         harness: None,
+        harness_image_custom: false,
         contract: "v1".to_owned(),
         operations: vec![CompiledOperation {
             name: OperationName::new("grade").unwrap(),

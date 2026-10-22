@@ -1063,7 +1063,7 @@ async fn custom_harness_image_needs_an_attestation() {
     assert!(compiled.harness_image_custom);
     assert_eq!(compiled.config_contents["harness"]["model"], "moira/strong");
 
-    daimyo_store::attestations::insert(
+    let attestation = daimyo_store::attestations::insert(
         &mut tx,
         "seven30",
         &digest,
@@ -1090,6 +1090,26 @@ async fn custom_harness_image_needs_an_attestation() {
     assert!(
         row.ready,
         "the attestation flips the harness revision ready"
+    );
+
+    // Revoking it takes the custom-image revision back out of `Ready`.
+    let mut tx = store.engine_tx().await.unwrap();
+    daimyo_store::attestations::revoke(&mut tx, "seven30", &attestation, "admin", "withdrawn")
+        .await
+        .expect("attestation revokes");
+    tx.commit().await.expect("commit");
+    let changed = daimyo_config::recheck_attestations(&store, &org(), &name, true)
+        .await
+        .expect("recheck");
+    assert_eq!(changed, 1);
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::revisions::get(&mut tx, "seven30", "researcher", revision.as_str())
+        .await
+        .unwrap()
+        .expect("revision stored");
+    assert!(
+        !row.ready,
+        "a revoked attestation closes the custom-image gate again"
     );
 }
 

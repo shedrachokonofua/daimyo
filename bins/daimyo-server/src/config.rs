@@ -447,7 +447,8 @@ pub struct SandboxSection {
 ///
 /// `[harness.images]` maps each harness kind (`claude-code`, `omp`)
 /// to its image pinned to a digest; a harness agent whose kind has no entry
-/// does not compile (`HarnessImageMissing`). The key `workflow-runner` pins
+/// compiles only when it pins its own `harness.image` (`HarnessImageMissing`
+/// when neither exists). The key `workflow-runner` pins
 /// the built-in runner that executes script workflows (§11.5).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]

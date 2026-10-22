@@ -863,6 +863,7 @@ async fn seed_operation(
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness: None,
+        harness_image_custom: false,
         tool_policies: None,
         contract: "v1".to_owned(),
         operations: vec![CompiledOperation {
@@ -3257,6 +3258,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness: None,
+        harness_image_custom: false,
         tool_policies: None,
         contract: "v1".to_owned(),
         operations: vec![daimyo_config::CompiledOperation {

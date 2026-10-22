@@ -749,6 +749,7 @@ async fn seed_agent(
     let compiled = CompiledRevision {
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness: None,
+        harness_image_custom: false,
         contract: "v1".to_owned(),
         operations: vec![CompiledOperation {
             name: OperationName::new("say").unwrap(),
@@ -2016,6 +2017,7 @@ async fn seed_grader(conn: &mut sqlx::PgConnection, org: &OrgName, project: &Pro
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.example/grader@sha256:4f".to_owned(),
         harness: None,
+        harness_image_custom: false,
         contract: "v1".to_owned(),
         operations: vec![CompiledOperation {
             name: OperationName::new("grade").unwrap(),

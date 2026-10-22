@@ -269,9 +269,10 @@ config:
     # set the digest of the build to deploy, e.g.
     # `claude-code: registry.gitlab.home.shdr.ch/so/daimyo/daimyo-harness-claude-code@sha256:<hex>`.
     # A harness agent whose kind is absent stays `Ready=False`
-    # (`HarnessImageMissing`). Harness images are platform images: their
-    # revisions are not gated on org attestations. Pull credentials come from
-    # `launcher.imagePullSecrets`.
+    # (`HarnessImageMissing`) unless it pins its own `harness.image`. Built-in
+    # harness images are platform images: their revisions are not gated on org
+    # attestations, while a revision on an agent's `harness.image` is, like an
+    # image agent. Pull credentials come from `launcher.imagePullSecrets`.
     # The key `workflow-runner` pins the built-in runner that executes script
     # workflows (spec §11.5) the same way, e.g.
     # `workflow-runner: registry.gitlab.home.shdr.ch/so/daimyo/daimyo-harness-workflow-runner@sha256:<hex>`.
