@@ -64,6 +64,8 @@ export type FakeAnthropicOptions = {
   structured?: Record<string, unknown>;
   /** The `Bash` commands of the first new user messages, in order; then {@link TOOL_COMMAND}. */
   commands?: string[];
+  /** The first tool call instead of Bash, for real CLI policy and skill checks. */
+  toolCall?: { name: string; input: Record<string, unknown> };
 };
 
 function reply(body: Record<string, unknown>, opts: FakeAnthropicOptions, commands: string[]): { blocks: Block[]; stop: string } {
@@ -81,7 +83,7 @@ function reply(body: Record<string, unknown>, opts: FakeAnthropicOptions, comman
     return {
       blocks: [
         { type: "text", text: "Let me run it." },
-        { type: "tool_use", id: `toolu_bash_${messages.length}`, name: "Bash", input: { command, description: "Print a greeting" } },
+        { type: "tool_use", id: `toolu_bash_${messages.length}`, name: opts.toolCall?.name ?? "Bash", input: opts.toolCall?.input ?? { command, description: "Print a greeting" } },
       ],
       stop: "tool_use",
     };
