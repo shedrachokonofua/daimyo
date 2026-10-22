@@ -519,7 +519,15 @@ describe("claude-code runner", () => {
     expect(call.argv.slice(0, 6)).toEqual(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model"]);
     expect(flag(call.argv, "--model")).toBe("moira/strong");
     expect(flag(call.argv, "--permission-mode")).toBe("dontAsk");
-    expect(flag(call.argv, "--setting-sources")).toBe("user");
+    // No setting source, and the hardening settings inline: a file path would
+    // be writable by the agent, and `CLAUDE_CONFIG_DIR` must not supply hooks
+    // or custom agents (§9.4).
+    expect(flag(call.argv, "--setting-sources")).toBe("");
+    expect(JSON.parse(flag(call.argv, "--settings") ?? "")).toEqual({
+      disableAllHooks: true,
+      enableAllProjectMcpServers: false,
+      permissions: { defaultMode: "default" },
+    });
     const tools = flag(call.argv, "--tools")?.split(",") ?? [];
     expect(tools).toEqual(expect.arrayContaining(["Agent", "TodoWrite", "Skill", "Bash", "Read", "WebSearch"]));
     expect(flag(call.argv, "--allowedTools")?.split(",")).toContain("mcp__web");
@@ -549,8 +557,13 @@ describe("claude-code runner", () => {
     // Task pods have a read-only root filesystem: home and temp live in the workspace.
     expect(call.env["HOME"]).toBe(join(dir, "workspace", ".daimyo", "harness", "home"));
     expect(call.env["TMPDIR"]).toBe(join(dir, "workspace", ".daimyo", "harness", "tmp"));
-    expect(readFileSync(join(home, "skills", "deep-research", "SKILL.md"), "utf-8")).toContain("Search widely.");
-    expect(readFileSync(join(home, "skills", "deep-research", "refs", "a.md"), "utf-8")).toBe("a");
+    // Skills ship as a session plugin: user settings are not loaded, so the
+    // writable `CLAUDE_CONFIG_DIR` cannot carry them.
+    const plugin = join(dir, "workspace", ".daimyo", "harness", "daimyo-skills");
+    expect(flag(call.argv, "--plugin-dir")).toBe(plugin);
+    expect(readFileSync(join(plugin, "skills", "deep-research", "SKILL.md"), "utf-8")).toContain("Search widely.");
+    expect(readFileSync(join(plugin, "skills", "deep-research", "refs", "a.md"), "utf-8")).toBe("a");
+    expect(existsSync(join(home, "skills"))).toBe(false);
   });
 
   test("writes the MCP config from DAIMYO_MCP_SERVERS", async () => {

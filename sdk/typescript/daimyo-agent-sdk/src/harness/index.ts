@@ -6,7 +6,6 @@ export {
   CLAUDE_TOOL_GROUPS,
   OMP_TOOL_GROUPS,
   PLACEHOLDER_KEY,
-  claudeBuiltins,
   createDriver,
 } from "./drivers.ts";
 export type { DriverContext, HarnessDriver, Invocation, Observation, Turn } from "./drivers.ts";

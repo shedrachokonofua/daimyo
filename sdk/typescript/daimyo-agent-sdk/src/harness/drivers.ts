@@ -189,6 +189,8 @@ export function installSkills(
   }
   return installed;
 }
+/** Skills load as a plugin because writable user settings are disabled. */
+const SKILL_PLUGIN = "daimyo-skills";
 
 function definedEnv(env: Record<string, string | undefined>): Record<string, string> {
   const out: Record<string, string> = {};
@@ -211,11 +213,6 @@ export const CLAUDE_TOOL_GROUPS = {
   files: ["Read", "Write", "Edit", "Glob", "Grep", "NotebookEdit"],
   web: ["WebFetch", "WebSearch"],
 } as const;
-
-/** Claude Code built-ins enabled for `config`, plus the always-on and skill tools. */
-export function claudeBuiltins(config: HarnessConfig, hasSkills: boolean): string[] {
-  return [...claudeAlwaysTools(hasSkills), ...claudeGroupTools(config)];
-}
 
 /**
  * The built-ins every Claude Code harness gets: `Agent` (the only way to
@@ -252,12 +249,11 @@ export function claudeGroupTools(config: HarnessConfig): string[] {
  * - Tools: `--tools` limits the built-in set, `--allowedTools` pre-approves
  *   it plus every granted MCP server (`mcp__<grant>`), and
  *   `--permission-mode dontAsk` denies anything else without prompting.
- * - Config: `CLAUDE_CONFIG_DIR` under the state dir (skills in its
- *   `skills/`, sessions in its `projects/`), `--setting-sources user` so a
- *   repository's `.claude/settings.json` cannot widen permissions, and
- *   `--strict-mcp-config` with only the granted servers. The system prompt
- *   goes in a file (`--append-system-prompt-file`), never on the command
- *   line, where the agent's own `pkill -f <word>` could match and kill it.
+ * - Config: writable user settings can bypass the permission prompt through
+ *   hooks and custom agents. Load no settings sources; inline settings disable
+ *   hooks. Skills load through a session plugin, whose agents cannot set a mode.
+ *   `--strict-mcp-config` admits only granted servers. The system prompt goes
+ *   in a file so the agent's own `pkill -f <word>` cannot match its process.
  * - Sessions: `--resume <session_id>`; one-shot tasks run with
  *   `--no-session-persistence`.
  * - Limits: `--max-turns` natively. A structured answer goes through the
@@ -277,7 +273,14 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
     nativeMaxTurns: true,
     prepare() {
       mkdirSync(home, { recursive: true });
-      skillsInstalled = installSkills(join(home, "skills"), ctx.config);
+      rmSync(join(home, "skills"), { recursive: true, force: true });
+      const plugin = join(ctx.stateDir, SKILL_PLUGIN);
+      skillsInstalled = installSkills(join(plugin, "skills"), ctx.config);
+      if (skillsInstalled) {
+        const manifest = join(plugin, ".claude-plugin");
+        mkdirSync(manifest, { recursive: true });
+        writeFileSync(join(manifest, "plugin.json"), JSON.stringify({ name: SKILL_PLUGIN, version: "0.0.0" }));
+      }
     },
     invocation(turn) {
       // With the sidecar's decision endpoint, every enabled group goes through
@@ -313,13 +316,18 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
         ...(hooked
           ? ["--permission-prompt-tool", PERMISSION_PROMPT_TOOL]
           : ["--permission-mode", "dontAsk"]),
+        // User hooks and custom agents can bypass the permission prompt.
+        // Inline settings cannot be rewritten through the writable workspace.
         "--setting-sources",
-        "user",
+        "",
+        "--settings",
+        JSON.stringify({ disableAllHooks: true, enableAllProjectMcpServers: false, permissions: { defaultMode: "default" } }),
         "--tools",
         builtins.join(","),
         "--allowedTools",
         allowed.join(","),
       ];
+      if (skillsInstalled) argv.push("--plugin-dir", join(ctx.stateDir, SKILL_PLUGIN));
       if (servers.length > 0) argv.push("--strict-mcp-config", "--mcp-config", mcpPath);
       else argv.push("--strict-mcp-config");
       if (ctx.config.systemPrompt !== undefined) {
