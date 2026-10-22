@@ -37,11 +37,11 @@ describe("claudeMcpConfig", () => {
 
 
 describe("piOmpMcpJson", () => {
-  test("writes the standard mcpServers shape", () => {
+  test("writes the standard mcpServers shape with no client-side timeout", () => {
     const config = JSON.parse(piOmpMcpJson(SERVERS.slice(0, 1)));
     expect(config).toEqual({
       mcpServers: {
-        web: { type: "http", url: "http://127.0.0.1:15006/web/mcp" },
+        web: { type: "http", url: "http://127.0.0.1:15006/web/mcp", timeout: 0 },
       },
     });
   });

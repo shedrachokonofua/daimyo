@@ -51,15 +51,22 @@ export function claudeMcpConfig(servers: McpServer[]): string {
 
 /**
  * pi (`--mcp-config`, `.mcp.json`) and omp (`mcp.json`) config JSON:
- * `{"mcpServers": {name: {type, url}}}`.
+ * `{"mcpServers": {name: {type, url, timeout}}}`.
  *
  * Both read the standard mcpServers shape with Streamable HTTP `url`
  * entries; `type: "http"` is what omp itself writes.
+ *
+ * `timeout: 0` turns off omp's 30 s client-side MCP request deadline. A
+ * granted tool may legitimately run long (Cicada's `ci_exec` builds for tens
+ * of minutes), and every call is already bounded server-side: the sidecar's
+ * approval timeout, the tool's own limits and the task deadline. With the
+ * default, every long call failed at 30 s and the agent fell back to
+ * building in its own container.
  */
 export function piOmpMcpJson(servers: McpServer[]): string {
-  const mcpServers: Record<string, { type: "http"; url: string }> = {};
+  const mcpServers: Record<string, { type: "http"; url: string; timeout: number }> = {};
   for (const server of servers) {
-    mcpServers[server.name] = { type: "http", url: server.url };
+    mcpServers[server.name] = { type: "http", url: server.url, timeout: 0 };
   }
   return JSON.stringify({ mcpServers }, null, 2);
 }
