@@ -1,9 +1,9 @@
-//! Fake Daimyo services the kit runs itself (§13.7): an OpenAI-compatible
-//! model endpoint (15001) returning canned responses and the subset of the
-//! Daimyo API (15003) an agent may call: task creation, artifact PUTs, and task
-//! reads. The fake binds the contract ports when they are free and falls back
-//! to ephemeral ports otherwise; the agent learns the endpoints from its
-//! environment (§13.3), so it must never hardcode the ports.
+//! Fake Daimyo services the kit runs itself (§13.7): an OpenAI- and
+//! Anthropic-compatible model endpoint (15001) returning canned responses and
+//! the subset of the Daimyo API (15003) an agent may call: task creation,
+//! artifact PUTs, and task reads. The fake binds the contract ports when they
+//! are free and falls back to ephemeral ports otherwise; the agent learns the
+//! endpoints from its environment (§13.3), so it must never hardcode the ports.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -37,21 +37,33 @@ impl FakeServices {
         Self::start_on(ports::MODEL, ports::API, canary, calls).await
     }
 
-    /// Starts on the given ports; 0 picks an ephemeral port per service.
+    /// Starts on the loopback interface; 0 picks an ephemeral port per service.
     pub async fn start_on(
         model_port: u16,
         api_port: u16,
         canary: Canary,
         calls: BTreeMap<String, Value>,
     ) -> Result<Self> {
-        let model_listener = bind("127.0.0.1", model_port)
+        Self::start_on_host("127.0.0.1", model_port, api_port, canary, calls).await
+    }
+
+    /// Starts on `host`: the loopback interface for an agent beside the kit, or
+    /// the host address a container reaches through its runtime's NAT.
+    pub async fn start_on_host(
+        host: &str,
+        model_port: u16,
+        api_port: u16,
+        canary: Canary,
+        calls: BTreeMap<String, Value>,
+    ) -> Result<Self> {
+        let model_listener = bind(host, model_port)
             .await
             .map_err(|error| Error::Runtime(format!("fake model endpoint: {error}")))?;
         let bound_model = model_listener
             .local_addr()
             .map_err(|error| Error::Runtime(format!("fake model endpoint: {error}")))?
             .port();
-        let api_listener = bind("127.0.0.1", api_port)
+        let api_listener = bind(host, api_port)
             .await
             .map_err(|error| Error::Runtime(format!("fake Daimyo API: {error}")))?;
         let bound_api = api_listener
@@ -105,7 +117,7 @@ impl Drop for FakeServices {
 }
 
 /// Binds `host:port`, retrying on an ephemeral port when `port` is taken.
-async fn bind(host: &'static str, port: u16) -> std::io::Result<tokio::net::TcpListener> {
+async fn bind(host: &str, port: u16) -> std::io::Result<tokio::net::TcpListener> {
     match tokio::net::TcpListener::bind((host, port)).await {
         Ok(listener) => Ok(listener),
         Err(error) if port != 0 && error.kind() == std::io::ErrorKind::AddrInUse => {
@@ -115,12 +127,14 @@ async fn bind(host: &'static str, port: u16) -> std::io::Result<tokio::net::TcpL
     }
 }
 
-/// The model endpoint: canned OpenAI-compatible responses.
+/// The model endpoint: canned OpenAI- and Anthropic-compatible responses.
 fn model_router() -> Router {
     Router::new()
         .route("/readyz", get(|| async { StatusCode::OK }))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/messages/count_tokens", post(count_tokens))
 }
 
 /// The Daimyo API subset an agent may call: task creation and artifacts.
@@ -150,6 +164,9 @@ async fn models() -> impl IntoResponse {
     }))
 }
 
+/// The canned reply both protocols return.
+const FAKE_MODEL_REPLY: &str = "Daimyo conformance fake model reply.";
+
 /// The canned chat completion.
 async fn chat_completions(Json(body): Json<Value>) -> impl IntoResponse {
     if !body.is_object() {
@@ -166,12 +183,101 @@ async fn chat_completions(Json(body): Json<Value>) -> impl IntoResponse {
         "model": "daimyo-fake-model",
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": "Daimyo conformance fake model reply."},
+            "message": {"role": "assistant", "content": FAKE_MODEL_REPLY},
             "finish_reason": "stop",
         }],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
     }))
     .into_response()
+}
+
+/// The canned Anthropic message, streamed or not.
+async fn anthropic_messages(Json(body): Json<Value>) -> axum::response::Response {
+    if !body.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "request body must be a JSON object"}})),
+        )
+            .into_response();
+    }
+    if body.get("stream").and_then(Value::as_bool) != Some(true) {
+        return Json(json!({
+            "id": "msg_fake",
+            "type": "message",
+            "role": "assistant",
+            "model": "daimyo-fake-model",
+            "content": [{"type": "text", "text": FAKE_MODEL_REPLY}],
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }))
+        .into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        anthropic_sse(),
+    )
+        .into_response()
+}
+
+/// The events Claude Code 2.1.123 reads from `/v1/messages`; one text block,
+/// no tools, so a harness turn ends after the model's answer.
+fn anthropic_sse() -> String {
+    let events = [
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_fake",
+                "type": "message",
+                "role": "assistant",
+                "model": "daimyo-fake-model",
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": 1, "output_tokens": 0},
+            },
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        }),
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": FAKE_MODEL_REPLY},
+        }),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+            "usage": {"output_tokens": 1},
+        }),
+        json!({"type": "message_stop"}),
+    ];
+    events.iter().fold(String::new(), |mut body, event| {
+        body.push_str("event: ");
+        body.push_str(event["type"].as_str().expect("events have a type"));
+        body.push_str("\ndata: ");
+        body.push_str(&event.to_string());
+        body.push_str("\n\n");
+        body
+    })
+}
+
+/// The canned token count.
+async fn count_tokens(Json(body): Json<Value>) -> impl IntoResponse {
+    if !body.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "request body must be a JSON object"}})),
+        )
+            .into_response();
+    }
+    Json(json!({"input_tokens": 1})).into_response()
 }
 
 /// What the fake API remembers across calls.
@@ -340,6 +446,114 @@ mod tests {
             .unwrap();
         assert_eq!(completion["object"], "chat.completion");
         assert_eq!(completion["choices"][0]["message"]["role"], "assistant");
+    }
+
+    #[tokio::test]
+    async fn the_fake_model_streams_an_anthropic_message_for_claude() {
+        let fake = FakeServices::start_on(0, 0, Canary::generate(), BTreeMap::new())
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+        let response = http
+            .post(format!(
+                "http://127.0.0.1:{}/v1/messages",
+                fake.model_port()
+            ))
+            .json(&json!({
+                "model": "daimyo-fake-model",
+                "max_tokens": 16,
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+        let body = response.text().await.unwrap();
+        let events: Vec<Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).expect("event data is JSON"))
+            .collect();
+        let types: Vec<&str> = events
+            .iter()
+            .map(|event| event["type"].as_str().expect("events have a type"))
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        assert_eq!(events[2]["delta"]["text"], FAKE_MODEL_REPLY);
+        assert_eq!(events[4]["delta"]["stop_reason"], "end_turn");
+    }
+
+    #[tokio::test]
+    async fn the_fake_model_answers_an_anthropic_message_without_streaming() {
+        let fake = FakeServices::start_on(0, 0, Canary::generate(), BTreeMap::new())
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+        let message: Value = http
+            .post(format!(
+                "http://127.0.0.1:{}/v1/messages",
+                fake.model_port()
+            ))
+            .json(&json!({
+                "model": "daimyo-fake-model",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(message["type"], "message");
+        assert_eq!(message["content"][0]["text"], FAKE_MODEL_REPLY);
+        let count: Value = http
+            .post(format!(
+                "http://127.0.0.1:{}/v1/messages/count_tokens",
+                fake.model_port()
+            ))
+            .json(&json!({"messages": []}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(count["input_tokens"], 1);
+    }
+
+    #[tokio::test]
+    async fn the_fake_services_bind_the_requested_host() {
+        let fake =
+            FakeServices::start_on_host("0.0.0.0", 0, 0, Canary::generate(), BTreeMap::new())
+                .await
+                .unwrap();
+        let ready = reqwest::get(format!("http://127.0.0.1:{}/readyz", fake.model_port()))
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(ready, StatusCode::OK);
     }
 
     #[tokio::test]

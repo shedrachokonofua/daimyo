@@ -211,16 +211,19 @@ impl Default for DockerRuntime {
 
 #[async_trait::async_trait]
 impl AgentRuntime for DockerRuntime {
-    /// Starts the in-process fake services and reports them at
-    /// `host.docker.internal`, reachable from the container.
+    /// Starts the in-process fake services on the host's outbound address and
+    /// reports that address: the container reaches it through the runtime's
+    /// NAT, and no other host interface is exposed.
     async fn prepare(
         &self,
         canary: Canary,
         calls: BTreeMap<String, Value>,
     ) -> Result<SidecarEndpoints> {
-        let fakes = FakeServices::start(canary, calls).await?;
+        let host = container_host()?;
+        let fakes =
+            FakeServices::start_on_host(&host, ports::MODEL, ports::API, canary, calls).await?;
         let endpoints = SidecarEndpoints {
-            host: "host.docker.internal".to_owned(),
+            host,
             model_port: fakes.model_port(),
             api_port: fakes.api_port(),
         };
@@ -285,6 +288,36 @@ impl AgentRuntime for DockerRuntime {
     }
 }
 
+/// The host address a container reaches through its runtime's NAT: the
+/// outbound interface's address. A connected UDP socket selects that route
+/// without sending a packet. Binding it keeps the fakes off other interfaces.
+fn container_host() -> Result<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|error| {
+        Error::Runtime(format!(
+            "cannot determine the container host address: {error}"
+        ))
+    })?;
+    socket.connect("192.0.2.1:9").map_err(|error| {
+        Error::Runtime(format!(
+            "cannot determine the container host address: {error}"
+        ))
+    })?;
+    let ip = socket
+        .local_addr()
+        .map_err(|error| {
+            Error::Runtime(format!(
+                "cannot determine the container host address: {error}"
+            ))
+        })?
+        .ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return Err(Error::Runtime(format!(
+            "the host address {ip} is not reachable from a container"
+        )));
+    }
+    Ok(ip.to_string())
+}
+
 /// The `docker run -d` arguments for one agent: detached, removed on stop,
 /// loopback-published 8080, the §13.3 environment, and the bind mounts.
 fn docker_run_args(
@@ -299,8 +332,6 @@ fn docker_run_args(
         "--rm".to_owned(),
         "--name".to_owned(),
         name.to_owned(),
-        "--add-host".to_owned(),
-        "host.docker.internal:host-gateway".to_owned(),
         "-p".to_owned(),
         "127.0.0.1::8080/tcp".to_owned(),
     ];
@@ -417,7 +448,7 @@ mod tests {
                 ("DAIMYO_TASK_ID".to_owned(), "01J9Z8".to_owned()),
                 (
                     "DAIMYO_MODEL_BASE_URL".to_owned(),
-                    "http://host.docker.internal:15001/v1".to_owned(),
+                    "http://192.0.2.10:15001/v1".to_owned(),
                 ),
             ]),
             &[Mount {
@@ -434,12 +465,10 @@ mod tests {
                 "--rm",
                 "--name",
                 "daimyo-conformance-x",
-                "--add-host",
-                "host.docker.internal:host-gateway",
                 "-p",
                 "127.0.0.1::8080/tcp",
                 "-e",
-                "DAIMYO_MODEL_BASE_URL=http://host.docker.internal:15001/v1",
+                "DAIMYO_MODEL_BASE_URL=http://192.0.2.10:15001/v1",
                 "-e",
                 "DAIMYO_TASK_ID=01J9Z8",
                 "--mount",
