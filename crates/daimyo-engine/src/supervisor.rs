@@ -2350,8 +2350,10 @@ mod tests {
                 name: "gitlab-issues".into(),
                 upstream: url::Url::parse("https://gitlab.home.shdr.ch/api/v4").unwrap(),
                 path_prefixes: vec!["/projects".into()],
-                header: "PRIVATE-TOKEN".into(),
-                token: SecretString::new("glpat-issues"),
+                credential: Some(daimyo_types::grants::GrantCredential {
+                    header: "PRIVATE-TOKEN".into(),
+                    token: SecretString::new("glpat-issues"),
+                }),
             }],
         );
         let env = super::agent_env(

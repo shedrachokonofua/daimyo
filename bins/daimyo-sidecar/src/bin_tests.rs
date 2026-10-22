@@ -12,7 +12,7 @@ use crate::server;
 use crate::test_support::SERVER;
 use bytes::Bytes;
 use daimyo_types::contract::ports;
-use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
+use daimyo_types::grants::{GrantCredential, GrantsFile, IssuedGrant, SecretString};
 use http_body_util::{BodyExt, Either, Full, StreamBody};
 use hyper::body::Frame;
 use hyper::service::service_fn;
@@ -606,8 +606,10 @@ fn http_grants(grants: &[(&str, &str, &str)]) -> GrantsFile {
                 name: (*name).into(),
                 upstream: upstream.parse().unwrap(),
                 path_prefixes: vec![(*prefix).into()],
-                header: "PRIVATE-TOKEN".into(),
-                token: SecretString::new(format!("{name}-{GRANT_TOKEN}")),
+                credential: Some(GrantCredential {
+                    header: "PRIVATE-TOKEN".into(),
+                    token: SecretString::new(format!("{name}-{GRANT_TOKEN}")),
+                }),
             })
             .collect(),
     )
@@ -731,6 +733,53 @@ async fn every_http_grant_routes_under_its_own_name() {
         Some("/base/allowed/x?q=1")
     );
     assert_eq!(second.path.lock().unwrap().as_deref(), Some("/v1/tasks"));
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+/// A `taskToken` http grant sends the broker's `Authorization: Bearer`
+/// credential and the caller's own `Authorization` never reaches the
+/// upstream (§9.1).
+#[tokio::test]
+async fn http_task_token_grant_injects_bearer_and_strips_the_client() {
+    let upstream = Arc::new(Upstream::plain(b"ok"));
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let grants = GrantsFile::new(
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        vec![IssuedGrant::Http {
+            name: "deskplane".into(),
+            upstream: base.parse().unwrap(),
+            path_prefixes: vec!["/api/sessions".into()],
+            credential: Some(GrantCredential {
+                header: "Authorization".into(),
+                token: SecretString::new(format!("Bearer {GRANT_TOKEN}")),
+            }),
+        }],
+    );
+    let (shutdown, handle, _server) = start(grants).await;
+
+    let request = Request::builder()
+        .uri(format!(
+            "http://127.0.0.1:{}/deskplane/api/sessions",
+            ports::HTTP
+        ))
+        .header(
+            http::header::AUTHORIZATION,
+            format!("Bearer {CLIENT_TOKEN}"),
+        )
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let seen = upstream.headers.lock().clone();
+    assert_eq!(
+        seen.get(http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some(format!("Bearer {GRANT_TOKEN}").as_str()),
+        "the grant's bearer replaces the client's"
+    );
 
     shutdown.cancel();
     handle.join().unwrap();

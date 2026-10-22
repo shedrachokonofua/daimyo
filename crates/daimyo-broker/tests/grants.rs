@@ -11,8 +11,8 @@ use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
 use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{
-    GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, McpAuth, McpGrant, SecretRef, TunnelAuth,
-    TunnelGrant,
+    GitAccess, GitGrant, GrantAuth, GrantSpec, HeaderRef, HttpGrant, McpGrant, SecretRef,
+    TunnelAuth, TunnelGrant,
 };
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
@@ -134,7 +134,9 @@ fn git_grant(access: GitAccess) -> GrantSpec {
     }
 }
 
-fn http_grant() -> GrantSpec {
+/// An http grant reading a static secret from OpenBao, sent as a declared
+/// header.
+fn http_secret_grant() -> GrantSpec {
     GrantSpec {
         name: "gitlab-issues".into(),
         model: None,
@@ -142,13 +144,54 @@ fn http_grant() -> GrantSpec {
         http: Some(HttpGrant {
             base_url: Url::parse("https://gitlab.home.shdr.ch/api/v4").unwrap(),
             path_prefixes: vec!["/projects/seven30%2Fbrink/issues".into()],
-            secret: SecretRef {
-                path: "orgs/seven30/gitlab".into(),
-                key: "issues".into(),
-            },
-            header: HeaderRef {
-                name: "PRIVATE-TOKEN".into(),
-            },
+            auth: Some(GrantAuth::Secret {
+                secret: SecretRef {
+                    path: "orgs/seven30/gitlab".into(),
+                    key: "issues".into(),
+                },
+                header: HeaderRef {
+                    name: "PRIVATE-TOKEN".into(),
+                },
+                prefix: None,
+            }),
+        }),
+        mcp: None,
+        s3: None,
+        tunnel: None,
+    }
+}
+
+/// An http grant whose upstream trusts Daimyo's org issuer (§7.2) gets a
+/// task token.
+fn http_task_token_grant() -> GrantSpec {
+    GrantSpec {
+        name: "deskplane".into(),
+        model: None,
+        git: None,
+        http: Some(HttpGrant {
+            base_url: Url::parse("https://deskplane.home.shdr.ch").unwrap(),
+            path_prefixes: vec!["/api/sessions".into()],
+            auth: Some(GrantAuth::TaskToken {
+                audience: "deskplane".into(),
+            }),
+        }),
+        mcp: None,
+        s3: None,
+        tunnel: None,
+    }
+}
+
+/// An http upstream without client auth (reachable through network policy
+/// only).
+fn http_unauthenticated_grant() -> GrantSpec {
+    GrantSpec {
+        name: "pagerduty".into(),
+        model: None,
+        git: None,
+        http: Some(HttpGrant {
+            base_url: Url::parse("https://api.pagerduty.com").unwrap(),
+            path_prefixes: vec!["/incidents".into()],
+            auth: None,
         }),
         mcp: None,
         s3: None,
@@ -165,7 +208,7 @@ fn mcp_secret_grant() -> GrantSpec {
         http: None,
         mcp: Some(McpGrant {
             url: Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
-            auth: Some(McpAuth::Secret {
+            auth: Some(GrantAuth::Secret {
                 secret: SecretRef {
                     path: "orgs/seven30/web-mcp".into(),
                     key: "token".into(),
@@ -191,7 +234,7 @@ fn mcp_task_token_grant() -> GrantSpec {
         http: None,
         mcp: Some(McpGrant {
             url: Url::parse("http://marrow-mcp.marrow.svc:8100/mcp").unwrap(),
-            auth: Some(McpAuth::TaskToken {
+            auth: Some(GrantAuth::TaskToken {
                 audience: "marrow-mcp".into(),
             }),
             tools: None,
@@ -372,7 +415,14 @@ async fn http_grant_reads_the_declared_secret_and_header() {
     let store = db.store().await;
 
     let file = broker
-        .mint(&store, &task, None, &[http_grant()], &parse("shape"), None)
+        .mint(
+            &store,
+            &task,
+            None,
+            &[http_secret_grant()],
+            &parse("shape"),
+            None,
+        )
         .await
         .expect("mint");
 
@@ -384,17 +434,21 @@ async fn http_grant_reads_the_declared_secret_and_header() {
                 name,
                 upstream,
                 path_prefixes,
-                header,
-                token,
-            } => Some((name, upstream, path_prefixes, header, token)),
+                credential,
+            } => Some((
+                name,
+                upstream,
+                path_prefixes,
+                credential.as_ref().expect("a credential"),
+            )),
             _ => None,
         })
         .expect("an http grant");
     assert_eq!(http.0, "gitlab-issues");
     assert_eq!(http.1.as_str(), "https://gitlab.home.shdr.ch/api/v4");
     assert_eq!(http.2, &["/projects/seven30%2Fbrink/issues".to_owned()]);
-    assert_eq!(http.3, "PRIVATE-TOKEN");
-    assert_eq!(http.4.expose(), HTTP_TOKEN);
+    assert_eq!(http.3.header, "PRIVATE-TOKEN");
+    assert_eq!(http.3.token.expose(), HTTP_TOKEN);
 
     let row: (String, Option<String>) = sqlx::query_as(
         "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'gitlab-issues'",
@@ -404,6 +458,111 @@ async fn http_grant_reads_the_declared_secret_and_header() {
     .await
     .expect("row");
     assert_eq!(row, ("http".into(), None));
+}
+
+#[tokio::test]
+async fn http_task_token_grant_mints_for_the_configured_audience() {
+    let broker = broker();
+    let task = context();
+    let db = TestDb::new().await;
+    let mut conn = db.connect().await;
+    let store = db.store().await;
+
+    let file = broker
+        .mint(
+            &store,
+            &task,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .expect("mint");
+
+    let (name, credential) = file
+        .grants
+        .iter()
+        .find_map(|grant| match grant {
+            IssuedGrant::Http {
+                name, credential, ..
+            } => Some((name, credential.as_ref().expect("a credential"))),
+            _ => None,
+        })
+        .expect("an http grant");
+    assert_eq!(name, "deskplane");
+    assert_eq!(credential.header, "Authorization");
+    let value = credential.token.expose();
+    let jwt = value.strip_prefix("Bearer ").expect("bearer task token");
+    let claims = token_claims(jwt);
+    assert_eq!(claims["aud"], json!("deskplane"));
+    assert_eq!(claims["operation"], json!("shape"));
+    // The task is the token's subject and the token outlives its deadline
+    // by the §7.2 grace.
+    assert_eq!(
+        claims["sub"],
+        format!("task:seven30/marrow/marrow/{}", task.id)
+    );
+    assert_eq!(
+        claims["exp"],
+        json!((task.deadline + chrono::Duration::minutes(5)).timestamp())
+    );
+
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'deskplane'",
+    )
+    .bind(task.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("row");
+    assert_eq!(row, ("http".into(), None));
+}
+
+#[tokio::test]
+async fn http_grant_without_auth_mints_no_credential() {
+    // A broker with no secrets at all: an unauthenticated http grant must
+    // not read OpenBao (any read would fail here).
+    let broker = broker_with(Arc::new(StaticSecrets::default()));
+    let task = context();
+    let db = TestDb::new().await;
+    let mut conn = db.connect().await;
+    let store = db.store().await;
+
+    let file = broker
+        .mint(
+            &store,
+            &task,
+            None,
+            &[http_unauthenticated_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .expect("mint");
+    let (name, credential) = file
+        .grants
+        .iter()
+        .find_map(|grant| match grant {
+            IssuedGrant::Http {
+                name, credential, ..
+            } => Some((name, credential)),
+            _ => None,
+        })
+        .expect("an http grant");
+    assert_eq!(name, "pagerduty");
+    assert!(credential.is_none(), "no auth means no credential");
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'pagerduty'",
+    )
+    .bind(task.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("row");
+    assert_eq!(
+        row,
+        ("http".into(), None),
+        "the grant is still recorded for revocation"
+    );
 }
 
 #[tokio::test]
@@ -434,8 +593,11 @@ async fn a_missing_secret_fails_the_mint() {
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
     let store = db.store().await;
-    let mut grant = http_grant();
-    grant.http.as_mut().unwrap().secret.key = "absent".into();
+    let mut grant = http_secret_grant();
+    let Some(GrantAuth::Secret { secret, .. }) = grant.http.as_mut().unwrap().auth.as_mut() else {
+        panic!("expected a secret auth");
+    };
+    secret.key = "absent".into();
 
     let err = broker
         .mint(&store, &task, None, &[grant], &parse("shape"), None)

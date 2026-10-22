@@ -20,7 +20,7 @@
 
 ## Task A — Git and HTTP grants, secret store, revocation sweep
 
-**Owns:** `crates/daimyo-broker/**`, `bins/daimyo-sidecar/**`, additive variants in `daimyo-types::grants` (`IssuedGrant::Git { name, upstream, repo, access, token }`, `IssuedGrant::Http { name, upstream, path_prefixes, header, token }`), additive CRD fields (`Org.spec.git`), daimyo-store `grants` queries.
+**Owns:** `crates/daimyo-broker/**`, `bins/daimyo-sidecar/**`, additive variants in `daimyo-types::grants` (`IssuedGrant::Git { name, upstream, repo, access, token }`, `IssuedGrant::Http { name, upstream, path_prefixes, credential: Option<GrantCredential> }`), additive CRD fields (`Org.spec.git`), daimyo-store `grants` queries.
 
 - Broker mints `git` and `http` grants from `SecretStore` (Q1, Q2) and records them in `grants_issued` (no external ref).
 - `pub async fn sweep(&self, store: &Store) -> Result<SweepReport>` revokes every unrevoked grant whose task is terminal or whose `expires_at` passed; `pub async fn task_sweeper(self: Arc<Self>, store: Store, every: Duration, shutdown)` holds `LockKey::Sweeps` (default every 5 min, §9.3). The sweep also finishes backend resources for terminal tasks whose finish did not complete (engine exposes `Backend` to it via a callback argument `finish: Arc<dyn Fn(&TaskId) -> BoxFuture<()>>`).

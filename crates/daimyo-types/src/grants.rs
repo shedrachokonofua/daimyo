@@ -2,9 +2,10 @@
 //!
 //! `Model` and `DaimyoApi` grants are proxied by bearer token; `Git` grants
 //! inject HTTP Basic `oauth2:<token>` and are restricted to one repository;
-//! `Http` grants inject the grant's own header and are restricted to its
-//! declared path prefixes; `Mcp` grants inject the server's credential and
-//! enforce the grant's tool allowlist and per-tool policies (§9.1, §9.4).
+//! `Http` grants inject the grant's credential, if any, and are restricted
+//! to its declared path prefixes; `Mcp` grants inject the server's
+//! credential and enforce the grant's tool allowlist and per-tool policies
+//! (§9.1, §9.4).
 //!
 //! A file may also carry the task's [`ToolPolicies`]: the org-level entries
 //! and the harness built-in groups the sidecar's policy engine enforces,
@@ -144,7 +145,7 @@ pub enum IssuedGrant {
         /// The org's Git bot token.
         token: SecretString,
     },
-    /// A header-injecting credential, proxied on port 15004.
+    /// An HTTP API credential, proxied on port 15004.
     Http {
         /// Grant name from the agent spec.
         name: String,
@@ -152,10 +153,11 @@ pub enum IssuedGrant {
         upstream: url::Url,
         /// Allowed path prefixes, percent-encoded.
         path_prefixes: Vec<String>,
-        /// Name of the header the credential is sent in.
-        header: String,
-        /// The secret value.
-        token: SecretString,
+        /// The header the sidecar injects; `None` for an upstream without
+        /// client auth. Flattened, so the file keeps `header`/`token` at
+        /// the grant level.
+        #[serde(flatten)]
+        credential: Option<GrantCredential>,
     },
     /// An MCP server credential, proxied on port 15006 (§9.1).
     Mcp {
@@ -167,7 +169,7 @@ pub enum IssuedGrant {
         /// client auth. Flattened, so the file keeps `header`/`token` at
         /// the grant level.
         #[serde(flatten)]
-        credential: Option<McpCredential>,
+        credential: Option<GrantCredential>,
         /// The grant's tool entries (§9.1, §9.4): the allowlist and each
         /// tool's policy. `None` forwards every tool, each under the
         /// §9.4 default policy.
@@ -208,9 +210,10 @@ pub enum IssuedGrant {
     },
 }
 
-/// The header an `mcp` grant's sidecar route sends to its server (§9.1).
+/// The header an `http` or `mcp` grant's sidecar route sends upstream
+/// (§9.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpCredential {
+pub struct GrantCredential {
     /// Name of the header the credential is sent in.
     pub header: String,
     /// The credential value, with the configured prefix applied.
@@ -334,8 +337,10 @@ mod tests {
                     name: "gitlab-issues".into(),
                     upstream: url::Url::parse("https://gitlab.home.shdr.ch/api/v4").unwrap(),
                     path_prefixes: vec!["/projects/seven30%2Fbrink/issues".into()],
-                    header: "PRIVATE-TOKEN".into(),
-                    token: SecretString::new("glpat-issues"),
+                    credential: Some(GrantCredential {
+                        header: "PRIVATE-TOKEN".into(),
+                        token: SecretString::new("glpat-issues"),
+                    }),
                 },
             ],
         );
@@ -355,14 +360,37 @@ mod tests {
         match &back.grants[1] {
             IssuedGrant::Http {
                 path_prefixes,
-                header,
+                credential,
                 ..
             } => {
                 assert_eq!(path_prefixes, &["/projects/seven30%2Fbrink/issues"]);
-                assert_eq!(header, "PRIVATE-TOKEN");
+                let credential = credential.as_ref().expect("an http credential");
+                assert_eq!(credential.header, "PRIVATE-TOKEN");
+                assert_eq!(credential.token.expose(), "glpat-issues");
             }
             other => panic!("expected an http grant, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn http_grant_without_auth_carries_no_credential() {
+        let file = GrantsFile::new(
+            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            vec![IssuedGrant::Http {
+                name: "pagerduty".into(),
+                upstream: url::Url::parse("https://api.pagerduty.com").unwrap(),
+                path_prefixes: vec!["/incidents".into()],
+                credential: None,
+            }],
+        );
+        let json = serde_json::to_value(&file).unwrap();
+        let grant = &json["grants"][0];
+        assert!(
+            grant.get("header").is_none() && grant.get("token").is_none(),
+            "{grant}"
+        );
+        let back: GrantsFile = serde_json::from_value(json).unwrap();
+        assert_eq!(back, file);
     }
 
     #[test]
@@ -372,7 +400,7 @@ mod tests {
             vec![IssuedGrant::Mcp {
                 name: "web".into(),
                 upstream: url::Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
-                credential: Some(McpCredential {
+                credential: Some(GrantCredential {
                     header: "Authorization".into(),
                     token: SecretString::new("Bearer web-mcp-secret"),
                 }),

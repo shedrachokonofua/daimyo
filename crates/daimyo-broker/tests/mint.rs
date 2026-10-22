@@ -448,13 +448,16 @@ fn http_grant(path: &str) -> GrantSpec {
         http: Some(HttpGrant {
             base_url: Url::parse("https://gitlab.example/api/v4").unwrap(),
             path_prefixes: vec!["/projects".into()],
-            secret: SecretRef {
-                path: path.into(),
-                key: "token".into(),
-            },
-            header: HeaderRef {
-                name: "PRIVATE-TOKEN".into(),
-            },
+            auth: Some(daimyo_types::crd::GrantAuth::Secret {
+                secret: SecretRef {
+                    path: path.into(),
+                    key: "token".into(),
+                },
+                header: HeaderRef {
+                    name: "PRIVATE-TOKEN".into(),
+                },
+                prefix: None,
+            }),
         }),
         mcp: None,
         s3: None,

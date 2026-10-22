@@ -8,8 +8,8 @@ use daimyo_identity::{TaskClaims, TaskTokenIssuer};
 use daimyo_store::Store;
 use daimyo_store::grants::{self, GrantRow};
 use daimyo_types::contract::{InterruptedToolCall, TaskContext};
-use daimyo_types::crd::{GrantSpec, McpAuth, McpGrant};
-use daimyo_types::grants::{GrantsFile, IssuedGrant, JournalSink, McpCredential, SecretString};
+use daimyo_types::crd::{GrantAuth, GrantSpec};
+use daimyo_types::grants::{GrantCredential, GrantsFile, IssuedGrant, JournalSink, SecretString};
 use daimyo_types::ids::{OperationName, OrgName, TaskId};
 use daimyo_types::principal::Actor;
 use daimyo_types::tool_policy::{
@@ -343,22 +343,20 @@ impl Broker {
                     });
                 }
                 (None, None, Some(http), None, None, None) => {
-                    let token = self
-                        .secrets
-                        .read(&http.secret.path, &http.secret.key)
+                    let credential = self
+                        .grant_credential(task, http.auth.as_ref(), operation, act.clone())
                         .await?;
                     recorder.record(conn, &spec.name, KIND_HTTP, None).await?;
                     issued.push(IssuedGrant::Http {
                         name: spec.name.clone(),
                         upstream: http.base_url.clone(),
                         path_prefixes: http.path_prefixes.clone(),
-                        header: http.header.name.clone(),
-                        token,
+                        credential,
                     });
                 }
                 (None, None, None, Some(mcp), None, None) => {
                     let credential = self
-                        .mcp_credential(task, mcp, operation, act.clone())
+                        .grant_credential(task, mcp.auth.as_ref(), operation, act.clone())
                         .await?;
                     recorder.record(conn, &spec.name, KIND_MCP, None).await?;
                     issued.push(IssuedGrant::Mcp {
@@ -509,25 +507,25 @@ impl Broker {
         Ok(())
     }
 
-    /// The header an `mcp` grant's sidecar route injects (§9.1), or `None`
-    /// for a server without client auth.
+    /// The header an `http` or `mcp` grant's sidecar route injects (§9.1),
+    /// or `None` for an upstream without client auth.
     ///
     /// `secret` auth reads the OpenBao secret and applies the optional
     /// prefix (`Bearer`); `taskToken` auth mints a task token whose `aud` is
     /// the configured audience, sent as `Authorization: Bearer <token>`;
     /// no `auth` reads and mints nothing.
-    async fn mcp_credential(
+    async fn grant_credential(
         &self,
         task: &TaskContext,
-        grant: &McpGrant,
+        auth: Option<&GrantAuth>,
         operation: &OperationName,
         act: Option<Actor>,
-    ) -> Result<Option<McpCredential>> {
-        let Some(auth) = &grant.auth else {
+    ) -> Result<Option<GrantCredential>> {
+        let Some(auth) = auth else {
             return Ok(None);
         };
         match auth {
-            McpAuth::Secret {
+            GrantAuth::Secret {
                 secret,
                 header,
                 prefix,
@@ -537,14 +535,14 @@ impl Broker {
                     Some(prefix) => SecretString::new(format!("{prefix} {}", value.expose())),
                     None => value,
                 };
-                Ok(Some(McpCredential {
+                Ok(Some(GrantCredential {
                     header: header.name.clone(),
                     token: value,
                 }))
             }
-            McpAuth::TaskToken { audience } => {
+            GrantAuth::TaskToken { audience } => {
                 let token = self.mint_task_token(task, audience, operation, act).await?;
-                Ok(Some(McpCredential {
+                Ok(Some(GrantCredential {
                     header: "Authorization".to_owned(),
                     token: SecretString::new(format!("Bearer {token}")),
                 }))

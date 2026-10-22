@@ -22,7 +22,7 @@ use daimyo_store::tasks::{self, TaskRow};
 use daimyo_store::{Store, task_events};
 use daimyo_types::contract::Blocked;
 use daimyo_types::crd::{
-    ConfigRef, GrantSpec, HeaderRef, HttpGrant, McpAuth, McpGrant, ModelGrant, OrgSpec, Quotas,
+    ConfigRef, GrantAuth, GrantSpec, HeaderRef, HttpGrant, McpGrant, ModelGrant, OrgSpec, Quotas,
     Resources, SecretRef,
 };
 use daimyo_types::grants::{IssuedGrant, SecretString};
@@ -2868,13 +2868,16 @@ async fn a_grant_mint_failure_ends_the_task_in_failed_start_without_an_orphan_ke
         http: Some(HttpGrant {
             base_url: Url::parse("https://gitlab.example/api/v4").expect("url"),
             path_prefixes: vec!["/projects".to_owned()],
-            secret: SecretRef {
-                path: "orgs/seven30/gitlab".to_owned(),
-                key: "token".to_owned(),
-            },
-            header: HeaderRef {
-                name: "PRIVATE-TOKEN".to_owned(),
-            },
+            auth: Some(GrantAuth::Secret {
+                secret: SecretRef {
+                    path: "orgs/seven30/gitlab".to_owned(),
+                    key: "token".to_owned(),
+                },
+                header: HeaderRef {
+                    name: "PRIVATE-TOKEN".to_owned(),
+                },
+                prefix: None,
+            }),
         }),
         mcp: None,
         s3: None,
@@ -3291,7 +3294,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
                 http: None,
                 mcp: Some(McpGrant {
                     url: "http://web-mcp.example.svc:8000/mcp".parse().unwrap(),
-                    auth: Some(McpAuth::TaskToken {
+                    auth: Some(GrantAuth::TaskToken {
                         audience: "web".to_owned(),
                     }),
                     tools: Some(vec![daimyo_types::tool_policy::McpTool::Plain(
