@@ -118,45 +118,80 @@ spec:
                       - repo
                       type: object
                     http:
-                      description: A secret from OpenBao.
+                      description: |-
+                        A credential for an HTTP API, sent in a declared header or as a
+                        task token (§9.1).
                       nullable: true
                       properties:
+                        auth:
+                          description: |-
+                            How the sidecar authenticates to the upstream; absent for an
+                            upstream without client auth (reachable only through network
+                            policy), which the sidecar reaches with no credential.
+                          nullable: true
+                          oneOf:
+                          - required:
+                            - secret
+                          - required:
+                            - taskToken
+                          properties:
+                            secret:
+                              description: A secret from OpenBao, sent in the configured header.
+                              properties:
+                                header:
+                                  description: Header the credential is sent in.
+                                  properties:
+                                    name:
+                                      description: Header name.
+                                      type: string
+                                  required:
+                                  - name
+                                  type: object
+                                prefix:
+                                  description: Prefix prepended to the secret, e.g. `Bearer` (§9.1).
+                                  nullable: true
+                                  type: string
+                                secret:
+                                  description: OpenBao path and key holding the credential.
+                                  properties:
+                                    key:
+                                      description: Key inside the secret.
+                                      type: string
+                                    path:
+                                      description: OpenBao path.
+                                      type: string
+                                  required:
+                                  - key
+                                  - path
+                                  type: object
+                              required:
+                              - header
+                              - secret
+                              type: object
+                            taskToken:
+                              description: |-
+                                A task token with the configured `aud`, for upstreams that trust
+                                Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                              properties:
+                                audience:
+                                  description: Audience the task token is minted for.
+                                  type: string
+                              required:
+                              - audience
+                              type: object
+                          type: object
                         baseUrl:
                           description: Upstream base URL.
                           format: uri
                           type: string
-                        header:
-                          description: Header the credential is sent in.
-                          properties:
-                            name:
-                              description: Header name.
-                              type: string
-                          required:
-                          - name
-                          type: object
                         pathPrefixes:
                           description: Allowed path prefixes, percent-encoded.
                           items:
                             type: string
                           type: array
-                        secret:
-                          description: Secret holding the credential.
-                          properties:
-                            key:
-                              description: Key inside the secret.
-                              type: string
-                            path:
-                              description: OpenBao path.
-                              type: string
-                          required:
-                          - key
-                          - path
-                          type: object
                       required:
                       - baseUrl
-                      - header
                       - pathPrefixes
-                      - secret
                       type: object
                     mcp:
                       description: An MCP server credential with an optional tool allowlist.
@@ -209,7 +244,7 @@ spec:
                               type: object
                             taskToken:
                               description: |-
-                                A task token with the configured `aud`, for MCP servers that trust
+                                A task token with the configured `aud`, for upstreams that trust
                                 Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
                               properties:
                                 audience:

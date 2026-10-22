@@ -634,36 +634,24 @@ impl SecretRef {
     }
 }
 
-/// The header an http grant injects (§9.1).
+/// The header a grant's credential is injected in (§9.1), shared by the
+/// `http` and `mcp` grants.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HeaderRef {
     /// Header name.
     pub name: String,
 }
 
-/// An http grant declaration (§9.1).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct HttpGrant {
-    /// Upstream base URL.
-    pub base_url: Url,
-    /// Allowed path prefixes, percent-encoded.
-    pub path_prefixes: Vec<String>,
-    /// Secret holding the credential.
-    pub secret: SecretRef,
-    /// Header the credential is sent in.
-    pub header: HeaderRef,
-}
-
-/// How an mcp grant authenticates to its server (§9.1): a static secret
-/// from OpenBao, or a task token with the server as `aud`. A grant without
-/// `auth` reaches a server that takes no client auth with no credential.
+/// How an `http` or `mcp` grant authenticates to its upstream (§9.1): a
+/// static secret from OpenBao, or a task token with the upstream as `aud`.
+/// A grant without `auth` reaches an upstream that takes no client auth
+/// with no credential.
 ///
 /// Externally tagged (`auth: {secret: {...}}` or `auth: {taskToken: {...}}`)
 /// so the CRD schema stays structural.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub enum McpAuth {
+pub enum GrantAuth {
     /// A secret from OpenBao, sent in the configured header.
     Secret {
         /// OpenBao path and key holding the credential.
@@ -674,12 +662,27 @@ pub enum McpAuth {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix: Option<String>,
     },
-    /// A task token with the configured `aud`, for MCP servers that trust
+    /// A task token with the configured `aud`, for upstreams that trust
     /// Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
     TaskToken {
         /// Audience the task token is minted for.
         audience: String,
     },
+}
+
+/// An http grant declaration (§9.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpGrant {
+    /// Upstream base URL.
+    pub base_url: Url,
+    /// Allowed path prefixes, percent-encoded.
+    pub path_prefixes: Vec<String>,
+    /// How the sidecar authenticates to the upstream; absent for an
+    /// upstream without client auth (reachable only through network
+    /// policy), which the sidecar reaches with no credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<GrantAuth>,
 }
 
 /// An mcp grant declaration (§9.1).
@@ -692,7 +695,7 @@ pub struct McpGrant {
     /// without client auth (reachable only through network policy), which
     /// the sidecar reaches with no credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth: Option<McpAuth>,
+    pub auth: Option<GrantAuth>,
     /// The grant's tool entries (§9.1, §9.4): its allowlist, each entry a
     /// tool name or glob with its policy (a plain name is `allow`). A tool
     /// no entry matches is denied and hidden. `None` forwards every tool,
@@ -773,7 +776,8 @@ pub struct GrantSpec {
     /// The org's GitLab bot token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitGrant>,
-    /// A secret from OpenBao.
+    /// A credential for an HTTP API, sent in a declared header or as a
+    /// task token (§9.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpGrant>,
     /// An MCP server credential with an optional tool allowlist.
@@ -788,13 +792,16 @@ pub struct GrantSpec {
 }
 
 impl GrantSpec {
-    /// The OpenBao secrets the grant reads when it is minted: an http
-    /// grant's secret and an mcp grant's `secret` auth (§9.1). A git grant's
-    /// org bot token is not declared here.
+    /// The OpenBao secrets the grant reads when it is minted: an `http` or
+    /// `mcp` grant's `secret` auth (§9.1). A git grant's org bot token is
+    /// not declared here.
     pub fn secret_refs(&self) -> impl Iterator<Item = &SecretRef> {
-        let http = self.http.as_ref().map(|http| &http.secret);
+        let http = self.http.as_ref().and_then(|http| match &http.auth {
+            Some(GrantAuth::Secret { secret, .. }) => Some(secret),
+            _ => None,
+        });
         let mcp = self.mcp.as_ref().and_then(|mcp| match &mcp.auth {
-            Some(McpAuth::Secret { secret, .. }) => Some(secret),
+            Some(GrantAuth::Secret { secret, .. }) => Some(secret),
             _ => None,
         });
         http.into_iter().chain(mcp)
@@ -1844,6 +1851,110 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<GrantSpec>(documented).unwrap(),
             grant
+        );
+    }
+
+    /// The shapes users write for an http grant: a static secret in a
+    /// declared header, a task token with an `aud`, and no `auth` at all.
+    #[test]
+    fn an_http_grant_reads_and_writes_the_documented_shape() {
+        let secret = GrantSpec {
+            name: "gitlab-issues".to_owned(),
+            model: None,
+            git: None,
+            http: Some(HttpGrant {
+                base_url: Url::parse("https://gitlab.home.shdr.ch/api/v4").unwrap(),
+                path_prefixes: vec!["/projects/seven30%2Fbrink/issues".to_owned()],
+                auth: Some(GrantAuth::Secret {
+                    secret: SecretRef {
+                        path: "orgs/seven30/gitlab".to_owned(),
+                        key: "token".to_owned(),
+                    },
+                    header: HeaderRef {
+                        name: "PRIVATE-TOKEN".to_owned(),
+                    },
+                    prefix: Some("Bearer".to_owned()),
+                }),
+            }),
+            mcp: None,
+            s3: None,
+            tunnel: None,
+        };
+        let documented = json!({
+            "name": "gitlab-issues",
+            "http": {
+                "baseUrl": "https://gitlab.home.shdr.ch/api/v4",
+                "pathPrefixes": ["/projects/seven30%2Fbrink/issues"],
+                "auth": {"secret": {
+                    "secret": {"path": "orgs/seven30/gitlab", "key": "token"},
+                    "header": {"name": "PRIVATE-TOKEN"},
+                    "prefix": "Bearer"
+                }}
+            }
+        });
+        assert_eq!(serde_json::to_value(&secret).unwrap(), documented);
+        assert_eq!(
+            serde_json::from_value::<GrantSpec>(documented).unwrap(),
+            secret
+        );
+
+        let task_token = GrantSpec {
+            name: "deskplane".to_owned(),
+            model: None,
+            git: None,
+            http: Some(HttpGrant {
+                base_url: Url::parse("https://deskplane.home.shdr.ch").unwrap(),
+                path_prefixes: vec!["/api/sessions".to_owned()],
+                auth: Some(GrantAuth::TaskToken {
+                    audience: "deskplane".to_owned(),
+                }),
+            }),
+            mcp: None,
+            s3: None,
+            tunnel: None,
+        };
+        let documented = json!({
+            "name": "deskplane",
+            "http": {
+                "baseUrl": "https://deskplane.home.shdr.ch/",
+                "pathPrefixes": ["/api/sessions"],
+                "auth": {"taskToken": {"audience": "deskplane"}}
+            }
+        });
+        assert_eq!(serde_json::to_value(&task_token).unwrap(), documented);
+        assert_eq!(
+            serde_json::from_value::<GrantSpec>(documented).unwrap(),
+            task_token
+        );
+
+        let unauthenticated = GrantSpec {
+            name: "pagerduty".to_owned(),
+            model: None,
+            git: None,
+            http: Some(HttpGrant {
+                base_url: Url::parse("https://api.pagerduty.com").unwrap(),
+                path_prefixes: vec!["/incidents".to_owned()],
+                auth: None,
+            }),
+            mcp: None,
+            s3: None,
+            tunnel: None,
+        };
+        let documented = json!({
+            "name": "pagerduty",
+            "http": {
+                "baseUrl": "https://api.pagerduty.com/",
+                "pathPrefixes": ["/incidents"]
+            }
+        });
+        assert_eq!(
+            serde_json::to_value(&unauthenticated).unwrap(),
+            documented,
+            "an absent auth is omitted"
+        );
+        assert_eq!(
+            serde_json::from_value::<GrantSpec>(documented).unwrap(),
+            unauthenticated
         );
     }
 

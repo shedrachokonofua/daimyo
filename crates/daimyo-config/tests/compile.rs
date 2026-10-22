@@ -1243,7 +1243,8 @@ async fn harness_model_slots_compile_into_the_config() {
     assert!(compiled.config_contents["harness"].get("models").is_none());
 }
 
-/// An http grant reading `secret.path` under org `seven30`.
+/// An http grant reading `path` with a static secret sent as a declared
+/// header, under org `seven30`.
 fn http_secret_grant(path: &str) -> daimyo_types::crd::GrantSpec {
     daimyo_types::crd::GrantSpec {
         name: "gl".to_owned(),
@@ -1252,13 +1253,16 @@ fn http_secret_grant(path: &str) -> daimyo_types::crd::GrantSpec {
         http: Some(daimyo_types::crd::HttpGrant {
             base_url: "https://gitlab.example/api/v4".parse().unwrap(),
             path_prefixes: vec!["/projects".to_owned()],
-            secret: daimyo_types::crd::SecretRef {
-                path: path.to_owned(),
-                key: "token".to_owned(),
-            },
-            header: daimyo_types::crd::HeaderRef {
-                name: "PRIVATE-TOKEN".to_owned(),
-            },
+            auth: Some(daimyo_types::crd::GrantAuth::Secret {
+                secret: daimyo_types::crd::SecretRef {
+                    path: path.to_owned(),
+                    key: "token".to_owned(),
+                },
+                header: daimyo_types::crd::HeaderRef {
+                    name: "PRIVATE-TOKEN".to_owned(),
+                },
+                prefix: None,
+            }),
         }),
         mcp: None,
         s3: None,

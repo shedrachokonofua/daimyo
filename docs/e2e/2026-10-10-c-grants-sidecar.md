@@ -59,7 +59,7 @@ Same task, through the sidecar (`$DAIMYO_MODEL_BASE_URL/chat/completions`):
 
 ## C4 http grant — FAIL (allowed/denied prefixes and header injection work, but three defects)
 
-Prod agents `c-http1` (one http grant `gl` → `https://gitlab.home.shdr.ch/api/v4`, prefix `/projects`, header `PRIVATE-TOKEN`, secret `orgs/qa/e2e-http`) and `c-http2` (two http grants: `ga` → GitLab `/projects`, `gb` → `http://daimyo-api.daimyo-system.svc:80`, prefix `/v1/tasks`, header `Authorization`).
+Prod agents `c-http1` (one http grant `gl` → `https://gitlab.home.shdr.ch/api/v4`, prefix `/projects`, `auth.secret {secret: orgs/qa/e2e-http, header: PRIVATE-TOKEN}`) and `c-http2` (two http grants: `ga` → GitLab `/projects`, `gb` → `http://daimyo-api.daimyo-system.svc:80`, prefix `/v1/tasks`, `auth.secret` with header `Authorization`).
 
 - **`DAIMYO_HTTP_<GRANT>_URL` is never set** (tasks `01M4HRGAGB…`, `01M4HRNESG…`, `01M4HRGAM3…`, `01M4HRRF2Q…`; `env | grep ^DAIMYO_HTTP` is empty, and the pod spec env list has no such variable). `contract::env::http_grant_url` has no caller: `supervisor.rs` sets only `DAIMYO_MCP_SERVERS`. → D4
 - **HTTPS upstreams fail with 502.** `c-http1`, task `01M4HRNESGEFASAHX2TEQCSSZ6`: `127.0.0.1:15004/gl/projects?…` → `bad gateway HTTP=502`. From the same pod, `https://gitlab.home.shdr.ch/api/v4/projects?…` directly → 200, and with a bogus PRIVATE-TOKEN → 401. The sidecar's client is `Client<HttpConnector, _>` (`bins/daimyo-sidecar/src/proxy.rs:35`), with no TLS. → D3
@@ -147,7 +147,7 @@ Normal terminal revocation works in the install too: task `01M4HS4PXM…` revoke
 
 ## Additional findings
 
-- **D0 cross-org OpenBao read (security).** The broker reads `http.secret.path` and `mcp.auth.secret.secret.path` verbatim (`daimyo-broker/src/broker.rs:169, 279`). The Org's `spec.secrets.openbaoPath` is never checked, and the server's OpenBao policy reads `kv/data/orgs/*`. Proof without exposing any value, on three qa agents whose http grants point at an unreachable baseUrl:
+- **D0 cross-org OpenBao read (security).** The broker reads the http grant's `auth.secret.secret.path` and `mcp.auth.secret.secret.path` verbatim (`daimyo-broker/src/broker.rs:169, 279`). The Org's `spec.secrets.openbaoPath` is never checked, and the server's OpenBao policy reads `kv/data/orgs/*`. Proof without exposing any value, on three qa agents whose http grants point at an unreachable baseUrl:
   - `c-xorg-key` (`orgs/personal/gitlab`, key `c-e2e-nonexistent-key`) → server log `reading secret orgs/personal/gitlab key c-e2e-nonexistent-key: the secret has no such key`. The personal secret was fetched.
   - `c-xorg-path` (`orgs/personal/c-e2e-does-not-exist`) → `openbao returned 404 Not Found` (control: the path does not exist).
   - `c-qa-key` (`orgs/qa/e2e-http`, missing key) → `no such key` (own-org control).
@@ -254,7 +254,7 @@ Agent `c-r-xorg` (echo image, one http grant whose secret is `orgs/personal/gitl
 
 Task `01M4JTBCKYSNE9GEQKYDNC655A` on `c-r-grants` r-1 (canceled by me at 11:59:49 after the probes).
 Grants `ga` → `https://gitlab.home.shdr.ch/api/v4` prefix `/version`, `gb` → same base prefix `/projects`,
-both `header: PRIVATE-TOKEN`, `secret: orgs/qa/e2e-http` key `token` (the dummy). All probes from inside
+both `auth.secret` with header `PRIVATE-TOKEN` and `auth.secret.secret` `orgs/qa/e2e-http` key `token` (the dummy). All probes from inside
 the agent container against `127.0.0.1:15004`:
 
 | probe | result |
@@ -404,7 +404,7 @@ This direct path is also the only way to obtain a session id while C-R1 is open.
 ### R2 addendum — a 2xx body through the https http grant
 
 `c-r-grants` used the dummy `orgs/qa/e2e-http` value, so GitLab answered 401. To also show a 2xx relayed
-over TLS by the **http** kind, agent `c-r-http2` (grant `gl`, `header: PRIVATE-TOKEN`) was pointed at
+over TLS by the **http** kind, agent `c-r-http2` (grant `gl`, `auth.secret` with header `PRIVATE-TOKEN`) was pointed at
 three upstreams in turn, one task each:
 
 | r | grant `gl` baseUrl / prefixes | probe | result |

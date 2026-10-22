@@ -525,7 +525,7 @@ Decisions recorded while building M7, where §8.7 left the mechanism open:
 |---|---|---|
 | `model` | LiteLLM virtual key via the LiteLLM admin API with `max_budget` = grant `budgetUsd`, `duration` = task deadline + 5 min, `models` = grant model list, metadata `{org, project, agent, task}` | Reverse proxy `http://localhost:15001/` → LiteLLM, adding `Authorization: Bearer <key>` |
 | `git` | The org's GitLab bot token from OpenBao `orgs/<org>/gitlab` | Reverse proxy `http://localhost:15002/` → GitLab over HTTPS, adding the token; **only paths under the granted repository** (`/<repo>.git/…`) are forwarded; `access: read` additionally rejects `git-receive-pack` |
-| `http` | A secret from OpenBao `orgs/<org>/…` | Reverse proxy `http://localhost:15004/<grant-name>/…` → the grant's `baseUrl`, adding the configured header; only the grant's `pathPrefixes` are forwarded |
+| `http` | Per upstream: a secret from OpenBao (`auth: {secret: {secret: {path, key}, header, prefix?}}`), a task token with the upstream as `aud` (`auth: {taskToken: {audience}}`) for APIs that trust Daimyo's org issuer (§7.2), expiring at task deadline + 5 min, or nothing when `auth` is omitted, for upstreams without client auth that only network policy lets the task namespaces reach; the `grants_issued` row is recorded either way | Reverse proxy `http://localhost:15004/<grant-name>/…` → the grant's `baseUrl`, stripping the client's `Authorization`/`x-api-key`, adding the credential (if any); only the grant's `pathPrefixes` are forwarded |
 | `mcp` | Per server: a secret from OpenBao (`auth: {secret: {secret: {path, key}, header, prefix?}}`), a task token with the server as `aud` (`auth: {taskToken: {audience}}`) for MCP servers that trust Daimyo's org issuer (§7.2), or nothing when `auth` is omitted, for servers without client auth that only network policy lets the task namespaces reach; the `grants_issued` row is recorded either way | Reverse proxy `http://localhost:15006/<grant-name>/mcp` → the server's Streamable HTTP `url` exactly as given, stripping the client's `Authorization`/`x-api-key`, adding the credential (if any) and `Mcp-Session-Id` pass-through; optional `tools` allowlist enforced on `tools/list` (filtered) and `tools/call` (403 JSON-RPC error for others). Upstream redirects are never relayed: same-origin ones are followed by the sidecar (at most 5; 307/308 keep the method and body), anything else answers 502. The allowlist is enforced on the sidecar path only: for a server without client auth, an agent with shell or network tools can still reach the server directly if network policy allows it, so use `auth` (`secret` or `taskToken`) when the allowlist must be a hard boundary. The agent's env gets `DAIMYO_MCP_SERVERS` = JSON list `[{name, url}]` of its local endpoints |
 | `s3` | The org bucket's server-held S3 credential (never in the VM) | S3-compatible endpoint `http://localhost:15007` (agent env `AWS_ENDPOINT_URL`, dummy keys, `AWS_REGION`); the sidecar validates each request's bucket/key against the grant's `prefixes` (`read` or `write` per prefix, placeholders `self` = this agent/session/task, `owner` = the caller), re-signs with SigV4, and streams bodies; anything outside → 403 S3 `AccessDenied`. `memory/` is never granted on this endpoint, read or write (§11c.3): only the sidecar's own memory sync opens it, with an internal credential the agent process cannot use |
 | `tunnel` | A task token with `aud: <audience>` (`auth: {taskToken: {audience}}`), expiring at task deadline + 5 min | Outbound WebSocket client dialing the tunnel server; no agent-facing endpoint or env var. Reserved loopback ports (15000–15008, 8080) are always refused; optional `ports` allowlist enforced. On stream open, connects `127.0.0.1:<port>` over TCP and pumps data |
@@ -538,11 +538,21 @@ Example `http` grant (Siege filing issues):
   http:
     baseUrl: https://gitlab.home.shdr.ch/api/v4
     pathPrefixes: ["/projects/seven30%2Fbrink/issues"]
-    secret: { path: orgs/seven30/gitlab, key: token }
-    header: { name: PRIVATE-TOKEN }
+    auth:
+      secret: { secret: { path: orgs/seven30/gitlab, key: token }, header: { name: PRIVATE-TOKEN } }
 ```
 
-Every OpenBao secret a grant reads (`http.secret`, `mcp.auth.secret.secret`) must be a normalized path (relative, no empty, `.` or `..` segment, no `%`, `\`, `?`, `#` or whitespace) under the org's `Org.spec.secrets.openbaoPath` (`orgs/<org>` when unset). The config controller keeps a revision that breaks this out of `Ready` with reason `SecretOutsideOrg`, and the broker refuses to mint it, so one org's agents never read another org's secrets (§7.5).
+An upstream that trusts Daimyo's org issuer takes a task token instead:
+
+```yaml
+- name: deskplane
+  http:
+    baseUrl: https://deskplane.home.shdr.ch
+    pathPrefixes: ["/api/sessions"]
+    auth: { taskToken: { audience: deskplane } }
+```
+
+Every OpenBao secret a grant reads (`http.auth.secret.secret`, `mcp.auth.secret.secret`) must be a normalized path (relative, no empty, `.` or `..` segment, no `%`, `\`, `?`, `#` or whitespace) under the org's `Org.spec.secrets.openbaoPath` (`orgs/<org>` when unset). The config controller keeps a revision that breaks this out of `Ready` with reason `SecretOutsideOrg`, and the broker refuses to mint it, so one org's agents never read another org's secrets (§7.5).
 
 Minting checks every grant before it mints anything, then records each credential in `grants_issued` the moment it exists, outside any caller transaction, under ids unique to that mint. A mint that fails part-way deletes the keys it minted (whatever it cannot delete stays recorded for the sweep), and the task ends `failed` with reason `start` instead of being retried.
 

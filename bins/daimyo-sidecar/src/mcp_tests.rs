@@ -13,7 +13,7 @@
 use axum::extract::State;
 use bytes::Bytes;
 use daimyo_types::contract::ports;
-use daimyo_types::grants::{GrantsFile, IssuedGrant, McpCredential, SecretString};
+use daimyo_types::grants::{GrantCredential, GrantsFile, IssuedGrant, SecretString};
 use http_body_util::{BodyExt, Either, Full, StreamBody};
 use hyper::body::Frame;
 use hyper::{Request, StatusCode};
@@ -260,7 +260,7 @@ fn mcp_grants_with(
         vec![IssuedGrant::Mcp {
             name: "web".into(),
             upstream: upstream.parse().unwrap(),
-            credential: Some(McpCredential {
+            credential: Some(GrantCredential {
                 header: "Authorization".into(),
                 token: SecretString::new(format!("Bearer {MCP_TOKEN}")),
             }),

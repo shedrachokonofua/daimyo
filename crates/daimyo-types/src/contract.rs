@@ -702,15 +702,19 @@ mod tests {
                 name: "gitlab-issues".into(),
                 upstream: url::Url::parse("https://gitlab.home.shdr.ch/api/v4").unwrap(),
                 path_prefixes: vec!["/projects".into()],
-                header: "PRIVATE-TOKEN".into(),
-                token: crate::grants::SecretString::new("glpat-issues"),
+                credential: Some(crate::grants::GrantCredential {
+                    header: "PRIVATE-TOKEN".into(),
+                    token: crate::grants::SecretString::new("glpat-issues"),
+                }),
             },
             crate::grants::IssuedGrant::Http {
                 name: "pagerduty".into(),
                 upstream: url::Url::parse("https://api.pagerduty.com").unwrap(),
                 path_prefixes: vec!["/incidents".into()],
-                header: "Authorization".into(),
-                token: crate::grants::SecretString::new("pd"),
+                credential: Some(crate::grants::GrantCredential {
+                    header: "Authorization".into(),
+                    token: crate::grants::SecretString::new("pd"),
+                }),
             },
         ];
         assert_eq!(

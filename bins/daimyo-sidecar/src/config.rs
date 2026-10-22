@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use daimyo_types::contract::ports;
 use daimyo_types::crd::GitAccess;
-use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
+use daimyo_types::grants::{GrantCredential, GrantsFile, IssuedGrant, SecretString};
 use http::{HeaderMap, HeaderName};
 
 use crate::error::Error;
@@ -26,8 +26,8 @@ pub const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// A credential a proxy injects after stripping what the client sent.
 ///
-/// Carries the header name and the secret value, or nothing for an `mcp`
-/// grant whose server takes no client auth ([`Credential::none`]);
+/// Carries the header name and the secret value, or nothing for an `http`
+/// or `mcp` grant whose upstream takes no client auth ([`Credential::none`]);
 /// [`Credential::Debug`] prints `***` so the value never reaches logs.
 #[derive(Clone)]
 pub struct Credential {
@@ -60,7 +60,7 @@ impl Credential {
         .expect("authorization is a valid header name")
     }
 
-    /// Builds a credential sent in the header an http grant declares (§9.1).
+    /// Builds a credential sent in the header a grant declares (§9.1).
     pub fn header(name: &str, value: SecretString) -> Result<Self, Error> {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::HeaderName {
             name: name.to_owned(),
@@ -434,13 +434,12 @@ impl SidecarConfig {
                     name,
                     upstream,
                     path_prefixes,
-                    header,
-                    token,
+                    credential,
                 } => route(
                     ports::HTTP,
                     name,
                     upstream,
-                    Credential::header(header, token.clone())?,
+                    grant_credential(credential.as_ref())?,
                     PathRule::Http {
                         name: name.clone(),
                         prefixes: path_prefixes.clone(),
@@ -481,12 +480,7 @@ impl SidecarConfig {
                     ports::MCP,
                     name,
                     upstream,
-                    match credential {
-                        Some(credential) => {
-                            Credential::header(&credential.header, credential.token.clone())?
-                        }
-                        None => Credential::none(),
-                    },
+                    grant_credential(credential.as_ref())?,
                     PathRule::Mcp { name: name.clone() },
                     // The allowlist is the entry names; each entry's policy
                     // is enforced by the policy engine, not here (§9.4).
@@ -573,6 +567,15 @@ fn route(
         rule,
         tools,
     })
+}
+
+/// The credential an `http` or `mcp` grant's route injects: the header and
+/// value the broker minted, or none for a grant without `auth` (§9.1).
+fn grant_credential(credential: Option<&GrantCredential>) -> Result<Credential, Error> {
+    match credential {
+        Some(credential) => Credential::header(&credential.header, credential.token.clone()),
+        None => Ok(Credential::none()),
+    }
 }
 
 /// The readiness listener address, always loopback on [`ports::READINESS`].
@@ -805,6 +808,52 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         route.credential.apply(&mut headers);
         assert_eq!(headers.get("private-token").unwrap(), "issues-token");
+    }
+
+    #[test]
+    fn http_task_token_grant_injects_bearer_authorization() {
+        let listed = serde_json::json!([{
+            "kind": "http",
+            "name": "deskplane",
+            "upstream": "https://deskplane.internal",
+            "path_prefixes": ["/api/sessions"],
+            "header": "Authorization",
+            "token": "Bearer task-token"
+        }]);
+        let file: GrantsFile = serde_json::from_value(serde_json::json!({
+            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "grants": listed,
+        }))
+        .unwrap();
+        let config = SidecarConfig::from_grants(file).unwrap();
+        let route = route_on(&config, ports::HTTP);
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            "Bearer the-client's".parse().unwrap(),
+        );
+        route.credential.apply(&mut headers);
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer task-token");
+    }
+
+    #[test]
+    fn http_grant_without_auth_injects_no_credential() {
+        let listed = serde_json::json!([{
+            "kind": "http",
+            "name": "pagerduty",
+            "upstream": "https://api.pagerduty.com",
+            "path_prefixes": ["/incidents"]
+        }]);
+        let file: GrantsFile = serde_json::from_value(serde_json::json!({
+            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "grants": listed,
+        }))
+        .unwrap();
+        let config = SidecarConfig::from_grants(file).unwrap();
+        let route = route_on(&config, ports::HTTP);
+        let mut headers = http::HeaderMap::new();
+        route.credential.apply(&mut headers);
+        assert!(headers.is_empty(), "{headers:?}");
     }
 
     #[test]
