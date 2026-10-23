@@ -37,6 +37,10 @@ pub const REAPER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// How often the pod is read while waiting for it to run.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long past its launch timeout a `creating` sandbox waits before the
+/// reaper resolves it: a launch still alive fails its own row at
+/// `READY_TIMEOUT`, so the margin only covers that failure (G18).
+const STALE_CREATE_MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
 /// Fallback `retry_after` when nothing more specific is known (§16).
 pub const DEFAULT_RETRY_AFTER: u64 = 30;
 /// The idempotency scope sandbox creates share (§10.1).
@@ -479,8 +483,76 @@ impl SandboxService {
         Ok(reaped)
     }
 
-    /// Deletes sandboxes whose TTL has passed and pods no live row accounts
-    /// for, forever, under `LockKey::SandboxReaper`.
+    /// Resolves `creating` sandboxes no live launch owns and returns how many
+    /// (G18).
+    ///
+    /// A launch gives up `READY_TIMEOUT` after it starts and fails its own
+    /// row, so a row still `creating` a margin later belonged to a replica that
+    /// died mid-create: nothing would ever move it, and its quota slot, CPU and
+    /// pod would stay held. A pod that is genuinely running makes the sandbox
+    /// `ready`; a pod that is gone, finished or still pending fails it through
+    /// the launch's own failure path, which removes the pod. One org's failure
+    /// does not stop the others.
+    ///
+    /// [`SandboxService::task_reaper`] runs this on every pass, so replicas do
+    /// not race on it: it holds [`LockKey::SandboxReaper`] while it runs.
+    pub async fn resolve_stale_creating(&self) -> Result<usize> {
+        let stale_before =
+            Utc::now() - TimeDelta::seconds((READY_TIMEOUT + STALE_CREATE_MARGIN).as_secs() as i64);
+        let mut tx = self.store.engine_tx().await?;
+        let stale = sandboxes::list_creating_before(&mut tx, stale_before).await?;
+        drop(tx);
+        let mut by_org: BTreeMap<String, Vec<SandboxRow>> = BTreeMap::new();
+        for row in stale {
+            by_org.entry(row.org_id.clone()).or_default().push(row);
+        }
+        let mut resolved = 0;
+        for (org_id, rows) in by_org {
+            let Ok(org) = OrgName::new(&org_id) else {
+                continue;
+            };
+            match self.resolve_org_creating(&org, &rows).await {
+                Ok(count) => resolved += count,
+                Err(err) => {
+                    tracing::warn!(%org, error = %err, "resolving stale sandbox creates failed");
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// One org's stale `creating` sandboxes, judged against one listing of its
+    /// pods: a pod that is running means the launch had started it, so the row
+    /// catches up to `ready`; every other row goes through `fail`.
+    async fn resolve_org_creating(&self, org: &OrgName, rows: &[SandboxRow]) -> Result<usize> {
+        let listed = self
+            .pods(org)
+            .list(&ListParams::default().labels(manifest::LABEL_SANDBOX))
+            .await?;
+        let pods: BTreeMap<String, Pod> = listed
+            .items
+            .into_iter()
+            .map(|pod| (pod.name_any(), pod))
+            .collect();
+        let mut resolved = 0;
+        for row in rows {
+            let name = pod_of(row);
+            let done = if pods.get(&name).is_some_and(pod_running) {
+                self.mark_ready(&row.id, org, &name).await?
+            } else {
+                self.fail(&row.id, org).await
+            };
+            if done {
+                tracing::info!(%org, sandbox = %row.id, "resolved a stale sandbox create");
+                resolved += 1;
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Deletes sandboxes whose TTL has passed, resolves creates no live launch
+    /// owns, and deletes pods no live row accounts for, forever, under
+    /// `LockKey::SandboxReaper`.
     ///
     /// A replica that cannot take the lock waits and retries until `shutdown`
     /// (D17); expiry is re-checked on every pass, so a sandbox is reaped at most
@@ -891,13 +963,21 @@ impl SandboxService {
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
+        self.mark_ready(id, org, &name).await?;
+        Ok(())
+    }
+
+    /// Records `ready` for a sandbox whose pod is running and emits the change,
+    /// returning whether the row moved: `false` when it was no longer
+    /// `creating`, since a delete or the stale-create sweep got there first.
+    async fn mark_ready(&self, id: &str, org: &OrgName, pod: &str) -> Result<bool> {
         let mut tx = self.store.org_tx(org).await?;
         let changed = sandboxes::transition(
             &mut tx,
             id,
             SandboxState::Creating,
             SandboxState::Ready,
-            Some(&name),
+            Some(pod),
         )
         .await?;
         if changed {
@@ -905,16 +985,16 @@ impl SandboxService {
                 .await?;
         }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-        Ok(())
+        Ok(changed)
     }
 
-    /// Records `failed` when a pod could not be started. The pod it may have
-    /// left behind goes first: a failed sandbox holds no quota slot, so nothing
-    /// may keep running for it (G2-D2).
-    async fn fail(&self, id: &str, org: &OrgName) {
+    /// Records `failed` when a pod could not be started, returning whether the
+    /// row moved. The pod it may have left behind goes first: a failed sandbox
+    /// holds no quota slot, so nothing may keep running for it (G2-D2).
+    async fn fail(&self, id: &str, org: &OrgName) -> bool {
         self.remove_pod(org, &manifest::pod_name(id)).await;
         let Ok(mut tx) = self.store.org_tx(org).await else {
-            return;
+            return false;
         };
         let changed = sandboxes::transition(
             &mut tx,
@@ -931,11 +1011,13 @@ impl SandboxService {
                 .await
         {
             tracing::warn!(sandbox = %id, error = %err, "could not record the failure event");
-            return;
+            return false;
         }
         if let Err(err) = tx.commit().await {
             tracing::warn!(sandbox = %id, error = %err, "could not record the failure state");
+            return false;
         }
+        changed
     }
 
     /// Deletes the pod and records `deleted`, emitting both state changes.
@@ -981,7 +1063,8 @@ impl SandboxService {
         Ok(())
     }
 
-    /// One pass of expiry and orphan deletion, repeating until `shutdown`.
+    /// One pass of expiry, stale-create resolution and orphan deletion,
+    /// repeating until `shutdown`.
     async fn reap_loop(&self, shutdown: &CancellationToken) {
         loop {
             tokio::select! {
@@ -990,6 +1073,9 @@ impl SandboxService {
             }
             if let Err(err) = self.reconcile_lost().await {
                 tracing::warn!(error = %err, "sandbox pod reconciliation failed");
+            }
+            if let Err(err) = self.resolve_stale_creating().await {
+                tracing::warn!(error = %err, "stale sandbox create pass failed");
             }
             if let Err(err) = self.reap_once().await {
                 tracing::warn!(error = %err, "sandbox reap pass failed");

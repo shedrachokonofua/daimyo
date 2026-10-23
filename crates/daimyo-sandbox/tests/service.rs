@@ -1159,6 +1159,94 @@ async fn a_stale_launch_with_no_pod_fails_and_a_fresh_one_is_left_alone() {
     );
 }
 
+/// G18: a `creating` row whose replica died mid-create is resolved by the
+/// reaper's sweep. A pod that is running makes the sandbox `ready`; a row whose
+/// pod never arrived fails and has its pod removed. A fresh create is left to
+/// its launch, and a resolved row is not resolved again.
+#[tokio::test]
+async fn a_stale_create_is_resolved_by_the_reaper() {
+    let store = store().await;
+    seed(&store, true).await;
+    let ids = sandbox_ids(3);
+    let (running, gone, fresh) = (&ids[0], &ids[1], &ids[2]);
+    for id in [running, gone, fresh] {
+        insert_sandbox(&store, id, SandboxState::Creating).await;
+    }
+    let mut tx = store.engine_tx().await.expect("tx");
+    for id in [running, gone] {
+        sqlx::query("UPDATE sandboxes SET created_at = now() - interval '1 hour' WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .expect("age the row");
+    }
+    tx.commit().await.expect("commit");
+    let (cluster, client) = mock_cluster().await;
+    list_pods(
+        &cluster,
+        vec![pod_json(running, Some(json!({"phase": "Running"})))],
+    )
+    .await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+
+    assert_eq!(
+        service.resolve_stale_creating().await.expect("sweep"),
+        2,
+        "both stale creates are resolved"
+    );
+    assert_eq!(
+        service.get(&user(), running).await.expect("reads").state,
+        "ready",
+        "a pod that is running makes its sandbox usable"
+    );
+    assert_eq!(
+        service.get(&user(), gone).await.expect("reads").state,
+        "failed",
+        "a row whose pod never arrived fails"
+    );
+    assert_eq!(
+        service.get(&user(), fresh).await.expect("reads").state,
+        "creating",
+        "a fresh create is left to its launch"
+    );
+    assert_eq!(
+        deleted_pods(&cluster).await,
+        vec![daimyo_sandbox::pod_name(gone)],
+        "the failed sandbox's pod is removed and the ready one is kept"
+    );
+    let states: Vec<String> = events(&store, running)
+        .await
+        .iter()
+        .map(|event| {
+            event["data"]["state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(states, ["ready"], "the catch-up is published");
+    assert_eq!(
+        failed_event(&store, gone).await["data"]["state"],
+        "failed",
+        "the failure is published"
+    );
+    assert_eq!(
+        service.resolve_stale_creating().await.expect("sweep again"),
+        0,
+        "a resolved create is not resolved again"
+    );
+    assert_eq!(
+        events(&store, running).await.len(),
+        1,
+        "a second pass publishes nothing"
+    );
+}
+
 /// G2-D1: an exec whose pod is gone fails the sandbox and answers with the
 /// lost message; so does every later call, from the row.
 #[tokio::test]

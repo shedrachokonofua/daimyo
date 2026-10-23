@@ -320,6 +320,28 @@ pub async fn list_unreconciled(
     rows.into_iter().map(|row| sandbox_row!(row)).collect()
 }
 
+/// Lists the sandboxes still `creating` that were created at or before
+/// `before`: a create no live launch owns any more, since a launch gives up
+/// its own start timeout after it starts (G18).
+pub async fn list_creating_before(
+    conn: &mut PgConnection,
+    before: DateTime<Utc>,
+) -> Result<Vec<SandboxRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,
+               expires_at, labels, created_at, updated_at
+        FROM sandboxes
+        WHERE state = 'creating' AND created_at <= $1
+        ORDER BY created_at
+        "#,
+        before
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| sandbox_row!(row)).collect()
+}
+
 /// Moves a sandbox from `from` to `failed` because its pod was lost, recording
 /// `message` as its failure message (G2-D1).
 ///

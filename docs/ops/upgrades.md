@@ -191,7 +191,7 @@ an external change.
 |---|---|
 | Workflow terminal-step reconciliation | 10 s; repairs terminal hooks missed during failure. Normal terminal hooks wake workflow advance immediately without a global scan per task transition. |
 | Tool-approval expiry/cancellation sweep | 30 s under `LockKey::ToolApprovals`. |
-| Sandbox expiry, orphan and lost-pod reaping | 15 s. |
+| Sandbox expiry, stale-create, orphan and lost-pod reaping | 15 s under `LockKey::SandboxReaper`. |
 | Memory search indexing | 30 s by default (`config.memory.indexIntervalSecs`); bounded batches of documents whose index lags. |
 | Broker grants/terminal-resource sweep and expired files | 5 minutes under `LockKey::Sweeps`. |
 | Provisional ledger reconciliation and orphan task-object reaping | 5 minutes; provisional rows must be older than 5 minutes. |
