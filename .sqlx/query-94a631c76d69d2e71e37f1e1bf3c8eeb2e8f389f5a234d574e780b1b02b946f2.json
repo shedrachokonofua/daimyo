@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,\n               expires_at, labels, created_at, updated_at\n        FROM sandboxes\n        WHERE id = $1\n        ",
+  "query": "\n        SELECT id, org_id, class, owner_kind, owner, state, image, pod, failure_message,\n               expires_at, labels, created_at, updated_at\n        FROM sandboxes\n        WHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,17 @@
       },
       {
         "ordinal": 6,
+        "name": "image",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sandboxes",
+            "name": "image"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "pod",
         "type_info": "Text",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "failure_message",
         "type_info": "Text",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "expires_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "labels",
         "type_info": "Jsonb",
         "origin": {
@@ -114,7 +125,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -125,7 +136,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -150,11 +161,12 @@
       false,
       true,
       true,
+      true,
       false,
       false,
       false,
       false
     ]
   },
-  "hash": "b5a0dbf506bf95f3d62d477893128bf5570831b0db54675569d20d2f19c99dc7"
+  "hash": "94a631c76d69d2e71e37f1e1bf3c8eeb2e8f389f5a234d574e780b1b02b946f2"
 }

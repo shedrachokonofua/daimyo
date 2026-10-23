@@ -89,6 +89,10 @@ pub mod reason {
     /// A `SandboxClass` exceeds a §17 maximum (TTL 24 h, workspace 20 GiB) or
     /// its `defaultTtl` exceeds its `maxTtl`.
     pub const LIMIT_EXCEEDED: &str = "LimitExceeded";
+    /// A `SandboxClass` image source is unusable: both `image` and
+    /// `imageRepository` set, neither set, or an `imageRepository` that is
+    /// not a repository reference (empty, or carrying a tag or digest).
+    pub const IMAGE_REPOSITORY_INVALID: &str = "ImageRepositoryInvalid";
     /// The object does not decode into the controller's types; the
     /// condition message is the decode error.
     pub const INVALID_SPEC: &str = "InvalidSpec";
@@ -886,19 +890,46 @@ fn is_loopback_or_in_cluster(url: &url::Url) -> bool {
 /// The `Ready=False` condition of a `SandboxClass` the sandbox service must not
 /// create from (S1, §17), or `None` when the class is ready.
 ///
-/// A class is not ready when its image is not pinned to a digest
-/// (`ImageNotDigest`); when `maxTtl` exceeds 24 h, `resources.workspace`
-/// exceeds 20 GiB or `defaultTtl` exceeds `maxTtl` (`LimitExceeded`); or when
-/// the workspace size is not a quantity, or a resource request is malformed
-/// or above its limit (`InvalidSpec`). The message names every failure; the
-/// reason is the first one's.
+/// A class is not ready when its image source is unusable: a fixed `image`
+/// not pinned to a digest (`ImageNotDigest`), or both/neither of `image` and
+/// `imageRepository` set, or an `imageRepository` that is not a repository
+/// reference (`ImageRepositoryInvalid`); when `maxTtl` exceeds 24 h,
+/// `resources.workspace` exceeds 20 GiB or `defaultTtl` exceeds `maxTtl`
+/// (`LimitExceeded`); or when the workspace size is not a quantity, or a
+/// resource request is malformed or above its limit (`InvalidSpec`). The
+/// message names every failure; the reason is the first one's.
 pub fn sandbox_class_not_ready(spec: &SandboxClassSpec) -> Option<Condition> {
     let mut failures: Vec<(&'static str, String)> = Vec::new();
-    if !spec.image_is_digest() {
-        failures.push((
-            reason::IMAGE_NOT_DIGEST,
-            format!("image {:?} is not pinned to a sha256 digest", spec.image),
-        ));
+    match (&spec.image, &spec.image_repository) {
+        (Some(_), Some(_)) => failures.push((
+            reason::IMAGE_REPOSITORY_INVALID,
+            "both image and imageRepository are set; exactly one must be set".to_owned(),
+        )),
+        (None, None) => failures.push((
+            reason::IMAGE_REPOSITORY_INVALID,
+            "neither image nor imageRepository is set; exactly one must be set".to_owned(),
+        )),
+        (Some(_), None) => {
+            if !spec.image_is_digest() {
+                failures.push((
+                    reason::IMAGE_NOT_DIGEST,
+                    format!(
+                        "image {:?} is not pinned to a sha256 digest",
+                        spec.image.as_deref().unwrap_or_default()
+                    ),
+                ));
+            }
+        }
+        (None, Some(repository)) => {
+            if !daimyo_types::crd::is_repository_reference(repository) {
+                failures.push((
+                    reason::IMAGE_REPOSITORY_INVALID,
+                    format!(
+                        "imageRepository {repository:?} is not a repository reference (no tag or digest)"
+                    ),
+                ));
+            }
+        }
     }
     let max_ttl = spec.max_ttl.as_secs();
     if max_ttl > SANDBOX_TTL_MAX_SECS {
@@ -1567,7 +1598,8 @@ mod tests {
 
     fn sandbox_class(max_ttl: &str, default_ttl: &str, workspace: &str) -> SandboxClassSpec {
         SandboxClassSpec {
-            image: format!("registry.example/shell@{DIGEST}"),
+            image: Some(format!("registry.example/shell@{DIGEST}")),
+            image_repository: None,
             resources: Resources {
                 cpu: "500m".to_owned(),
                 memory: "1Gi".to_owned(),
@@ -1609,9 +1641,30 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_class_repository_source_readiness() {
+        let repository = Some(reason::IMAGE_REPOSITORY_INVALID.to_owned());
+        let mut spec = sandbox_class("24h", "1h", "2Gi");
+        spec.image = None;
+        spec.image_repository = Some("registry.example/shell".to_owned());
+        assert_eq!(class_reason(&spec), None, "a repository class is ready");
+        spec.image_repository = Some(String::new());
+        assert_eq!(class_reason(&spec), repository);
+        spec.image_repository = Some("registry.example/shell:latest".to_owned());
+        assert_eq!(class_reason(&spec), repository);
+        spec.image_repository = Some("registry.example/shell@sha256:abc".to_owned());
+        assert_eq!(class_reason(&spec), repository);
+        spec.image_repository = Some("registry.example/shell".to_owned());
+        spec.image = Some(format!("registry.example/shell@{DIGEST}"));
+        assert_eq!(class_reason(&spec), repository, "both set is not ready");
+        spec.image = None;
+        spec.image_repository = None;
+        assert_eq!(class_reason(&spec), repository, "neither set is not ready");
+    }
+
+    #[test]
     fn sandbox_class_names_every_failure() {
         let mut spec = sandbox_class("48h", "72h", "100Gi");
-        spec.image = "registry.example/shell:latest".to_owned();
+        spec.image = Some("registry.example/shell:latest".to_owned());
         let condition = sandbox_class_not_ready(&spec).expect("not ready");
         assert_eq!(condition.reason, reason::IMAGE_NOT_DIGEST);
         for part in [

@@ -20,6 +20,8 @@ async function raiseForStatus(res: Response, what: string): Promise<Response> {
 
 export type SandboxSpec = {
   class: string;
+  /** Image to run (`<repository>@sha256:<64 hex>`); required for a class with `imageRepository`, refused for a fixed-image class. */
+  image?: string;
   ttl?: string;
   labels?: Record<string, string>;
   idempotencyKey?: string;
@@ -28,6 +30,8 @@ export type SandboxSpec = {
 export type SandboxInfo = {
   id: string;
   state: string;
+  /** The image the sandbox's pod runs. */
+  image: string;
   [key: string]: unknown;
 };
 
@@ -85,6 +89,7 @@ export class SandboxClient {
       "Idempotency-Key": spec.idempotencyKey ?? crypto.randomUUID(),
     };
     const body: Record<string, unknown> = { class: spec.class };
+    if (spec.image !== undefined) body["image"] = spec.image;
     if (spec.ttl !== undefined) body["ttl"] = spec.ttl;
     if (spec.labels !== undefined) body["labels"] = spec.labels;
     const res = await fetch(`${this.base}/v1/orgs/${encodeURIComponent(this.org)}/sandboxes`, {

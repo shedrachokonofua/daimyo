@@ -1188,6 +1188,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "properties": {
                     "org": { "type": "string" },
                     "class": { "type": "string" },
+                    "image": { "type": "string" },
                     "ttl": { "type": "string" },
                     "labels": { "type": "object" },
                     "idempotencyKey": { "type": "string" },
@@ -2422,6 +2423,7 @@ async fn attestation_revoke(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<
 struct SandboxCreateArgs {
     org: OrgName,
     class: String,
+    image: Option<String>,
     ttl: Option<String>,
     labels: Option<Value>,
     idempotency_key: Option<String>,
@@ -2465,6 +2467,7 @@ async fn sandbox_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
             principal,
             daimyo_sandbox::CreateSandbox {
                 class: args.class,
+                image: args.image,
                 ttl,
                 labels: args.labels.unwrap_or(Value::Null),
                 idempotency_key: args.idempotency_key,
@@ -2475,6 +2478,7 @@ async fn sandbox_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
         "id": view.id,
         "state": view.state,
         "class": view.class,
+        "image": view.image,
         "owner": view.owner,
         "expiresAt": view.expires_at,
         "labels": view.labels,

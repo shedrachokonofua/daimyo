@@ -128,6 +128,10 @@ impl Default for SandboxConfig {
 pub struct CreateSandbox {
     /// The sandbox class.
     pub class: String,
+    /// The image to run, `<repository>@sha256:<64 hex>`. Required for a class
+    /// with `imageRepository` (its repository must match the class's), and
+    /// refused for a class with a fixed `image`.
+    pub image: Option<String>,
     /// Requested TTL; the class default applies when absent.
     pub ttl: Option<TimeDelta>,
     /// Caller-supplied labels, stored and returned as-is.
@@ -146,6 +150,8 @@ pub struct SandboxView {
     pub state: String,
     /// The class the sandbox was created from.
     pub class: String,
+    /// The image the sandbox's pod runs.
+    pub image: String,
     /// The owner: the task id for a task-owned sandbox, else the principal `sub`.
     pub owner: String,
     /// When the sandbox expires.
@@ -637,6 +643,7 @@ impl SandboxService {
         }
 
         let class = self.class_of(&mut tx, org, &req.class).await?;
+        let image = resolve_image(&class, req.image.as_deref())?;
         let ttl = self.clamp_ttl(principal, req.ttl, &class, &mut tx).await?;
         self.enforce_quota(&mut tx, org).await?;
 
@@ -650,6 +657,7 @@ impl SandboxService {
                 class: req.class.clone(),
                 owner_kind,
                 owner,
+                image: image.clone(),
                 expires_at,
                 labels: req.labels.clone(),
                 pod: manifest::pod_name(&id),
@@ -664,7 +672,7 @@ impl SandboxService {
             &PodRequest {
                 org,
                 id: &id,
-                image: &class.image,
+                image: &image,
                 resources: &class.resources,
                 ttl_seconds: ttl.num_seconds(),
                 owner_task: principal.task_id().map(|task| task.as_str()),
@@ -1300,11 +1308,54 @@ impl SandboxService {
     }
 }
 
-/// The hash an `Idempotency-Key` is bound to: the class, TTL and labels the
-/// create names, so a repeat of the key with another body is refused (§8.2).
+/// The image a sandbox of `class` runs, resolving the create's `image`
+/// against the class (§10.1). A repository class requires an image whose
+/// repository equals `imageRepository` exactly, as `<repository>@sha256:<64
+/// hex>`; a fixed-image class refuses any named image and runs its own.
+fn resolve_image(class: &SandboxClassSpec, requested: Option<&str>) -> Result<String> {
+    match (&class.image, &class.image_repository) {
+        (Some(fixed), None) => {
+            if let Some(image) = requested {
+                return Err(SandboxError::ImageNotAllowed {
+                    detail: format!(
+                        "sandbox class has a fixed image; image {image:?} must not be named"
+                    ),
+                });
+            }
+            Ok(fixed.clone())
+        }
+        (None, Some(repository)) => {
+            let Some(image) = requested else {
+                return Err(SandboxError::ImageNotAllowed {
+                    detail: format!(
+                        "sandbox class requires an image from repository {repository}; none was named"
+                    ),
+                });
+            };
+            if !daimyo_types::crd::is_strict_digest_image(image)
+                || daimyo_types::crd::image_repository_of(image) != Some(repository.as_str())
+            {
+                return Err(SandboxError::ImageNotAllowed {
+                    detail: format!("image {image:?} is not {repository}@sha256:<64 hex digits>"),
+                });
+            }
+            Ok(image.to_owned())
+        }
+        // A ready class always takes one of the arms above; the mirror marks
+        // both/neither not ready, so `class_of` already refused it.
+        _ => Err(SandboxError::ClassNotReady {
+            class: String::new(),
+        }),
+    }
+}
+
+/// The hash an `Idempotency-Key` is bound to: the class, image, TTL and
+/// labels the create names, so a repeat of the key with another body is
+/// refused (§8.2).
 fn request_hash(req: &CreateSandbox) -> String {
     daimyo_store::idempotency::request_hash(&json!({
         "class": req.class,
+        "image": req.image,
         "ttl": req.ttl.map(|ttl| ttl.num_milliseconds()),
         "labels": req.labels,
     }))
@@ -1333,6 +1384,11 @@ fn view(row: &SandboxRow) -> SandboxView {
         id: row.id.clone(),
         state: row.state.to_string(),
         class: row.class.clone(),
+        // Rows written before the image was recorded carry none; they were
+        // created from a fixed-image class, whose spec is the only source.
+        // The service never reads those rows back through a class lookup, so
+        // an empty image there is the honest answer.
+        image: row.image.clone().unwrap_or_default(),
         owner: row.owner.clone(),
         expires_at: row.expires_at,
         labels: row.labels.clone(),

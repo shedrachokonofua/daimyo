@@ -1285,6 +1285,9 @@ struct SandboxDoc {
     /// The class the sandbox was created from.
     #[serde(default)]
     class: String,
+    /// The image the sandbox's pod runs.
+    #[serde(default)]
+    image: String,
     /// The owner: the task id or the principal `sub`.
     #[serde(default)]
     owner: String,
@@ -1304,6 +1307,7 @@ pub async fn sandbox(
         SandboxAction::Create {
             org: action,
             class,
+            image,
             ttl,
             label,
             idempotency_key,
@@ -1320,6 +1324,9 @@ pub async fn sandbox(
                 .collect::<serde_json::Map<String, Value>>();
             let mut body = serde_json::Map::new();
             body.insert("class".to_owned(), Value::String(class.clone()));
+            if let Some(image) = image {
+                body.insert("image".to_owned(), Value::String(image));
+            }
             if let Some(ttl) = ttl {
                 body.insert("ttl".to_owned(), Value::String(ttl));
             }

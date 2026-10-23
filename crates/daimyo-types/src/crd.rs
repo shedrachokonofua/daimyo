@@ -1495,7 +1495,13 @@ pub const SANDBOX_TTL_MAX_SECS: u64 = 24 * 3600;
 pub const WORKSPACE_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 /// `SandboxClass` spec (S1): the image, resources and TTLs of one sandbox class.
-#[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+///
+/// Exactly one of `image` and `imageRepository` is set: `image` is a fixed
+/// image pinned to a digest, while `imageRepository` names a repository whose
+/// digest each sandbox create supplies (`<repository>@sha256:<64 hex>`).
+/// The `x-kubernetes-validations` rule on the generated CRD rejects a spec
+/// setting both or neither.
+#[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[kube(
     group = "daimyo.shdr.ch",
     version = "v1alpha1",
@@ -1506,8 +1512,14 @@ pub const WORKSPACE_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 )]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxClassSpec {
-    /// Container image, pinned to a digest (`name@sha256:<hex>`).
-    pub image: String,
+    /// Container image, pinned to a digest (`name@sha256:<hex>`). Exactly one
+    /// of `image` and `imageRepository` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Image repository (no tag or digest) whose digest each sandbox create
+    /// supplies. Exactly one of `image` and `imageRepository` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_repository: Option<String>,
     /// CPU, memory and `/workspace` size for the sandbox pod.
     pub resources: Resources,
     /// TTL applied when a caller omits one.
@@ -1516,14 +1528,109 @@ pub struct SandboxClassSpec {
     pub max_ttl: Duration,
 }
 
-impl SandboxClassSpec {
-    /// Whether `image` is pinned to a sha256 digest, the readiness rule for a class.
-    pub fn image_is_digest(&self) -> bool {
-        let Some((_, digest)) = self.image.rsplit_once("@sha256:") else {
-            return false;
-        };
-        !digest.is_empty() && digest.bytes().all(|b| b.is_ascii_hexdigit())
+impl schemars::JsonSchema for SandboxClassSpec {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("SandboxClassSpec")
     }
+
+    /// The derived schema plus the exactly-one-of rule the apiserver enforces
+    /// as a CEL validation (`x-kubernetes-validations`): setting both `image`
+    /// and `imageRepository`, or neither, is rejected at apply time.
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = generator.subschema_for::<SandboxClassSpecSchema>();
+        if let Some(object) = schema.as_object_mut() {
+            object.insert(
+                "x-kubernetes-validations".to_owned(),
+                serde_json::json!([{
+                    "rule": "(has(self.image) ? 1 : 0) + (has(self.imageRepository) ? 1 : 0) == 1",
+                    "message": "exactly one of image and imageRepository must be set",
+                }]),
+            );
+        }
+        schema
+    }
+}
+
+/// The derived-schema shape of `SandboxClassSpec`, kept separate so the
+/// manual `JsonSchema` impl above can add the exactly-one-of validation
+/// without recursing into itself.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(
+    description = "`SandboxClass` spec (S1): the image, resources and TTLs of one sandbox class."
+)]
+struct SandboxClassSpecSchema {
+    /// Container image, pinned to a digest (`name@sha256:<hex>`). Exactly one
+    /// of `image` and `imageRepository` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
+    /// Image repository (no tag or digest) whose digest each sandbox create
+    /// supplies. Exactly one of `image` and `imageRepository` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_repository: Option<String>,
+    /// CPU, memory and `/workspace` size for the sandbox pod.
+    resources: Resources,
+    /// TTL applied when a caller omits one.
+    default_ttl: Duration,
+    /// The longest TTL a caller may request.
+    max_ttl: Duration,
+}
+
+impl SandboxClassSpec {
+    /// Whether the fixed `image` is pinned to a sha256 digest. Only meaningful
+    pub fn image_is_digest(&self) -> bool {
+        self.image.as_deref().is_some_and(is_digest_image)
+    }
+
+    /// Whether the class is ready: its fixed `image` is digest-pinned, or its
+    /// `imageRepository` is a non-empty repository reference. Exactly one of
+    /// the two must be set; both or neither is not ready.
+    pub fn image_source_is_ready(&self) -> bool {
+        match (&self.image, &self.image_repository) {
+            (Some(image), None) => is_digest_image(image),
+            (None, Some(repository)) => is_repository_reference(repository),
+            _ => false,
+        }
+    }
+}
+
+/// Whether `image` is `<repository>@sha256:<non-empty hex>`.
+pub fn is_digest_image(image: &str) -> bool {
+    let Some((repository, digest)) = image.rsplit_once("@sha256:") else {
+        return false;
+    };
+    !repository.is_empty() && !digest.is_empty() && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `reference` is `<repository>@sha256:<exactly 64 hex>`, the only
+/// image a sandbox create may name. The repository part carries no tag.
+pub fn is_strict_digest_image(reference: &str) -> bool {
+    let Some((repository, digest)) = reference.rsplit_once("@sha256:") else {
+        return false;
+    };
+    is_repository_reference(repository)
+        && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The repository part of a `<repository>@sha256:<digest>` reference.
+pub fn image_repository_of(reference: &str) -> Option<&str> {
+    reference
+        .rsplit_once("@sha256:")
+        .map(|(repository, _)| repository)
+}
+
+/// Whether `repository` is a non-empty repository reference: no tag, digest
+/// or whitespace. A port (`host:5000/path`) is part of the repository.
+pub fn is_repository_reference(repository: &str) -> bool {
+    !repository.is_empty()
+        && repository == repository.trim()
+        && !repository.contains('@')
+        && !repository.contains(char::is_whitespace)
+        && repository
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| !last.contains(':'))
 }
 
 /// Returns the `org-<org>` namespace an org's configuration lives in (§6.1).
@@ -2104,14 +2211,68 @@ mod tests {
         }))
         .unwrap();
         assert!(spec.image_is_digest());
+        assert!(spec.image_source_is_ready());
         assert_eq!(spec.default_ttl.as_secs(), 3600);
         assert_eq!(spec.max_ttl.as_secs(), 86_400);
         assert!(
             !SandboxClassSpec {
-                image: "registry.example/daimyo/shell:latest".to_owned(),
-                ..spec
+                image: Some("registry.example/daimyo/shell:latest".to_owned()),
+                ..spec.clone()
             }
             .image_is_digest()
+        );
+        // A repository class: ready from a non-empty repository, no `image`.
+        let repository: SandboxClassSpec = serde_json::from_value(json!({
+            "imageRepository": "registry.example/daimyo/shell",
+            "resources": { "cpu": "500m", "memory": "1Gi", "workspace": "2Gi" },
+            "defaultTtl": "1h",
+            "maxTtl": "24h"
+        }))
+        .unwrap();
+        assert!(repository.image.is_none());
+        assert!(repository.image_source_is_ready());
+        assert_eq!(
+            serde_json::to_value(&repository).unwrap()["imageRepository"],
+            "registry.example/daimyo/shell"
+        );
+        // Both or neither is not ready.
+        let both = SandboxClassSpec {
+            image_repository: Some("registry.example/daimyo/shell".to_owned()),
+            ..spec.clone()
+        };
+        assert!(!both.image_source_is_ready());
+        let neither = SandboxClassSpec {
+            image: None,
+            ..spec
+        };
+        assert!(!neither.image_source_is_ready());
+    }
+
+    #[test]
+    fn sandbox_class_crd_rejects_both_or_neither_image_source() {
+        use kube::CustomResourceExt as _;
+        let crd = serde_json::to_value(SandboxClass::crd()).unwrap();
+        let spec = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"];
+        assert_eq!(spec["properties"]["image"]["type"], "string");
+        assert_eq!(spec["properties"]["imageRepository"]["type"], "string");
+        assert!(
+            spec.get("required").is_none_or(|required| {
+                !required
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field == "image" || field == "imageRepository")
+            }),
+            "neither image field is individually required: {spec}"
+        );
+        let validations = spec["x-kubernetes-validations"].as_array().unwrap();
+        assert_eq!(validations.len(), 1);
+        assert!(
+            validations[0]["rule"]
+                .as_str()
+                .unwrap()
+                .contains("imageRepository"),
+            "the CEL rule names both fields: {validations:?}"
         );
     }
 

@@ -55,6 +55,11 @@ pub struct SandboxFilePath {
 pub struct CreateSandboxRequest {
     /// The sandbox class to create from.
     pub class: String,
+    /// The image to run, `<repository>@sha256:<64 hex>`. Required for a class
+    /// with `imageRepository` (its repository must match the class's exactly);
+    /// refused with `image-not-allowed` for a class with a fixed `image`.
+    #[serde(default)]
+    pub image: Option<String>,
     /// Requested TTL as a Kubernetes-style duration (e.g. `30m`, `2h`, `300s`).
     #[serde(default)]
     pub ttl: Option<String>,
@@ -159,6 +164,8 @@ pub struct SandboxDoc {
     pub state: String,
     /// The class the sandbox was created from.
     pub class: String,
+    /// The image the sandbox's pod runs.
+    pub image: String,
     /// The owner: the task id for a task-owned sandbox, else the principal `sub`.
     pub owner: String,
     /// When the sandbox expires.
@@ -245,6 +252,7 @@ pub enum ExecEventDoc {
     request_body = CreateSandboxRequest,
     responses(
         (status = 200, description = "The sandbox, new or already created.", body = SandboxDoc),
+        (status = 400, description = "The named image is not allowed for the class.", body = crate::dto::ProblemDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such sandbox class.", body = crate::dto::ProblemDoc),
@@ -301,6 +309,7 @@ pub async fn create_sandbox(
     }
     let request = CreateSandbox {
         class: body.class,
+        image: body.image,
         ttl,
         labels: body.labels.unwrap_or_else(|| json!({})),
         idempotency_key: idempotency_key(&headers),
@@ -630,6 +639,7 @@ fn sandbox_doc(view: &SandboxView) -> SandboxDoc {
         id: view.id.clone(),
         state: view.state.clone(),
         class: view.class.clone(),
+        image: view.image.clone(),
         owner: view.owner.clone(),
         expires_at: view.expires_at,
         labels: view.labels.clone(),

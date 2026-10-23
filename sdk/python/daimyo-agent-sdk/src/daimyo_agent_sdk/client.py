@@ -105,15 +105,20 @@ class SandboxClient:
         ttl: str | None = None,
         labels: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
+        image: str | None = None,
     ) -> dict[str, Any]:
         """``POST /v1/orgs/{org}/sandboxes``; idempotent on ``Idempotency-Key``.
 
         A key is generated when ``idempotency_key`` is absent because the API
-        requires the header.
+        requires the header. ``image`` (``<repository>@sha256:<64 hex>``) is
+        required for a class with ``imageRepository`` and refused for a
+        fixed-image class.
         """
         if not self._org:
             raise RuntimeError("SandboxClient needs org=... to create sandboxes")
         body: dict[str, Any] = {"class": class_}
+        if image is not None:
+            body["image"] = image
         if ttl is not None:
             body["ttl"] = ttl
         if labels is not None:

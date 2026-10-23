@@ -17,7 +17,8 @@ const TASK: &str = "01JAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn class() -> SandboxClassSpec {
     SandboxClassSpec {
-        image: IMAGE.to_owned(),
+        image: Some(IMAGE.to_owned()),
+        image_repository: None,
         resources: Resources {
             cpu: "500m".to_owned(),
             memory: "1Gi".to_owned(),
@@ -36,7 +37,7 @@ fn task_pod() -> Value {
         &PodRequest {
             org: &OrgName::new("seven30").unwrap(),
             id: SANDBOX,
-            image: &class.image,
+            image: class.image.as_deref().unwrap(),
             resources: &class.resources,
             ttl_seconds: 3600,
             owner_task: Some(TASK),
@@ -53,7 +54,7 @@ fn principal_pod() -> Value {
         &PodRequest {
             org: &OrgName::new("seven30").unwrap(),
             id: SANDBOX,
-            image: &class.image,
+            image: class.image.as_deref().unwrap(),
             resources: &class.resources,
             ttl_seconds: 1800,
             owner_task: None,
@@ -137,7 +138,7 @@ fn a_zero_ttl_still_produces_a_live_pod() {
         &PodRequest {
             org: &OrgName::new("seven30").unwrap(),
             id: SANDBOX,
-            image: &class.image,
+            image: class.image.as_deref().unwrap(),
             resources: &class.resources,
             ttl_seconds: 0,
             owner_task: None,
@@ -213,6 +214,7 @@ fn a_view_round_trips_through_json() {
         id: SANDBOX.to_owned(),
         state: "ready".to_owned(),
         class: "shell".to_owned(),
+        image: IMAGE.to_owned(),
         owner: "user:shdrch".to_owned(),
         expires_at: "2026-10-08T12:00:00Z".parse().unwrap(),
         labels: json!({"purpose": "repro"}),
@@ -220,6 +222,7 @@ fn a_view_round_trips_through_json() {
     };
     let json = serde_json::to_value(&view).unwrap();
     assert_eq!(json["state"], "ready");
+    assert_eq!(json["image"], IMAGE);
     assert_eq!(json["expiresAt"], "2026-10-08T12:00:00Z");
     let back: SandboxView = serde_json::from_value(json).unwrap();
     assert_eq!(back, view);
@@ -259,6 +262,19 @@ fn problems_carry_the_status_and_extra_fields_of_the_spec() {
         message: None,
     };
     assert_eq!(conflict.problem().status(), 409);
+}
+
+#[test]
+fn an_image_not_allowed_problem_is_400_image_not_allowed() {
+    let problem = SandboxError::ImageNotAllowed {
+        detail: "image \"x\" is not allowed".to_owned(),
+    }
+    .problem();
+    assert_eq!(problem.status(), 400);
+    assert_eq!(
+        problem.type_uri(),
+        "https://daimyo.home.shdr.ch/errors/image-not-allowed"
+    );
 }
 
 #[test]

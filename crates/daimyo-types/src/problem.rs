@@ -19,6 +19,11 @@ pub enum ProblemKind {
     NotFound,
     /// 422: the input failed schema validation.
     InvalidInput,
+    /// 400: a sandbox create named an image its class does not allow: a
+    /// repository class without an image, an image from another repository,
+    /// an image that is not a `<repository>@sha256:<64 hex>` digest, or any
+    /// image for a fixed-image class (§10.1).
+    ImageNotAllowed,
     /// 413: the request body is larger than the route's cap.
     PayloadTooLarge,
     /// 422: the `Idempotency-Key` was already used by this principal for a
@@ -51,6 +56,7 @@ impl ProblemKind {
             ProblemKind::PolicyDenied => "policy-denied",
             ProblemKind::NotFound => "not-found",
             ProblemKind::InvalidInput => "invalid-input",
+            ProblemKind::ImageNotAllowed => "image-not-allowed",
             ProblemKind::PayloadTooLarge => "payload-too-large",
             ProblemKind::IdempotencyKeyReused => "idempotency-key-reused",
             ProblemKind::RevisionNotReady => "revision-not-ready",
@@ -69,6 +75,7 @@ impl ProblemKind {
             ProblemKind::PolicyDenied => 403,
             ProblemKind::NotFound => 404,
             ProblemKind::InvalidInput | ProblemKind::IdempotencyKeyReused => 422,
+            ProblemKind::ImageNotAllowed => 400,
             ProblemKind::PayloadTooLarge => 413,
             ProblemKind::RevisionNotReady | ProblemKind::Conflict => 409,
             ProblemKind::QuotaExceeded => 429,
@@ -85,6 +92,7 @@ impl ProblemKind {
             ProblemKind::PolicyDenied => "Policy denied",
             ProblemKind::NotFound => "Not found",
             ProblemKind::InvalidInput => "Invalid input",
+            ProblemKind::ImageNotAllowed => "Image not allowed",
             ProblemKind::PayloadTooLarge => "Payload too large",
             ProblemKind::IdempotencyKeyReused => "Idempotency key reused",
             ProblemKind::RevisionNotReady => "Revision not ready",

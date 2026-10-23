@@ -652,7 +652,8 @@ impl tower_service::Service<Request<kube::client::Body>> for NoPods {
 /// The sandbox class spec the fixture seeds.
 fn sandbox_class_spec() -> daimyo_types::crd::SandboxClassSpec {
     daimyo_types::crd::SandboxClassSpec {
-        image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
+        image: Some("registry.example/daimyo/shell@sha256:abc".to_owned()),
+        image_repository: None,
         resources: Resources {
             cpu: "500m".to_owned(),
             memory: "512Mi".to_owned(),
@@ -1601,6 +1602,7 @@ async fn a_scrape_refreshes_the_sandbox_approval_and_trigger_gauges() {
             class: SANDBOX_CLASS.to_owned(),
             owner_kind: daimyo_store::sandboxes::OwnerKind::Principal,
             owner: "user:alice".to_owned(),
+            image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
             expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
             labels: json!({}),
             pod: daimyo_sandbox::pod_name(&sandbox_id),
@@ -2067,6 +2069,31 @@ async fn sandbox_create_rejects_a_bad_ttl() {
     assert_eq!(
         body.get("type").and_then(Value::as_str),
         Some("https://daimyo.home.shdr.ch/errors/invalid-input")
+    );
+}
+
+/// §10.1: naming an image for a fixed-image class is 400 `image-not-allowed`.
+#[tokio::test]
+async fn sandbox_create_with_an_image_for_a_fixed_class_is_image_not_allowed() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let response = fixture
+        .call(request(
+            "POST",
+            &sandboxes_path(),
+            Some(&token),
+            Some(json!({
+                "class": SANDBOX_CLASS,
+                "image": format!("registry.example/daimyo/shell@sha256:{}", "a".repeat(64)),
+            })),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some("https://daimyo.home.shdr.ch/errors/image-not-allowed"),
+        "{body}"
     );
 }
 

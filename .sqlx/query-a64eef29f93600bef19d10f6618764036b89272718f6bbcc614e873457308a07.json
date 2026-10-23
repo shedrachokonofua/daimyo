@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,\n               expires_at, labels, created_at, updated_at\n        FROM sandboxes\n        WHERE expires_at <= $1 AND state <> 'deleted'\n        ORDER BY expires_at\n        ",
+  "query": "\n        SELECT id, org_id, class, owner_kind, owner, state, image, pod, failure_message,\n               expires_at, labels, created_at, updated_at\n        FROM sandboxes\n        WHERE expires_at <= $1 AND state <> 'deleted'\n        ORDER BY expires_at\n        ",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,17 @@
       },
       {
         "ordinal": 6,
+        "name": "image",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sandboxes",
+            "name": "image"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "pod",
         "type_info": "Text",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "failure_message",
         "type_info": "Text",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "expires_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "labels",
         "type_info": "Jsonb",
         "origin": {
@@ -114,7 +125,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -125,7 +136,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -150,11 +161,12 @@
       false,
       true,
       true,
+      true,
       false,
       false,
       false,
       false
     ]
   },
-  "hash": "98d6a5846c82f29e7124d5bf09da7da0b1c456f664cfeded214199a887cb795b"
+  "hash": "a64eef29f93600bef19d10f6618764036b89272718f6bbcc614e873457308a07"
 }

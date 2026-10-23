@@ -468,6 +468,10 @@ pub enum SandboxAction {
         /// The sandbox class (`shell` or `browser`).
         #[arg(long)]
         class: String,
+        /// The image to run (`<repository>@sha256:<64 hex>`); required for a
+        /// class with `imageRepository`, refused for a fixed-image class.
+        #[arg(long)]
+        image: Option<String>,
         /// Time to live, e.g. `30m`, `2h`.
         #[arg(long)]
         ttl: Option<String>,

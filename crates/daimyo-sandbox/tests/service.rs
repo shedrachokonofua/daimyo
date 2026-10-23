@@ -114,7 +114,8 @@ async fn seed(store: &Store, ready: bool) {
         ORG,
         CLASS,
         &serde_json::to_value(&SandboxClassSpec {
-            image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
+            image: Some("registry.example/daimyo/shell@sha256:abc".to_owned()),
+            image_repository: None,
             resources: Resources {
                 cpu: "500m".to_owned(),
                 memory: "512Mi".to_owned(),
@@ -131,6 +132,82 @@ async fn seed(store: &Store, ready: bool) {
     .await
     .expect("class");
     tx.commit().await.expect("commit");
+}
+
+/// The repository a repository class allows, and a 64-hex digest in it.
+const REPOSITORY: &str = "registry.example/so/turmeric/ci";
+/// A digest image in `REPOSITORY`.
+fn repo_image(digest_char: char) -> String {
+    format!("{REPOSITORY}@sha256:{}", digest_char.to_string().repeat(64))
+}
+
+/// Seeds a second class `ci` whose image each create supplies from
+/// `REPOSITORY`, ready.
+async fn seed_repository_class(store: &Store) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    sandboxes::upsert_class(
+        &mut tx,
+        ORG,
+        "ci",
+        &serde_json::to_value(&SandboxClassSpec {
+            image: None,
+            image_repository: Some(REPOSITORY.to_owned()),
+            resources: Resources {
+                cpu: "500m".to_owned(),
+                memory: "512Mi".to_owned(),
+                workspace: "1Gi".to_owned(),
+                requests: None,
+            },
+            default_ttl: CrdDuration::parse("1h").unwrap(),
+            max_ttl: CrdDuration::parse("24h").unwrap(),
+        })
+        .unwrap(),
+        1,
+        true,
+    )
+    .await
+    .expect("repository class");
+    tx.commit().await.expect("commit");
+}
+
+/// A mock Kubernetes API that accepts a pod create and then reports the pod
+/// `Running`, so a create runs to `ready`; returns the server and a client.
+async fn running_cluster() -> (wiremock::MockServer, kube::Client) {
+    let (server, client) = mock_cluster().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(PODS))
+        .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "sandbox-x", "namespace": "seven30-tasks"},
+        })))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "sandbox-x", "namespace": "seven30-tasks"},
+            "status": {"phase": "Running"},
+        })))
+        .mount(&server)
+        .await;
+    (server, client)
+}
+
+/// The images of the pods the mock API was asked to create, in request order.
+async fn created_pod_images(server: &wiremock::MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .filter_map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).ok()?;
+            body["spec"]["containers"][0]["image"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 /// The task a task principal owns, with a deadline one hour out.
@@ -240,6 +317,7 @@ async fn deleted_pods(server: &wiremock::MockServer) -> Vec<String> {
 fn request(key: Option<&str>) -> CreateSandbox {
     CreateSandbox {
         class: CLASS.to_owned(),
+        image: None,
         ttl: Some(TimeDelta::minutes(30)),
         labels: json!({}),
         idempotency_key: key.map(str::to_owned),
@@ -344,6 +422,7 @@ async fn the_quota_refuses_the_eleventh_sandbox() {
                 class: CLASS.to_owned(),
                 owner_kind: sandboxes::OwnerKind::Principal,
                 owner: "user:shdrch".to_owned(),
+                image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
                 expires_at: Utc::now() + TimeDelta::hours(1),
                 labels: json!({}),
                 pod: daimyo_sandbox::pod_name(&format!("01J9Z8GYB2M3N4P5Q6R7S8T{index:02X}")),
@@ -380,6 +459,7 @@ async fn a_deleted_sandbox_stops_counting_against_the_quota() {
                 class: CLASS.to_owned(),
                 owner_kind: sandboxes::OwnerKind::Principal,
                 owner: "user:shdrch".to_owned(),
+                image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
                 expires_at: Utc::now() + TimeDelta::hours(1),
                 labels: json!({}),
                 pod: daimyo_sandbox::pod_name(&format!("01J9Z8GYB2M3N4P5Q6R7S8T{index:02X}")),
@@ -427,6 +507,7 @@ async fn a_task_principal_may_not_use_another_tasks_sandbox() {
             class: CLASS.to_owned(),
             owner_kind: sandboxes::OwnerKind::Task,
             owner: OTHER_TASK.to_owned(),
+            image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
             expires_at: Utc::now() + TimeDelta::hours(1),
             labels: json!({}),
             pod: daimyo_sandbox::pod_name(TASK),
@@ -477,6 +558,7 @@ async fn a_task_principal_may_use_its_own_sandbox() {
             class: CLASS.to_owned(),
             owner_kind: sandboxes::OwnerKind::Task,
             owner: TASK.to_owned(),
+            image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
             expires_at: Utc::now() + TimeDelta::hours(1),
             labels: json!({}),
             pod: daimyo_sandbox::pod_name(OTHER_TASK),
@@ -519,6 +601,7 @@ async fn a_deleted_sandbox_reads_back_as_deleted() {
             class: CLASS.to_owned(),
             owner_kind: sandboxes::OwnerKind::Principal,
             owner: "user:shdrch".to_owned(),
+            image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
             expires_at: Utc::now() + TimeDelta::hours(1),
             labels: json!({"purpose": "e2e"}),
             pod: daimyo_sandbox::pod_name(id),
@@ -564,6 +647,7 @@ async fn a_task_principal_may_only_create_classes_its_revision_lists() {
             &task_principal(TASK),
             CreateSandbox {
                 class: "browser".to_owned(),
+                image: None,
                 ttl: Some(TimeDelta::minutes(30)),
                 labels: json!({}),
                 idempotency_key: None,
@@ -623,6 +707,178 @@ async fn an_unknown_class_is_reported_as_missing() {
         Some("sandbox class g2-nope does not exist"),
         "an unknown class is not the same as a not-ready one"
     );
+}
+
+/// §10.1: a repository class runs the digest the create names, and the view
+/// (both the create's answer and a later read) reports that image.
+#[tokio::test]
+async fn a_repository_class_runs_the_named_digest() {
+    let store = store().await;
+    seed(&store, true).await;
+    seed_repository_class(&store).await;
+    let (cluster, client) = running_cluster().await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+    let image = repo_image('a');
+    let view = service
+        .create(
+            &user(),
+            CreateSandbox {
+                class: "ci".to_owned(),
+                image: Some(image.clone()),
+                ..request(None)
+            },
+        )
+        .await
+        .expect("a matching digest creates");
+    assert_eq!(view.image, image);
+    assert_eq!(view.state, "ready");
+    assert_eq!(created_pod_images(&cluster).await, vec![image.clone()]);
+    let read = service.get(&user(), &view.id).await.expect("read back");
+    assert_eq!(read.image, image);
+}
+
+/// §10.1: a fixed-image class without an image runs its class image,
+/// unchanged from before repository classes existed.
+#[tokio::test]
+async fn a_fixed_class_without_an_image_runs_its_class_image() {
+    let store = store().await;
+    seed(&store, true).await;
+    let (cluster, client) = running_cluster().await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+    let view = service
+        .create(&user(), request(None))
+        .await
+        .expect("a fixed class creates without an image");
+    assert_eq!(view.image, "registry.example/daimyo/shell@sha256:abc");
+    assert_eq!(
+        created_pod_images(&cluster).await,
+        vec!["registry.example/daimyo/shell@sha256:abc".to_owned()]
+    );
+}
+
+/// §10.1: every disallowed image combination is 400 `image-not-allowed`.
+#[tokio::test]
+async fn disallowed_images_are_image_not_allowed() {
+    let store = store().await;
+    seed(&store, true).await;
+    seed_repository_class(&store).await;
+    let service = permitting_service(store.share());
+    let cases: Vec<(&str, CreateSandbox)> = vec![
+        (
+            "repository class without an image",
+            CreateSandbox {
+                class: "ci".to_owned(),
+                ..request(None)
+            },
+        ),
+        (
+            "image from another repository",
+            CreateSandbox {
+                class: "ci".to_owned(),
+                image: Some(format!(
+                    "registry.example/other/ci@sha256:{}",
+                    "b".repeat(64)
+                )),
+                ..request(None)
+            },
+        ),
+        (
+            "image that is a tag, not a digest",
+            CreateSandbox {
+                class: "ci".to_owned(),
+                image: Some(format!("{REPOSITORY}:latest")),
+                ..request(None)
+            },
+        ),
+        (
+            "digest that is not 64 hex",
+            CreateSandbox {
+                class: "ci".to_owned(),
+                image: Some(format!("{REPOSITORY}@sha256:abc")),
+                ..request(None)
+            },
+        ),
+        (
+            "any image for a fixed-image class",
+            CreateSandbox {
+                image: Some(repo_image('c')),
+                ..request(None)
+            },
+        ),
+    ];
+    for (name, req) in cases {
+        let problem = service.create(&user(), req).await.expect_err(name);
+        assert_eq!(problem.kind, ProblemKind::ImageNotAllowed, "{name}");
+        assert_eq!(problem.status(), 400, "{name}");
+        assert_eq!(
+            problem.type_uri(),
+            "https://daimyo.home.shdr.ch/errors/image-not-allowed",
+            "{name}"
+        );
+    }
+}
+
+/// §8.2/§10.1: the idempotency fingerprint includes the image, so a key
+/// repeated with a different image is refused, and with the same image
+/// returns the same sandbox.
+#[tokio::test]
+async fn the_idempotency_fingerprint_includes_the_image() {
+    let store = store().await;
+    seed(&store, true).await;
+    seed_repository_class(&store).await;
+    let (_cluster, client) = running_cluster().await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+    let first = service
+        .create(
+            &user(),
+            CreateSandbox {
+                class: "ci".to_owned(),
+                image: Some(repo_image('a')),
+                ..request(Some("key-image"))
+            },
+        )
+        .await
+        .expect("first create");
+    let repeat = service
+        .create(
+            &user(),
+            CreateSandbox {
+                class: "ci".to_owned(),
+                image: Some(repo_image('a')),
+                ..request(Some("key-image"))
+            },
+        )
+        .await
+        .expect("same body repeats");
+    assert_eq!(repeat.id, first.id);
+    assert_eq!(repeat.image, repo_image('a'));
+    let problem = service
+        .create(
+            &user(),
+            CreateSandbox {
+                class: "ci".to_owned(),
+                image: Some(repo_image('d')),
+                ..request(Some("key-image"))
+            },
+        )
+        .await
+        .expect_err("a different image with the same key is refused");
+    assert_eq!(problem.kind, ProblemKind::IdempotencyKeyReused);
 }
 
 #[tokio::test]
@@ -689,6 +945,7 @@ async fn a_task_ending_deletes_its_sandboxes() {
                 class: CLASS.to_owned(),
                 owner_kind: sandboxes::OwnerKind::Task,
                 owner: (*owner).to_owned(),
+                image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
                 expires_at: Utc::now() + TimeDelta::hours(1),
                 labels: json!({}),
                 pod: daimyo_sandbox::pod_name(&format!("01J9Z8GYB2M3N4P5Q6R7S8T9V{index}")),
@@ -773,6 +1030,7 @@ async fn the_reaper_deletes_orphan_sandbox_pods_by_label() {
                 class: CLASS.to_owned(),
                 owner_kind: sandboxes::OwnerKind::Task,
                 owner: TASK.to_owned(),
+                image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
                 expires_at: Utc::now() + TimeDelta::hours(1),
                 labels: json!({}),
                 pod: daimyo_sandbox::pod_name(id),
@@ -876,6 +1134,7 @@ async fn insert_sandbox(store: &Store, id: &str, state: SandboxState) {
             class: CLASS.to_owned(),
             owner_kind: sandboxes::OwnerKind::Principal,
             owner: "user:shdrch".to_owned(),
+            image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
             expires_at: Utc::now() + TimeDelta::hours(1),
             labels: json!({}),
             pod: daimyo_sandbox::pod_name(id),

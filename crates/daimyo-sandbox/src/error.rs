@@ -39,6 +39,12 @@ pub enum SandboxError {
         /// The class name.
         class: String,
     },
+    /// The request named an image the sandbox class does not allow (§10.1).
+    #[error("image not allowed: {detail}")]
+    ImageNotAllowed {
+        /// Why the image is refused.
+        detail: String,
+    },
     /// The request failed validation (a bad path, an empty command, …).
     #[error("invalid input: {detail}")]
     Invalid {
@@ -92,6 +98,9 @@ impl SandboxError {
             SandboxError::KeyReused => Problem::new(ProblemKind::IdempotencyKeyReused).with_detail(
                 "this Idempotency-Key was already used for a different request; send a new key",
             ),
+            SandboxError::ImageNotAllowed { detail } => {
+                Problem::new(ProblemKind::ImageNotAllowed).with_detail(detail.clone())
+            }
             SandboxError::Invalid { detail } => {
                 Problem::new(ProblemKind::InvalidInput).with_detail(detail.clone())
             }

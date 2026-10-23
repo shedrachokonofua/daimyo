@@ -183,7 +183,8 @@ async fn seed(store: &Store) {
 
 fn class() -> SandboxClassSpec {
     SandboxClassSpec {
-        image: image(),
+        image: Some(image()),
+        image_repository: None,
         resources: Resources {
             cpu: "500m".to_owned(),
             memory: "512Mi".to_owned(),
@@ -257,6 +258,7 @@ async fn create(service: &SandboxService) -> SandboxView {
             &principal(),
             CreateSandbox {
                 class: "shell".to_owned(),
+                image: None,
                 ttl: Some(TimeDelta::minutes(10)),
                 labels: json!({"purpose": "kind-test"}),
                 idempotency_key: None,
@@ -441,6 +443,7 @@ async fn the_reaper_deletes_an_expired_sandbox() {
             class: "shell".to_owned(),
             owner_kind: OwnerKind::Principal,
             owner: "user:shdrch".to_owned(),
+            image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
             expires_at: Utc::now() - TimeDelta::minutes(5),
             labels: json!({}),
             pod: daimyo_sandbox::pod_name(SANDBOX),
@@ -468,7 +471,7 @@ async fn the_reaper_deletes_an_expired_sandbox() {
             &PodRequest {
                 org: &OrgName::new(ORG).unwrap(),
                 id: SANDBOX,
-                image: &spec.image,
+                image: spec.image.as_deref().unwrap(),
                 resources: &spec.resources,
                 ttl_seconds: 60,
                 owner_task: None,

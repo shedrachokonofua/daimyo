@@ -66,7 +66,8 @@ mod tests {
 
     fn class() -> SandboxClassSpec {
         SandboxClassSpec {
-            image: "registry.example/shell@sha256:abc".to_owned(),
+            image: Some("registry.example/shell@sha256:abc".to_owned()),
+            image_repository: None,
             resources: Resources {
                 cpu: "500m".to_owned(),
                 memory: "1Gi".to_owned(),

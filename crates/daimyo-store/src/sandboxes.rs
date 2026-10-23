@@ -122,6 +122,10 @@ pub struct SandboxRow {
     pub owner: String,
     /// Current state.
     pub state: SandboxState,
+    /// The image the sandbox's pod runs: the class's fixed image, or the
+    /// digest a create supplied for a repository class (§10.1). Absent only
+    /// on rows written before the image was recorded.
+    pub image: Option<String>,
     /// The pod name, recorded with the row before the pod is created; absent
     /// only on rows written before the name was recorded up front.
     pub pod: Option<String>,
@@ -148,6 +152,7 @@ macro_rules! sandbox_row {
             owner_kind: parse_enum("sandbox owner kind", &row.owner_kind)?,
             owner: row.owner,
             state: parse_enum("sandbox state", &row.state)?,
+            image: row.image,
             pod: row.pod,
             failure_message: row.failure_message,
             expires_at: row.expires_at,
@@ -171,6 +176,8 @@ pub struct NewSandbox {
     pub owner_kind: OwnerKind,
     /// The owning task id, or the owning principal's `sub`.
     pub owner: String,
+    /// The image the sandbox's pod runs (§10.1).
+    pub image: String,
     /// When the sandbox must be reaped.
     pub expires_at: DateTime<Utc>,
     /// Caller-supplied labels.
@@ -184,14 +191,15 @@ pub struct NewSandbox {
 pub async fn insert(conn: &mut PgConnection, sandbox: &NewSandbox) -> Result<()> {
     sqlx::query!(
         r#"
-        INSERT INTO sandboxes (id, org_id, class, owner_kind, owner, state, expires_at, labels, pod)
-        VALUES ($1, $2, $3, $4, $5, 'creating', $6, $7, $8)
+        INSERT INTO sandboxes (id, org_id, class, owner_kind, owner, state, image, expires_at, labels, pod)
+        VALUES ($1, $2, $3, $4, $5, 'creating', $6, $7, $8, $9)
         "#,
         sandbox.id,
         sandbox.org.as_str(),
         sandbox.class,
         sandbox.owner_kind.as_str(),
         sandbox.owner,
+        sandbox.image,
         sandbox.expires_at,
         sandbox.labels,
         sandbox.pod
@@ -205,7 +213,7 @@ pub async fn insert(conn: &mut PgConnection, sandbox: &NewSandbox) -> Result<()>
 pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<SandboxRow>> {
     let row = sqlx::query!(
         r#"
-        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,
+        SELECT id, org_id, class, owner_kind, owner, state, image, pod, failure_message,
                expires_at, labels, created_at, updated_at
         FROM sandboxes
         WHERE id = $1
@@ -266,7 +274,7 @@ pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Resu
 pub async fn list_owned_by_task(conn: &mut PgConnection, task: &str) -> Result<Vec<SandboxRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,
+        SELECT id, org_id, class, owner_kind, owner, state, image, pod, failure_message,
                expires_at, labels, created_at, updated_at
         FROM sandboxes
         WHERE owner_kind = 'task' AND owner = $1 AND state <> 'deleted'
@@ -285,7 +293,7 @@ pub async fn list_owned_by_task(conn: &mut PgConnection, task: &str) -> Result<V
 pub async fn list_expired(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SandboxRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,
+        SELECT id, org_id, class, owner_kind, owner, state, image, pod, failure_message,
                expires_at, labels, created_at, updated_at
         FROM sandboxes
         WHERE expires_at <= $1 AND state <> 'deleted'
@@ -307,7 +315,7 @@ pub async fn list_unreconciled(
 ) -> Result<Vec<SandboxRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,
+        SELECT id, org_id, class, owner_kind, owner, state, image, pod, failure_message,
                expires_at, labels, created_at, updated_at
         FROM sandboxes
         WHERE state = 'ready' OR (state = 'creating' AND created_at <= $1)
@@ -329,7 +337,7 @@ pub async fn list_creating_before(
 ) -> Result<Vec<SandboxRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,
+        SELECT id, org_id, class, owner_kind, owner, state, image, pod, failure_message,
                expires_at, labels, created_at, updated_at
         FROM sandboxes
         WHERE state = 'creating' AND created_at <= $1

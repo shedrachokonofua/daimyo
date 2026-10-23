@@ -26,7 +26,16 @@ spec:
                 pattern: ^[0-9]+(s|m|h|d)$
                 type: string
               image:
-                description: Container image, pinned to a digest (`name@sha256:<hex>`).
+                description: |-
+                  Container image, pinned to a digest (`name@sha256:<hex>`). Exactly one
+                  of `image` and `imageRepository` is set.
+                nullable: true
+                type: string
+              imageRepository:
+                description: |-
+                  Image repository (no tag or digest) whose digest each sandbox create
+                  supplies. Exactly one of `image` and `imageRepository` is set.
+                nullable: true
                 type: string
               maxTtl:
                 description: The longest TTL a caller may request.
@@ -64,10 +73,12 @@ spec:
                 type: object
             required:
             - defaultTtl
-            - image
             - maxTtl
             - resources
             type: object
+            x-kubernetes-validations:
+            - message: exactly one of image and imageRepository must be set
+              rule: '(has(self.image) ? 1 : 0) + (has(self.imageRepository) ? 1 : 0) == 1'
           status:
             description: The status subresource every Daimyo resource carries.
             nullable: true

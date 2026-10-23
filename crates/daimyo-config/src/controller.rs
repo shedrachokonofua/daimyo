@@ -2332,10 +2332,11 @@ async fn reconcile_live_agent(
 
 /// Mirrors one sandbox class into the store (S1).
 ///
-/// A class whose image is not pinned to a digest, or that exceeds the §17
-/// maxima (see [`compile::sandbox_class_not_ready`]), is stored but reported
-/// `Ready=False` (`ImageNotDigest`, `LimitExceeded`, `InvalidSpec`), so the
-/// sandbox service refuses to create pods from it.
+/// A class whose image source is unusable, or that exceeds the §17 maxima
+/// (see [`compile::sandbox_class_not_ready`]), is stored but reported
+/// `Ready=False` (`ImageNotDigest`, `ImageRepositoryInvalid`,
+/// `LimitExceeded`, `InvalidSpec`), so the sandbox service refuses to create
+/// pods from it.
 pub async fn apply_sandbox_class(
     store: &Store,
     client: kube::Client,
