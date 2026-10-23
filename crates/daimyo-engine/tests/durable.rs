@@ -1705,6 +1705,73 @@ async fn a_session_relaunch_failure_retries_the_persisted_resume_intent_once() {
     session_resume_completes(true).await;
 }
 
+/// A delivered turn whose pod goes while the adopting replica is reattaching
+/// to its agent task is not left `running` with no pod: the vanished pod
+/// stages the durable resume, and the supervisor relaunches for it instead of
+/// taking the session cold (§8.7, §11a.2). Before the fix the staged resume
+/// was stranded: the session went cold under it and the turn stayed `running`
+/// until its deadline, with no pod to redeliver it to.
+#[tokio::test]
+async fn a_running_turn_whose_pod_vanishes_on_reattach_resumes_instead_of_stranding() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let turn = rig
+        .send_turn(&service, &created.id, json!({"turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps.clone());
+    rig.wait_for_state(&turn, TaskState::Running).await;
+    rig.wait_delivery(&turn, 1).await;
+    // The replica stops mid-turn; the pod outlives it, so the next holder
+    // adopts the running turn and reattaches to its stream (§8.5).
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+    // The pod dies as a deleted pod does: its stream is gone, and `locate`
+    // answers once more — the adoption's own check — before reporting it
+    // gone. The reattach then fails against the closed port, and the confirm
+    // that follows finds no pod: the vanished-pod path, not a supervision
+    // error.
+    rig.backend.kill_terminating(created.id.as_str(), 1);
+
+    let (engine, shutdown) = start_session_engine(deps);
+    let finished = rig.terminal(&turn).await;
+    let row = rig.session_row(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+
+    assert_eq!(
+        finished.state,
+        TaskState::Succeeded,
+        "a running turn must not outlive its pod: {finished:?}"
+    );
+    assert_eq!(finished.resumes_used, 1, "the resume spent one attempt");
+    assert_eq!(
+        row.state,
+        SessionState::Hot,
+        "a staged resume keeps the session hot for its replacement pod"
+    );
+    assert!(
+        row.pod_handle.is_some(),
+        "the replacement pod is the session's: {row:?}"
+    );
+    let seen = rig.seen();
+    assert_eq!(seen.len(), 2, "the original delivery and its resume only");
+    assert_eq!(seen[1].task.id, turn, "the same turn is redelivered");
+    assert!(
+        seen[1].task.resume.is_some(),
+        "the redelivery carries the resume context"
+    );
+    assert_eq!(
+        rig.backend.specs(created.id.as_str()).len(),
+        2,
+        "one replacement pod"
+    );
+}
+
 #[tokio::test]
 async fn a_session_resume_budget_exhausted_ends_lost_and_cold_without_a_third_pod() {
     let rig = Rig::new(resume_durable(Some(1))).await;

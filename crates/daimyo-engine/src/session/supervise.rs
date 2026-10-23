@@ -659,8 +659,13 @@ impl Guard {
                             );
                             self.requeue_undelivered(std::slice::from_ref(&turn))
                                 .await?;
-                            self.note_pod_gone().await?;
-                            if self.go_cold_unless_queued(None).await? {
+                            // A turn the dead pod accepted either resumes on
+                            // the replacement pod (§8.7) or has just ended
+                            // `lost`. Only the latter leaves nothing to run:
+                            // going cold under a staged resume would strand it
+                            // `running` with no pod to redeliver it.
+                            let resuming = self.note_pod_gone().await?;
+                            if !resuming && self.go_cold_unless_queued(None).await? {
                                 return Ok(());
                             }
                             let Some(relaunched) = self.ensure_pod().await? else {
@@ -682,11 +687,18 @@ impl Guard {
                 None if self.pod_vanished().await? => {
                     // The pod is already gone: the same lost-pod path a turn
                     // takes (D-K2-4), not a snapshot of a pod that is not there.
-                    // A turn queued since the check keeps the session hot and
-                    // relaunches; otherwise the session goes cold and the next
-                    // message cold-resumes from the journal.
-                    self.note_pod_gone().await?;
-                    if self.go_cold_unless_queued(None).await? {
+                    // A staged durable resume needs a replacement pod (§8.7);
+                    // otherwise a turn queued since the check keeps the session
+                    // hot and relaunches, and with nothing queued the session
+                    // goes cold and the next message cold-resumes from the
+                    // journal.
+                    let resuming = self.note_pod_gone().await?;
+                    if resuming {
+                        let Some(relaunched) = self.ensure_pod().await? else {
+                            return Ok(());
+                        };
+                        url = relaunched;
+                    } else if self.go_cold_unless_queued(None).await? {
                         return Ok(());
                     }
                 }
@@ -2412,13 +2424,15 @@ impl Guard {
         }
     }
 
-    /// Records that the idle watch confirmed the pod gone, the same way a
-    /// turn's launch does: durable resume when a running turn is eligible,
-    /// otherwise end in-flight turns `lost` and clear the handle. The caller
-    /// then goes cold unless a turn is queued (§11a.2, D-K2-4).
-    async fn note_pod_gone(&mut self) -> Result<(), String> {
+    /// Records that the idle watch or a failed delivery confirmed the pod
+    /// gone, the same way a turn's launch does: durable resume when a running
+    /// turn is eligible, otherwise end in-flight turns `lost` and clear the
+    /// handle. `true` when a resume is staged: the caller must relaunch the
+    /// pod for it, and must not go cold. Otherwise the caller goes cold unless
+    /// a turn is queued (§11a.2, §8.7, D-K2-4).
+    async fn note_pod_gone(&mut self) -> Result<bool, String> {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
-            return Ok(());
+            return Ok(false);
         };
         let resuming = self.prepare_resume().await?;
         if !resuming {
@@ -2433,7 +2447,7 @@ impl Guard {
                 "cleaning up the gone idle session pod failed"
             );
         }
-        Ok(())
+        Ok(resuming)
     }
 
     /// Clears the durable cleanup intent only after pod finish and grant
