@@ -7,7 +7,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -143,6 +143,12 @@ pub(crate) fn append_entry<W: Write>(
     name: &Path,
 ) -> io::Result<bool> {
     let metadata = path.symlink_metadata()?;
+    // A Unix socket has no content and tar cannot hold it; whatever listened
+    // on it is gone after a restore anyway. Harnesses leave them in the home
+    // (omp's daemon `broker.sock`), and one used to fail every journal sync.
+    if metadata.file_type().is_socket() {
+        return Ok(false);
+    }
     if !metadata.is_file() {
         builder.append_path_with_name(path, name)?;
         return Ok(false);
@@ -695,5 +701,21 @@ mod consistency_tests {
         );
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_file(secret).unwrap();
+    }
+
+    #[test]
+    fn a_socket_in_the_workspace_is_left_out_and_the_rest_packs() {
+        let root = std::env::temp_dir().join(format!("dmy-sock-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(root.join("ws/run")).unwrap();
+        std::fs::write(root.join("ws/kept.txt"), b"kept").unwrap();
+        // As omp leaves in the harness home: `.omp/run/daemons/<id>/broker.sock`.
+        let _listener = std::os::unix::net::UnixListener::bind(root.join("ws/run/b.sock")).unwrap();
+        std::fs::create_dir(root.join("spool")).unwrap();
+        let packed = pack(&root.join("ws"), &root.join("spool")).unwrap();
+        unpack(&packed.path, &root.join("out")).unwrap();
+        assert_eq!(std::fs::read(root.join("out/kept.txt")).unwrap(), b"kept");
+        assert!(root.join("out/run").is_dir());
+        assert!(root.join("out/run/b.sock").symlink_metadata().is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
