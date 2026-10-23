@@ -29,6 +29,71 @@ same answer where skopeo is installed. Set the chart values to
 can move; a digest cannot. Not every SHA has every image tagged: deploy a SHA
 that CI tagged for all the images you need.
 
+### Deskplane terminal cleanup
+
+Deploy a Deskplane API version supporting authenticated `POST /api/sessions/release`
+and restricting `purpose: deskplane-release` JWTs to that endpoint before enabling
+task cleanup. Set Helm `config.deskplaneReleaseUrl` (top-level
+TOML `deskplaneReleaseUrl`) to the canonical API endpoint; the MCP service does
+not serve this endpoint. On aether derive it from the configured Deskplane host,
+currently `https://desktop.home.shdr.ch/api/sessions/release`, rather than the
+MCP grant URL. HTTP/MCP task-token grants with audience `deskplane` require this
+setting. Static shared-secret grants do not opt into task-owner cleanup.
+
+Apply migration `0043_deskplane_cleanup.sql` through the normal migration job.
+It stores identity claims and the target only, not bearer credentials, with
+engine-only permissions and org RLS. Existing running tasks minted before the
+migration have no cleanup identity row: Deskplane idle leases cover those tasks;
+newly minted grants use a dedicated 30-second cleanup worker that releases only
+after backend teardown and the cleared backend handle; terminal completion itself
+never claims cleanup or calls the release endpoint.
+Neither release errors nor provisional model-spend settlement block grant
+revocation or pod deletion. Terminal tasks retain identity rows until their
+backend handle is cleared; closed sessions require both pod handles cleared.
+Renewals upsert one identity per task/endpoint. Durable next-attempt claims
+avoid overlapping workers; 16 workers, 12-second task limits and a 20-second tick
+budget bound outage impact. The due scan, claim, completion and defer statements use a separate lazy
+four-connection engine-role cleanup pool, so release work never consumes
+lease/engine-pool capacity; disabled cleanup opens no connection. The release
+token has a two-minute expiry and a release-only purpose. HTTPS is required
+except for loopback test endpoints. With healthy bounded database latency, one
+healthy worker and a backlog served in the next eligible pass, the first success
+completes within 62 seconds after backend handles clear (one in-progress tick
+budget, one interval and one attempt); one recoverable failure plus its retry
+completes within 114 seconds. The guarantee is at most 120 seconds after backend
+handles clear (teardown is done), not an unconditional terminal-to-release bound.
+Hung teardown falls back to Deskplane idle leases, bounded at 15 minutes.
+Outages or oversized backlogs also fall back to idle leases.
+
+Closed-session pod release now retains a durable retiring handle during workspace
+save and backend finish, including failures; existing retiring-pod recovery retries
+it after a crash. Cleanup becomes eligible only after the finished handle clears.
+Generation-checked deletes cannot erase an identity from a newer concurrent mint.
+Retiring-pod recovery excludes recently updated closed sessions for the configured
+snapshot timeout plus the existing 60-second orphan-reaper margin. This protects
+API-close snapshots even after a hot supervisor's lease expires; successful close
+still clears its handle immediately, without waiting for this crash-only grace.
+
+Failed releases back off from 30 seconds to five minutes. Non-retryable 4xx
+responses (except 408/429) park after three attempts; transient failures park
+after 24. Parked rows remain durable, with `next_attempt_at = 'infinity'`, and
+an error is logged; Deskplane idle leases remain the safety backstop. After
+repairing endpoint/auth configuration, an operator may re-arm affected rows with
+`UPDATE deskplane_cleanup SET attempts = 0, next_attempt_at = now() WHERE task_id = '<task-id>'`.
+Retries use the currently configured validated release URL, so correcting the
+canonical endpoint also fixes previously minted retry identities.
+
+Run the normal GitLab pipeline (`build:daimyo-server` plus the chart build),
+then update the deployed server image digest and chart revision together with
+the release URL. This change needs no sidecar or harness rebuild. Pin the
+Deskplane API build carrying the endpoint too. The broker regression suite
+requires the migrated dev PostgreSQL stack (`DAIMYO_TEST_DATABASE_URL`); run
+`cargo test -p daimyo-broker`, `cargo test -p daimyo-identity`,
+`cargo test -p daimyo-engine`, and the server configuration/chart tests before
+rollout. Cleanup aims for less than two minutes under healthy dependencies;
+retry rows survive process/pod failure, while Deskplane idle expiry handles
+prolonged dependency outages.
+
 ## Agent pod priority
 
 Task, session and script-runner pods take `priorityClassName` from

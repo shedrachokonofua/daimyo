@@ -2,6 +2,7 @@
 //!
 //! These need the dev stack, like the task engine tests: each one copies a
 //! migrated database and drives a [`FakeBackend`].
+mod support;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -115,6 +116,7 @@ impl AuthzSource for Baseline {
 }
 
 struct Harness {
+    cleanup: support::CleanupFixture,
     // Owns the test database: dropped (and the database with it) when the
     // test ends.
     _db: daimyo_store::TestDatabase,
@@ -198,6 +200,11 @@ impl Harness {
         seed(&mut conn, &org, &project, idle, lifetime, extra, mounts).await;
         conn.close().await.expect("close");
 
+        let cleanup = support::CleanupFixture::new(
+            support::cleanup_enabled(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org.clone()]));
         let issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse("https://daimyo.test").unwrap(),
@@ -207,13 +214,14 @@ impl Harness {
         let broker = Arc::new(Broker::new(
             keys.clone(),
             issuer,
-            BrokerConfig::new(
+            cleanup.configure(BrokerConfig::new(
                 Url::parse("http://litellm.test").unwrap(),
                 Url::parse("http://daimyo.test").unwrap(),
                 Url::parse("http://git.test").unwrap(),
-            ),
+            )),
             Arc::new(StaticSecrets::new()),
         ));
+        cleanup.start_worker(broker.clone(), store.share());
         let deps = Arc::new(EngineDeps {
             store: store.share(),
             live: None,
@@ -234,6 +242,7 @@ impl Harness {
             workflow: None,
         });
         Self {
+            cleanup,
             _db: db,
             owner_url,
             deps,
@@ -3216,11 +3225,11 @@ async fn a_turn_past_its_model_budget_fails() {
     let broker = Arc::new(Broker::new(
         Arc::new(Spendthrift),
         issuer,
-        BrokerConfig::new(
+        harness.cleanup.configure(BrokerConfig::new(
             Url::parse("http://litellm.test").unwrap(),
             Url::parse("http://daimyo.test").unwrap(),
             Url::parse("http://git.test").unwrap(),
-        ),
+        )),
         Arc::new(StaticSecrets::new()),
     ));
     let mut cfg = harness.deps.cfg.clone();
@@ -5204,8 +5213,6 @@ async fn a_close_returns_at_once_and_a_hung_snapshot_still_tears_the_pod_down() 
         numbered(turn, 1) && turn.state.is_terminal()
     })
     .await;
-    shutdown.cancel();
-    engine.await.expect("stops");
     let handle = Handle(harness.row(&created.id).await.pod_handle.expect("a pod"));
 
     let closed = tokio::time::timeout(
@@ -5220,6 +5227,35 @@ async fn a_close_returns_at_once_and_a_hung_snapshot_still_tears_the_pod_down() 
         backend.inner.locate(&handle).await.unwrap().is_some(),
         "the pod goes after the snapshot gives up, not before"
     );
+    // Keep the hot supervisor running while API close owns the slow save.
+    // An expired supervisor lease must not allow retiring-pod adoption yet.
+    until_row(&harness, &created.id, |row| row.pod_handle.is_none()).await;
+    let mut conn = harness.deps.store.engine_conn().await.unwrap();
+    sqlx::query("UPDATE sessions SET lease_owner = NULL, lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(created.id.as_str()).execute(&mut *conn).await.unwrap();
+    let retired = daimyo_store::sessions::retiring_pod(&mut conn, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        retired,
+        Some(handle.0.clone()),
+        "close retains crash recovery intent during save"
+    );
+    let claimed = daimyo_store::sessions::claim_retiring(
+        &mut conn,
+        "racing-replica",
+        chrono::Utc::now() + chrono::Duration::seconds(30),
+        10,
+        &[],
+        chrono::Utc::now() - chrono::Duration::seconds(62),
+    )
+    .await
+    .unwrap();
+    assert!(
+        claimed.is_empty(),
+        "a live close snapshot must not be stolen by recovery"
+    );
+    assert!(backend.inner.locate(&handle).await.unwrap().is_some());
     until_pod_gone(backend.as_ref(), &handle).await;
     eventually("the grants are revoked", || {
         harness.keys.deleted() == ["key-1"]
@@ -5233,6 +5269,8 @@ async fn a_close_returns_at_once_and_a_hung_snapshot_still_tears_the_pod_down() 
         deps.metrics.render()
     );
     assert!(harness.row(&created.id).await.workspace_ref.is_none());
+    shutdown.cancel();
+    engine.await.expect("stops");
 }
 
 /// The E3 cold-start regression: the snapshot exited 0 and the object was
@@ -6231,6 +6269,7 @@ fn storage_broker(harness: &Harness) -> Arc<Broker> {
             api_upstream: Url::parse("http://daimyo.test").unwrap(),
             git_upstream: Url::parse("http://git.test").unwrap(),
             tool_approval_timeout_secs: 0,
+            deskplane_release_url: harness.cleanup.release_url(),
             storage: Some(daimyo_broker::S3Upstream {
                 endpoint: storage.endpoint.parse().unwrap(),
                 access_key_id: storage.access_key_id,
@@ -6857,11 +6896,11 @@ async fn gateway_deps(harness: &Harness, gateway: Arc<Gateway>) -> Arc<EngineDep
     let broker = Arc::new(Broker::new(
         gateway,
         issuer,
-        BrokerConfig::new(
+        harness.cleanup.configure(BrokerConfig::new(
             Url::parse("http://litellm.test").unwrap(),
             Url::parse("http://daimyo.test").unwrap(),
             Url::parse("http://git.test").unwrap(),
-        ),
+        )),
         Arc::new(StaticSecrets::new()),
     ));
     let mut cfg = harness.deps.cfg.clone();

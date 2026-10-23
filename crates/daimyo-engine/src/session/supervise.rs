@@ -284,12 +284,19 @@ impl SessionEngine {
             return Vec::new();
         };
         let expires = Utc::now() + chrono_duration(self.deps.cfg.lease_ttl);
+        let close_grace = chrono_duration(self.deps.cfg.snapshot_timeout)
+            .checked_add(&crate::completion::SESSION_REAP_MARGIN)
+            .unwrap_or(chrono::Duration::MAX);
+        let closed_before = Utc::now()
+            .checked_sub_signed(close_grace)
+            .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC);
         let Ok(retiring) = sessions::claim_retiring(
             &mut tx,
             &self.deps.cfg.replica_id,
             expires,
             CLAIM_BATCH,
             excluded,
+            closed_before,
         )
         .await
         else {
@@ -3568,7 +3575,16 @@ async fn release_pod(deps: &EngineDeps, session: &SessionId) {
     {
         warn!(%session, error = %err, "saving the workspace on close failed");
     }
-    tear_down_pod(deps, session, Some(handle.0)).await;
+    if tear_down_pod(deps, session, Some(handle.0.clone())).await {
+        let cleared = async {
+            let mut conn = deps.store.engine_conn().await?;
+            sessions::clear_finished_closed_pod(&mut conn, session, &handle.0).await
+        }
+        .await;
+        if let Err(error) = cleared {
+            warn!(%session, %error, "clearing finished closed pod failed; retiring cleanup retries");
+        }
+    }
 }
 
 /// Syncs a session pod's memory mounts before its workspace is packed

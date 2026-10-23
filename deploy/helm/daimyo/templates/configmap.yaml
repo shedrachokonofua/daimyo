@@ -23,6 +23,9 @@ data:
     publicBaseUrl = {{ .Values.config.publicBaseUrl | quote }}
     listen = {{ .Values.config.listen | quote }}
     apiUpstream = {{ .Values.config.apiUpstream | quote }}
+    {{- with .Values.config.deskplaneReleaseUrl }}
+    deskplaneReleaseUrl = {{ . | quote }}
+    {{- end }}
     {{- with .Values.config.mcpAllowedHosts }}
     mcpAllowedHosts = {{ . | toJson }}
     {{- end }}

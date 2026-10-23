@@ -11,6 +11,7 @@
 //! system RNG instead: an `Agent.spec.endpoints.canary {revision, weight}`
 //! pair is upserted, and every task `Admission::create_task` returns pins the
 //! revision the weight dictates — the task view reports which revision ran.
+mod support;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,6 +62,7 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
 
 /// One test's database, admission wiring and seed data.
 struct Harness {
+    _cleanup: support::CleanupFixture,
     // Owns the test database: dropped (and the database with it) when the
     // test ends.
     _db: daimyo_store::TestDatabase,
@@ -131,6 +133,11 @@ impl Harness {
         seed_revisions(&mut conn, &org).await;
         conn.close().await.expect("close");
 
+        let cleanup = support::CleanupFixture::new(
+            support::cleanup_enabled(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org.clone()]));
         let issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse("https://daimyo.test").expect("url"),
@@ -139,13 +146,14 @@ impl Harness {
         let broker = Arc::new(Broker::new(
             Arc::new(StaticKeys),
             issuer,
-            BrokerConfig::new(
+            cleanup.configure(BrokerConfig::new(
                 Url::parse("http://litellm.test").expect("url"),
                 Url::parse("http://daimyo.test").expect("url"),
                 Url::parse("http://git.test").expect("url"),
-            ),
+            )),
             Arc::new(StaticSecrets::new()),
         ));
+        cleanup.start_worker(broker.clone(), store.share());
         let authorizer = Arc::new(daimyo_authz::Authorizer::new(&[]).expect("baseline loads"));
         let deps = Arc::new(EngineDeps {
             store: store.share(),
@@ -165,6 +173,7 @@ impl Harness {
             workflow: None,
         });
         Self {
+            _cleanup: cleanup,
             _db: db,
             owner_url,
             admission: Admission::new(deps),

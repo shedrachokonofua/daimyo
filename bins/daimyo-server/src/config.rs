@@ -42,6 +42,9 @@ pub struct Config {
     pub otel: OtelSection,
     /// The Daimyo API URL the sidecar's API grant points at (§9.1).
     pub api_upstream: Url,
+    /// Canonical Deskplane release endpoint, separate from the MCP origin.
+    #[serde(default)]
+    pub deskplane_release_url: Option<Url>,
     /// Extra `Host` values `/mcp` accepts (§14.3), e.g. another ingress
     /// name. The public base URL host, loopback and the `apiUpstream`
     /// Service names are always accepted.

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.task_id FROM deskplane_cleanup c WHERE c.task_id IN ( SELECT c.task_id FROM deskplane_cleanup c LEFT JOIN tasks t ON t.id = c.task_id LEFT JOIN sessions s ON s.id = c.task_id WHERE c.next_attempt_at <= now() AND ((t.state = ANY($1::text[]) AND t.backend_handle IS NULL) OR (s.state = 'closed' AND s.pod_handle IS NULL AND s.retiring_pod_handle IS NULL) OR (t.id IS NULL AND s.id IS NULL))) GROUP BY c.task_id ORDER BY min(c.next_attempt_at), c.task_id LIMIT 128",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deskplane_cleanup",
+            "name": "task_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d004f9bf464fa0384b74865ae1ac64b652aca1bc2eb0d2d2e1333acc6193b69a"
+}

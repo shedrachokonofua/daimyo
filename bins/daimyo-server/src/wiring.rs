@@ -35,7 +35,7 @@ fn broker_config(config: &Config) -> Result<BrokerConfig, Error> {
     let storage = &config.storage;
     let endpoint = Url::parse(&storage.endpoint)
         .map_err(|err| Error::Usage(format!("storage.endpoint is not a URL: {err}")))?;
-    let broker = BrokerConfig::new(
+    let mut broker = BrokerConfig::new(
         config.litellm.upstream.clone(),
         config.api_upstream.clone(),
         config.git.default_base_url.clone(),
@@ -43,6 +43,7 @@ fn broker_config(config: &Config) -> Result<BrokerConfig, Error> {
     // Written into every grants file that carries a policy block, so the
     // sidecar and the API agree on when an `ask` approval denies (§9.4).
     .with_tool_approval_timeout(config.tool_policies.approval_timeout_secs);
+    broker.deskplane_release_url = config.deskplane_release_url.clone();
     Ok(broker.with_storage(S3Upstream {
         endpoint,
         access_key_id: storage.access_key_id.clone(),
@@ -377,6 +378,24 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 shutdown,
             )
         });
+
+        let cleanup_broker = deps.broker.clone();
+        let cleanup_store = store.share();
+        spawn_supervised(
+            &mut tasks,
+            "Deskplane cleanup",
+            &shutdown,
+            move |shutdown| {
+                let broker = cleanup_broker.clone();
+                let store = cleanup_store.share();
+                async move {
+                    broker
+                        .cleanup_sweeper(store, shutdown)
+                        .await
+                        .map_err(Error::Broker)
+                }
+            },
+        );
 
         // The tool-approval sweep (§9.4) under `LockKey::ToolApprovals`:
         // expires approvals nobody resolved past their timeout and cancels

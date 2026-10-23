@@ -345,24 +345,33 @@ pub async fn set_pod_handle(
     Ok(())
 }
 
-/// Takes the session's pod for its release: clears `pod_handle` and returns
-/// what it held, in one statement (§11a.2).
-///
-/// The row lock serializes racing takers and the second one re-reads the
-/// cleared row, so of every replica releasing one session exactly one gets
-/// the handle; the others get `None` and leave the pod alone.
+/// Takes the live pod for release, retaining it as a durable retiring handle.
+/// Exactly one caller gets the handle. Crash recovery retries retiring pods;
+/// a cleared public handle alone is not proof that the pod has finished.
 pub async fn take_pod_handle(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Value>> {
     let taken = sqlx::query_scalar!(
-        "UPDATE sessions AS s SET pod_handle = NULL, updated_at = now() \
+        "UPDATE sessions AS s SET pod_handle = NULL, retiring_pod_handle = held.pod_handle, updated_at = now() \
          FROM (SELECT id, pod_handle FROM sessions \
-               WHERE id = $1 AND pod_handle IS NOT NULL FOR UPDATE) AS held \
-         WHERE s.id = held.id \
-         RETURNING held.pod_handle AS \"pod_handle?\"",
-        id.as_str()
+               WHERE id = $1 AND pod_handle IS NOT NULL AND retiring_pod_handle IS NULL FOR UPDATE) AS held \
+         WHERE s.id = held.id RETURNING held.pod_handle AS \"pod_handle?\"",
+        id.as_str(),
     )
     .fetch_optional(conn)
     .await?;
     Ok(taken.flatten())
+}
+
+/// Clears a taken closed pod only after backend finish, without erasing a newer handle.
+pub async fn clear_finished_closed_pod(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    handle: &Value,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET retiring_pod_handle = NULL, updated_at = now() WHERE id = $1 AND state = 'closed' AND retiring_pod_handle = $2",
+        id.as_str(), handle,
+    ).execute(conn).await?;
+    Ok(())
 }
 
 /// Detaches the live pod while retaining its handle for crash-safe cleanup.
@@ -406,25 +415,30 @@ pub async fn clear_retiring_pod(
 /// Claims expired cleanup intents in any state, including cold sessions
 /// which ordinary hot supervision would never pick up.
 /// Sessions in `excluded` remain untouched even when their leases expired.
+/// Closed-session snapshots are protected until `closed_before`, independently
+/// of the hot supervisor's lease (API close may own no lease).
 pub async fn claim_retiring(
     conn: &mut PgConnection,
     owner: &str,
     expires_at: DateTime<Utc>,
     limit: i64,
     excluded: &[&str],
+    closed_before: DateTime<Utc>,
 ) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar(
+    Ok(sqlx::query_scalar!(
         "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() \
          WHERE id IN (SELECT id FROM sessions \
              WHERE retiring_pod_handle IS NOT NULL \
                AND (lease_expires_at IS NULL OR lease_expires_at < now()) \
                AND NOT (id = ANY($4::text[])) \
+               AND (state <> 'closed' OR updated_at <= $5) \
              ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3) RETURNING id",
+        owner,
+        expires_at,
+        limit,
+        excluded as _,
+        closed_before,
     )
-    .bind(owner)
-    .bind(expires_at)
-    .bind(limit)
-    .bind(excluded)
     .fetch_all(conn)
     .await?)
 }

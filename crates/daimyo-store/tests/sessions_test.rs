@@ -166,7 +166,7 @@ async fn session_crud_round_trips() {
         row.pod_handle,
         Some(json!({"pod": "seven30-tasks/session-01j"}))
     );
-    // Exactly one taker gets the handle; the row is cleared by the take.
+    // Exactly one taker gets the live handle, retained durably for retiring cleanup.
     let taken = sessions::take_pod_handle(&mut conn, &session.parse().unwrap())
         .await
         .expect("take");
@@ -180,6 +180,12 @@ async fn session_crud_round_trips() {
         .expect("get")
         .expect("row");
     assert!(row.pod_handle.is_none());
+    assert_eq!(
+        sessions::retiring_pod(&mut conn, &session.parse().unwrap())
+            .await
+            .unwrap(),
+        taken
+    );
 
     // Checkpoint events and saved workspaces.
     sessions::set_checkpoint(
@@ -705,4 +711,61 @@ async fn the_turn_backfill_numbers_existing_rows_in_queue_order() {
             .execute(&mut conn)
             .await;
     assert!(duplicate.is_err(), "one number per session");
+}
+
+#[tokio::test]
+async fn closed_retiring_pod_claim_waits_for_snapshot_protection() {
+    let (_url, mut conn) = fresh_conn().await;
+    let id = "01JA0EXK2CHVARG90P8QW3S7D5";
+    let session = id.parse().unwrap();
+    let mut row = new_session(id, "seven30");
+    row.state = SessionState::Closed;
+    sessions::insert(&mut conn, &row).await.unwrap();
+    let handle = json!({"pod": "slow-close"});
+    sessions::set_pod_handle(&mut conn, &session, Some(&handle))
+        .await
+        .unwrap();
+    sessions::take_pod_handle(&mut conn, &session)
+        .await
+        .unwrap();
+    let cutoff = Utc::now() - ChronoDuration::seconds(180);
+    let claimed = sessions::claim_retiring(
+        &mut conn,
+        "recovery",
+        Utc::now() + ChronoDuration::seconds(30),
+        10,
+        &[],
+        cutoff,
+    )
+    .await
+    .unwrap();
+    assert!(
+        claimed.is_empty(),
+        "API close's snapshot is protected even without a lease"
+    );
+    sqlx::query("UPDATE sessions SET updated_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(cutoff - ChronoDuration::seconds(1))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let claimed = sessions::claim_retiring(
+        &mut conn,
+        "recovery",
+        Utc::now() + ChronoDuration::seconds(30),
+        10,
+        &[],
+        cutoff,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        claimed,
+        vec![id.to_owned()],
+        "a crashed close becomes recoverable after its grace"
+    );
+    assert_eq!(
+        sessions::retiring_pod(&mut conn, &session).await.unwrap(),
+        Some(handle)
+    );
 }

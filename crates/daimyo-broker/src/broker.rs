@@ -82,6 +82,11 @@ pub struct BrokerConfig {
     /// Seconds an `ask` tool approval stays open before it denies (§9.4),
     /// written into every grants file that carries a policy block.
     pub tool_approval_timeout_secs: u32,
+    /// Canonical authenticated Deskplane release endpoint; required for its
+    /// task grants. Set it before [`Broker::new`], which builds the reusable
+    /// HTTP client once. `None` disables cleanup without creating that client
+    /// or accessing the store.
+    pub deskplane_release_url: Option<Url>,
 }
 
 impl BrokerConfig {
@@ -94,6 +99,7 @@ impl BrokerConfig {
             git_upstream,
             storage: None,
             tool_approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
+            deskplane_release_url: None,
         }
     }
 
@@ -116,9 +122,10 @@ impl BrokerConfig {
 pub struct Broker {
     models: Arc<dyn ModelKeys>,
     secrets: Arc<dyn SecretStore>,
-    issuer: Arc<TaskTokenIssuer>,
-    cfg: BrokerConfig,
+    pub(crate) issuer: Arc<TaskTokenIssuer>,
+    pub(crate) cfg: BrokerConfig,
     embedder: Option<Arc<dyn Embedder>>,
+    pub(crate) release_client: Option<reqwest::Client>,
 }
 
 impl Broker {
@@ -130,12 +137,20 @@ impl Broker {
         cfg: BrokerConfig,
         secrets: Arc<dyn SecretStore>,
     ) -> Self {
+        let release_client = cfg.deskplane_release_url.as_ref().map(|_| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .expect("Deskplane release HTTP client")
+        });
         Self {
             models,
             secrets,
             issuer,
             cfg,
             embedder: None,
+            release_client,
         }
     }
 
@@ -347,6 +362,15 @@ impl Broker {
                         .grant_credential(task, http.auth.as_ref(), operation, act.clone())
                         .await?;
                     recorder.record(conn, &spec.name, KIND_HTTP, None).await?;
+                    self.record_deskplane_cleanup(
+                        conn,
+                        recorder,
+                        task,
+                        operation,
+                        act.clone(),
+                        http.auth.as_ref(),
+                    )
+                    .await?;
                     issued.push(IssuedGrant::Http {
                         name: spec.name.clone(),
                         upstream: http.base_url.clone(),
@@ -359,6 +383,15 @@ impl Broker {
                         .grant_credential(task, mcp.auth.as_ref(), operation, act.clone())
                         .await?;
                     recorder.record(conn, &spec.name, KIND_MCP, None).await?;
+                    self.record_deskplane_cleanup(
+                        conn,
+                        recorder,
+                        task,
+                        operation,
+                        act.clone(),
+                        mcp.auth.as_ref(),
+                    )
+                    .await?;
                     issued.push(IssuedGrant::Mcp {
                         name: spec.name.clone(),
                         upstream: mcp.url.clone(),
@@ -504,6 +537,51 @@ impl Broker {
             }
             grants::mark_revoked(conn, &row.id).await?;
         }
+        Ok(())
+    }
+
+    // Keep identity, not the signed bearer, outside the grant/archive records.
+    async fn record_deskplane_cleanup(
+        &self,
+        conn: &mut PgConnection,
+        recorder: &Recorder,
+        task: &TaskContext,
+        operation: &OperationName,
+        act: Option<Actor>,
+        auth: Option<&GrantAuth>,
+    ) -> Result<()> {
+        if !matches!(auth, Some(GrantAuth::TaskToken { audience }) if audience == "deskplane") {
+            return Ok(());
+        }
+        let target = self.cfg.deskplane_release_url.as_ref().ok_or_else(|| {
+            BrokerError::Grant("deskplaneReleaseUrl is required for Deskplane task grants".into())
+        })?;
+        if !crate::cleanup::valid_release_target(target) {
+            return Err(BrokerError::Grant("invalid deskplaneReleaseUrl".into()));
+        }
+        let claims = TaskClaims {
+            org: task.org.clone(),
+            project: task.project.clone(),
+            agent: task.agent.clone(),
+            task: task.id.clone(),
+            revision: task.revision.clone(),
+            operation: operation.clone(),
+            trigger: task.trigger.clone(),
+            aud: "deskplane".into(),
+            exp: recorder.expires_at,
+            act,
+        };
+        let claims = serde_json::to_value(claims).map_err(|_| {
+            BrokerError::Grant("could not encode Deskplane cleanup identity".into())
+        })?;
+        daimyo_store::deskplane_cleanup::upsert(
+            conn,
+            task.org.as_str(),
+            &task.id,
+            target.as_str(),
+            &claims,
+        )
+        .await?;
         Ok(())
     }
 

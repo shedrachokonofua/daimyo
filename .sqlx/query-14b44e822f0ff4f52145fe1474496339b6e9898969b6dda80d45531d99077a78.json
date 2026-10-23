@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions SET retiring_pod_handle = NULL, updated_at = now() WHERE id = $1 AND state = 'closed' AND retiring_pod_handle = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "14b44e822f0ff4f52145fe1474496339b6e9898969b6dda80d45531d99077a78"
+}

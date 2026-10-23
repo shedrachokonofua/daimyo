@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM deskplane_cleanup WHERE task_id = $1 AND release_url = $2 AND generation = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "25ffb1e7fc34df81af597879f3570321d9c71be7c0cf5987204a9f5f1f9b286f"
+}

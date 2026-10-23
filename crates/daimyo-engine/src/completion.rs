@@ -299,7 +299,7 @@ pub async fn cleanup_task_sandboxes(deps: &Arc<EngineDeps>, task: &TaskId) {
 /// How long past a session's close its objects are left to the close path, on
 /// top of [`EngineConfig::snapshot_timeout`](crate::EngineConfig::snapshot_timeout):
 /// the close snapshots the workspace before deleting the pod itself.
-const SESSION_REAP_MARGIN: chrono::Duration = chrono::Duration::seconds(60);
+pub(crate) const SESSION_REAP_MARGIN: chrono::Duration = chrono::Duration::seconds(60);
 
 /// Deletes the labelled task objects no finish will reach; returns how many
 /// (§8.4, §9.3).
@@ -1195,6 +1195,10 @@ fn terminal_context(row: &TaskRow, compiled: Option<&CompiledRevision>) -> Optio
 /// Clearing the handle is what stops the sweeper retrying the finish: a
 /// terminal task with no handle is settled, and a finish that failed keeps its
 /// handle for the next sweep.
+///
+/// Deskplane releases are not attempted here: clearing the handle makes the
+/// identity eligible, and the independent cleanup worker owns all release
+/// retries after teardown.
 async fn finish_backend(deps: &Arc<EngineDeps>, row: &TaskRow) {
     let Some(handle_value) = row.backend_handle.clone() else {
         return;

@@ -7,6 +7,7 @@
 #![warn(missing_docs)]
 
 mod broker;
+mod cleanup;
 mod error;
 mod model;
 mod secrets;

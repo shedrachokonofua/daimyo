@@ -5,6 +5,7 @@
 //! tests: each copies a migrated database, journals under a unique session
 //! prefix in the dev bucket, and drives a [`FakeBackend`] plus a live-pod
 //! reader double (the launcher/exec test double for this seam).
+mod support;
 
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -147,6 +148,7 @@ impl LiveWorkspace for LiveDouble {
 }
 
 struct Harness {
+    _cleanup: support::CleanupFixture,
     // Owns the test database: dropped (and the database with it) when the
     // test ends.
     _db: daimyo_store::TestDatabase,
@@ -224,6 +226,11 @@ impl Harness {
             .expect("org");
         seed(&mut conn, &org, &project).await;
         conn.close().await.expect("close");
+        let cleanup = support::CleanupFixture::new(
+            support::cleanup_enabled(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org.clone()]));
         let issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse("https://daimyo.test").unwrap(),
@@ -235,13 +242,14 @@ impl Harness {
                 daimyo_broker::SecretString::new("sk-dev"),
             )),
             issuer,
-            BrokerConfig::new(
+            cleanup.configure(BrokerConfig::new(
                 Url::parse("http://litellm.test").unwrap(),
                 Url::parse("http://daimyo.test").unwrap(),
                 Url::parse("http://git.test").unwrap(),
-            ),
+            )),
             Arc::new(StaticSecrets::new()),
         ));
+        cleanup.start_worker(broker.clone(), store.share());
         let live = Arc::new(LiveDouble::default());
         let deps = Arc::new(EngineDeps {
             store: store.share(),
@@ -262,6 +270,7 @@ impl Harness {
             workflow: None,
         });
         Self {
+            _cleanup: cleanup,
             _db: db,
             owner_url,
             deps,

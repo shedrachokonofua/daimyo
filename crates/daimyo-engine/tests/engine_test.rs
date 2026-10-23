@@ -6,8 +6,9 @@
 
 mod agent;
 mod outcomes;
+mod support;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -49,6 +50,9 @@ const AGENT: &str = "marrow";
 const STRICT_AGENT: &str = "marrow-strict";
 /// An agent whose second grant reads a secret that does not exist.
 const MINT_FAILS_AGENT: &str = "marrow-mint-fails";
+
+/// The agent used by the always-enabled Deskplane adoption regression.
+const DESKPLANE_AGENT: &str = "marrow-deskplane";
 
 /// The lease TTL the timing-sensitive tests (adoption, deadline-expiry) task
 /// with. One named constant keeps the waits derived below honest: every wait
@@ -136,6 +140,9 @@ struct RecordingBackend {
     calls: Mutex<Vec<String>>,
     replacements: parking_lot::Mutex<Vec<daimyo_types::grants::GrantsFile>>,
     gone: std::sync::atomic::AtomicBool,
+    /// Set once `finish` succeeds, so cleanup fixtures can prove the release
+    /// worker ran only after backend teardown.
+    finished: Arc<AtomicBool>,
 }
 
 impl RecordingBackend {
@@ -145,6 +152,7 @@ impl RecordingBackend {
             calls: Mutex::new(Vec::new()),
             replacements: parking_lot::Mutex::new(Vec::new()),
             gone: std::sync::atomic::AtomicBool::new(false),
+            finished: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -162,6 +170,12 @@ impl RecordingBackend {
     /// Makes every instance look gone, as if the pod had been deleted.
     fn vanish(&self) {
         self.gone.store(true, Ordering::SeqCst);
+    }
+
+    /// A flag set after `finish` succeeds; the fake release endpoint shares it
+    /// to reject a release that arrives before the backend is gone.
+    fn finished_flag(&self) -> Arc<AtomicBool> {
+        self.finished.clone()
     }
 }
 
@@ -189,7 +203,9 @@ impl Backend for RecordingBackend {
 
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
         self.calls.lock().expect("lock").push("finish".to_owned());
-        self.inner.finish(handle).await
+        self.inner.finish(handle).await?;
+        self.finished.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn exec_in_sidecar(
@@ -344,6 +360,7 @@ impl AuthzSource for BaselineAuthz {
 
 /// One test's database, engine wiring and seed data.
 struct Harness {
+    cleanup: support::CleanupFixture,
     // Owns the test database: dropped (and the database with it) when the
     // test ends, so acceptance loops never leak hundreds of databases.
     _db: daimyo_store::TestDatabase,
@@ -357,6 +374,10 @@ struct Harness {
 impl Harness {
     /// Copies a migrated database and seeds the org, its agents and their endpoints.
     async fn new(concurrent_tasks: Option<u32>) -> Self {
+        Self::with_cleanup(concurrent_tasks, support::cleanup_enabled()).await
+    }
+
+    async fn with_cleanup(concurrent_tasks: Option<u32>, enabled: bool) -> Self {
         // The engine logs why a supervision step failed; without a subscriber
         // those warnings vanish and a timeout is the only symptom.
         let _ = tracing_subscriber::fmt()
@@ -421,10 +442,13 @@ impl Harness {
         }
         tx.commit().await.expect("seed");
 
+        let backend = RecordingBackend::new();
+        let cleanup = support::CleanupFixture::new(enabled, backend.finished_flag()).await;
         Self {
+            cleanup,
             _db: db,
             store,
-            backend: RecordingBackend::new(),
+            backend,
             keys: RecordingKeys::new(),
             org,
             project,
@@ -448,6 +472,21 @@ impl Harness {
         backend: Arc<dyn Backend>,
         archive: Option<Arc<daimyo_archive::TaskArchive>>,
     ) -> Arc<daimyo_engine::EngineDeps> {
+        self.deps_with_release_url(lease_ttl, backend, archive, self.cleanup.release_url())
+    }
+
+    /// [`Harness::deps_with_options`] with an optional release endpoint.
+    ///
+    /// `None` keeps the disabled suite's semantics: the broker builds no
+    /// release client, never touches `deskplane_cleanup`, and the independent
+    /// sweeper exits without taking its lock.
+    fn deps_with_release_url(
+        &self,
+        lease_ttl: Duration,
+        backend: Arc<dyn Backend>,
+        archive: Option<Arc<daimyo_archive::TaskArchive>>,
+        release_url: Option<Url>,
+    ) -> Arc<daimyo_engine::EngineDeps> {
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([
             self.org.clone(),
             OrgName::new("beta").unwrap(),
@@ -456,17 +495,21 @@ impl Harness {
             Url::parse("https://daimyo.test").expect("url"),
             signer,
         ));
+        let mut config = BrokerConfig::new(
+            Url::parse("http://litellm.test").expect("url"),
+            Url::parse("http://daimyo.test").expect("url"),
+            Url::parse("http://git.test").expect("url"),
+        );
+        config.deskplane_release_url = release_url;
         let broker = Arc::new(Broker::new(
             self.keys.clone(),
             issuer,
-            BrokerConfig::new(
-                Url::parse("http://litellm.test").expect("url"),
-                Url::parse("http://daimyo.test").expect("url"),
-                Url::parse("http://git.test").expect("url"),
-            ),
+            config,
             Arc::new(StaticSecrets::new()),
         ));
         let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
+        self.cleanup
+            .start_worker(broker.clone(), self.store.share());
         Arc::new(daimyo_engine::EngineDeps {
             store: self.store.share(),
             live: None,
@@ -796,6 +839,27 @@ fn model_grant() -> GrantSpec {
         }),
         git: None,
         http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+    }
+}
+
+/// An HTTP grant whose upstream trusts a Deskplane task token. Minting it
+/// records the owner identity that the sweeper later releases; the upstream
+/// base URL is never contacted by the fake backend.
+fn deskplane_grant() -> GrantSpec {
+    GrantSpec {
+        name: "deskplane".to_owned(),
+        model: None,
+        git: None,
+        http: Some(HttpGrant {
+            base_url: Url::parse("https://deskplane.home.shdr.ch").expect("url"),
+            path_prefixes: vec!["/api/sessions".to_owned()],
+            auth: Some(GrantAuth::TaskToken {
+                audience: "deskplane".to_owned(),
+            }),
+        }),
         mcp: None,
         s3: None,
         tunnel: None,
@@ -2421,6 +2485,158 @@ async fn an_adopted_task_stores_each_agent_event_once() {
         emitted,
         "every agent event is stored exactly once"
     );
+    assert_eq!(harness.backend.count("finish"), 1);
+    // Exercise the disabled fast path even when the rest of the suite opts in.
+    harness.cleanup.stop().await;
+    let disabled = harness.deps_with_release_url(LEASE_TTL, harness.backend.clone(), None, None);
+    harness.store.close().await;
+    disabled
+        .broker
+        .cleanup_task(&harness.store, &created.id)
+        .await
+        .expect("unconfigured cleanup needs no task store after adopted backend teardown");
+}
+
+/// Adopting a task preserves its Deskplane owner release. This regression
+/// always enables cleanup; the environment flag enables all other fixtures.
+#[tokio::test]
+async fn an_adopted_task_releases_its_deskplane_owner_after_backend_teardown() {
+    let harness = Harness::with_cleanup(None, true).await;
+    let fake = harness.cleanup.fake();
+    fake.fail_next(1);
+    let deps = harness.deps(LEASE_TTL);
+    {
+        let mut tx = harness.store.engine_tx().await.expect("tx");
+        seed_agent_with_grants(
+            &mut tx,
+            &harness.org,
+            &harness.project,
+            DESKPLANE_AGENT,
+            json!({"type": "object", "required": ["echo"]}),
+            Vec::new(),
+            vec![model_grant(), deskplane_grant()],
+        )
+        .await;
+        tx.commit().await.expect("seed");
+    }
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(DESKPLANE_AGENT, json!({"sleepMs": 4_000})),
+        )
+        .await
+        .expect("admitted");
+
+    let (first, _first_shutdown) = start_engine(deps.clone());
+    harness
+        .wait_for_state(&created.id, TaskState::Running)
+        .await;
+    let emitted = harness.wait_for_progress(&created.id, 1).await;
+    assert_eq!(
+        fake.release_count(),
+        0,
+        "the cleanup worker released a running task"
+    );
+
+    // Minting the Deskplane grant recorded the durable owner identity before
+    // the backend started; the release later uses this row, never the
+    // revoked grant.
+    let recorded: Option<Value> = {
+        let mut conn = harness
+            .store
+            .engine_conn()
+            .await
+            .expect("engine connection");
+        sqlx::query_scalar("SELECT claims FROM deskplane_cleanup WHERE task_id = $1")
+            .bind(created.id.as_str())
+            .fetch_optional(&mut *conn)
+            .await
+            .expect("cleanup identity query")
+    };
+    let recorded = recorded.expect("minting a Deskplane grant records a cleanup identity");
+    assert_eq!(recorded["aud"], "deskplane");
+    assert_eq!(recorded["task"], created.id.as_str());
+    assert_eq!(recorded["agent"], DESKPLANE_AGENT);
+
+    first.abort();
+    let (second, second_shutdown) = start_engine(harness.deps(LEASE_TTL));
+    let row = harness.terminal(&created.id).await;
+    assert_eq!(row.state, TaskState::Succeeded);
+
+    // Sweeps run every 30 s; the injected 503 is retried from the durable
+    // row. The documented terminal-to-release bound is 120 s, so one
+    // recoverable failure must still land inside it.
+    let release = fake.wait_for_release(Duration::from_secs(120)).await;
+    let settled = harness.row(&created.id).await;
+    assert_eq!(settled.state, TaskState::Succeeded);
+    assert!(
+        settled.backend_handle.is_none(),
+        "the release raced the adopted backend teardown"
+    );
+    assert!(
+        release.backend_finished,
+        "the cleanup worker released before the adopted backend finished"
+    );
+    assert!(release.body_empty, "the release carried a request body");
+    assert_eq!(
+        release.subject,
+        format!("task:{ORG}/{PROJECT}/{DESKPLANE_AGENT}/{}", created.id),
+        "the authenticated owner subject identifies the adopted task"
+    );
+    assert_eq!(release.claims["aud"], "deskplane");
+    assert_eq!(release.claims["purpose"], "deskplane-release");
+    assert!(
+        release.claims["exp"]
+            .as_i64()
+            .is_some_and(|exp| exp <= chrono::Utc::now().timestamp() + 120),
+        "the release token lives at most two minutes: {}",
+        release.claims["exp"]
+    );
+    assert!(
+        fake.rejections().is_empty(),
+        "the fake rejected a release request"
+    );
+    assert_eq!(fake.failed_attempts(), 1, "one injected 503 was retried");
+    assert_eq!(fake.release_count(), 1, "the release is not repeated");
+    assert_eq!(harness.backend.count("start"), 1);
+    assert_eq!(harness.backend.count("finish"), 1);
+    assert_eq!(
+        harness.progress(&created.id).await,
+        emitted,
+        "every agent event is stored exactly once"
+    );
+
+    // The fake records the release before the broker deletes the durable
+    // identity. Wait for the deletion before stopping the sweeper: cancelling
+    // it mid-cleanup would drop the in-flight completion and leave the row.
+    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let pending: i64 = {
+            let mut conn = harness
+                .store
+                .engine_conn()
+                .await
+                .expect("engine connection");
+            sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE task_id = $1")
+                .bind(created.id.as_str())
+                .fetch_one(&mut *conn)
+                .await
+                .expect("cleanup identity count")
+        };
+        if pending == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cleanup_deadline,
+            "release accepted but the durable cleanup identity remains"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    second_shutdown.cancel();
+    second.await.expect("engine stops");
+    harness.cleanup.stop().await;
 }
 
 #[tokio::test]

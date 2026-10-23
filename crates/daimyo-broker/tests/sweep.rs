@@ -245,6 +245,27 @@ async fn harness() -> Harness {
     }
 }
 
+#[tokio::test]
+async fn disabled_deskplane_cleanup_needs_no_store() {
+    let h = harness().await;
+    let broker = Arc::new(h.broker);
+    h.store.close().await;
+    assert!(h.store.engine_conn().await.is_err(), "the pool is closed");
+
+    broker
+        .cleanup_task(&h.store, &TaskId::generate())
+        .await
+        .expect("disabled task cleanup does not acquire a connection");
+    broker
+        .cleanup_once(&h.store)
+        .await
+        .expect("disabled cleanup batch does not acquire a connection");
+    broker
+        .cleanup_sweeper(h.store.share(), CancellationToken::new())
+        .await
+        .expect("disabled cleanup sweeper does not acquire its lock");
+}
+
 /// Mints the model grant directly, bypassing LiteLLM, so the test controls the key id.
 async fn mint_model(
     store: &Store,

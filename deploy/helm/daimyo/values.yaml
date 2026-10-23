@@ -164,6 +164,9 @@ config:
   listen: 0.0.0.0:8080
   # -- URL the sidecar's Daimyo API grant points at (spec §9.1).
   apiUpstream: http://daimyo-api.daimyo-system.svc:8080
+  # -- Canonical API endpoint required for taskToken audience deskplane grants.
+  # Separate from the MCP origin; POST authenticates as the exact grant actor.
+  deskplaneReleaseUrl: ""
   # -- Extra Host values /mcp accepts (spec §14.3); the publicBaseUrl host,
   # loopback and the apiUpstream Service names are always accepted.
   mcpAllowedHosts: []

@@ -7,6 +7,7 @@
 //! DAIMYO_TEST_S3_URL=http://127.0.0.1:9000 cargo test -p daimyo-engine --test durable`.
 //! The journal the engine reads at resume is planted in the dev bucket, the
 //! bytes a real sidecar would have streamed.
+mod support;
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -540,6 +541,7 @@ impl Backend for DurableBackend {
 
 /// The seeded database, engine dependencies and recorder one test runs on.
 struct Rig {
+    cleanup: support::CleanupFixture,
     _db: daimyo_store::TestDatabase,
     store: Store,
     backend: Arc<DurableBackend>,
@@ -598,7 +600,13 @@ impl Rig {
         seed_agent(&mut tx, &org, &project, durability).await;
         tx.commit().await.expect("seed");
         let seen: Arc<Mutex<Vec<TaskMessage>>> = Arc::new(Mutex::new(Vec::new()));
+        let cleanup = support::CleanupFixture::new(
+            support::cleanup_enabled(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
         Self {
+            cleanup,
             _db: db,
             store,
             backend: DurableBackend::new(Arc::clone(&seen)),
@@ -626,6 +634,7 @@ impl Rig {
                 api_upstream: Url::parse("http://daimyo.test").expect("url"),
                 git_upstream: Url::parse("http://git.test").expect("url"),
                 tool_approval_timeout_secs: 0,
+                deskplane_release_url: self.cleanup.release_url(),
                 storage: Some(S3Upstream {
                     endpoint: storage.endpoint.parse().expect("endpoint"),
                     access_key_id: storage.access_key_id,
@@ -635,6 +644,8 @@ impl Rig {
             },
             Arc::new(StaticSecrets::new()),
         ));
+        self.cleanup
+            .start_worker(broker.clone(), self.store.share());
         let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
         Arc::new(daimyo_engine::EngineDeps {
             store: self.store.share(),

@@ -10,6 +10,7 @@ pub mod approvals;
 pub mod attestations;
 pub mod audit;
 pub mod config_bundles;
+pub mod deskplane_cleanup;
 pub mod endpoints;
 pub mod event_waits;
 pub mod files;

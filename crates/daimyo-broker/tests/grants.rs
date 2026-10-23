@@ -332,6 +332,13 @@ fn broker() -> Broker {
 }
 
 fn broker_with(secrets: Arc<StaticSecrets>) -> Broker {
+    broker_with_release(
+        secrets,
+        Url::parse("http://127.0.0.1:9/api/sessions/release").unwrap(),
+    )
+}
+
+fn broker_with_release(secrets: Arc<StaticSecrets>, release: Url) -> Broker {
     let models = Arc::new(daimyo_broker::LiteLlm::new(
         Url::parse("http://127.0.0.1:9").unwrap(),
         daimyo_types::grants::SecretString::new("unused"),
@@ -340,16 +347,13 @@ fn broker_with(secrets: Arc<StaticSecrets>) -> Broker {
         Url::parse("https://daimyo.home.shdr.ch").unwrap(),
         Arc::new(StubSigner),
     ));
-    Broker::new(
-        models,
-        issuer,
-        BrokerConfig::new(
-            Url::parse("https://litellm.home.shdr.ch").unwrap(),
-            Url::parse("https://daimyo.home.shdr.ch").unwrap(),
-            Url::parse("https://gitlab.default.shdr.ch").unwrap(),
-        ),
-        secrets,
-    )
+    let mut config = BrokerConfig::new(
+        Url::parse("https://litellm.home.shdr.ch").unwrap(),
+        Url::parse("https://daimyo.home.shdr.ch").unwrap(),
+        Url::parse("https://gitlab.default.shdr.ch").unwrap(),
+    );
+    config.deskplane_release_url = Some(release);
+    Broker::new(models, issuer, config, secrets)
 }
 
 #[tokio::test]
@@ -862,4 +866,670 @@ fn tool_names(tools: &[daimyo_types::tool_policy::McpTool]) -> Vec<&str> {
         .iter()
         .map(daimyo_types::tool_policy::McpTool::name)
         .collect()
+}
+
+#[tokio::test]
+async fn terminal_release_preserves_exact_task_identity_and_other_tasks() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sessions/release"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let broker = broker_with_release(
+        Arc::new(secrets()),
+        Url::parse(&format!("{}/api/sessions/release", server.uri())).unwrap(),
+    );
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let first = context();
+    let other = context();
+    let actor = daimyo_types::principal::Actor::new(
+        "task:seven30/marrow/parent/parent-task",
+        Some(daimyo_types::principal::Actor::new("user:shdrch", None)),
+    );
+    let file = broker
+        .mint(
+            &store,
+            &first,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            Some(actor),
+        )
+        .await
+        .unwrap();
+    broker
+        .mint(
+            &store,
+            &other,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+    let original = file
+        .grants
+        .iter()
+        .find_map(|g| match g {
+            IssuedGrant::Http {
+                credential: Some(c),
+                ..
+            } => Some(c.token.expose()),
+            _ => None,
+        })
+        .unwrap();
+    let mut conn = db.connect().await;
+    let snapshot: Value =
+        sqlx::query_scalar("SELECT claims FROM deskplane_cleanup WHERE task_id = $1")
+            .bind(first.id.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert!(!snapshot.to_string().contains(original));
+    // Grant revocation is independent; only the post-teardown cleanup worker releases browsers.
+    broker
+        .revoke_except_models(&mut conn, &first.id)
+        .await
+        .unwrap();
+    broker.revoke(&mut conn, &first.id).await.unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+    broker.cleanup_task(&store, &first.id).await.unwrap();
+    broker.cleanup_task(&store, &first.id).await.unwrap();
+    let pending: Vec<String> = sqlx::query_scalar("SELECT task_id FROM deskplane_cleanup")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(pending, vec![other.id.to_string()]);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].body.is_empty(),
+        "owner comes only from authenticated identity"
+    );
+    let auth = requests[0]
+        .headers
+        .get("authorization")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let released = token_claims(auth.strip_prefix("Bearer ").unwrap());
+    let original = token_claims(original.strip_prefix("Bearer ").unwrap());
+    for key in [
+        "iss",
+        "sub",
+        "aud",
+        "org",
+        "project",
+        "agent",
+        "revision",
+        "operation",
+        "trigger",
+        "act",
+    ] {
+        assert_eq!(released[key], original[key], "identity field {key}");
+    }
+    assert_eq!(released["aud"], "deskplane");
+    assert_eq!(released["purpose"], "deskplane-release");
+    assert!(original.get("purpose").is_none());
+    assert!(released["exp"].as_i64().unwrap() <= Utc::now().timestamp() + 120);
+}
+
+#[tokio::test]
+async fn failed_release_is_durable_and_sweep_retries_after_crash() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sessions/release"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("sensitive upstream body"))
+        .mount(&server)
+        .await;
+    let target = Url::parse(&format!("{}/api/sessions/release", server.uri())).unwrap();
+    let broker = broker_with_release(Arc::new(secrets()), target.clone());
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let task = context();
+    broker
+        .mint(
+            &store,
+            &task,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut conn = db.connect().await;
+    broker.revoke(&mut conn, &task.id).await.unwrap();
+    assert!(
+        daimyo_store::grants::list_unrevoked_for_task(&mut conn, &task.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let err = broker
+        .cleanup_task(&store, &task.id)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("503"));
+    assert!(!err.contains("sensitive upstream body"));
+    assert!(!err.contains("Bearer"));
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE task_id = $1")
+            .bind(task.id.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(pending, 1);
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sessions/release"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Recreate the broker: no retry state may depend on the process or pod.
+    // This task has no owner row, exercising the crash/orphan fallback.
+    let restarted = Arc::new(broker_with_release(Arc::new(secrets()), target));
+    // A second hook before the durable retry deadline must not issue another call.
+    restarted.cleanup_task(&store, &task.id).await.unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+    sqlx::query("UPDATE deskplane_cleanup SET next_attempt_at = now() WHERE task_id = $1")
+        .bind(task.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    restarted.cleanup_once(&store).await.unwrap();
+    restarted.cleanup_once(&store).await.unwrap();
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0);
+    assert_eq!(
+        daimyo_broker::DEFAULT_SWEEP_INTERVAL,
+        std::time::Duration::from_secs(300)
+    );
+}
+
+#[tokio::test]
+async fn superseding_a_grant_does_not_release_a_live_task() {
+    use wiremock::MockServer;
+    let server = MockServer::start().await;
+    let broker = broker_with_release(
+        Arc::new(secrets()),
+        Url::parse(&format!("{}/api/sessions/release", server.uri())).unwrap(),
+    );
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let task = context();
+    let mut conn = db.connect().await;
+    daimyo_store::sessions::insert(
+        &mut conn,
+        &daimyo_store::sessions::NewSession {
+            id: parse(task.id.as_str()),
+            org: task.org.clone(),
+            project: task.project.clone(),
+            agent: task.agent.clone(),
+            revision: task.revision.clone(),
+            turn_operation: parse("shape"),
+            owner: "user:shdrch".into(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 600,
+            max_lifetime_s: 3600,
+            expires_at: task.deadline,
+        },
+    )
+    .await
+    .unwrap();
+    let set = broker
+        .mint_set(
+            &store,
+            &task,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+    broker
+        .revoke_set(&mut conn, &task.id, &set.id)
+        .await
+        .unwrap();
+    broker
+        .mint(
+            &store,
+            &task,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+    Arc::new(broker).cleanup_once(&store).await.unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE task_id = $1")
+            .bind(task.id.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        pending, 1,
+        "terminal cleanup survives grant renewal/revocation"
+    );
+}
+
+#[tokio::test]
+async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
+    use daimyo_store::tasks::{self, NewTask};
+    use daimyo_types::task::TaskState;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sessions/release"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let broker = broker_with_release(
+        Arc::new(secrets()),
+        Url::parse(&format!("{}/api/sessions/release", server.uri())).unwrap(),
+    );
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let mut conn = db.connect().await;
+    let mut terminal_count = 0;
+    let mut blocked = None;
+    for state in TaskState::ALL {
+        let task = context();
+        tasks::insert(
+            &mut conn,
+            &NewTask {
+                id: task.id.clone(),
+                org: task.org.clone(),
+                project: task.project.clone(),
+                agent: task.agent.clone(),
+                operation: parse("shape"),
+                revision: task.revision.clone(),
+                state,
+                input: json!({}),
+                trigger: json!({"kind": "api", "by": "user:shdrch"}),
+                principal: "user:shdrch".into(),
+                act: None,
+                deadline: task.deadline,
+                session_id: None,
+                files: json!([]),
+                outcome: None,
+                endpoint: None,
+                config_version: 0,
+                fingerprint: None,
+                turn: None,
+                parent_turn: None,
+            },
+        )
+        .await
+        .unwrap();
+        if state == TaskState::TimedOut {
+            sqlx::query("UPDATE tasks SET backend_handle = '{}'::jsonb WHERE id = $1")
+                .bind(task.id.as_str())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            blocked = Some(task.id.clone());
+        }
+        let mut grant = http_task_token_grant();
+        // The MCP transport uses the same canonical API release contract.
+        grant.http = None;
+        grant.mcp = Some(McpGrant {
+            url: Url::parse("https://mcp.example.test/mcp").unwrap(),
+            auth: Some(GrantAuth::TaskToken {
+                audience: "deskplane".into(),
+            }),
+            tools: None,
+        });
+        broker
+            .mint(&store, &task, None, &[grant], &parse("shape"), None)
+            .await
+            .unwrap();
+        if state.is_terminal() {
+            terminal_count += 1;
+        }
+    }
+    let broker = Arc::new(broker);
+    broker.cleanup_once(&store).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        terminal_count - 1,
+        "a terminal state alone must not release while its pod can still create sessions"
+    );
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(pending, (TaskState::ALL.len() - terminal_count + 1) as i64);
+    let blocked = blocked.unwrap();
+    sqlx::query("UPDATE tasks SET backend_handle = NULL WHERE id = $1")
+        .bind(blocked.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    broker.cleanup_task(&store, &blocked).await.unwrap();
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        terminal_count
+    );
+}
+
+#[tokio::test]
+async fn cleanup_refuses_plaintext_remote_targets() {
+    let broker = broker_with_release(
+        Arc::new(secrets()),
+        Url::parse("http://deskplane.example.test/api/sessions/release").unwrap(),
+    );
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let err = broker
+        .mint(
+            &store,
+            &context(),
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("invalid deskplaneReleaseUrl"));
+}
+
+#[tokio::test]
+async fn cleanup_uses_its_own_pool_when_the_engine_pool_is_exhausted() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sessions/release"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let broker = Arc::new(broker_with_release(
+        Arc::new(secrets()),
+        Url::parse(&format!("{}/api/sessions/release", server.uri())).unwrap(),
+    ));
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let task = context();
+    broker
+        .mint(
+            &store,
+            &task,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+    // No task or session row: teardown already completed, so the identity is
+    // due. Hold every engine connection to prove cleanup uses its own pool.
+    let mut held = Vec::new();
+    for _ in 0..10 {
+        held.push(store.engine_conn().await.expect("engine connection"));
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        broker.cleanup_once(&store),
+    )
+    .await
+    .expect("cleanup must not wait for an engine-pool connection")
+    .unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    drop(held);
+}
+
+#[tokio::test]
+async fn concurrent_cleanup_workers_claim_one_release_attempt() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sessions/release"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(50)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let broker = broker_with_release(
+        Arc::new(secrets()),
+        Url::parse(&format!("{}/api/sessions/release", server.uri())).unwrap(),
+    );
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let task = context();
+    broker
+        .mint(
+            &store,
+            &task,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+    let (first, second) = tokio::join!(
+        broker.cleanup_task(&store, &task.id),
+        broker.cleanup_task(&store, &task.id)
+    );
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn closed_session_waits_for_durable_retiring_pod_completion() {
+    use daimyo_store::sessions::{self, NewSession};
+    use daimyo_types::session::SessionState;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sessions/release"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let broker = Arc::new(broker_with_release(
+        Arc::new(secrets()),
+        Url::parse(&format!("{}/api/sessions/release", server.uri())).unwrap(),
+    ));
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let task = context();
+    let session: daimyo_types::ids::SessionId = parse(task.id.as_str());
+    let mut conn = db.connect().await;
+    sessions::insert(
+        &mut conn,
+        &NewSession {
+            id: session.clone(),
+            org: task.org.clone(),
+            project: task.project.clone(),
+            agent: task.agent.clone(),
+            revision: task.revision.clone(),
+            turn_operation: parse("shape"),
+            owner: "user:shdrch".into(),
+            state: SessionState::Closed,
+            idle_ttl_s: 600,
+            max_lifetime_s: 3600,
+            expires_at: task.deadline,
+        },
+    )
+    .await
+    .unwrap();
+    let handle = json!({"pod": "session-test"});
+    sessions::set_pod_handle(&mut conn, &session, Some(&handle))
+        .await
+        .unwrap();
+    broker
+        .mint(
+            &store,
+            &task,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+    broker.cleanup_once(&store).await.unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        sessions::take_pod_handle(&mut conn, &session)
+            .await
+            .unwrap(),
+        Some(handle.clone())
+    );
+    assert_eq!(
+        sessions::retiring_pod(&mut conn, &session).await.unwrap(),
+        Some(handle.clone())
+    );
+    // The public handle is already NULL during workspace save and a failed finish.
+    broker.cleanup_once(&store).await.unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+    sessions::clear_finished_closed_pod(&mut conn, &session, &json!({"pod": "other"}))
+        .await
+        .unwrap();
+    assert!(
+        sessions::retiring_pod(&mut conn, &session)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    sessions::clear_finished_closed_pod(&mut conn, &session, &handle)
+        .await
+        .unwrap();
+    broker.cleanup_once(&store).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn remint_during_release_preserves_new_cleanup_generation() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sessions/release"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(100)))
+        .mount(&server)
+        .await;
+    let broker = Arc::new(broker_with_release(
+        Arc::new(secrets()),
+        Url::parse(&format!("{}/api/sessions/release", server.uri())).unwrap(),
+    ));
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let task = context();
+    broker
+        .mint(
+            &store,
+            &task,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+    let pending = {
+        let broker = broker.clone();
+        let store = store.share();
+        let id = task.id.clone();
+        tokio::spawn(async move { broker.cleanup_task(&store, &id).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while server.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    broker
+        .mint(
+            &store,
+            &task,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+    pending.await.unwrap().unwrap();
+    let mut conn = db.connect().await;
+    let generation: i64 =
+        sqlx::query_scalar("SELECT generation FROM deskplane_cleanup WHERE task_id = $1")
+            .bind(task.id.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(generation, 2);
+    broker.cleanup_task(&store, &task.id).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn permanent_release_errors_park_identity_without_losing_recovery_state() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sessions/release"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let broker = broker_with_release(
+        Arc::new(secrets()),
+        Url::parse(&format!("{}/api/sessions/release", server.uri())).unwrap(),
+    );
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let task = context();
+    broker
+        .mint(
+            &store,
+            &task,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut conn = db.connect().await;
+    for _ in 0..3 {
+        sqlx::query("UPDATE deskplane_cleanup SET next_attempt_at = now() WHERE task_id = $1")
+            .bind(task.id.as_str())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(broker.cleanup_task(&store, &task.id).await.is_err());
+    }
+    let parked: bool = sqlx::query_scalar("SELECT next_attempt_at = 'infinity'::timestamptz FROM deskplane_cleanup WHERE task_id = $1")
+        .bind(task.id.as_str()).fetch_one(&mut conn).await.unwrap();
+    assert!(parked);
+    broker.cleanup_task(&store, &task.id).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
 }

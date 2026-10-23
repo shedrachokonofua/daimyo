@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deskplane_cleanup (org_id, task_id, release_url, claims) VALUES ($1, $2, $3, $4) ON CONFLICT (task_id, release_url) DO UPDATE SET claims = EXCLUDED.claims, generation = deskplane_cleanup.generation + 1, attempts = 0, next_attempt_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "226f0ab7cc619fba816e243346821f83f8bd4eaaad307fc4814a87c224a3cd3f"
+}

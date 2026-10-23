@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deskplane_cleanup c SET next_attempt_at = now() + interval '30 seconds', attempts = attempts + 1 WHERE c.task_id = $2 AND c.task_id IN ( SELECT c.task_id FROM deskplane_cleanup c LEFT JOIN tasks t ON t.id = c.task_id LEFT JOIN sessions s ON s.id = c.task_id WHERE c.next_attempt_at <= now() AND ((t.state = ANY($1::text[]) AND t.backend_handle IS NULL) OR (s.state = 'closed' AND s.pod_handle IS NULL AND s.retiring_pod_handle IS NULL) OR (t.id IS NULL AND s.id IS NULL))) AND c.next_attempt_at <= now() RETURNING c.release_url, c.claims, c.generation, c.attempts",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "release_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deskplane_cleanup",
+            "name": "release_url"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "claims",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "deskplane_cleanup",
+            "name": "claims"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "deskplane_cleanup",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "deskplane_cleanup",
+            "name": "attempts"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3893d035998275976fc91a9fecb32cf9c47faa1fc53fd3216a8fbe7144efe176"
+}

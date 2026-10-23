@@ -59,6 +59,8 @@ pub enum LockKey {
     ToolApprovals,
     /// The memory loops: the search indexer and the dream reconciler (§11c.3).
     Memory,
+    /// Authenticated Deskplane cleanup, independent of grant/backend sweeps.
+    DeskplaneCleanup,
 }
 
 impl LockKey {
@@ -74,6 +76,7 @@ impl LockKey {
             LockKey::Schedules => 7,
             LockKey::ToolApprovals => 8,
             LockKey::Memory => 9,
+            LockKey::DeskplaneCleanup => 10,
         }
     }
 }

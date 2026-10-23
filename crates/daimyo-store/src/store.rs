@@ -31,14 +31,24 @@ const AUDIT_POOL_SIZE: u32 = 4;
 /// it, instead of waiting forever.
 const AUDIT_LOCK_TIMEOUT: &str = "15s";
 
+/// The most connections the Deskplane cleanup pool opens.
+///
+/// Claims, completions and retries are short single-statement queries around
+/// an external release call. A handful serves the 16-way worker batch while
+/// keeping cleanup from competing with admission and terminal completion for
+/// the lease/engine pool. The pool is lazy, so disabled cleanup opens nothing.
+const CLEANUP_POOL_SIZE: u32 = 4;
+
 /// Daimyo's database access: one RLS-enforced pool for request handlers, one
-/// `BYPASSRLS` pool for the cross-org loops (P6), and a small `BYPASSRLS` pool
-/// reserved for authorization audits.
+/// `BYPASSRLS` pool for the cross-org loops (P6), a small `BYPASSRLS` pool
+/// reserved for authorization audits, and a small lazy `BYPASSRLS` pool for
+/// Deskplane cleanup.
 #[derive(Clone)]
 pub struct Store {
     api: PgPool,
     engine: PgPool,
     audit: PgPool,
+    cleanup: PgPool,
     engine_url: String,
 }
 
@@ -60,10 +70,14 @@ impl Store {
                 PgConnectOptions::from_str(engine_url)?
                     .options([("lock_timeout", AUDIT_LOCK_TIMEOUT)]),
             );
+        let cleanup = PgPoolOptions::new()
+            .max_connections(CLEANUP_POOL_SIZE)
+            .connect_lazy_with(PgConnectOptions::from_str(engine_url)?);
         Ok(Self {
             api,
             engine,
             audit,
+            cleanup,
             engine_url: engine_url.to_owned(),
         })
     }
@@ -113,6 +127,17 @@ impl Store {
         Ok(self.engine.acquire().await?)
     }
 
+    /// A connection from the dedicated Deskplane cleanup pool.
+    ///
+    /// Cleanup holds a database connection only for its short claim,
+    /// completion and defer statements, never across the release HTTP call.
+    /// Keeping those statements off [`Store::engine_conn`] means a slow
+    /// release or a burst of retries cannot starve admission or terminal
+    /// completion of engine connections.
+    pub async fn cleanup_conn(&self) -> Result<sqlx::pool::PoolConnection<Postgres>> {
+        Ok(self.cleanup.acquire().await?)
+    }
+
     /// Appends `rec` to its org's audit chain in a transaction of its own.
     ///
     /// The record commits whatever the caller's transactions do, so a refused
@@ -138,6 +163,7 @@ impl Store {
             api: self.api.clone(),
             engine: self.engine.clone(),
             audit: self.audit.clone(),
+            cleanup: self.cleanup.clone(),
             engine_url: self.engine_url.clone(),
         }
     }
@@ -175,6 +201,7 @@ impl Store {
         self.api.close().await;
         self.engine.close().await;
         self.audit.close().await;
+        self.cleanup.close().await;
     }
 
     /// Tries to take a session-level advisory lock on a dedicated connection

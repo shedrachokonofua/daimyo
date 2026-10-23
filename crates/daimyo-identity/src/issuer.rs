@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::Actor;
 use daimyo_types::task::TriggerInfo;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -19,7 +19,7 @@ use crate::signer::Signer;
 ///
 /// `exp` is the task deadline plus five minutes. The issuer stores the instant
 /// it is given and does not add the grace period itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskClaims {
     /// Organization that owns the task.
     pub org: OrgName,
@@ -57,13 +57,32 @@ impl TaskTokenIssuer {
 
     /// Signs `claims` and returns the compact JWT.
     pub async fn issue(&self, claims: TaskClaims) -> Result<String, IssueError> {
+        self.issue_with_purpose(claims, None).await
+    }
+
+    /// Signs a Deskplane release-only token, never a renewed runtime capability.
+    pub async fn issue_deskplane_release(
+        &self,
+        mut claims: TaskClaims,
+    ) -> Result<String, IssueError> {
+        claims.aud = "deskplane".into();
+        self.issue_with_purpose(claims, Some("deskplane-release"))
+            .await
+    }
+
+    async fn issue_with_purpose(
+        &self,
+        claims: TaskClaims,
+        purpose: Option<&str>,
+    ) -> Result<String, IssueError> {
         let kid = self
             .signer
             .kid(&claims.org)
             .await
             .map_err(|err| IssueError::Signer(err.to_string()))?;
         let issuer = self.issuer_url(&claims.org);
-        let registered = TokenClaims::new(issuer.as_str(), &claims);
+        let mut registered = TokenClaims::new(issuer.as_str(), &claims);
+        registered.purpose = purpose;
         let payload = serde_json::to_vec(&registered).map_err(|_| IssueError::Encode)?;
         let header = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&json!({"alg": "ES256", "typ": "JWT", "kid": kid}))
@@ -140,6 +159,8 @@ struct TokenClaims<'a> {
     trigger: &'a TriggerInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     act: Option<&'a Actor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purpose: Option<&'a str>,
 }
 
 impl<'a> TokenClaims<'a> {
@@ -160,6 +181,7 @@ impl<'a> TokenClaims<'a> {
             operation: claims.operation.as_str(),
             trigger: &claims.trigger,
             act: claims.act.as_ref(),
+            purpose: None,
         }
     }
 }
