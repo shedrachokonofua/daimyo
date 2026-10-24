@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by\n        FROM tasks\n        WHERE state = ANY($1::text[])\n          AND (\n                (lease_expires_at IS NOT NULL AND lease_expires_at < now())\n             OR (lease_expires_at IS NULL AND deadline < now())\n          )\n        ORDER BY lease_expires_at NULLS LAST\n        ",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by\n        FROM tasks\n        WHERE state = ANY($1::text[])\n          AND session_id IS NULL\n          AND (\n                (lease_expires_at IS NOT NULL AND lease_expires_at < now())\n             OR (lease_expires_at IS NULL AND deadline < now())\n          )\n        ORDER BY lease_expires_at NULLS LAST\n        ",
   "describe": {
     "columns": [
       {
@@ -432,5 +432,5 @@
       true
     ]
   },
-  "hash": "f50f033f513209a0806729ab3df3d332e53ed5dcf8471452db8c9d33fff7d1ed"
+  "hash": "0294786af19a779eaaa30fdabd81a1edba2bb0de464d558c029571f687181901"
 }

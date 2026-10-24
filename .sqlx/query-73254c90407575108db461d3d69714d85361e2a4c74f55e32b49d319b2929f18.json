@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE tasks\n        SET lease_owner = $2, lease_expires_at = $3, updated_at = now()\n        WHERE id = $1\n          AND state = ANY($4::text[])\n          AND session_id IS NULL\n          AND (lease_expires_at IS NULL OR lease_expires_at < now())\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "73254c90407575108db461d3d69714d85361e2a4c74f55e32b49d319b2929f18"
+}

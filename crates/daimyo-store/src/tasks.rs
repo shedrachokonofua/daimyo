@@ -827,7 +827,8 @@ pub async fn count_active_by_agent(
 ///
 /// The claim is a lease, not a state change, so it writes no task event. Tasks
 /// whose deadline already passed are left to the adoption loop, which ends
-/// them instead of starting a pod that cannot finish.
+/// them instead of starting a pod that cannot finish. Session turns are never
+/// claimed: their session supervisor drives them (§11a).
 pub async fn claim_admitted(
     conn: &mut PgConnection,
     owner: &str,
@@ -841,7 +842,7 @@ pub async fn claim_admitted(
         WHERE id IN (
             SELECT id
             FROM tasks
-            WHERE state = $3 AND deadline > now()
+            WHERE state = $3 AND deadline > now() AND session_id IS NULL
               AND (lease_expires_at IS NULL OR lease_expires_at < now())
             ORDER BY id
             FOR UPDATE SKIP LOCKED
@@ -864,8 +865,8 @@ pub async fn claim_admitted(
 
 /// Takes the lease of an unleased or expired task for `owner`.
 ///
-/// Returns `false` when the task does not exist, is terminal, or another
-/// replica renewed the lease first.
+/// Returns `false` when the task does not exist, is terminal, is a session
+/// turn (§11a), or another replica renewed the lease first.
 pub async fn claim_expired(
     conn: &mut PgConnection,
     task: &TaskId,
@@ -879,6 +880,7 @@ pub async fn claim_expired(
         SET lease_owner = $2, lease_expires_at = $3, updated_at = now()
         WHERE id = $1
           AND state = ANY($4::text[])
+          AND session_id IS NULL
           AND (lease_expires_at IS NULL OR lease_expires_at < now())
         "#,
         task.as_str(),
@@ -895,7 +897,9 @@ pub async fn claim_expired(
 /// before `now`, or they were never leased and their deadline has passed.
 ///
 /// The second arm is what keeps a task from being stranded in `admitted` when
-/// every engine replica was down for longer than its deadline.
+/// every engine replica was down for longer than its deadline. Session turns
+/// are left out: the task supervisor refuses them, and adopting one only to
+/// release it again re-expires its lease and wakes the scan at once (§11a).
 pub async fn expired_unleased(conn: &mut PgConnection) -> Result<Vec<TaskRow>> {
     let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
     let rows = sqlx::query!(
@@ -906,6 +910,7 @@ pub async fn expired_unleased(conn: &mut PgConnection) -> Result<Vec<TaskRow>> {
                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
         FROM tasks
         WHERE state = ANY($1::text[])
+          AND session_id IS NULL
           AND (
                 (lease_expires_at IS NOT NULL AND lease_expires_at < now())
              OR (lease_expires_at IS NULL AND deadline < now())

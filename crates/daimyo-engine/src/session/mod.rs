@@ -9,8 +9,9 @@
 //! A turn reuses task admission unchanged — Cedar `agent::invoke`, the input
 //! schema, idempotency, the concurrent-task quota and the budget — and is
 //! inserted `pending` with `session_id` set. The task engine never claims it:
-//! `claim_admitted` only sees `admitted` rows, and a session turn stays
-//! `pending` until its session supervisor moves it.
+//! `claim_admitted`, the adoption scan and `claim_expired` all skip rows with
+//! a `session_id`, even while the session supervisor moves the turn through
+//! `admitted`, `starting` and `running`.
 
 // `Problem` is the shared admission error type; boxing it would churn every
 // session signature for no runtime gain, as it would in admission.

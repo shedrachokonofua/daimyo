@@ -465,6 +465,62 @@ async fn next_pending_turn_drains_in_created_at_order() {
     assert_eq!(next.session_id.as_deref(), Some(session));
 }
 
+/// The task engine's claims skip session turns (§11a). A session turn passes
+/// through `admitted` and runs with no task lease; a claim the task supervisor
+/// then refuses released it with an expired lease, and the adoption scan took
+/// it back at once, for as long as the turn ran.
+#[tokio::test]
+async fn task_claims_and_adoption_skip_session_turns() {
+    let (_url, mut conn) = fresh_conn().await;
+    let session = "01JA0EXK2CHVARG90P8QW3S7D5";
+    sessions::insert(&mut conn, &new_session(session, "seven30"))
+        .await
+        .expect("insert session");
+    let admitted_turn = "01JA0EXK2CHVARG90P8QW3S7D0";
+    let running_turn = "01JA0EXK2CHVARG90P8QW3S7D1";
+    let admitted_task = "01JA0EXK2CHVARG90P8QW3S7D2";
+    let running_task = "01JA0EXK2CHVARG90P8QW3S7D3";
+    for (id, session_id, state) in [
+        (admitted_turn, Some(session), TaskState::Admitted),
+        (running_turn, Some(session), TaskState::Running),
+        (admitted_task, None, TaskState::Admitted),
+        (running_task, None, TaskState::Running),
+    ] {
+        let mut task = new_turn(id, session, state);
+        task.session_id = session_id.map(str::to_owned);
+        tasks::insert(&mut conn, &task).await.expect("insert task");
+    }
+    // Both running rows look abandoned: a lease that already expired.
+    sqlx::query(
+        "UPDATE tasks SET lease_owner = NULL, lease_expires_at = now() - interval '1 second' \
+         WHERE id = ANY($1)",
+    )
+    .bind(vec![running_turn, running_task])
+    .execute(&mut conn)
+    .await
+    .expect("expire leases");
+
+    let expires = Utc::now() + ChronoDuration::minutes(2);
+    let claimed = tasks::claim_admitted(&mut conn, "engine-1", expires, 10)
+        .await
+        .expect("claim admitted");
+    let claimed: Vec<&str> = claimed.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(claimed, [admitted_task]);
+
+    let candidates = tasks::expired_unleased(&mut conn)
+        .await
+        .expect("adoption scan");
+    let candidates: Vec<&str> = candidates.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(candidates, [running_task]);
+
+    for (id, adoptable) in [(running_turn, false), (running_task, true)] {
+        let adopted = tasks::claim_expired(&mut conn, &id.parse().unwrap(), "engine-1", expires)
+            .await
+            .expect("claim expired");
+        assert_eq!(adopted, adoptable, "{id}");
+    }
+}
+
 /// A minimal task state event for turn transitions in the queue test.
 fn task_state_event(task: &TaskId, sequence: i64) -> daimyo_types::events::CloudEvent {
     daimyo_types::events::CloudEvent::new(
