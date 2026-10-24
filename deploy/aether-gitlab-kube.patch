@@ -1,0 +1,273 @@
+diff --git a/tofu/home/kubernetes/daimyo.tf b/tofu/home/kubernetes/daimyo.tf
+--- a/tofu/home/kubernetes/daimyo.tf
++++ b/tofu/home/kubernetes/daimyo.tf
+@@ -511,9 +511,9 @@
+       nodeSelector = { "kubernetes.io/arch" = "amd64" }
+     }
+     config = {
+-      publicBaseUrl = "https://daimyo.home.shdr.ch"
+-      listen        = "0.0.0.0:8080"
+-      apiUpstream   = "http://daimyo-api.daimyo-system.svc:80"
++      publicBaseUrl       = "https://daimyo.home.shdr.ch"
++      listen              = "0.0.0.0:8080"
++      apiUpstream         = "http://daimyo-api.daimyo-system.svc:80"
+       deskplaneReleaseUrl = "${local.deskplane_public_url}/api/sessions/release"
+       # The controller reconciles only CRs labelled with this instance
+       # (local.daimyo_cr_labels); set explicitly rather than inheriting the
+@@ -563,6 +563,10 @@
+       }
+       git = {
+         defaultBaseUrl = "https://gitlab.home.shdr.ch"
++        adminTokenSecret = {
++          path = "daimyo/gitlab-admin"
++          key  = "token"
++        }
+       }
+       metricsListen = "0.0.0.0:9090"
+       storage = {
+@@ -691,12 +695,6 @@
+         egress  = true
+         ingress = true
+       }
+-      # Cilium deny rules beat allows from any policy, including the cluster
+-      # baseline CCNP that lets every pod reach kube-apiserver. Task and
+-      # sandbox pods have no ServiceAccount token and no business there.
+-      egressDeny = [
+-        { toEntities = ["kube-apiserver"] },
+-      ]
+       ingress = [
+         {
+           # The engine reaches agent pods by pod IP on 8080 (chart P5).
+@@ -993,6 +991,13 @@
+         storage    = { bucket = "daimyo-${each.key}" }
+         secrets    = { openbaoPath = "orgs/${each.key}" }
+       },
++      each.key == "personal" ? {
++        git = {
++          identity     = "perAgent"
++          allowedRepos = ["so/*", "seven30/*"]
++        }
++        kubernetes = { serviceAccounts = ["dev"] }
++      } : {},
+       each.key == "seven30" ? {
+         issuers = [
+           {
+@@ -1657,3 +1662,181 @@
+ # Migrations run in the chart's pre-install/pre-upgrade hook (see
+ # migrate.enabled above and the daimyo repo's docs/ops/upgrades.md).
+ # Migrations are forward-only: an older server cannot run on a newer schema.
++
++# Keep the API deny separate: Cilium deny rules override every allow rule.
++# NotIn also selects pods without the grant label, including sandboxes.
++resource "kubernetes_manifest" "daimyo_tasks_kubernetes_deny" {
++  for_each   = local.daimyo_orgs
++  depends_on = [helm_release.cilium, helm_release.daimyo]
++
++  field_manager {
++    force_conflicts = true
++  }
++
++  manifest = {
++    apiVersion = "cilium.io/v2"
++    kind       = "CiliumNetworkPolicy"
++    metadata = {
++      name      = "daimyo-tasks-kubernetes-deny"
++      namespace = "${each.key}-tasks"
++      labels    = local.daimyo_labels
++    }
++    spec = {
++      endpointSelector = {
++        matchExpressions = [{
++          key      = "daimyo.shdr.ch/kubernetes"
++          operator = "NotIn"
++          values   = ["true"]
++        }]
++      }
++      egressDeny = [{ toEntities = ["kube-apiserver"] }]
++    }
++  }
++}
++
++resource "kubernetes_manifest" "daimyo_tasks_kubernetes_allow" {
++  for_each   = local.daimyo_orgs
++  depends_on = [helm_release.cilium, helm_release.daimyo]
++
++  field_manager {
++    force_conflicts = true
++  }
++
++  manifest = {
++    apiVersion = "cilium.io/v2"
++    kind       = "CiliumNetworkPolicy"
++    metadata = {
++      name      = "daimyo-tasks-kubernetes-allow"
++      namespace = "${each.key}-tasks"
++      labels    = local.daimyo_labels
++    }
++    spec = {
++      endpointSelector = {
++        matchLabels = { "daimyo.shdr.ch/kubernetes" = "true" }
++      }
++      egress = [{ toEntities = ["kube-apiserver"] }]
++    }
++  }
++}
++
++resource "kubernetes_service_account_v1" "daimyo_personal_dev" {
++  metadata {
++    name      = "dev"
++    namespace = module.namespace["personal-kube"].name
++  }
++  automount_service_account_token = false
++}
++
++resource "kubernetes_cluster_role_binding_v1" "daimyo_personal_dev_view" {
++  metadata {
++    name = "daimyo-personal-dev-view"
++  }
++  role_ref {
++    api_group = "rbac.authorization.k8s.io"
++    kind      = "ClusterRole"
++    name      = "view"
++  }
++  subject {
++    kind      = "ServiceAccount"
++    name      = kubernetes_service_account_v1.daimyo_personal_dev.metadata[0].name
++    namespace = module.namespace["personal-kube"].name
++  }
++}
++
++resource "kubernetes_cluster_role_v1" "daimyo_cluster_read" {
++  metadata {
++    name = "cluster-read"
++  }
++  rule {
++    api_groups = [""]
++    resources  = ["nodes", "persistentvolumes"]
++    verbs      = ["get", "list", "watch"]
++  }
++  rule {
++    api_groups = ["storage.k8s.io"]
++    resources  = ["storageclasses"]
++    verbs      = ["get", "list", "watch"]
++  }
++  rule {
++    api_groups = ["apiextensions.k8s.io"]
++    resources  = ["customresourcedefinitions"]
++    verbs      = ["get", "list", "watch"]
++  }
++  rule {
++    api_groups = ["networking.k8s.io"]
++    resources  = ["ingressclasses"]
++    verbs      = ["get", "list", "watch"]
++  }
++  rule {
++    api_groups = ["scheduling.k8s.io"]
++    resources  = ["priorityclasses"]
++    verbs      = ["get", "list", "watch"]
++  }
++  # Match the explicit CRD read surface in holmesgpt.tf holmes_readonly.
++  rule {
++    api_groups = ["aquasecurity.github.io"]
++    resources  = ["vulnerabilityreports", "configauditreports", "exposedsecretreports"]
++    verbs      = ["get", "list", "watch"]
++  }
++  rule {
++    api_groups = ["cilium.io"]
++    resources  = ["ciliumnetworkpolicies", "ciliumclusterwidenetworkpolicies", "tracingpolicies"]
++    verbs      = ["get", "list", "watch"]
++  }
++  rule {
++    api_groups = ["snapshot.storage.k8s.io"]
++    resources  = ["volumesnapshots", "volumesnapshotcontents", "volumesnapshotclasses"]
++    verbs      = ["get", "list", "watch"]
++  }
++  rule {
++    api_groups = ["cert-manager.io"]
++    resources  = ["certificates", "certificaterequests", "issuers", "clusterissuers"]
++    verbs      = ["get", "list", "watch"]
++  }
++}
++
++resource "kubernetes_cluster_role_binding_v1" "daimyo_personal_dev_cluster_read" {
++  metadata {
++    name = "daimyo-personal-dev-cluster-read"
++  }
++  role_ref {
++    api_group = "rbac.authorization.k8s.io"
++    kind      = "ClusterRole"
++    name      = kubernetes_cluster_role_v1.daimyo_cluster_read.metadata[0].name
++  }
++  subject {
++    kind      = "ServiceAccount"
++    name      = kubernetes_service_account_v1.daimyo_personal_dev.metadata[0].name
++    namespace = module.namespace["personal-kube"].name
++  }
++}
++
++resource "kubernetes_role_v1" "daimyo_personal_token_request" {
++  metadata {
++    name      = "daimyo-token-request"
++    namespace = module.namespace["personal-kube"].name
++  }
++  rule {
++    api_groups     = [""]
++    resources      = ["serviceaccounts/token"]
++    resource_names = [kubernetes_service_account_v1.daimyo_personal_dev.metadata[0].name]
++    verbs          = ["create"]
++  }
++}
++
++resource "kubernetes_role_binding_v1" "daimyo_personal_token_request" {
++  metadata {
++    name      = "daimyo-token-request"
++    namespace = module.namespace["personal-kube"].name
++  }
++  role_ref {
++    api_group = "rbac.authorization.k8s.io"
++    kind      = "Role"
++    name      = kubernetes_role_v1.daimyo_personal_token_request.metadata[0].name
++  }
++  subject {
++    kind      = "ServiceAccount"
++    name      = "daimyo-server"
++    namespace = local.daimyo_ns
++  }
++}
+diff --git a/tofu/home/kubernetes/namespace_contracts.tf b/tofu/home/kubernetes/namespace_contracts.tf
+--- a/tofu/home/kubernetes/namespace_contracts.tf
++++ b/tofu/home/kubernetes/namespace_contracts.tf
+@@ -350,6 +350,19 @@
+       exposure                = "none",
+       create_s3_backup_secret = false,
+       description             = "Daimyo org-cicada CRDs (spec §6.1)"
++      source_file             = "tofu/home/kubernetes/daimyo.tf"
++      extra_labels = {
++        "app.kubernetes.io/managed-by" = "opentofu"
++        "app.kubernetes.io/part-of"    = "daimyo"
++      }
++    }
++    "personal-kube" = {
++      tier                    = "guest",
++      owner                   = "daimyo",
++      backup                  = "none",
++      exposure                = "none",
++      create_s3_backup_secret = false,
++      description             = "Daimyo personal Kubernetes grant identities"
+       source_file             = "tofu/home/kubernetes/daimyo.tf"
+       extra_labels = {
+         "app.kubernetes.io/managed-by" = "opentofu"
+diff --git a/tofu/home/openbao_daimyo.tf b/tofu/home/openbao_daimyo.tf
+--- a/tofu/home/openbao_daimyo.tf
++++ b/tofu/home/openbao_daimyo.tf
+@@ -55,6 +55,10 @@
+     path "${local.daimyo_kv_mount}/metadata/orgs/*" {
+       capabilities = ["read", "list"]
+     }
++    # Server-only GitLab administrator credential, outside org grant paths.
++    path "${local.daimyo_kv_mount}/data/daimyo/gitlab-admin" {
++      capabilities = ["read"]
++    }
+   EOT
+ }
+ 
