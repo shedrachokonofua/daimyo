@@ -633,6 +633,8 @@ impl Rig {
                 litellm_upstream: Url::parse("http://litellm.test").expect("url"),
                 api_upstream: Url::parse("http://daimyo.test").expect("url"),
                 git_upstream: Url::parse("http://git.test").expect("url"),
+                git_admin_token_secret: None,
+                git_identity_email_domain: None,
                 tool_approval_timeout_secs: 0,
                 deskplane_release_url: self.cleanup.release_url(),
                 storage: Some(S3Upstream {

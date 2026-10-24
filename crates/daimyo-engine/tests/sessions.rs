@@ -6268,6 +6268,8 @@ fn storage_broker(harness: &Harness) -> Arc<Broker> {
             litellm_upstream: Url::parse("http://litellm.test").unwrap(),
             api_upstream: Url::parse("http://daimyo.test").unwrap(),
             git_upstream: Url::parse("http://git.test").unwrap(),
+            git_admin_token_secret: None,
+            git_identity_email_domain: None,
             tool_approval_timeout_secs: 0,
             deskplane_release_url: harness.cleanup.release_url(),
             storage: Some(daimyo_broker::S3Upstream {

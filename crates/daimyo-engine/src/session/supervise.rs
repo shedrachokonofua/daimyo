@@ -897,6 +897,7 @@ impl Guard {
             }
         };
         let mut spec = self.launch_spec(set.file, restore, journal_restore, presigned, memory)?;
+        crate::config::configure_git_identity(&self.deps, &mut spec).await?;
         let (handle, url) = match self.deps.backend.start(&spec).await {
             Ok(started) => started,
             Err(err @ daimyo_launcher::LaunchError::Restore { .. }) => {
