@@ -183,24 +183,31 @@ pub async fn list_sweep_candidates(conn: &mut PgConnection) -> Result<Vec<SweepC
     )
     .fetch_all(conn)
     .await?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(SweepCandidate {
+    let mut candidates = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = row.id;
+        let grant = GrantRowSql {
+            id,
+            workload_id: row.workload_id,
+            workload_kind: row.workload_kind,
+            name: row.name,
+            kind: row.kind,
+            external_ref: row.external_ref,
+            expires_at: row.expires_at,
+            revoked_at: row.revoked_at,
+        }
+        .into_row();
+        match grant {
+            Ok(grant) => candidates.push(SweepCandidate {
                 org_id: row.org_id,
-                grant: GrantRowSql {
-                    id: row.id,
-                    workload_id: row.workload_id,
-                    workload_kind: row.workload_kind,
-                    name: row.name,
-                    kind: row.kind,
-                    external_ref: row.external_ref,
-                    expires_at: row.expires_at,
-                    revoked_at: row.revoked_at,
-                }
-                .into_row()?,
-            })
-        })
-        .collect()
+                grant,
+            }),
+            Err(err) => {
+                tracing::warn!(org_id = %row.org_id, error = %err, "skipping invalid grant sweep row")
+            }
+        }
+    }
+    Ok(candidates)
 }
 
 /// Lists the distinct tasks whose finish is still owed (§8.4, §9.3).

@@ -1368,6 +1368,120 @@ async fn concurrent_cleanup_workers_claim_one_release_attempt() {
 }
 
 #[tokio::test]
+async fn migrated_session_cleanup_releases_with_the_original_task_subject() {
+    use daimyo_store::sessions::{self, NewSession};
+    use daimyo_types::session::SessionState;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sessions/release"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let broker = Arc::new(broker_with_release(
+        Arc::new(secrets()),
+        Url::parse(&format!("{}/api/sessions/release", server.uri())).unwrap(),
+    ));
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let session = daimyo_types::ids::SessionId::generate();
+    let mut ctx = context();
+    ctx.workload = Workload::Session(session.clone());
+    ctx.session = Some(session.clone());
+    let subject = format!("task:{}/{}/{}/{}", ctx.org, ctx.project, ctx.agent, session);
+    let mut conn = db.connect().await;
+    sessions::insert(
+        &mut conn,
+        &NewSession {
+            id: session.clone(),
+            org: ctx.org.clone(),
+            project: ctx.project.clone(),
+            agent: ctx.agent.clone(),
+            revision: ctx.revision.clone(),
+            turn_operation: parse("shape"),
+            owner: subject.clone(),
+            state: SessionState::Closed,
+            idle_ttl_s: 600,
+            max_lifetime_s: 3600,
+            expires_at: ctx.deadline,
+        },
+    )
+    .await
+    .unwrap();
+    broker
+        .mint(
+            &store,
+            &ctx,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Reconstruct the pre-0045 schema and serialized TaskClaims, then exercise
+    // the actual migration rather than duplicating its JSON rewrite in Rust.
+    sqlx::raw_sql(
+        "UPDATE deskplane_cleanup SET claims = (claims - 'workload') || \
+             jsonb_build_object('task', workload_id); \
+         ALTER TABLE grants_issued DROP CONSTRAINT grants_issued_workload_kind_check, \
+             DROP COLUMN workload_kind; \
+         ALTER TABLE grants_issued RENAME COLUMN workload_id TO task_id; \
+         ALTER INDEX grants_issued_workload_idx RENAME TO grants_issued_task_idx; \
+         ALTER TABLE deskplane_cleanup DROP CONSTRAINT deskplane_cleanup_workload_kind_check, \
+             DROP COLUMN workload_kind; \
+         ALTER TABLE deskplane_cleanup RENAME COLUMN workload_id TO task_id; \
+         ALTER TABLE sandboxes DROP CONSTRAINT sandboxes_owner_kind_check;",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../daimyo-store/migrations/0045_workload_identity.sql"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let (kind, snapshot): (String, Value) = sqlx::query_as(
+        "SELECT workload_kind, claims FROM deskplane_cleanup WHERE workload_id = $1",
+    )
+    .bind(session.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(kind, "session");
+    let claims: daimyo_identity::TaskClaims = serde_json::from_value(snapshot).unwrap();
+    assert_eq!(claims.workload.kind().as_str(), "task");
+    let owner: String = sqlx::query_scalar("SELECT owner FROM sessions WHERE id = $1")
+        .bind(session.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(owner, subject.replacen("task:", "session:", 1));
+
+    broker.cleanup_once(&store).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let auth = requests[0]
+        .headers
+        .get("authorization")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let released = token_claims(auth.strip_prefix("Bearer ").unwrap());
+    assert_eq!(released["sub"], subject);
+    assert_eq!(released["purpose"], "deskplane-release");
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0);
+}
+
+#[tokio::test]
 async fn closed_session_waits_for_durable_retiring_pod_completion() {
     use daimyo_store::sessions::{self, NewSession};
     use daimyo_types::session::SessionState;

@@ -89,15 +89,27 @@ pub async fn due_workloads(conn: &mut PgConnection) -> Result<Vec<Workload>> {
     )
     .fetch_all(conn)
     .await?;
-    rows.into_iter()
-        .map(|row| {
-            let kind: WorkloadKind =
-                parse_enum("Deskplane cleanup workload kind", &row.workload_kind)?;
-            Workload::from_kind(kind, &row.workload_id).map_err(|err| {
-                StoreError::invalid_id("Deskplane cleanup workload", row.workload_id.clone(), err)
-            })
-        })
-        .collect()
+    let mut workloads = Vec::with_capacity(rows.len());
+    for row in rows {
+        let workload =
+            parse_enum::<WorkloadKind>("Deskplane cleanup workload kind", &row.workload_kind)
+                .and_then(|kind| {
+                    Workload::from_kind(kind, &row.workload_id).map_err(|err| {
+                        StoreError::invalid_id(
+                            "Deskplane cleanup workload",
+                            row.workload_id.clone(),
+                            err,
+                        )
+                    })
+                });
+        match workload {
+            Ok(workload) => workloads.push(workload),
+            Err(err) => {
+                tracing::warn!(workload_id = %row.workload_id, error = %err, "skipping invalid Deskplane cleanup row")
+            }
+        }
+    }
+    Ok(workloads)
 }
 
 /// Clears success only if no newer mint replaced the claimed identity.

@@ -94,6 +94,8 @@ impl Broker {
             attempts,
         } in rows
         {
+            // Claims, not the cleanup row's workload kind, define the release
+            // subject: migrated session rows retain their original task: identity.
             let mut claims: TaskClaims = serde_json::from_value(snapshot)
                 .map_err(|_| BrokerError::Grant("invalid Deskplane cleanup identity".into()))?;
             claims.exp = Utc::now() + chrono::Duration::minutes(2);

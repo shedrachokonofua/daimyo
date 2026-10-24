@@ -26,6 +26,32 @@ ALTER TABLE deskplane_cleanup ALTER COLUMN workload_kind SET NOT NULL;
 ALTER TABLE deskplane_cleanup ADD CONSTRAINT deskplane_cleanup_workload_kind_check
     CHECK (workload_kind IN ('task', 'session'));
 
+-- Release must use the subject the original grant was minted under, even for
+-- rows whose workload is now classified as a session. Deskplane matched that
+-- legacy task: subject as Actor.Subject; changing it would leak the lease.
+UPDATE deskplane_cleanup
+SET claims = (claims - 'task') || jsonb_build_object(
+    'workload', jsonb_build_object('kind', 'task', 'id', claims->>'task'))
+WHERE claims ? 'task' AND NOT claims ? 'workload';
+
+-- Authorization-bearing references to a session follow its new principal.
+-- Historical audit and memory author identities deliberately remain unchanged.
+UPDATE sessions SET owner = 'session:' || substr(owner, 6)
+WHERE owner LIKE 'task:%' AND split_part(owner, '/', 4) IN (SELECT id FROM sessions);
+UPDATE tasks SET principal = 'session:' || substr(principal, 6)
+WHERE principal LIKE 'task:%' AND split_part(principal, '/', 4) IN (SELECT id FROM sessions);
+UPDATE a2a_contexts SET principal = 'session:' || substr(principal, 6)
+WHERE principal LIKE 'task:%' AND split_part(principal, '/', 4) IN (SELECT id FROM sessions);
+UPDATE workflow_runs SET principal = 'session:' || substr(principal, 6)
+WHERE principal LIKE 'task:%' AND split_part(principal, '/', 4) IN (SELECT id FROM sessions);
+UPDATE schedules SET owner = 'session:' || substr(owner, 6)
+WHERE owner LIKE 'task:%' AND split_part(owner, '/', 4) IN (SELECT id FROM sessions);
+UPDATE files SET owner = 'session:' || substr(owner, 6)
+WHERE owner LIKE 'task:%' AND split_part(owner, '/', 4) IN (SELECT id FROM sessions);
+UPDATE sandboxes SET owner = 'session:' || substr(owner, 6)
+WHERE owner_kind = 'principal' AND owner LIKE 'task:%'
+    AND split_part(owner, '/', 4) IN (SELECT id FROM sessions);
+
 -- Sandboxes a session pod created were stored as `owner_kind = 'task'` with
 -- the session id as the owner. A session principal now looks its sandboxes
 -- up as `session`, so those rows move with it.
