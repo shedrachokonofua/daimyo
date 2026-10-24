@@ -51,6 +51,8 @@ pub struct EngineConfig {
     /// Image of the built-in `workflow-runner` (§11.5), pinned to a digest;
     /// `None` when the server configures none, and script runs then fail.
     pub runner_image: Option<String>,
+    /// Email domain for per-agent Git attribution; absent uses `daimyo.invalid`.
+    pub git_identity_email_domain: Option<String>,
     /// The longest a session workspace snapshot may run in the sidecar
     /// before it is abandoned and the pod torn down anyway (§11a.2).
     pub snapshot_timeout: Duration,
@@ -107,6 +109,7 @@ impl Default for EngineConfig {
             quota_default_concurrent_tasks: 10,
             sidecar_image: String::new(),
             runner_image: None,
+            git_identity_email_domain: None,
             snapshot_timeout: Duration::from_secs(120),
             session_pod_wait: Duration::from_secs(60),
             grant_handoff: Duration::from_secs(3 * 60),
@@ -128,4 +131,30 @@ impl Default for EngineConfig {
 fn default_replica_id() -> String {
     let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "daimyo".to_owned());
     format!("{host}-{}", std::process::id())
+}
+
+/// Resolve org mode before a task or session pod is launched.
+pub(crate) async fn configure_git_identity(
+    deps: &crate::EngineDeps,
+    launch: &mut daimyo_launcher::LaunchSpec,
+) -> Result<(), String> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
+    let row = daimyo_store::orgs::get(&mut tx, launch.task.org.as_str())
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("org {} is gone", launch.task.org))?;
+    let org: daimyo_types::crd::OrgSpec =
+        serde_json::from_value(row.spec).map_err(|err| err.to_string())?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+    daimyo_launcher::git_identity_env(
+        &mut launch.env,
+        &launch.task,
+        org.git.map(|git| git.identity).unwrap_or_default(),
+        deps.cfg.git_identity_email_domain.as_deref(),
+    );
+    Ok(())
 }

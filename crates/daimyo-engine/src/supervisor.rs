@@ -442,7 +442,10 @@ impl Supervisor {
         if self.cancel_requested().await? {
             return self.cancel_unlaunched().await;
         }
-        let spec = self.launch_spec(grants, files, None, memory);
+        let mut spec = self.launch_spec(grants, files, None, memory);
+        crate::config::configure_git_identity(&self.deps, &mut spec)
+            .await
+            .map_err(StepError::Failed)?;
         let (handle, url) = match self.start_instance(&spec, shutdown).await? {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
@@ -1574,12 +1577,15 @@ impl Supervisor {
                 }
             }
         };
-        let spec = self.launch_spec(
+        let mut spec = self.launch_spec(
             grants,
             files,
             restore,
             crate::memory::ResolvedMounts::default(),
         );
+        crate::config::configure_git_identity(&self.deps, &mut spec)
+            .await
+            .map_err(StepError::Failed)?;
         let (handle, url) = match self.start_instance(&spec, shutdown).await? {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),

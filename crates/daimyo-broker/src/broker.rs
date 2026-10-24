@@ -1,6 +1,6 @@
 //! Minting and revoking the grants a task's sidecar holds (§9.1, §9.3).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -8,7 +8,7 @@ use daimyo_identity::{TaskClaims, TaskTokenIssuer};
 use daimyo_store::Store;
 use daimyo_store::grants::{self, GrantRow};
 use daimyo_types::contract::{InterruptedToolCall, TaskContext};
-use daimyo_types::crd::{GrantAuth, GrantSpec};
+use daimyo_types::crd::{GrantAuth, GrantSpec, SecretRef};
 use daimyo_types::grants::{GrantCredential, GrantsFile, IssuedGrant, JournalSink, SecretString};
 use daimyo_types::ids::{OperationName, OrgName, TaskId};
 use daimyo_types::principal::Actor;
@@ -45,9 +45,6 @@ const KIND_S3: &str = "s3";
 /// `grants_issued.kind` for a tunnel grant.
 const KIND_TUNNEL: &str = "tunnel";
 
-/// Key of the org's GitLab bot token inside `orgs/<org>/gitlab` (Q1).
-const GITLAB_TOKEN_KEY: &str = "token";
-
 /// `grants_issued.kind` and grants-file name of the implicit Daimyo API grant.
 const KIND_DAIMYO_API: &str = "daimyo_api";
 
@@ -76,6 +73,10 @@ pub struct BrokerConfig {
     pub api_upstream: Url,
     /// Git host base URL used when the org sets no `spec.git.baseUrl` (Q2).
     pub git_upstream: Url,
+    /// Server-level OpenBao reference for the GitLab administrator credential.
+    pub git_admin_token_secret: Option<SecretRef>,
+    /// Email domain for per-agent GitLab identities (default `daimyo.invalid`).
+    pub git_identity_email_domain: Option<String>,
     /// The server-held S3 credential an `s3` grant is re-signed with (§9.1):
     /// endpoint, access key id, secret, region. `None` refuses to mint one.
     pub storage: Option<S3Upstream>,
@@ -97,6 +98,8 @@ impl BrokerConfig {
             litellm_upstream,
             api_upstream,
             git_upstream,
+            git_admin_token_secret: None,
+            git_identity_email_domain: None,
             storage: None,
             tool_approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
             deskplane_release_url: None,
@@ -121,7 +124,7 @@ impl BrokerConfig {
 /// Mints per-task grants and revokes them when the task ends (§9).
 pub struct Broker {
     models: Arc<dyn ModelKeys>,
-    secrets: Arc<dyn SecretStore>,
+    pub(crate) secrets: Arc<dyn SecretStore>,
     pub(crate) issuer: Arc<TaskTokenIssuer>,
     pub(crate) cfg: BrokerConfig,
     embedder: Option<Arc<dyn Embedder>>,
@@ -315,6 +318,7 @@ impl Broker {
         recorder: &mut Recorder,
     ) -> Result<Vec<IssuedGrant>> {
         let mut issued = Vec::with_capacity(grants.len() + 1);
+        let mut git_identity = None;
         for spec in grants {
             match (
                 &spec.model,
@@ -344,17 +348,20 @@ impl Broker {
                     });
                 }
                 (None, Some(git_grant), None, None, None, None) => {
-                    let token = self
-                        .secrets
-                        .read(&gitlab_secret_path(&task.org), GITLAB_TOKEN_KEY)
+                    if git_identity.is_none() {
+                        git_identity = Some(self.mint_git_identity(conn, task, grants).await?);
+                    }
+                    let (token, external_ref) =
+                        git_identity.as_ref().expect("git identity initialized");
+                    recorder
+                        .record(conn, &spec.name, KIND_GIT, external_ref.clone())
                         .await?;
-                    recorder.record(conn, &spec.name, KIND_GIT, None).await?;
                     issued.push(IssuedGrant::Git {
                         name: spec.name.clone(),
                         upstream: self.git_upstream(conn, &task.org).await?,
                         repo: git_grant.repo.clone(),
                         access: git_grant.access,
-                        token,
+                        token: token.clone(),
                     });
                 }
                 (None, None, Some(http), None, None, None) => {
@@ -455,17 +462,11 @@ impl Broker {
     /// its rows revoked. A key whose delete fails keeps its unrevoked row, so
     /// the sweep deletes it once the task ends or the grant expires (§9.3).
     async fn roll_back(&self, conn: &mut PgConnection, minted: &[GrantRow]) {
+        let mut deleted = BTreeSet::new();
         for row in minted {
-            if row.kind == KIND_MODEL
-                && let Some(key_id) = &row.external_ref
-                && let Err(err) = self.models.delete(key_id).await
-            {
-                tracing::warn!(
-                    task = %row.task_id,
-                    grant = %row.name,
-                    error = %err,
-                    "a failed mint could not delete its model key; the sweep revokes it"
-                );
+            if let Err(err) = self.delete_external(row, &mut deleted).await {
+                tracing::warn!(task = %row.task_id, grant = %row.name, error = %err,
+                    "failed mint could not delete external credential; the sweep retries");
                 continue;
             }
             if let Err(err) = grants::mark_revoked(conn, &row.id).await {
@@ -493,7 +494,9 @@ impl Broker {
     /// sweeper reads those keys to settle the ledger row, then revokes them.
     pub async fn revoke_except_models(&self, conn: &mut PgConnection, task: &TaskId) -> Result<()> {
         let rows = grants::list_unrevoked_for_task(conn, task).await?;
+        let mut deleted = BTreeSet::new();
         for row in rows.iter().filter(|row| row.kind != KIND_MODEL) {
+            self.delete_external(row, &mut deleted).await?;
             grants::mark_revoked(conn, &row.id).await?;
         }
         Ok(())
@@ -529,13 +532,22 @@ impl Broker {
         pick: impl Fn(&str) -> bool,
     ) -> Result<()> {
         let rows = grants::list_unrevoked_for_task(conn, task).await?;
+        let mut deleted = BTreeSet::new();
         for row in rows.iter().filter(|row| pick(mint_of(&row.id))) {
-            if row.kind == KIND_MODEL
-                && let Some(key_id) = &row.external_ref
-            {
-                self.models.delete(key_id).await?;
-            }
+            self.delete_external(row, &mut deleted).await?;
             grants::mark_revoked(conn, &row.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_external(&self, row: &GrantRow, deleted: &mut BTreeSet<String>) -> Result<()> {
+        if let Some(reference) = &row.external_ref {
+            if row.kind == KIND_GIT && !deleted.contains(reference) {
+                self.revoke_git_pat(reference).await?;
+                deleted.insert(reference.clone());
+            } else if row.kind == KIND_MODEL {
+                self.models.delete(reference).await?;
+            }
         }
         Ok(())
     }
@@ -739,11 +751,6 @@ async fn revision_tool_policies(
             task.revision
         ))
     })
-}
-
-/// OpenBao path of the org's GitLab bot token (Q1).
-fn gitlab_secret_path(org: &OrgName) -> String {
-    format!("orgs/{org}/gitlab")
 }
 
 impl Broker {

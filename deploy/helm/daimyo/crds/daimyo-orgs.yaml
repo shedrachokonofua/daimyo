@@ -48,6 +48,13 @@ spec:
                     format: uri
                     nullable: true
                     type: string
+                  identity:
+                    default: orgToken
+                    description: Authentication mode; absent preserves the org's shared-token behavior.
+                    enum:
+                    - orgToken
+                    - perAgent
+                    type: string
                 type: object
               issuers:
                 description: Trusted OIDC issuers.

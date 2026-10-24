@@ -54,8 +54,8 @@ impl Broker {
     /// complete (§9.3).
     ///
     /// A grant is revoked exactly once: a second sweep finds it already
-    /// revoked and skips it. Model grants also have their LiteLLM key deleted;
-    /// git and http grants hold no external reference.
+    /// revoked and skips it. Model grants have their LiteLLM key deleted;
+    /// per-agent git grants have their GitLab PAT deleted.
     pub async fn sweep(
         &self,
         store: &daimyo_store::Store,
@@ -89,6 +89,9 @@ impl Broker {
                     tracing::warn!(%task, error = %error, "sweep could not revoke the task's grants");
                 }
             }
+        }
+        if let Err(error) = self.sweep_git_pats(store).await {
+            tracing::warn!(%error, "sweep could not clean up GitLab PATs; next sweep retries");
         }
         let mut conn = store.engine_conn().await?;
 

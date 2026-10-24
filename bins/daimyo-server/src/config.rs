@@ -7,7 +7,7 @@ use daimyo_config::{HarnessImages, RUNNER_AGENT};
 use daimyo_engine::EngineConfig;
 use daimyo_events::NatsAuth;
 use daimyo_identity::OpenBaoAuthMethod;
-use daimyo_types::crd::HarnessKind;
+use daimyo_types::crd::{HarnessKind, SecretRef};
 use serde::Deserialize;
 use url::Url;
 
@@ -321,6 +321,12 @@ pub enum SecretsKind {
 pub struct GitSection {
     /// Base URL used when the org sets no `spec.git.baseUrl`.
     pub default_base_url: Url,
+    /// Server-scoped OpenBao reference to the GitLab administrator token.
+    #[serde(default)]
+    pub admin_token_secret: Option<SecretRef>,
+    /// Email domain of per-agent identities; absent uses `daimyo.invalid`.
+    #[serde(default)]
+    pub identity_email_domain: Option<String>,
 }
 
 /// S3-compatible object storage holding archives, artifacts and audit exports (Q5).
@@ -763,6 +769,25 @@ impl Roles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_admin_identity_settings_are_optional() {
+        let legacy: GitSection =
+            toml::from_str("defaultBaseUrl = 'https://gitlab.example'").unwrap();
+        assert_eq!(legacy.default_base_url.as_str(), "https://gitlab.example/");
+        assert!(legacy.admin_token_secret.is_none());
+        assert!(legacy.identity_email_domain.is_none());
+        let configured: GitSection = toml::from_str(
+            "defaultBaseUrl = 'https://gitlab.example'\nidentityEmailDomain = 'bots.example'\n[adminTokenSecret]\npath = 'kv/daimyo/gitlab-admin'\nkey = 'token'",
+        ).unwrap();
+        assert_eq!(
+            configured.identity_email_domain.as_deref(),
+            Some("bots.example")
+        );
+        let secret = configured.admin_token_secret.unwrap();
+        assert_eq!(secret.path, "kv/daimyo/gitlab-admin");
+        assert_eq!(secret.key, "token");
+    }
 
     /// The dev config plus the `[launcher]` section `scripts/dev-native.sh` supplies.
     fn dev(extra: &str) -> Result<Config, toml::de::Error> {

@@ -1,0 +1,277 @@
+//! Per-agent GitLab identities, tracked memberships and orphan-token cleanup.
+
+use std::collections::BTreeMap;
+
+use chrono::{Duration, Utc};
+use daimyo_store::{Store, git_identities};
+use daimyo_types::contract::TaskContext;
+use daimyo_types::crd::{GitAccess, GitConfig, GitIdentityMode, GrantSpec};
+use daimyo_types::git_pattern::RepoPattern;
+use daimyo_types::grants::SecretString;
+use sqlx::{Connection, PgConnection};
+
+use crate::broker::Broker;
+use crate::error::{BrokerError, Result};
+use crate::gitlab::{GitlabAdmin, MemberOf};
+
+impl Broker {
+    pub(crate) async fn gitlab_admin(&self) -> Result<GitlabAdmin> {
+        let secret = self.cfg.git_admin_token_secret.as_ref().ok_or_else(|| {
+            BrokerError::Grant(
+                "git.adminTokenSecret is required for perAgent GitLab identities".into(),
+            )
+        })?;
+        let token = self
+            .secrets
+            .read(&secret.path, &secret.key)
+            .await
+            .map_err(|_| BrokerError::Grant("could not read git.adminTokenSecret".into()))?;
+        Ok(GitlabAdmin::new(self.cfg.git_upstream.clone(), token))
+    }
+
+    pub(crate) async fn mint_git_identity(
+        &self,
+        conn: &mut PgConnection,
+        task: &TaskContext,
+        grants: &[GrantSpec],
+    ) -> Result<(SecretString, Option<String>)> {
+        let git = daimyo_store::orgs::get(conn, task.org.as_str())
+            .await?
+            .and_then(|row| row.spec.get("git").cloned())
+            .map(serde_json::from_value::<GitConfig>)
+            .transpose()
+            .map_err(|_| BrokerError::Grant("invalid org git configuration".into()))?;
+        if git
+            .as_ref()
+            .is_none_or(|git| git.identity == GitIdentityMode::OrgToken)
+        {
+            let token = self
+                .secrets
+                .read(&format!("orgs/{}/gitlab", task.org), "token")
+                .await?;
+            return Ok((token, None));
+        }
+        if let Some(base) = git.as_ref().and_then(|git| git.base_url.as_ref())
+            && base != &self.cfg.git_upstream
+        {
+            return Err(BrokerError::Grant(
+                "perAgent GitLab identities require the org's spec.git.baseUrl to match the server's git.defaultBaseUrl; the administrator credential is only sent to the configured host".into(),
+            ));
+        }
+        let admin = self.gitlab_admin().await?;
+        let mut tx = conn.begin().await.map_err(daimyo_store::StoreError::from)?;
+        git_identities::lock_reconcile(&mut tx, task.org.as_str(), task.agent.as_str()).await?;
+        let user =
+            match git_identities::get(&mut tx, task.org.as_str(), task.agent.as_str()).await? {
+                Some(identity) => to_u64(identity.gitlab_user_id)?,
+                None => {
+                    let username = format!("daimyo-{}-{}", task.org, task.agent);
+                    let email = format!(
+                        "{}.{}@{}",
+                        task.agent,
+                        task.org,
+                        self.cfg
+                            .git_identity_email_domain
+                            .as_deref()
+                            .unwrap_or("daimyo.invalid")
+                    );
+                    let user = admin.ensure_user(&username, &username, &email).await?;
+                    git_identities::upsert(
+                        &mut tx,
+                        task.org.as_str(),
+                        task.agent.as_str(),
+                        to_i64(user)?,
+                    )
+                    .await?;
+                    user
+                }
+            };
+        let desired = desired_memberships(grants)?;
+        let owned =
+            git_identities::list_memberships(&mut tx, task.org.as_str(), task.agent.as_str())
+                .await?;
+        let mut added = Vec::new();
+        let reconciled = async {
+            for row in &owned {
+                let kind = member_kind(&row.kind)?;
+                match desired.get(&(row.kind.clone(), row.path.clone())) {
+                    None => {
+                        admin
+                            .remove_member_by_id(kind, to_u64(row.gitlab_id)?, user)
+                            .await?;
+                        git_identities::delete_membership(
+                            &mut tx,
+                            task.org.as_str(),
+                            task.agent.as_str(),
+                            &row.kind,
+                            &row.path,
+                        )
+                        .await?;
+                    }
+                    Some(level) => {
+                        let membership = admin.ensure_member(kind, &row.path, user, *level).await?;
+                        if membership.access_level != *level {
+                            admin
+                                .set_member_level(kind, membership.gitlab_id, user, *level)
+                                .await?;
+                        }
+                        git_identities::upsert_membership(
+                            &mut tx,
+                            &git_identities::MembershipRow {
+                                org_id: task.org.to_string(),
+                                agent: task.agent.to_string(),
+                                kind: row.kind.clone(),
+                                path: row.path.clone(),
+                                gitlab_id: to_i64(membership.gitlab_id)?,
+                                access_level: i16::from(*level),
+                            },
+                        )
+                        .await?;
+                    }
+                }
+            }
+            for ((kind, path), level) in &desired {
+                if owned
+                    .iter()
+                    .any(|row| &row.kind == kind && &row.path == path)
+                {
+                    continue;
+                }
+                let member = member_kind(kind)?;
+                let membership = admin.ensure_member(member, path, user, *level).await?;
+                // Never take ownership of a membership an operator added.
+                if membership.added {
+                    added.push((member, membership.gitlab_id));
+                    git_identities::upsert_membership(
+                        &mut tx,
+                        &git_identities::MembershipRow {
+                            org_id: task.org.to_string(),
+                            agent: task.agent.to_string(),
+                            kind: kind.clone(),
+                            path: path.clone(),
+                            gitlab_id: to_i64(membership.gitlab_id)?,
+                            access_level: i16::from(*level),
+                        },
+                    )
+                    .await?;
+                }
+            }
+            Ok::<(), BrokerError>(())
+        }
+        .await;
+        if let Err(error) = reconciled {
+            for (kind, id) in added {
+                if let Err(cleanup) = admin.remove_member_by_id(kind, id, user).await {
+                    tracing::warn!(%cleanup, gitlab_id = id, "could not undo a membership added by a failed identity reconcile");
+                }
+            }
+            drop(tx);
+            return Err(error);
+        }
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        let writes = grants
+            .iter()
+            .filter_map(|grant| grant.git.as_ref())
+            .any(|git| git.access == GitAccess::Write);
+        let scopes = if writes {
+            ["write_repository"]
+        } else {
+            ["read_repository"]
+        };
+        let (id, token) = admin
+            .create_pat(
+                user,
+                &format!("daimyo:{}", task.id),
+                &scopes,
+                (Utc::now() + Duration::days(1)).date_naive(),
+            )
+            .await?;
+        Ok((SecretString::new(token), Some(format!("gitlab-pat:{id}"))))
+    }
+
+    pub(crate) async fn revoke_git_pat(&self, reference: &str) -> Result<()> {
+        let Some(id) = reference.strip_prefix("gitlab-pat:") else {
+            return Ok(());
+        };
+        let id = id
+            .parse()
+            .map_err(|_| BrokerError::Grant("invalid GitLab PAT reference".into()))?;
+        self.gitlab_admin().await?.revoke_pat(id).await
+    }
+
+    /// Finds PATs minted just before a crash, including those without grant rows.
+    pub(crate) async fn sweep_git_pats(&self, store: &Store) -> Result<()> {
+        if self.cfg.git_admin_token_secret.is_none() {
+            return Ok(());
+        }
+        let mut conn = store.engine_conn().await?;
+        let identities = git_identities::list(&mut conn).await?;
+        if identities.is_empty() {
+            return Ok(());
+        }
+        let admin = self.gitlab_admin().await?;
+        let terminal: Vec<String> = daimyo_types::task::TaskState::ALL
+            .iter()
+            .filter(|state| state.is_terminal())
+            .map(ToString::to_string)
+            .collect();
+        for identity in identities {
+            for pat in admin.list_pats(to_u64(identity.gitlab_user_id)?).await? {
+                if pat.revoked {
+                    continue;
+                }
+                let Some(task) = pat.name.strip_prefix("daimyo:") else {
+                    continue;
+                };
+                if task.parse::<daimyo_types::ids::TaskId>().is_err() {
+                    continue;
+                }
+                let done: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = $1 AND org_id = $3 AND state = ANY($2::text[])) OR EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND org_id = $3 AND state = 'closed')"
+                ).bind(task).bind(&terminal).bind(&identity.org_id).fetch_one(&mut *conn).await.map_err(daimyo_store::StoreError::from)?;
+                if done && let Err(error) = admin.revoke_pat(pat.id).await {
+                    tracing::warn!(%error, pat_id = pat.id, "GitLab orphan PAT revocation failed; sweep retries");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn desired_memberships(grants: &[GrantSpec]) -> Result<BTreeMap<(String, String), u8>> {
+    let mut desired = BTreeMap::new();
+    for git in grants.iter().filter_map(|grant| grant.git.as_ref()) {
+        let (kind, path) = match RepoPattern::parse(&git.repo).map_err(BrokerError::Grant)? {
+            RepoPattern::Group(path) => ("group", path),
+            RepoPattern::Exact(path) => ("project", path),
+        };
+        let level = if git.access == GitAccess::Write {
+            30
+        } else {
+            20
+        };
+        desired
+            .entry((kind.to_owned(), path))
+            .and_modify(|old: &mut u8| *old = (*old).max(level))
+            .or_insert(level);
+    }
+    Ok(desired)
+}
+
+fn member_kind(kind: &str) -> Result<MemberOf> {
+    match kind {
+        "group" => Ok(MemberOf::Group),
+        "project" => Ok(MemberOf::Project),
+        _ => Err(BrokerError::Grant(
+            "invalid tracked GitLab membership kind".into(),
+        )),
+    }
+}
+fn to_i64(id: u64) -> Result<i64> {
+    id.try_into()
+        .map_err(|_| BrokerError::Grant("GitLab id exceeds database range".into()))
+}
+fn to_u64(id: i64) -> Result<u64> {
+    id.try_into()
+        .map_err(|_| BrokerError::Grant("negative GitLab id in database".into()))
+}

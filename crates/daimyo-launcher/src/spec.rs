@@ -10,6 +10,29 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+/// Add non-secret Git attribution for a per-agent GitLab identity.
+pub fn git_identity_env(
+    env: &mut BTreeMap<String, String>,
+    task: &TaskContext,
+    mode: daimyo_types::crd::GitIdentityMode,
+    email_domain: Option<&str>,
+) {
+    if mode != daimyo_types::crd::GitIdentityMode::PerAgent {
+        return;
+    }
+    let username = format!("daimyo-{}-{}", task.org, task.agent);
+    let email = format!(
+        "{}.{}@{}",
+        task.agent,
+        task.org,
+        email_domain.unwrap_or("daimyo.invalid")
+    );
+    env.insert("GIT_AUTHOR_NAME".to_owned(), username.clone());
+    env.insert("GIT_COMMITTER_NAME".to_owned(), username);
+    env.insert("GIT_AUTHOR_EMAIL".to_owned(), email.clone());
+    env.insert("GIT_COMMITTER_EMAIL".to_owned(), email);
+}
+
 /// Everything a backend needs to start one task (§8.3).
 ///
 /// `grants` holds secrets, so this type's `Debug` output redacts it.

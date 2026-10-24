@@ -271,6 +271,19 @@ pub struct Secrets {
     pub openbao_path: String,
 }
 
+/// How the broker authenticates the org's GitLab grants.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum GitIdentityMode {
+    /// Use the org's shared GitLab token (the backwards-compatible default).
+    #[default]
+    OrgToken,
+    /// Reconcile an agent user and mint a revocable token for each task.
+    PerAgent,
+}
+
 /// The org's Git host (§9.1).
 ///
 /// The base URL every `git` grant of the org points its sidecar at.
@@ -280,6 +293,9 @@ pub struct GitConfig {
     /// GitLab base URL override; absent uses the server's configured host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<Url>,
+    /// Authentication mode; absent preserves the org's shared-token behavior.
+    #[serde(default)]
+    pub identity: GitIdentityMode,
     /// Permitted repository patterns; empty allows any valid pattern.
     #[serde(default)]
     pub allowed_repos: Vec<String>,
@@ -2177,6 +2193,19 @@ mod tests {
         assert!(spec.git.is_none());
         let rendered = serde_json::to_value(&spec).unwrap();
         assert!(rendered["git"].is_null(), "git must be omitted when unset");
+    }
+
+    #[test]
+    fn git_identity_defaults_to_org_token_and_accepts_per_agent() {
+        let legacy: GitConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(legacy.identity, GitIdentityMode::OrgToken);
+        let per_agent: GitConfig = serde_json::from_value(json!({"identity": "perAgent"})).unwrap();
+        assert_eq!(per_agent.identity, GitIdentityMode::PerAgent);
+        assert_eq!(
+            serde_json::to_value(per_agent).unwrap()["identity"],
+            "perAgent"
+        );
+        assert!(serde_json::from_value::<GitConfig>(json!({"identity": "other"})).is_err());
     }
 
     #[test]

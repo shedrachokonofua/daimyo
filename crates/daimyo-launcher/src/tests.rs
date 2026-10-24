@@ -104,6 +104,50 @@ fn the_task_pod_matches_the_spec() {
     insta::assert_yaml_snapshot!("task-pod", pod);
 }
 
+#[test]
+fn git_attribution_reaches_only_per_agent_pods() {
+    use daimyo_types::crd::GitIdentityMode;
+
+    for (mode, domain, expected_email) in [
+        (GitIdentityMode::OrgToken, None, None),
+        (
+            GitIdentityMode::PerAgent,
+            None,
+            Some("marrow.seven30@daimyo.invalid"),
+        ),
+        (
+            GitIdentityMode::PerAgent,
+            Some("bots.example"),
+            Some("marrow.seven30@bots.example"),
+        ),
+    ] {
+        let mut spec = spec();
+        crate::git_identity_env(&mut spec.env, &spec.task, mode, domain);
+        let pod = manifest::task_objects(&spec, &config()).pod;
+        let containers = pod.spec.unwrap().containers;
+        let agent = containers
+            .iter()
+            .find(|c| c.name == AGENT_CONTAINER)
+            .unwrap();
+        let vars: BTreeMap<_, _> = agent
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|v| (v.name.as_str(), v.value.as_deref().unwrap()))
+            .collect();
+        for name in ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"] {
+            assert_eq!(
+                vars.get(name).copied(),
+                expected_email.map(|_| "daimyo-seven30-marrow")
+            );
+        }
+        for name in ["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"] {
+            assert_eq!(vars.get(name).copied(), expected_email);
+        }
+    }
+}
+
 /// Regression (J-D10): the sidecar had no env, so it could neither continue
 /// the task's trace nor export its spans.
 #[test]

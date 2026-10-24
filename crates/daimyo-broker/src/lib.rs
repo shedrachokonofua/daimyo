@@ -9,6 +9,8 @@
 mod broker;
 mod cleanup;
 mod error;
+mod git_identity;
+pub mod gitlab;
 mod model;
 mod secrets;
 mod sweep;
