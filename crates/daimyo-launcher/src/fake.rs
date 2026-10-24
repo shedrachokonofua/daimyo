@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use daimyo_a2a::testing::EchoAgent;
-use daimyo_types::grants::GrantsFile;
+use daimyo_types::grants::{GrantsFile, SecretBinding};
 use url::Url;
 
 use crate::backend::{Backend, Handle};
@@ -23,6 +23,8 @@ pub struct FakeBackend {
     execs: Mutex<Vec<(String, Vec<String>)>>,
     /// The grants file each live task's sidecar would read now.
     grants: Mutex<HashMap<String, GrantsFile>>,
+    bindings: Mutex<HashMap<String, SecretBinding>>,
+    next_binding: std::sync::atomic::AtomicU64,
 }
 
 impl FakeBackend {
@@ -32,6 +34,8 @@ impl FakeBackend {
             agents: Mutex::new(HashMap::new()),
             execs: Mutex::new(Vec::new()),
             grants: Mutex::new(HashMap::new()),
+            bindings: Mutex::new(HashMap::new()),
+            next_binding: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -73,6 +77,45 @@ impl Default for FakeBackend {
 
 #[async_trait]
 impl Backend for FakeBackend {
+    async fn prepare_grants(
+        &self,
+        context: &daimyo_types::contract::TaskContext,
+    ) -> Result<SecretBinding, LaunchError> {
+        let mut bindings = self.bindings.lock().expect("fake backend lock");
+        Ok(bindings
+            .entry(context.id.to_string())
+            .or_insert_with(|| SecretBinding {
+                name: crate::manifest::object_name(&context.id, "-grants"),
+                uid: format!(
+                    "fake-secret-{}",
+                    self.next_binding
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ),
+            })
+            .clone())
+    }
+
+    async fn grant_binding(&self, handle: &Handle) -> Result<SecretBinding, LaunchError> {
+        self.bindings
+            .lock()
+            .expect("fake backend lock")
+            .get(&task_of(handle)?)
+            .cloned()
+            .ok_or_else(|| LaunchError::Handle("task has no reserved grants Secret".to_owned()))
+    }
+
+    async fn discard_unrecorded(
+        &self,
+        _namespace: &str,
+        task: &daimyo_types::ids::TaskId,
+    ) -> Result<(), LaunchError> {
+        self.bindings
+            .lock()
+            .expect("fake backend lock")
+            .remove(task.as_str());
+        Ok(())
+    }
+
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         let url = EchoAgent::spawn().await.map_err(LaunchError::Fake)?;
         let task = spec.task.id.to_string();
@@ -111,6 +154,10 @@ impl Backend for FakeBackend {
         let task = task_of(handle)?;
         self.agents.lock().expect("fake backend lock").remove(&task);
         self.grants.lock().expect("fake backend lock").remove(&task);
+        self.bindings
+            .lock()
+            .expect("fake backend lock")
+            .remove(&task);
         Ok(())
     }
 

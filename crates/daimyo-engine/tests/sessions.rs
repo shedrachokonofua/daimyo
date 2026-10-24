@@ -188,6 +188,7 @@ impl Harness {
             webhooks: Vec::new(),
             git: None,
             tool_policies: Vec::new(),
+            kubernetes: None,
         })
         .unwrap();
         if let Some(object) = spec.as_object_mut() {
@@ -349,6 +350,7 @@ async fn seed(
                 mcp: None,
                 s3: None,
                 tunnel: None,
+                kubernetes: None,
             }],
             extra,
         ]
@@ -6574,6 +6576,7 @@ fn s3_grant(prefix: &str, access: S3Access) -> GrantSpec {
                 access,
             }],
         }),
+        kubernetes: None,
     }
 }
 

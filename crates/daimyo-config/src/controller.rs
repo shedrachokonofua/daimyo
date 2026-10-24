@@ -274,6 +274,23 @@ async fn mirror_agent(
             message,
         ));
     }
+    let service_accounts = org_row
+        .as_ref()
+        .and_then(|row| row.spec.pointer("/kubernetes/serviceAccounts"))
+        .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+        .transpose();
+    let kubernetes_validation = match service_accounts {
+        Ok(allowed) => {
+            compile::validate_kubernetes_grants(&agent.grants, allowed.as_deref().unwrap_or(&[]))
+        }
+        Err(error) => Err(format!("org kubernetes.serviceAccounts: {error}")),
+    };
+    if let Err(message) = kubernetes_validation {
+        spec_failures.push(compile::not_ready(
+            compile::ConditionReason::KubernetesGrantInvalid,
+            message,
+        ));
+    }
     let compiled = match compiled {
         Ok(revision) if spec_failures.is_empty() => Ok(revision),
         Ok(_) => Err(spec_failures),

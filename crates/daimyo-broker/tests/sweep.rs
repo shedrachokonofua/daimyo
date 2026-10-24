@@ -164,6 +164,7 @@ fn _model_grant_shape() -> GrantSpec {
         mcp: None,
         s3: None,
         tunnel: None,
+        kubernetes: None,
     }
 }
 

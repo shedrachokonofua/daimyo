@@ -1,4 +1,5 @@
-//! Mint and revoke against a wiremock LiteLLM and a fresh database.
+//! Mint and revoke against a wiremock LiteLLM, a fake Kubernetes API and a
+//! fresh database.
 //!
 //! Needs the dev stack: `task dev:up`, then
 //! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-broker`.
@@ -11,9 +12,9 @@ use daimyo_identity::{IssueError, Signer, SignerError};
 use daimyo_store::Store;
 use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{
-    GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, ModelGrant, SecretRef,
+    GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, KubernetesGrant, ModelGrant, SecretRef,
 };
-use daimyo_types::grants::IssuedGrant;
+use daimyo_types::grants::{IssuedGrant, SecretBinding};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
@@ -23,7 +24,7 @@ use url::Url;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use daimyo_broker::{Broker, BrokerConfig};
+use daimyo_broker::{Broker, BrokerConfig, KubernetesTokens};
 
 /// Signs nothing: the tests only check the claims the broker asks to sign.
 struct RecordingSigner;
@@ -142,6 +143,7 @@ fn model_grant() -> GrantSpec {
         mcp: None,
         s3: None,
         tunnel: None,
+        kubernetes: None,
     }
 }
 
@@ -157,6 +159,24 @@ fn git_grant() -> GrantSpec {
         mcp: None,
         s3: None,
         tunnel: None,
+        kubernetes: None,
+    }
+}
+
+/// A Kubernetes grant naming a ServiceAccount in the org's `<org>-tasks`
+/// namespace.
+fn kubernetes_grant(service_account: &str) -> GrantSpec {
+    GrantSpec {
+        name: "kube".into(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: Some(KubernetesGrant {
+            service_account: service_account.into(),
+        }),
     }
 }
 
@@ -245,6 +265,38 @@ async fn fixture() -> Fixture {
         Arc::new(StaticSecrets),
     );
     Fixture { broker, litellm }
+}
+
+/// A fake Kubernetes API and the client the broker sends TokenRequests
+/// through. It answers `<org>-tasks/dev`'s token request with `bound-token`
+/// and expects `expect` of them; a refusal test passes 0.
+async fn kubernetes_api(expect: u64) -> (MockServer, KubernetesTokens) {
+    let api = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v1/namespaces/seven30-tasks/serviceaccounts/dev/token",
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenRequest",
+            "metadata": {},
+            "spec": {"audiences": []},
+            "status": {
+                "token": "bound-token",
+                "expirationTimestamp": "2026-10-08T12:05:00Z"
+            }
+        })))
+        .expect(expect)
+        .mount(&api)
+        .await;
+    let client = kube::Client::try_from(kube::Config::new(api.uri().parse().expect("api uri")))
+        .expect("kube client");
+    let tokens = KubernetesTokens::new(
+        client,
+        Url::parse(&api.uri()).expect("api url"),
+        "test-cluster-ca".into(),
+    );
+    (api, tokens)
 }
 
 #[tokio::test]
@@ -462,6 +514,7 @@ fn http_grant(path: &str) -> GrantSpec {
         mcp: None,
         s3: None,
         tunnel: None,
+        kubernetes: None,
     }
 }
 
@@ -644,6 +697,202 @@ async fn revoking_superseded_sets_keeps_the_current_one() {
     .await
     .expect("count");
     assert_eq!(open, 0);
+}
+
+/// A `kubernetes` grant against a fake API: the broker sends a TokenRequest
+/// bound to the launcher-reserved Secret, the issued file carries the bearer
+/// and cluster CA, and the recorded row names only the namespace and
+/// ServiceAccount. Revoking marks that row revoked and never calls the API.
+#[tokio::test]
+async fn kubernetes_mint_issues_a_secret_bound_token_and_revoke_only_marks_the_row() {
+    let fix = fixture().await;
+    let task = context();
+    let (_db, store, mut conn) = fresh_db().await;
+    daimyo_store::orgs::upsert(
+        &mut conn,
+        "seven30",
+        &json!({"kubernetes": {"serviceAccounts": ["dev"]}}),
+        1,
+    )
+    .await
+    .expect("org row");
+
+    let (api, tokens) = kubernetes_api(1).await;
+    let broker = fix.broker.with_kubernetes(tokens);
+    let api_url = Url::parse(&api.uri()).expect("api url");
+    let binding = SecretBinding {
+        name: "task-grants".into(),
+        uid: "secret-uid".into(),
+    };
+    let expected_expiry = (task.deadline + Duration::minutes(5) - Utc::now())
+        .num_seconds()
+        .max(600);
+    let set = broker
+        .mint_set_for_secret(
+            &store,
+            &task,
+            None,
+            &[kubernetes_grant("dev")],
+            &operation(),
+            None,
+            &binding,
+        )
+        .await
+        .expect("mint");
+
+    let requests = api.received_requests().await.expect("api requests");
+    assert_eq!(requests.len(), 1, "the broker makes one TokenRequest");
+    assert_eq!(requests[0].method.as_str(), "POST");
+    assert_eq!(
+        requests[0].url.path(),
+        "/api/v1/namespaces/seven30-tasks/serviceaccounts/dev/token"
+    );
+    let body: Value = requests[0].body_json().expect("token request body");
+    assert_eq!(body["spec"]["audiences"], json!([]));
+    assert_eq!(
+        body["spec"]["boundObjectRef"],
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "name": "task-grants",
+            "uid": "secret-uid",
+        })
+    );
+    let expiry = body["spec"]["expirationSeconds"]
+        .as_i64()
+        .expect("expirationSeconds");
+    assert!(
+        (expiry - expected_expiry).abs() <= 5,
+        "expiry {expiry}s drifted from {expected_expiry}s"
+    );
+
+    assert_eq!(set.file.grants.len(), 2);
+    match &set.file.grants[0] {
+        IssuedGrant::Kubernetes {
+            name,
+            upstream,
+            ca_pem,
+            token,
+        } => {
+            assert_eq!(name, "kube");
+            assert_eq!(upstream, &api_url);
+            assert_eq!(ca_pem, "test-cluster-ca");
+            assert_eq!(token.expose(), "bound-token");
+        }
+        other => panic!("first grant is the Kubernetes credential, got {other:?}"),
+    }
+    match &set.file.grants[1] {
+        IssuedGrant::DaimyoApi { .. } => {}
+        other => panic!("second grant is the daimyo api token, got {other:?}"),
+    }
+
+    let (kind, external_ref): (String, Option<String>) = sqlx::query_as(
+        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'kube'",
+    )
+    .bind(task.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("kubernetes row");
+    assert_eq!(kind, "kubernetes");
+    assert_eq!(external_ref.as_deref(), Some("seven30-tasks/dev"));
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT row_to_json(g)::text FROM grants_issued g WHERE task_id = $1")
+            .bind(task.id.as_str())
+            .fetch_all(&mut conn)
+            .await
+            .expect("stored rows");
+    assert!(
+        stored.iter().all(|row| !row.contains("bound-token")),
+        "the token must not be stored in grants_issued: {stored:?}"
+    );
+
+    broker.revoke(&mut conn, &task.id).await.expect("revoke");
+
+    let (kind, external_ref, revoked): (String, Option<String>, bool) = sqlx::query_as(
+        "SELECT kind, external_ref, revoked_at IS NOT NULL FROM grants_issued \
+         WHERE task_id = $1 AND name = 'kube'",
+    )
+    .bind(task.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("revoked row");
+    assert_eq!(kind, "kubernetes");
+    assert_eq!(external_ref.as_deref(), Some("seven30-tasks/dev"));
+    assert!(revoked, "revoke marks the Kubernetes grant revoked");
+    let after = api.received_requests().await.expect("api requests");
+    assert_eq!(
+        after.len(),
+        1,
+        "revoking a Secret-bound token does not call the API: {after:?}"
+    );
+}
+
+/// A Kubernetes grant is refused before any TokenRequest when it has no
+/// Secret binding or names a ServiceAccount the org does not allowlist.
+#[tokio::test]
+async fn kubernetes_mint_refuses_a_missing_binding_or_a_disallowed_service_account() {
+    let fix = fixture().await;
+    let (_db, store, mut conn) = fresh_db().await;
+    daimyo_store::orgs::upsert(
+        &mut conn,
+        "seven30",
+        &json!({"kubernetes": {"serviceAccounts": ["dev"]}}),
+        1,
+    )
+    .await
+    .expect("org row");
+
+    let (api, tokens) = kubernetes_api(0).await;
+    let broker = fix.broker.with_kubernetes(tokens);
+
+    let missing = broker
+        .mint(
+            &store,
+            &context(),
+            None,
+            &[kubernetes_grant("dev")],
+            &operation(),
+            None,
+        )
+        .await
+        .expect_err("a Kubernetes grant without the Secret binding is refused");
+    assert!(missing.to_string().contains("Secret binding"), "{missing}");
+
+    let binding = SecretBinding {
+        name: "task-grants".into(),
+        uid: "secret-uid".into(),
+    };
+    let disallowed = broker
+        .mint_set_for_secret(
+            &store,
+            &context(),
+            None,
+            &[kubernetes_grant("prod")],
+            &operation(),
+            None,
+            &binding,
+        )
+        .await
+        .expect_err("a ServiceAccount outside the org allowlist is refused");
+    assert!(
+        disallowed
+            .to_string()
+            .contains("not in org seven30 kubernetes.serviceAccounts"),
+        "{disallowed}"
+    );
+
+    assert!(
+        api.received_requests()
+            .await
+            .expect("api requests")
+            .is_empty(),
+        "neither refusal may send a TokenRequest"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM grants_issued")
+        .fetch_one(&mut conn)
+        .await
+        .expect("count");
+    assert_eq!(rows, 0, "a refused Kubernetes grant records nothing");
 }
 
 /// Keeps [`IssueError`] in the broker's error conversion so a signature change fails here.

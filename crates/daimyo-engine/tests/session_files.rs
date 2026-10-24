@@ -215,6 +215,7 @@ impl Harness {
             webhooks: Vec::new(),
             git: None,
             tool_policies: Vec::new(),
+            kubernetes: None,
         })
         .unwrap();
         if let Some(object) = spec.as_object_mut() {
@@ -358,6 +359,7 @@ async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
             mcp: None,
             s3: None,
             tunnel: None,
+            kubernetes: None,
         }],
         sandboxes: Vec::new(),
         calls: Vec::new(),

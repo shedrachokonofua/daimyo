@@ -73,22 +73,48 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         config.public_base_url.clone(),
         signer.clone(),
     ));
-    let backend = backend(&config).await?;
+    let kubernetes_client =
+        match config.launcher.kind {
+            LauncherKind::Kata => Some(kube::Client::try_default().await.map_err(|err| {
+                Error::Usage(format!("launcher.kind = kata needs a cluster: {err}"))
+            })?),
+            LauncherKind::Fake => None,
+        };
+    let backend = backend(&config, kubernetes_client.clone()).await?;
     let llm = Arc::new(LiteLlm::new(
         config.litellm.upstream.clone(),
         daimyo_types::grants::SecretString::new(read_secret(&config.litellm.admin_key_file)?),
     ));
     // The same gateway embeds memory documents (§11c.3): `LiteLlm` is the
     // broker's `Embedder`, so the indexer never sees a key.
-    let broker = Arc::new(
-        Broker::new(
-            llm.clone(),
-            issuer.clone(),
-            broker_config(&config)?,
-            secrets.clone(),
-        )
-        .with_embedder(llm),
-    );
+    let mut broker = Broker::new(
+        llm.clone(),
+        issuer.clone(),
+        broker_config(&config)?,
+        secrets.clone(),
+    )
+    .with_embedder(llm);
+    if let Some(client) = kubernetes_client {
+        match std::fs::read_to_string(&config.kubernetes.ca_file) {
+            Ok(ca_pem) => {
+                broker = broker.with_kubernetes(daimyo_broker::KubernetesTokens::new(
+                    client,
+                    config.kubernetes.api_server.clone(),
+                    ca_pem,
+                ));
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = %config.kubernetes.ca_file.display(), "Kubernetes CA file absent; Kubernetes grants are unavailable");
+            }
+            Err(source) => {
+                return Err(Error::Listen {
+                    addr: config.kubernetes.ca_file.display().to_string(),
+                    source,
+                });
+            }
+        }
+    }
+    let broker = Arc::new(broker);
 
     let storage = daimyo_archive::StorageConfig {
         endpoint: config.storage.endpoint.clone(),
@@ -612,7 +638,7 @@ async fn signer(
 }
 
 /// The launch backend the config selects.
-async fn backend(config: &Config) -> Result<Arc<dyn Backend>, Error> {
+async fn backend(config: &Config, client: Option<kube::Client>) -> Result<Arc<dyn Backend>, Error> {
     match config.launcher.kind {
         LauncherKind::Fake => Ok(Arc::new(FakeBackend::new())),
         LauncherKind::Kata => {
@@ -626,8 +652,8 @@ async fn backend(config: &Config) -> Result<Arc<dyn Backend>, Error> {
             // The sidecar exports its proxy spans where the server does (§15.4).
             cfg.otlp_traces_endpoint = config.otel.endpoint.clone();
             Ok(Arc::new(KataPodBackend::new(
-                kube::Client::try_default().await.map_err(|err| {
-                    Error::Usage(format!("launcher.kind = kata needs a cluster: {err}"))
+                client.ok_or_else(|| {
+                    Error::Usage("launcher.kind = kata needs a cluster".to_owned())
                 })?,
                 cfg,
             )))

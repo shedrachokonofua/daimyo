@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use daimyo_types::grants::GrantsFile;
+use daimyo_types::grants::{GrantsFile, SecretBinding};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -24,6 +24,24 @@ pub struct Handle(pub Value);
 /// agent still there?"); `finish` tears the task down idempotently.
 #[async_trait]
 pub trait Backend: Send + Sync {
+    /// Reserves an empty per-task Secret before bound credentials are minted.
+    /// No workload may be scheduled by this operation.
+    async fn prepare_grants(
+        &self,
+        _context: &daimyo_types::contract::TaskContext,
+    ) -> Result<SecretBinding, LaunchError> {
+        Err(LaunchError::Handle(
+            "this backend cannot reserve grants".to_owned(),
+        ))
+    }
+
+    /// Reads the existing grants Secret's identity without modifying its data.
+    async fn grant_binding(&self, _handle: &Handle) -> Result<SecretBinding, LaunchError> {
+        Err(LaunchError::Handle(
+            "this backend cannot bind grants".to_owned(),
+        ))
+    }
+
     /// Creates the task and waits until the agent answers `/readyz` (300 s).
     ///
     /// Returns the handle to persist and the base URL the engine opens the A2A

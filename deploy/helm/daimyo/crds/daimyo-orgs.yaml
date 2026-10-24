@@ -108,6 +108,17 @@ spec:
                   - principal
                   type: object
                 type: array
+              kubernetes:
+                description: Allowed Kubernetes identities; absent permits no Kubernetes grants.
+                nullable: true
+                properties:
+                  serviceAccounts:
+                    default: []
+                    description: Explicit allowlist; empty permits no Kubernetes grants.
+                    items:
+                      type: string
+                    type: array
+                type: object
               namespaces:
                 description: Config and task namespaces.
                 properties:

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use daimyo_types::grants::GrantsFile;
+use daimyo_types::grants::{GrantsFile, SecretBinding};
 use k8s_openapi::api::core::v1::{ConfigMap, ContainerStateTerminated, Pod, Secret};
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::{Client, Resource, ResourceExt};
@@ -85,6 +85,46 @@ impl PodHandle {
 
 #[async_trait]
 impl Backend for KataPodBackend {
+    async fn prepare_grants(
+        &self,
+        context: &daimyo_types::contract::TaskContext,
+    ) -> Result<SecretBinding, LaunchError> {
+        let namespace = daimyo_types::crd::tasks_namespace(&context.org);
+        let secret = Secret {
+            metadata: kube::api::ObjectMeta {
+                name: Some(manifest::object_name(&context.id, "-grants")),
+                namespace: Some(namespace.clone()),
+                labels: Some(std::collections::BTreeMap::from([
+                    (manifest::LABEL_ORG.to_owned(), context.org.to_string()),
+                    (
+                        manifest::LABEL_PROJECT.to_owned(),
+                        context.project.to_string(),
+                    ),
+                    (manifest::LABEL_AGENT.to_owned(), context.agent.to_string()),
+                    (manifest::LABEL_TASK.to_owned(), context.id.to_string()),
+                ])),
+                ..Default::default()
+            },
+            type_: Some("Opaque".to_owned()),
+            ..Default::default()
+        };
+        let secret = create(
+            &Api::<Secret>::namespaced(self.client.clone(), &namespace),
+            &secret,
+        )
+        .await?;
+        secret_binding(&secret)
+    }
+
+    async fn grant_binding(&self, handle: &Handle) -> Result<SecretBinding, LaunchError> {
+        let handle = PodHandle::from_handle(handle)?;
+        let secret = Api::<Secret>::namespaced(self.client.clone(), &handle.namespace)
+            .get(&handle.secret)
+            .await
+            .map_err(LaunchError::Kubernetes)?;
+        secret_binding(&secret)
+    }
+
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         let objects = manifest::task_objects(spec, &self.cfg);
         let handle = PodHandle {
@@ -101,13 +141,16 @@ impl Backend for KataPodBackend {
                 url,
             )),
             Err(error) => {
-                // A failed start leaves nothing behind. A session retries
-                // under the same names and `create` adopts what exists, so a
-                // leftover Secret would hand the next pod revoked grants.
-                if let Err(cleanup) = self
-                    .discard_unrecorded(&handle.namespace, &spec.task.id)
-                    .await
-                {
+                // Readiness retries reuse tokens bound to the reserved Secret.
+                let cleanup = if spec.grants.grants.iter().any(|grant| {
+                    matches!(grant, daimyo_types::grants::IssuedGrant::Kubernetes { .. })
+                }) {
+                    self.remove_workload(&handle).await
+                } else {
+                    self.discard_unrecorded(&handle.namespace, &spec.task.id)
+                        .await
+                };
+                if let Err(cleanup) = cleanup {
                     return Err(LaunchError::Handle(format!(
                         "failed start ({error}) could not be cleaned up: {cleanup}"
                     )));
@@ -420,11 +463,32 @@ impl KataPodBackend {
         handle: &PodHandle,
     ) -> Result<Url, LaunchError> {
         let namespace = &handle.namespace;
-        create(
-            &Api::<Secret>::namespaced(self.client.clone(), namespace),
-            &objects.secret,
-        )
-        .await?;
+        let secrets = Api::<Secret>::namespaced(self.client.clone(), namespace);
+        match secrets
+            .create(&PostParams::default(), &objects.secret)
+            .await
+        {
+            Ok(_) => {}
+            Err(kube::Error::Api(status)) if status.is_already_exists() => {
+                // Keep the reserved UID: replacing this object invalidates tokens.
+                let secret = secrets
+                    .get(&objects.secret.name_any())
+                    .await
+                    .map_err(LaunchError::Kubernetes)?;
+                if secret.data != objects.secret.data {
+                    let patch = serde_json::json!({ "data": objects.secret.data });
+                    secrets
+                        .patch(
+                            &secret.name_any(),
+                            &PatchParams::default(),
+                            &Patch::Merge(&patch),
+                        )
+                        .await
+                        .map_err(LaunchError::Kubernetes)?;
+                }
+            }
+            Err(error) => return Err(create_error(error)),
+        }
         create(
             &Api::<ConfigMap>::namespaced(self.client.clone(), namespace),
             &objects.config_map,
@@ -436,6 +500,23 @@ impl KataPodBackend {
         )
         .await?;
         self.wait_ready(handle).await
+    }
+
+    async fn remove_workload(&self, handle: &PodHandle) -> Result<(), LaunchError> {
+        delete_with_params(
+            &Api::<Pod>::namespaced(self.client.clone(), &handle.namespace),
+            &handle.pod,
+            &DeleteParams {
+                grace_period_seconds: Some(0),
+                ..Default::default()
+            },
+        )
+        .await?;
+        delete(
+            &Api::<ConfigMap>::namespaced(self.client.clone(), &handle.namespace),
+            &handle.config_map,
+        )
+        .await
     }
 
     /// Deletes the pod, the Secret and the ConfigMap; missing ones are fine.
@@ -615,6 +696,19 @@ fn start_error(handle: &PodHandle, timeout: Duration, detail: &str) -> LaunchErr
         timeout,
         detail: detail.to_owned(),
     }
+}
+
+fn secret_binding(secret: &Secret) -> Result<SecretBinding, LaunchError> {
+    let uid = secret
+        .metadata
+        .uid
+        .clone()
+        .filter(|uid| !uid.is_empty())
+        .ok_or_else(|| LaunchError::Handle("grants Secret has no UID".to_owned()))?;
+    Ok(SecretBinding {
+        name: secret.name_any(),
+        uid,
+    })
 }
 
 /// Creates `object`, treating "already exists" as success so a retried start

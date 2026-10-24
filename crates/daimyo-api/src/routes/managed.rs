@@ -644,6 +644,21 @@ pub(crate) async fn write_agent(
             message,
         ));
     }
+    if let Err(message) = daimyo_config::validate_kubernetes_grants(
+        &typed.grants,
+        org_spec
+            .kubernetes
+            .as_ref()
+            .map(|kubernetes| kubernetes.service_accounts.as_slice())
+            .unwrap_or(&[]),
+    ) {
+        conditions.push(daimyo_types::crd::Condition::new(
+            "Ready",
+            "False",
+            daimyo_config::ConditionReason::KubernetesGrantInvalid.as_str(),
+            message,
+        ));
+    }
     conditions.extend(validate_tunnel_grants(&typed));
     conditions.extend(daimyo_config::validate_agent_cel(&typed));
     conditions.extend(daimyo_config::validate_agent_schedules(

@@ -352,6 +352,7 @@ struct DurableBackend {
     fail_starts: AtomicU64,
     /// Locates that fail once each: a supervisor reading the instance errors.
     fail_locates: AtomicU64,
+    fail_finishes: AtomicU64,
     failed_starts: AtomicU64,
     hold_starts: AtomicU64,
     start_entered: tokio::sync::Notify,
@@ -506,6 +507,15 @@ impl Backend for DurableBackend {
     }
 
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        if self
+            .fail_finishes
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(LaunchError::Handle("scripted finish failure".to_owned()));
+        }
         let task = task_of(handle)?;
         if let Some(instance) = self.agents.lock().expect("backend lock").remove(&task) {
             instance.stop.cancel();
@@ -591,6 +601,7 @@ impl Rig {
             webhooks: Vec::new(),
             git: None,
             tool_policies: Vec::new(),
+            kubernetes: None,
         })
         .unwrap();
         let mut tx = store.engine_tx().await.expect("tx");
@@ -787,6 +798,7 @@ async fn seed_agent(
             mcp: None,
             s3: None,
             tunnel: None,
+            kubernetes: None,
         }],
         sandboxes: Vec::new(),
         calls: vec!["grader.grade".to_owned()],
@@ -962,6 +974,15 @@ fn resume_durable(max_resumes: Option<u8>) -> Option<DurabilitySpec> {
 /// A pod deleted mid-task resumes from the journal and completes (§8.7).
 #[tokio::test]
 async fn a_pod_deleted_mid_task_resumes_and_completes() {
+    deleted_task_resumes_and_completes(false).await;
+}
+
+#[tokio::test]
+async fn a_resume_cleanup_failure_does_not_spend_another_resume() {
+    deleted_task_resumes_and_completes(true).await;
+}
+
+async fn deleted_task_resumes_and_completes(fail_cleanup: bool) {
     let rig = Rig::new(resume_durable(Some(3))).await;
     let deps = rig.deps(Duration::from_secs(30));
     let admission = Admission::new(deps.clone());
@@ -984,6 +1005,9 @@ async fn a_pod_deleted_mid_task_resumes_and_completes() {
     };
     rig.wait_for_state(&created.id, TaskState::Running).await;
     // The pod dies mid-turn.
+    if fail_cleanup {
+        rig.backend.fail_finishes.store(1, Ordering::SeqCst);
+    }
     rig.backend.kill(created.id.as_str());
     let row = rig.terminal(&created.id).await;
     shutdown.cancel();

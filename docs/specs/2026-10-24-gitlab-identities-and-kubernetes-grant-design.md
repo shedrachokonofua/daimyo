@@ -6,7 +6,7 @@ Three changes, in build order:
 
 1. **Group git grants.** `git.repo` accepts `<group>/*`.
 2. **Per-agent GitLab identities.** The broker gives each agent its own GitLab user and mints a short-lived token per task, instead of handing every agent the org's shared bot token.
-3. **Kubernetes grant.** The broker mints a pod-bound ServiceAccount token, and the sidecar proxies the API server, so kubectl works without any credential entering the agent container.
+3. **Kubernetes grant.** The broker mints a ServiceAccount token bound to the task's grants Secret, and the sidecar proxies the API server, so kubectl works without any credential entering the agent container.
 
 ## 1. Group git grants
 
@@ -38,12 +38,12 @@ GitLab cannot verify an external OIDC token for git or API auth, but an instance
 
 Task pods are cut off from the API server on purpose. aether's `daimyo_tasks_egress` has `egressDeny: toEntities [kube-apiserver]`, added to close isolation finding D3 (`docs/e2e/2026-10-10-b-identity-authz-isolation.md:359`), and pods run with `automountServiceAccountToken: false`. This grant opens a scoped, audited path without undoing D3 for agents that lack it.
 
-- **Shape.** `kubernetes = { serviceAccount = "dev" }`. The grant names a ServiceAccount in the org's kube namespace `<org>-kube`. Daimyo never writes RBAC: the operator binds that ServiceAccount. For Orion's `dev` agent that is read-only on the whole cluster (decided 2026-10-24): `view` cluster-wide, plus a `cluster-read` ClusterRole with get/list/watch on the cluster-scoped and custom resources `view` leaves out (nodes, persistentvolumes, storageclasses, customresourcedefinitions and the CRD groups `holmes-readonly` already lists, `aether/tofu/home/kubernetes/holmesgpt.tf:215`). Never Secrets, and no create/update/delete or subresource writes (`pods/exec`, `pods/portforward`). `Org.spec.kubernetes.serviceAccounts` allowlists the names an org's agents may use. Daimyo's RBAC gains `create` on `serviceaccounts/token` in `<org>-kube` namespaces only, never cluster-wide.
-- **Mint.** A TokenRequest for `<org>-kube/<serviceAccount>`, `boundObjectRef` = the task pod, `expirationSeconds` = deadline + 5 min (Kubernetes minimum 600). It dies with the pod even if revocation is missed. `grants_issued` records kind `kubernetes` with the ServiceAccount as `external_ref`. Session pods renew through the superseding mint, like every other grant.
-- **Proxy.** A new sidecar listener on `ports::KUBERNETES = 15008` forwards to `Server.spec.kubernetes.apiServer` (default `https://kubernetes.default.svc`) with the cluster CA and injects `Authorization: Bearer <token>`. It strips any client credential and streams responses (already true, `bins/daimyo-sidecar/src/proxy.rs:217-270`), which is all `get`, `logs -f` and `--watch` need. Path filtering is RBAC's job; the sidecar adds none. HTTP upgrade passthrough (`exec`, `attach`, `port-forward`) is out of scope while every ServiceAccount is read-only; a request that asks to upgrade is refused with 501 rather than half-proxied.
-- **Agent side.** The launcher writes `/run/daimyo/kubeconfig` (one cluster `server: http://127.0.0.1:15008`, no user credentials) and sets `KUBECONFIG`. The token never enters the agent container.
+- **Shape.** `kubernetes = { serviceAccount = "dev" }`. The grant names a ServiceAccount in the org's task namespace `<org>-tasks`, alongside its binding Secret. Daimyo never writes RBAC: the operator binds that ServiceAccount. For Orion's `dev` agent that is read-only on the whole cluster (decided 2026-10-24): `view` cluster-wide, plus a `cluster-read` ClusterRole with get/list/watch on the cluster-scoped and custom resources `view` leaves out (nodes, persistentvolumes, storageclasses, customresourcedefinitions and the CRD groups `holmes-readonly` already lists, `aether/tofu/home/kubernetes/holmesgpt.tf:215`). Never Secrets, and no create/update/delete or subresource writes (`pods/exec`, `pods/portforward`). `Org.spec.kubernetes.serviceAccounts` explicitly allowlists the names an org's agents may use; absent or empty permits none. Names must be DNS subdomains. Daimyo's RBAC gains `create` on `serviceaccounts/token` in `<org>-tasks` namespaces only, never cluster-wide.
+- **Mint and lifecycle.** Before minting, the launcher reserves an empty, task-labelled grants Secret in `<org>-tasks` and returns its name and UID. No Pod or ConfigMap is created at this stage. The broker issues a TokenRequest for `<org>-tasks/<serviceAccount>` with `boundObjectRef` identifying that Secret and `expirationSeconds` = deadline + 5 min (Kubernetes minimum 600). Only after minting succeeds does start populate the same Secret with the full grants file, create the ConfigMap, then create the Pod. There are no dummy credentials or unbound TokenRequests. Readiness retries preserve the reserved Secret UID; a durable relaunch that deletes the old Secret remints against the new reservation. Session renewals read the existing Secret binding without modifying its data, mint a superseding set, and write it only after mint succeeds. Deleting the Secret invalidates its bound tokens even if revocation is missed. `grants_issued` records kind `kubernetes` with the ServiceAccount as `external_ref`.
+- **Proxy.** A new sidecar listener on `ports::KUBERNETES = 15009` forwards to server configuration `kubernetes.apiServer` (default `https://kubernetes.default.svc`) with `kubernetes.caFile` (default `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`) and injects `Authorization: Bearer <token>`. Port 15008 remains the existing tool-decision endpoint. It strips any client credential and streams responses, which is all `get`, `logs -f` and `--watch` need. Path filtering is RBAC's job; the sidecar adds none. HTTP upgrade passthrough (`exec`, `attach`, `port-forward`) is out of scope while every ServiceAccount is read-only; a request that asks to upgrade is refused with 501 rather than half-proxied.
+- **Agent side.** The launcher writes `/run/daimyo/kubeconfig` (one cluster `server: http://127.0.0.1:15009`, no user credentials) and sets `KUBECONFIG`. The token never enters the agent container.
 - **Network.** The launcher labels pods that hold a kubernetes grant `daimyo.shdr.ch/kubernetes: "true"`. aether keeps the kube-apiserver `egressDeny` for every other task pod: its `endpointSelector` excludes the label, because Cilium deny beats allow. A second policy allows kube-apiserver for labelled pods only. The agent container shares the pod network but holds no credential, so a direct call is anonymous.
-- **Audit.** Kubernetes audit logs show the ServiceAccount and the bound pod name (`authentication.kubernetes.io/pod-name`), which ties every call to a task.
+- **Audit.** Kubernetes audit events identify the ServiceAccount and, on clusters that issue token IDs, `user.extra["authentication.kubernetes.io/credential-id"] = JTI=<uuid>`. They do not include the bound Secret's name or UID. Daimyo records the task-to-ServiceAccount grant mapping in `grants_issued` (`kind = kubernetes`, `external_ref = <org>-tasks/<sa>`), but does not record the token JTI or automatically correlate API calls to tasks. An operator can match an API call's credential-id to the `authentication.kubernetes.io/issued-credential-id` annotation on the TokenRequest `create` audit event made by Daimyo's server account. That event names the binding Secret (`task-<lowercased task id>-grants`, with its UID) in its request object only when the audit policy logs `serviceaccounts/token` at `Request` level or higher. Without that correlation, API calls from tasks sharing a ServiceAccount are indistinguishable.
 
 ## Errors
 
@@ -51,7 +51,7 @@ Task pods are cut off from the API server on purpose. aether's `daimyo_tasks_egr
 - **ServiceAccount not on the org allowlist.** The revision fails compile with `KubernetesGrantInvalid`.
 - **Admin token missing, GitLab unreachable, or user/membership/PAT creation failing.** The mint fails and the task fails as for any grant mint error, naming the GitLab call; no partial token is left behind.
 - **PAT revocation failure.** Logged, and retried by the sweeper. The PAT expires the next day at the latest.
-- **TokenRequest failure.** The mint fails. The ServiceAccount missing from `<org>-kube` is reported as such.
+- **TokenRequest failure.** The mint fails. The ServiceAccount missing from `<org>-tasks` is reported as such.
 
 ## Tests
 
@@ -64,14 +64,15 @@ Task pods are cut off from the API server on purpose. aether's `daimyo_tasks_egr
   - revoke and sweeper delete the PAT;
   - `orgToken` mode is unchanged.
 - **Kubernetes:**
-  - the broker builds the TokenRequest against a fake API with the pod binding and expiry;
+  - the broker builds the TokenRequest against a fake API with the Secret binding and expiry;
   - the sidecar injects auth, strips client auth, streams a watch, and refuses an upgrade request with 501;
   - the launcher snapshot has the kubeconfig and label only when the grant is present.
+  - launcher tests prove reservation creates only an empty Secret, start populates that same Secret before ConfigMap and Pod creation, and renewal binding reads do not mutate it.
 - **E2E** on daimyo-dev: an agent with `so/*` write pushes a branch to a scratch project and opens an MR. The same agent cannot push to `main` or to a `seven30` repo without a grant. With a read-only `dev` ServiceAccount, `kubectl get pods -A`, `kubectl get nodes` and `kubectl logs -f` succeed; `kubectl get secrets -A`, `kubectl delete pod` and `kubectl exec` are refused.
 
 ## aether follow-up
 
 1. **Org config.** `Org` `personal`: `git = { identity = "perAgent", allowedRepos = ["so/*", "seven30/*"] }` and `kubernetes = { serviceAccounts = ["dev"] }`.
 2. **Server and GitLab.** Server `git.adminTokenSecret`, backed by an admin user token with `api` (plus `admin_mode` if admin mode is on), stored in OpenBao.
-3. **Kube namespace and RBAC.** Namespace `personal-kube`, ServiceAccount `dev` bound to `view` (ClusterRoleBinding) and a new read-only `cluster-read` ClusterRole as above. Daimyo Role `serviceaccounts/token create` in `personal-kube`.
+3. **Task namespace and RBAC.** Use the existing namespace `personal-tasks`, ServiceAccount `dev` bound to `view` (ClusterRoleBinding) and a new read-only `cluster-read` ClusterRole as above. Daimyo Role `serviceaccounts/token create` in `personal-tasks`.
 4. **Network.** `daimyo_tasks_egress`: exclude the kubernetes label from the kube-apiserver deny, and add the allow policy for it.

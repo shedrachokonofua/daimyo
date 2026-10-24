@@ -29,6 +29,9 @@ pub struct Config {
     pub secrets: SecretsSection,
     /// The default Git host git grants point at (§9.1, Q2).
     pub git: GitSection,
+    /// Kubernetes API endpoint and trust root for grants (§9.1).
+    #[serde(default)]
+    pub kubernetes: KubernetesSection,
     #[serde(default = "default_listen")]
     pub listen: String,
     /// Socket address of the cluster-internal metrics listener (`GET /metrics`, Q7).
@@ -78,6 +81,26 @@ pub struct Config {
     /// Lost-notification backstop shared by the database work loops.
     #[serde(default)]
     pub polling: PollingSection,
+}
+
+/// Kubernetes API configuration; credentials stay in the broker and sidecar.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct KubernetesSection {
+    /// API server reached by the sidecar.
+    pub api_server: Url,
+    /// PEM CA bundle read by the server when minting a Kubernetes grant.
+    pub ca_file: PathBuf,
+}
+
+impl Default for KubernetesSection {
+    fn default() -> Self {
+        Self {
+            api_server: Url::parse("https://kubernetes.default.svc")
+                .expect("static Kubernetes URL"),
+            ca_file: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt".into(),
+        }
+    }
 }
 
 /// Idle database polling is a backstop; transactional notifications wake work immediately.
@@ -769,6 +792,23 @@ impl Roles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kubernetes_defaults_and_overrides() {
+        let defaults: KubernetesSection = toml::from_str("").unwrap();
+        assert_eq!(
+            defaults.api_server.as_str(),
+            "https://kubernetes.default.svc/"
+        );
+        assert_eq!(
+            defaults.ca_file,
+            PathBuf::from("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+        );
+        let custom: KubernetesSection =
+            toml::from_str("apiServer = 'https://cluster.example'\ncaFile = '/etc/cluster-ca.pem'")
+                .unwrap();
+        assert_eq!(custom.api_server.as_str(), "https://cluster.example/");
+        assert_eq!(custom.ca_file, PathBuf::from("/etc/cluster-ca.pem"));
+    }
 
     #[test]
     fn git_admin_identity_settings_are_optional() {
