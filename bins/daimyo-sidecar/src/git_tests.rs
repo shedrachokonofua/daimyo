@@ -459,3 +459,156 @@ async fn git_proxy_rejects_paths_outside_the_repository() {
         403
     );
 }
+
+/// §1: `so/*` grants every project under the group, subgroups included.
+#[tokio::test]
+async fn git_group_grant_clones_and_pushes_into_a_subgroup() {
+    let _server = SERVER.lock().await;
+    let scratch = TempDir::new("group");
+    let backend = GitBackend {
+        root: scratch.0.clone(),
+    };
+    backend.repo("so/sub/b");
+    let upstream = spawn_backend(backend).await;
+    let _sidecar = start_sidecar(&upstream, "so/*", GitAccess::Write).await;
+
+    let work = scratch.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let clone = git_output(
+        &work,
+        &[
+            "clone",
+            &format!("http://127.0.0.1:{}/so/sub/b.git", ports::GIT),
+            ".",
+        ],
+    )
+    .await;
+    assert!(
+        clone.status.success(),
+        "clone failed: {}",
+        String::from_utf8_lossy(&clone.stderr)
+    );
+    assert!(work.join(".git").is_dir(), "clone produced a work tree");
+
+    git(&work, &["config", "user.email", "agent@daimyo.test"]).await;
+    git(&work, &["config", "user.name", "daimyo agent"]).await;
+    std::fs::write(work.join("plan.md"), "# shaped\n").unwrap();
+    git(&work, &["add", "plan.md"]).await;
+    git(&work, &["commit", "-m", "shape the plan"]).await;
+
+    git(&work, &["push", "origin", "HEAD:refs/heads/main"]).await;
+
+    let upstream_head = git(
+        &scratch.0.join("so/sub/b.git"),
+        &["log", "--format=%s", "-n", "1", "refs/heads/main"],
+    )
+    .await;
+    assert_eq!(upstream_head, "shape the plan");
+    assert_eq!(
+        git(
+            &scratch.0.join("so/sub/b.git"),
+            &["rev-parse", "refs/heads/main"]
+        )
+        .await,
+        git(&work, &["rev-parse", "HEAD"]).await
+    );
+}
+
+/// §1: a `so/*` read grant still refuses `git-receive-pack`.
+#[tokio::test]
+async fn git_group_read_grant_refuses_a_push() {
+    let _server = SERVER.lock().await;
+    let scratch = TempDir::new("group-readonly");
+    let backend = GitBackend {
+        root: scratch.0.clone(),
+    };
+    backend.repo("so/sub/b");
+    let upstream = spawn_backend(backend).await;
+    let _sidecar = start_sidecar(&upstream, "so/*", GitAccess::Read).await;
+
+    let work = scratch.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let clone = git_output(
+        &work,
+        &[
+            "clone",
+            &format!("http://127.0.0.1:{}/so/sub/b.git", ports::GIT),
+            ".",
+        ],
+    )
+    .await;
+    assert!(
+        clone.status.success(),
+        "clone failed: {}",
+        String::from_utf8_lossy(&clone.stderr)
+    );
+
+    git(&work, &["config", "user.email", "agent@daimyo.test"]).await;
+    git(&work, &["config", "user.name", "daimyo agent"]).await;
+    std::fs::write(work.join("plan.md"), "# shaped\n").unwrap();
+    git(&work, &["add", "plan.md"]).await;
+    git(&work, &["commit", "-m", "shape the plan"]).await;
+
+    let pushed = git_output(&work, &["push", "origin", "HEAD:refs/heads/main"]).await;
+    assert!(
+        !pushed.status.success(),
+        "a read grant must refuse a push: {}",
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+    let stderr = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pushed.stdout),
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+    assert!(
+        stderr.contains("403") || stderr.contains("forbidden") || stderr.contains("denied"),
+        "the failure is the sidecar's 403: {stderr}"
+    );
+}
+
+/// §1: `so2` merely shares a prefix with `so`; it is not inside `so/*`.
+#[tokio::test]
+async fn git_group_grant_refuses_a_repository_outside_the_group() {
+    let _server = SERVER.lock().await;
+    let scratch = TempDir::new("group-scope");
+    let backend = GitBackend {
+        root: scratch.0.clone(),
+    };
+    backend.repo("so2/a");
+    let upstream = spawn_backend(backend).await;
+    let _sidecar = start_sidecar(&upstream, "so/*", GitAccess::Write).await;
+
+    assert_eq!(
+        get_status(&format!(
+            "http://127.0.0.1:{}/so2/a.git/info/refs?service=git-upload-pack",
+            ports::GIT
+        ))
+        .await,
+        403
+    );
+
+    let work = scratch.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let clone = git_output(
+        &work,
+        &[
+            "clone",
+            &format!("http://127.0.0.1:{}/so2/a.git", ports::GIT),
+            ".",
+        ],
+    )
+    .await;
+    assert!(
+        !clone.status.success(),
+        "a clone outside the group must be refused"
+    );
+    let stderr = format!(
+        "{}{}",
+        String::from_utf8_lossy(&clone.stdout),
+        String::from_utf8_lossy(&clone.stderr)
+    );
+    assert!(
+        stderr.contains("403") || stderr.contains("forbidden") || stderr.contains("denied"),
+        "the failure is the sidecar's 403: {stderr}"
+    );
+}

@@ -116,6 +116,85 @@ fn open_config() -> ControllerConfig {
     }
 }
 
+fn git_grant(repo: &str) -> daimyo_types::crd::GrantSpec {
+    serde_json::from_value(json!({
+        "name": "source", "git": {"repo": repo, "access": "read"}
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn malformed_git_pattern_is_git_grant_invalid() {
+    let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    spec.grants = vec![git_grant("so/*/project")];
+    let conditions = compile_revision(
+        &spec,
+        Some(&json!({})),
+        &InMemorySchemas::new(),
+        &HarnessImages::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        conditions
+            .iter()
+            .any(|c| c.reason == reason::GIT_GRANT_INVALID)
+    );
+}
+
+#[tokio::test]
+async fn git_grants_are_bounded_by_the_org_allowlist() {
+    let store = fresh_store().await;
+    let mut generation = 0;
+    for (allowed, repo, ready) in [
+        (json!(["so/*"]), "so2/project", false),
+        (json!(["so/project"]), "so/*", false),
+        (json!(["so/*"]), "so/sub/*", true),
+        (json!([]), "other/sub/*", true),
+    ] {
+        generation += 1;
+        let mut conn = store.engine_conn().await.unwrap();
+        daimyo_store::orgs::upsert(
+            &mut conn,
+            org().as_str(),
+            &json!({
+                "git": {"allowedRepos": allowed},
+                "secrets": {"openbaoPath": "orgs/seven30"}
+            }),
+            generation,
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+        spec.grants = vec![git_grant(repo)];
+        let (outcome, conditions) = reconcile_agent(
+            &store,
+            &InMemorySchemas::new(),
+            &org(),
+            &agent_name(),
+            generation,
+            &spec,
+            Some(&bundle(&[(1, json!({}))])),
+            &open_config(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            matches!(outcome, ReconcileOutcome::Compiled { ready: true, .. }),
+            ready,
+            "{repo}: {outcome:?} {conditions:?}"
+        );
+        if !ready {
+            assert!(
+                conditions
+                    .iter()
+                    .any(|c| c.reason == reason::GIT_GRANT_INVALID)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn tag_only_image_is_not_ready_with_image_not_digest() {
     let failure = compile_revision(
@@ -1385,100 +1464,115 @@ fn scripted_kube(
 /// `SecretOutsideOrg` instead of leaving it ready until the mint refuses it.
 #[tokio::test]
 async fn an_org_change_recompiles_its_agents() {
-    let store = fresh_store().await;
-    let config = open_config();
-    let labels = BTreeMap::from([(INSTANCE_LABEL.to_owned(), config.instance.clone())]);
-    let mut conn = store.engine_conn().await.unwrap();
-    daimyo_store::orgs::upsert(
-        &mut conn,
-        org().as_str(),
-        &json!({"secrets": {"openbaoPath": "orgs/seven30"}}),
-        1,
-    )
-    .await
-    .unwrap();
-    drop(conn);
-
-    // Generation 1 of the agent compiles ready inside the org's path.
-    let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
-    spec.grants = vec![http_secret_grant("orgs/seven30/gitlab")];
-    let (outcome, conditions) = reconcile_agent(
-        &store,
-        &InMemorySchemas::new(),
-        &org(),
-        &agent_name(),
-        1,
-        &spec,
-        Some(&bundle(&[(1, json!({"prompt": "hi"}))])),
-        &config,
-    )
-    .await
-    .expect("reconcile");
-    assert!(
-        matches!(outcome, ReconcileOutcome::Compiled { ready: true, .. }),
-        "{outcome:?}"
-    );
-    let mut live = Agent::new(agent_name().as_str(), spec);
-    live.metadata.namespace = Some("org-seven30".to_owned());
-    live.metadata.uid = Some("agent-uid".to_owned());
-    live.metadata.generation = Some(1);
-    live.metadata.resource_version = Some("1".to_owned());
-    live.metadata.labels = Some(labels.clone());
-    live.status = Some(Status { conditions });
-
-    // The org moves its secrets elsewhere: generation 2.
-    let mut changed: Org = serde_json::from_value(json!({
-        "apiVersion": "daimyo.shdr.ch/v1alpha1",
-        "kind": "Org",
-        "metadata": {"name": org().as_str(), "uid": "org-uid", "generation": 2},
-        "spec": {
-            "issuers": [],
-            "namespaces": {"config": "org-seven30", "tasks": "seven30-tasks"},
-            "storage": {"bucket": "daimyo"},
-            "secrets": {"openbaoPath": "orgs/other"},
-        },
-    }))
-    .expect("org");
-    changed.metadata.labels = Some(labels);
-    let agents = json!({
-        "apiVersion": "daimyo.shdr.ch/v1alpha1",
-        "kind": "AgentList",
-        "metadata": {"resourceVersion": "2"},
-        "items": [&live],
-    });
-    let (client, mut requests) = scripted_kube(vec![
-        agents,
-        serde_json::to_value(&live).unwrap(),
-        serde_json::to_value(&changed).unwrap(),
-    ]);
-    apply_org(&store, client, &changed, &config)
+    for git_scope in [false, true] {
+        let store = fresh_store().await;
+        let config = open_config();
+        let labels = BTreeMap::from([(INSTANCE_LABEL.to_owned(), config.instance.clone())]);
+        let mut conn = store.engine_conn().await.unwrap();
+        daimyo_store::orgs::upsert(
+            &mut conn,
+            org().as_str(),
+            &json!({"secrets": {"openbaoPath": "orgs/seven30"}}),
+            1,
+        )
         .await
-        .expect("org applied");
+        .unwrap();
+        drop(conn);
 
-    let (list, _) = requests.recv().await.unwrap();
-    assert!(
-        list.starts_with("GET /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/agents?")
-            && list.contains("labelSelector="),
-        "{list}"
-    );
-    let (patch, body) = requests.recv().await.unwrap();
-    assert!(
-        patch.starts_with(
-            "PATCH /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/agents/echo/status?"
-        ),
-        "{patch}"
-    );
-    let ready = body["status"]["conditions"]
-        .as_array()
-        .and_then(|conditions| conditions.iter().find(|c| c["type"] == "Ready"))
-        .unwrap_or_else(|| panic!("a Ready condition in {body}"));
-    assert_eq!(ready["status"], "False", "{body}");
-    assert_eq!(ready["reason"], reason::SECRET_OUTSIDE_ORG, "{body}");
-    let (org_patch, _) = requests.recv().await.unwrap();
-    assert!(
-        org_patch.starts_with("PATCH /apis/daimyo.shdr.ch/v1alpha1/orgs/seven30/status?"),
-        "{org_patch}"
-    );
+        // Generation 1 compiles with unrestricted git and an in-scope secret.
+        let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+        spec.grants = vec![if git_scope {
+            git_grant("so/sub/*")
+        } else {
+            http_secret_grant("orgs/seven30/gitlab")
+        }];
+        let (outcome, conditions) = reconcile_agent(
+            &store,
+            &InMemorySchemas::new(),
+            &org(),
+            &agent_name(),
+            1,
+            &spec,
+            Some(&bundle(&[(1, json!({"prompt": "hi"}))])),
+            &config,
+        )
+        .await
+        .expect("reconcile");
+        assert!(
+            matches!(outcome, ReconcileOutcome::Compiled { ready: true, .. }),
+            "{outcome:?}"
+        );
+        let mut live = Agent::new(agent_name().as_str(), spec);
+        live.metadata.namespace = Some("org-seven30".to_owned());
+        live.metadata.uid = Some("agent-uid".to_owned());
+        live.metadata.generation = Some(1);
+        live.metadata.resource_version = Some("1".to_owned());
+        live.metadata.labels = Some(labels.clone());
+        live.status = Some(Status { conditions });
+
+        // Generation 2 narrows the relevant org-wide grant scope.
+        let mut changed: Org = serde_json::from_value(json!({
+            "apiVersion": "daimyo.shdr.ch/v1alpha1",
+            "kind": "Org",
+            "metadata": {"name": org().as_str(), "uid": "org-uid", "generation": 2},
+            "spec": {
+                "issuers": [],
+                "namespaces": {"config": "org-seven30", "tasks": "seven30-tasks"},
+                "storage": {"bucket": "daimyo"},
+                "secrets": {"openbaoPath": if git_scope {"orgs/seven30"} else {"orgs/other"}},
+                "git": {"allowedRepos": ["other/*"]},
+            },
+        }))
+        .expect("org");
+        changed.metadata.labels = Some(labels);
+        let agents = json!({
+            "apiVersion": "daimyo.shdr.ch/v1alpha1",
+            "kind": "AgentList",
+            "metadata": {"resourceVersion": "2"},
+            "items": [&live],
+        });
+        let (client, mut requests) = scripted_kube(vec![
+            agents,
+            serde_json::to_value(&live).unwrap(),
+            serde_json::to_value(&changed).unwrap(),
+        ]);
+        apply_org(&store, client, &changed, &config)
+            .await
+            .expect("org applied");
+
+        let (list, _) = requests.recv().await.unwrap();
+        assert!(
+            list.starts_with("GET /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/agents?")
+                && list.contains("labelSelector="),
+            "{list}"
+        );
+        let (patch, body) = requests.recv().await.unwrap();
+        assert!(
+            patch.starts_with(
+                "PATCH /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/agents/echo/status?"
+            ),
+            "{patch}"
+        );
+        let ready = body["status"]["conditions"]
+            .as_array()
+            .and_then(|conditions| conditions.iter().find(|c| c["type"] == "Ready"))
+            .unwrap_or_else(|| panic!("a Ready condition in {body}"));
+        assert_eq!(ready["status"], "False", "{body}");
+        assert_eq!(
+            ready["reason"],
+            if git_scope {
+                reason::GIT_GRANT_INVALID
+            } else {
+                reason::SECRET_OUTSIDE_ORG
+            },
+            "{body}"
+        );
+        let (org_patch, _) = requests.recv().await.unwrap();
+        assert!(
+            org_patch.starts_with("PATCH /apis/daimyo.shdr.ch/v1alpha1/orgs/seven30/status?"),
+            "{org_patch}"
+        );
+    }
 }
 
 #[tokio::test]

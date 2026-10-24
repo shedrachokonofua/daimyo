@@ -14,6 +14,7 @@ use daimyo_types::crd::{
     OperationSpec, Resources, SANDBOX_TTL_MAX_SECS, SandboxClassSpec, SchemaRef,
     WORKSPACE_MAX_BYTES,
 };
+use daimyo_types::git_pattern::RepoPattern;
 use daimyo_types::ids::OperationName;
 use daimyo_types::memory::MemoryMount;
 use daimyo_types::quantity;
@@ -98,6 +99,8 @@ pub mod reason {
     pub const INVALID_SPEC: &str = "InvalidSpec";
     /// A tunnel grant declaration is invalid (bad scheme, empty allowlist, or reserved port).
     pub const TUNNEL_INVALID: &str = "TunnelInvalid";
+    /// A git repository pattern is malformed or outside the org allowlist.
+    pub const GIT_GRANT_INVALID: &str = "GitGrantInvalid";
     /// Validation passed.
     pub const VALID: &str = "Valid";
 }
@@ -159,6 +162,8 @@ pub enum ConditionReason {
     ReservedAgentName,
     /// A tunnel grant declaration is invalid.
     TunnelInvalid,
+    /// A git repository pattern is malformed or outside the org allowlist.
+    GitGrantInvalid,
 }
 
 impl ConditionReason {
@@ -191,6 +196,7 @@ impl ConditionReason {
             Self::MemoryMountInvalid => reason::MEMORY_MOUNT_INVALID,
             Self::ReservedAgentName => reason::RESERVED_AGENT_NAME,
             Self::TunnelInvalid => reason::TUNNEL_INVALID,
+            Self::GitGrantInvalid => reason::GIT_GRANT_INVALID,
         }
     }
 }
@@ -573,6 +579,10 @@ pub async fn compile_revision(
     }
     conditions.extend(validate_tunnel_grants(agent));
 
+    if let Err(message) = validate_git_grants(&agent.grants, &[]) {
+        conditions.push(not_ready(ConditionReason::GitGrantInvalid, message));
+    }
+
     let mut operations = Vec::with_capacity(served.len());
     for operation in &served {
         match compile_operation(operation, schemas).await {
@@ -794,6 +804,33 @@ pub(crate) fn not_ready(reason: ConditionReason, message: String) -> Condition {
     Condition::new("Ready", "False", reason.as_str(), message)
 }
 
+/// Checks git pattern syntax and containment in the org's repository allowlist.
+/// An empty allowlist permits every syntactically valid repository pattern.
+pub fn validate_git_grants(grants: &[GrantSpec], allowed: &[String]) -> Result<(), String> {
+    if grants.iter().all(|grant| grant.git.is_none()) {
+        return Ok(());
+    }
+    let allowed = allowed
+        .iter()
+        .map(|pattern| {
+            RepoPattern::parse(pattern)
+                .map_err(|error| format!("org git.allowedRepos pattern {pattern:?}: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for grant in grants {
+        let Some(git) = &grant.git else { continue };
+        let pattern = RepoPattern::parse(&git.repo)
+            .map_err(|error| format!("git grant {:?} repo {:?}: {error}", grant.name, git.repo))?;
+        if !allowed.is_empty() && !allowed.iter().any(|scope| pattern.within(scope)) {
+            return Err(format!(
+                "git grant {:?} repo {:?} is outside org git.allowedRepos",
+                grant.name, git.repo
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One `SecretOutsideOrg` condition per grant secret that is not a
 /// normalized path under `org_prefix`, the org's `spec.secrets.openbaoPath`
 /// (§7.5, §9.1). The broker refuses the same paths at mint.
@@ -983,6 +1020,24 @@ mod tests {
 
     fn schema() -> Value {
         json!({"type": "object"})
+    }
+
+    #[test]
+    fn malformed_git_allowlist_only_blocks_git_grants() {
+        let allowed = vec!["so/*/project".to_owned()];
+        assert!(validate_git_grants(&[], &allowed).is_ok());
+        let model: GrantSpec = serde_json::from_value(json!({
+            "name": "model",
+            "model": {"models": ["example/model"], "budgetUsd": 1.0}
+        }))
+        .unwrap();
+        assert!(validate_git_grants(&[model], &allowed).is_ok());
+        let git: GrantSpec = serde_json::from_value(json!({
+            "name": "source",
+            "git": {"repo": "so/project", "access": "read"}
+        }))
+        .unwrap();
+        assert!(validate_git_grants(&[git], &allowed).is_err());
     }
 
     fn no_harness_images() -> HarnessImages {

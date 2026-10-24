@@ -9,6 +9,7 @@ pub mod contract;
 pub mod crd;
 pub mod events;
 pub mod files;
+pub mod git_pattern;
 pub mod grants;
 pub mod ids;
 pub mod memory;

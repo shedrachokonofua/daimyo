@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use daimyo_types::contract::ports;
 use daimyo_types::crd::GitAccess;
+use daimyo_types::git_pattern::{RepoPattern, split_git_path};
 use daimyo_types::grants::{GrantCredential, GrantsFile, IssuedGrant, SecretString};
 use http::{HeaderMap, HeaderName};
 
@@ -103,10 +104,12 @@ impl std::fmt::Debug for Credential {
 pub enum PathRule {
     /// Every path (the model and Daimyo API grants).
     Any,
-    /// Only `/<repo>.git/{info/refs,git-upload-pack,git-receive-pack}`.
+    /// Only `/<repo>.git/{info/refs,git-upload-pack,git-receive-pack}` for
+    /// a repository matching the grant's exact name or `<group>/*` pattern.
     Git {
-        /// `<group>/<project>` repository the grant may reach.
-        repo: String,
+        /// `<group>/<project>` repository or `<group>/*` namespace the grant
+        /// may reach, already validated.
+        pattern: RepoPattern,
         /// Whether the grant may push.
         access: GitAccess,
     },
@@ -134,12 +137,12 @@ impl PartialEq for PathRule {
         match (self, other) {
             (Self::Any, Self::Any) => true,
             (
-                Self::Git { repo, access },
+                Self::Git { pattern, access },
                 Self::Git {
-                    repo: other_repo,
+                    pattern: other_pattern,
                     access: other_access,
                 },
-            ) => repo == other_repo && access == other_access,
+            ) => pattern == other_pattern && access == other_access,
             (
                 Self::Http { name, prefixes },
                 Self::Http {
@@ -166,10 +169,11 @@ impl PathRule {
         };
         let target = match self {
             PathRule::Any => path.to_owned(),
-            PathRule::Git { repo, access } => {
-                let prefix = format!("/{repo}.git");
-                let rest = path.strip_prefix(&prefix)?;
-                let service = rest.trim_start_matches('/');
+            PathRule::Git { pattern, access } => {
+                let (repo, service) = split_git_path(path)?;
+                if !pattern.matches_repo(repo) {
+                    return None;
+                }
                 if service != "info/refs"
                     && service != "git-upload-pack"
                     && service != "git-receive-pack"
@@ -419,17 +423,29 @@ impl SidecarConfig {
                     repo,
                     access,
                     token,
-                } => route(
-                    ports::GIT,
-                    name,
-                    upstream,
-                    Credential::basic("oauth2", token),
-                    PathRule::Git {
-                        repo: repo.clone(),
-                        access: *access,
-                    },
-                    None,
-                )?,
+                } => {
+                    // Compile and admission validate the pattern; a grants
+                    // file that still carries a bad one serves no route.
+                    let Ok(pattern) = RepoPattern::parse(repo) else {
+                        tracing::warn!(
+                            grant = %name,
+                            repo = %repo,
+                            "git grant repository pattern is invalid; not routing it"
+                        );
+                        continue;
+                    };
+                    route(
+                        ports::GIT,
+                        name,
+                        upstream,
+                        Credential::basic("oauth2", token),
+                        PathRule::Git {
+                            pattern,
+                            access: *access,
+                        },
+                        None,
+                    )?
+                }
                 IssuedGrant::Http {
                     name,
                     upstream,
@@ -625,6 +641,14 @@ mod tests {
         .unwrap()
     }
 
+    /// A git rule for an already-valid `repo` pattern.
+    fn git_rule(repo: &str, access: GitAccess) -> PathRule {
+        PathRule::Git {
+            pattern: RepoPattern::parse(repo).unwrap(),
+            access,
+        }
+    }
+
     #[test]
     fn model_grant_binds_the_model_port() {
         let config =
@@ -688,10 +712,7 @@ mod tests {
 
     #[test]
     fn git_rule_forwards_only_the_three_git_services() {
-        let rule = PathRule::Git {
-            repo: "seven30/plan-artifacts".into(),
-            access: GitAccess::Write,
-        };
+        let rule = git_rule("seven30/plan-artifacts", GitAccess::Write);
         assert_eq!(
             rule.target("/seven30/plan-artifacts.git/info/refs?service=git-upload-pack"),
             Some("/seven30/plan-artifacts.git/info/refs?service=git-upload-pack".into())
@@ -711,10 +732,7 @@ mod tests {
 
     #[test]
     fn git_read_access_rejects_receive_pack() {
-        let rule = PathRule::Git {
-            repo: "seven30/plan-artifacts".into(),
-            access: GitAccess::Read,
-        };
+        let rule = git_rule("seven30/plan-artifacts", GitAccess::Read);
         assert_eq!(
             rule.target("/seven30/plan-artifacts.git/info/refs?service=git-upload-pack"),
             Some("/seven30/plan-artifacts.git/info/refs?service=git-upload-pack".into())
@@ -727,6 +745,120 @@ mod tests {
             rule.target("/seven30/plan-artifacts.git/info/refs?service=git-receive-pack"),
             None
         );
+    }
+
+    #[test]
+    fn git_group_rule_forwards_repositories_under_the_group() {
+        let rule = git_rule("so/*", GitAccess::Write);
+        for path in [
+            "/so/a.git/info/refs?service=git-upload-pack",
+            "/so/sub/b.git/info/refs?service=git-upload-pack",
+            "/so/sub/b.git/git-upload-pack",
+            "/so/sub/b.git/git-receive-pack",
+        ] {
+            assert_eq!(rule.target(path), Some(path.into()), "{path}");
+        }
+    }
+
+    #[test]
+    fn git_nested_group_rule_matches_only_below_its_namespace() {
+        let rule = git_rule("so/sub/*", GitAccess::Write);
+        assert_eq!(
+            rule.target("/so/sub/b.git/info/refs?service=git-upload-pack"),
+            Some("/so/sub/b.git/info/refs?service=git-upload-pack".into())
+        );
+        assert_eq!(
+            rule.target("/so/sub/deep/c.git/git-receive-pack"),
+            Some("/so/sub/deep/c.git/git-receive-pack".into())
+        );
+        assert_eq!(
+            rule.target("/so/a.git/info/refs?service=git-upload-pack"),
+            None
+        );
+        assert_eq!(
+            rule.target("/so/sub.git/info/refs?service=git-upload-pack"),
+            None
+        );
+        assert_eq!(
+            rule.target("/so/sub2/a.git/info/refs?service=git-upload-pack"),
+            None
+        );
+    }
+
+    #[test]
+    fn git_group_rule_refuses_outside_and_malformed_paths() {
+        let rule = git_rule("so/*", GitAccess::Write);
+        for path in [
+            // Another namespace that merely shares the `so` prefix.
+            "/so2/a.git/info/refs?service=git-upload-pack",
+            // Traversal, in plain and percent-encoded spelling.
+            "/so/../x.git/info/refs?service=git-upload-pack",
+            "/so/%2e%2e/x.git/info/refs?service=git-upload-pack",
+            "/so/a.git/../b.git/info/refs?service=git-upload-pack",
+            // Malformed repository parts.
+            "/so/.x.git/info/refs?service=git-upload-pack",
+            "/so//a.git/info/refs?service=git-upload-pack",
+            "/so/a%2Fb.git/info/refs?service=git-upload-pack",
+            "/so/a.git.git/info/refs?service=git-upload-pack",
+            // Anything but the three smart-HTTP services.
+            "/so/a.git/HEAD",
+            "/so/a.git/info/refs/extra",
+            "/so/a.git",
+            "/so/a.git/",
+            "/so",
+            "so/a.git/info/refs?service=git-upload-pack",
+        ] {
+            assert_eq!(rule.target(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn git_group_read_rule_rejects_receive_pack() {
+        let rule = git_rule("so/*", GitAccess::Read);
+        assert_eq!(
+            rule.target("/so/sub/b.git/info/refs?service=git-upload-pack"),
+            Some("/so/sub/b.git/info/refs?service=git-upload-pack".into())
+        );
+        assert_eq!(rule.target("/so/sub/b.git/git-receive-pack"), None);
+        assert_eq!(
+            rule.target("/so/sub/b.git/info/refs?service=git-receive-pack"),
+            None
+        );
+    }
+
+    #[test]
+    fn git_exact_rule_matches_only_its_repository() {
+        let rule = git_rule("so/a", GitAccess::Write);
+        assert_eq!(
+            rule.target("/so/a.git/info/refs?service=git-upload-pack"),
+            Some("/so/a.git/info/refs?service=git-upload-pack".into())
+        );
+        assert_eq!(
+            rule.target("/so/a/b.git/info/refs?service=git-upload-pack"),
+            None
+        );
+        assert_eq!(
+            rule.target("/so/ab.git/info/refs?service=git-upload-pack"),
+            None
+        );
+        assert_eq!(
+            rule.target("/so/a%2Fb.git/info/refs?service=git-upload-pack"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_git_grant_with_an_invalid_pattern_is_not_routed() {
+        let config = SidecarConfig::from_grants(grants(serde_json::json!([
+            {"kind": "git", "name": "bad", "upstream": "https://gitlab.internal",
+             "repo": "so/*/x", "access": "write", "token": "g"},
+            {"kind": "git", "name": "good", "upstream": "https://gitlab.internal",
+             "repo": "so/*", "access": "write", "token": "g"},
+        ])))
+        .unwrap();
+        let routes: Vec<&ProxyRoute> = config.routes().collect();
+        assert_eq!(routes.len(), 1, "only the valid grant is routed");
+        assert_eq!(routes[0].rule, git_rule("so/*", GitAccess::Write));
     }
 
     #[test]
@@ -1023,10 +1155,7 @@ mod tests {
     /// D12: a read grant refuses `service=git-receive-pack` wherever it sits in the query.
     #[test]
     fn git_read_access_parses_the_service_param() {
-        let rule = PathRule::Git {
-            repo: "e2e/probe".into(),
-            access: GitAccess::Read,
-        };
+        let rule = git_rule("e2e/probe", GitAccess::Read);
         for query in [
             "service=git-receive-pack&x=1",
             "x=1&service=git-receive-pack",
@@ -1041,10 +1170,7 @@ mod tests {
             rule.target("/e2e/probe.git/info/refs?service=git-upload-pack&x=1"),
             Some("/e2e/probe.git/info/refs?service=git-upload-pack&x=1".into())
         );
-        let write = PathRule::Git {
-            repo: "e2e/probe".into(),
-            access: GitAccess::Write,
-        };
+        let write = git_rule("e2e/probe", GitAccess::Write);
         assert_eq!(
             write.target("/e2e/probe.git/info/refs?service=git-receive-pack&x=1"),
             Some("/e2e/probe.git/info/refs?service=git-receive-pack&x=1".into())

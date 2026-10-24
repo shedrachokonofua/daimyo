@@ -277,8 +277,12 @@ pub struct Secrets {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GitConfig {
-    /// GitLab base URL, e.g. `https://gitlab.home.shdr.ch`.
-    pub base_url: Url,
+    /// GitLab base URL override; absent uses the server's configured host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<Url>,
+    /// Permitted repository patterns; empty allows any valid pattern.
+    #[serde(default)]
+    pub allowed_repos: Vec<String>,
 }
 
 /// How an inbound webhook is verified (§12.4).
@@ -576,7 +580,7 @@ pub enum GitAccess {
 /// A git grant declaration (§9.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GitGrant {
-    /// `<group>/<project>` repository path.
+    /// Exact repository path or namespace pattern (`so/sub/*` includes subgroups).
     pub repo: String,
     /// Access level.
     pub access: GitAccess,
@@ -2095,6 +2099,16 @@ mod tests {
     }
 
     #[test]
+    fn org_git_allowlist_defaults_and_needs_no_host_override() {
+        let git: GitConfig = serde_json::from_value(json!({"allowedRepos": ["so/*"]})).unwrap();
+        assert_eq!(git.allowed_repos, ["so/*"]);
+        assert!(git.base_url.is_none());
+        let git: GitConfig =
+            serde_json::from_value(json!({"baseUrl": "https://gitlab.example"})).unwrap();
+        assert!(git.allowed_repos.is_empty());
+    }
+
+    #[test]
     fn org_spec_parses_the_spec_example() {
         let spec: OrgSpec = serde_json::from_value(json!({
             "issuers": [
@@ -2136,7 +2150,13 @@ mod tests {
         assert_eq!(spec.quotas.concurrent_tasks(), 10);
         assert_eq!(spec.budget.monthly_usd, Some(500.0));
         assert_eq!(
-            spec.git.as_ref().unwrap().base_url.as_str(),
+            spec.git
+                .as_ref()
+                .unwrap()
+                .base_url
+                .as_ref()
+                .unwrap()
+                .as_str(),
             "https://gitlab.home.shdr.ch/"
         );
         assert!(matches!(

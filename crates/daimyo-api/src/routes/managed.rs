@@ -13,7 +13,8 @@ use axum::{
 };
 use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
 use daimyo_config::{
-    SchemaResolver, compile_revision, validate_grant_secrets, validate_tunnel_grants,
+    SchemaResolver, compile_revision, validate_git_grants, validate_grant_secrets,
+    validate_tunnel_grants,
 };
 use daimyo_types::{
     crd::{Agent, AgentSpec, ProjectSpec},
@@ -628,6 +629,21 @@ pub(crate) async fn write_agent(
     }
     secret_refs(state, &spec["grants"], &org_spec.secrets.openbao_path).await?;
     let mut conditions = validate_grant_secrets(&typed, &org_spec.secrets.openbao_path);
+    if let Err(message) = validate_git_grants(
+        &typed.grants,
+        org_spec
+            .git
+            .as_ref()
+            .map(|git| git.allowed_repos.as_slice())
+            .unwrap_or(&[]),
+    ) {
+        conditions.push(daimyo_types::crd::Condition::new(
+            "Ready",
+            "False",
+            daimyo_config::ConditionReason::GitGrantInvalid.as_str(),
+            message,
+        ));
+    }
     conditions.extend(validate_tunnel_grants(&typed));
     conditions.extend(daimyo_config::validate_agent_cel(&typed));
     conditions.extend(daimyo_config::validate_agent_schedules(

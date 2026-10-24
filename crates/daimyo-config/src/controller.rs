@@ -256,6 +256,24 @@ async fn mirror_agent(
     // refuses the same paths again at mint.
     let openbao_path = daimyo_store::orgs::openbao_path(&mut tx, org.as_str()).await?;
     spec_failures.extend(compile::validate_grant_secrets(agent, &openbao_path));
+    let org_row = daimyo_store::orgs::get(&mut tx, org.as_str()).await?;
+    let allowed_repos = org_row
+        .as_ref()
+        .and_then(|row| row.spec.pointer("/git/allowedRepos"))
+        .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+        .transpose();
+    let git_validation = match allowed_repos {
+        Ok(allowed) => {
+            compile::validate_git_grants(&agent.grants, allowed.as_deref().unwrap_or(&[]))
+        }
+        Err(error) => Err(format!("org git.allowedRepos: {error}")),
+    };
+    if let Err(message) = git_validation {
+        spec_failures.push(compile::not_ready(
+            compile::ConditionReason::GitGrantInvalid,
+            message,
+        ));
+    }
     let compiled = match compiled {
         Ok(revision) if spec_failures.is_empty() => Ok(revision),
         Ok(_) => Err(spec_failures),
@@ -2071,12 +2089,11 @@ pub async fn finish_org_deletion(
 /// this install in the org's config namespace, patching an agent's status
 /// only when it changed.
 ///
-/// An agent's compile reads org-wide inputs from the store, the grant secret
-/// scope `spec.secrets.openbaoPath` (§7.5) among them, so a new Org
-/// generation must reach its agents: a revision whose grant secret now falls
-/// outside the org's path goes `Ready=False` (`SecretOutsideOrg`) at once
-/// rather than staying ready until the broker refuses it at mint. Agents are
-/// recompiled as in [`apply_bundle`]; the first error is returned so the org
+/// An agent's compile reads org-wide inputs from the store, including the
+/// grant secret scope `spec.secrets.openbaoPath` and `spec.git.allowedRepos`.
+/// A new Org generation must reach its agents: narrowing either scope makes
+/// an affected agent `Ready=False` immediately. Agents are recompiled as in
+/// [`apply_bundle`]; the first error is returned so the org
 /// is retried.
 pub async fn apply_org(
     store: &Store,
