@@ -35,8 +35,9 @@ pub fn clamp_ttl(
     Some(ttl)
 }
 
-/// Clamps a requested exec timeout against the default and the sandbox's
-/// remaining TTL (S3).
+/// Clamps a requested exec timeout: the default when absent, at most the
+/// sandbox's remaining TTL (S3: "Default exec timeout 600 s, max = sandbox
+/// remaining TTL").
 pub fn clamp_exec_timeout(
     requested: Option<std::time::Duration>,
     now: DateTime<Utc>,
@@ -53,7 +54,6 @@ pub fn clamp_exec_timeout(
     Some(
         requested
             .unwrap_or(crate::DEFAULT_EXEC_TIMEOUT)
-            .min(crate::DEFAULT_EXEC_TIMEOUT)
             .min(cap.to_std().unwrap_or(crate::DEFAULT_EXEC_TIMEOUT)),
     )
 }
@@ -181,5 +181,21 @@ mod tests {
         assert_eq!(timeout, std::time::Duration::from_secs(5));
 
         assert!(clamp_exec_timeout(None, now, now - TimeDelta::seconds(1)).is_none());
+    }
+
+    /// A caller may ask for longer than the default (a goal acceptance that
+    /// builds everything); it was silently cut to 600 s.
+    #[test]
+    fn a_long_exec_timeout_is_kept_up_to_the_remaining_ttl() {
+        let now = Utc::now();
+        let timeout = clamp_exec_timeout(
+            Some(std::time::Duration::from_secs(3600)),
+            now,
+            now + TimeDelta::hours(2),
+        )
+        .expect("timeout");
+        assert_eq!(timeout, std::time::Duration::from_secs(3600));
+        let timeout = clamp_exec_timeout(None, now, now + TimeDelta::hours(2)).expect("timeout");
+        assert_eq!(timeout, crate::DEFAULT_EXEC_TIMEOUT);
     }
 }
