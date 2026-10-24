@@ -1,7 +1,7 @@
 diff --git a/tofu/home/kubernetes/daimyo.tf b/tofu/home/kubernetes/daimyo.tf
 --- a/tofu/home/kubernetes/daimyo.tf
 +++ b/tofu/home/kubernetes/daimyo.tf
-@@ -511,9 +511,9 @@
+@@ -520,9 +520,9 @@
        nodeSelector = { "kubernetes.io/arch" = "amd64" }
      }
      config = {
@@ -14,7 +14,7 @@ diff --git a/tofu/home/kubernetes/daimyo.tf b/tofu/home/kubernetes/daimyo.tf
        deskplaneReleaseUrl = "${local.deskplane_public_url}/api/sessions/release"
        # The controller reconciles only CRs labelled with this instance
        # (local.daimyo_cr_labels); set explicitly rather than inheriting the
-@@ -563,6 +563,10 @@
+@@ -572,6 +572,10 @@
        }
        git = {
          defaultBaseUrl = "https://gitlab.home.shdr.ch"
@@ -25,7 +25,7 @@ diff --git a/tofu/home/kubernetes/daimyo.tf b/tofu/home/kubernetes/daimyo.tf
        }
        metricsListen = "0.0.0.0:9090"
        storage = {
-@@ -691,12 +695,6 @@
+@@ -700,12 +704,6 @@
          egress  = true
          ingress = true
        }
@@ -38,7 +38,7 @@ diff --git a/tofu/home/kubernetes/daimyo.tf b/tofu/home/kubernetes/daimyo.tf
        ingress = [
          {
            # The engine reaches agent pods by pod IP on 8080 (chart P5).
-@@ -993,6 +991,13 @@
+@@ -1002,6 +1000,13 @@
          storage    = { bucket = "daimyo-${each.key}" }
          secrets    = { openbaoPath = "orgs/${each.key}" }
        },
@@ -52,7 +52,7 @@ diff --git a/tofu/home/kubernetes/daimyo.tf b/tofu/home/kubernetes/daimyo.tf
        each.key == "seven30" ? {
          issuers = [
            {
-@@ -1657,3 +1662,181 @@
+@@ -1666,3 +1671,181 @@
  # Migrations run in the chart's pre-install/pre-upgrade hook (see
  # migrate.enabled above and the daimyo repo's docs/ops/upgrades.md).
  # Migrations are forward-only: an older server cannot run on a newer schema.
@@ -116,7 +116,7 @@ diff --git a/tofu/home/kubernetes/daimyo.tf b/tofu/home/kubernetes/daimyo.tf
 +resource "kubernetes_service_account_v1" "daimyo_personal_dev" {
 +  metadata {
 +    name      = "dev"
-+    namespace = module.namespace["personal-kube"].name
++    namespace = module.namespace["personal-tasks"].name
 +  }
 +  automount_service_account_token = false
 +}
@@ -133,7 +133,7 @@ diff --git a/tofu/home/kubernetes/daimyo.tf b/tofu/home/kubernetes/daimyo.tf
 +  subject {
 +    kind      = "ServiceAccount"
 +    name      = kubernetes_service_account_v1.daimyo_personal_dev.metadata[0].name
-+    namespace = module.namespace["personal-kube"].name
++    namespace = module.namespace["personal-tasks"].name
 +  }
 +}
 +
@@ -201,14 +201,14 @@ diff --git a/tofu/home/kubernetes/daimyo.tf b/tofu/home/kubernetes/daimyo.tf
 +  subject {
 +    kind      = "ServiceAccount"
 +    name      = kubernetes_service_account_v1.daimyo_personal_dev.metadata[0].name
-+    namespace = module.namespace["personal-kube"].name
++    namespace = module.namespace["personal-tasks"].name
 +  }
 +}
 +
 +resource "kubernetes_role_v1" "daimyo_personal_token_request" {
 +  metadata {
 +    name      = "daimyo-token-request"
-+    namespace = module.namespace["personal-kube"].name
++    namespace = module.namespace["personal-tasks"].name
 +  }
 +  rule {
 +    api_groups     = [""]
@@ -221,7 +221,7 @@ diff --git a/tofu/home/kubernetes/daimyo.tf b/tofu/home/kubernetes/daimyo.tf
 +resource "kubernetes_role_binding_v1" "daimyo_personal_token_request" {
 +  metadata {
 +    name      = "daimyo-token-request"
-+    namespace = module.namespace["personal-kube"].name
++    namespace = module.namespace["personal-tasks"].name
 +  }
 +  role_ref {
 +    api_group = "rbac.authorization.k8s.io"
@@ -234,29 +234,6 @@ diff --git a/tofu/home/kubernetes/daimyo.tf b/tofu/home/kubernetes/daimyo.tf
 +    namespace = local.daimyo_ns
 +  }
 +}
-diff --git a/tofu/home/kubernetes/namespace_contracts.tf b/tofu/home/kubernetes/namespace_contracts.tf
---- a/tofu/home/kubernetes/namespace_contracts.tf
-+++ b/tofu/home/kubernetes/namespace_contracts.tf
-@@ -350,6 +350,19 @@
-       exposure                = "none",
-       create_s3_backup_secret = false,
-       description             = "Daimyo org-cicada CRDs (spec §6.1)"
-+      source_file             = "tofu/home/kubernetes/daimyo.tf"
-+      extra_labels = {
-+        "app.kubernetes.io/managed-by" = "opentofu"
-+        "app.kubernetes.io/part-of"    = "daimyo"
-+      }
-+    }
-+    "personal-kube" = {
-+      tier                    = "guest",
-+      owner                   = "daimyo",
-+      backup                  = "none",
-+      exposure                = "none",
-+      create_s3_backup_secret = false,
-+      description             = "Daimyo personal Kubernetes grant identities"
-       source_file             = "tofu/home/kubernetes/daimyo.tf"
-       extra_labels = {
-         "app.kubernetes.io/managed-by" = "opentofu"
 diff --git a/tofu/home/openbao_daimyo.tf b/tofu/home/openbao_daimyo.tf
 --- a/tofu/home/openbao_daimyo.tf
 +++ b/tofu/home/openbao_daimyo.tf
