@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeDelta, Utc};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId};
+use daimyo_types::ids::{
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
+};
 use daimyo_types::principal::{Actor, Principal};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
 use daimyo_types::workload::Workload;
@@ -600,7 +602,10 @@ async fn issued_task_token_verifies_as_task_principal_with_deadline_grace() {
 #[tokio::test]
 async fn a_session_token_authenticates_as_a_session_and_a_task_token_as_a_task() {
     let signer = Arc::new(LocalSigner::generate([org()]));
-    let issuer = TaskTokenIssuer::new(Url::parse("https://daimyo.example").unwrap(), signer.clone());
+    let issuer = TaskTokenIssuer::new(
+        Url::parse("https://daimyo.example").unwrap(),
+        signer.clone(),
+    );
     let verifier = TaskTokenVerifier::new(Url::parse("https://daimyo.example").unwrap(), signer);
     let auth = Authenticator::new(reqwest::Client::new(), verifier);
     let session = SessionId::generate();
@@ -610,7 +615,10 @@ async fn a_session_token_authenticates_as_a_session_and_a_task_token_as_a_task()
         .issue(claims_for(Workload::Session(session.clone())))
         .await
         .unwrap();
-    let principal = auth.authenticate(&org(), &[], &session_token).await.unwrap();
+    let principal = auth
+        .authenticate(&org(), &[], &session_token)
+        .await
+        .unwrap();
     assert!(
         matches!(principal.workload(), Some(Workload::Session(got)) if got == &session),
         "{principal:?}"
@@ -620,7 +628,10 @@ async fn a_session_token_authenticates_as_a_session_and_a_task_token_as_a_task()
         format!("session:seven30/marrow/marrow/{session}")
     );
 
-    let task_token = issuer.issue(claims_for(Workload::Task(task.clone()))).await.unwrap();
+    let task_token = issuer
+        .issue(claims_for(Workload::Task(task.clone())))
+        .await
+        .unwrap();
     let principal = auth.authenticate(&org(), &[], &task_token).await.unwrap();
     assert!(
         matches!(principal.workload(), Some(Workload::Task(got)) if got == &task),
@@ -660,8 +671,6 @@ fn claims_for(workload: Workload) -> TaskClaims {
         act: None,
     }
 }
-
-
 
 #[tokio::test]
 async fn transit_signer_posts_jws_marshaling_and_reads_live_keys() {

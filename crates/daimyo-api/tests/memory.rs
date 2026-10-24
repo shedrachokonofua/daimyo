@@ -1943,7 +1943,9 @@ async fn session_token(fixture: &Fixture, session: &str, agent: &str, operation:
             org: OrgName::new(ORG).unwrap(),
             project: ProjectName::new(PROJECT).unwrap(),
             agent: AgentName::new(agent).unwrap(),
-            workload: daimyo_types::workload::Workload::Session(daimyo_types::ids::SessionId::new(session).unwrap()),
+            workload: daimyo_types::workload::Workload::Session(
+                daimyo_types::ids::SessionId::new(session).unwrap(),
+            ),
             revision: RevisionId::from_number(1).unwrap(),
             operation: OperationName::new(operation).unwrap(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),

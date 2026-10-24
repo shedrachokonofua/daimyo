@@ -318,7 +318,7 @@ All tables carry `org_id`; row-level security restricts every query to the org o
 | `task_events` | Append-only events per task (sequence, CloudEvent JSON) |
 | `grants_issued` | Every credential minted, with expiry and revocation time. `workload_id` is the task id or the session id and `workload_kind` (`task` or `session`) says which, so a session's grants are never stored as a task's |
 | `deskplane_cleanup` | Deskplane release intents, keyed the same way: `workload_id` plus `workload_kind` |
-| `sandboxes` | Sandbox rows (§10). `owner_kind` is `task`, `session` or `principal`: a session's sandboxes are deleted when the session closes and their TTL is clamped to the session's `expires_at` |
+| `sandboxes` | Sandbox rows (§10). `owner_kind` is `task`, `session` or `principal`: a session's sandboxes survive cooling, are deleted when the session closes, and their TTL is clamped to the session's `expires_at` plus the cancel grace (§8.5) |
 | `workflow_runs`, `workflow_steps`, `approvals` | Workflow state (§11) |
 | `timers` | Durable timers (`due_at`, `kind`, `target_id`) |
 | `event_waits` | Workflow steps waiting on events (subject, CEL filter, deadline) |
@@ -376,7 +376,7 @@ A task's calls end with it: when a task is cancelled, times out, or is lost, eve
 
 Entities: `User`, `Service`, `Task`, `Group`, `Org`, `Project`, `Agent`, `Operation`, `Task` (as resource), `Workflow`, `WorkflowRun`, `Approval`, `Sandbox`, `SandboxClass`, `File`.
 
-A session pod's token is the same `Task` entity as a one-shot task's, so policies that name the entity keep their meaning for both; the entity carries one extra attribute, `workload_kind` (`"task"` or `"session"`), that a policy can match on.
+A session pod's token is the same `Task` entity as a one-shot task's, so policies that name the entity keep their meaning for both; the entity carries one extra attribute, `workload_kind` (`"task"` or `"session"`), that a policy can match on. A `Task` resource names a task row and carries `workload_kind = "task"`.
 
 Actions: `agent::invoke`, `agent::read`, `task::read`, `task::cancel`, `workflow::start`, `workflow::read`, `workflow::cancel`, `approval::read`, `approval::resolve`, `sandbox::create`, `sandbox::use`, `sandbox::delete`, `artifact::read`, `artifact::write`, `file::read`, `file::write`, `file::delete`, `audit::verify` (no baseline permit; org admins get it from an org `Policy`), `schedule::read`, `schedule::pause`, `schedule::resume`, `schedule::run`.
 
@@ -626,7 +626,7 @@ A sandbox is a Kata pod for executing commands and transferring files on behalf 
 | Owner | Example | Lifetime rule |
 |---|---|---|
 | Task | Siege running a reproduction script | Deleted when the owning task ends; TTL ≤ task deadline + the cancel grace (§8.5), so the deadline cancels the task before its sandbox expires |
-| Session | An agent using a sandbox across conversation turns | Deleted when the session closes, not when a turn ends or the session goes cold; TTL ≤ session `expires_at` |
+| Session | An agent using a sandbox across conversation turns | Deleted when the session closes, not when a turn ends or the session goes cold; TTL ≤ session `expires_at` + the cancel grace (§8.5) |
 | External principal | Colony (later) | Its own TTL; survives the owner's restarts; reattached by ID |
 
 ### 10.1 API
@@ -640,7 +640,7 @@ A sandbox is a Kata pod for executing commands and transferring files on behalf 
 | `PUT`/`GET` | `/v1/sandboxes/{id}/archive?path=` | Upload or download a tar stream into or from a directory; an upload `tar` cannot extract is `invalid-input` (422) |
 | `DELETE` | `/v1/sandboxes/{id}` | Deletes a `ready` or `failed` sandbox: its pod, if one is left, is removed and the sandbox moves to `deleted`. Any other state is `conflict` (409) |
 
-The owner is taken from the caller: a task token gives `owner_kind = task`, a session token gives `owner_kind = session`, and a user or service gives `owner_kind = principal`. A session-owned sandbox's TTL is also clamped to the session's `expires_at`; it survives turns and cooling, but is deleted on session close. Its owner id is the session id, never a turn's task id.
+The owner is taken from the caller: a task token gives `owner_kind = task`, a session token gives `owner_kind = session`, and a user or service gives `owner_kind = principal`. A session-owned sandbox's TTL is also clamped to the session's `expires_at` plus the cancel grace (§8.5); it survives turns and cooling, but is deleted on session close. Its owner id is the session id, never a turn's task id.
 
 Implementation: pods in `<org>-tasks` with `runtimeClassName: kata`, the class image, command `sleep infinity`, no credentials, no service-account token, `activeDeadlineSeconds` = TTL. Exec and archive transfer use the Kubernetes `pods/exec` API with stdin streaming (`tar -x`/`tar -c` for archives). The pod name derives from the sandbox id and is recorded with the row before the pod is created. A reaper under its own advisory lock (D17) deletes expired sandboxes and every pod labelled `daimyo.shdr.ch/sandbox=<id>` whose row is missing or `deleted`, so a replica dying mid-create leaks no pod. The same pass checks each `ready` sandbox's pod, and each `creating` one older than twice the 120 s start timeout, in one listing per org. A pod that is gone, or has finished (a preempted or evicted pod ends `Failed`), moves its sandbox to `failed` with the message `the sandbox pod was lost (<reason>)`, where `<reason>` is `pod not found` or the pod's status reason (such as `Evicted`), and what is left of the pod is removed. An exec, file or archive call that fails is checked the same way and answers `conflict` (409) with that message. A `failed` sandbox holds no `concurrentSandboxes` slot; `creating`, `ready` and `deleting` sandboxes hold one. A sandbox that fails when its pod cannot start has its pod removed too, so a failed sandbox keeps only its row until it expires or is deleted.
 

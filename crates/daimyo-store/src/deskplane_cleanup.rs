@@ -47,7 +47,9 @@ pub async fn upsert(
         workload.kind().as_str(),
         release_url,
         claims,
-    ).execute(conn).await?;
+    )
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -89,7 +91,8 @@ pub async fn due_workloads(conn: &mut PgConnection) -> Result<Vec<Workload>> {
     .await?;
     rows.into_iter()
         .map(|row| {
-            let kind: WorkloadKind = parse_enum("Deskplane cleanup workload kind", &row.workload_kind)?;
+            let kind: WorkloadKind =
+                parse_enum("Deskplane cleanup workload kind", &row.workload_kind)?;
             Workload::from_kind(kind, &row.workload_id).map_err(|err| {
                 StoreError::invalid_id("Deskplane cleanup workload", row.workload_id.clone(), err)
             })

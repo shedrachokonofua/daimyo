@@ -132,10 +132,7 @@ pub(crate) fn task_objects(spec: &LaunchSpec, cfg: &KataConfig) -> TaskObjects {
 /// `task-<id>[-grants|-config]`, lowercase: ULIDs render uppercase, but
 /// object names must be lowercase RFC 1123. A session pod's name uses its
 /// session id, exactly as it did before workloads were explicit.
-pub(crate) fn object_name(
-    workload: &daimyo_types::workload::Workload,
-    suffix: &str,
-) -> String {
+pub(crate) fn object_name(workload: &daimyo_types::workload::Workload, suffix: &str) -> String {
     format!("task-{workload}{suffix}").to_lowercase()
 }
 

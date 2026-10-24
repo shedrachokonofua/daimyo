@@ -17,7 +17,6 @@ use daimyo_a2a::{A2aClient, A2aStream, StreamItem, Terminal};
 use daimyo_broker::{MintContext, MintedSet};
 use daimyo_config::CompiledRevision;
 use daimyo_launcher::{Handle, LaunchTarget};
-use daimyo_types::workload::Workload;
 use daimyo_store::{log_wake::LogWake, revisions, sessions, tasks};
 use daimyo_types::contract::{
     SessionCheckpoint, SessionContext, SessionHistoryEntry, SessionRole, TaskContext, TaskMessage,
@@ -27,6 +26,7 @@ use daimyo_types::grants::GrantsFile;
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
 };
+use daimyo_types::workload::Workload;
 
 use daimyo_types::session::SessionState;
 use daimyo_types::task::{FailureReason, TaskState};
@@ -576,7 +576,7 @@ impl Guard {
                 // The closing call releases the pod as well; whichever side
                 // takes it saves and tears down, the other leaves it alone.
                 // Trying here covers a closing replica that died first.
-                release_pod(&self.deps, &self.session()?).await;
+                release_closed_resources(&self.deps, &self.session()?).await;
                 return Ok(());
             }
             if self.row.expires_at <= Utc::now() {
@@ -1840,8 +1840,7 @@ impl Guard {
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             return 0.0;
         };
-        let Ok(grants) =
-            daimyo_store::grants::list_unrevoked_for(&mut tx, &grants_workload).await
+        let Ok(grants) = daimyo_store::grants::list_unrevoked_for(&mut tx, &grants_workload).await
         else {
             return 0.0;
         };
@@ -2732,7 +2731,7 @@ impl Guard {
                 self.settle_terminal(task).await;
             }
         }
-        release_pod(&self.deps, &session).await;
+        release_closed_resources(&self.deps, &session).await;
         if moved {
             super::transcript::archive(&self.deps, &session).await;
         }
@@ -3530,9 +3529,10 @@ pub(super) async fn end_open_turns(
     Ok(ended)
 }
 
-/// Finishes what a committed close left (§11a.2): the pod is released
-/// ([`release_pod`]) whether or not a supervisor holds the session, the
-/// turns [`end_open_turns`] ended are settled and the session is archived.
+/// Finishes what a committed close left (§11a.2): the pod and sandboxes are
+/// released ([`release_closed_resources`]) whether or not a supervisor holds
+/// the session, the turns [`end_open_turns`] ended are settled and the session
+/// is archived.
 ///
 /// It runs off the closing request: the close has committed, and the save
 /// alone may take up to [`EngineConfig::snapshot_timeout`].
@@ -3550,12 +3550,18 @@ async fn release(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) 
         crate::completion::settle_flagged_calls(deps, task).await;
         crate::completion::settle_terminal(deps, task).await;
     }
-    release_pod(deps, session).await;
-    // Closing is the authority: the session's sandboxes go with it (§10).
-    // Idle cooling, a vanished pod and a rewind all finish the pod through
-    // `tear_down_pod` and must not: the sandboxes outlive the pod.
-    crate::completion::cleanup_workload_sandboxes(deps, &Workload::Session(session.clone())).await;
+    release_closed_resources(deps, session).await;
     super::transcript::archive(deps, session).await;
+}
+
+/// Releases resources for every committed close, even a cold session with
+/// no pod. Concurrent API and supervisor callers may repeat sandbox cleanup;
+/// the cleaner is idempotent, independently of which caller takes the pod.
+async fn release_closed_resources(deps: &EngineDeps, session: &SessionId) {
+    release_pod(deps, session).await;
+    // Cooling, a vanished pod and a rewind use tear_down_pod instead: the
+    // sandboxes outlive the pod and only closing authorizes their removal.
+    crate::completion::cleanup_workload_sandboxes(deps, &Workload::Session(session.clone())).await;
 }
 
 /// Releases a closed session's pod exactly once across replicas: takes the

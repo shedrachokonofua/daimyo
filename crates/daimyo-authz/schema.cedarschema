@@ -10,6 +10,10 @@
 // confines a principal to its own org. `Operation.agent` is the owning
 // agent's name, so rule 2 matches `calls` entries of `<agent>.<operation>`.
 //
+// A session pod's token is a `Task` entity like a one-shot task's; its
+// `workload_kind` says which (`task` or `session`), so a policy can tell them
+// apart. A `Task` resource is a one-shot task's record and is always `task`.
+//
 // Actions are `Action::"<group>::<verb>"`, matching the `::` names in §7.4.
 
 entity Org = { "name": String, "org": String };
@@ -42,6 +46,7 @@ entity Task in [Org] = {
   "caller_person": String,
   "agent_home": String,
   "task_prefix": String,
+  "workload_kind": String,
   "org": String,
 };
 

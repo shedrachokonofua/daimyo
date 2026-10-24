@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use chrono::Utc;
 use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
-use daimyo_types::workload::Workload;
 use daimyo_types::crd::{
     GitAccess, GitGrant, GrantAuth, GrantSpec, HeaderRef, HttpGrant, McpGrant, SecretRef,
     TunnelAuth, TunnelGrant,
@@ -17,6 +16,7 @@ use daimyo_types::crd::{
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -942,8 +942,14 @@ async fn terminal_release_preserves_exact_task_identity_and_other_tasks() {
         .unwrap();
     broker.revoke(&mut conn, &first.workload).await.unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
-    broker.cleanup_workload(&store, &first.workload).await.unwrap();
-    broker.cleanup_workload(&store, &first.workload).await.unwrap();
+    broker
+        .cleanup_workload(&store, &first.workload)
+        .await
+        .unwrap();
+    broker
+        .cleanup_workload(&store, &first.workload)
+        .await
+        .unwrap();
     let pending: Vec<String> = sqlx::query_scalar("SELECT workload_id FROM deskplane_cleanup")
         .fetch_all(&mut conn)
         .await
@@ -1043,7 +1049,10 @@ async fn failed_release_is_durable_and_sweep_retries_after_crash() {
     // This task has no owner row, exercising the crash/orphan fallback.
     let restarted = Arc::new(broker_with_release(Arc::new(secrets()), target));
     // A second hook before the durable retry deadline must not issue another call.
-    restarted.cleanup_workload(&store, &task.workload).await.unwrap();
+    restarted
+        .cleanup_workload(&store, &task.workload)
+        .await
+        .unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
     sqlx::query("UPDATE deskplane_cleanup SET next_attempt_at = now() WHERE workload_id = $1")
         .bind(task.workload.as_str())
@@ -1065,6 +1074,8 @@ async fn failed_release_is_durable_and_sweep_retries_after_crash() {
 
 #[tokio::test]
 async fn superseding_a_grant_does_not_release_a_live_task() {
+    use daimyo_store::tasks::{self, NewTask};
+    use daimyo_types::task::TaskState;
     use wiremock::MockServer;
     let server = MockServer::start().await;
     let broker = broker_with_release(
@@ -1075,20 +1086,31 @@ async fn superseding_a_grant_does_not_release_a_live_task() {
     let store = db.store().await;
     let task = context();
     let mut conn = db.connect().await;
-    daimyo_store::sessions::insert(
+    // The task is still running: superseding or revoking a set must not
+    // release the browser session its cleanup intent names.
+    tasks::insert(
         &mut conn,
-        &daimyo_store::sessions::NewSession {
-            id: parse(task.workload.as_str()),
+        &NewTask {
+            id: task_id(&task),
             org: task.org.clone(),
             project: task.project.clone(),
             agent: task.agent.clone(),
+            operation: parse("shape"),
             revision: task.revision.clone(),
-            turn_operation: parse("shape"),
-            owner: "user:shdrch".into(),
-            state: daimyo_types::session::SessionState::Hot,
-            idle_ttl_s: 600,
-            max_lifetime_s: 3600,
-            expires_at: task.deadline,
+            state: TaskState::Running,
+            input: json!({}),
+            trigger: json!({"kind": "api", "by": "user:shdrch"}),
+            principal: "user:shdrch".into(),
+            act: None,
+            deadline: task.deadline,
+            session_id: None,
+            files: json!([]),
+            outcome: None,
+            endpoint: None,
+            config_version: 0,
+            fingerprint: None,
+            turn: None,
+            parent_turn: None,
         },
     )
     .await
@@ -1121,12 +1143,13 @@ async fn superseding_a_grant_does_not_release_a_live_task() {
         .unwrap();
     Arc::new(broker).cleanup_once(&store).await.unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
-    let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE workload_id = $1")
-            .bind(task.workload.as_str())
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deskplane_cleanup WHERE workload_id = $1 AND workload_kind = 'task'",
+    )
+    .bind(task.workload.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
     assert_eq!(
         pending, 1,
         "terminal cleanup survives grant renewal/revocation"
@@ -1363,23 +1386,27 @@ async fn closed_session_waits_for_durable_retiring_pod_completion() {
     ));
     let db = TestDb::new().await;
     let store = db.store().await;
-    let task = context();
-    let session: daimyo_types::ids::SessionId = parse(task.workload.as_str());
+    let session = daimyo_types::ids::SessionId::generate();
+    let mut session_context = context();
+    // A session pod's grants name the session, not a turn: cleanup waits on the
+    // session row and its pod handles.
+    session_context.workload = Workload::Session(session.clone());
+    session_context.session = Some(session.clone());
     let mut conn = db.connect().await;
     sessions::insert(
         &mut conn,
         &NewSession {
             id: session.clone(),
-            org: task.org.clone(),
-            project: task.project.clone(),
-            agent: task.agent.clone(),
-            revision: task.revision.clone(),
+            org: session_context.org.clone(),
+            project: session_context.project.clone(),
+            agent: session_context.agent.clone(),
+            revision: session_context.revision.clone(),
             turn_operation: parse("shape"),
             owner: "user:shdrch".into(),
             state: SessionState::Closed,
             idle_ttl_s: 600,
             max_lifetime_s: 3600,
-            expires_at: task.deadline,
+            expires_at: session_context.deadline,
         },
     )
     .await
@@ -1391,7 +1418,7 @@ async fn closed_session_waits_for_durable_retiring_pod_completion() {
     broker
         .mint(
             &store,
-            &task,
+            &session_context,
             None,
             &[http_task_token_grant()],
             &parse("shape"),
@@ -1491,7 +1518,10 @@ async fn remint_during_release_preserves_new_cleanup_generation() {
             .await
             .unwrap();
     assert_eq!(generation, 2);
-    broker.cleanup_workload(&store, &task.workload).await.unwrap();
+    broker
+        .cleanup_workload(&store, &task.workload)
+        .await
+        .unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
@@ -1531,11 +1561,19 @@ async fn permanent_release_errors_park_identity_without_losing_recovery_state() 
             .execute(&mut conn)
             .await
             .unwrap();
-        assert!(broker.cleanup_workload(&store, &task.workload).await.is_err());
+        assert!(
+            broker
+                .cleanup_workload(&store, &task.workload)
+                .await
+                .is_err()
+        );
     }
     let parked: bool = sqlx::query_scalar("SELECT next_attempt_at = 'infinity'::timestamptz FROM deskplane_cleanup WHERE workload_id = $1")
         .bind(task.workload.as_str()).fetch_one(&mut conn).await.unwrap();
     assert!(parked);
-    broker.cleanup_workload(&store, &task.workload).await.unwrap();
+    broker
+        .cleanup_workload(&store, &task.workload)
+        .await
+        .unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
 }

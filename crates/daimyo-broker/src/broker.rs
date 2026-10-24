@@ -843,9 +843,9 @@ impl Broker {
         let storage = self.cfg.storage.as_ref().ok_or_else(|| {
             BrokerError::Grant("the server has no S3 credential to journal with".to_owned())
         })?;
-        let bucket = org_bucket(conn, org).await?.ok_or_else(|| {
-            BrokerError::Grant(format!("org {org} has no storage bucket"))
-        })?;
+        let bucket = org_bucket(conn, org)
+            .await?
+            .ok_or_else(|| BrokerError::Grant(format!("org {org} has no storage bucket")))?;
         Ok(JournalSink {
             endpoint: storage.endpoint.clone(),
             region: storage.region.clone(),

@@ -944,7 +944,11 @@ fn finish_tasks(deps: Arc<EngineDeps>) -> daimyo_broker::FinishTasks {
             }
             // The sweep is the crash path: a terminal task the supervisor never
             // settled still loses its sandboxes here (§10). Idempotent, like settle.
-            daimyo_engine::cleanup_workload_sandboxes(&deps, &daimyo_types::workload::Workload::Task(task.clone())).await;
+            daimyo_engine::cleanup_workload_sandboxes(
+                &deps,
+                &daimyo_types::workload::Workload::Task(task.clone()),
+            )
+            .await;
         })
     })
 }

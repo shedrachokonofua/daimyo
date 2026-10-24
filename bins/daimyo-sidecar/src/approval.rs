@@ -360,9 +360,12 @@ mod tests {
     async fn session_grants_identity_is_used_for_park_poll_and_audit() {
         let requests = Requests::default();
         let app = axum::Router::new()
-            .route("/v1/tasks/{task}/tool-approvals", post(record))
-            .route("/v1/tasks/{task}/tool-approvals/{approval}", get(record))
-            .route("/v1/tasks/{task}/tool-calls", post(record))
+            .route("/v1/sessions/{session}/tool-approvals", post(record))
+            .route(
+                "/v1/sessions/{session}/tool-approvals/{approval}",
+                get(record),
+            )
+            .route("/v1/sessions/{session}/tool-calls", post(record))
             .with_state(requests.clone());
         let (upstream, server) = spawn(app).await;
         let api = ApprovalApi::from_grants(&grants(upstream)).unwrap();
@@ -389,19 +392,19 @@ mod tests {
             vec![
                 RecordedRequest {
                     method: Method::POST,
-                    path: format!("/v1/tasks/{SESSION}/tool-approvals"),
+                    path: format!("/v1/sessions/{SESSION}/tool-approvals"),
                     authorization: format!("Bearer {TOKEN}"),
                     body: json!({"server": "mcp", "tool": "read", "args": args, "policy": "ask", "timeoutSecs": 60}),
                 },
                 RecordedRequest {
                     method: Method::GET,
-                    path: format!("/v1/tasks/{SESSION}/tool-approvals/approval"),
+                    path: format!("/v1/sessions/{SESSION}/tool-approvals/approval"),
                     authorization: format!("Bearer {TOKEN}"),
                     body: Value::Null,
                 },
                 RecordedRequest {
                     method: Method::POST,
-                    path: format!("/v1/tasks/{SESSION}/tool-calls"),
+                    path: format!("/v1/sessions/{SESSION}/tool-calls"),
                     authorization: format!("Bearer {TOKEN}"),
                     body: json!({"server": "mcp", "tool": "read", "policy": "ask", "decision": "allow"}),
                 },
@@ -413,7 +416,7 @@ mod tests {
     #[tokio::test]
     async fn conflict_reports_no_running_turn_without_exposing_problem_body_or_args() {
         let app = axum::Router::new().route(
-            "/v1/tasks/{task}/tool-approvals",
+            "/v1/sessions/{session}/tool-approvals",
             post(|| async {
                 (
                     StatusCode::CONFLICT,

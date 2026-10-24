@@ -44,8 +44,9 @@ struct GrantRowSql {
 impl GrantRowSql {
     fn into_row(self) -> Result<GrantRow> {
         let kind: WorkloadKind = parse_enum("grant workload kind", &self.workload_kind)?;
-        let workload = Workload::from_kind(kind, &self.workload_id)
-            .map_err(|err| StoreError::invalid_id("grant workload", self.workload_id.clone(), err))?;
+        let workload = Workload::from_kind(kind, &self.workload_id).map_err(|err| {
+            StoreError::invalid_id("grant workload", self.workload_id.clone(), err)
+        })?;
         Ok(GrantRow {
             id: self.id,
             workload,

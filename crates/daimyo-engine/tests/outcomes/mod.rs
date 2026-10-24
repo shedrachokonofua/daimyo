@@ -350,7 +350,9 @@ async fn a_failing_grade_comes_back_as_feedback_and_then_passes() {
     let follow_ups: Vec<_> = backend
         .calls()
         .into_iter()
-        .filter(|spec| spec.target.agent.as_str() == AGENT && spec.target.workload.to_string() != row.id)
+        .filter(|spec| {
+            spec.target.agent.as_str() == AGENT && spec.target.workload.to_string() != row.id
+        })
         .collect();
     assert_eq!(follow_ups.len(), 1, "one follow-up attempt");
 }

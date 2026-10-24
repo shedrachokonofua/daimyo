@@ -269,13 +269,7 @@ pub async fn poll_tool_approval(
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<ToolApprovalPath>,
 ) -> Response {
-    poll(
-        &state,
-        &principal,
-        Workload::Task(path.id),
-        &path.approval,
-    )
-    .await
+    poll(&state, &principal, Workload::Task(path.id), &path.approval).await
 }
 
 /// `GET /v1/sessions/{id}/tool-approvals/{approval}`.

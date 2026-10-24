@@ -24,12 +24,12 @@ use daimyo_types::crd::{
 use daimyo_types::events::CloudEvent;
 use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
-use daimyo_types::workload::Workload;
 use daimyo_types::memory::{MemoryAccess, MemoryMount, MemoryScope};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
 use daimyo_types::session::SessionState;
 use daimyo_types::task::{FailureReason, TaskState};
+use daimyo_types::workload::Workload;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -1724,22 +1724,67 @@ async fn a_sessions_sandboxes_survive_going_cold_and_go_on_close() {
         cleaner.cleaned()
     );
 
-    Sessions::new(deps)
+    Sessions::new(deps.clone())
         .close(&harness.principal(), &created.id)
         .await
         .expect("closed");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if cleaner.cleaned() == vec![Workload::Session(created.id.clone())] {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "close never cleaned the session's sandboxes: {:?}",
-            cleaner.cleaned()
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    cleaner.until_cleaned(&created.id).await;
+
+    // Expiry is a supervisor close, not an API close. Keep its pod alive
+    // until the lifetime deadline changes so this exercises close_expired.
+    let mut hot_request = harness.create(None);
+    hot_request.idle_ttl = Some(Duration::from_secs(600));
+    let expired = Sessions::new(deps.clone())
+        .create(&harness.principal(), &hot_request)
+        .await
+        .expect("created for expiry");
+    until_row(&harness, &expired.id, |row| {
+        row.pod_handle.is_some() && row.lease_owner.is_some()
+    })
+    .await;
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner");
+    sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(expired.id.as_str())
+        .execute(&mut owner)
+        .await
+        .expect("expire session");
+    sqlx::query("SELECT pg_notify($1, 'w:sessions')")
+        .bind(daimyo_store::log_wake::LOG_CHANNEL)
+        .execute(&mut owner)
+        .await
+        .expect("announce expiry");
+    cleaner.until_cleaned(&expired.id).await;
+    assert_eq!(harness.row(&expired.id).await.state, SessionState::Closed);
+
+    // A close may commit on a replica that dies before starting release.
+    // The live supervisor must finish it without the API cleanup task.
+    hot_request.idempotency_key = ulid::Ulid::generate().to_string();
+    let adopted = Sessions::new(deps.clone())
+        .create(&harness.principal(), &hot_request)
+        .await
+        .expect("created for committed close");
+    until_row(&harness, &adopted.id, |row| {
+        row.pod_handle.is_some() && row.lease_owner.is_some()
+    })
+    .await;
+    assert!(
+        daimyo_store::sessions::transition(
+            &mut owner,
+            &adopted.id,
+            SessionState::Hot,
+            SessionState::Closed,
+        )
+        .await
+        .expect("commit close without release")
+    );
+    sqlx::query("SELECT pg_notify($1, 'w:sessions')")
+        .bind(daimyo_store::log_wake::LOG_CHANNEL)
+        .execute(&mut owner)
+        .await
+        .expect("announce committed close");
+    cleaner.until_cleaned(&adopted.id).await;
     shutdown.cancel();
     engine.await.expect("stops");
 }
@@ -1759,6 +1804,21 @@ impl RecordingCleaner {
     fn cleaned(&self) -> Vec<Workload> {
         self.cleaned.lock().expect("lock").clone()
     }
+
+    async fn until_cleaned(&self, session: &SessionId) {
+        let workload = Workload::Session(session.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        // API release and supervisor adoption may both invoke the idempotent
+        // cleaner; the contract is cleanup, not exactly one invocation.
+        while !self.cleaned().contains(&workload) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "close never cleaned {workload:?}: {:?}",
+                self.cleaned()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
 
 #[async_trait]
@@ -1767,7 +1827,6 @@ impl daimyo_engine::SandboxCleaner for RecordingCleaner {
         self.cleaned.lock().expect("lock").push(workload.clone());
     }
 }
-
 
 #[tokio::test]
 async fn an_interrupt_cancels_the_running_turn() {
@@ -4174,7 +4233,7 @@ async fn open_model_keys(harness: &Harness, id: &SessionId) -> Vec<String> {
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     let keys: Vec<String> = sqlx::query_scalar(
         "SELECT external_ref FROM grants_issued \
-         WHERE task_id = $1 AND kind = 'model' AND revoked_at IS NULL ORDER BY external_ref",
+         WHERE workload_id = $1 AND workload_kind = 'session' AND kind = 'model' AND revoked_at IS NULL ORDER BY external_ref",
     )
     .bind(id.as_str())
     .fetch_all(&mut conn)
@@ -8213,9 +8272,7 @@ fn launches_of(backend: &RecordingBackend, id: &SessionId) -> Vec<LaunchSpec> {
     backend
         .specs()
         .into_iter()
-        .filter(|spec| {
-            spec.target.workload == Workload::Session(id.clone())
-        })
+        .filter(|spec| spec.target.workload == Workload::Session(id.clone()))
         .collect()
 }
 
@@ -8470,9 +8527,7 @@ async fn a_cold_rewind_restores_from_the_journal_alone() {
         .specs()
         .into_iter()
         .rev()
-        .find(|spec| {
-            spec.target.workload == Workload::Session(id.clone())
-        })
+        .find(|spec| spec.target.workload == Workload::Session(id.clone()))
         .expect("the turn launched");
     assert!(
         launch.journal_restore.is_some(),

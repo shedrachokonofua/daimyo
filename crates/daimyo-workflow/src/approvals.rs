@@ -26,11 +26,11 @@ use daimyo_store::audit::{self, AuditRecord, Decision as AuditDecision};
 use daimyo_store::{sessions, tasks, workflow_runs};
 use daimyo_types::ids::{ProjectName, SessionId, TaskId};
 use daimyo_types::principal::Principal;
-use daimyo_types::workload::Workload;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::tool_policy::{
     DEFAULT_APPROVAL_TIMEOUT_SECS, TOOL_APPROVAL_DECISIONS, ToolDecision, redact_arguments,
 };
+use daimyo_types::workload::Workload;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
@@ -485,7 +485,9 @@ impl Approvals {
     ) -> Result<ToolCallOutcome, Problem> {
         self.check_workload_principal(principal, workload)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let (row, owner) = self.tool_call_workload(&mut tx, principal, workload).await?;
+        let (row, owner) = self
+            .tool_call_workload(&mut tx, principal, workload)
+            .await?;
         let task_id = row.task_id().map_err(into_problem)?;
         let task = &task_id;
         if row.state.is_terminal() {
@@ -656,7 +658,9 @@ impl Approvals {
     ) -> Result<(), Problem> {
         self.check_workload_principal(principal, workload)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let (row, _) = self.tool_call_workload(&mut tx, principal, workload).await?;
+        let (row, _) = self
+            .tool_call_workload(&mut tx, principal, workload)
+            .await?;
         let task = row.task_id().map_err(into_problem)?;
         let record = tool_audit_record(principal, &task, &call, decision, None, None)?;
         audit::append_in(&mut tx, &record)
@@ -845,7 +849,7 @@ impl Approvals {
             Some(_) => Err(Problem::new(ProblemKind::PolicyDenied)
                 .with_detail("a workload may only report its own tool calls")),
             None => Err(denied(&[
-                "only the workload's own token reports tool calls".to_owned()
+                "only the workload's own token reports tool calls".to_owned(),
             ])),
         }
     }

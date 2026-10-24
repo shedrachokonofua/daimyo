@@ -28,10 +28,10 @@ use daimyo_types::crd::{
 };
 use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
-use daimyo_types::workload::Workload;
 use daimyo_types::principal::{Actor, Principal};
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{FailureReason, TaskState, TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
 use object_store::ObjectStoreExt;
 use serde_json::{Value, json};
 use sqlx::Connection;
@@ -775,7 +775,7 @@ impl Harness {
             Err(_) => return false,
         };
         let unrevoked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+            "SELECT count(*) FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' AND revoked_at IS NULL",
         )
         .bind(task.as_str())
         .fetch_one(&mut *tx)
@@ -2045,7 +2045,8 @@ async fn terminal_task_deletes_its_sandboxes() {
         Duration::from_secs(30),
         second.clone() as Arc<dyn daimyo_engine::SandboxCleaner>,
     );
-    daimyo_engine::cleanup_workload_sandboxes(&finish_deps, &Workload::Task(created.id.clone())).await;
+    daimyo_engine::cleanup_workload_sandboxes(&finish_deps, &Workload::Task(created.id.clone()))
+        .await;
     assert_eq!(
         second.cleaned(),
         vec![created.id.clone()],
@@ -2552,7 +2553,9 @@ async fn an_adopted_task_releases_its_deskplane_owner_after_backend_teardown() {
             .engine_conn()
             .await
             .expect("engine connection");
-        sqlx::query_scalar("SELECT claims FROM deskplane_cleanup WHERE task_id = $1")
+        sqlx::query_scalar(
+            "SELECT claims FROM deskplane_cleanup WHERE workload_id = $1 AND workload_kind = 'task'",
+        )
             .bind(created.id.as_str())
             .fetch_optional(&mut *conn)
             .await
@@ -2560,7 +2563,10 @@ async fn an_adopted_task_releases_its_deskplane_owner_after_backend_teardown() {
     };
     let recorded = recorded.expect("minting a Deskplane grant records a cleanup identity");
     assert_eq!(recorded["aud"], "deskplane");
-    assert_eq!(recorded["task"], created.id.as_str());
+    assert_eq!(
+        recorded["workload"],
+        json!({"kind": "task", "id": created.id.as_str()})
+    );
     assert_eq!(recorded["agent"], DESKPLANE_AGENT);
 
     first.abort();
@@ -2622,7 +2628,9 @@ async fn an_adopted_task_releases_its_deskplane_owner_after_backend_teardown() {
                 .engine_conn()
                 .await
                 .expect("engine connection");
-            sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE task_id = $1")
+            sqlx::query_scalar(
+                "SELECT count(*) FROM deskplane_cleanup WHERE workload_id = $1 AND workload_kind = 'task'",
+            )
                 .bind(created.id.as_str())
                 .fetch_one(&mut *conn)
                 .await
@@ -3144,7 +3152,7 @@ async fn a_grant_mint_failure_ends_the_task_in_failed_start_without_an_orphan_ke
     );
     let mut conn = harness.store.engine_conn().await.expect("conn");
     let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+        "SELECT count(*) FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' AND revoked_at IS NULL",
     )
     .bind(created.id.as_str())
     .fetch_one(&mut *conn)
@@ -4034,7 +4042,11 @@ impl QuotaBackend {
 
 #[async_trait]
 impl Backend for QuotaBackend {
-    async fn discard_unrecorded(&self, namespace: &str, workload: &Workload) -> Result<(), LaunchError> {
+    async fn discard_unrecorded(
+        &self,
+        namespace: &str,
+        workload: &Workload,
+    ) -> Result<(), LaunchError> {
         self.inner.discard_unrecorded(namespace, workload).await?;
         self.cleanups.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -4148,7 +4160,9 @@ async fn a_launch_retried_through_capacity_refusals_mints_one_grant_set() {
 
     let mut tx = harness.store.engine_tx().await.expect("tx");
     let minted: Vec<(String, i64)> =
-        sqlx::query_as("SELECT name, count(*) FROM grants_issued WHERE task_id = $1 GROUP BY name")
+        sqlx::query_as(
+            "SELECT name, count(*) FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' GROUP BY name",
+        )
             .bind(created.id.as_str())
             .fetch_all(&mut *tx)
             .await
@@ -4195,7 +4209,7 @@ async fn adopting_an_unlaunched_task_revokes_the_unreachable_grant_set() {
     let sets: Vec<(String, i64, i64)> = sqlx::query_as(
         "SELECT name, count(*) FILTER (WHERE revoked_at IS NULL), \
          count(*) FILTER (WHERE revoked_at IS NOT NULL) \
-         FROM grants_issued WHERE task_id = $1 GROUP BY name",
+         FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' GROUP BY name",
     )
     .bind(created.id.as_str())
     .fetch_all(&mut *tx)

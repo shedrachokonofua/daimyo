@@ -1046,12 +1046,16 @@ async fn a_task_ending_deletes_its_sandboxes() {
     );
 
     let mut tx = store.engine_tx().await.expect("tx");
-    let mine = sandboxes::list_owned_by_workload(&mut tx, &Workload::Task(TaskId::new(TASK).unwrap()))
-        .await
-        .expect("list");
-    let theirs = sandboxes::list_owned_by_workload(&mut tx, &Workload::Task(TaskId::new(OTHER_TASK).unwrap()))
-        .await
-        .expect("list");
+    let mine =
+        sandboxes::list_owned_by_workload(&mut tx, &Workload::Task(TaskId::new(TASK).unwrap()))
+            .await
+            .expect("list");
+    let theirs = sandboxes::list_owned_by_workload(
+        &mut tx,
+        &Workload::Task(TaskId::new(OTHER_TASK).unwrap()),
+    )
+    .await
+    .expect("list");
     drop(tx);
     assert!(mine.is_empty(), "the task's own sandboxes are deleted");
     assert_eq!(theirs.len(), 1, "another task's sandbox is untouched");

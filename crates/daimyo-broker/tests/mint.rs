@@ -9,13 +9,13 @@ use async_trait::async_trait;
 use chrono::{Duration, TimeZone, Utc};
 use daimyo_identity::{IssueError, Signer, SignerError};
 use daimyo_store::Store;
-use daimyo_types::workload::Workload;
 use daimyo_types::crd::{
     GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, ModelGrant, SecretRef,
 };
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -348,7 +348,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
     }
 
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT name, kind, external_ref FROM grants_issued WHERE task_id = $1 ORDER BY name",
+        "SELECT name, kind, external_ref FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' ORDER BY name",
     )
     .bind(task.workload.as_str())
     .fetch_all(&mut conn)
@@ -395,7 +395,7 @@ async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
     );
 
     let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+        "SELECT count(*) FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' AND revoked_at IS NULL",
     )
     .bind(task.workload.as_str())
     .fetch_one(&mut conn)
@@ -504,7 +504,7 @@ async fn a_failed_mint_deletes_the_key_it_minted() {
         "the minted key is deleted"
     );
     let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+        "SELECT count(*) FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' AND revoked_at IS NULL",
     )
     .bind(task.workload.as_str())
     .fetch_one(&mut conn)
@@ -573,7 +573,7 @@ async fn a_second_mint_for_the_same_task_records_its_own_key() {
             .expect("mint");
     }
     let models: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND kind = 'model' AND revoked_at IS NULL",
+        "SELECT count(*) FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' AND kind = 'model' AND revoked_at IS NULL",
     )
     .bind(task.workload.as_str())
     .fetch_one(&mut conn)
@@ -617,7 +617,7 @@ async fn revoking_superseded_sets_keeps_the_current_one() {
         "the two replaced keys are deleted"
     );
     let open: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL ORDER BY id",
+        "SELECT id FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' AND revoked_at IS NULL ORDER BY id",
     )
     .bind(task.workload.as_str())
     .fetch_all(&mut conn)
@@ -635,7 +635,7 @@ async fn revoking_superseded_sets_keeps_the_current_one() {
         .expect("revoke set");
     assert_eq!(gateway_calls(&fix, "/key/delete").await, 3);
     let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+        "SELECT count(*) FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' AND revoked_at IS NULL",
     )
     .bind(task.workload.as_str())
     .fetch_one(&mut conn)

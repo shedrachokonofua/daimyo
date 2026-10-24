@@ -17,11 +17,11 @@ use daimyo_broker::{Broker, BrokerConfig, MintContext, ModelKeyRequest, ModelKey
 use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
 use daimyo_store::tasks::{self, NewTask};
-use daimyo_types::workload::Workload;
 use daimyo_types::crd::{GrantSpec, ModelGrant};
 use daimyo_types::grants::SecretString;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, SessionId, TaskId};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnection;
 use tokio_util::sync::CancellationToken;
@@ -428,7 +428,10 @@ async fn sweep_ignores_a_grant_whose_task_is_still_running() {
         .sweep(&harness.store, &finish)
         .await
         .expect("sweep");
-    assert_eq!((report.revoked, report.workloads, report.finished), (0, 0, 0));
+    assert_eq!(
+        (report.revoked, report.workloads, report.finished),
+        (0, 0, 0)
+    );
     assert!(harness.models.deleted.lock().is_empty());
 }
 

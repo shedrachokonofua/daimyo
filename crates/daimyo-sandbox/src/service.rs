@@ -436,10 +436,7 @@ impl SandboxService {
     /// The engine calls this on every terminal transition of a task and when
     /// a session closes, so it authorizes nothing: the workload ending is
     /// the authority (§10).
-    pub async fn delete_owned_by(
-        &self,
-        workload: &daimyo_types::workload::Workload,
-    ) -> Result<()> {
+    pub async fn delete_owned_by(&self, workload: &daimyo_types::workload::Workload) -> Result<()> {
         let mut tx = self.store.engine_tx().await?;
         let owned = sandboxes::list_owned_by_workload(&mut tx, workload).await?;
         drop(tx);

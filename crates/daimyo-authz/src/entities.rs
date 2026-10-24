@@ -8,6 +8,7 @@ use cedar_policy::{
     Schema,
 };
 use daimyo_types::principal::Principal;
+use daimyo_types::workload::WorkloadKind;
 use serde_json::{Value, json};
 
 use crate::action::Action;
@@ -165,10 +166,7 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
                             str_expr(caller.strip_prefix("user:").unwrap_or(&caller)),
                         ),
                         ("agent_home", str_expr(&format!("agents/{}/home/", agent))),
-                        (
-                            "task_prefix",
-                            str_expr(&format!("tasks/{}/", workload)),
-                        ),
+                        ("task_prefix", str_expr(&format!("tasks/{}/", workload))),
                         ("workload_kind", str_expr(workload.kind().as_str())),
                     ],
                 ),
@@ -268,6 +266,9 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                     ),
                     ("agent_home", str_expr(&format!("agents/{}/home/", agent))),
                     ("task_prefix", str_expr(&format!("tasks/{}/", task))),
+                    // A `Task` resource is a one-shot task's record: sessions
+                    // are `Session` resources, so the only kind here is `task`.
+                    ("workload_kind", str_expr(WorkloadKind::Task.as_str())),
                 ],
                 &[("Org", org.as_str())],
             ),

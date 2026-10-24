@@ -109,7 +109,6 @@ impl Broker {
         Ok(before)
     }
 
-
     /// Holds [`LockKey::Sweeps`] and sweeps every `every` until `shutdown`.
     ///
     /// A replica that cannot take the lock retries every `every`, so the

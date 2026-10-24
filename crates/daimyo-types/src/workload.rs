@@ -126,10 +126,7 @@ mod tests {
     fn a_workload_serializes_with_its_kind_and_round_trips() {
         let task = Workload::Task(TaskId::generate());
         let session = Workload::Session(SessionId::generate());
-        for (workload, kind) in [
-            (&task, "task"),
-            (&session, "session"),
-        ] {
+        for (workload, kind) in [(&task, "task"), (&session, "session")] {
             let value = serde_json::to_value(workload).unwrap();
             assert_eq!(value["kind"], kind);
             assert_eq!(value["id"], workload.as_str());

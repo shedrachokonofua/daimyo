@@ -121,7 +121,9 @@ async fn task_may_invoke(store: &Store) -> bool {
             org: org.clone(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
-            workload: daimyo_types::workload::Workload::Task(TaskId::new("01J00000000000000000000000").unwrap()),
+            workload: daimyo_types::workload::Workload::Task(
+                TaskId::new("01J00000000000000000000000").unwrap(),
+            ),
             revision: RevisionId::new("r-1").unwrap(),
             act: None,
         },
