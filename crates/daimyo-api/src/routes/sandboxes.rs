@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use daimyo_sandbox::{CreateSandbox, ExecEvent, ExecRequest, SandboxError, SandboxView};
 use daimyo_types::ids::OrgName;
 use daimyo_types::problem::{Problem, ProblemKind};
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use serde_json::json;
 
 /// Path parameters of the org-scoped sandbox creation route.
