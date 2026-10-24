@@ -75,7 +75,7 @@ impl Default for FakeBackend {
 impl Backend for FakeBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         let url = EchoAgent::spawn().await.map_err(LaunchError::Fake)?;
-        let task = spec.task.id.to_string();
+        let task = spec.target.workload.to_string();
         self.agents
             .lock()
             .expect("fake backend lock")

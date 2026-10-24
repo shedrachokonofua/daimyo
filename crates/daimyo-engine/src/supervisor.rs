@@ -11,11 +11,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use daimyo_a2a::{A2aClient, A2aError, A2aStream, StreamItem, Terminal};
+use daimyo_broker::MintContext;
 use daimyo_config::CompiledRevision;
-use daimyo_launcher::{Handle, JournalRestore, LaunchSpec};
+use daimyo_launcher::{Handle, JournalRestore, LaunchSpec, LaunchTarget};
 use daimyo_store::tasks::{self, TaskPatch};
 use daimyo_store::{StoreError, revisions, task_events};
 use daimyo_types::contract::{TaskContext, TaskMessage, TaskResume, env, ports};
+use daimyo_types::workload::Workload;
 use daimyo_types::events::TASK_EVENT_V1;
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
 use daimyo_types::ids::TaskId;
@@ -378,7 +380,7 @@ impl Supervisor {
             if let Err(err) = self
                 .deps
                 .backend
-                .discard_unrecorded(&namespace, &self.context.id)
+                .discard_unrecorded(&namespace, &Workload::Task(self.context.id.clone()))
                 .await
             {
                 return self
@@ -1633,7 +1635,7 @@ impl Supervisor {
             .broker
             .journal_sink(
                 &mut tx,
-                &self.context,
+                &self.context.org,
                 prefix,
                 JOURNAL_INTERVAL_SECS,
                 start_sequence,
@@ -1854,7 +1856,7 @@ impl Supervisor {
     /// broker records each credential as it mints it, outside any
     /// transaction here, so a later failure cannot hide a live key.
     async fn mint_grants(&self) -> Result<GrantsFile, StepError> {
-        let context = self.context.clone();
+        let context = self.mint_context();
         let grants = self.compiled.grants.as_slice();
         let operation = self.context_operation();
         let act = row_act(&self.row)?;
@@ -1880,11 +1882,26 @@ impl Supervisor {
                 ))
             })?;
             broker
-                .revoke_superseded(&mut conn, &context.id, &minted.id)
+                .revoke_superseded(&mut conn, &context.workload, &minted.id)
                 .await
                 .map_err(|err| StepError::Failed(format!("revoking superseded grants: {err}")))?;
         }
         Ok(minted.file)
+    }
+
+    /// The mint's identity and metadata: this supervisor's one-shot task.
+    fn mint_context(&self) -> MintContext {
+        let context = &self.context;
+        MintContext {
+            workload: Workload::Task(context.id.clone()),
+            org: context.org.clone(),
+            project: context.project.clone(),
+            agent: context.agent.clone(),
+            revision: context.revision.clone(),
+            deadline: context.deadline,
+            trigger: context.trigger.clone(),
+            session: context.session.as_ref().map(|session| session.id.clone()),
+        }
     }
 
     /// Persists the backend handle before the launch is acknowledged (§8.3).
@@ -1994,7 +2011,7 @@ impl Supervisor {
             && let Some(handle) = self.row.backend_handle.clone().map(Handle)
             && let Err(err) = self
                 .deps
-                .refresh_tool_policies(&handle, &self.context)
+                .refresh_tool_policies(&handle, &self.mint_context())
                 .await
         {
             warn!(task_id = %task, error = %err, "refreshing the task's tool policies failed");
@@ -2111,7 +2128,12 @@ impl Supervisor {
             None => grants,
         };
         LaunchSpec {
-            task: self.context.clone(),
+            target: LaunchTarget {
+                workload: Workload::Task(self.context.id.clone()),
+                org: self.context.org.clone(),
+                project: self.context.project.clone(),
+                agent: self.context.agent.clone(),
+            },
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),
             env,

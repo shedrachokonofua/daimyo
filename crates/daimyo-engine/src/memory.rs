@@ -36,7 +36,7 @@ use daimyo_launcher::Handle;
 use daimyo_store::memory as rows;
 use daimyo_store::sessions;
 use daimyo_types::grants::SecretString;
-use daimyo_types::ids::{OrgName, ProjectName, SessionId};
+use daimyo_types::ids::{OrgName, ProjectName};
 use daimyo_types::memory::{
     self, BaselineDoc, MemoryMount, PodMount, SyncChange, SyncMount, SyncRequest, SyncSummary,
 };
@@ -1433,7 +1433,7 @@ async fn task_revision(
     deps: &EngineDeps,
     principal: &Principal,
 ) -> Result<Option<CompiledRevision>, Problem> {
-    let Principal::Task {
+    let Principal::Workload {
         org,
         agent,
         revision,
@@ -1493,7 +1493,7 @@ async fn authorize_request(
     let row = load_store(deps, org, &name).await?;
     let namespace = requested_namespace(user)?;
     let context = match principal {
-        Principal::Task { .. } => task_context(deps, principal).await,
+        Principal::Workload { .. } => task_context(deps, principal).await,
         _ => AuthzContext::default(),
     };
     authorize(
@@ -1543,7 +1543,7 @@ async fn authorize_store(
 ) -> Result<(), Problem> {
     // A task reaches only the stores of its own project, whatever its revision
     // mounts: a store is project-scoped (§11c.3).
-    if let Principal::Task {
+    if let Principal::Workload {
         project: task_project,
         ..
     } = principal
@@ -1856,11 +1856,11 @@ fn requested_namespace(user: Option<&str>) -> Result<String, Problem> {
         .ok_or_else(|| invalid(format!("{sub:?} is not a principal sub")))
 }
 
-/// The principal a task acts for: the outermost link of its `act` chain, or
-/// itself when it carries none (§7.3).
+/// The principal a workload acts for: the outermost link of its `act` chain,
+/// or itself when it carries none (§7.3).
 fn caller_sub(principal: &Principal) -> Option<String> {
     match principal {
-        Principal::Task { act, .. } => act
+        Principal::Workload { act, .. } => act
             .as_ref()
             .and_then(|actor| actor.chain().pop())
             .or_else(|| Some(principal.sub())),
@@ -1870,35 +1870,30 @@ fn caller_sub(principal: &Principal) -> Option<String> {
 
 /// The task and session a write is attributed to (§11c.3).
 ///
-/// A task pod writes for its task. A session pod's token names the session as
-/// its task (§11a.2), so its writes are attributed to the session and to the
-/// turn that ran last, which is the turn that wrote them.
+/// A task pod writes for its task. A session pod writes for its session and
+/// for the turn that ran last, which is the turn that wrote them.
 async fn attribution(
     deps: &EngineDeps,
     principal: &Principal,
 ) -> Result<(Option<String>, Option<String>), Problem> {
-    let Principal::Task { task, .. } = principal else {
+    let Some(workload) = principal.workload() else {
         return Ok((None, None));
     };
-    let Ok(session) = SessionId::new(task.as_str()) else {
-        return Ok((Some(task.to_string()), None));
-    };
-    let mut tx = deps
-        .store
-        .engine_tx()
-        .await
-        .map_err(|err| *unavailable(err))?;
-    let found = sessions::get(&mut tx, &session)
-        .await
-        .map_err(|err| *unavailable(err))?;
-    if found.is_none() {
-        return Ok((Some(task.to_string()), None));
+    match workload {
+        daimyo_types::workload::Workload::Task(task) => Ok((Some(task.to_string()), None)),
+        daimyo_types::workload::Workload::Session(session) => {
+            let mut tx = deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|err| *unavailable(err))?;
+            let turns = sessions::turns(&mut tx, session)
+                .await
+                .map_err(|err| *unavailable(err))?;
+            let turn = turns.last().map(|row| row.id.clone());
+            Ok((turn, Some(session.as_str().to_owned())))
+        }
     }
-    let turns = sessions::turns(&mut tx, &session)
-        .await
-        .map_err(|err| *unavailable(err))?;
-    let turn = turns.last().map(|row| row.id.clone());
-    Ok((turn, Some(session.as_str().to_owned())))
 }
 
 /// The sha256 of a body, as the hex string the keys and rows carry.

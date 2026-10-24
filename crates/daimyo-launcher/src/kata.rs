@@ -105,7 +105,7 @@ impl Backend for KataPodBackend {
                 // under the same names and `create` adopts what exists, so a
                 // leftover Secret would hand the next pod revoked grants.
                 if let Err(cleanup) = self
-                    .discard_unrecorded(&handle.namespace, &spec.task.id)
+                    .discard_unrecorded(&handle.namespace, &spec.target.workload)
                     .await
                 {
                     return Err(LaunchError::Handle(format!(
@@ -120,13 +120,13 @@ impl Backend for KataPodBackend {
     async fn discard_unrecorded(
         &self,
         namespace: &str,
-        task: &daimyo_types::ids::TaskId,
+        workload: &daimyo_types::workload::Workload,
     ) -> Result<(), LaunchError> {
         // Force deletion: placement can race a capacity timeout, and a normal
         // grace period would let the next start reuse a terminating pod.
         delete_with_params(
             &Api::<Pod>::namespaced(self.client.clone(), namespace),
-            &manifest::object_name(task, ""),
+            &manifest::object_name(workload, ""),
             &DeleteParams {
                 grace_period_seconds: Some(0),
                 ..DeleteParams::default()
@@ -135,12 +135,12 @@ impl Backend for KataPodBackend {
         .await?;
         delete(
             &Api::<Secret>::namespaced(self.client.clone(), namespace),
-            &manifest::object_name(task, "-grants"),
+            &manifest::object_name(workload, "-grants"),
         )
         .await?;
         delete(
             &Api::<ConfigMap>::namespaced(self.client.clone(), namespace),
-            &manifest::object_name(task, "-config"),
+            &manifest::object_name(workload, "-config"),
         )
         .await
     }

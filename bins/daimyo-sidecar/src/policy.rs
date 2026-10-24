@@ -262,7 +262,7 @@ fn eval_when(expr: &Expr, tool: &str, args: &Value, context: &ToolPolicyContext)
     scope.add("tool", json!(tool));
     scope.add("args", args.clone());
     scope.add("agent", json!(context.agent));
-    scope.add("task", json!(context.task));
+    scope.add("task", json!(context.id));
     scope.add("session", json!(context.session.as_deref().unwrap_or("")));
     scope.add("principal", json!(context.principal()));
     match expr.eval(&scope, "tool policy when") {

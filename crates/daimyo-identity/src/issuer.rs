@@ -5,9 +5,10 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId};
 use daimyo_types::principal::Actor;
 use daimyo_types::task::TriggerInfo;
+use daimyo_types::workload::Workload;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
@@ -21,17 +22,17 @@ use crate::signer::Signer;
 /// it is given and does not add the grace period itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskClaims {
-    /// Organization that owns the task.
+    /// The workload being identified: a task or a session.
+    pub workload: Workload,
+    /// Organization that owns the workload.
     pub org: OrgName,
     /// Project the agent belongs to.
     pub project: ProjectName,
-    /// Agent the task executes.
+    /// Agent the workload executes.
     pub agent: AgentName,
-    /// The task being identified.
-    pub task: TaskId,
-    /// Revision the task pins.
+    /// Revision the workload pins.
     pub revision: RevisionId,
-    /// Operation the task executes.
+    /// Operation the workload executes.
     pub operation: OperationName,
     /// Who started the task.
     pub trigger: TriggerInfo,
@@ -167,9 +168,11 @@ impl<'a> TokenClaims<'a> {
     fn new(issuer: &'a str, claims: &'a TaskClaims) -> Self {
         Self {
             iss: issuer,
-            sub: format!(
-                "task:{}/{}/{}/{}",
-                claims.org, claims.project, claims.agent, claims.task
+            sub: daimyo_types::principal::workload_sub(
+                &claims.org,
+                &claims.project,
+                &claims.agent,
+                &claims.workload,
             ),
             aud: &claims.aud,
             exp: u64::try_from(claims.exp.timestamp()).unwrap_or(0),

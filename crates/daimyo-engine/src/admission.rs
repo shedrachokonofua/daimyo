@@ -633,7 +633,7 @@ impl Admission {
 pub(crate) fn scope_project(principal: &Principal, project: &Option<ProjectName>) -> ProjectName {
     match (project, principal) {
         (Some(project), _) => project.clone(),
-        (None, Principal::Task { project, .. }) => project.clone(),
+        (None, Principal::Workload { project, .. }) => project.clone(),
         (None, _) => ProjectName::new("agents").expect("project name is valid"),
     }
 }
@@ -765,7 +765,7 @@ async fn authorize(
 /// Non-task principals, and task principals whose revision is gone, authorize
 /// with an empty context: the baseline forbids then apply without the grant.
 pub(crate) async fn caller_context(conn: &mut PgConnection, principal: &Principal) -> AuthzContext {
-    let Principal::Task {
+    let Principal::Workload {
         org,
         agent,
         revision,
@@ -834,7 +834,7 @@ fn denied_invocation(
     decision: Decision,
 ) -> Problem {
     let entry = format!("{}.{}", agent.as_str(), operation.as_str());
-    if matches!(principal, Principal::Task { .. }) && !caller.calls.contains(&entry) {
+    if matches!(principal, Principal::Workload { .. }) && !caller.calls.contains(&entry) {
         return Problem::new(ProblemKind::PolicyDenied)
             .with_detail(format!("{entry} is not in this agent's calls"))
             .with_extra("policies", json!(decision.policy_ids));

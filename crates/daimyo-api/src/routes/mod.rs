@@ -164,6 +164,18 @@ fn authenticated_routes(
             "/v1/tasks/{id}/tool-calls",
             post(tool_calls::audit_tool_call),
         )
+        .route(
+            "/v1/sessions/{id}/tool-approvals",
+            post(tool_calls::park_session_tool_call),
+        )
+        .route(
+            "/v1/sessions/{id}/tool-approvals/{approval}",
+            get(tool_calls::poll_session_tool_approval),
+        )
+        .route(
+            "/v1/sessions/{id}/tool-calls",
+            post(tool_calls::audit_session_tool_call),
+        )
         .route("/v1/orgs/{org}/agents", get(agents::list_agents))
         .route("/v1/orgs/{org}/agents/{agent}", get(agents::get_agent))
         .route("/v1/orgs/{org}/projects", post(managed::post_project))

@@ -42,16 +42,16 @@ pub type SweepTick = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + 
 pub struct SweepReport {
     /// Grants whose `revoked_at` this sweep set.
     pub revoked: usize,
-    /// Distinct tasks those grants belong to.
-    pub tasks: usize,
+    /// Distinct workloads those grants belong to.
+    pub workloads: usize,
     /// Terminal tasks whose backend resources were finished.
     pub finished: usize,
 }
 
 impl Broker {
-    /// Revokes every grant past its expiry or whose task is terminal, then
-    /// finishes backend resources for terminal tasks whose finish did not
-    /// complete (§9.3).
+    /// Revokes every grant past its expiry or whose workload is terminal,
+    /// then finishes backend resources for terminal tasks whose finish did
+    /// not complete (§9.3).
     ///
     /// A grant is revoked exactly once: a second sweep finds it already
     /// revoked and skips it. Model grants also have their LiteLLM key deleted;
@@ -65,28 +65,21 @@ impl Broker {
         let mut conn = store.engine_conn().await?;
 
         let candidates = grants::list_sweep_candidates(&mut conn).await?;
-        let mut task_ids = BTreeSet::new();
+        let mut workloads = BTreeSet::new();
         for candidate in &candidates {
-            task_ids.insert(candidate.grant.task_id.clone());
+            workloads.insert(candidate.grant.workload.clone());
         }
-        report.tasks = task_ids.len();
+        report.workloads = workloads.len();
         drop(conn);
 
-        // One revoke per task reuses the idempotent path, including the LiteLLM
-        // delete for model grants. A task whose revoke fails is retried by the
-        // next sweep and does not hold back the others.
-        for task_id in task_ids {
-            let task = match task_id.parse::<TaskId>() {
-                Ok(task) => task,
-                Err(error) => {
-                    tracing::error!(task = %task_id, error = %error, "grant names an invalid task id");
-                    continue;
-                }
-            };
-            match self.revoke_task(store, &task).await {
+        // One revoke per workload reuses the idempotent path, including the
+        // LiteLLM delete for model grants. A workload whose revoke fails is
+        // retried by the next sweep and does not hold back the others.
+        for workload in workloads {
+            match self.revoke_workload(store, &workload).await {
                 Ok(revoked) => report.revoked += revoked,
                 Err(error) => {
-                    tracing::warn!(%task, error = %error, "sweep could not revoke the task's grants");
+                    tracing::warn!(%workload, error = %error, "sweep could not revoke the workload's grants");
                 }
             }
         }
@@ -103,14 +96,19 @@ impl Broker {
         Ok(report)
     }
 
-    /// Revokes one task's grants in its own transaction; returns how many.
-    async fn revoke_task(&self, store: &daimyo_store::Store, task: &TaskId) -> Result<usize> {
+    /// Revokes one workload's grants in its own transaction; returns how many.
+    async fn revoke_workload(
+        &self,
+        store: &daimyo_store::Store,
+        workload: &daimyo_types::workload::Workload,
+    ) -> Result<usize> {
         let mut tx = store.engine_tx().await?;
-        let before = grants::list_unrevoked_for_task(&mut tx, task).await?.len();
-        self.revoke(&mut tx, task).await?;
+        let before = grants::list_unrevoked_for(&mut tx, workload).await?.len();
+        self.revoke(&mut tx, workload).await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         Ok(before)
     }
+
 
     /// Holds [`LockKey::Sweeps`] and sweeps every `every` until `shutdown`.
     ///
@@ -168,7 +166,7 @@ impl Broker {
             match self.sweep(store, finish).await {
                 Ok(report) => tracing::info!(
                     revoked = report.revoked,
-                    tasks = report.tasks,
+                    workloads = report.workloads,
                     finished = report.finished,
                     "sweep complete"
                 ),

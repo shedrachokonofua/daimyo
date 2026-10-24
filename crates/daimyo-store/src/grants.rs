@@ -4,17 +4,18 @@ use chrono::{DateTime, Utc};
 use sqlx::postgres::PgConnection;
 
 use daimyo_types::ids::TaskId;
+use daimyo_types::workload::{Workload, WorkloadKind};
 
-use crate::error::Result;
-use crate::store::parse_id;
+use crate::error::{Result, StoreError};
+use crate::store::{parse_enum, parse_id};
 
-/// A credential minted for a task.
+/// A credential minted for a workload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantRow {
     /// Grant id, unique per issued credential.
     pub id: String,
-    /// Task the grant belongs to.
-    pub task_id: String,
+    /// The task or session the grant belongs to.
+    pub workload: Workload,
     /// Grant name from the agent spec.
     pub name: String,
     /// Grant kind, e.g. `model` or `daimyo_api`.
@@ -27,17 +28,49 @@ pub struct GrantRow {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
+/// One `grants_issued` row as the queries read it.
+#[derive(Debug, sqlx::FromRow)]
+struct GrantRowSql {
+    id: String,
+    workload_id: String,
+    workload_kind: String,
+    name: String,
+    kind: String,
+    external_ref: Option<String>,
+    expires_at: DateTime<Utc>,
+    revoked_at: Option<DateTime<Utc>>,
+}
+
+impl GrantRowSql {
+    fn into_row(self) -> Result<GrantRow> {
+        let kind: WorkloadKind = parse_enum("grant workload kind", &self.workload_kind)?;
+        let workload = Workload::from_kind(kind, &self.workload_id)
+            .map_err(|err| StoreError::invalid_id("grant workload", self.workload_id.clone(), err))?;
+        Ok(GrantRow {
+            id: self.id,
+            workload,
+            name: self.name,
+            kind: self.kind,
+            external_ref: self.external_ref,
+            expires_at: self.expires_at,
+            revoked_at: self.revoked_at,
+        })
+    }
+}
+
 /// Records an issued grant.
 pub async fn insert(conn: &mut PgConnection, org_id: &str, grant: &GrantRow) -> Result<()> {
     sqlx::query!(
         r#"
-        INSERT INTO grants_issued (id, org_id, task_id, name, kind, external_ref, expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        INSERT INTO grants_issued
+            (id, org_id, workload_id, workload_kind, name, kind, external_ref, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         ON CONFLICT (id) DO NOTHING
         "#,
         grant.id,
         org_id,
-        grant.task_id,
+        grant.workload.as_str(),
+        grant.workload.kind().as_str(),
         grant.name,
         grant.kind,
         grant.external_ref,
@@ -63,65 +96,47 @@ pub async fn mark_revoked(conn: &mut PgConnection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Lists the grants of a task that have not been revoked yet.
-pub async fn list_unrevoked_for_task(
+/// Lists the grants of a workload that have not been revoked yet.
+pub async fn list_unrevoked_for(
     conn: &mut PgConnection,
-    task: &TaskId,
+    workload: &Workload,
 ) -> Result<Vec<GrantRow>> {
-    let rows = sqlx::query!(
+    let rows = sqlx::query_as!(
+        GrantRowSql,
         r#"
-        SELECT id, task_id, name, kind, external_ref, expires_at, revoked_at
+        SELECT id, workload_id, workload_kind, name, kind, external_ref, expires_at, revoked_at
         FROM grants_issued
-        WHERE task_id = $1 AND revoked_at IS NULL
+        WHERE workload_id = $1 AND workload_kind = $2 AND revoked_at IS NULL
         ORDER BY id
         "#,
-        task.as_str()
+        workload.as_str(),
+        workload.kind().as_str()
     )
     .fetch_all(conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| GrantRow {
-            id: row.id,
-            task_id: row.task_id,
-            name: row.name,
-            kind: row.kind,
-            external_ref: row.external_ref,
-            expires_at: row.expires_at,
-            revoked_at: row.revoked_at,
-        })
-        .collect())
+    rows.into_iter().map(GrantRowSql::into_row).collect()
 }
 
-/// Lists every grant of a task, revoked or not, oldest first.
+/// Lists every grant of a workload, revoked or not, oldest first.
 ///
 /// The provisional-ledger reconciliation reads the model key ids from here:
 /// by the time it runs the keys are revoked and deleted, but their ids still
 /// name the spend the gateway recorded (§8.4).
-pub async fn list_for_task(conn: &mut PgConnection, task: &TaskId) -> Result<Vec<GrantRow>> {
-    let rows = sqlx::query!(
+pub async fn list_for(conn: &mut PgConnection, workload: &Workload) -> Result<Vec<GrantRow>> {
+    let rows = sqlx::query_as!(
+        GrantRowSql,
         r#"
-        SELECT id, task_id, name, kind, external_ref, expires_at, revoked_at
+        SELECT id, workload_id, workload_kind, name, kind, external_ref, expires_at, revoked_at
         FROM grants_issued
-        WHERE task_id = $1
+        WHERE workload_id = $1 AND workload_kind = $2
         ORDER BY id
         "#,
-        task.as_str()
+        workload.as_str(),
+        workload.kind().as_str()
     )
     .fetch_all(conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| GrantRow {
-            id: row.id,
-            task_id: row.task_id,
-            name: row.name,
-            kind: row.kind,
-            external_ref: row.external_ref,
-            expires_at: row.expires_at,
-            revoked_at: row.revoked_at,
-        })
-        .collect())
+    rows.into_iter().map(GrantRowSql::into_row).collect()
 }
 
 /// A grant the sweep must still revoke (§9.3).
@@ -138,24 +153,28 @@ pub struct SweepCandidate {
 /// neither `tasks` nor `sessions`.
 ///
 /// A grant whose owner row is gone counts as terminal: nothing will finish
-/// it. A live session's grants are keyed by the session id and have no task
-/// row; they stay until the session closes or they expire. A superseded set
-/// is revoked by the session supervisor's handoff, not here. A task whose
-/// ledger row is provisional keeps its model keys until the row settles: the
-/// sweeper would delete the keys the settle still has to read (§8.4).
+/// it. A live session's grants stay until the session closes or they expire.
+/// A superseded set is revoked by the session supervisor's handoff, not here.
+/// A task whose ledger row is provisional keeps its model keys until the row
+/// settles: the sweeper would delete the keys the settle still has to read
+/// (§8.4). Only a task's grants have a ledger row.
 pub async fn list_sweep_candidates(conn: &mut PgConnection) -> Result<Vec<SweepCandidate>> {
     let rows = sqlx::query!(
         r#"
-        SELECT g.id, g.org_id, g.task_id, g.name, g.kind, g.external_ref,
+        SELECT g.id, g.org_id, g.workload_id, g.workload_kind, g.name, g.kind, g.external_ref,
                g.expires_at, g.revoked_at
         FROM grants_issued g
-        LEFT JOIN tasks r ON r.id = g.task_id
-        LEFT JOIN sessions s ON s.id = g.task_id
+        LEFT JOIN tasks r ON g.workload_kind = 'task' AND r.id = g.workload_id
+        LEFT JOIN sessions s ON g.workload_kind = 'session' AND s.id = g.workload_id
         WHERE g.revoked_at IS NULL
-          AND (g.expires_at <= now() OR r.state = ANY($1::text[])
-               OR s.state = 'closed' OR (r.id IS NULL AND s.id IS NULL))
+          AND (g.expires_at <= now()
+               OR (g.workload_kind = 'task' AND r.state = ANY($1::text[]))
+               OR (g.workload_kind = 'session' AND s.state = 'closed')
+               OR (r.id IS NULL AND s.id IS NULL))
           AND NOT EXISTS (
-              SELECT 1 FROM ledger l WHERE l.task_id = g.task_id AND l.provisional
+              SELECT 1 FROM ledger l
+              WHERE g.workload_kind = 'task'
+                AND l.task_id = g.workload_id AND l.provisional
           )
         ORDER BY g.id
         "#,
@@ -163,21 +182,24 @@ pub async fn list_sweep_candidates(conn: &mut PgConnection) -> Result<Vec<SweepC
     )
     .fetch_all(conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| SweepCandidate {
-            org_id: row.org_id,
-            grant: GrantRow {
-                id: row.id,
-                task_id: row.task_id,
-                name: row.name,
-                kind: row.kind,
-                external_ref: row.external_ref,
-                expires_at: row.expires_at,
-                revoked_at: row.revoked_at,
-            },
+    rows.into_iter()
+        .map(|row| {
+            Ok(SweepCandidate {
+                org_id: row.org_id,
+                grant: GrantRowSql {
+                    id: row.id,
+                    workload_id: row.workload_id,
+                    workload_kind: row.workload_kind,
+                    name: row.name,
+                    kind: row.kind,
+                    external_ref: row.external_ref,
+                    expires_at: row.expires_at,
+                    revoked_at: row.revoked_at,
+                }
+                .into_row()?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Lists the distinct tasks whose finish is still owed (§8.4, §9.3).

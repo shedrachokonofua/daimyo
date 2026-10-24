@@ -431,7 +431,7 @@ pub fn foreign_org_detail(principal: &Principal) -> String {
 /// for themselves and carry no chain.
 pub fn act_chain(principal: &Principal) -> Option<Value> {
     match principal {
-        Principal::Task { act, .. } => {
+        Principal::Workload { act, .. } => {
             let actor = Actor::new(principal.sub(), act.clone());
             Some(serde_json::to_value(&actor).expect("actor serializes"))
         }

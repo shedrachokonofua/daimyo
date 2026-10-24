@@ -316,8 +316,9 @@ All tables carry `org_id`; row-level security restricts every query to the org o
 | `orgs`, `projects`, `agents`, `revisions`, `config_bundles` | Compiled configuration mirrored from CRDs |
 | `tasks` | One row per task (§8) |
 | `task_events` | Append-only events per task (sequence, CloudEvent JSON) |
-| `grants_issued` | Every credential minted, with expiry and revocation time |
-| `sandboxes` | Sandbox rows (§10) |
+| `grants_issued` | Every credential minted, with expiry and revocation time. `workload_id` is the task id or the session id and `workload_kind` (`task` or `session`) says which, so a session's grants are never stored as a task's |
+| `deskplane_cleanup` | Deskplane release intents, keyed the same way: `workload_id` plus `workload_kind` |
+| `sandboxes` | Sandbox rows (§10). `owner_kind` is `task`, `session` or `principal`: a session's sandboxes are deleted when the session closes and their TTL is clamped to the session's `expires_at` |
 | `workflow_runs`, `workflow_steps`, `approvals` | Workflow state (§11) |
 | `timers` | Durable timers (`due_at`, `kind`, `target_id`) |
 | `event_waits` | Workflow steps waiting on events (subject, CEL filter, deadline) |
@@ -357,10 +358,10 @@ Task token claims:
 | Claim | Value |
 |---|---|
 | `iss` | org issuer URL |
-| `sub` | `task:<org>/<project>/<agent>/<task_id>` |
+| `sub` | `task:<org>/<project>/<agent>/<task_id>` for a one-shot task; `session:<org>/<project>/<agent>/<session_id>` for a session pod (§11a) |
 | `aud` | one destination per token (`daimyo` for Daimyo API calls) |
-| `exp` | task deadline + 5 minutes |
-| `org`, `project`, `agent`, `revision`, `operation`, `trigger` | task context |
+| `exp` | the workload's deadline + 5 minutes |
+| `org`, `project`, `agent`, `revision`, `operation`, `trigger` | the workload's context |
 | `act` | delegation chain (§7.3) |
 
 v1 uses task tokens for Daimyo API calls made by agents (through the sidecar) and in audit records. Federation of external systems on task tokens (OpenBao JWT auth, cloud providers) is enabled by the published discovery documents and is configured per destination in v1.1.
@@ -374,6 +375,8 @@ A task's calls end with it: when a task is cancelled, times out, or is lost, eve
 ### 7.4 Authorization: Cedar
 
 Entities: `User`, `Service`, `Task`, `Group`, `Org`, `Project`, `Agent`, `Operation`, `Task` (as resource), `Workflow`, `WorkflowRun`, `Approval`, `Sandbox`, `SandboxClass`, `File`.
+
+A session pod's token is the same `Task` entity as a one-shot task's, so policies that name the entity keep their meaning for both; the entity carries one extra attribute, `workload_kind` (`"task"` or `"session"`), that a policy can match on.
 
 Actions: `agent::invoke`, `agent::read`, `task::read`, `task::cancel`, `workflow::start`, `workflow::read`, `workflow::cancel`, `approval::read`, `approval::resolve`, `sandbox::create`, `sandbox::use`, `sandbox::delete`, `artifact::read`, `artifact::write`, `file::read`, `file::write`, `file::delete`, `audit::verify` (no baseline permit; org admins get it from an org `Policy`), `schedule::read`, `schedule::pause`, `schedule::resume`, `schedule::run`.
 
@@ -592,7 +595,7 @@ Decisions recorded while building M7, where §9.4 left the mechanism open:
 - **The decision endpoint.** The sidecar binds `127.0.0.1:15008` before it reports ready, and only when the grants file carries a policy block, and serves `POST /permission` (`{tool, args}` → `{decision, reason?}`) plus `POST /mcp`, a minimal Streamable-HTTP server exposing one `permission_prompt` tool in the shape Claude Code's `--permission-prompt-tool` speaks. The harness runner probes it on every turn, not once at startup (which raced the sidecar's bind): when it answers, every enabled group goes through the hook (so an org policy binds a group the agent allows) and Claude Code's `MCP_TOOL_TIMEOUT` is raised above the approval timeout. A bundle that declares a built-in group with a policy other than `allow` waits up to 60 s for the endpoint and fails the turn with `the permission endpoint is unavailable` (`agent_error`) if it never answers; it never falls back to pre-approved. A bundle whose groups are all `allow` runs pre-approved when the endpoint does not answer.
 - **Untrusted CLI configuration.** The Claude Code harness passes `disableAllHooks: true` in inline `--settings`, never a writable settings file. Together with empty setting sources this prevents workspace hooks from approving calls before the decision endpoint is consulted; skills still resolve through the session plugin (§6.3).
 - **Tool approvals.** They are rows of the same `approvals` table with `kind = 'tool'`, carrying the task, session, mcp server, tool and redacted arguments; their decisions are `allow_once`, `allow_session` and `deny`, and a `deny`'s note is returned to the agent as the refusal's message. `allow_session` records a scope later calls of the same tool match — the same session, or the same task for a one-shot task — so a person is asked once. Assignees are the task's creating principal when it is a user; a task started by a service, trigger or another task has none, and an org `Policy` permitting `approval::resolve` is how its approvals are decided. The sidecar parks through `POST /v1/tasks/{id}/tool-approvals`, polls `GET /v1/tasks/{id}/tool-approvals/{approval}` and reports rule decisions to `POST /v1/tasks/{id}/tool-calls`; all three accept only the task's own token. The expiry is `approvalTimeout` clamped to the task's deadline, a poll past it expires the row, and a sweep under its own advisory lock (D17) expires the rest and cancels the approvals of tasks that ended.
-- **Session workload identity.** A session pod's grants and task token name the session, not a turn. On the three task-scoped tool routes that id identifies the session workload: parking and audit resolve it to its running turn's task, and a session with no running turn answers `409 conflict`. Tool approvals are assigned to the session's creating user (when its owner is a user), even when another principal submitted the turn. Polling checks that the approval belongs to that session and stays bound to the original parked task, rather than following a later turn. One-shot task identity and assignment are unchanged.
+- **Session workload identity.** A session pod's grants file and token name the session, never a turn: the grants file carries `workload: {kind: "session", id: "<session>"}` (a one-shot task's carries `kind: "task"`), and the token's `sub` is `session:<org>/<project>/<agent>/<session>` (§7.2). The sidecar parks, polls and audits a session's calls on the session's own routes: `POST /v1/sessions/{id}/tool-approvals`, `GET /v1/sessions/{id}/tool-approvals/{approval}`, `POST /v1/sessions/{id}/tool-calls`. A one-shot task keeps `/v1/tasks/{id}/…`. Each route accepts only that workload's own token. Parking and audit of a session resolve it to its running turn's task, and a session with no running turn answers `409 conflict`. Tool approvals are assigned to the session's creating user (when its owner is a user), even when another principal submitted the turn. Polling checks that the approval belongs to that session and stays bound to the original parked task, rather than following a later turn.
   Assignment does not itself grant `approval::resolve`: the usual org `Policy` permit is still required, and the baseline assignee restriction still applies.
   A poll after the approval's original turn stops running also answers `409 conflict`, even if a later turn is running: a late human resolution must not release a call from an ended turn.
 - **Audit.** A rule decision is an audit row with action `tool::call`, the deciding entry as its policy id (`agent:desktop_*=ask`, `org:*delete*=deny`, `default:mcp-ask`, `allowlist`), and the redacted arguments in its detail; a person's decision is the `approval::resolve` record §11.4 already writes, and the sidecar also writes the outcome as a `tool::call` row whose policy id names its source: `approval:<id>=allow_once`, `approval:<id>=allow_session`, `approval:<id>=deny`, `session-allow` for a call a session scope allowed without a new approval, or `approval:<id>=expired` for an expiry denial. An `allow` whose audit row could not be written is refused, so no decision escapes the chain. The timeout comes from `[toolPolicies] approvalTimeoutSecs`.
@@ -760,7 +763,7 @@ A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade
 
 | State | What exists | Entered when |
 |---|---|---|
-| `hot` | One Kata pod (same shape as a task pod, §8.3) whose deadline is the session's `expires_at`; session grants held by its sidecar | A turn arrives for a `cold` session, the session is created, or `:warm` wakes a `cold` session |
+| `hot` | One Kata pod (same shape as a task pod, §8.3) whose deadline is the session's `expires_at`; session grants held by its sidecar, minted for the session's own workload identity (`session:` token, `workload.kind = session`, §7.2, §9.4) rather than for any turn | A turn arrives for a `cold` session, the session is created, or `:warm` wakes a `cold` session |
 | `cold` | Saved `/workspace` in the org bucket, `checkpoint`, transcript (the turns' events); no pod, no grants | No turn for `idle_ttl` while `hot`, or evicted as the least-recently-used idle `hot` session when a new or resumed session needs its hot slot at the org limit (§11a.5) |
 | `closed` | Transcript and last workspace retained per §17 archive retention | `:close`, `max_lifetime` reached, or owner deleted |
 
@@ -1043,7 +1046,7 @@ No variable contains a secret.
 
 | Variable | Value |
 |---|---|
-| `DAIMYO_TASK_ID` | Task ID |
+| `DAIMYO_TASK_ID` | The workload's id: the task id, or, in a session pod, the session id. A session pod also gets `DAIMYO_SESSION_ID` with the same session id. The two names stay as they are: agent images and the SDKs read them, so the session id appearing in `DAIMYO_TASK_ID` is a known remaining overload, not an identity the server reasons about |
 | `DAIMYO_MODEL_BASE_URL` | `http://127.0.0.1:15001/v1` (OpenAI-compatible) |
 | `DAIMYO_GIT_BASE_URL` | `http://127.0.0.1:15002` |
 | `DAIMYO_API_URL` | `http://127.0.0.1:15003` |

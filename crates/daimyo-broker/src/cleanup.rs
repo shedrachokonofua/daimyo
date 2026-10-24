@@ -6,7 +6,6 @@ use std::time::Duration;
 use chrono::Utc;
 use daimyo_identity::TaskClaims;
 use daimyo_store::{LockKey, Store, deskplane_cleanup};
-use daimyo_types::ids::TaskId;
 use tokio_util::sync::CancellationToken;
 
 use crate::{Broker, BrokerError, Result};
@@ -72,17 +71,21 @@ pub(crate) fn valid_release_target(target: &url::Url) -> bool {
 }
 
 impl Broker {
-    /// Releases this task only after its backend is gone. Errors affect only
-    /// the retry row. The durable due-time claim prevents overlapping workers
-    /// from duplicating work. Terminal completion never calls this; only the
-    /// independent sweeper does. Without a configured release endpoint,
-    /// returns without accessing the store or its cleanup pool.
-    pub async fn cleanup_task(&self, store: &Store, task: &TaskId) -> Result<()> {
+    /// Releases this workload only after its backend is gone. Errors affect
+    /// only the retry row. The durable due-time claim prevents overlapping
+    /// workers from duplicating work. Terminal completion never calls this;
+    /// only the independent sweeper does. Without a configured release
+    /// endpoint, returns without accessing the store or its cleanup pool.
+    pub async fn cleanup_workload(
+        &self,
+        store: &Store,
+        workload: &daimyo_types::workload::Workload,
+    ) -> Result<()> {
         let Some(client) = self.release_client.as_ref() else {
             return Ok(());
         };
         let mut conn = store.cleanup_conn().await?;
-        let rows = deskplane_cleanup::claim(&mut conn, task).await?;
+        let rows = deskplane_cleanup::claim(&mut conn, workload).await?;
         drop(conn);
         for deskplane_cleanup::CleanupAttempt {
             release_url: target,
@@ -121,7 +124,7 @@ impl Broker {
             let mut conn = store.cleanup_conn().await?;
             match release {
                 Ok(response) if response.status().is_success() => {
-                    deskplane_cleanup::complete(&mut conn, task, &target, generation).await?;
+                    deskplane_cleanup::complete(&mut conn, workload, &target, generation).await?;
                 }
                 result => {
                     // Park, rather than discard, exhausted identities for operator recovery.
@@ -129,7 +132,7 @@ impl Broker {
                     let delay = retry_delay(attempts);
                     deskplane_cleanup::defer(
                         &mut conn,
-                        task,
+                        workload,
                         &target,
                         generation,
                         exhausted,
@@ -137,7 +140,7 @@ impl Broker {
                     )
                     .await?;
                     if exhausted {
-                        tracing::error!(%task, "Deskplane cleanup parked after retry exhaustion; idle lease remains fallback");
+                        tracing::error!(%workload, "Deskplane cleanup parked after retry exhaustion; idle lease remains fallback");
                     }
                     return Err(match result {
                         Ok(response) => BrokerError::Grant(format!(
@@ -161,27 +164,29 @@ impl Broker {
             return Ok(());
         }
         let mut conn = store.cleanup_conn().await?;
-        let tasks = deskplane_cleanup::due_tasks(&mut conn).await?;
+        let workloads = deskplane_cleanup::due_workloads(&mut conn).await?;
         drop(conn);
         let mut jobs = tokio::task::JoinSet::new();
-        for task in tasks {
+        for workload in workloads {
             if jobs.len() >= MAX_WORKERS {
                 let _ = jobs.join_next().await;
             }
             let broker = self.clone();
             let store = store.share();
             jobs.spawn(async move {
-                let task: TaskId = match task.parse() {
-                    Ok(task) => task,
-                    Err(_) => return,
-                };
-                match tokio::time::timeout(ATTEMPT_BUDGET, broker.cleanup_task(&store, &task)).await
+                match tokio::time::timeout(
+                    ATTEMPT_BUDGET,
+                    broker.cleanup_workload(&store, &workload),
+                )
+                .await
                 {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
-                        tracing::warn!(%task, %error, "Deskplane cleanup remains pending")
+                        tracing::warn!(%workload, %error, "Deskplane cleanup remains pending")
                     }
-                    Err(_) => tracing::warn!(%task, "Deskplane cleanup timed out; retry pending"),
+                    Err(_) => {
+                        tracing::warn!(%workload, "Deskplane cleanup timed out; retry pending")
+                    }
                 }
             });
         }

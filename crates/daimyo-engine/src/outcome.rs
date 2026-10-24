@@ -330,11 +330,13 @@ fn remaining(deps: &EngineDeps, row: &TaskRow) -> Duration {
 
 /// The caller's task principal, so the child authorizes as its call (§7.3).
 fn task_principal(row: &TaskRow) -> Result<Principal, String> {
-    Ok(Principal::Task {
+    Ok(Principal::Workload {
         org: parse(&row.org_id)?,
         project: parse(&row.project)?,
         agent: parse(&row.agent)?,
-        task: row.task_id().map_err(|err| err.to_string())?,
+        workload: daimyo_types::workload::Workload::Task(
+            row.task_id().map_err(|err| err.to_string())?,
+        ),
         revision: parse(&row.revision)?,
         act: row
             .act

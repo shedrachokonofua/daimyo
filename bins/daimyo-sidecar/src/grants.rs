@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use daimyo_types::grants::GrantsFile;
-use daimyo_types::ids::TaskId;
+use daimyo_types::workload::Workload;
 
 /// The grants the proxy is currently enforcing, refreshed from disk.
 pub struct GrantsWatch {
     /// The grants file; `None` for fixed in-memory grants.
     path: Option<PathBuf>,
-    /// The pod's task; a renewal never changes it.
-    task: TaskId,
+    /// The pod's workload identity; a renewal never changes it.
+    workload: Workload,
     state: Mutex<Loaded>,
 }
 
@@ -41,7 +41,7 @@ impl GrantsWatch {
             .unwrap_or_default();
         Self {
             path,
-            task: grants.task.clone(),
+            workload: grants.workload.clone(),
             state: Mutex::new(Loaded {
                 grants,
                 bytes,
@@ -50,9 +50,9 @@ impl GrantsWatch {
         }
     }
 
-    /// The task these grants belong to.
-    pub fn task(&self) -> &TaskId {
-        &self.task
+    /// The workload these grants belong to.
+    pub fn workload(&self) -> &Workload {
+        &self.workload
     }
 
     /// The file this watch re-reads; `None` for fixed grants.

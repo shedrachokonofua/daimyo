@@ -26,6 +26,7 @@ use daimyo_store::audit::{self, AuditRecord, Decision as AuditDecision};
 use daimyo_store::{sessions, tasks, workflow_runs};
 use daimyo_types::ids::{ProjectName, SessionId, TaskId};
 use daimyo_types::principal::Principal;
+use daimyo_types::workload::Workload;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::tool_policy::{
     DEFAULT_APPROVAL_TIMEOUT_SECS, TOOL_APPROVAL_DECISIONS, ToolDecision, redact_arguments,
@@ -462,29 +463,29 @@ impl Approvals {
 
     /// Parks one tool call an `ask` decision stopped on an approval (§9.4).
     ///
-    /// Only the task's own token may park its calls. A prior `allow_session`
-    /// resolution of the same tool (same session, or same task for a one-shot
-    /// task) allows the call without asking again. That allow writes no audit
-    /// row here: the sidecar audits it as `session-allow`, so the call has one
-    /// row. Otherwise the approval is created open, `daimyo.approval.v1`
-    /// announces it, and the `ask` decision is audited with the policy that
-    /// made it.
+    /// Only the workload's own token may park its calls. A prior
+    /// `allow_session` resolution of the same tool (same session, or same task
+    /// for a one-shot task) allows the call without asking again. That allow
+    /// writes no audit row here: the sidecar audits it as `session-allow`, so
+    /// the call has one row. Otherwise the approval is created open,
+    /// `daimyo.approval.v1` announces it, and the `ask` decision is audited
+    /// with the policy that made it.
     ///
     /// `timeout` is the seconds the caller waits — the server's
     /// `[toolPolicies] approvalTimeoutSecs`, which the broker wrote into the
-    /// task's grants file and the sidecar echoes back. It is clamped to the
-    /// task's deadline: a parked call dies with its task anyway, so an
+    /// workload's grants file and the sidecar echoes back. It is clamped to
+    /// the task's deadline: a parked call dies with its task anyway, so an
     /// approval never outlives the call it holds.
     pub async fn park_tool_call(
         &self,
         principal: &Principal,
-        task: &TaskId,
+        workload: &Workload,
         call: ToolCall,
         timeout: Option<Duration>,
     ) -> Result<ToolCallOutcome, Problem> {
-        self.check_task_principal(principal, task)?;
+        self.check_workload_principal(principal, workload)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let (row, owner) = self.tool_call_task(&mut tx, principal, task).await?;
+        let (row, owner) = self.tool_call_workload(&mut tx, principal, workload).await?;
         let task_id = row.task_id().map_err(into_problem)?;
         let task = &task_id;
         if row.state.is_terminal() {
@@ -566,17 +567,21 @@ impl Approvals {
         })
     }
 
-    /// Reads one of the task's own parked approvals: the sidecar's poll
+    /// Reads one of the workload's own parked approvals: the sidecar's poll
     /// while a call waits (§9.4). A poll past the approval's timeout expires
     /// it on the spot, so the sidecar never reads back an `open` approval
     /// that already denied itself.
+    ///
+    /// A task poll is bound to the task's own row. A session poll is bound to
+    /// the turn that parked the call: while that turn no longer runs, the
+    /// approval cannot be read.
     pub async fn tool_approval(
         &self,
         principal: &Principal,
-        task: &TaskId,
+        workload: &Workload,
         id: &str,
     ) -> Result<ToolApprovalView, Problem> {
-        self.check_task_principal(principal, task)?;
+        self.check_workload_principal(principal, workload)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
         let row = approvals::get(&mut tx, id)
             .await
@@ -585,26 +590,31 @@ impl Approvals {
         if row.kind != ApprovalKind::Tool {
             return Err(not_found("approval", id));
         }
-        if row.task_id.as_deref() != Some(task.as_str()) {
-            if row.session_id.as_deref() != Some(task.as_str()) {
-                return Err(not_found("approval", id));
+        match workload {
+            Workload::Task(task) => {
+                if row.task_id.as_deref() != Some(task.as_str()) {
+                    return Err(not_found("approval", id));
+                }
             }
-            let session = self.tool_call_session(&mut tx, principal, task).await?;
-            let parked_task = row
-                .task_id
-                .as_deref()
-                .ok_or_else(|| not_found("approval", id))?
-                .parse()
-                .map_err(into_problem)?;
-            let running = tasks::get(&mut tx, &parked_task)
-                .await
-                .map_err(into_problem)?
-                .is_some_and(|task| task.state == daimyo_types::task::TaskState::Running);
-            if !running {
-                return Err(conflict(format!(
-                    "session {} no longer has the approval's running turn",
-                    session.id
-                )));
+            Workload::Session(session) => {
+                if row.session_id.as_deref() != Some(session.as_str()) {
+                    return Err(not_found("approval", id));
+                }
+                let parked_task = row
+                    .task_id
+                    .as_deref()
+                    .ok_or_else(|| not_found("approval", id))?
+                    .parse()
+                    .map_err(into_problem)?;
+                let running = tasks::get(&mut tx, &parked_task)
+                    .await
+                    .map_err(into_problem)?
+                    .is_some_and(|task| task.state == daimyo_types::task::TaskState::Running);
+                if !running {
+                    return Err(conflict(format!(
+                        "session {session} no longer has the approval's running turn"
+                    )));
+                }
             }
         }
         if row.state == ApprovalState::Open && row.expires_at.is_some_and(|at| Utc::now() >= at) {
@@ -640,13 +650,13 @@ impl Approvals {
     pub async fn report_tool_call(
         &self,
         principal: &Principal,
-        task: &TaskId,
+        workload: &Workload,
         call: ToolCall,
         decision: ToolDecision,
     ) -> Result<(), Problem> {
-        self.check_task_principal(principal, task)?;
+        self.check_workload_principal(principal, workload)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let (row, _) = self.tool_call_task(&mut tx, principal, task).await?;
+        let (row, _) = self.tool_call_workload(&mut tx, principal, workload).await?;
         let task = row.task_id().map_err(into_problem)?;
         let record = tool_audit_record(principal, &task, &call, decision, None, None)?;
         audit::append_in(&mut tx, &record)
@@ -767,43 +777,46 @@ impl Approvals {
         Ok(())
     }
 
-    /// Session grants identify the long-lived pod, not an individual turn.
-    /// Resolve that identity here so every API transport uses the same scope.
-    async fn tool_call_task(
+    /// Resolves the task a workload's tool calls belong to: the task itself
+    /// for a one-shot task, the session's running turn for a session pod.
+    async fn tool_call_workload(
         &self,
         tx: &mut PgConnection,
         principal: &Principal,
-        identity: &TaskId,
+        workload: &Workload,
     ) -> Result<(tasks::TaskRow, String), Problem> {
-        if let Some(row) = tasks::get_for_update(tx, identity)
-            .await
-            .map_err(into_problem)?
-        {
-            let owner = row.principal.clone();
-            return Ok((row, owner));
+        match workload {
+            Workload::Task(task) => {
+                let row = tasks::get_for_update(tx, task)
+                    .await
+                    .map_err(into_problem)?
+                    .ok_or_else(|| not_found("task", task))?;
+                let owner = row.principal.clone();
+                Ok((row, owner))
+            }
+            Workload::Session(session) => {
+                let row = self.session_workload(tx, principal, session).await?;
+                let turn = sessions::running_turn(tx, session)
+                    .await
+                    .map_err(into_problem)?
+                    .ok_or_else(|| conflict(format!("session {session} has no running turn")))?;
+                Ok((turn, row.owner))
+            }
         }
-        let session = self.tool_call_session(tx, principal, identity).await?;
-        let id = session.session_id().map_err(into_problem)?;
-        let row = sessions::running_turn(tx, &id)
-            .await
-            .map_err(into_problem)?
-            .ok_or_else(|| conflict(format!("session {id} has no running turn")))?;
-        Ok((row, session.owner))
     }
 
-    async fn tool_call_session(
+    async fn session_workload(
         &self,
         tx: &mut PgConnection,
         principal: &Principal,
-        identity: &TaskId,
+        session: &SessionId,
     ) -> Result<sessions::SessionRow, Problem> {
-        let id = SessionId::new(identity.to_string()).map_err(into_problem)?;
-        let row = sessions::get(tx, &id)
+        let row = sessions::get(tx, session)
             .await
             .map_err(into_problem)?
-            .ok_or_else(|| not_found("task", identity))?;
+            .ok_or_else(|| not_found("session", session))?;
         match principal {
-            Principal::Task {
+            Principal::Workload {
                 org,
                 project,
                 agent,
@@ -820,17 +833,19 @@ impl Approvals {
         }
     }
 
-    /// Refuses a caller that is not the task's own token: only a task parks,
-    /// polls and reports its own tool calls (§9.4).
-    fn check_task_principal(&self, principal: &Principal, task: &TaskId) -> Result<(), Problem> {
-        match principal {
-            Principal::Task {
-                task: token_task, ..
-            } if token_task == task => Ok(()),
-            Principal::Task { .. } => Err(Problem::new(ProblemKind::PolicyDenied)
-                .with_detail("a task may only report its own tool calls")),
-            _ => Err(denied(&[
-                "only the task's own token reports tool calls".to_owned()
+    /// Refuses a caller that is not the workload's own token: only a workload
+    /// parks, polls and reports its own tool calls (§9.4).
+    fn check_workload_principal(
+        &self,
+        principal: &Principal,
+        workload: &Workload,
+    ) -> Result<(), Problem> {
+        match principal.workload() {
+            Some(token) if token == workload => Ok(()),
+            Some(_) => Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("a workload may only report its own tool calls")),
+            None => Err(denied(&[
+                "only the workload's own token reports tool calls".to_owned()
             ])),
         }
     }
@@ -913,7 +928,7 @@ fn tool_audit_record(
     approval: Option<&str>,
     arguments: Option<&Value>,
 ) -> Result<AuditRecord, Problem> {
-    let Principal::Task {
+    let Principal::Workload {
         org,
         project,
         agent,

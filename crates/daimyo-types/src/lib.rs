@@ -19,3 +19,5 @@ pub mod quantity;
 pub mod session;
 pub mod task;
 pub mod tool_policy;
+pub mod workload;
+pub use workload::{Workload, WorkloadKind};

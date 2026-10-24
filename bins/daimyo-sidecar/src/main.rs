@@ -166,7 +166,8 @@ async fn run() -> Result<(), Error> {
 /// Serves `config` until SIGTERM.
 async fn serve(config: SidecarConfig) -> Result<(), Error> {
     tracing::info!(
-        task_id = %config.grants.task,
+        workload = %config.grants.workload,
+        workload_kind = %config.grants.workload.kind(),
         proxies = config.routes().count(),
         "sidecar starting"
     );

@@ -58,8 +58,13 @@ pub fn task_root() -> Option<&'static str> {
 /// else the task's root span (`root`). The upstream request carries this
 /// span's `traceparent`, or the parent's when spans are not exported, so the
 /// upstream joins the task's trace either way. Log lines inside the span
-/// carry `task_id` and `trace_id`.
-pub fn trace<B>(request: &mut Request<B>, task: &str, root: Option<&str>) -> tracing::Span {
+/// carry the workload's id (`daimyo.task_id` or `daimyo.session_id`) and
+/// `trace_id`.
+pub fn trace<B>(
+    request: &mut Request<B>,
+    workload: &daimyo_types::workload::Workload,
+    root: Option<&str>,
+) -> tracing::Span {
     let parent = request
         .headers()
         .get(&TRACEPARENT)
@@ -70,13 +75,22 @@ pub fn trace<B>(request: &mut Request<B>, task: &str, root: Option<&str>) -> tra
             daimyo_telemetry::parse_traceparent(value)
                 .map(|context| (value.trim().to_owned(), context))
         });
-    let span = tracing::info_span!(
-        "sidecar.proxy",
-        task_id = task,
-        trace_id = tracing::field::Empty,
-        method = %request.method(),
-        path = %request.uri().path(),
-    );
+    let span = match workload {
+        daimyo_types::workload::Workload::Task(task) => tracing::info_span!(
+            "sidecar.proxy",
+            daimyo.task_id = task.as_str(),
+            trace_id = tracing::field::Empty,
+            method = %request.method(),
+            path = %request.uri().path(),
+        ),
+        daimyo_types::workload::Workload::Session(session) => tracing::info_span!(
+            "sidecar.proxy",
+            daimyo.session_id = session.as_str(),
+            trace_id = tracing::field::Empty,
+            method = %request.method(),
+            path = %request.uri().path(),
+        ),
+    };
     let Some((parent, context)) = parent else {
         return span;
     };

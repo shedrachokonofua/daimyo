@@ -36,11 +36,14 @@ pub trait Backend: Send + Sync {
     async fn discard_unrecorded(
         &self,
         namespace: &str,
-        task: &daimyo_types::ids::TaskId,
+        workload: &daimyo_types::workload::Workload,
     ) -> Result<(), LaunchError> {
         let mut objects = self.task_objects(namespace).await?;
         objects.sort_by_key(|object| object.kind);
-        for object in objects.iter().filter(|object| object.task == task.as_str()) {
+        for object in objects
+            .iter()
+            .filter(|object| object.task == workload.as_str())
+        {
             self.delete_task_object(namespace, object).await?;
         }
         Ok(())

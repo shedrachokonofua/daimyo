@@ -6,24 +6,25 @@ use daimyo_types::principal::Principal;
 /// Clamps `requested` for a principal creating a sandbox of `class`.
 ///
 /// The class default fills in an absent request; the class maximum and the §17
-/// ceiling of 24 h (whatever the class says) cap it. For a task owner the TTL
-/// is capped at the time left until the task's deadline plus the cancel grace
-/// (§8.5): the deadline cancels the task first, and the agent gets the grace
-/// to end, so the sandbox must outlive the deadline by exactly that much. The
-/// task's own deadline must still lie ahead; `None` means the task has no time
-/// left, so no sandbox can be created for it.
+/// ceiling of 24 h (whatever the class says) cap it. For a workload owner the
+/// TTL is capped at the time left until the owner's deadline plus the cancel
+/// grace (§8.5): the deadline cancels the task first, and the agent gets the
+/// grace to end, so the sandbox must outlive the deadline by exactly that
+/// much. A task's deadline is its row's; a session's is the session's
+/// `expires_at`. The owner's own deadline must still lie ahead; `None` means
+/// it has no time left, so no sandbox can be created for it.
 pub fn clamp_ttl(
     requested: Option<chrono::TimeDelta>,
     class: &daimyo_types::crd::SandboxClassSpec,
     principal: &Principal,
     now: DateTime<Utc>,
-    task_deadline: Option<DateTime<Utc>>,
+    owner_deadline: Option<DateTime<Utc>>,
 ) -> Option<TimeDelta> {
     let wanted = requested.unwrap_or_else(|| class.default_ttl.to_time_delta());
     let ceiling = TimeDelta::seconds(daimyo_types::crd::SANDBOX_TTL_MAX_SECS as i64);
     let mut ttl = wanted.min(class.max_ttl.to_time_delta()).min(ceiling);
-    if let Principal::Task { .. } = principal {
-        let deadline = task_deadline?;
+    if let Principal::Workload { .. } = principal {
+        let deadline = owner_deadline?;
         let remaining = deadline - now;
         if remaining <= TimeDelta::zero() {
             return None;

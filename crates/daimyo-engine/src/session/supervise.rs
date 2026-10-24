@@ -14,9 +14,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use daimyo_a2a::{A2aClient, A2aStream, StreamItem, Terminal};
-use daimyo_broker::MintedSet;
+use daimyo_broker::{MintContext, MintedSet};
 use daimyo_config::CompiledRevision;
-use daimyo_launcher::Handle;
+use daimyo_launcher::{Handle, LaunchTarget};
+use daimyo_types::workload::Workload;
 use daimyo_store::{log_wake::LogWake, revisions, sessions, tasks};
 use daimyo_types::contract::{
     SessionCheckpoint, SessionContext, SessionHistoryEntry, SessionRole, TaskContext, TaskMessage,
@@ -1829,19 +1830,18 @@ impl Guard {
 
     /// The model spend against the session's grants so far (X5).
     ///
-    /// The grants live under the session's own task id, not the turn's: one
-    /// set covers the whole hot period.
+    /// The grants live under the session's own workload identity, not the
+    /// turn's: one set covers the whole hot period.
     async fn turn_spent(&self) -> f64 {
         let Ok(session) = self.session() else {
             return 0.0;
         };
-        let Ok(grants_task) = TaskId::new(session.to_string()) else {
-            return 0.0;
-        };
+        let grants_workload = Workload::Session(session);
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             return 0.0;
         };
-        let Ok(grants) = daimyo_store::grants::list_unrevoked_for_task(&mut tx, &grants_task).await
+        let Ok(grants) =
+            daimyo_store::grants::list_unrevoked_for(&mut tx, &grants_workload).await
         else {
             return 0.0;
         };
@@ -2084,8 +2084,8 @@ impl Guard {
             warn!("no session journal sink: the store is unreachable");
             return set;
         };
-        let context = match self.grant_context(self.row.expires_at) {
-            Ok(context) => context,
+        let org = match self.org() {
+            Ok(org) => org,
             Err(err) => {
                 warn!(error = %err, "no session journal sink: the grant context is unreadable");
                 return set;
@@ -2096,7 +2096,7 @@ impl Guard {
             .broker
             .journal_sink(
                 &mut tx,
-                &context,
+                &org,
                 self.journal_prefix(),
                 crate::supervisor::JOURNAL_INTERVAL_SECS,
                 start_sequence,
@@ -2829,7 +2829,7 @@ impl Guard {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return Ok(());
         };
-        let task = self.grants_task()?;
+        let workload = self.grants_workload()?;
         let live = self
             .deps
             .backend
@@ -2842,7 +2842,11 @@ impl Guard {
         if let Err(err) = self.deps.backend.replace_grants(&handle, &set.file).await {
             // The pod never saw this set: it goes now, the old one stays.
             if let Ok(mut conn) = self.deps.store.engine_conn().await
-                && let Err(revoke) = self.deps.broker.revoke_set(&mut conn, &task, &set.id).await
+                && let Err(revoke) = self
+                    .deps
+                    .broker
+                    .revoke_set(&mut conn, &workload, &set.id)
+                    .await
             {
                 warn!(session = %self.row.id, error = %revoke, "revoking an undelivered grant set failed; the sweep revokes it");
             }
@@ -2875,11 +2879,11 @@ impl Guard {
         if let Ok(session) = self.session() {
             crate::completion::settle_session_spend(&self.deps, &session, false).await;
         }
-        let revoked = match (self.grants_task(), self.deps.store.engine_conn().await) {
-            (Ok(task), Ok(mut conn)) => self
+        let revoked = match (self.grants_workload(), self.deps.store.engine_conn().await) {
+            (Ok(workload), Ok(mut conn)) => self
                 .deps
                 .broker
-                .revoke_superseded(&mut conn, &task, &keep)
+                .revoke_superseded(&mut conn, &workload, &keep)
                 .await
                 .map_err(|e| e.to_string()),
             (Err(err), _) => Err(err),
@@ -2899,9 +2903,9 @@ impl Guard {
         }
     }
 
-    /// The task id the session's grants are recorded under: the session id.
-    fn grants_task(&self) -> Result<TaskId, String> {
-        TaskId::new(self.session()?.to_string()).map_err(|e| e.to_string())
+    /// The workload the session's grants are recorded under: the session.
+    fn grants_workload(&self) -> Result<Workload, String> {
+        Ok(Workload::Session(self.session()?))
     }
 
     /// Re-sign each attempt: queued inputs or a slow download may outlive a URL.
@@ -3158,7 +3162,7 @@ impl Guard {
         Ok((Some(files), presigned))
     }
 
-    /// The launch spec: the session id is the pod's task id (X2).
+    /// The launch spec: the session id is the pod's workload identity (X2).
     fn launch_spec(
         &self,
         grants: GrantsFile,
@@ -3167,14 +3171,18 @@ impl Guard {
         files: Option<String>,
         memory: crate::memory::ResolvedMounts,
     ) -> Result<daimyo_launcher::LaunchSpec, String> {
-        let context = self.grant_context(self.row.expires_at)?;
         let env = agent_env(&self.session()?, &grants, &memory.pod);
         let grants = match memory.sync {
             Some(sync) => grants.with_memory(sync),
             None => grants,
         };
         Ok(daimyo_launcher::LaunchSpec {
-            task: context,
+            target: LaunchTarget {
+                workload: Workload::Session(self.session()?),
+                org: self.org()?,
+                project: self.project()?,
+                agent: self.agent()?,
+            },
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),
             env,
@@ -3191,32 +3199,24 @@ impl Guard {
         })
     }
 
-    /// A task context naming the session, which is what the grants are minted
-    /// for. The pod serves the session rather than one turn, so the session
-    /// object carries turn 0, which no turn has (turns start at 1). Its `<self>`
-    /// is the session's `sessions/<id>/` too (§11c.2).
-    fn grant_context(&self, deadline: chrono::DateTime<Utc>) -> Result<TaskContext, String> {
+    /// The mint identity naming the session, which is what the grants are
+    /// minted for. The pod serves the session rather than one turn, so the
+    /// workload is the session itself and its `<self>` is the session's
+    /// `sessions/<id>/` too (§11c.2).
+    fn grant_context(&self, deadline: chrono::DateTime<Utc>) -> Result<MintContext, String> {
         let session = self.session()?;
-        Ok(TaskContext {
-            id: TaskId::new(session.to_string()).map_err(|e| e.to_string())?,
+        Ok(MintContext {
+            workload: Workload::Session(session.clone()),
             org: self.org()?,
             project: self.project()?,
             agent: self.agent()?,
             revision: self.revision()?,
-            config_version: self.compiled.config_version(),
             deadline,
             trigger: daimyo_types::task::TriggerInfo::new(
                 daimyo_types::task::TriggerKind::Api,
                 self.row.owner.clone(),
             ),
-            session: Some(SessionContext {
-                id: session.clone(),
-                turn: 0,
-                resumed: false,
-                checkpoint: None,
-                history: None,
-            }),
-            resume: None,
+            session: Some(session),
         })
     }
 
@@ -3460,10 +3460,10 @@ async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Optio
     // The session's last spend is read before its keys are revoked (§8.4).
     crate::completion::settle_session_spend(deps, session, true).await;
     let cleanup = async {
-        let task = TaskId::new(session.to_string()).map_err(|e| e.to_string())?;
+        let workload = Workload::Session(session.clone());
         let mut tx = deps.store.engine_tx().await.map_err(|e| e.to_string())?;
         deps.broker
-            .revoke(&mut tx, &task)
+            .revoke(&mut tx, &workload)
             .await
             .map_err(|e| e.to_string())?;
         sessions::set_pod_handle(&mut tx, session, None)
@@ -3480,6 +3480,8 @@ async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Optio
         warn!(%session, error = %err, "revoking the session grants and clearing its pod failed");
     }
     crate::completion::rebase_session_spend(deps, session).await;
+    // The session closing is the authority: its sandboxes go with it (§10).
+    crate::completion::cleanup_workload_sandboxes(deps, &Workload::Session(session.clone())).await;
     finished && cleanup.is_ok()
 }
 

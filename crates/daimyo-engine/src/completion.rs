@@ -24,6 +24,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use daimyo_archive::{ArchivedGrant, ArchivedRevision, Cost, TaskRecord, Timings};
 use daimyo_config::CompiledRevision;
+use daimyo_types::workload::Workload;
 use daimyo_store::ledger::{LedgerRow, ProvisionalRow};
 use daimyo_store::sessions::{self, SpendReading};
 use daimyo_store::tasks::{self, TaskRow};
@@ -110,9 +111,10 @@ async fn settle_inline(
         crate::memory_dream::on_terminal(deps, &context, row.state).await;
     }
     // A provisional row holds its model keys (see `revoke`).
-    revoke(deps, task).await;
+    let workload = Workload::Task(task.clone());
+    revoke(deps, &workload).await;
     finish_backend(deps, &row).await;
-    cleanup_task_sandboxes(deps, task).await;
+    cleanup_workload_sandboxes(deps, &workload).await;
     Some((row, recorded))
 }
 
@@ -267,9 +269,10 @@ pub(crate) async fn release_superseded(deps: &Arc<EngineDeps>, row: &TaskRow) {
     // still gets its last memory writes out before its grants go (§11c.3).
     let compiled = compiled_revision(deps, row).await;
     sync_memory(deps, row, compiled.as_ref()).await;
-    revoke(deps, &task).await;
+    let workload = Workload::Task(task);
+    revoke(deps, &workload).await;
     finish_backend(deps, row).await;
-    cleanup_task_sandboxes(deps, &task).await;
+    cleanup_workload_sandboxes(deps, &workload).await;
 }
 
 /// Whether the stored trigger marks the task as created by a workflow step.
@@ -283,17 +286,18 @@ fn trigger_is_workflow(trigger: &serde_json::Value) -> bool {
         .is_some_and(|kind| kind == "workflow")
 }
 
-/// Deletes the task's sandboxes, idempotently (§10).
+/// Deletes the workload's sandboxes, idempotently (§10).
 ///
-/// Both terminal paths call this: [`settle_terminal`] after the supervisor's
+/// Every terminal path calls this for a task, and the session release calls
+/// it when a session closes: [`settle_terminal`] after the supervisor's
 /// terminal transition, and the broker sweeper's finish closure for tasks the
 /// supervisor never settled. Failures are logged inside the port, never
 /// returned: the next sweep retries.
-pub async fn cleanup_task_sandboxes(deps: &Arc<EngineDeps>, task: &TaskId) {
+pub async fn cleanup_workload_sandboxes(deps: &EngineDeps, workload: &Workload) {
     let Some(cleaner) = deps.sandbox.clone() else {
         return;
     };
-    cleaner.delete_owned_by_task(task).await;
+    cleaner.delete_owned_by(workload).await;
 }
 
 /// How long past a session's close its objects are left to the close path, on
@@ -483,7 +487,7 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded>
         }
     };
     let recorded = if !keys.is_empty() {
-        let (usd, settled) = figure(&read_keys(deps, &task, &keys).await);
+        let (usd, settled) = figure(&read_keys(deps, &Workload::Task(task.clone()), &keys).await);
         Recorded { usd, settled }
     } else {
         Recorded {
@@ -559,7 +563,7 @@ async fn record_turn_spend(
         }
     };
     let mut superseded = None;
-    let figure = match read_session(deps, task, &keys).await {
+    let figure = match read_session(deps, &Workload::Task(task.clone()), &keys).await {
         Some(reading) => {
             if let Some(previous) = prior.turn.as_deref() {
                 match move_turn(&mut tx, previous, Decimal::ZERO, true).await {
@@ -683,7 +687,7 @@ async fn settle_provisional(deps: &Arc<EngineDeps>, stale: ProvisionalRow, now: 
     let usd = if keys.is_empty() {
         row.usd.to_f64().unwrap_or(0.0)
     } else {
-        let readings = read_keys(deps, &task, &keys).await;
+        let readings = read_keys(deps, &Workload::Task(task.clone()), &keys).await;
         let overdue = now - stale.recorded_at >= PROVISIONAL_HOLD;
         if !overdue && readings.contains(&KeySpend::Failed) {
             return;
@@ -718,7 +722,7 @@ async fn settle_provisional(deps: &Arc<EngineDeps>, stale: ProvisionalRow, now: 
         &settled.agent,
         usd,
     );
-    revoke(deps, &task).await;
+    revoke(deps, &Workload::Task(task.clone())).await;
 }
 
 /// Settles a provisional session turn (§8.4).
@@ -748,7 +752,7 @@ async fn settle_session_turn(
         return;
     }
     let overdue = now - recorded_at >= PROVISIONAL_HOLD;
-    let Some(reading) = read_session(deps, task, &keys).await else {
+    let Some(reading) = read_session(deps, &Workload::Task(task.clone()), &keys).await else {
         if overdue {
             finalize_turn(deps, task).await;
         }
@@ -819,13 +823,7 @@ async fn finalize_turn(deps: &EngineDeps, task: &TaskId) {
 /// whose turns took no reading yet keeps its reading, so the spend waits for
 /// the first whole reading.
 pub(crate) async fn settle_session_spend(deps: &EngineDeps, session: &SessionId, close: bool) {
-    let grants = match TaskId::new(session.to_string()) {
-        Ok(grants) => grants,
-        Err(err) => {
-            warn!(%session, error = %err, "session spend settle skipped");
-            return;
-        }
-    };
+    let grants = Workload::Session(session.clone());
     let (prior, keys) = match session_state(deps, session).await {
         Ok(state) => state,
         Err(err) => {
@@ -880,13 +878,7 @@ pub(crate) async fn settle_session_spend(deps: &EngineDeps, session: &SessionId,
 /// remaining keys' spend, zero when they have no figure yet: a key minted
 /// after the revocation starts from nothing.
 pub(crate) async fn rebase_session_spend(deps: &EngineDeps, session: &SessionId) {
-    let grants = match TaskId::new(session.to_string()) {
-        Ok(grants) => grants,
-        Err(err) => {
-            warn!(%session, error = %err, "session spend rebase skipped");
-            return;
-        }
-    };
+    let grants = Workload::Session(session.clone());
     let (prior, keys) = match session_state(deps, session).await {
         Ok(state) => state,
         Err(err) => {
@@ -955,8 +947,8 @@ async fn session_model_keys(
     conn: &mut PgConnection,
     session: &SessionId,
 ) -> Result<Vec<String>, String> {
-    let grants_task = TaskId::new(session.to_string()).map_err(|err| err.to_string())?;
-    let grants = daimyo_store::grants::list_unrevoked_for_task(conn, &grants_task)
+    let grants = Workload::Session(session.clone());
+    let grants = daimyo_store::grants::list_unrevoked_for(conn, &grants)
         .await
         .map_err(|err| err.to_string())?;
     Ok(grants
@@ -977,13 +969,17 @@ struct SessionReading {
     settled: bool,
 }
 
-async fn read_session(deps: &EngineDeps, task: &TaskId, keys: &[String]) -> Option<SessionReading> {
+async fn read_session(
+    deps: &EngineDeps,
+    workload: &Workload,
+    keys: &[String],
+) -> Option<SessionReading> {
     if keys.is_empty() {
         return None;
     }
     let mut usd = Decimal::ZERO;
     let mut settled = true;
-    for reading in read_keys(deps, task, keys).await {
+    for reading in read_keys(deps, workload, keys).await {
         let KeySpend::Reported(amount) = reading else {
             return None;
         };
@@ -1056,7 +1052,7 @@ fn meter(deps: &EngineDeps, row: &LedgerRow, usd: Decimal) {
 
 /// The LiteLLM key ids of the task's model grants, revoked or not (§9.1).
 async fn model_keys(conn: &mut PgConnection, task: &TaskId) -> Result<Vec<String>, String> {
-    let grants = daimyo_store::grants::list_for_task(conn, task)
+    let grants = daimyo_store::grants::list_for(conn, &Workload::Task(task.clone()))
         .await
         .map_err(|err| err.to_string())?;
     Ok(grants
@@ -1067,14 +1063,14 @@ async fn model_keys(conn: &mut PgConnection, task: &TaskId) -> Result<Vec<String
 }
 
 /// The gateway's reading of each key, in the order given (§8.4).
-async fn read_keys(deps: &EngineDeps, task: &TaskId, keys: &[String]) -> Vec<KeySpend> {
+async fn read_keys(deps: &EngineDeps, workload: &Workload, keys: &[String]) -> Vec<KeySpend> {
     let mut readings = Vec::with_capacity(keys.len());
     for key in keys {
         readings.push(match deps.broker.models().spend(key).await {
             Ok(Some(usd)) => KeySpend::Reported(usd),
             Ok(None) => KeySpend::Unknown,
             Err(err) => {
-                warn!(task_id = %task, error = %err, "spend read failed");
+                warn!(%workload, error = %err, "spend read failed");
                 KeySpend::Failed
             }
         });
@@ -1100,34 +1096,38 @@ fn figure(readings: &[KeySpend]) -> (Option<f64>, bool) {
     (total, settled)
 }
 
-/// Revokes the task's grants, idempotently.
+/// Revokes the workload's grants, idempotently.
 ///
-/// A provisional row holds its model keys: the sweeper must still read them to
-/// settle the row ([`reconcile_provisional`]). Every other grant is revoked
-/// at once.
-async fn revoke(deps: &Arc<EngineDeps>, task: &TaskId) {
+/// A provisional ledger row holds its model keys: the sweeper must still read
+/// them to settle the row ([`reconcile_provisional`]). Every other grant is
+/// revoked at once. Only a task has a ledger row, so a session's grants are
+/// always revoked outright.
+async fn revoke(deps: &Arc<EngineDeps>, workload: &Workload) {
     let Ok(mut tx) = deps.store.engine_tx().await else {
-        warn!(task_id = %task, "grant revocation could not start");
+        warn!(%workload, "grant revocation could not start");
         return;
     };
-    let held = match daimyo_store::ledger::is_provisional(&mut tx, task.as_str()).await {
-        Ok(held) => held,
-        Err(err) => {
-            warn!(task_id = %task, error = %err, "grant revocation could not read the ledger");
-            return;
-        }
+    let held = match workload.task() {
+        Some(task) => match daimyo_store::ledger::is_provisional(&mut tx, task.as_str()).await {
+            Ok(held) => held,
+            Err(err) => {
+                warn!(%workload, error = %err, "grant revocation could not read the ledger");
+                return;
+            }
+        },
+        None => false,
     };
     let revoked = if held {
-        deps.broker.revoke_except_models(&mut tx, task).await
+        deps.broker.revoke_except_models(&mut tx, workload).await
     } else {
-        deps.broker.revoke(&mut tx, task).await
+        deps.broker.revoke(&mut tx, workload).await
     };
     if let Err(err) = revoked {
-        warn!(task_id = %task, error = %err, "grant revocation failed");
+        warn!(%workload, error = %err, "grant revocation failed");
         return;
     }
     if let Err(err) = tx.commit().await {
-        warn!(task_id = %task, error = %err, "grant revocation did not commit");
+        warn!(%workload, error = %err, "grant revocation did not commit");
     }
 }
 
@@ -1317,7 +1317,7 @@ async fn task_record(
     let compiled: daimyo_config::CompiledRevision =
         serde_json::from_value(revision_row.compiled).ok()?;
     let task: TaskId = row.task_id().ok()?;
-    let grants = daimyo_store::grants::list_for_task(&mut tx, &task)
+    let grants = daimyo_store::grants::list_for(&mut tx, &Workload::Task(task.clone()))
         .await
         .unwrap_or_default()
         .into_iter()

@@ -24,6 +24,7 @@ use axum::{Json, Router};
 use daimyo_types::contract::env;
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
 use daimyo_types::ids::TaskId;
+use daimyo_types::workload::Workload;
 use serde_json::{Value, json};
 
 use crate::config::{LOOPBACK, SidecarConfig};
@@ -55,7 +56,7 @@ pub async fn start(
     let model_upstream = serve(model_router(), model.clone()).await?;
     let api_upstream = serve(api_router(calls), api.clone()).await?;
     SidecarConfig::fixed(GrantsFile::new(
-        TaskId::generate(),
+        Workload::Task(TaskId::generate()),
         vec![
             IssuedGrant::Model {
                 name: MODEL_GRANT.to_owned(),
