@@ -264,7 +264,7 @@ impl<'de> Deserialize<'de> for SecretString {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use crate::ids::TaskId;
     fn task_workload() -> Workload {
         Workload::Task(TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap())
     }

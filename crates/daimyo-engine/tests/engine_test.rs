@@ -28,6 +28,7 @@ use daimyo_types::crd::{
 };
 use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::workload::Workload;
 use daimyo_types::principal::{Actor, Principal};
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{FailureReason, TaskState, TriggerInfo, TriggerKind};
@@ -248,7 +249,10 @@ impl RecordingCleaner {
 
 #[async_trait]
 impl daimyo_engine::SandboxCleaner for RecordingCleaner {
-    async fn delete_owned_by_task(&self, task: &TaskId) {
+    async fn delete_owned_by(&self, workload: &Workload) {
+        let Some(task) = workload.task() else {
+            panic!("these tests only clean task sandboxes, got {workload}");
+        };
         self.cleaned.lock().expect("lock").push(task.clone());
     }
 }
@@ -1889,11 +1893,11 @@ async fn task_principal_with_allowed_call_creates_child_with_act_chain() {
         harness.permitting_task_invoke(),
     ));
     let caller_task = TaskId::generate();
-    let caller = Principal::Task {
+    let caller = Principal::Workload {
         org: harness.org.clone(),
         project: harness.project.clone(),
         agent: AgentName::new("caller").unwrap(),
-        task: caller_task,
+        workload: Workload::Task(caller_task),
         revision: RevisionId::from_number(1).unwrap(),
         act: Some(Actor::new("user:shdrch", None)),
     };
@@ -1948,11 +1952,11 @@ async fn task_principal_calling_outside_its_calls_is_denied() {
         harness.permitting_task_invoke(),
     ));
     // The seeded revisions allow no calls at all.
-    let caller = Principal::Task {
+    let caller = Principal::Workload {
         org: harness.org.clone(),
         project: harness.project.clone(),
         agent: AgentName::new(AGENT).unwrap(),
-        task: TaskId::generate(),
+        workload: Workload::Task(TaskId::generate()),
         revision: RevisionId::from_number(1).unwrap(),
         act: Some(Actor::new("user:shdrch", None)),
     };
@@ -2041,7 +2045,7 @@ async fn terminal_task_deletes_its_sandboxes() {
         Duration::from_secs(30),
         second.clone() as Arc<dyn daimyo_engine::SandboxCleaner>,
     );
-    daimyo_engine::cleanup_task_sandboxes(&finish_deps, &created.id).await;
+    daimyo_engine::cleanup_workload_sandboxes(&finish_deps, &Workload::Task(created.id.clone())).await;
     assert_eq!(
         second.cleaned(),
         vec![created.id.clone()],
@@ -2492,7 +2496,7 @@ async fn an_adopted_task_stores_each_agent_event_once() {
     harness.store.close().await;
     disabled
         .broker
-        .cleanup_task(&harness.store, &created.id)
+        .cleanup_workload(&harness.store, &Workload::Task(created.id.clone()))
         .await
         .expect("unconfigured cleanup needs no task store after adopted backend teardown");
 }
@@ -2930,7 +2934,7 @@ struct OrphaningBackend {
 #[async_trait]
 impl Backend for OrphaningBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        let id = spec.task.id.to_string();
+        let id = spec.target.workload.to_string();
         let name = format!("task-{}", id.to_lowercase());
         let mut objects = self.objects.lock().expect("lock");
         for (kind, suffix) in [
@@ -4030,8 +4034,8 @@ impl QuotaBackend {
 
 #[async_trait]
 impl Backend for QuotaBackend {
-    async fn discard_unrecorded(&self, namespace: &str, task: &TaskId) -> Result<(), LaunchError> {
-        self.inner.discard_unrecorded(namespace, task).await?;
+    async fn discard_unrecorded(&self, namespace: &str, workload: &Workload) -> Result<(), LaunchError> {
+        self.inner.discard_unrecorded(namespace, workload).await?;
         self.cleanups.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -4621,14 +4625,14 @@ async fn seed_caller_on(
     )
 }
 
-/// The `Task` principal of `task`, an [`CALLER`] task, as its calls present
+/// The workload principal of `task`, a [`CALLER`] task, as its calls present
 /// it (§7.3).
 fn caller_principal(harness: &Harness, task: &TaskId) -> Principal {
-    Principal::Task {
+    Principal::Workload {
         org: harness.org.clone(),
         project: harness.project.clone(),
         agent: AgentName::new(CALLER).unwrap(),
-        task: task.clone(),
+        workload: Workload::Task(task.clone()),
         revision: RevisionId::from_number(1).unwrap(),
         act: Some(Actor::new("user:shdrch", None)),
     }
@@ -5307,7 +5311,7 @@ async fn org_tool_policy_changes_rewrite_only_its_running_tasks() {
         "unchanged policies do not rewrite grants"
     );
     for mut file in replacements {
-        assert_eq!(file.task, task.id);
+        assert_eq!(file.workload, Workload::Task(task.id.clone()));
         file.tool_policies = before.tool_policies.clone();
         assert_eq!(
             serde_json::to_value(file).unwrap(),
@@ -5708,7 +5712,7 @@ struct SlowLaunch {
 impl Backend for SlowLaunch {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         let started = self.inner.start(spec).await;
-        if spec.task.agent.as_str() == self.slow {
+        if spec.target.agent.as_str() == self.slow {
             tokio::time::sleep(self.delay).await;
         }
         started

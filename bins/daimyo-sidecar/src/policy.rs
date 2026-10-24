@@ -6,7 +6,7 @@
 //! decision is the more restrictive of the org-level and agent-level entries
 //! that match the tool — `deny` beats `ask` beats `allow` — so an org floor
 //! an agent cannot widen; an `auto` entry evaluates its CEL `when` rule over
-//! `{tool, args, agent, task, session, principal}` first, and a rule that
+//! `{tool, args, agent, id, workload_kind, session, principal}` first, and a rule that
 //! errors or answers anything but `allow`/`ask` denies.
 //!
 //! Defaults when no entry matches: MCP tools `ask`, harness built-ins
@@ -262,7 +262,8 @@ fn eval_when(expr: &Expr, tool: &str, args: &Value, context: &ToolPolicyContext)
     scope.add("tool", json!(tool));
     scope.add("args", args.clone());
     scope.add("agent", json!(context.agent));
-    scope.add("task", json!(context.id));
+    scope.add("id", json!(context.id));
+    scope.add("workload_kind", json!(context.workload_kind));
     scope.add("session", json!(context.session.as_deref().unwrap_or("")));
     scope.add("principal", json!(context.principal()));
     match expr.eval(&scope, "tool policy when") {
@@ -380,7 +381,9 @@ mod tests {
             });
         }
         GrantsFile {
-            task: TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            workload: daimyo_types::workload::Workload::Task(
+                TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            ),
             grants,
             tool_policies: Some(policies),
             journal: None,
@@ -393,7 +396,8 @@ mod tests {
             org: "qa".into(),
             project: "e2e".into(),
             agent: "researcher".into(),
-            task: "01J9Z8GYB2M3N4P5Q6R7S8T9V0".into(),
+            id: "01J9Z8GYB2M3N4P5Q6R7S8T9V0".into(),
+            workload_kind: daimyo_types::workload::WorkloadKind::Task,
             session: Some("01JSESSION0000000000000000".into()),
         }
     }
@@ -410,7 +414,9 @@ mod tests {
     #[test]
     fn a_file_without_policies_has_no_gate() {
         let file = GrantsFile::new(
-            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            daimyo_types::workload::Workload::Task(
+                TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            ),
             Vec::new(),
         );
         assert!(PolicyGate::from_grants(&file).is_none());
@@ -571,7 +577,7 @@ mod tests {
                 Vec::new(),
                 vec![auto(
                     "files",
-                    "principal == \"task:qa/e2e/researcher/01J9Z8GYB2M3N4P5Q6R7S8T9V0\" && session != \"\" && agent == \"researcher\" && task != \"\" ? \"ask\" : \"allow\"",
+                    "principal == \"task:qa/e2e/researcher/01J9Z8GYB2M3N4P5Q6R7S8T9V0\" && session != \"\" && agent == \"researcher\" && id != \"\" && workload_kind == \"task\" ? \"ask\" : \"allow\"",
                 )],
             ),
             None,

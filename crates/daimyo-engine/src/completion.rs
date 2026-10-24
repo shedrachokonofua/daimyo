@@ -288,10 +288,11 @@ fn trigger_is_workflow(trigger: &serde_json::Value) -> bool {
 
 /// Deletes the workload's sandboxes, idempotently (§10).
 ///
-/// Every terminal path calls this for a task, and the session release calls
-/// it when a session closes: [`settle_terminal`] after the supervisor's
-/// terminal transition, and the broker sweeper's finish closure for tasks the
-/// supervisor never settled. Failures are logged inside the port, never
+/// Every terminal path calls this for a task: [`settle_terminal`] after the
+/// supervisor's terminal transition, and the broker sweeper's finish closure
+/// for tasks the supervisor never settled. A session calls it once, from the
+/// close release — not from pod teardown, which also runs when a session goes
+/// cold, loses its pod or rewinds. Failures are logged inside the port, never
 /// returned: the next sweep retries.
 pub async fn cleanup_workload_sandboxes(deps: &EngineDeps, workload: &Workload) {
     let Some(cleaner) = deps.sandbox.clone() else {

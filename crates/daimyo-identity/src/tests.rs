@@ -7,9 +7,10 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeDelta, Utc};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId};
 use daimyo_types::principal::{Actor, Principal};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
 use p256::ecdsa::SigningKey;
 use p256::ecdsa::signature::Signer as _;
 use p256::elliptic_curve::Generate;
@@ -537,7 +538,7 @@ async fn issued_task_token_verifies_as_task_principal_with_deadline_grace() {
             org: org(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
-            task: task.clone(),
+            workload: Workload::Task(task.clone()),
             revision: RevisionId::new("r-1").unwrap(),
             operation: OperationName::new("say").unwrap(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
@@ -555,11 +556,11 @@ async fn issued_task_token_verifies_as_task_principal_with_deadline_grace() {
         .unwrap();
 
     match &principal {
-        Principal::Task {
+        Principal::Workload {
             org: got_org,
             project,
             agent,
-            task: got_task,
+            workload: Workload::Task(got_task),
             revision,
             act: got_act,
         } => {
@@ -593,6 +594,74 @@ async fn issued_task_token_verifies_as_task_principal_with_deadline_grace() {
         "ES256"
     );
 }
+/// A minted session token authenticates as a session workload, and a task
+/// token as a task workload (§7.2). A `task:` sub never yields a session,
+/// whatever id it carries.
+#[tokio::test]
+async fn a_session_token_authenticates_as_a_session_and_a_task_token_as_a_task() {
+    let signer = Arc::new(LocalSigner::generate([org()]));
+    let issuer = TaskTokenIssuer::new(Url::parse("https://daimyo.example").unwrap(), signer.clone());
+    let verifier = TaskTokenVerifier::new(Url::parse("https://daimyo.example").unwrap(), signer);
+    let auth = Authenticator::new(reqwest::Client::new(), verifier);
+    let session = SessionId::generate();
+    let task = TaskId::generate();
+
+    let session_token = issuer
+        .issue(claims_for(Workload::Session(session.clone())))
+        .await
+        .unwrap();
+    let principal = auth.authenticate(&org(), &[], &session_token).await.unwrap();
+    assert!(
+        matches!(principal.workload(), Some(Workload::Session(got)) if got == &session),
+        "{principal:?}"
+    );
+    assert_eq!(
+        principal.sub(),
+        format!("session:seven30/marrow/marrow/{session}")
+    );
+
+    let task_token = issuer.issue(claims_for(Workload::Task(task.clone()))).await.unwrap();
+    let principal = auth.authenticate(&org(), &[], &task_token).await.unwrap();
+    assert!(
+        matches!(principal.workload(), Some(Workload::Task(got)) if got == &task),
+        "{principal:?}"
+    );
+    // A `task:` sub names a task even when its id is a session's. Nothing
+    // infers a session from the id.
+    let task_shaped = TaskId::new(session.to_string()).unwrap();
+    let presented = issuer
+        .issue(claims_for(Workload::Task(task_shaped.clone())))
+        .await
+        .unwrap();
+    let principal = auth.authenticate(&org(), &[], &presented).await.unwrap();
+    assert!(
+        matches!(principal.workload(), Some(Workload::Task(got)) if got == &task_shaped),
+        "a task: sub is a task, got {principal:?}"
+    );
+    assert!(principal.workload().unwrap().session().is_none());
+    assert_eq!(
+        jwt::unverified_claims(&presented).unwrap()["sub"],
+        format!("task:seven30/marrow/marrow/{session}")
+    );
+}
+
+/// Claims identifying `workload`, otherwise the same as a task token.
+fn claims_for(workload: Workload) -> TaskClaims {
+    TaskClaims {
+        workload,
+        org: org(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: AgentName::new("marrow").unwrap(),
+        revision: RevisionId::new("r-1").unwrap(),
+        operation: OperationName::new("say").unwrap(),
+        trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+        aud: "daimyo".into(),
+        exp: Utc::now() + TimeDelta::minutes(10),
+        act: None,
+    }
+}
+
+
 
 #[tokio::test]
 async fn transit_signer_posts_jws_marshaling_and_reads_live_keys() {
@@ -764,7 +833,7 @@ async fn issue_task_token(signer: Arc<PerOrgSigner>, org: &OrgName) -> String {
             org: org.clone(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
-            task: TaskId::generate(),
+            workload: Workload::Task(TaskId::generate()),
             revision: RevisionId::new("r-1").unwrap(),
             operation: OperationName::new("say").unwrap(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
@@ -809,7 +878,7 @@ async fn task_tokens_of_orgs_sharing_a_kid_verify_for_their_own_org() {
         let token = issue_task_token(signer.clone(), org).await;
         let principal = auth.authenticate(org, &[], &token).await.unwrap();
         assert!(
-            matches!(&principal, Principal::Task { org: got, .. } if got == org),
+            matches!(&principal, Principal::Workload { org: got, .. } if got == org),
             "{org}: {principal:?}"
         );
     }
@@ -865,7 +934,7 @@ async fn task_tokens_of_an_org_added_after_construction_verify() {
     signer.add(&qa, "1");
     let token = issue_task_token(signer.clone(), &qa).await;
     let principal = auth.authenticate(&qa, &[], &token).await.unwrap();
-    assert!(matches!(principal, Principal::Task { org, .. } if org == qa));
+    assert!(matches!(principal, Principal::Workload { org, .. } if org == qa));
 }
 
 #[tokio::test]
@@ -1225,7 +1294,7 @@ async fn issue_rotating_token(issuer: &TaskTokenIssuer) -> String {
             org: org(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
-            task: TaskId::generate(),
+            workload: Workload::Task(TaskId::generate()),
             revision: RevisionId::new("r-1").unwrap(),
             operation: OperationName::new("say").unwrap(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
@@ -1257,5 +1326,5 @@ async fn task_token_under_a_reused_kid_verifies_after_one_refetch() {
     clock.advance(TimeDelta::seconds(31));
     let after = issue_rotating_token(&issuer).await;
     let principal = auth.authenticate(&org(), &[], &after).await.unwrap();
-    assert!(matches!(principal, Principal::Task { .. }));
+    assert!(matches!(principal, Principal::Workload { .. }));
 }

@@ -57,7 +57,7 @@ impl Backend for RoutingBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         self.calls.lock().expect("lock").push(spec.clone());
         Ok((
-            Handle(json!({"task": spec.task.id.to_string()})),
+            Handle(json!({"task": spec.target.workload.to_string()})),
             self.agent.url().clone(),
         ))
     }
@@ -102,7 +102,7 @@ struct Gated {
 #[async_trait]
 impl Backend for Gated {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        if spec.task.agent.as_str() == BLOCKER {
+        if spec.target.agent.as_str() == BLOCKER {
             let mut gate = self.gate.clone();
             // A closed gate reads as open: the test ends either way.
             let _ = gate.wait_for(|open| *open).await;
@@ -333,7 +333,7 @@ async fn a_passing_grade_succeeds_on_the_first_attempt() {
     let graders = backend
         .calls()
         .into_iter()
-        .filter(|spec| spec.task.agent.as_str() == GRADER)
+        .filter(|spec| spec.target.agent.as_str() == GRADER)
         .count();
     assert_eq!(graders, 1);
 }
@@ -350,7 +350,7 @@ async fn a_failing_grade_comes_back_as_feedback_and_then_passes() {
     let follow_ups: Vec<_> = backend
         .calls()
         .into_iter()
-        .filter(|spec| spec.task.agent.as_str() == AGENT && spec.task.id.to_string() != row.id)
+        .filter(|spec| spec.target.agent.as_str() == AGENT && spec.target.workload.to_string() != row.id)
         .collect();
     assert_eq!(follow_ups.len(), 1, "one follow-up attempt");
 }
@@ -607,7 +607,7 @@ struct HeldGrader(Arc<RoutingBackend>);
 #[async_trait]
 impl Backend for HeldGrader {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        if spec.task.agent.as_str() == GRADER {
+        if spec.target.agent.as_str() == GRADER {
             std::future::pending::<()>().await;
         }
         self.0.start(spec).await
@@ -717,11 +717,11 @@ struct BlockingGrader {
 #[async_trait]
 impl Backend for BlockingGrader {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        if spec.task.agent.as_str() != GRADER {
+        if spec.target.agent.as_str() != GRADER {
             return self.inner.start(spec).await;
         }
         self.inner.calls.lock().expect("lock").push(spec.clone());
-        let handle = Handle(json!({"task": spec.task.id.to_string(), "stubborn": true}));
+        let handle = Handle(json!({"task": spec.target.workload.to_string(), "stubborn": true}));
         Ok((handle, self.stubborn.url().clone()))
     }
 

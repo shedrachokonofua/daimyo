@@ -248,7 +248,7 @@ impl Drop for Sidecar {
 /// Starts a sidecar with one git grant of `access` for `repo`.
 async fn start_sidecar(upstream: &str, repo: &str, access: GitAccess) -> Sidecar {
     let grants = GrantsFile::new(
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
         vec![IssuedGrant::Git {
             name: "plan-artifacts".into(),
             upstream: upstream.parse().unwrap(),

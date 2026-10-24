@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use chrono::{Duration, TimeZone, Utc};
 use daimyo_identity::{IssueError, Signer, SignerError};
 use daimyo_store::Store;
-use daimyo_types::contract::TaskContext;
+use daimyo_types::workload::Workload;
 use daimyo_types::crd::{
     GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, ModelGrant, SecretRef,
 };
@@ -23,7 +23,7 @@ use url::Url;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use daimyo_broker::{Broker, BrokerConfig};
+use daimyo_broker::{Broker, BrokerConfig, MintContext};
 
 /// Signs nothing: the tests only check the claims the broker asks to sign.
 struct RecordingSigner;
@@ -111,18 +111,16 @@ where
 }
 
 /// A task whose deadline is a fixed instant, so the key duration is predictable.
-fn context() -> TaskContext {
-    TaskContext {
-        id: TaskId::generate(),
+fn context() -> MintContext {
+    MintContext {
+        workload: Workload::Task(TaskId::generate()),
         org: parse::<OrgName>("seven30"),
         project: parse::<ProjectName>("marrow"),
         agent: parse::<AgentName>("marrow"),
         revision: parse::<RevisionId>("r-1"),
-        config_version: 7,
         deadline: Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap(),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
         session: None,
-        resume: None,
     }
 }
 
@@ -287,7 +285,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
             "org": "seven30",
             "project": "marrow",
             "agent": "marrow",
-            "task": task.id.to_string(),
+            "task": task.workload.to_string(),
         })
     );
     let duration = body["duration"].as_str().expect("duration string");
@@ -352,7 +350,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT name, kind, external_ref FROM grants_issued WHERE task_id = $1 ORDER BY name",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_all(&mut conn)
     .await
     .expect("rows");
@@ -381,7 +379,7 @@ async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
         .expect("mint");
 
     fix.broker
-        .revoke(&mut conn, &task.id)
+        .revoke(&mut conn, &task.workload)
         .await
         .expect("revoke");
 
@@ -399,14 +397,14 @@ async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
     let open: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("count");
     assert_eq!(open, 0);
 
     fix.broker
-        .revoke(&mut conn, &task.id)
+        .revoke(&mut conn, &task.workload)
         .await
         .expect("second revoke");
     let after = fix.litellm.received_requests().await.expect("requests");
@@ -508,7 +506,7 @@ async fn a_failed_mint_deletes_the_key_it_minted() {
     let open: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("count");
@@ -577,14 +575,14 @@ async fn a_second_mint_for_the_same_task_records_its_own_key() {
     let models: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND kind = 'model' AND revoked_at IS NULL",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("count");
     assert_eq!(models, 2, "each mint's key is recorded");
 
     fix.broker
-        .revoke(&mut conn, &task.id)
+        .revoke(&mut conn, &task.workload)
         .await
         .expect("revoke");
     assert_eq!(gateway_calls(&fix, "/key/delete").await, 2);
@@ -610,7 +608,7 @@ async fn revoking_superseded_sets_keeps_the_current_one() {
     assert!(sets[0].id != sets[1].id && sets[1].id != *current);
 
     fix.broker
-        .revoke_superseded(&mut conn, &task.id, current)
+        .revoke_superseded(&mut conn, &task.workload, current)
         .await
         .expect("revoke superseded");
     assert_eq!(
@@ -621,7 +619,7 @@ async fn revoking_superseded_sets_keeps_the_current_one() {
     let open: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL ORDER BY id",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_all(&mut conn)
     .await
     .expect("open rows");
@@ -632,14 +630,14 @@ async fn revoking_superseded_sets_keeps_the_current_one() {
     );
 
     fix.broker
-        .revoke_set(&mut conn, &task.id, current)
+        .revoke_set(&mut conn, &task.workload, current)
         .await
         .expect("revoke set");
     assert_eq!(gateway_calls(&fix, "/key/delete").await, 3);
     let open: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("count");

@@ -437,7 +437,13 @@ pub fn problem(status: StatusCode, message: &'static str) -> Response<ProxyBody>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use daimyo_types::ids::TaskId;
+    use daimyo_types::workload::Workload;
 
+    /// The workload id the trace tests stamp on a span.
+    fn workload() -> Workload {
+        Workload::Task(TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap())
+    }
     #[test]
     fn joins_a_based_path_and_keeps_the_query() {
         let base: http::Uri = "http://litellm.internal:4000/v1".parse().unwrap();
@@ -512,22 +518,22 @@ mod tests {
     #[test]
     fn a_call_without_trace_context_continues_the_task_root() {
         let mut request = request(None);
-        let _span = trace(&mut request, "01TASK", Some(ROOT));
+        let _span = trace(&mut request, &workload(), Some(ROOT));
         assert_eq!(outbound(&request), Some(ROOT));
     }
 
     #[test]
     fn a_caller_traceparent_wins_over_the_root_and_garbage_falls_back() {
         let mut from_caller = request(Some(CALLER));
-        let _span = trace(&mut from_caller, "01TASK", Some(ROOT));
+        let _span = trace(&mut from_caller, &workload(), Some(ROOT));
         assert_eq!(outbound(&from_caller), Some(CALLER));
 
         let mut garbage = request(Some("not-a-traceparent"));
-        let _span = trace(&mut garbage, "01TASK", Some(ROOT));
+        let _span = trace(&mut garbage, &workload(), Some(ROOT));
         assert_eq!(outbound(&garbage), Some(ROOT));
 
         let mut untraced = request(None);
-        let _span = trace(&mut untraced, "01TASK", None);
+        let _span = trace(&mut untraced, &workload(), None);
         assert_eq!(outbound(&untraced), None);
     }
 
@@ -540,7 +546,7 @@ mod tests {
         let mut request = request(Some(CALLER));
         tracing::subscriber::with_default(
             daimyo_telemetry::subscriber("daimyo-sidecar", std::io::sink, Some(&provider)),
-            || drop(trace(&mut request, "01TASK", Some(ROOT))),
+            || drop(trace(&mut request, &workload(), Some(ROOT))),
         );
         provider.force_flush().unwrap();
         let caller = daimyo_telemetry::parse_traceparent(CALLER).unwrap();

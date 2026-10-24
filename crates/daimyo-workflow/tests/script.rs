@@ -526,11 +526,11 @@ async fn step_state(store: &Store, wfrun: &str, path: &str) -> Option<WorkflowSt
 
 /// The runner task's principal: the only caller allowed to report calls.
 fn runner(task: &str) -> Principal {
-    Principal::Task {
+    Principal::Workload {
         org: ORG.parse().unwrap(),
         project: PROJECT.parse().unwrap(),
         agent: AgentName::new("workflow-runner").unwrap(),
-        task: task.parse().unwrap(),
+        workload: daimyo_types::workload::Workload::Task(task.parse().unwrap()),
         revision: RevisionId::new("r-1").unwrap(),
         act: None,
     }

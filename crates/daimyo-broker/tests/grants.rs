@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
-use daimyo_types::contract::TaskContext;
+use daimyo_types::workload::Workload;
 use daimyo_types::crd::{
     GitAccess, GitGrant, GrantAuth, GrantSpec, HeaderRef, HttpGrant, McpGrant, SecretRef,
     TunnelAuth, TunnelGrant,
@@ -22,7 +22,7 @@ use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 use url::Url;
 
-use daimyo_broker::{Broker, BrokerConfig};
+use daimyo_broker::{Broker, BrokerConfig, MintContext};
 
 /// The org's GitLab bot token the tests plant in the secret store.
 const GITLAB_TOKEN: &str = "glpat-bot-token";
@@ -104,19 +104,22 @@ where
     value.parse().expect("valid name")
 }
 
-fn context() -> TaskContext {
-    TaskContext {
-        id: TaskId::generate(),
+fn context() -> MintContext {
+    MintContext {
+        workload: Workload::Task(TaskId::generate()),
         org: parse::<OrgName>("seven30"),
         project: parse::<ProjectName>("marrow"),
         agent: parse::<AgentName>("marrow"),
         revision: parse::<RevisionId>("r-1"),
-        config_version: 7,
         deadline: Utc::now() + chrono::Duration::minutes(30),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
         session: None,
-        resume: None,
     }
+}
+
+/// The task id of a [`context`], which is always a task workload.
+fn task_id(context: &MintContext) -> TaskId {
+    context.workload.task().expect("a task workload").clone()
 }
 
 fn git_grant(access: GitAccess) -> GrantSpec {
@@ -397,9 +400,9 @@ async fn git_grant_uses_the_org_gitlab_token_and_default_base_url() {
     assert_eq!(git_grant.4.expose(), GITLAB_TOKEN);
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'plan-artifacts'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'plan-artifacts'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -455,9 +458,9 @@ async fn http_grant_reads_the_declared_secret_and_header() {
     assert_eq!(http.3.token.expose(), HTTP_TOKEN);
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'gitlab-issues'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'gitlab-issues'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -505,7 +508,7 @@ async fn http_task_token_grant_mints_for_the_configured_audience() {
     // by the §7.2 grace.
     assert_eq!(
         claims["sub"],
-        format!("task:seven30/marrow/marrow/{}", task.id)
+        format!("task:seven30/marrow/marrow/{}", task.workload)
     );
     assert_eq!(
         claims["exp"],
@@ -513,9 +516,9 @@ async fn http_task_token_grant_mints_for_the_configured_audience() {
     );
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'deskplane'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'deskplane'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -556,9 +559,9 @@ async fn http_grant_without_auth_mints_no_credential() {
     assert_eq!(name, "pagerduty");
     assert!(credential.is_none(), "no auth means no credential");
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'pagerduty'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'pagerduty'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -608,8 +611,8 @@ async fn a_missing_secret_fails_the_mint() {
         .await
         .expect_err("missing secret");
     assert!(err.to_string().contains("absent"), "{err}");
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM grants_issued WHERE task_id = $1")
-        .bind(task.id.as_str())
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM grants_issued WHERE workload_id = $1")
+        .bind(task.workload.as_str())
         .fetch_one(&mut conn)
         .await
         .expect("count");
@@ -693,9 +696,9 @@ async fn mcp_secret_grant_reads_the_declared_secret_and_prefix() {
     );
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'web'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'web'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -780,9 +783,9 @@ async fn mcp_grant_without_auth_mints_no_credential() {
         Some(vec!["scrape", "search_web"])
     );
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'web'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'web'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -828,13 +831,13 @@ async fn tunnel_grant_mints_task_token_with_audience_and_records_kind_tunnel() {
     // The task is the token's subject: Deskplane keys the session and tunnel on it.
     assert_eq!(
         claims["sub"],
-        format!("task:seven30/marrow/marrow/{}", task.id)
+        format!("task:seven30/marrow/marrow/{}", task.workload)
     );
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'browser-tunnel'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'browser-tunnel'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("grants_issued row");
@@ -926,26 +929,26 @@ async fn terminal_release_preserves_exact_task_identity_and_other_tasks() {
         .unwrap();
     let mut conn = db.connect().await;
     let snapshot: Value =
-        sqlx::query_scalar("SELECT claims FROM deskplane_cleanup WHERE task_id = $1")
-            .bind(first.id.as_str())
+        sqlx::query_scalar("SELECT claims FROM deskplane_cleanup WHERE workload_id = $1")
+            .bind(first.workload.as_str())
             .fetch_one(&mut conn)
             .await
             .unwrap();
     assert!(!snapshot.to_string().contains(original));
     // Grant revocation is independent; only the post-teardown cleanup worker releases browsers.
     broker
-        .revoke_except_models(&mut conn, &first.id)
+        .revoke_except_models(&mut conn, &first.workload)
         .await
         .unwrap();
-    broker.revoke(&mut conn, &first.id).await.unwrap();
+    broker.revoke(&mut conn, &first.workload).await.unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
-    broker.cleanup_task(&store, &first.id).await.unwrap();
-    broker.cleanup_task(&store, &first.id).await.unwrap();
-    let pending: Vec<String> = sqlx::query_scalar("SELECT task_id FROM deskplane_cleanup")
+    broker.cleanup_workload(&store, &first.workload).await.unwrap();
+    broker.cleanup_workload(&store, &first.workload).await.unwrap();
+    let pending: Vec<String> = sqlx::query_scalar("SELECT workload_id FROM deskplane_cleanup")
         .fetch_all(&mut conn)
         .await
         .unwrap();
-    assert_eq!(pending, vec![other.id.to_string()]);
+    assert_eq!(pending, vec![other.workload.to_string()]);
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     assert!(
@@ -1007,15 +1010,15 @@ async fn failed_release_is_durable_and_sweep_retries_after_crash() {
         .await
         .unwrap();
     let mut conn = db.connect().await;
-    broker.revoke(&mut conn, &task.id).await.unwrap();
+    broker.revoke(&mut conn, &task.workload).await.unwrap();
     assert!(
-        daimyo_store::grants::list_unrevoked_for_task(&mut conn, &task.id)
+        daimyo_store::grants::list_unrevoked_for(&mut conn, &task.workload)
             .await
             .unwrap()
             .is_empty()
     );
     let err = broker
-        .cleanup_task(&store, &task.id)
+        .cleanup_workload(&store, &task.workload)
         .await
         .unwrap_err()
         .to_string();
@@ -1023,8 +1026,8 @@ async fn failed_release_is_durable_and_sweep_retries_after_crash() {
     assert!(!err.contains("sensitive upstream body"));
     assert!(!err.contains("Bearer"));
     let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE task_id = $1")
-            .bind(task.id.as_str())
+        sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE workload_id = $1")
+            .bind(task.workload.as_str())
             .fetch_one(&mut conn)
             .await
             .unwrap();
@@ -1040,10 +1043,10 @@ async fn failed_release_is_durable_and_sweep_retries_after_crash() {
     // This task has no owner row, exercising the crash/orphan fallback.
     let restarted = Arc::new(broker_with_release(Arc::new(secrets()), target));
     // A second hook before the durable retry deadline must not issue another call.
-    restarted.cleanup_task(&store, &task.id).await.unwrap();
+    restarted.cleanup_workload(&store, &task.workload).await.unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
-    sqlx::query("UPDATE deskplane_cleanup SET next_attempt_at = now() WHERE task_id = $1")
-        .bind(task.id.as_str())
+    sqlx::query("UPDATE deskplane_cleanup SET next_attempt_at = now() WHERE workload_id = $1")
+        .bind(task.workload.as_str())
         .execute(&mut conn)
         .await
         .unwrap();
@@ -1075,7 +1078,7 @@ async fn superseding_a_grant_does_not_release_a_live_task() {
     daimyo_store::sessions::insert(
         &mut conn,
         &daimyo_store::sessions::NewSession {
-            id: parse(task.id.as_str()),
+            id: parse(task.workload.as_str()),
             org: task.org.clone(),
             project: task.project.clone(),
             agent: task.agent.clone(),
@@ -1102,7 +1105,7 @@ async fn superseding_a_grant_does_not_release_a_live_task() {
         .await
         .unwrap();
     broker
-        .revoke_set(&mut conn, &task.id, &set.id)
+        .revoke_set(&mut conn, &task.workload, &set.id)
         .await
         .unwrap();
     broker
@@ -1119,8 +1122,8 @@ async fn superseding_a_grant_does_not_release_a_live_task() {
     Arc::new(broker).cleanup_once(&store).await.unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
     let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE task_id = $1")
-            .bind(task.id.as_str())
+        sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE workload_id = $1")
+            .bind(task.workload.as_str())
             .fetch_one(&mut conn)
             .await
             .unwrap();
@@ -1156,7 +1159,7 @@ async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
         tasks::insert(
             &mut conn,
             &NewTask {
-                id: task.id.clone(),
+                id: task_id(&task),
                 org: task.org.clone(),
                 project: task.project.clone(),
                 agent: task.agent.clone(),
@@ -1182,11 +1185,11 @@ async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
         .unwrap();
         if state == TaskState::TimedOut {
             sqlx::query("UPDATE tasks SET backend_handle = '{}'::jsonb WHERE id = $1")
-                .bind(task.id.as_str())
+                .bind(task.workload.as_str())
                 .execute(&mut conn)
                 .await
                 .unwrap();
-            blocked = Some(task.id.clone());
+            blocked = Some(task_id(&task));
         }
         let mut grant = http_task_token_grant();
         // The MCP transport uses the same canonical API release contract.
@@ -1225,7 +1228,10 @@ async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
         .execute(&mut conn)
         .await
         .unwrap();
-    broker.cleanup_task(&store, &blocked).await.unwrap();
+    broker
+        .cleanup_workload(&store, &Workload::Task(blocked))
+        .await
+        .unwrap();
     assert_eq!(
         server.received_requests().await.unwrap().len(),
         terminal_count
@@ -1330,8 +1336,8 @@ async fn concurrent_cleanup_workers_claim_one_release_attempt() {
         .await
         .unwrap();
     let (first, second) = tokio::join!(
-        broker.cleanup_task(&store, &task.id),
-        broker.cleanup_task(&store, &task.id)
+        broker.cleanup_workload(&store, &task.workload),
+        broker.cleanup_workload(&store, &task.workload)
     );
     first.unwrap();
     second.unwrap();
@@ -1358,7 +1364,7 @@ async fn closed_session_waits_for_durable_retiring_pod_completion() {
     let db = TestDb::new().await;
     let store = db.store().await;
     let task = context();
-    let session: daimyo_types::ids::SessionId = parse(task.id.as_str());
+    let session: daimyo_types::ids::SessionId = parse(task.workload.as_str());
     let mut conn = db.connect().await;
     sessions::insert(
         &mut conn,
@@ -1455,8 +1461,8 @@ async fn remint_during_release_preserves_new_cleanup_generation() {
     let pending = {
         let broker = broker.clone();
         let store = store.share();
-        let id = task.id.clone();
-        tokio::spawn(async move { broker.cleanup_task(&store, &id).await })
+        let workload = task.workload.clone();
+        tokio::spawn(async move { broker.cleanup_workload(&store, &workload).await })
     };
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while server.received_requests().await.unwrap().is_empty() {
@@ -1479,13 +1485,13 @@ async fn remint_during_release_preserves_new_cleanup_generation() {
     pending.await.unwrap().unwrap();
     let mut conn = db.connect().await;
     let generation: i64 =
-        sqlx::query_scalar("SELECT generation FROM deskplane_cleanup WHERE task_id = $1")
-            .bind(task.id.as_str())
+        sqlx::query_scalar("SELECT generation FROM deskplane_cleanup WHERE workload_id = $1")
+            .bind(task.workload.as_str())
             .fetch_one(&mut conn)
             .await
             .unwrap();
     assert_eq!(generation, 2);
-    broker.cleanup_task(&store, &task.id).await.unwrap();
+    broker.cleanup_workload(&store, &task.workload).await.unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
@@ -1520,16 +1526,16 @@ async fn permanent_release_errors_park_identity_without_losing_recovery_state() 
         .unwrap();
     let mut conn = db.connect().await;
     for _ in 0..3 {
-        sqlx::query("UPDATE deskplane_cleanup SET next_attempt_at = now() WHERE task_id = $1")
-            .bind(task.id.as_str())
+        sqlx::query("UPDATE deskplane_cleanup SET next_attempt_at = now() WHERE workload_id = $1")
+            .bind(task.workload.as_str())
             .execute(&mut conn)
             .await
             .unwrap();
-        assert!(broker.cleanup_task(&store, &task.id).await.is_err());
+        assert!(broker.cleanup_workload(&store, &task.workload).await.is_err());
     }
-    let parked: bool = sqlx::query_scalar("SELECT next_attempt_at = 'infinity'::timestamptz FROM deskplane_cleanup WHERE task_id = $1")
-        .bind(task.id.as_str()).fetch_one(&mut conn).await.unwrap();
+    let parked: bool = sqlx::query_scalar("SELECT next_attempt_at = 'infinity'::timestamptz FROM deskplane_cleanup WHERE workload_id = $1")
+        .bind(task.workload.as_str()).fetch_one(&mut conn).await.unwrap();
     assert!(parked);
-    broker.cleanup_task(&store, &task.id).await.unwrap();
+    broker.cleanup_workload(&store, &task.workload).await.unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
 }

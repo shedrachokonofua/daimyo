@@ -9,6 +9,7 @@ use daimyo_types::crd::{ResourceRequests, Resources};
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::memory::{self, BaselineDoc, MemoryAccess, MemorySync, SyncMount};
+use daimyo_types::workload::Workload;
 use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures_util::StreamExt;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -25,17 +26,11 @@ const GRANTS_TOKEN: &str = "sk-live-do-not-log";
 
 fn spec() -> LaunchSpec {
     LaunchSpec {
-        task: TaskContext {
-            id: TaskId::new(TASK).unwrap(),
+        target: crate::LaunchTarget {
+            workload: Workload::Task(TaskId::new(TASK).unwrap()),
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
-            revision: RevisionId::new("r-12").unwrap(),
-            config_version: 7,
-            deadline: "2026-10-06T21:15:00Z".parse().unwrap(),
-            trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
-            session: None,
-            resume: None,
         },
         image: "registry.example/seven30/marrow@sha256:0123456789abcdef".to_owned(),
         resources: Resources {
@@ -66,7 +61,7 @@ fn spec() -> LaunchSpec {
             ),
         ]),
         grants: GrantsFile::new(
-            TaskId::new(TASK).unwrap(),
+            Workload::Task(TaskId::new(TASK).unwrap()),
             vec![IssuedGrant::Model {
                 name: "models".to_owned(),
                 upstream: Url::parse("https://litellm.example").unwrap(),
@@ -502,10 +497,22 @@ async fn fake_backend_serves_the_echo_agent() {
 
     let client = A2aClient::new(reqwest::Client::new(), url.clone());
     assert!(client.ready().await.unwrap());
+    let spec = spec();
     let message = TaskMessage {
         operation: OperationName::new("say").unwrap(),
         input: json!({"text": "hello"}),
-        task: spec().task,
+        task: TaskContext {
+            id: spec.target.workload.task().unwrap().clone(),
+            org: spec.target.org.clone(),
+            project: spec.target.project.clone(),
+            agent: spec.target.agent.clone(),
+            revision: RevisionId::new("r-12").unwrap(),
+            config_version: 7,
+            deadline: spec.deadline,
+            trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+            session: None,
+            resume: None,
+        },
     };
     let mut stream = client.message_stream(&message).await.unwrap();
     let mut saw_event = false;

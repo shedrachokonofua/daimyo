@@ -7,6 +7,7 @@ use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
 };
 use daimyo_types::principal::Principal;
+use daimyo_types::workload::Workload;
 
 fn org(name: &str) -> OrgName {
     OrgName::new(name).expect("org name")
@@ -48,11 +49,11 @@ fn service(org_name: &str, id: &str) -> Principal {
 }
 
 fn task_principal(org_name: &str) -> Principal {
-    Principal::Task {
+    Principal::Workload {
         org: org(org_name),
         project: project("marrow"),
         agent: agent("marrow"),
-        task: task_id(),
+        workload: Workload::Task(task_id()),
         revision: RevisionId::from_str("r-1").expect("revision"),
         act: None,
     }

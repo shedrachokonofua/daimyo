@@ -422,14 +422,14 @@ async fn an_unrecorded_launch_discards_deterministic_objects_before_re_mint() {
     let backend = KataPodBackend::new(client, config());
     let spec = spec();
     backend
-        .discard_unrecorded(&spec.namespace, &spec.task.id)
+        .discard_unrecorded(&spec.namespace, &spec.target.workload)
         .await
         .unwrap();
     let seen = paths(&mut seen, 3).await;
     for (path, suffix) in seen.iter().zip(["", "-grants", "-config"]) {
         assert!(path.starts_with("DELETE"), "{seen:?}");
         assert!(
-            path.contains(&manifest::object_name(&spec.task.id, suffix)),
+            path.contains(&manifest::object_name(&spec.target.workload, suffix)),
             "{seen:?}"
         );
     }

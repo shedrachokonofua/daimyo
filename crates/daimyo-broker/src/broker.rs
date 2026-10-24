@@ -1150,19 +1150,17 @@ mod tests {
     #[test]
     fn an_invalid_s3_prefix_is_refused_as_the_grant_it_is() {
         use daimyo_types::crd::{S3Access, S3Prefix};
-        use daimyo_types::ids::{AgentName, ProjectName, RevisionId};
+        use daimyo_types::ids::{AgentName, ProjectName, RevisionId, TaskId};
         use daimyo_types::task::{TriggerInfo, TriggerKind};
-        let task = TaskContext {
-            id: TaskId::generate(),
+        let task = MintContext {
+            workload: Workload::Task(TaskId::generate()),
             org: OrgName::new("seven30").expect("a valid org"),
             project: ProjectName::new("marrow").expect("a valid project"),
             agent: AgentName::new("marrow").expect("a valid agent"),
             revision: RevisionId::new("r-1").expect("a valid revision"),
-            config_version: 1,
             deadline: Utc::now(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
             session: None,
-            resume: None,
         };
         let prefixes = [S3Prefix {
             prefix: "agents/<self>/home/".to_owned(),

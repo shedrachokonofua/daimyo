@@ -414,7 +414,7 @@ impl Fixture {
                 org: OrgName::new(ORG).unwrap(),
                 project: ProjectName::new(project).unwrap(),
                 agent: AgentName::new(agent).unwrap(),
-                task: TaskId::generate(),
+                workload: daimyo_types::workload::Workload::Task(TaskId::generate()),
                 revision: RevisionId::from_number(1).unwrap(),
                 operation: OperationName::new(operation).unwrap(),
                 trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
@@ -1935,8 +1935,7 @@ async fn a_percent_encoded_query_path_is_refused_not_decoded() {
     assert_eq!(body["refused"], json!(1), "{body}");
 }
 
-/// A task token whose task is `session`: a session pod's hot token names the
-/// session as its task (§11a.2).
+/// A session pod's hot token identifies its session workload (§11a.2).
 async fn session_token(fixture: &Fixture, session: &str, agent: &str, operation: &str) -> String {
     fixture
         .task_issuer
@@ -1944,7 +1943,7 @@ async fn session_token(fixture: &Fixture, session: &str, agent: &str, operation:
             org: OrgName::new(ORG).unwrap(),
             project: ProjectName::new(PROJECT).unwrap(),
             agent: AgentName::new(agent).unwrap(),
-            task: TaskId::new(session).unwrap(),
+            workload: daimyo_types::workload::Workload::Session(daimyo_types::ids::SessionId::new(session).unwrap()),
             revision: RevisionId::from_number(1).unwrap(),
             operation: OperationName::new(operation).unwrap(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),

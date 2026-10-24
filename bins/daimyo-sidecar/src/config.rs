@@ -604,7 +604,7 @@ mod tests {
 
     fn grant_file(kind: &str, upstream: &str) -> GrantsFile {
         let json = format!(
-            r#"{{"task":"01ARZ3NDEKTSV4RRFFQ69G5FAV","grants":[{{"kind":"{kind}","name":"primary","upstream":"{upstream}","token":"sekrit"}}]}}"#
+            r#"{{"workload":{{"kind":"task","id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}},"grants":[{{"kind":"{kind}","name":"primary","upstream":"{upstream}","token":"sekrit"}}]}}"#
         );
         serde_json::from_str(&json).unwrap()
     }
@@ -619,7 +619,7 @@ mod tests {
 
     fn grants(listed: serde_json::Value) -> GrantsFile {
         serde_json::from_value(serde_json::json!({
-            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "workload": {"kind": "task", "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"},
             "grants": listed,
         }))
         .unwrap()
@@ -762,7 +762,7 @@ mod tests {
             "token": "glpat-secret"
         }]);
         let file: GrantsFile = serde_json::from_value(serde_json::json!({
-            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "workload": {"kind": "task", "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"},
             "grants": listed,
         }))
         .unwrap();
@@ -791,7 +791,7 @@ mod tests {
             "token": "issues-token"
         }]);
         let file: GrantsFile = serde_json::from_value(serde_json::json!({
-            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "workload": {"kind": "task", "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"},
             "grants": listed,
         }))
         .unwrap();
@@ -821,7 +821,7 @@ mod tests {
             "token": "Bearer task-token"
         }]);
         let file: GrantsFile = serde_json::from_value(serde_json::json!({
-            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "workload": {"kind": "task", "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"},
             "grants": listed,
         }))
         .unwrap();
@@ -845,7 +845,7 @@ mod tests {
             "path_prefixes": ["/incidents"]
         }]);
         let file: GrantsFile = serde_json::from_value(serde_json::json!({
-            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "workload": {"kind": "task", "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"},
             "grants": listed,
         }))
         .unwrap();
@@ -867,7 +867,7 @@ mod tests {
             "token": "issues-token"
         }]);
         let file: GrantsFile = serde_json::from_value(serde_json::json!({
-            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "workload": {"kind": "task", "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"},
             "grants": listed,
         }))
         .unwrap();
@@ -1060,7 +1060,10 @@ mod tests {
 
     #[test]
     fn empty_grants_serve_only_readiness() {
-        let file = GrantsFile::new("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(), Vec::new());
+        let file = GrantsFile::new(
+            daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
+            Vec::new(),
+        );
         let config = SidecarConfig::from_grants(file).unwrap();
         assert!(config.routes().next().is_none());
     }

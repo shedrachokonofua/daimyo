@@ -26,6 +26,12 @@ ALTER TABLE deskplane_cleanup ALTER COLUMN workload_kind SET NOT NULL;
 ALTER TABLE deskplane_cleanup ADD CONSTRAINT deskplane_cleanup_workload_kind_check
     CHECK (workload_kind IN ('task', 'session'));
 
+-- Sandboxes a session pod created were stored as `owner_kind = 'task'` with
+-- the session id as the owner. A session principal now looks its sandboxes
+-- up as `session`, so those rows move with it.
+UPDATE sandboxes SET owner_kind = 'session'
+    WHERE owner_kind = 'task' AND owner IN (SELECT id FROM sessions);
+
 ALTER TABLE sandboxes ADD CONSTRAINT sandboxes_owner_kind_check
     CHECK (owner_kind IN ('task', 'session', 'principal'));
 

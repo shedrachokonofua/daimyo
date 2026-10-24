@@ -2318,6 +2318,7 @@ mod tests {
     use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
     use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
     use daimyo_types::task::{TriggerInfo, TriggerKind};
+    use daimyo_types::workload::Workload;
     use std::time::Duration;
 
     #[test]
@@ -2367,7 +2368,7 @@ mod tests {
             resume: None,
         };
         let grants = GrantsFile::new(
-            task,
+            Workload::Task(task),
             vec![IssuedGrant::Http {
                 name: "gitlab-issues".into(),
                 upstream: url::Url::parse("https://gitlab.home.shdr.ch/api/v4").unwrap(),

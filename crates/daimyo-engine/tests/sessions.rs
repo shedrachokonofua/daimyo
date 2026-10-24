@@ -24,6 +24,7 @@ use daimyo_types::crd::{
 use daimyo_types::events::CloudEvent;
 use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
+use daimyo_types::workload::Workload;
 use daimyo_types::memory::{MemoryAccess, MemoryMount, MemoryScope};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
@@ -1686,6 +1687,87 @@ async fn a_session_past_its_lifetime_closes() {
     shutdown.cancel();
     engine.await.expect("stops");
 }
+/// A session's sandboxes outlive the pod: going cold finishes it and revokes
+/// its grants, and the sandboxes stay until the session closes (§10).
+#[tokio::test]
+async fn a_sessions_sandboxes_survive_going_cold_and_go_on_close() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let cleaner = RecordingCleaner::new();
+    let plain = deps_with(&harness, Arc::new(FakeBackend::new()), false).await;
+    let deps = Arc::new(EngineDeps {
+        store: plain.store.share(),
+        live: plain.live.clone(),
+        backend: plain.backend.clone(),
+        broker: plain.broker.clone(),
+        archive: plain.archive.clone(),
+        metrics: plain.metrics.clone(),
+        a2a_http: plain.a2a_http.clone(),
+        authz: plain.authz.clone(),
+        cfg: plain.cfg.clone(),
+        sandbox: Some(cleaner.clone() as Arc<dyn daimyo_engine::SandboxCleaner>),
+        workflow: plain.workflow.clone(),
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
+    // Cooling releases the lease only after pod teardown finishes, so the
+    // predicate above also waits for the cleanup path under test.
+    assert!(
+        cleaner.cleaned().is_empty(),
+        "going cold leaves the session's sandboxes: {:?}",
+        cleaner.cleaned()
+    );
+
+    Sessions::new(deps)
+        .close(&harness.principal(), &created.id)
+        .await
+        .expect("closed");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if cleaner.cleaned() == vec![Workload::Session(created.id.clone())] {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "close never cleaned the session's sandboxes: {:?}",
+            cleaner.cleaned()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// A [`daimyo_engine::SandboxCleaner`] that records the workloads it cleaned.
+struct RecordingCleaner {
+    cleaned: std::sync::Mutex<Vec<Workload>>,
+}
+
+impl RecordingCleaner {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cleaned: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn cleaned(&self) -> Vec<Workload> {
+        self.cleaned.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait]
+impl daimyo_engine::SandboxCleaner for RecordingCleaner {
+    async fn delete_owned_by(&self, workload: &Workload) {
+        self.cleaned.lock().expect("lock").push(workload.clone());
+    }
+}
+
 
 #[tokio::test]
 async fn an_interrupt_cancels_the_running_turn() {
@@ -5560,11 +5642,11 @@ async fn a_turn_outcome_retries_in_the_same_pod_until_the_grade_passes() {
     assert!(grades[1].passed, "the revision passes");
     // The retry stayed in the session's pod: one launch for the session, and
     // the turn's task was sent twice, the second message carrying feedback.
-    let session_pod = TaskId::new(created.id.to_string()).expect("session task id");
+    let session_pod = Workload::Session(created.id.clone());
     let pods = backend
         .specs()
         .into_iter()
-        .filter(|spec| spec.task.id == session_pod)
+        .filter(|spec| spec.target.workload == session_pod)
         .count();
     assert_eq!(pods, 1, "one pod for both attempts");
     let messages: Vec<_> = backend
@@ -5658,11 +5740,11 @@ struct BlockingGrader {
 #[async_trait]
 impl Backend for BlockingGrader {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        if spec.task.agent.as_str() != "grader" {
+        if spec.target.agent.as_str() != "grader" {
             return self.inner.start(spec).await;
         }
         self.inner.specs.lock().expect("lock").push(spec.clone());
-        let handle = Handle(json!({"task": spec.task.id.to_string(), "stubborn": true}));
+        let handle = Handle(json!({"task": spec.target.workload.to_string(), "stubborn": true}));
         Ok((handle, self.stubborn.url().clone()))
     }
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
@@ -7228,7 +7310,7 @@ async fn warming_a_cold_session_launches_one_pod_and_writes_no_turn() {
     let launches_before = backend
         .specs()
         .iter()
-        .filter(|spec| spec.task.id.to_string() == created.id.to_string())
+        .filter(|spec| spec.target.workload == Workload::Session(created.id.clone()))
         .count();
     let log_before = session_log(&harness, &created.id).await;
     let turns_before = {
@@ -7255,7 +7337,7 @@ async fn warming_a_cold_session_launches_one_pod_and_writes_no_turn() {
     let launches: Vec<_> = backend
         .specs()
         .into_iter()
-        .filter(|spec| spec.task.id.to_string() == created.id.to_string())
+        .filter(|spec| spec.target.workload == Workload::Session(created.id.clone()))
         .collect();
     assert_eq!(
         launches.len(),
@@ -8132,10 +8214,7 @@ fn launches_of(backend: &RecordingBackend, id: &SessionId) -> Vec<LaunchSpec> {
         .specs()
         .into_iter()
         .filter(|spec| {
-            spec.task
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id == *id)
+            spec.target.workload == Workload::Session(id.clone())
         })
         .collect()
 }
@@ -8392,10 +8471,7 @@ async fn a_cold_rewind_restores_from_the_journal_alone() {
         .into_iter()
         .rev()
         .find(|spec| {
-            spec.task
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id == id)
+            spec.target.workload == Workload::Session(id.clone())
         })
         .expect("the turn launched");
     assert!(

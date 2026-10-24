@@ -85,7 +85,7 @@ fn record(task: TaskId, grants: Vec<ArchivedGrant>) -> TaskRecord {
 fn grant_row(name: &str, kind: &str) -> GrantRow {
     GrantRow {
         id: format!("grant-{name}"),
-        task_id: "task".to_owned(),
+        workload: daimyo_types::workload::Workload::Task(TaskId::generate()),
         name: name.to_owned(),
         kind: kind.to_owned(),
         external_ref: Some(format!("key-{name}")),
@@ -224,7 +224,7 @@ async fn write_lays_out_the_task_directory_and_keeps_grant_secrets_out() {
 
     // The task was issued grants that carry tokens; the archive must not.
     let issued = GrantsFile::new(
-        task.clone(),
+        daimyo_types::workload::Workload::Task(task.clone()),
         vec![IssuedGrant::Model {
             name: "models".to_owned(),
             upstream: "https://litellm.example.test".parse().unwrap(),

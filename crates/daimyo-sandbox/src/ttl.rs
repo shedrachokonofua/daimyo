@@ -64,6 +64,7 @@ mod tests {
     use super::*;
     use daimyo_types::crd::{Duration as CrdDuration, Resources, SandboxClassSpec};
     use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+    use daimyo_types::workload::Workload;
 
     fn class() -> SandboxClassSpec {
         SandboxClassSpec {
@@ -81,11 +82,11 @@ mod tests {
     }
 
     fn task_principal() -> Principal {
-        Principal::Task {
+        Principal::Workload {
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("siege").unwrap(),
             agent: AgentName::new("siege").unwrap(),
-            task: TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            workload: Workload::Task(TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap()),
             revision: RevisionId::new("r-1").unwrap(),
             act: None,
         }

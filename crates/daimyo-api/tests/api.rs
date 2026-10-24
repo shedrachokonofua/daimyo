@@ -2,7 +2,7 @@
 //!
 //! The fixture serves a real OIDC issuer over loopback HTTP, because the API
 //! resolves every org issuer's `jwks_uri` through discovery (§7.1), and mints
-//! task tokens through the same signer the API verifies against.
+//! workload tokens through the same signer the API verifies against.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,11 +22,12 @@ use daimyo_store::Store;
 use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{AgentSpec, ConfigRef, OperationSpec, Resources, SchemaRef};
 use daimyo_types::grants::SecretString;
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, SessionId, TaskId};
 use daimyo_types::principal::Actor;
 use daimyo_types::problem::ProblemKind;
 use daimyo_types::task::FailureReason;
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
 use http_body_util::BodyExt;
 use p256::ecdsa::SigningKey;
 use serde_json::{Value, json};
@@ -447,12 +448,23 @@ impl Fixture {
 
     /// A task token for `org` naming `task`.
     async fn task_token(&self, org: &str, task: &TaskId) -> String {
+        self.workload_token(org, Workload::Task(task.clone())).await
+    }
+
+    /// A session token for `org` naming `session`.
+    async fn session_token(&self, org: &str, session: &SessionId) -> String {
+        self.workload_token(org, Workload::Session(session.clone()))
+            .await
+    }
+
+    /// A workload token with the fixture's agent and delegation claims.
+    async fn workload_token(&self, org: &str, workload: Workload) -> String {
         self.task_issuer
             .issue(TaskClaims {
                 org: OrgName::new(org).unwrap(),
                 project: ProjectName::new(PROJECT).unwrap(),
                 agent: AgentName::new(AGENT).unwrap(),
-                task: task.clone(),
+                workload,
                 revision: RevisionId::from_number(1).unwrap(),
                 operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
                 trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
@@ -461,7 +473,7 @@ impl Fixture {
                 act: Some(Actor::new("user:alice", None)),
             })
             .await
-            .expect("a task token is issued")
+            .expect("a workload token is issued")
     }
 }
 
@@ -3811,12 +3823,10 @@ impl daimyo_workflow::AuthzSource for ApprovalResolvers {
 async fn a_session_sidecar_parks_polls_and_audits_the_running_turn() {
     let fixture = Fixture::with_workflow_authz(Arc::new(ApprovalResolvers)).await;
     let turn = seeded_task(&fixture).await;
-    let session = daimyo_types::ids::SessionId::generate();
-    let other_session = daimyo_types::ids::SessionId::generate();
-    let other_identity = TaskId::new(other_session.to_string()).unwrap();
-    let other_pod = fixture.task_token(ORG, &other_identity).await;
-    let identity = TaskId::new(session.to_string()).unwrap();
-    let pod = fixture.task_token(ORG, &identity).await;
+    let session = SessionId::generate();
+    let other_session = SessionId::generate();
+    let other_pod = fixture.session_token(ORG, &other_session).await;
+    let pod = fixture.session_token(ORG, &session).await;
     let user = fixture.token("alice");
     let mut tx = fixture.store.engine_tx().await.unwrap();
     for id in [&session, &other_session] {
@@ -3850,13 +3860,28 @@ async fn a_session_sidecar_parks_polls_and_audits_the_running_turn() {
     let park = || {
         request(
             "POST",
-            &format!("/v1/tasks/{identity}/tool-approvals"),
+            &format!("/v1/sessions/{session}/tool-approvals"),
             Some(&pod),
             Some(
                 json!({"server": "deskplane", "tool": "close_session", "args": {}, "policy": "default:mcp-ask"}),
             ),
         )
     };
+    let refused = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/tasks/{session}/tool-approvals"),
+            Some(&pod),
+            Some(
+                json!({"server": "deskplane", "tool": "close_session", "args": {}, "policy": "default:mcp-ask"}),
+            ),
+        ))
+        .await;
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
+        "a session token must not authenticate as a task with the same id"
+    );
     // Neither deny nor allow_once grants permission to a subsequent call.
     for (decision, note) in [
         ("deny", Some("Keep this session open")),
@@ -3879,7 +3904,7 @@ async fn a_session_sidecar_parks_polls_and_audits_the_running_turn() {
         let polled = fixture
             .call(request(
                 "GET",
-                &format!("/v1/tasks/{identity}/tool-approvals/{approval}"),
+                &format!("/v1/sessions/{session}/tool-approvals/{approval}"),
                 Some(&pod),
                 None,
             ))
@@ -3958,7 +3983,7 @@ async fn a_session_sidecar_parks_polls_and_audits_the_running_turn() {
         ))
         .await;
     assert_eq!(resolved.status(), StatusCode::OK);
-    let poll_path = format!("/v1/tasks/{identity}/tool-approvals/{approval}");
+    let poll_path = format!("/v1/sessions/{session}/tool-approvals/{approval}");
     let polled = fixture
         .call(request("GET", &poll_path, Some(&pod), None))
         .await;
@@ -3969,13 +3994,13 @@ async fn a_session_sidecar_parks_polls_and_audits_the_running_turn() {
     let isolated = fixture
         .call(request(
             "GET",
-            &format!("/v1/tasks/{other_identity}/tool-approvals/{approval}"),
+            &format!("/v1/sessions/{other_session}/tool-approvals/{approval}"),
             Some(&other_pod),
             None,
         ))
         .await;
     assert_eq!(isolated.status(), StatusCode::NOT_FOUND);
-    let audit_path = format!("/v1/tasks/{identity}/tool-calls");
+    let audit_path = format!("/v1/sessions/{session}/tool-calls");
     let reported = fixture
         .call(request(
             "POST",

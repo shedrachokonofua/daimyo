@@ -3480,8 +3480,6 @@ async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Optio
         warn!(%session, error = %err, "revoking the session grants and clearing its pod failed");
     }
     crate::completion::rebase_session_spend(deps, session).await;
-    // The session closing is the authority: its sandboxes go with it (§10).
-    crate::completion::cleanup_workload_sandboxes(deps, &Workload::Session(session.clone())).await;
     finished && cleanup.is_ok()
 }
 
@@ -3553,6 +3551,10 @@ async fn release(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) 
         crate::completion::settle_terminal(deps, task).await;
     }
     release_pod(deps, session).await;
+    // Closing is the authority: the session's sandboxes go with it (§10).
+    // Idle cooling, a vanished pod and a rewind all finish the pod through
+    // `tear_down_pod` and must not: the sandboxes outlive the pod.
+    crate::completion::cleanup_workload_sandboxes(deps, &Workload::Session(session.clone())).await;
     super::transcript::archive(deps, session).await;
 }
 

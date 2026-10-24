@@ -344,7 +344,7 @@ mod tests {
 
     fn grants(upstream: Url) -> GrantsFile {
         GrantsFile {
-            task: SESSION.parse().unwrap(),
+            workload: daimyo_types::workload::Workload::Session(SESSION.parse().unwrap()),
             grants: vec![IssuedGrant::DaimyoApi {
                 name: "daimyo_api".into(),
                 upstream,
