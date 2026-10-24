@@ -1543,6 +1543,21 @@ impl Supervisor {
             },
             None => None,
         };
+        // Kubernetes tokens are bound to the Secret UID, so deleting the lost
+        // instance also invalidates its tokens. Mint against the new reservation.
+        if self
+            .compiled
+            .grants
+            .iter()
+            .any(|grant| grant.kubernetes.is_some())
+        {
+            grants = None;
+        }
+        if let Some(handle) = old_handle
+            && let Err(err) = self.deps.backend.finish(&handle).await
+        {
+            warn!(error = %err, "cleaning up the lost pod failed");
+        }
         if grants.is_none() {
             grants = Some(self.mint_grants().await?);
         }
@@ -1553,13 +1568,6 @@ impl Supervisor {
                 resume_ctx.as_ref(),
             )
             .await;
-        // The leftovers of the lost pod go before the relaunch reuses its
-        // names; the grants were just read back, so nothing is lost with them.
-        if let Some(handle) = old_handle
-            && let Err(err) = self.deps.backend.finish(&handle).await
-        {
-            warn!(error = %err, "cleaning up the lost pod failed");
-        }
         // The journal restore carries the workspace the inputs landed in; a
         // relaunch without one re-fetches them (§11c.2).
         let files = if restore.is_some() {
@@ -1859,21 +1867,41 @@ impl Supervisor {
         let operation = self.context_operation();
         let act = row_act(&self.row)?;
         let broker = self.deps.broker.clone();
-        let minted = broker
-            .mint_set(
-                &self.deps.store,
-                &context,
-                Some(self.row.principal.as_str()),
-                grants,
-                &operation,
-                act,
-            )
-            .await
-            .map_err(|err| StepError::Failed(format!("minting grants: {err}")))?;
+        let minted = if grants.iter().any(|grant| grant.kubernetes.is_some()) {
+            let binding = self
+                .deps
+                .backend
+                .prepare_grants(&context)
+                .await
+                .map_err(|err| StepError::Failed(format!("reserving grants Secret: {err}")))?;
+            broker
+                .mint_set_for_secret(
+                    &self.deps.store,
+                    &context,
+                    Some(self.row.principal.as_str()),
+                    grants,
+                    &operation,
+                    act,
+                    &binding,
+                )
+                .await
+        } else {
+            broker
+                .mint_set(
+                    &self.deps.store,
+                    &context,
+                    Some(self.row.principal.as_str()),
+                    grants,
+                    &operation,
+                    act,
+                )
+                .await
+        }
+        .map_err(|err| StepError::Failed(format!("minting grants: {err}")))?;
+        // A resumed task retains old model keys until terminal settlement can
+        // read their provisional spend; deleting them here loses that spend.
         if self.row.backend_handle.is_none() {
-            // An adopted, unlaunched task cannot recover its old secret file.
-            // Retire those unreachable credentials as soon as the replacement
-            // is minted rather than leaving them live until task completion.
+            // An unlaunched task cannot recover its old grants file.
             let mut conn = self.deps.store.engine_conn().await.map_err(|err| {
                 StepError::Failed(format!(
                     "opening connection to revoke superseded grants: {err}"

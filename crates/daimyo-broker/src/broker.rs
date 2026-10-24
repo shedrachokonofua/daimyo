@@ -19,8 +19,10 @@ use sqlx::postgres::PgConnection;
 use url::Url;
 
 use crate::error::{BrokerError, Result};
+use crate::kubernetes::KubernetesTokens;
 use crate::model::{Embedder, ModelKeyRequest, ModelKeys};
 use crate::secrets::SecretStore;
+use daimyo_types::grants::SecretBinding;
 
 /// How long a credential outlives the task deadline (§7.2, §9.1).
 const GRACE: Duration = Duration::minutes(5);
@@ -44,6 +46,7 @@ const KIND_MCP: &str = "mcp";
 const KIND_S3: &str = "s3";
 /// `grants_issued.kind` for a tunnel grant.
 const KIND_TUNNEL: &str = "tunnel";
+const KIND_KUBERNETES: &str = "kubernetes";
 
 /// Key of the org's GitLab bot token inside `orgs/<org>/gitlab` (Q1).
 const GITLAB_TOKEN_KEY: &str = "token";
@@ -126,6 +129,7 @@ pub struct Broker {
     pub(crate) cfg: BrokerConfig,
     embedder: Option<Arc<dyn Embedder>>,
     pub(crate) release_client: Option<reqwest::Client>,
+    kubernetes: Option<KubernetesTokens>,
 }
 
 impl Broker {
@@ -151,6 +155,7 @@ impl Broker {
             cfg,
             embedder: None,
             release_client,
+            kubernetes: None,
         }
     }
 
@@ -161,6 +166,12 @@ impl Broker {
     /// searchable by full text rather than not searchable at all.
     pub fn with_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
         self.embedder = Some(embedder);
+        self
+    }
+
+    /// Reuses the server's Kubernetes client for bound ServiceAccount grants.
+    pub fn with_kubernetes(mut self, kubernetes: KubernetesTokens) -> Self {
+        self.kubernetes = Some(kubernetes);
         self
     }
 
@@ -231,6 +242,42 @@ impl Broker {
         operation: &OperationName,
         act: Option<Actor>,
     ) -> Result<MintedSet> {
+        self.mint_set_inner(store, task, owner, grants, operation, act, None)
+            .await
+    }
+
+    /// Mints Kubernetes credentials bound to the pre-created task grants Secret.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mint_set_for_secret(
+        &self,
+        store: &Store,
+        task: &TaskContext,
+        owner: Option<&str>,
+        grants: &[GrantSpec],
+        operation: &OperationName,
+        act: Option<Actor>,
+        binding: &SecretBinding,
+    ) -> Result<MintedSet> {
+        self.mint_set_inner(store, task, owner, grants, operation, act, Some(binding))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mint_set_inner(
+        &self,
+        store: &Store,
+        task: &TaskContext,
+        owner: Option<&str>,
+        grants: &[GrantSpec],
+        operation: &OperationName,
+        act: Option<Actor>,
+        binding: Option<&SecretBinding>,
+    ) -> Result<MintedSet> {
+        if grants.iter().any(|grant| grant.kubernetes.is_some()) && binding.is_none() {
+            return Err(BrokerError::Grant(
+                "Kubernetes grant requires the task grants Secret binding".into(),
+            ));
+        }
         let mut conn = store.engine_conn().await?;
         check_grants(&mut conn, &task.org, grants).await?;
         let mut recorder = Recorder::new(task);
@@ -243,6 +290,7 @@ impl Broker {
                 operation,
                 act,
                 &mut recorder,
+                binding,
             )
             .await
         {
@@ -313,6 +361,7 @@ impl Broker {
         operation: &OperationName,
         act: Option<Actor>,
         recorder: &mut Recorder,
+        binding: Option<&SecretBinding>,
     ) -> Result<Vec<IssuedGrant>> {
         let mut issued = Vec::with_capacity(grants.len() + 1);
         for spec in grants {
@@ -323,8 +372,9 @@ impl Broker {
                 &spec.mcp,
                 &spec.s3,
                 &spec.tunnel,
+                &spec.kubernetes,
             ) {
-                (Some(model), None, None, None, None, None) => {
+                (Some(model), None, None, None, None, None, None) => {
                     let (key_id, token) = self
                         .models
                         .create(ModelKeyRequest::new(
@@ -343,7 +393,7 @@ impl Broker {
                         token,
                     });
                 }
-                (None, Some(git_grant), None, None, None, None) => {
+                (None, Some(git_grant), None, None, None, None, None) => {
                     let token = self
                         .secrets
                         .read(&gitlab_secret_path(&task.org), GITLAB_TOKEN_KEY)
@@ -357,7 +407,7 @@ impl Broker {
                         token,
                     });
                 }
-                (None, None, Some(http), None, None, None) => {
+                (None, None, Some(http), None, None, None, None) => {
                     let credential = self
                         .grant_credential(task, http.auth.as_ref(), operation, act.clone())
                         .await?;
@@ -378,7 +428,7 @@ impl Broker {
                         credential,
                     });
                 }
-                (None, None, None, Some(mcp), None, None) => {
+                (None, None, None, Some(mcp), None, None, None) => {
                     let credential = self
                         .grant_credential(task, mcp.auth.as_ref(), operation, act.clone())
                         .await?;
@@ -399,12 +449,12 @@ impl Broker {
                         tools: mcp.tools.clone(),
                     });
                 }
-                (None, None, None, None, Some(s3), None) => {
+                (None, None, None, None, Some(s3), None, None) => {
                     let grant = self.s3_grant(conn, task, owner, spec, s3).await?;
                     recorder.record(conn, &spec.name, KIND_S3, None).await?;
                     issued.push(grant);
                 }
-                (None, None, None, None, None, Some(tunnel)) => {
+                (None, None, None, None, None, Some(tunnel), None) => {
                     let (aud, upstream) = Self::tunnel_info(tunnel);
                     let token = self
                         .mint_task_token(task, aud, operation, act.clone())
@@ -415,6 +465,40 @@ impl Broker {
                         upstream: upstream.clone(),
                         token: SecretString::new(token),
                         ports: tunnel.ports.clone(),
+                    });
+                }
+                (None, None, None, None, None, None, Some(kubernetes)) => {
+                    let issuer = self.kubernetes.as_ref().ok_or_else(|| {
+                        BrokerError::Grant(
+                            "Kubernetes grant requires server Kubernetes configuration".into(),
+                        )
+                    })?;
+                    let binding = binding.ok_or_else(|| {
+                        BrokerError::Grant(
+                            "Kubernetes grant requires the task grants Secret binding".into(),
+                        )
+                    })?;
+                    let token = issuer
+                        .mint(
+                            task.org.as_str(),
+                            &kubernetes.service_account,
+                            binding,
+                            task.deadline,
+                        )
+                        .await?;
+                    recorder
+                        .record(
+                            conn,
+                            &spec.name,
+                            KIND_KUBERNETES,
+                            Some(format!("{}-tasks/{}", task.org, kubernetes.service_account)),
+                        )
+                        .await?;
+                    issued.push(IssuedGrant::Kubernetes {
+                        name: spec.name.clone(),
+                        upstream: issuer.upstream.clone(),
+                        ca_pem: issuer.ca_pem.clone(),
+                        token,
                     });
                 }
                 _ => {
@@ -952,11 +1036,31 @@ async fn check_grants(conn: &mut PgConnection, org: &OrgName, grants: &[GrantSpe
             spec.mcp.is_some(),
             spec.s3.is_some(),
             spec.tunnel.is_some(),
+            spec.kubernetes.is_some(),
         ];
         if kinds.iter().filter(|set| **set).count() != 1 {
             return Err(BrokerError::AmbiguousGrant {
                 name: spec.name.clone(),
             });
+        }
+        if let Some(kubernetes) = &spec.kubernetes {
+            let row = daimyo_store::orgs::get(conn, org.as_str()).await?;
+            let allowed = row
+                .as_ref()
+                .and_then(|row| row.spec.get("kubernetes"))
+                .and_then(|config| config.get("serviceAccounts"))
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|name| name.as_str() == Some(kubernetes.service_account.as_str()))
+                });
+            if !allowed {
+                return Err(BrokerError::Grant(format!(
+                    "grant {}: ServiceAccount {} is not in org {} kubernetes.serviceAccounts",
+                    spec.name, kubernetes.service_account, org
+                )));
+            }
         }
         for secret in spec.secret_refs() {
             secret

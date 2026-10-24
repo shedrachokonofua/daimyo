@@ -9,6 +9,7 @@
 mod broker;
 mod cleanup;
 mod error;
+mod kubernetes;
 mod model;
 mod secrets;
 mod sweep;
@@ -16,6 +17,7 @@ mod sweep;
 pub use broker::{Broker, BrokerConfig, MintedSet, S3Upstream};
 pub use daimyo_types::grants::SecretString;
 pub use error::{BrokerError, Result};
+pub use kubernetes::KubernetesTokens;
 pub use model::{Embedder, LiteLlm, ModelKeyRequest, ModelKeys};
 pub use secrets::{OpenBaoKv, SecretStore, StaticSecrets};
 pub use sweep::{DEFAULT_SWEEP_INTERVAL, FinishTasks, SweepReport, SweepTick};

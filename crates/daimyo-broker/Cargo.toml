@@ -24,10 +24,11 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 ulid.workspace = true
+kube.workspace = true
+k8s-openapi.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 parking_lot.workspace = true
 wiremock.workspace = true
 daimyo-sandbox.workspace = true
-kube.workspace = true

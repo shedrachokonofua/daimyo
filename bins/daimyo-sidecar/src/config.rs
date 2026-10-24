@@ -104,6 +104,11 @@ impl std::fmt::Debug for Credential {
 pub enum PathRule {
     /// Every path (the model and Daimyo API grants).
     Any,
+    /// Every Kubernetes API path; authorization is enforced by upstream RBAC.
+    Kubernetes {
+        /// PEM trust bundle for the API server, independent of other upstreams.
+        ca_pem: String,
+    },
     /// Only `/<repo>.git/{info/refs,git-upload-pack,git-receive-pack}` for
     /// a repository matching the grant's exact name or `<group>/*` pattern.
     Git {
@@ -136,6 +141,7 @@ impl PartialEq for PathRule {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Any, Self::Any) => true,
+            (Self::Kubernetes { ca_pem }, Self::Kubernetes { ca_pem: other }) => ca_pem == other,
             (
                 Self::Git { pattern, access },
                 Self::Git {
@@ -168,7 +174,7 @@ impl PathRule {
             None => (path_and_query, None),
         };
         let target = match self {
-            PathRule::Any => path.to_owned(),
+            PathRule::Any | PathRule::Kubernetes { .. } => path.to_owned(),
             PathRule::Git { pattern, access } => {
                 let (repo, service) = split_git_path(path)?;
                 if !pattern.matches_repo(repo) {
@@ -341,8 +347,8 @@ pub struct SidecarConfig {
     ///
     /// `http` and `mcp` grants are told apart by their `/<grant-name>/`
     /// prefix and `git` grants by their repository path, so all of them are
-    /// served. A `model` or Daimyo API grant forwards every path, so a later
-    /// one of the same kind replaces the earlier.
+    /// served. A model, Daimyo API, or Kubernetes grant forwards every path,
+    /// so a later one of the same kind replaces the earlier.
     pub routes: Vec<ProxyRoute>,
     /// Extra PEM CA bundle trusted for https upstreams beside the system roots
     /// ([`CA_BUNDLE_ENV`]).
@@ -415,6 +421,21 @@ impl SidecarConfig {
                     upstream,
                     Credential::bearer(token.clone()),
                     PathRule::Any,
+                    None,
+                )?,
+                IssuedGrant::Kubernetes {
+                    name,
+                    upstream,
+                    ca_pem,
+                    token,
+                } => route(
+                    ports::KUBERNETES,
+                    name,
+                    upstream,
+                    Credential::bearer(token.clone()),
+                    PathRule::Kubernetes {
+                        ca_pem: ca_pem.clone(),
+                    },
                     None,
                 )?,
                 IssuedGrant::Git {
@@ -505,9 +526,8 @@ impl SidecarConfig {
                         .map(|tools| tools.iter().map(|tool| tool.name().to_owned()).collect()),
                 )?,
             };
-            if route.rule == PathRule::Any {
-                routes
-                    .retain(|earlier| earlier.bind != route.bind || earlier.rule != PathRule::Any);
+            if matches!(route.rule, PathRule::Any | PathRule::Kubernetes { .. }) {
+                routes.retain(|earlier| earlier.bind != route.bind);
             }
             routes.push(route);
         }

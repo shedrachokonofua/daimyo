@@ -49,6 +49,9 @@ pub enum Error {
         /// Why it was rejected.
         reason: String,
     },
+    /// A Kubernetes grant's PEM trust bundle could not be loaded.
+    #[error("loading Kubernetes CA bundle: {0}")]
+    KubernetesCa(String),
     /// The TLS client configuration could not be built.
     #[error("building the TLS client: {0}")]
     Tls(rustls::Error),

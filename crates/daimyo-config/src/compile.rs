@@ -101,6 +101,8 @@ pub mod reason {
     pub const TUNNEL_INVALID: &str = "TunnelInvalid";
     /// A git repository pattern is malformed or outside the org allowlist.
     pub const GIT_GRANT_INVALID: &str = "GitGrantInvalid";
+    /// A Kubernetes ServiceAccount is malformed or outside the org allowlist.
+    pub const KUBERNETES_GRANT_INVALID: &str = "KubernetesGrantInvalid";
     /// Validation passed.
     pub const VALID: &str = "Valid";
 }
@@ -164,6 +166,8 @@ pub enum ConditionReason {
     TunnelInvalid,
     /// A git repository pattern is malformed or outside the org allowlist.
     GitGrantInvalid,
+    /// A Kubernetes ServiceAccount is malformed or outside the org allowlist.
+    KubernetesGrantInvalid,
 }
 
 impl ConditionReason {
@@ -197,6 +201,7 @@ impl ConditionReason {
             Self::ReservedAgentName => reason::RESERVED_AGENT_NAME,
             Self::TunnelInvalid => reason::TUNNEL_INVALID,
             Self::GitGrantInvalid => reason::GIT_GRANT_INVALID,
+            Self::KubernetesGrantInvalid => reason::KUBERNETES_GRANT_INVALID,
         }
     }
 }
@@ -582,6 +587,19 @@ pub async fn compile_revision(
     if let Err(message) = validate_git_grants(&agent.grants, &[]) {
         conditions.push(not_ready(ConditionReason::GitGrantInvalid, message));
     }
+    for grant in &agent.grants {
+        if let Some(kubernetes) = &grant.kubernetes
+            && !valid_service_account(&kubernetes.service_account)
+        {
+            conditions.push(not_ready(
+                ConditionReason::KubernetesGrantInvalid,
+                format!(
+                    "kubernetes grant {:?} serviceAccount must be a DNS subdomain",
+                    grant.name
+                ),
+            ));
+        }
+    }
 
     let mut operations = Vec::with_capacity(served.len());
     for operation in &served {
@@ -831,6 +849,49 @@ pub fn validate_git_grants(grants: &[GrantSpec], allowed: &[String]) -> Result<(
     Ok(())
 }
 
+/// Checks Kubernetes ServiceAccount syntax and the org's explicit allowlist.
+/// An absent org configuration is represented by an empty allowlist and denies all grants.
+pub fn validate_kubernetes_grants(grants: &[GrantSpec], allowed: &[String]) -> Result<(), String> {
+    for grant in grants {
+        let Some(kubernetes) = &grant.kubernetes else {
+            continue;
+        };
+        let name = &kubernetes.service_account;
+        if !valid_service_account(name) {
+            return Err(format!(
+                "kubernetes grant {:?} serviceAccount {name:?} must be a DNS subdomain",
+                grant.name,
+            ));
+        }
+        if !allowed.contains(name) {
+            return Err(format!(
+                "kubernetes grant {:?} serviceAccount {name:?} is outside org kubernetes.serviceAccounts",
+                grant.name,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_service_account(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && label
+                    .as_bytes()
+                    .last()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+}
+
 /// One `SecretOutsideOrg` condition per grant secret that is not a
 /// normalized path under `org_prefix`, the org's `spec.secrets.openbaoPath`
 /// (§7.5, §9.1). The broker refuses the same paths at mint.
@@ -854,7 +915,7 @@ pub fn validate_grant_secrets(agent: &AgentSpec, org_prefix: &str) -> Vec<Condit
 /// Validates tunnel grant declarations on `agent`.
 ///
 /// Rejects URLs with invalid schemes (must be `wss`, or `ws` for loopback/in-cluster hosts),
-/// empty `ports` allowlists, port 0, and reserved platform ports (15000–15008, 8080).
+/// empty `ports` allowlists, port 0, and reserved platform ports (15000-15009, 8080).
 pub fn validate_tunnel_grants(agent: &AgentSpec) -> Vec<Condition> {
     let mut conditions = Vec::new();
     for grant in &agent.grants {
@@ -1023,6 +1084,55 @@ mod tests {
     }
 
     #[test]
+    fn kubernetes_grants_require_an_explicit_allowlist() {
+        let grant: GrantSpec = serde_json::from_value(json!({
+            "name": "cluster", "kubernetes": {"serviceAccount": "dev"}
+        }))
+        .unwrap();
+        assert!(validate_kubernetes_grants(&[], &[]).is_ok());
+        assert!(validate_kubernetes_grants(std::slice::from_ref(&grant), &[]).is_err());
+        assert!(
+            validate_kubernetes_grants(std::slice::from_ref(&grant), &["other".into()]).is_err()
+        );
+        assert!(validate_kubernetes_grants(&[grant], &["dev".into()]).is_ok());
+    }
+
+    #[test]
+    fn kubernetes_service_account_must_be_a_dns_subdomain() {
+        for name in ["dev", "dev.reader", "a-1", "1"] {
+            let grant = serde_json::from_value(json!({
+                "name": "cluster", "kubernetes": {"serviceAccount": name}
+            }))
+            .unwrap();
+            assert!(
+                validate_kubernetes_grants(&[grant], &[name.into()]).is_ok(),
+                "{name}"
+            );
+        }
+        for name in [
+            "",
+            "Dev",
+            "a_b",
+            ".dev",
+            "dev.",
+            "dev..reader",
+            "-dev",
+            "dev-",
+            "dev/reader",
+            &"a".repeat(254),
+        ] {
+            let grant = serde_json::from_value(json!({
+                "name": "cluster", "kubernetes": {"serviceAccount": name}
+            }))
+            .unwrap();
+            assert!(
+                validate_kubernetes_grants(&[grant], &[name.into()]).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn malformed_git_allowlist_only_blocks_git_grants() {
         let allowed = vec!["so/*/project".to_owned()];
         assert!(validate_git_grants(&[], &allowed).is_ok());
@@ -1120,6 +1230,7 @@ mod tests {
             mcp: None,
             s3: None,
             tunnel: None,
+            kubernetes: None,
         }];
         spec
     }
@@ -1752,6 +1863,7 @@ mod tests {
                 },
                 ports: Some(vec![5173, 3000]),
             }),
+            kubernetes: None,
         }];
         assert!(compile(&spec).await.is_ok());
 

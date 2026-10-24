@@ -110,6 +110,15 @@ pub struct JournalSink {
     pub resume_guard: Vec<crate::contract::InterruptedToolCall>,
 }
 
+/// Existing grant Secret used as a Kubernetes TokenRequest lifetime bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretBinding {
+    /// Kubernetes Secret name in the task namespace.
+    pub name: String,
+    /// UID of that exact Secret, preventing a same-name replacement from reusing tokens.
+    pub uid: String,
+}
+
 /// A credential the sidecar proxies on behalf of the agent (§9.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -196,6 +205,17 @@ pub enum IssuedGrant {
         /// Secret access key of the server-held credential.
         secret_access_key: SecretString,
     },
+    /// A Secret-bound Kubernetes API credential, proxied on port 15009.
+    Kubernetes {
+        /// Grant name from the agent spec.
+        name: String,
+        /// Cluster API server URL.
+        upstream: url::Url,
+        /// PEM certificate authority used to verify the API server.
+        ca_pem: String,
+        /// Secret-bound ServiceAccount token; never enters the agent container.
+        token: SecretString,
+    },
     /// A tunnel grant: the sidecar's outbound client holds the token (§9.5).
     Tunnel {
         /// Grant name from the agent spec.
@@ -264,6 +284,21 @@ impl<'de> Deserialize<'de> for SecretString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kubernetes_grant_round_trips_and_masks_token() {
+        let grant = IssuedGrant::Kubernetes {
+            name: "cluster".into(),
+            upstream: url::Url::parse("https://kubernetes.default.svc").unwrap(),
+            ca_pem: "cluster-ca".into(),
+            token: SecretString::new("bound-pod-token"),
+        };
+        let json = serde_json::to_string(&grant).unwrap();
+        assert!(json.contains("bound-pod-token"));
+        assert!(json.contains("cluster-ca"));
+        assert_eq!(serde_json::from_str::<IssuedGrant>(&json).unwrap(), grant);
+        assert!(!format!("{grant:?}").contains("bound-pod-token"));
+    }
 
     #[test]
     fn secret_string_never_prints_its_value() {

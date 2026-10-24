@@ -192,6 +192,16 @@ spec:
                       - baseUrl
                       - pathPrefixes
                       type: object
+                    kubernetes:
+                      description: A Secret-bound Kubernetes ServiceAccount credential.
+                      nullable: true
+                      properties:
+                        serviceAccount:
+                          description: ServiceAccount name in the org's `<org>-tasks` namespace.
+                          type: string
+                      required:
+                      - serviceAccount
+                      type: object
                     mcp:
                       description: An MCP server credential with an optional tool allowlist.
                       nullable: true

@@ -131,6 +131,7 @@ fn git_grant(access: GitAccess) -> GrantSpec {
         mcp: None,
         s3: None,
         tunnel: None,
+        kubernetes: None,
     }
 }
 
@@ -158,6 +159,7 @@ fn http_secret_grant() -> GrantSpec {
         mcp: None,
         s3: None,
         tunnel: None,
+        kubernetes: None,
     }
 }
 
@@ -178,6 +180,7 @@ fn http_task_token_grant() -> GrantSpec {
         mcp: None,
         s3: None,
         tunnel: None,
+        kubernetes: None,
     }
 }
 
@@ -196,6 +199,7 @@ fn http_unauthenticated_grant() -> GrantSpec {
         mcp: None,
         s3: None,
         tunnel: None,
+        kubernetes: None,
     }
 }
 
@@ -222,6 +226,7 @@ fn mcp_secret_grant() -> GrantSpec {
         }),
         s3: None,
         tunnel: None,
+        kubernetes: None,
     }
 }
 
@@ -241,6 +246,7 @@ fn mcp_task_token_grant() -> GrantSpec {
         }),
         s3: None,
         tunnel: None,
+        kubernetes: None,
     }
 }
 
@@ -258,6 +264,7 @@ fn mcp_unauthenticated_grant() -> GrantSpec {
         }),
         s3: None,
         tunnel: None,
+        kubernetes: None,
     }
 }
 
@@ -276,6 +283,7 @@ fn tunnel_grant() -> GrantSpec {
             },
             ports: Some(vec![5173]),
         }),
+        kubernetes: None,
     }
 }
 

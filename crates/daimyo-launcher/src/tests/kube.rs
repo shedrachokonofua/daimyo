@@ -23,6 +23,10 @@ use super::{TASK, config, spec};
 enum Step {
     /// Echo the request body back, as a create does.
     EchoCreated,
+    /// Reserve an empty grants Secret and return its apiserver-assigned UID.
+    ReserveGrants,
+    /// Check that minted grants update the reserved Secret in place.
+    WriteReservedGrants,
     /// Assert a pod is force-deleted before a capacity retry or re-mint.
     DeletePodImmediately,
     /// Respond with these bytes.
@@ -66,6 +70,43 @@ fn recording(steps: Vec<Step>) -> (Client, mpsc::UnboundedReceiver<String>) {
                     let kind = kind_of(&request);
                     let body = request.into_body().collect_bytes().await.unwrap();
                     (StatusCode::CREATED, with_type_meta(kind, &body))
+                }
+                Some(Step::ReserveGrants) => {
+                    assert_eq!(request.method(), http::Method::POST);
+                    assert_eq!(
+                        request.uri().path(),
+                        "/api/v1/namespaces/seven30-tasks/secrets"
+                    );
+                    let body = request.into_body().collect_bytes().await.unwrap();
+                    let secret: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(
+                        secret["metadata"]["name"],
+                        format!("task-{}-grants", TASK.to_lowercase())
+                    );
+                    assert!(secret.get("data").is_none_or(|data| data.is_null()
+                        || data.as_object().is_some_and(|data| data.is_empty())));
+                    assert!(secret.get("stringData").is_none());
+                    (StatusCode::CREATED, reserved_secret().into_bytes())
+                }
+                Some(Step::WriteReservedGrants) => {
+                    assert_eq!(request.method(), http::Method::PATCH);
+                    assert_eq!(
+                        request.uri().path(),
+                        format!(
+                            "/api/v1/namespaces/seven30-tasks/secrets/task-{}-grants",
+                            TASK.to_lowercase()
+                        )
+                    );
+                    let body = request.into_body().collect_bytes().await.unwrap();
+                    let patch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(
+                        patch,
+                        json!({"data": manifest::grants_data(&spec().grants)})
+                    );
+                    let mut secret: serde_json::Value =
+                        serde_json::from_str(&reserved_secret()).unwrap();
+                    secret["data"] = patch["data"].clone();
+                    (StatusCode::OK, serde_json::to_vec(&secret).unwrap())
                 }
                 Some(Step::DeletePodImmediately) => {
                     assert_eq!(request.method(), http::Method::DELETE);
@@ -181,6 +222,146 @@ async fn paths(rx: &mut mpsc::UnboundedReceiver<String>, n: usize) -> Vec<String
         out.push(path);
     }
     out
+}
+
+fn reserved_secret() -> String {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": format!("task-{}-grants", TASK.to_lowercase()),
+            "namespace": "seven30-tasks",
+            "uid": "reserved-grants-uid",
+        },
+        "type": "Opaque",
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn prepare_grants_reserves_only_an_empty_secret_and_returns_its_uid() {
+    let (client, mut seen) = recording(vec![Step::ReserveGrants]);
+    let backend = KataPodBackend::new(client, config());
+    let binding = backend.prepare_grants(&spec().task).await.unwrap();
+    assert_eq!(binding.name, format!("task-{}-grants", TASK.to_lowercase()));
+    assert_eq!(binding.uid, "reserved-grants-uid");
+    let requests = paths(&mut seen, 1).await;
+    assert!(requests[0].starts_with("POST /api/v1/namespaces/seven30-tasks/secrets?"));
+    assert!(
+        seen.try_recv().is_err(),
+        "reservation must not create a ConfigMap or Pod"
+    );
+}
+
+#[tokio::test]
+async fn start_populates_the_reserved_secret_before_creating_config_or_pod() {
+    let (client, mut seen) = recording(vec![
+        Step::ReserveGrants,
+        conflict(),
+        Step::Body(StatusCode::OK, reserved_secret()),
+        Step::WriteReservedGrants,
+        Step::EchoCreated,
+        Step::EchoCreated,
+        Step::Body(
+            StatusCode::OK,
+            serde_json::to_string(&pending_pod()).unwrap(),
+        ),
+    ]);
+    let backend = KataPodBackend::new(client, config());
+    backend.prepare_grants(&spec().task).await.unwrap();
+    let error = backend.start(&spec()).await.unwrap_err();
+    assert!(matches!(error, LaunchError::Capacity(_)), "{error}");
+    let requests = paths(&mut seen, 7).await;
+    assert!(requests[1].starts_with("POST ") && requests[1].contains("/secrets?"));
+    assert!(requests[2].starts_with("GET ") && requests[2].contains("/secrets/task-"));
+    assert!(requests[3].starts_with("PATCH ") && requests[3].contains("/secrets/task-"));
+    assert!(requests[4].starts_with("POST ") && requests[4].contains("/configmaps?"));
+    assert!(requests[5].starts_with("POST ") && requests[5].contains("/pods?"));
+    assert!(requests[6].starts_with("GET ") && requests[6].contains("/pods/task-"));
+}
+
+#[tokio::test]
+async fn grant_binding_reads_the_existing_secret_without_mutation() {
+    let (client, mut seen) = recording(vec![Step::Body(StatusCode::OK, reserved_secret())]);
+    let backend = KataPodBackend::new(client, config());
+    let binding = backend.grant_binding(&handle()).await.unwrap();
+    assert_eq!(binding.name, format!("task-{}-grants", TASK.to_lowercase()));
+    assert_eq!(binding.uid, "reserved-grants-uid");
+    let requests = paths(&mut seen, 1).await;
+    assert!(requests[0].starts_with("GET ") && requests[0].contains("/secrets/task-"));
+    assert!(
+        seen.try_recv().is_err(),
+        "reading the binding must not modify the Secret"
+    );
+}
+
+#[tokio::test]
+async fn kubernetes_readiness_failure_preserves_the_secret_for_the_same_minted_retry() {
+    let mut spec = spec();
+    spec.grants
+        .grants
+        .push(daimyo_types::grants::IssuedGrant::Kubernetes {
+            name: "cluster".to_owned(),
+            upstream: url::Url::parse("https://kubernetes.example").unwrap(),
+            ca_pem: "cluster-ca".to_owned(),
+            token: daimyo_types::grants::SecretString::new("bound-kubernetes-token"),
+        });
+    let mut populated: serde_json::Value = serde_json::from_str(&reserved_secret()).unwrap();
+    populated["data"] = serde_json::to_value(manifest::grants_data(&spec.grants)).unwrap();
+    let mut steps = vec![Step::ReserveGrants];
+    // Both attempts find the same UID and already-minted credential data.
+    for _ in 0..2 {
+        steps.extend([
+            conflict(),
+            Step::Body(StatusCode::OK, populated.to_string()),
+            Step::EchoCreated,
+            Step::EchoCreated,
+            Step::Body(
+                StatusCode::OK,
+                serde_json::to_string(&pending_pod()).unwrap(),
+            ),
+            Step::DeletePodImmediately,
+            Step::Body(StatusCode::OK, status("Success", 200)),
+        ]);
+    }
+    let (client, mut seen) = recording(steps);
+    let backend = KataPodBackend::new(client, config());
+    let binding = backend.prepare_grants(&spec.task).await.unwrap();
+    assert_eq!(binding.uid, "reserved-grants-uid");
+    for _ in 0..2 {
+        let error = backend.start(&spec).await.unwrap_err();
+        assert!(matches!(error, LaunchError::Capacity(_)), "{error}");
+    }
+    let requests = paths(&mut seen, 15).await;
+    for start in [1, 8] {
+        assert!(requests[start].starts_with("POST ") && requests[start].contains("/secrets?"));
+        assert!(
+            requests[start + 1].starts_with("GET ")
+                && requests[start + 1].contains("/secrets/task-")
+        );
+        assert!(
+            requests[start + 2].starts_with("POST ")
+                && requests[start + 2].contains("/configmaps?")
+        );
+        assert!(requests[start + 3].starts_with("POST ") && requests[start + 3].contains("/pods?"));
+        assert!(
+            requests[start + 4].starts_with("GET ") && requests[start + 4].contains("/pods/task-")
+        );
+        assert!(
+            requests[start + 5].starts_with("DELETE ")
+                && requests[start + 5].contains("/pods/task-")
+        );
+        assert!(
+            requests[start + 6].starts_with("DELETE ")
+                && requests[start + 6].contains("/configmaps/task-")
+        );
+    }
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.starts_with("DELETE ") || !request.contains("/secrets/"))
+    );
+    assert!(seen.try_recv().is_err());
 }
 
 #[tokio::test]

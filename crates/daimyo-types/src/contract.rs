@@ -320,6 +320,8 @@ pub mod env {
     pub const WORKSPACE: &str = "DAIMYO_WORKSPACE";
     /// Path of the resolved config bundle, `/run/config/bundle.json`.
     pub const CONFIG: &str = "DAIMYO_CONFIG";
+    /// Credential-free Kubernetes client configuration, only with a Kubernetes grant.
+    pub const KUBECONFIG: &str = "KUBECONFIG";
     /// `1` when the pod journals its progress (§8.7); absent otherwise.
     pub const JOURNAL: &str = "DAIMYO_JOURNAL";
     /// W3C trace context of the task's root span, on the agent and the sidecar.
@@ -419,6 +421,8 @@ pub mod ports {
     pub const MCP: u16 = 15006;
     /// Sidecar s3 grant proxy port (section 9.1).
     pub const S3: u16 = 15007;
+    /// Sidecar Kubernetes API proxy port (§9.1).
+    pub const KUBERNETES: u16 = 15009;
     /// Sidecar tool-decision port (§9.4): the endpoint the harness runner's
     /// permission hooks ask about built-in tool calls.
     pub const DECISION: u16 = 15008;
@@ -427,10 +431,10 @@ pub mod ports {
     /// Agent A2A and readiness port.
     pub const AGENT: u16 = 8080;
     /// Every loopback port the platform owns in a task pod: the sidecar's
-    /// 15000-15008 (15005 is held unassigned) and the agent's 8080. A tunnel
+    /// 15000-15009 (15005 is held unassigned) and the agent's 8080. A tunnel
     /// grant never relays to them (§9.5).
-    pub const RESERVED: [u16; 10] = [
-        READINESS, MODEL, GIT, API, HTTP, 15005, MCP, S3, DECISION, AGENT,
+    pub const RESERVED: [u16; 11] = [
+        READINESS, MODEL, GIT, API, HTTP, 15005, MCP, S3, DECISION, KUBERNETES, AGENT,
     ];
 
     /// Whether `port` is one of [`RESERVED`].
@@ -452,6 +456,12 @@ mod tests {
     use crate::ids::RevisionId;
     use crate::task::TriggerKind;
     use serde_json::json;
+    #[test]
+    fn kubernetes_proxy_has_a_distinct_reserved_port() {
+        assert_eq!(ports::KUBERNETES, 15009);
+        assert_ne!(ports::KUBERNETES, ports::DECISION);
+        assert!(ports::is_reserved(ports::KUBERNETES));
+    }
 
     fn context() -> TaskContext {
         TaskContext {

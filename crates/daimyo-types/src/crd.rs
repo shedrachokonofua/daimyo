@@ -285,6 +285,15 @@ pub struct GitConfig {
     pub allowed_repos: Vec<String>,
 }
 
+/// ServiceAccounts the org's agents may use in `<org>-tasks` (§9.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KubernetesConfig {
+    /// Explicit allowlist; empty permits no Kubernetes grants.
+    #[serde(default)]
+    pub service_accounts: Vec<String>,
+}
+
 /// How an inbound webhook is verified (§12.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -341,6 +350,9 @@ pub struct OrgSpec {
     /// Optional; the server's configured GitLab base URL is the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitConfig>,
+    /// Allowed Kubernetes identities; absent permits no Kubernetes grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<KubernetesConfig>,
     /// Declared webhooks.
     #[serde(default)]
     pub webhooks: Vec<Webhook>,
@@ -769,6 +781,14 @@ pub struct TunnelGrant {
     pub ports: Option<Vec<u16>>,
 }
 
+/// A Secret-bound token for an operator-provisioned ServiceAccount (§9.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KubernetesGrant {
+    /// ServiceAccount name in the org's `<org>-tasks` namespace.
+    pub service_account: String,
+}
+
 /// A grant an agent declares; exactly one of the variants is set (§6.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GrantSpec {
@@ -793,6 +813,9 @@ pub struct GrantSpec {
     /// A workload tunnel connection dialed out by the sidecar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<TunnelGrant>,
+    /// A Secret-bound Kubernetes ServiceAccount credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<KubernetesGrant>,
 }
 
 impl GrantSpec {
@@ -1949,6 +1972,7 @@ mod tests {
                 },
                 ports: Some(vec![5173, 3000]),
             }),
+            kubernetes: None,
         };
         let documented = json!({
             "name": "browser-tunnel",
@@ -1990,6 +2014,7 @@ mod tests {
             mcp: None,
             s3: None,
             tunnel: None,
+            kubernetes: None,
         };
         let documented = json!({
             "name": "gitlab-issues",
@@ -2023,6 +2048,7 @@ mod tests {
             mcp: None,
             s3: None,
             tunnel: None,
+            kubernetes: None,
         };
         let documented = json!({
             "name": "deskplane",
@@ -2050,6 +2076,7 @@ mod tests {
             mcp: None,
             s3: None,
             tunnel: None,
+            kubernetes: None,
         };
         let documented = json!({
             "name": "pagerduty",

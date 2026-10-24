@@ -784,3 +784,187 @@ async fn http_task_token_grant_injects_bearer_and_strips_the_client() {
     shutdown.cancel();
     handle.join().unwrap();
 }
+
+fn kubernetes_grants(upstream: &str, ca_pem: String) -> GrantsFile {
+    GrantsFile::new(
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        vec![IssuedGrant::Kubernetes {
+            name: "cluster".into(),
+            upstream: upstream.parse().unwrap(),
+            ca_pem,
+            token: SecretString::new(GRANT_TOKEN),
+        }],
+    )
+}
+
+#[tokio::test]
+async fn kubernetes_uses_grant_ca_and_replaces_client_credentials() {
+    let pki = test_pki();
+    let (port, seen) = spawn_tls_upstream(&pki);
+    let (shutdown, handle, _server) = start(kubernetes_grants(
+        &format!("https://127.0.0.1:{port}"),
+        pki.ca_pem,
+    ))
+    .await;
+    let request = Request::builder()
+        .uri(format!(
+            "http://127.0.0.1:{}/api/v1/pods?watch=true",
+            ports::KUBERNETES
+        ))
+        .header(http::header::AUTHORIZATION, CLIENT_TOKEN)
+        .header("x-api-key", CLIENT_TOKEN)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "tls-ok"
+    );
+    let heads = seen.lock().unwrap().clone();
+    assert_eq!(heads.len(), 1);
+    let head = heads[0].to_ascii_lowercase();
+    assert!(head.starts_with("get /api/v1/pods?watch=true http/1.1\r\n"));
+    assert!(head.contains(&format!("authorization: bearer {GRANT_TOKEN}\r\n")));
+    assert!(!head.contains(CLIENT_TOKEN));
+    assert!(!head.contains("x-api-key"));
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn kubernetes_refuses_each_upgrade_form_without_contacting_upstream() {
+    let upstream = Arc::new(Upstream::plain(b"must not be reached"));
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let (shutdown, handle, _server) = start(kubernetes_grants(&base, test_pki().ca_pem)).await;
+    for headers in [
+        vec![("upgrade", "SPDY/3.1")],
+        vec![("connection", "Upgrade")],
+        vec![("connection", "keep-alive, uPgRaDe")],
+        vec![("connection", "keep-alive"), ("connection", "upgrade")],
+    ] {
+        let mut request = Request::builder().uri(format!(
+            "http://127.0.0.1:{}/api/v1/pods/p/exec",
+            ports::KUBERNETES
+        ));
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let response = client()
+            .request(request.body(Full::new(Bytes::new())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        let _ = response.into_body().collect().await.unwrap();
+    }
+    assert!(upstream.path.lock().unwrap().is_none());
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn kubernetes_watch_delivers_first_chunk_before_upstream_finishes() {
+    use futures_util::StreamExt;
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gate = Arc::clone(&release);
+    let upstream = tokio::spawn(async move {
+        let builder = Builder::new(TokioExecutor::new());
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let gate = Arc::clone(&gate);
+            let connection = builder
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(move |_| {
+                        let gate = Arc::clone(&gate);
+                        async move {
+                            let first = futures_util::stream::once(async {
+                                Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                    b"{\"type\":\"ADDED\"}\n",
+                                )))
+                            });
+                            let last = futures_util::stream::once(async move {
+                                gate.notified().await;
+                                Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                    b"{\"type\":\"MODIFIED\"}\n",
+                                )))
+                            });
+                            Ok::<_, Infallible>(Response::new(StreamBody::new(
+                                first.chain(last).boxed(),
+                            )))
+                        }
+                    }),
+                )
+                .into_owned();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+        }
+    });
+    let (shutdown, handle, _server) = start(kubernetes_grants(
+        &format!("http://127.0.0.1:{port}"),
+        test_pki().ca_pem,
+    ))
+    .await;
+    let first = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut response = client()
+            .get(
+                format!(
+                    "http://127.0.0.1:{}/api/v1/pods?watch=true",
+                    ports::KUBERNETES
+                )
+                .parse::<http::Uri>()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let first = response
+            .body_mut()
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        (response, first)
+    })
+    .await;
+    release.notify_one();
+    let (response, first) = first.expect("watch buffered the first event until completion");
+    assert_eq!(first, "{\"type\":\"ADDED\"}\n");
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "{\"type\":\"MODIFIED\"}\n"
+    );
+    shutdown.cancel();
+    handle.join().unwrap();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn kubernetes_rejects_an_api_server_not_signed_by_grant_ca() {
+    let pki = test_pki();
+    let (port, seen) = spawn_tls_upstream(&pki);
+    let (shutdown, handle, _server) = start(kubernetes_grants(
+        &format!("https://127.0.0.1:{port}"),
+        test_pki().ca_pem,
+    ))
+    .await;
+    let response = client()
+        .get(
+            format!("http://127.0.0.1:{}/api/v1/pods", ports::KUBERNETES)
+                .parse::<http::Uri>()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let _ = response.into_body().collect().await.unwrap();
+    assert!(seen.lock().unwrap().is_empty());
+    shutdown.cancel();
+    handle.join().unwrap();
+}

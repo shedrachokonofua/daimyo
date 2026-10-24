@@ -104,6 +104,130 @@ fn the_task_pod_matches_the_spec() {
     insta::assert_yaml_snapshot!("task-pod", pod);
 }
 
+#[test]
+fn kubernetes_grant_mounts_a_credential_free_kubeconfig() {
+    let mut spec = spec();
+    spec.grants.grants.push(IssuedGrant::Kubernetes {
+        name: "cluster".to_owned(),
+        upstream: Url::parse("https://private-kubernetes.example").unwrap(),
+        ca_pem: "private-cluster-ca".to_owned(),
+        token: SecretString::new("private-kubernetes-token"),
+    });
+    spec.env
+        .insert("KUBECONFIG".to_owned(), "/wrong/path".to_owned());
+    let objects = manifest::task_objects(&spec, &config());
+    let rendered = serde_json::to_value(&objects.pod).unwrap();
+    assert_eq!(
+        rendered["metadata"]["labels"]["daimyo.shdr.ch/kubernetes"],
+        "true"
+    );
+    let agent = &rendered["spec"]["containers"][0];
+    let kube_env: Vec<_> = agent["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|var| var["name"] == "KUBECONFIG")
+        .collect();
+    assert_eq!(kube_env.len(), 1);
+    assert_eq!(kube_env[0]["value"], "/run/daimyo/kubeconfig");
+    let mount = agent["volumeMounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mount| mount["mountPath"] == "/run/daimyo/kubeconfig")
+        .unwrap();
+    assert_eq!(
+        mount,
+        &json!({
+            "name": "config",
+            "mountPath": "/run/daimyo/kubeconfig",
+            "subPath": "kubeconfig",
+            "readOnly": true,
+        })
+    );
+    let volumes = rendered["spec"]["volumes"].as_array().unwrap();
+    assert_eq!(volumes.len(), 3, "reuse the existing config volume");
+    let config = volumes
+        .iter()
+        .find(|volume| volume["name"] == "config")
+        .unwrap();
+    assert!(
+        config["configMap"]["items"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"key": "kubeconfig", "path": "kubeconfig"}))
+    );
+    let data = objects.config_map.data.unwrap();
+    let kubeconfig: Value = serde_json::from_str(&data["kubeconfig"]).unwrap();
+    insta::assert_yaml_snapshot!(kubeconfig, @r#"
+    apiVersion: v1
+    kind: Config
+    clusters:
+      - name: daimyo
+        cluster:
+          server: "http://127.0.0.1:15009"
+    contexts:
+      - name: daimyo
+        context:
+          cluster: daimyo
+    current-context: daimyo
+    users: []
+    "#);
+    for secret in [
+        "private-kubernetes-token",
+        "private-cluster-ca",
+        "private-kubernetes.example",
+    ] {
+        assert!(!rendered.to_string().contains(secret));
+        assert!(!serde_json::to_string(&data).unwrap().contains(secret));
+    }
+    assert!(
+        agent["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|mount| mount["name"] != "grants")
+    );
+    assert_eq!(rendered["spec"]["automountServiceAccountToken"], false);
+}
+
+#[test]
+fn without_kubernetes_grant_no_kubernetes_access_is_configured() {
+    let objects = manifest::task_objects(&spec(), &config());
+    let rendered = serde_json::to_value(&objects.pod).unwrap();
+    assert!(
+        rendered["metadata"]["labels"]
+            .get("daimyo.shdr.ch/kubernetes")
+            .is_none()
+    );
+    let agent = &rendered["spec"]["containers"][0];
+    assert!(
+        agent["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|var| var["name"] != "KUBECONFIG")
+    );
+    assert!(
+        agent["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|mount| mount["mountPath"] != "/run/daimyo/kubeconfig")
+    );
+    assert!(!objects.config_map.data.unwrap().contains_key("kubeconfig"));
+    let config = rendered["spec"]["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|volume| volume["name"] == "config")
+        .unwrap();
+    assert_eq!(
+        config["configMap"]["items"],
+        json!([{"key": "bundle.json", "path": "bundle.json"}])
+    );
+}
+
 /// Regression (J-D10): the sidecar had no env, so it could neither continue
 /// the task's trace nor export its spans.
 #[test]
@@ -982,5 +1106,25 @@ fn scheduled_pods_keep_the_300_second_readiness_timeout() {
     assert_eq!(
         crate::kata::START_TIMEOUT,
         std::time::Duration::from_secs(300)
+    );
+}
+
+#[tokio::test]
+async fn fake_grants_reservation_does_not_start_an_agent_and_keeps_uid_until_finish() {
+    let backend = FakeBackend::new();
+    let spec = spec();
+    let binding = backend.prepare_grants(&spec.task).await.unwrap();
+    let handle = crate::Handle(json!({"task": spec.task.id.to_string()}));
+    assert!(backend.locate(&handle).await.unwrap().is_none());
+    assert!(backend.grants(spec.task.id.as_str()).is_none());
+    assert_eq!(backend.prepare_grants(&spec.task).await.unwrap(), binding);
+    let (handle, _) = backend.start(&spec).await.unwrap();
+    assert_eq!(backend.grant_binding(&handle).await.unwrap(), binding);
+    assert_eq!(backend.grants(spec.task.id.as_str()).unwrap(), spec.grants);
+    backend.finish(&handle).await.unwrap();
+    assert!(backend.grant_binding(&handle).await.is_err());
+    assert_ne!(
+        backend.prepare_grants(&spec.task).await.unwrap().uid,
+        binding.uid
     );
 }

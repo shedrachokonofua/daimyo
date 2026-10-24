@@ -196,6 +196,66 @@ async fn git_grants_are_bounded_by_the_org_allowlist() {
 }
 
 #[tokio::test]
+async fn kubernetes_grants_require_org_service_account_allowlist() {
+    let store = fresh_store().await;
+    for (index, (kubernetes, name, ready)) in [
+        (Value::Null, "dev", false),
+        (json!({"serviceAccounts": []}), "dev", false),
+        (json!({"serviceAccounts": ["other"]}), "dev", false),
+        (json!({"serviceAccounts": ["dev"]}), "dev", true),
+        (json!({"serviceAccounts": ["Bad_Name"]}), "Bad_Name", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let generation = index as i64 + 1;
+        let mut conn = store.engine_conn().await.unwrap();
+        daimyo_store::orgs::upsert(
+            &mut conn,
+            org().as_str(),
+            &json!({
+                "kubernetes": kubernetes, "secrets": {"openbaoPath": "orgs/seven30"}
+            }),
+            generation,
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+        spec.grants = vec![
+            serde_json::from_value(json!({
+                "name": "cluster", "kubernetes": {"serviceAccount": name}
+            }))
+            .unwrap(),
+        ];
+        let (outcome, conditions) = reconcile_agent(
+            &store,
+            &InMemorySchemas::new(),
+            &org(),
+            &agent_name(),
+            generation,
+            &spec,
+            Some(&bundle(&[(1, json!({}))])),
+            &open_config(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            matches!(outcome, ReconcileOutcome::Compiled { ready: true, .. }),
+            ready,
+            "{conditions:?}"
+        );
+        if !ready {
+            assert!(
+                conditions
+                    .iter()
+                    .any(|c| c.reason == reason::KUBERNETES_GRANT_INVALID)
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn tag_only_image_is_not_ready_with_image_not_digest() {
     let failure = compile_revision(
         &agent("registry.example/echo:latest", 1),
@@ -1346,6 +1406,7 @@ fn http_secret_grant(path: &str) -> daimyo_types::crd::GrantSpec {
         mcp: None,
         s3: None,
         tunnel: None,
+        kubernetes: None,
     }
 }
 

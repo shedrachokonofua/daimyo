@@ -14,8 +14,8 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use sha2::{Digest, Sha256};
 
-use daimyo_types::contract::env;
-use daimyo_types::grants::GrantsFile;
+use daimyo_types::contract::{env, ports};
+use daimyo_types::grants::{GrantsFile, IssuedGrant};
 use daimyo_types::memory::MEMORY_ROOT;
 
 use crate::spec::{JournalRestore, KataConfig, LaunchSpec};
@@ -28,6 +28,8 @@ pub const LABEL_PROJECT: &str = "daimyo.shdr.ch/project";
 pub const LABEL_AGENT: &str = "daimyo.shdr.ch/agent";
 /// Label carrying the task id.
 pub const LABEL_TASK: &str = "daimyo.shdr.ch/task";
+/// Pods allowed to reach the Kubernetes API through their sidecar.
+pub const LABEL_KUBERNETES: &str = "daimyo.shdr.ch/kubernetes";
 
 /// Name of the native sidecar container.
 pub const SIDECAR_CONTAINER: &str = "daimyo-sidecar";
@@ -63,6 +65,9 @@ const CONFIG_VOLUME: &str = "config";
 const CONFIG_MOUNT: &str = "/run/config";
 /// Key of the bundle inside the ConfigMap.
 pub(crate) const CONFIG_KEY: &str = "bundle.json";
+/// Credential-free client configuration, projected from the existing ConfigMap.
+const KUBECONFIG_KEY: &str = "kubeconfig";
+const KUBECONFIG_PATH: &str = "/run/daimyo/kubeconfig";
 
 /// The agent's scratch volume.
 const WORKSPACE_VOLUME: &str = "workspace";
@@ -135,13 +140,24 @@ pub(crate) fn object_name(id: &daimyo_types::ids::TaskId, suffix: &str) -> Strin
     format!("task-{id}{suffix}").to_lowercase()
 }
 
+fn has_kubernetes_grant(spec: &LaunchSpec) -> bool {
+    spec.grants
+        .grants
+        .iter()
+        .any(|grant| matches!(grant, IssuedGrant::Kubernetes { .. }))
+}
+
 fn labels(spec: &LaunchSpec) -> BTreeMap<String, String> {
-    BTreeMap::from([
+    let mut labels = BTreeMap::from([
         (LABEL_ORG.to_owned(), spec.task.org.to_string()),
         (LABEL_PROJECT.to_owned(), spec.task.project.to_string()),
         (LABEL_AGENT.to_owned(), spec.task.agent.to_string()),
         (LABEL_TASK.to_owned(), spec.task.id.to_string()),
-    ])
+    ]);
+    if has_kubernetes_grant(spec) {
+        labels.insert(LABEL_KUBERNETES.to_owned(), "true".to_owned());
+    }
+    labels
 }
 
 fn secret(meta: &ObjectMeta, spec: &LaunchSpec) -> Secret {
@@ -161,12 +177,24 @@ pub(crate) fn grants_data(grants: &GrantsFile) -> BTreeMap<String, ByteString> {
 }
 
 fn config_map(meta: &ObjectMeta, spec: &LaunchSpec) -> ConfigMap {
+    let mut data = BTreeMap::from([(CONFIG_KEY.to_owned(), spec.config_bundle.to_string())]);
+    if has_kubernetes_grant(spec) {
+        // JSON is valid kubeconfig YAML; no upstream CA or credential leaves the Secret.
+        let kubeconfig = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Config",
+            "clusters": [{"name": "daimyo", "cluster": {
+                "server": format!("http://127.0.0.1:{}", ports::KUBERNETES),
+            }}],
+            "contexts": [{"name": "daimyo", "context": {"cluster": "daimyo"}}],
+            "current-context": "daimyo",
+            "users": [],
+        });
+        data.insert(KUBECONFIG_KEY.to_owned(), kubeconfig.to_string());
+    }
     ConfigMap {
         metadata: meta.clone(),
-        data: Some(BTreeMap::from([(
-            CONFIG_KEY.to_owned(),
-            spec.config_bundle.to_string(),
-        )])),
+        data: Some(data),
         ..ConfigMap::default()
     }
 }
@@ -501,9 +529,11 @@ fn fetch_inputs(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
 }
 
 fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Container {
-    let env = spec
+    let kubernetes = has_kubernetes_grant(spec);
+    let mut env: Vec<EnvVar> = spec
         .env
         .iter()
+        .filter(|(name, _)| !kubernetes || name.as_str() != env::KUBECONFIG)
         .map(|(name, value)| EnvVar {
             name: name.clone(),
             value: Some(value.clone()),
@@ -511,6 +541,13 @@ fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Contai
             value_from: None,
         })
         .collect();
+    if kubernetes {
+        env.push(EnvVar {
+            name: env::KUBECONFIG.to_owned(),
+            value: Some(KUBECONFIG_PATH.to_owned()),
+            value_from: None,
+        });
+    }
     let mut mounts = vec![
         VolumeMount {
             name: CONFIG_VOLUME.to_owned(),
@@ -524,6 +561,15 @@ fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Contai
             ..VolumeMount::default()
         },
     ];
+    if kubernetes {
+        mounts.push(VolumeMount {
+            name: CONFIG_VOLUME.to_owned(),
+            mount_path: KUBECONFIG_PATH.to_owned(),
+            sub_path: Some(KUBECONFIG_KEY.to_owned()),
+            read_only: Some(true),
+            ..VolumeMount::default()
+        });
+    }
     for volume in memory {
         mounts.push(VolumeMount {
             name: volume.name.clone(),
@@ -661,15 +707,23 @@ fn grants_volume(spec: &LaunchSpec) -> Volume {
 }
 
 fn config_volume(spec: &LaunchSpec) -> Volume {
+    let mut items = vec![KeyToPath {
+        key: CONFIG_KEY.to_owned(),
+        path: CONFIG_KEY.to_owned(),
+        ..KeyToPath::default()
+    }];
+    if has_kubernetes_grant(spec) {
+        items.push(KeyToPath {
+            key: KUBECONFIG_KEY.to_owned(),
+            path: KUBECONFIG_KEY.to_owned(),
+            ..KeyToPath::default()
+        });
+    }
     Volume {
         name: CONFIG_VOLUME.to_owned(),
         config_map: Some(ConfigMapVolumeSource {
             name: object_name(&spec.task.id, "-config"),
-            items: Some(vec![KeyToPath {
-                key: CONFIG_KEY.to_owned(),
-                path: CONFIG_KEY.to_owned(),
-                ..KeyToPath::default()
-            }]),
+            items: Some(items),
             ..ConfigMapVolumeSource::default()
         }),
         ..Volume::default()

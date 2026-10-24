@@ -4800,6 +4800,51 @@ async fn managed_agent_writes_reject_malformed_and_outside_git_patterns() {
 }
 
 #[tokio::test]
+async fn managed_agent_writes_reject_unallowlisted_kubernetes_service_accounts() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    for (allowed, name) in [
+        (Value::Null, "dev"),
+        (json!({"serviceAccounts": ["other"]}), "dev"),
+        (json!({"serviceAccounts": ["Bad_Name"]}), "Bad_Name"),
+    ] {
+        let mut conn = fixture.store.engine_conn().await.unwrap();
+        let mut org = daimyo_store::orgs::get(&mut conn, ORG)
+            .await
+            .unwrap()
+            .unwrap();
+        org.spec["kubernetes"] = allowed;
+        daimyo_store::orgs::upsert(&mut conn, ORG, &org.spec, org.generation + 1)
+            .await
+            .unwrap();
+        drop(conn);
+        let mut spec = managed_agent_spec();
+        spec["grants"] = json!([{"name": "cluster", "kubernetes": {"serviceAccount": name}}]);
+        let response = fixture
+            .call(request(
+                "PUT",
+                &managed_agent_path("new-agent"),
+                Some(&token),
+                Some(spec),
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let problem = json_body(response).await;
+        assert!(
+            problem["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|condition| condition["reason"] == "KubernetesGrantInvalid"),
+            "{problem}"
+        );
+    }
+    assert!(managed.applied.lock().is_empty());
+}
+
+#[tokio::test]
 async fn managed_agent_writes_reject_requests_above_the_limits_or_malformed() {
     let managed = Arc::new(ManagedFixture::default());
     managed.seed("Project", PROJECT, json!({}), true);

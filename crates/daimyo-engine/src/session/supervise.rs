@@ -1847,7 +1847,8 @@ impl Guard {
         };
         let mut spent = 0.0;
         for grant in &grants {
-            if let Some(key) = &grant.external_ref
+            if grant.kind == "model"
+                && let Some(key) = &grant.external_ref
                 && let Ok(amount) = self.deps.broker.models().spend(key).await
             {
                 spent += amount.unwrap_or(0.0);
@@ -2753,19 +2754,41 @@ impl Guard {
         let grants = self.compiled.grants.as_slice();
         // The broker records each credential on its own connection as it
         // mints it, so nothing here can roll a live key's row back.
-        let set = self
-            .deps
-            .broker
-            .mint_set(
-                &self.deps.store,
-                &context,
-                Some(self.row.owner.as_str()),
-                grants,
-                &operation,
-                Some(act),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+        let set = if grants.iter().any(|grant| grant.kubernetes.is_some()) {
+            // A renewal must only read the live Secret; reserving a replacement
+            // would invalidate the current bound token before minting succeeds.
+            let binding = if let Some(handle) = self.row.pod_handle.clone().map(Handle) {
+                self.deps.backend.grant_binding(&handle).await
+            } else {
+                self.deps.backend.prepare_grants(&context).await
+            }
+            .map_err(|err| format!("binding the grants Secret: {err}"))?;
+            self.deps
+                .broker
+                .mint_set_for_secret(
+                    &self.deps.store,
+                    &context,
+                    Some(self.row.owner.as_str()),
+                    grants,
+                    &operation,
+                    Some(act),
+                    &binding,
+                )
+                .await
+        } else {
+            self.deps
+                .broker
+                .mint_set(
+                    &self.deps.store,
+                    &context,
+                    Some(self.row.owner.as_str()),
+                    grants,
+                    &operation,
+                    Some(act),
+                )
+                .await
+        }
+        .map_err(|e| e.to_string())?;
         Ok((set, expires))
     }
 

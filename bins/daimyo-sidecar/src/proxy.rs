@@ -96,6 +96,8 @@ pub struct Clients {
     pub streaming: ProxyClient,
     /// Sends bodies the MCP allowlist read whole (§9.1).
     pub buffered: BufferedClient,
+    /// The active Kubernetes CA's connection pool, replaced on CA rotation.
+    kubernetes: Arc<std::sync::Mutex<Option<(String, ProxyClient)>>>,
 }
 
 impl Clients {
@@ -109,7 +111,47 @@ impl Clients {
         Self {
             streaming: Client::builder(TokioExecutor::new()).build(connector.clone()),
             buffered: Client::builder(TokioExecutor::new()).build(connector),
+            kubernetes: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Reuses the API server pool until the grants file rotates its CA bundle.
+    fn kubernetes(&self, ca_pem: &str) -> Result<ProxyClient, Error> {
+        let mut cached = self
+            .kubernetes
+            .lock()
+            .expect("Kubernetes client cache poisoned");
+        if let Some((ca, client)) = cached.as_ref()
+            && ca == ca_pem
+        {
+            return Ok(client.clone());
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            roots
+                .add(cert.map_err(|error| Error::KubernetesCa(error.to_string()))?)
+                .map_err(|error| Error::KubernetesCa(error.to_string()))?;
+        }
+        if roots.is_empty() {
+            return Err(Error::KubernetesCa(
+                "no certificates in the bundle".to_owned(),
+            ));
+        }
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(Error::Tls)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_or_http()
+            .enable_http1()
+            .build();
+        let client = Client::builder(TokioExecutor::new()).build(connector);
+        *cached = Some((ca_pem.to_owned(), client.clone()));
+        Ok(client)
     }
 }
 
@@ -225,6 +267,27 @@ pub async fn forward(
     let method = request.method().clone();
     let started = Instant::now();
 
+    // HTTP upgrades need a bidirectional tunnel, not the ordinary body stream.
+    // Reject before sending either the request or the credential upstream.
+    if matches!(route.rule, crate::config::PathRule::Kubernetes { .. })
+        && (request.headers().contains_key(header::UPGRADE)
+            || request
+                .headers()
+                .get_all(header::CONNECTION)
+                .iter()
+                .any(|value| {
+                    value
+                        .as_bytes()
+                        .split(|byte| *byte == b',')
+                        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+                }))
+    {
+        record(&method, target, StatusCode::NOT_IMPLEMENTED, 0, started);
+        return problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "Kubernetes HTTP upgrades are not supported",
+        );
+    }
     let upstream_uri = match join_upstream(&route.upstream, target) {
         Ok(uri) => uri,
         Err(error) => {
@@ -249,10 +312,24 @@ pub async fn forward(
         )
         .await;
     }
+    let kubernetes_client;
+    let client = if let crate::config::PathRule::Kubernetes { ca_pem } = &route.rule {
+        kubernetes_client = match clients.kubernetes(ca_pem) {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::debug!(%error, "Kubernetes TLS configuration failed");
+                record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+                return problem(StatusCode::BAD_GATEWAY, "bad gateway");
+            }
+        };
+        &kubernetes_client
+    } else {
+        &clients.streaming
+    };
     forward_plain(
         route,
         target,
-        &clients.streaming,
+        client,
         upstream_uri,
         request,
         method,

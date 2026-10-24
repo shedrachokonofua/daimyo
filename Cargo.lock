@@ -1107,6 +1107,7 @@ dependencies = [
  "daimyo-sandbox",
  "daimyo-store",
  "daimyo-types",
+ "k8s-openapi",
  "kube",
  "parking_lot",
  "reqwest",

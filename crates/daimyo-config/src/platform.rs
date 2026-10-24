@@ -138,6 +138,7 @@ pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
             mcp: None,
             s3: None,
             tunnel: None,
+            kubernetes: None,
         }],
         sandboxes: Vec::new(),
         calls: Vec::new(),
