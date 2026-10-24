@@ -247,6 +247,7 @@ async fn a_body_error_mid_transfer_is_transport_not_malformed() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (release, received) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         // Read the request headers, then answer and truncate the body.
@@ -270,15 +271,17 @@ async fn a_body_error_mid_transfer_is_transport_not_malformed() {
         );
         socket.write_all(head.as_bytes()).await.ok();
         socket.write_all(frame.as_bytes()).await.ok();
+        // Wait until the client consumes the first event before truncating,
+        // so the HTTP decoder cannot reject its body chunk along with EOF.
+        let _ = received.await;
         // The socket closes here with 64 promised bytes undelivered.
     });
     let agent = client(&format!("http://127.0.0.1:{port}").parse().unwrap());
-    let items: Vec<_> = agent
-        .message_stream(&message(json!({})))
-        .await
-        .unwrap()
-        .collect()
-        .await;
+    let mut stream = agent.message_stream(&message(json!({}))).await.unwrap();
+    let first = stream.next().await.expect("the opening event");
+    release.send(()).unwrap();
+    let mut items = vec![first];
+    items.extend(stream.collect::<Vec<_>>().await);
     assert!(
         matches!(&items[0], Ok(StreamItem::Started { task_id }) if task_id == "task-1"),
         "got {:?}",

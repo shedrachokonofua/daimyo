@@ -7,6 +7,7 @@ use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
 };
 use daimyo_types::principal::Principal;
+use daimyo_types::workload::Workload;
 
 fn org(name: &str) -> OrgName {
     OrgName::new(name).expect("org name")
@@ -48,11 +49,22 @@ fn service(org_name: &str, id: &str) -> Principal {
 }
 
 fn task_principal(org_name: &str) -> Principal {
-    Principal::Task {
+    Principal::Workload {
         org: org(org_name),
         project: project("marrow"),
         agent: agent("marrow"),
-        task: task_id(),
+        workload: Workload::Task(task_id()),
+        revision: RevisionId::from_str("r-1").expect("revision"),
+        act: None,
+    }
+}
+
+fn session_principal(org_name: &str) -> Principal {
+    Principal::Workload {
+        org: org(org_name),
+        project: project("marrow"),
+        agent: agent("marrow"),
+        workload: Workload::Session(session_id()),
         revision: RevisionId::from_str("r-1").expect("revision"),
         act: None,
     }
@@ -1285,6 +1297,7 @@ fn engine_principal_kinds_evaluate_baseline_without_errors() {
     )]);
     for principal in [
         task_principal("seven30"),
+        session_principal("seven30"),
         service("seven30", "engine"),
         user("seven30", "shdrch", &[]),
     ] {
@@ -1308,6 +1321,43 @@ fn engine_principal_kinds_evaluate_baseline_without_errors() {
         );
         assert!(authz.evaluate(&req).allowed);
     }
+
+    // §7.4: a session pod is the same `Task` entity type as a one-shot task,
+    // so `workload_kind` is the attribute that tells them apart.
+    let sessions_only = authorizer(&[(
+        "org-session-invoke",
+        r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation) when { principal.workload_kind == "session" };"#,
+    )]);
+    let mut req = request(
+        session_principal("seven30"),
+        Action::AgentInvoke,
+        operation_resource("seven30", "say"),
+    );
+    req.context.calls = vec!["marrow.say".to_owned()];
+    assert!(
+        sessions_only.evaluate(&req).allowed,
+        "a session principal must carry workload_kind session"
+    );
+    req.principal = task_principal("seven30");
+    assert!(
+        !sessions_only.evaluate(&req).allowed,
+        "a task principal must not match a session-only permit"
+    );
+
+    let tasks_only = authorizer(&[(
+        "org-task-only-invoke",
+        r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation) when { principal.workload_kind == "task" };"#,
+    )]);
+    req.principal = session_principal("seven30");
+    assert!(
+        !tasks_only.evaluate(&req).allowed,
+        "a session principal must not match a task-only permit"
+    );
+    req.principal = task_principal("seven30");
+    assert!(
+        tasks_only.evaluate(&req).allowed,
+        "a task principal must carry workload_kind task"
+    );
 }
 
 #[test]

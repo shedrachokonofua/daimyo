@@ -443,7 +443,7 @@ impl Backend for DurableBackend {
         }
         let seen = Arc::clone(&self.seen);
         let instance = spawn_agent(seen).await;
-        let task = spec.task.id.to_string();
+        let task = spec.target.workload.to_string();
         let url = instance.url.clone();
         self.agents
             .lock()

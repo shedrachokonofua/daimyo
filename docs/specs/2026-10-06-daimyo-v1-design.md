@@ -316,8 +316,9 @@ All tables carry `org_id`; row-level security restricts every query to the org o
 | `orgs`, `projects`, `agents`, `revisions`, `config_bundles` | Compiled configuration mirrored from CRDs |
 | `tasks` | One row per task (§8) |
 | `task_events` | Append-only events per task (sequence, CloudEvent JSON) |
-| `grants_issued` | Every credential minted, with expiry and revocation time |
-| `sandboxes` | Sandbox rows (§10) |
+| `grants_issued` | Every credential minted, with expiry and revocation time. `workload_id` is the task id or the session id and `workload_kind` (`task` or `session`) says which, so a session's grants are never stored as a task's |
+| `deskplane_cleanup` | Deskplane release intents, keyed the same way: `workload_id` plus `workload_kind` |
+| `sandboxes` | Sandbox rows (§10). `owner_kind` is `task`, `session` or `principal`: a session's sandboxes survive cooling, are deleted when the session closes, and their TTL is clamped to the session's `expires_at` plus the cancel grace (§8.5) |
 | `workflow_runs`, `workflow_steps`, `approvals` | Workflow state (§11) |
 | `timers` | Durable timers (`due_at`, `kind`, `target_id`) |
 | `event_waits` | Workflow steps waiting on events (subject, CEL filter, deadline) |
@@ -357,10 +358,10 @@ Task token claims:
 | Claim | Value |
 |---|---|
 | `iss` | org issuer URL |
-| `sub` | `task:<org>/<project>/<agent>/<task_id>` |
+| `sub` | `task:<org>/<project>/<agent>/<task_id>` for a one-shot task; `session:<org>/<project>/<agent>/<session_id>` for a session pod (§11a) |
 | `aud` | one destination per token (`daimyo` for Daimyo API calls) |
-| `exp` | task deadline + 5 minutes |
-| `org`, `project`, `agent`, `revision`, `operation`, `trigger` | task context |
+| `exp` | the workload's deadline + 5 minutes |
+| `org`, `project`, `agent`, `revision`, `operation`, `trigger` | the workload's context |
 | `act` | delegation chain (§7.3) |
 
 v1 uses task tokens for Daimyo API calls made by agents (through the sidecar) and in audit records. Federation of external systems on task tokens (OpenBao JWT auth, cloud providers) is enabled by the published discovery documents and is configured per destination in v1.1.
@@ -374,6 +375,8 @@ A task's calls end with it: when a task is cancelled, times out, or is lost, eve
 ### 7.4 Authorization: Cedar
 
 Entities: `User`, `Service`, `Task`, `Group`, `Org`, `Project`, `Agent`, `Operation`, `Task` (as resource), `Workflow`, `WorkflowRun`, `Approval`, `Sandbox`, `SandboxClass`, `File`.
+
+A session pod's token is the same `Task` entity as a one-shot task's, so policies that name the entity keep their meaning for both; the entity carries one extra attribute, `workload_kind` (`"task"` or `"session"`), that a policy can match on. A `Task` resource names a task row and carries `workload_kind = "task"`.
 
 Actions: `agent::invoke`, `agent::read`, `task::read`, `task::cancel`, `workflow::start`, `workflow::read`, `workflow::cancel`, `approval::read`, `approval::resolve`, `sandbox::create`, `sandbox::use`, `sandbox::delete`, `artifact::read`, `artifact::write`, `file::read`, `file::write`, `file::delete`, `audit::verify` (no baseline permit; org admins get it from an org `Policy`), `schedule::read`, `schedule::pause`, `schedule::resume`, `schedule::run`.
 
@@ -521,6 +524,8 @@ Decisions recorded while building M7, where §8.7 left the mechanism open:
 
 ### 9.1 Grant types
 
+The grants file names the workload it serves: `workload: {kind: "task", id: "<task>"}` for a one-shot task, or `workload: {kind: "session", id: "<session>"}` for a session pod. A session's grants and token name the session, never a turn; its deadline is the session's `expires_at`. The broker records issued grants and Deskplane cleanup intents with `workload_id` and `workload_kind` (`task` or `session`, §6), rather than treating a session id as a task id.
+
 | Kind | Minted as | Sidecar behavior |
 |---|---|---|
 | `model` | LiteLLM virtual key via the LiteLLM admin API with `max_budget` = grant `budgetUsd`, `duration` = task deadline + 5 min, `models` = grant model list, metadata `{org, project, agent, task}` | Reverse proxy `http://localhost:15001/` → LiteLLM, adding `Authorization: Bearer <key>` |
@@ -596,10 +601,8 @@ Decisions recorded while building M7, where §9.4 left the mechanism open:
 - **Shorthands.** In an `mcp` grant's `tools`, a plain string is that tool allowed (the §9.1 allowlist spelling); in `harness.tools`, `false` or absent is off, `true` is on and allowed, and `deny` is off — a denied group's tools are never given to the CLI, so the model cannot see them.
 - **The decision endpoint.** The sidecar binds `127.0.0.1:15008` before it reports ready, and only when the grants file carries a policy block, and serves `POST /permission` (`{tool, args}` → `{decision, reason?}`) plus `POST /mcp`, a minimal Streamable-HTTP server exposing one `permission_prompt` tool in the shape Claude Code's `--permission-prompt-tool` speaks. The harness runner probes it on every turn, not once at startup (which raced the sidecar's bind): when it answers, every enabled group goes through the hook (so an org policy binds a group the agent allows) and Claude Code's `MCP_TOOL_TIMEOUT` is raised above the approval timeout. A bundle that declares a built-in group with a policy other than `allow` waits up to 60 s for the endpoint and fails the turn with `the permission endpoint is unavailable` (`agent_error`) if it never answers; it never falls back to pre-approved. A bundle whose groups are all `allow` runs pre-approved when the endpoint does not answer.
 - **Untrusted CLI configuration.** The Claude Code harness passes `disableAllHooks: true` in inline `--settings`, never a writable settings file. Together with empty setting sources this prevents workspace hooks from approving calls before the decision endpoint is consulted; skills still resolve through the session plugin (§6.3).
-- **Tool approvals.** They are rows of the same `approvals` table with `kind = 'tool'`, carrying the task, session, mcp server, tool and redacted arguments; their decisions are `allow_once`, `allow_session` and `deny`, and a `deny`'s note is returned to the agent as the refusal's message. `allow_session` records a scope later calls of the same tool match — the same session, or the same task for a one-shot task — so a person is asked once. Assignees are the task's creating principal when it is a user; a task started by a service, trigger or another task has none, and an org `Policy` permitting `approval::resolve` is how its approvals are decided. The sidecar parks through `POST /v1/tasks/{id}/tool-approvals`, polls `GET /v1/tasks/{id}/tool-approvals/{approval}` and reports rule decisions to `POST /v1/tasks/{id}/tool-calls`; all three accept only the task's own token. The expiry is `approvalTimeout` clamped to the task's deadline, a poll past it expires the row, and a sweep under its own advisory lock (D17) expires the rest and cancels the approvals of tasks that ended.
-- **Session workload identity.** A session pod's grants and task token name the session, not a turn. On the three task-scoped tool routes that id identifies the session workload: parking and audit resolve it to its running turn's task, and a session with no running turn answers `409 conflict`. Tool approvals are assigned to the session's creating user (when its owner is a user), even when another principal submitted the turn. Polling checks that the approval belongs to that session and stays bound to the original parked task, rather than following a later turn. One-shot task identity and assignment are unchanged.
-  Assignment does not itself grant `approval::resolve`: the usual org `Policy` permit is still required, and the baseline assignee restriction still applies.
-  A poll after the approval's original turn stops running also answers `409 conflict`, even if a later turn is running: a late human resolution must not release a call from an ended turn.
+- **Tool approvals.** They are rows of the same `approvals` table with `kind = 'tool'`, carrying the task, session, mcp server, tool and redacted arguments; their decisions are `allow_once`, `allow_session` and `deny`, and a `deny`'s note is returned to the agent as the refusal's message. `allow_session` records a scope later calls of the same tool match — the same session, or the same task for a one-shot task — so a person is asked once. For a one-shot task, assignees are the task's creating principal when it is a user; a task started by a service, trigger or another task has none, and an org `Policy` permitting `approval::resolve` is how its approvals are decided. The expiry is `approvalTimeout` clamped to the task's deadline, a poll past it expires the row, and a sweep under its own advisory lock (D17) expires the rest and cancels the approvals of tasks that ended.
+- **Workload routes.** A one-shot task's sidecar parks through `POST /v1/tasks/{id}/tool-approvals`, polls `GET /v1/tasks/{id}/tool-approvals/{approval}` and audits through `POST /v1/tasks/{id}/tool-calls`. A session's sidecar uses `POST /v1/sessions/{id}/tool-approvals`, `GET /v1/sessions/{id}/tool-approvals/{approval}` and `POST /v1/sessions/{id}/tool-calls`. Each route accepts only that workload's own token, using the grants file's `workload` (§9.1), not the pod name or `DAIMYO_TASK_ID`, to select the route. Parking and audit of a session resolve it to its running turn's task, and a session with no running turn answers `409 conflict`. Tool approvals are assigned to the session's creating user (when its owner is a user), even when another principal submitted the turn. Assignment does not itself grant `approval::resolve`: the usual org `Policy` permit is still required, and the baseline assignee restriction still applies. Polling checks that the approval belongs to that session and stays bound to the original parked task: after that turn stops running it answers `409 conflict`, even if a later turn is running, so a late human resolution cannot release a call from an ended turn.
 - **Audit.** A rule decision is an audit row with action `tool::call`, the deciding entry as its policy id (`agent:desktop_*=ask`, `org:*delete*=deny`, `default:mcp-ask`, `allowlist`), and the redacted arguments in its detail; a person's decision is the `approval::resolve` record §11.4 already writes, and the sidecar also writes the outcome as a `tool::call` row whose policy id names its source: `approval:<id>=allow_once`, `approval:<id>=allow_session`, `approval:<id>=deny`, `session-allow` for a call a session scope allowed without a new approval, or `approval:<id>=expired` for an expiry denial. An `allow` whose audit row could not be written is refused, so no decision escapes the chain. The timeout comes from `[toolPolicies] approvalTimeoutSecs`.
 - **Expiry.** An approval that expires denies its call with a well-formed tool result: an MCP `CallToolResult` with `isError: true` and the denial as its text, inside the JSON-RPC result of the request. The task keeps running and the agent sees the refusal. The engine does not treat one malformed event in an agent's stream as the instance being lost.
 - **Org changes reach running tasks.** When an Org's `toolPolicies` change, the engine rewrites the grants file of every running task and session of that Org with the new policy block on its next lease heartbeat, including during an active session turn, through `Backend::replace_grants` without reminting credentials; the sidecar's policy watch rebuilds its policy state when the grants content changes, so an emergency deny stops in-flight calls. On Kubernetes the rewrite is a patch of the task's grants Secret, which the kubelet delivers into the pod on its own sync cycle, so a running task sees the change within about two minutes (observed 56–92 s); a task started after the change sees it at once.
@@ -628,6 +631,7 @@ A sandbox is a Kata pod for executing commands and transferring files on behalf 
 | Owner | Example | Lifetime rule |
 |---|---|---|
 | Task | Siege running a reproduction script | Deleted when the owning task ends; TTL ≤ task deadline + the cancel grace (§8.5), so the deadline cancels the task before its sandbox expires |
+| Session | An agent using a sandbox across conversation turns | Deleted when the session closes, not when a turn ends or the session goes cold; TTL ≤ session `expires_at` + the cancel grace (§8.5) |
 | External principal | Colony (later) | Its own TTL; survives the owner's restarts; reattached by ID |
 
 ### 10.1 API
@@ -640,6 +644,8 @@ A sandbox is a Kata pod for executing commands and transferring files on behalf 
 | `GET`/`PUT` | `/v1/sandboxes/{id}/files/{path}` | Read or write one file, paths relative to `/workspace`, `..` and absolute paths rejected; PUT creates parent directories and streams at most 1 GiB (§17). An oversized Content-Length is refused with 413 before the handler; a streaming body that crosses the cap fails mid-write with the existing `unavailable` problem (503), and may leave a partial file. Success is 200 with `{}` |
 | `PUT`/`GET` | `/v1/sandboxes/{id}/archive?path=` | Upload or download a tar stream into or from a directory; an upload `tar` cannot extract is `invalid-input` (422) |
 | `DELETE` | `/v1/sandboxes/{id}` | Deletes a `ready` or `failed` sandbox: its pod, if one is left, is removed and the sandbox moves to `deleted`. Any other state is `conflict` (409) |
+
+The owner is taken from the caller: a task token gives `owner_kind = task`, a session token gives `owner_kind = session`, and a user or service gives `owner_kind = principal`. A session-owned sandbox's TTL is also clamped to the session's `expires_at` plus the cancel grace (§8.5); it survives turns and cooling, but is deleted on session close. Its owner id is the session id, never a turn's task id.
 
 Implementation: pods in `<org>-tasks` with `runtimeClassName: kata`, the class image, command `sleep infinity`, no credentials, no service-account token, `activeDeadlineSeconds` = TTL. Exec and archive transfer use the Kubernetes `pods/exec` API with stdin streaming (`tar -x`/`tar -c` for archives). The pod name derives from the sandbox id and is recorded with the row before the pod is created. A reaper under its own advisory lock (D17) deletes expired sandboxes and every pod labelled `daimyo.shdr.ch/sandbox=<id>` whose row is missing or `deleted`, so a replica dying mid-create leaks no pod. The same pass checks each `ready` sandbox's pod, and each `creating` one older than twice the 120 s start timeout, in one listing per org. A pod that is gone, or has finished (a preempted or evicted pod ends `Failed`), moves its sandbox to `failed` with the message `the sandbox pod was lost (<reason>)`, where `<reason>` is `pod not found` or the pod's status reason (such as `Evicted`), and what is left of the pod is removed. An exec, file or archive call that fails is checked the same way and answers `conflict` (409) with that message. A `failed` sandbox holds no `concurrentSandboxes` slot; `creating`, `ready` and `deleting` sandboxes hold one. A sandbox that fails when its pod cannot start has its pod removed too, so a failed sandbox keeps only its row until it expires or is deleted.
 
@@ -765,9 +771,11 @@ A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade
 
 | State | What exists | Entered when |
 |---|---|---|
-| `hot` | One Kata pod (same shape as a task pod, §8.3) whose deadline is the session's `expires_at`; session grants held by its sidecar | A turn arrives for a `cold` session, the session is created, or `:warm` wakes a `cold` session |
+| `hot` | One Kata pod (same shape as a task pod, §8.3) whose deadline is the session's `expires_at`; session grants held by its sidecar, minted for the session's own workload identity (`session:` token, `workload.kind = session`, §7.2, §9.4) rather than for any turn | A turn arrives for a `cold` session, the session is created, or `:warm` wakes a `cold` session |
 | `cold` | Saved `/workspace` in the org bucket, `checkpoint`, transcript (the turns' events); no pod, no grants | No turn for `idle_ttl` while `hot`, or evicted as the least-recently-used idle `hot` session when a new or resumed session needs its hot slot at the org limit (§11a.5) |
 | `closed` | Transcript and last workspace retained per §17 archive retention | `:close`, `max_lifetime` reached, or owner deleted |
+
+Session pods still use the deterministic name `task-<id>`, where `<id>` is the session id, along with `task-<id>-grants` and the corresponding config ConfigMap. Like `DAIMYO_TASK_ID` (§13.3), this is a remaining naming overload, not a task identity: server-side identity comes from the explicit workload kind and id.
 
 - **Hot turns** are A2A `message/stream` calls to the session's pod with `contextId` = session id. The first turn's files are fetched by the `fetch_inputs` init container before the agent starts. For later turns on the same hot pod, files are delivered before the turn through the sidecar's internal HTTP endpoint; each file is staged and atomically replaces its destination. If the endpoint is unsupported (for example, by an older sidecar), delivery falls back to restarting the pod and using the init-container path. File-fetch failures follow §11c.2; restart only if the pod is unusable.
 - **Hot harness state**: the runner keys live CLI processes by the Daimyo session id. A turn ends at Claude's `result` or omp's RPC `agent_end`, not at process exit. Only one-shot Claude runs retain the 5 s post-result exit safety; a persistent process is expected to stay up. A process crash fails the in-flight turn clearly; a turn deadline kills a wedged process and fails that turn. The next turn starts a new process and resumes the saved native conversation: Claude `--resume <session id>` or omp `--resume <session file>`. Native ids/file paths are recorded in the existing `/workspace/.daimyo/harness/sessions.json` as soon as reported; native transcripts remain under the same workspace directory. Cold restore and journal restore are the only persistence paths, with no new store; a resumed turn without a stored id replays `history` in its prompt. SIGTERM drains the agent's in-flight turn's final events before shutting down the CLI processes and HTTP listener.
@@ -1048,7 +1056,7 @@ No variable contains a secret.
 
 | Variable | Value |
 |---|---|
-| `DAIMYO_TASK_ID` | Task ID |
+| `DAIMYO_TASK_ID` | The workload's id: the task id, or, in a session pod, the session id. A session pod also gets `DAIMYO_SESSION_ID` with the same session id. The two names stay as they are: agent images and the SDKs read them, so the session id appearing in `DAIMYO_TASK_ID` is a known remaining overload, not an identity the server reasons about |
 | `DAIMYO_MODEL_BASE_URL` | `http://127.0.0.1:15001/v1` (OpenAI-compatible) |
 | `DAIMYO_GIT_BASE_URL` | `http://127.0.0.1:15002` |
 | `DAIMYO_API_URL` | `http://127.0.0.1:15003` |
@@ -1132,6 +1140,9 @@ The kit runs in-cluster as a Job in the org's `<org>-tasks` namespace. Its pod c
 | `POST` | `/v1/tasks/{id}/tool-approvals` (park an `ask` tool call, §9.4) |
 | `GET` | `/v1/tasks/{id}/tool-approvals/{approval}` (the sidecar's poll) |
 | `POST` | `/v1/tasks/{id}/tool-calls` (audit one rule decision) |
+| `POST` | `/v1/sessions/{id}/tool-approvals` (park an `ask` call for the running turn, §9.4) |
+| `GET` | `/v1/sessions/{id}/tool-approvals/{approval}` (poll the original turn's approval) |
+| `POST` | `/v1/sessions/{id}/tool-calls` (audit one rule decision for the running turn) |
 | sandbox routes | §10.1 |
 | `POST` | `/v1/orgs/{org}/webhooks/{name}` |
 | `POST` | `/v1/orgs/{org}/attestations` |

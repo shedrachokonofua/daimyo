@@ -13,15 +13,15 @@ use chrono::Utc;
 use std::future::Future;
 use std::pin::Pin;
 
-use daimyo_broker::{Broker, BrokerConfig, ModelKeyRequest, ModelKeys};
+use daimyo_broker::{Broker, BrokerConfig, MintContext, ModelKeyRequest, ModelKeys};
 use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
 use daimyo_store::tasks::{self, NewTask};
-use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{GrantSpec, ModelGrant};
 use daimyo_types::grants::SecretString;
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, SessionId, TaskId};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnection;
 use tokio_util::sync::CancellationToken;
@@ -136,18 +136,16 @@ where
     value.parse().expect("valid name")
 }
 
-fn context() -> TaskContext {
-    TaskContext {
-        id: TaskId::generate(),
+fn context() -> MintContext {
+    MintContext {
+        workload: Workload::Task(TaskId::generate()),
         org: parse::<OrgName>("seven30"),
         project: parse::<ProjectName>("marrow"),
         agent: parse::<AgentName>("marrow"),
         revision: parse::<RevisionId>("r-1"),
-        config_version: 7,
         deadline: Utc::now() + chrono::Duration::minutes(30),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
         session: None,
-        resume: None,
     }
 }
 
@@ -171,14 +169,14 @@ fn _model_grant_shape() -> GrantSpec {
 /// Inserts the task row a sweep's candidate query joins against.
 async fn insert_task(
     conn: &mut PgConnection,
-    task: &TaskContext,
+    task: &MintContext,
     state: TaskState,
     handle: Option<Value>,
 ) {
     tasks::insert(
         conn,
         &NewTask {
-            id: task.id.clone(),
+            id: task.workload.task().unwrap().clone(),
             org: task.org.clone(),
             project: task.project.clone(),
             agent: task.agent.clone(),
@@ -204,7 +202,7 @@ async fn insert_task(
     .expect("insert task");
     if let Some(handle) = handle {
         sqlx::query("UPDATE tasks SET backend_handle = $2 WHERE id = $1")
-            .bind(task.id.as_str())
+            .bind(task.workload.as_str())
             .bind(handle)
             .execute(&mut *conn)
             .await
@@ -254,7 +252,7 @@ async fn disabled_deskplane_cleanup_needs_no_store() {
     assert!(h.store.engine_conn().await.is_err(), "the pool is closed");
 
     broker
-        .cleanup_task(&h.store, &TaskId::generate())
+        .cleanup_workload(&h.store, &Workload::Task(TaskId::generate()))
         .await
         .expect("disabled task cleanup does not acquire a connection");
     broker
@@ -270,7 +268,7 @@ async fn disabled_deskplane_cleanup_needs_no_store() {
 /// Mints the model grant directly, bypassing LiteLLM, so the test controls the key id.
 async fn mint_model(
     store: &Store,
-    task: &TaskContext,
+    task: &MintContext,
     key_id: &str,
     expires_at: chrono::DateTime<Utc>,
 ) {
@@ -279,8 +277,8 @@ async fn mint_model(
         &mut tx,
         task.org.as_str(),
         &daimyo_store::grants::GrantRow {
-            id: format!("{}:models", task.id),
-            task_id: task.id.to_string(),
+            id: format!("{}:models", task.workload),
+            workload: task.workload.clone(),
             name: "models".into(),
             kind: "model".into(),
             external_ref: Some(key_id.to_owned()),
@@ -373,12 +371,12 @@ async fn sweep_revokes_expired_and_terminal_task_grants_exactly_once() {
         report.revoked, 2,
         "expired and terminal grants, not the live one"
     );
-    assert_eq!(report.tasks, 2);
+    assert_eq!(report.workloads, 2);
     assert_eq!(
         report.finished, 1,
         "only the terminal task still has a backend handle"
     );
-    assert_eq!(finished.lock().as_slice(), &[terminal.id.to_string()]);
+    assert_eq!(finished.lock().as_slice(), &[terminal.workload.as_str()]);
 
     let mut deleted = harness.models.deleted.lock().clone();
     deleted.sort();
@@ -431,7 +429,10 @@ async fn sweep_ignores_a_grant_whose_task_is_still_running() {
         .sweep(&harness.store, &finish)
         .await
         .expect("sweep");
-    assert_eq!((report.revoked, report.tasks, report.finished), (0, 0, 0));
+    assert_eq!(
+        (report.revoked, report.workloads, report.finished),
+        (0, 0, 0)
+    );
     assert!(harness.models.deleted.lock().is_empty());
 }
 
@@ -511,7 +512,7 @@ async fn the_tick_callback_runs_on_every_sweep_while_the_lock_is_held() {
 
 /// Plants a terminal task whose model grant was never revoked: the state a
 /// replica leaves when it dies after the terminal commit and before revoking.
-async fn crashed_task(store: &Store, key_id: &str) -> TaskContext {
+async fn crashed_task(store: &Store, key_id: &str) -> MintContext {
     let task = context();
     let mut tx = store.engine_tx().await.unwrap();
     insert_task(&mut tx, &task, TaskState::Failed, None).await;
@@ -527,19 +528,19 @@ async fn crashed_task(store: &Store, key_id: &str) -> TaskContext {
 }
 
 /// How many grants of `task` are still unrevoked.
-async fn open_grants(store: &Store, task: &TaskContext) -> i64 {
+async fn open_grants(store: &Store, task: &MintContext) -> i64 {
     let mut conn = store.engine_conn().await.unwrap();
     sqlx::query_scalar(
-        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+        "SELECT count(*) FROM grants_issued WHERE workload_id = $1 AND revoked_at IS NULL",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut *conn)
     .await
     .unwrap()
 }
 
 /// Polls until `task` has no open grant, for at most `within`.
-async fn revoked_within(store: &Store, task: &TaskContext, within: Duration) -> bool {
+async fn revoked_within(store: &Store, task: &MintContext, within: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + within;
     loop {
         if open_grants(store, task).await == 0 {
@@ -757,15 +758,15 @@ async fn reaper_and_sweeper_both_run_in_one_process() {
     reaper.await.unwrap();
 }
 
-/// Plants one model grant owned by `owner` (a task or session id) directly.
-async fn mint_owned(store: &Store, owner: &str, key_id: &str) {
+/// Plants one model grant owned by `owner` directly.
+async fn mint_owned(store: &Store, owner: &Workload, key_id: &str) {
     let mut tx = store.engine_tx().await.expect("tx");
     daimyo_store::grants::insert(
         &mut tx,
         "seven30",
         &daimyo_store::grants::GrantRow {
             id: format!("{owner}:models:{key_id}"),
-            task_id: owner.to_owned(),
+            workload: owner.clone(),
             name: "models".into(),
             kind: "model".into(),
             external_ref: Some(key_id.to_owned()),
@@ -802,20 +803,21 @@ async fn open_keys(store: &Store) -> Vec<String> {
     .await
     .unwrap()
 }
-/// Session grants are keyed by the session id, which has no task row; the
-/// sweep once took that for an orphan and revoked a hot session's set
-/// seconds after it was minted (prod, session 01M4KCCKH8V25W35301P2C54P9).
+/// Session grants are keyed by the session id; the sweep once took a missing
+/// task row for an orphan and revoked a hot session's set seconds after it
+/// was minted (prod, session 01M4KCCKH8V25W35301P2C54P9). The kind is what
+/// stops that: a live session's grants stay, a closed session's are reaped.
 #[tokio::test]
 async fn sweep_keeps_live_session_grants_and_revokes_closed_orphan_and_terminal_ones() {
     let harness = harness().await;
-    let hot = TaskId::generate().to_string();
-    let cold = TaskId::generate().to_string();
-    let closed = TaskId::generate().to_string();
-    let orphan = TaskId::generate().to_string();
+    let hot = Workload::Session(SessionId::generate());
+    let cold = Workload::Session(SessionId::generate());
+    let closed = Workload::Session(SessionId::generate());
+    let orphan = Workload::Session(SessionId::generate());
     let terminal = context();
-    insert_session(&harness.store, &hot, "hot").await;
-    insert_session(&harness.store, &cold, "cold").await;
-    insert_session(&harness.store, &closed, "closed").await;
+    insert_session(&harness.store, hot.as_str(), "hot").await;
+    insert_session(&harness.store, cold.as_str(), "cold").await;
+    insert_session(&harness.store, closed.as_str(), "closed").await;
     let mut tx = harness.store.engine_tx().await.unwrap();
     insert_task(&mut tx, &terminal, TaskState::Succeeded, None).await;
     tx.commit().await.unwrap();
@@ -823,7 +825,7 @@ async fn sweep_keeps_live_session_grants_and_revokes_closed_orphan_and_terminal_
     mint_owned(&harness.store, &cold, "key-cold").await;
     mint_owned(&harness.store, &closed, "key-closed").await;
     mint_owned(&harness.store, &orphan, "key-orphan").await;
-    mint_owned(&harness.store, terminal.id.as_str(), "key-terminal").await;
+    mint_owned(&harness.store, &terminal.workload, "key-terminal").await;
     let finish = finish_recording(Arc::new(Mutex::new(Vec::new())));
     for _ in 0..3 {
         harness

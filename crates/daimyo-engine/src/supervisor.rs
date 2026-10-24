@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use daimyo_a2a::{A2aClient, A2aError, A2aStream, StreamItem, Terminal};
+use daimyo_broker::MintContext;
 use daimyo_config::CompiledRevision;
-use daimyo_launcher::{Handle, JournalRestore, LaunchSpec};
+use daimyo_launcher::{Handle, JournalRestore, LaunchSpec, LaunchTarget};
 use daimyo_store::tasks::{self, TaskPatch};
 use daimyo_store::{StoreError, revisions, task_events};
 use daimyo_types::contract::{TaskContext, TaskMessage, TaskResume, env, ports};
@@ -20,6 +21,7 @@ use daimyo_types::events::TASK_EVENT_V1;
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
 use daimyo_types::ids::TaskId;
 use daimyo_types::task::{FailureReason, TaskState};
+use daimyo_types::workload::Workload;
 use futures::StreamExt;
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
@@ -378,7 +380,7 @@ impl Supervisor {
             if let Err(err) = self
                 .deps
                 .backend
-                .discard_unrecorded(&namespace, &self.context.id)
+                .discard_unrecorded(&namespace, &Workload::Task(self.context.id.clone()))
                 .await
             {
                 return self
@@ -1647,7 +1649,7 @@ impl Supervisor {
             .broker
             .journal_sink(
                 &mut tx,
-                &self.context,
+                &self.context.org,
                 prefix,
                 JOURNAL_INTERVAL_SECS,
                 start_sequence,
@@ -1868,7 +1870,7 @@ impl Supervisor {
     /// broker records each credential as it mints it, outside any
     /// transaction here, so a later failure cannot hide a live key.
     async fn mint_grants(&self) -> Result<GrantsFile, StepError> {
-        let context = self.context.clone();
+        let context = self.mint_context();
         let grants = self.compiled.grants.as_slice();
         let operation = self.context_operation();
         let act = row_act(&self.row)?;
@@ -1877,7 +1879,7 @@ impl Supervisor {
             let binding = self
                 .deps
                 .backend
-                .prepare_grants(&context)
+                .prepare_grants(&self.launch_target())
                 .await
                 .map_err(|err| StepError::Failed(format!("reserving grants Secret: {err}")))?;
             broker
@@ -1914,11 +1916,26 @@ impl Supervisor {
                 ))
             })?;
             broker
-                .revoke_superseded(&mut conn, &context.id, &minted.id)
+                .revoke_superseded(&mut conn, &context.workload, &minted.id)
                 .await
                 .map_err(|err| StepError::Failed(format!("revoking superseded grants: {err}")))?;
         }
         Ok(minted.file)
+    }
+
+    /// The mint's identity and metadata: this supervisor's one-shot task.
+    fn mint_context(&self) -> MintContext {
+        let context = &self.context;
+        MintContext {
+            workload: Workload::Task(context.id.clone()),
+            org: context.org.clone(),
+            project: context.project.clone(),
+            agent: context.agent.clone(),
+            revision: context.revision.clone(),
+            deadline: context.deadline,
+            trigger: context.trigger.clone(),
+            session: context.session.as_ref().map(|session| session.id.clone()),
+        }
     }
 
     /// Persists the backend handle before the launch is acknowledged (§8.3).
@@ -2028,7 +2045,7 @@ impl Supervisor {
             && let Some(handle) = self.row.backend_handle.clone().map(Handle)
             && let Err(err) = self
                 .deps
-                .refresh_tool_policies(&handle, &self.context)
+                .refresh_tool_policies(&handle, &self.mint_context())
                 .await
         {
             warn!(task_id = %task, error = %err, "refreshing the task's tool policies failed");
@@ -2127,6 +2144,14 @@ impl Supervisor {
             .find(|op| op.name == operation)?;
         crate::completion::schema_failure(&operation.output_schema, result)
     }
+    fn launch_target(&self) -> LaunchTarget {
+        LaunchTarget {
+            workload: Workload::Task(self.context.id.clone()),
+            org: self.context.org.clone(),
+            project: self.context.project.clone(),
+            agent: self.context.agent.clone(),
+        }
+    }
 
     /// The launch spec for this task.
     fn launch_spec(
@@ -2145,7 +2170,7 @@ impl Supervisor {
             None => grants,
         };
         LaunchSpec {
-            task: self.context.clone(),
+            target: self.launch_target(),
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),
             env,
@@ -2330,6 +2355,7 @@ mod tests {
     use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
     use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
     use daimyo_types::task::{TriggerInfo, TriggerKind};
+    use daimyo_types::workload::Workload;
     use std::time::Duration;
 
     #[test]
@@ -2379,7 +2405,7 @@ mod tests {
             resume: None,
         };
         let grants = GrantsFile::new(
-            task,
+            Workload::Task(task),
             vec![IssuedGrant::Http {
                 name: "gitlab-issues".into(),
                 upstream: url::Url::parse("https://gitlab.home.shdr.ch/api/v4").unwrap(),

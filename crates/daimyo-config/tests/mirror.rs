@@ -117,11 +117,13 @@ async fn task_may_invoke(store: &Store) -> bool {
     let authorizer = Authorizer::for_org(&policies).expect("the org's policies load");
     let org = OrgName::new(ORG).unwrap();
     let mut request = AuthzRequest {
-        principal: Principal::Task {
+        principal: Principal::Workload {
             org: org.clone(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
-            task: TaskId::new("01J00000000000000000000000").unwrap(),
+            workload: daimyo_types::workload::Workload::Task(
+                TaskId::new("01J00000000000000000000000").unwrap(),
+            ),
             revision: RevisionId::new("r-1").unwrap(),
             act: None,
         },

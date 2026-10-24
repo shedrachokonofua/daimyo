@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::broker::MintContext;
 use chrono::{Duration, Utc};
 use daimyo_store::{Store, git_identities};
-use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{GitAccess, GitConfig, GitIdentityMode, GrantSpec};
 use daimyo_types::git_pattern::RepoPattern;
 use daimyo_types::grants::SecretString;
@@ -32,10 +32,10 @@ impl Broker {
     pub(crate) async fn mint_git_identity(
         &self,
         conn: &mut PgConnection,
-        task: &TaskContext,
+        context: &MintContext,
         grants: &[GrantSpec],
     ) -> Result<(SecretString, Option<String>)> {
-        let git = daimyo_store::orgs::get(conn, task.org.as_str())
+        let git = daimyo_store::orgs::get(conn, context.org.as_str())
             .await?
             .and_then(|row| row.spec.get("git").cloned())
             .map(serde_json::from_value::<GitConfig>)
@@ -47,7 +47,7 @@ impl Broker {
         {
             let token = self
                 .secrets
-                .read(&format!("orgs/{}/gitlab", task.org), "token")
+                .read(&format!("orgs/{}/gitlab", context.org), "token")
                 .await?;
             return Ok((token, None));
         }
@@ -60,35 +60,37 @@ impl Broker {
         }
         let admin = self.gitlab_admin().await?;
         let mut tx = conn.begin().await.map_err(daimyo_store::StoreError::from)?;
-        git_identities::lock_reconcile(&mut tx, task.org.as_str(), task.agent.as_str()).await?;
-        let user =
-            match git_identities::get(&mut tx, task.org.as_str(), task.agent.as_str()).await? {
-                Some(identity) => to_u64(identity.gitlab_user_id)?,
-                None => {
-                    let username = format!("daimyo-{}-{}", task.org, task.agent);
-                    let email = format!(
-                        "{}.{}@{}",
-                        task.agent,
-                        task.org,
-                        self.cfg
-                            .git_identity_email_domain
-                            .as_deref()
-                            .unwrap_or("daimyo.invalid")
-                    );
-                    let user = admin.ensure_user(&username, &username, &email).await?;
-                    git_identities::upsert(
-                        &mut tx,
-                        task.org.as_str(),
-                        task.agent.as_str(),
-                        to_i64(user)?,
-                    )
-                    .await?;
-                    user
-                }
-            };
+        git_identities::lock_reconcile(&mut tx, context.org.as_str(), context.agent.as_str())
+            .await?;
+        let user = match git_identities::get(&mut tx, context.org.as_str(), context.agent.as_str())
+            .await?
+        {
+            Some(identity) => to_u64(identity.gitlab_user_id)?,
+            None => {
+                let username = format!("daimyo-{}-{}", context.org, context.agent);
+                let email = format!(
+                    "{}.{}@{}",
+                    context.agent,
+                    context.org,
+                    self.cfg
+                        .git_identity_email_domain
+                        .as_deref()
+                        .unwrap_or("daimyo.invalid")
+                );
+                let user = admin.ensure_user(&username, &username, &email).await?;
+                git_identities::upsert(
+                    &mut tx,
+                    context.org.as_str(),
+                    context.agent.as_str(),
+                    to_i64(user)?,
+                )
+                .await?;
+                user
+            }
+        };
         let desired = desired_memberships(grants)?;
         let owned =
-            git_identities::list_memberships(&mut tx, task.org.as_str(), task.agent.as_str())
+            git_identities::list_memberships(&mut tx, context.org.as_str(), context.agent.as_str())
                 .await?;
         let mut added = Vec::new();
         let reconciled = async {
@@ -101,8 +103,8 @@ impl Broker {
                             .await?;
                         git_identities::delete_membership(
                             &mut tx,
-                            task.org.as_str(),
-                            task.agent.as_str(),
+                            context.org.as_str(),
+                            context.agent.as_str(),
                             &row.kind,
                             &row.path,
                         )
@@ -118,8 +120,8 @@ impl Broker {
                         git_identities::upsert_membership(
                             &mut tx,
                             &git_identities::MembershipRow {
-                                org_id: task.org.to_string(),
-                                agent: task.agent.to_string(),
+                                org_id: context.org.to_string(),
+                                agent: context.agent.to_string(),
                                 kind: row.kind.clone(),
                                 path: row.path.clone(),
                                 gitlab_id: to_i64(membership.gitlab_id)?,
@@ -145,8 +147,8 @@ impl Broker {
                     git_identities::upsert_membership(
                         &mut tx,
                         &git_identities::MembershipRow {
-                            org_id: task.org.to_string(),
-                            agent: task.agent.to_string(),
+                            org_id: context.org.to_string(),
+                            agent: context.agent.to_string(),
                             kind: kind.clone(),
                             path: path.clone(),
                             gitlab_id: to_i64(membership.gitlab_id)?,
@@ -181,7 +183,7 @@ impl Broker {
         let (id, token) = admin
             .create_pat(
                 user,
-                &format!("daimyo:{}", task.id),
+                &format!("daimyo:{}", context.workload),
                 &scopes,
                 (Utc::now() + Duration::days(1)).date_naive(),
             )

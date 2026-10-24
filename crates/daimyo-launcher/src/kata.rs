@@ -87,21 +87,21 @@ impl PodHandle {
 impl Backend for KataPodBackend {
     async fn prepare_grants(
         &self,
-        context: &daimyo_types::contract::TaskContext,
+        target: &crate::LaunchTarget,
     ) -> Result<SecretBinding, LaunchError> {
-        let namespace = daimyo_types::crd::tasks_namespace(&context.org);
+        let namespace = daimyo_types::crd::tasks_namespace(&target.org);
         let secret = Secret {
             metadata: kube::api::ObjectMeta {
-                name: Some(manifest::object_name(&context.id, "-grants")),
+                name: Some(manifest::object_name(&target.workload, "-grants")),
                 namespace: Some(namespace.clone()),
                 labels: Some(std::collections::BTreeMap::from([
-                    (manifest::LABEL_ORG.to_owned(), context.org.to_string()),
+                    (manifest::LABEL_ORG.to_owned(), target.org.to_string()),
                     (
                         manifest::LABEL_PROJECT.to_owned(),
-                        context.project.to_string(),
+                        target.project.to_string(),
                     ),
-                    (manifest::LABEL_AGENT.to_owned(), context.agent.to_string()),
-                    (manifest::LABEL_TASK.to_owned(), context.id.to_string()),
+                    (manifest::LABEL_AGENT.to_owned(), target.agent.to_string()),
+                    (manifest::LABEL_TASK.to_owned(), target.workload.to_string()),
                 ])),
                 ..Default::default()
             },
@@ -142,12 +142,15 @@ impl Backend for KataPodBackend {
             )),
             Err(error) => {
                 // Readiness retries reuse tokens bound to the reserved Secret.
+                // Every other failed start leaves nothing behind: a session
+                // retries under the same names, so a leftover Secret would
+                // hand the next pod revoked grants.
                 let cleanup = if spec.grants.grants.iter().any(|grant| {
                     matches!(grant, daimyo_types::grants::IssuedGrant::Kubernetes { .. })
                 }) {
                     self.remove_workload(&handle).await
                 } else {
-                    self.discard_unrecorded(&handle.namespace, &spec.task.id)
+                    self.discard_unrecorded(&handle.namespace, &spec.target.workload)
                         .await
                 };
                 if let Err(cleanup) = cleanup {
@@ -163,13 +166,13 @@ impl Backend for KataPodBackend {
     async fn discard_unrecorded(
         &self,
         namespace: &str,
-        task: &daimyo_types::ids::TaskId,
+        workload: &daimyo_types::workload::Workload,
     ) -> Result<(), LaunchError> {
         // Force deletion: placement can race a capacity timeout, and a normal
         // grace period would let the next start reuse a terminating pod.
         delete_with_params(
             &Api::<Pod>::namespaced(self.client.clone(), namespace),
-            &manifest::object_name(task, ""),
+            &manifest::object_name(workload, ""),
             &DeleteParams {
                 grace_period_seconds: Some(0),
                 ..DeleteParams::default()
@@ -178,12 +181,12 @@ impl Backend for KataPodBackend {
         .await?;
         delete(
             &Api::<Secret>::namespaced(self.client.clone(), namespace),
-            &manifest::object_name(task, "-grants"),
+            &manifest::object_name(workload, "-grants"),
         )
         .await?;
         delete(
             &Api::<ConfigMap>::namespaced(self.client.clone(), namespace),
-            &manifest::object_name(task, "-config"),
+            &manifest::object_name(workload, "-config"),
         )
         .await
     }

@@ -335,7 +335,7 @@ async fn rig(memory: Option<MemorySync>) -> Rig {
 /// S3 proxies every memory sync talks through, with `memory` when given.
 fn grants(s3_base: &str, api_base: &str, memory: Option<MemorySync>) -> GrantsFile {
     let grants = GrantsFile::new(
-        TASK.parse().unwrap(),
+        daimyo_types::workload::Workload::Task(TASK.parse().unwrap()),
         vec![
             IssuedGrant::DaimyoApi {
                 name: "api".into(),
@@ -1029,7 +1029,7 @@ async fn tools_list_advertises_exactly_memory_search() {
     // Without memory mounts the built-in server answers an empty list rather
     // than failing, on the 15006 port an ordinary `mcp` grant binds.
     let grants = GrantsFile::new(
-        TASK.parse().unwrap(),
+        daimyo_types::workload::Workload::Task(TASK.parse().unwrap()),
         vec![IssuedGrant::Mcp {
             name: "web".into(),
             upstream: "http://127.0.0.1:9/mcp".parse().unwrap(),

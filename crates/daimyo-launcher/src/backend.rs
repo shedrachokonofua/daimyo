@@ -28,7 +28,7 @@ pub trait Backend: Send + Sync {
     /// No workload may be scheduled by this operation.
     async fn prepare_grants(
         &self,
-        _context: &daimyo_types::contract::TaskContext,
+        _target: &crate::LaunchTarget,
     ) -> Result<SecretBinding, LaunchError> {
         Err(LaunchError::Handle(
             "this backend cannot reserve grants".to_owned(),
@@ -54,11 +54,14 @@ pub trait Backend: Send + Sync {
     async fn discard_unrecorded(
         &self,
         namespace: &str,
-        task: &daimyo_types::ids::TaskId,
+        workload: &daimyo_types::workload::Workload,
     ) -> Result<(), LaunchError> {
         let mut objects = self.task_objects(namespace).await?;
         objects.sort_by_key(|object| object.kind);
-        for object in objects.iter().filter(|object| object.task == task.as_str()) {
+        for object in objects
+            .iter()
+            .filter(|object| object.task == workload.as_str())
+        {
             self.delete_task_object(namespace, object).await?;
         }
         Ok(())

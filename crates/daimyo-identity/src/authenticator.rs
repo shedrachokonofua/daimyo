@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId};
 use daimyo_types::principal::{Actor, Principal};
+use daimyo_types::workload::{Workload, WorkloadKind};
 use jsonwebtoken::jwk::{Jwk, JwkSet, PublicKeyUse};
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -547,19 +548,28 @@ fn map_task(org: &OrgName, claims: TaskTokenClaims) -> Result<Principal, AuthErr
     if claims.org != org.as_str() {
         return Err(AuthError::InvalidTaskToken);
     }
-    let expected = format!("task:{}/{}/{}/", claims.org, claims.project, claims.agent);
-    let task_id = claims
-        .sub
-        .strip_prefix(&expected)
-        .ok_or(AuthError::InvalidTaskToken)?;
-    Ok(Principal::Task {
+    let (kind, id) = task_workload(&claims).ok_or(AuthError::InvalidTaskToken)?;
+    Ok(Principal::Workload {
         org: org.clone(),
         project: ProjectName::new(&claims.project).map_err(|_| AuthError::InvalidTaskToken)?,
         agent: AgentName::new(&claims.agent).map_err(|_| AuthError::InvalidTaskToken)?,
-        task: TaskId::new(task_id).map_err(|_| AuthError::InvalidTaskToken)?,
+        workload: Workload::from_kind(kind, id).map_err(|_| AuthError::InvalidTaskToken)?,
         revision: RevisionId::new(&claims.revision).map_err(|_| AuthError::InvalidTaskToken)?,
         act: claims.act,
     })
+}
+
+/// The workload kind and bare id a task token's `sub` names: `task:` for a
+/// one-shot task, `session:` for a session pod. Nothing else is accepted.
+fn task_workload(claims: &TaskTokenClaims) -> Option<(WorkloadKind, &str)> {
+    let rest = format!("{}/{}/{}/", claims.org, claims.project, claims.agent);
+    if let Some(id) = claims.sub.strip_prefix(&format!("task:{rest}")) {
+        return Some((WorkloadKind::Task, id));
+    }
+    if let Some(id) = claims.sub.strip_prefix(&format!("session:{rest}")) {
+        return Some((WorkloadKind::Session, id));
+    }
+    None
 }
 
 fn issuer_url(base: &Url, org: &OrgName) -> Url {

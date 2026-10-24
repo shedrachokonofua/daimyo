@@ -9,11 +9,15 @@ use daimyo_types::ids::OrgName;
 use crate::error::{Result, StoreError};
 use crate::store::parse_enum;
 
-/// Who owns a sandbox: the task that created it, or an external principal (§10).
+/// Who owns a sandbox: the task or session that created it, or an external
+/// principal (§10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OwnerKind {
     /// Deleted when the owning task ends; TTL is clamped to the task's deadline.
     Task,
+    /// Deleted when the owning session closes; TTL is clamped to the
+    /// session's `expires_at`.
+    Session,
     /// Its own TTL; survives the owner's restarts and is reattached by id.
     Principal,
 }
@@ -23,6 +27,7 @@ impl OwnerKind {
     pub fn as_str(self) -> &'static str {
         match self {
             OwnerKind::Task => "task",
+            OwnerKind::Session => "session",
             OwnerKind::Principal => "principal",
         }
     }
@@ -40,6 +45,7 @@ impl std::str::FromStr for OwnerKind {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "task" => Ok(OwnerKind::Task),
+            "session" => Ok(OwnerKind::Session),
             "principal" => Ok(OwnerKind::Principal),
             other => Err(format!("unknown owner kind {other:?}")),
         }
@@ -270,16 +276,20 @@ pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Resu
     Ok(count)
 }
 
-/// Lists a task's sandboxes that still have a pod to delete.
-pub async fn list_owned_by_task(conn: &mut PgConnection, task: &str) -> Result<Vec<SandboxRow>> {
+/// Lists a workload's sandboxes that still have a pod to delete.
+pub async fn list_owned_by_workload(
+    conn: &mut PgConnection,
+    workload: &daimyo_types::workload::Workload,
+) -> Result<Vec<SandboxRow>> {
     let rows = sqlx::query!(
         r#"
         SELECT id, org_id, class, owner_kind, owner, state, image, pod, failure_message,
                expires_at, labels, created_at, updated_at
         FROM sandboxes
-        WHERE owner_kind = 'task' AND owner = $1 AND state <> 'deleted'
+        WHERE owner_kind = $1 AND owner = $2 AND state <> 'deleted'
         "#,
-        task
+        workload.kind().as_str(),
+        workload.as_str()
     )
     .fetch_all(conn)
     .await?;

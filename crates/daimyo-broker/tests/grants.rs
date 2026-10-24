@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use chrono::Utc;
 use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
-use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{
     GitAccess, GitGrant, GrantAuth, GrantSpec, HeaderRef, HttpGrant, McpGrant, SecretRef,
     TunnelAuth, TunnelGrant,
@@ -17,12 +16,13 @@ use daimyo_types::crd::{
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 use url::Url;
 
-use daimyo_broker::{Broker, BrokerConfig};
+use daimyo_broker::{Broker, BrokerConfig, MintContext};
 
 /// The org's GitLab bot token the tests plant in the secret store.
 const GITLAB_TOKEN: &str = "glpat-bot-token";
@@ -104,19 +104,22 @@ where
     value.parse().expect("valid name")
 }
 
-fn context() -> TaskContext {
-    TaskContext {
-        id: TaskId::generate(),
+fn context() -> MintContext {
+    MintContext {
+        workload: Workload::Task(TaskId::generate()),
         org: parse::<OrgName>("seven30"),
         project: parse::<ProjectName>("marrow"),
         agent: parse::<AgentName>("marrow"),
         revision: parse::<RevisionId>("r-1"),
-        config_version: 7,
         deadline: Utc::now() + chrono::Duration::minutes(30),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
         session: None,
-        resume: None,
     }
+}
+
+/// The task id of a [`context`], which is always a task workload.
+fn task_id(context: &MintContext) -> TaskId {
+    context.workload.task().expect("a task workload").clone()
 }
 
 fn git_grant(access: GitAccess) -> GrantSpec {
@@ -405,9 +408,9 @@ async fn git_grant_uses_the_org_gitlab_token_and_default_base_url() {
     assert_eq!(git_grant.4.expose(), GITLAB_TOKEN);
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'plan-artifacts'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'plan-artifacts'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -463,9 +466,9 @@ async fn http_grant_reads_the_declared_secret_and_header() {
     assert_eq!(http.3.token.expose(), HTTP_TOKEN);
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'gitlab-issues'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'gitlab-issues'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -513,7 +516,7 @@ async fn http_task_token_grant_mints_for_the_configured_audience() {
     // by the §7.2 grace.
     assert_eq!(
         claims["sub"],
-        format!("task:seven30/marrow/marrow/{}", task.id)
+        format!("task:seven30/marrow/marrow/{}", task.workload)
     );
     assert_eq!(
         claims["exp"],
@@ -521,9 +524,9 @@ async fn http_task_token_grant_mints_for_the_configured_audience() {
     );
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'deskplane'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'deskplane'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -564,9 +567,9 @@ async fn http_grant_without_auth_mints_no_credential() {
     assert_eq!(name, "pagerduty");
     assert!(credential.is_none(), "no auth means no credential");
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'pagerduty'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'pagerduty'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -616,8 +619,8 @@ async fn a_missing_secret_fails_the_mint() {
         .await
         .expect_err("missing secret");
     assert!(err.to_string().contains("absent"), "{err}");
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM grants_issued WHERE task_id = $1")
-        .bind(task.id.as_str())
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM grants_issued WHERE workload_id = $1")
+        .bind(task.workload.as_str())
         .fetch_one(&mut conn)
         .await
         .expect("count");
@@ -701,9 +704,9 @@ async fn mcp_secret_grant_reads_the_declared_secret_and_prefix() {
     );
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'web'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'web'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -788,9 +791,9 @@ async fn mcp_grant_without_auth_mints_no_credential() {
         Some(vec!["scrape", "search_web"])
     );
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'web'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'web'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -836,13 +839,13 @@ async fn tunnel_grant_mints_task_token_with_audience_and_records_kind_tunnel() {
     // The task is the token's subject: Deskplane keys the session and tunnel on it.
     assert_eq!(
         claims["sub"],
-        format!("task:seven30/marrow/marrow/{}", task.id)
+        format!("task:seven30/marrow/marrow/{}", task.workload)
     );
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'browser-tunnel'",
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND name = 'browser-tunnel'",
     )
-    .bind(task.id.as_str())
+    .bind(task.workload.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("grants_issued row");
@@ -934,26 +937,32 @@ async fn terminal_release_preserves_exact_task_identity_and_other_tasks() {
         .unwrap();
     let mut conn = db.connect().await;
     let snapshot: Value =
-        sqlx::query_scalar("SELECT claims FROM deskplane_cleanup WHERE task_id = $1")
-            .bind(first.id.as_str())
+        sqlx::query_scalar("SELECT claims FROM deskplane_cleanup WHERE workload_id = $1")
+            .bind(first.workload.as_str())
             .fetch_one(&mut conn)
             .await
             .unwrap();
     assert!(!snapshot.to_string().contains(original));
     // Grant revocation is independent; only the post-teardown cleanup worker releases browsers.
     broker
-        .revoke_except_models(&mut conn, &first.id)
+        .revoke_except_models(&mut conn, &first.workload)
         .await
         .unwrap();
-    broker.revoke(&mut conn, &first.id).await.unwrap();
+    broker.revoke(&mut conn, &first.workload).await.unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
-    broker.cleanup_task(&store, &first.id).await.unwrap();
-    broker.cleanup_task(&store, &first.id).await.unwrap();
-    let pending: Vec<String> = sqlx::query_scalar("SELECT task_id FROM deskplane_cleanup")
+    broker
+        .cleanup_workload(&store, &first.workload)
+        .await
+        .unwrap();
+    broker
+        .cleanup_workload(&store, &first.workload)
+        .await
+        .unwrap();
+    let pending: Vec<String> = sqlx::query_scalar("SELECT workload_id FROM deskplane_cleanup")
         .fetch_all(&mut conn)
         .await
         .unwrap();
-    assert_eq!(pending, vec![other.id.to_string()]);
+    assert_eq!(pending, vec![other.workload.to_string()]);
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     assert!(
@@ -1015,15 +1024,15 @@ async fn failed_release_is_durable_and_sweep_retries_after_crash() {
         .await
         .unwrap();
     let mut conn = db.connect().await;
-    broker.revoke(&mut conn, &task.id).await.unwrap();
+    broker.revoke(&mut conn, &task.workload).await.unwrap();
     assert!(
-        daimyo_store::grants::list_unrevoked_for_task(&mut conn, &task.id)
+        daimyo_store::grants::list_unrevoked_for(&mut conn, &task.workload)
             .await
             .unwrap()
             .is_empty()
     );
     let err = broker
-        .cleanup_task(&store, &task.id)
+        .cleanup_workload(&store, &task.workload)
         .await
         .unwrap_err()
         .to_string();
@@ -1031,8 +1040,8 @@ async fn failed_release_is_durable_and_sweep_retries_after_crash() {
     assert!(!err.contains("sensitive upstream body"));
     assert!(!err.contains("Bearer"));
     let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE task_id = $1")
-            .bind(task.id.as_str())
+        sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE workload_id = $1")
+            .bind(task.workload.as_str())
             .fetch_one(&mut conn)
             .await
             .unwrap();
@@ -1048,10 +1057,13 @@ async fn failed_release_is_durable_and_sweep_retries_after_crash() {
     // This task has no owner row, exercising the crash/orphan fallback.
     let restarted = Arc::new(broker_with_release(Arc::new(secrets()), target));
     // A second hook before the durable retry deadline must not issue another call.
-    restarted.cleanup_task(&store, &task.id).await.unwrap();
+    restarted
+        .cleanup_workload(&store, &task.workload)
+        .await
+        .unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
-    sqlx::query("UPDATE deskplane_cleanup SET next_attempt_at = now() WHERE task_id = $1")
-        .bind(task.id.as_str())
+    sqlx::query("UPDATE deskplane_cleanup SET next_attempt_at = now() WHERE workload_id = $1")
+        .bind(task.workload.as_str())
         .execute(&mut conn)
         .await
         .unwrap();
@@ -1070,6 +1082,8 @@ async fn failed_release_is_durable_and_sweep_retries_after_crash() {
 
 #[tokio::test]
 async fn superseding_a_grant_does_not_release_a_live_task() {
+    use daimyo_store::tasks::{self, NewTask};
+    use daimyo_types::task::TaskState;
     use wiremock::MockServer;
     let server = MockServer::start().await;
     let broker = broker_with_release(
@@ -1080,20 +1094,31 @@ async fn superseding_a_grant_does_not_release_a_live_task() {
     let store = db.store().await;
     let task = context();
     let mut conn = db.connect().await;
-    daimyo_store::sessions::insert(
+    // The task is still running: superseding or revoking a set must not
+    // release the browser session its cleanup intent names.
+    tasks::insert(
         &mut conn,
-        &daimyo_store::sessions::NewSession {
-            id: parse(task.id.as_str()),
+        &NewTask {
+            id: task_id(&task),
             org: task.org.clone(),
             project: task.project.clone(),
             agent: task.agent.clone(),
+            operation: parse("shape"),
             revision: task.revision.clone(),
-            turn_operation: parse("shape"),
-            owner: "user:shdrch".into(),
-            state: daimyo_types::session::SessionState::Hot,
-            idle_ttl_s: 600,
-            max_lifetime_s: 3600,
-            expires_at: task.deadline,
+            state: TaskState::Running,
+            input: json!({}),
+            trigger: json!({"kind": "api", "by": "user:shdrch"}),
+            principal: "user:shdrch".into(),
+            act: None,
+            deadline: task.deadline,
+            session_id: None,
+            files: json!([]),
+            outcome: None,
+            endpoint: None,
+            config_version: 0,
+            fingerprint: None,
+            turn: None,
+            parent_turn: None,
         },
     )
     .await
@@ -1110,7 +1135,7 @@ async fn superseding_a_grant_does_not_release_a_live_task() {
         .await
         .unwrap();
     broker
-        .revoke_set(&mut conn, &task.id, &set.id)
+        .revoke_set(&mut conn, &task.workload, &set.id)
         .await
         .unwrap();
     broker
@@ -1126,12 +1151,13 @@ async fn superseding_a_grant_does_not_release_a_live_task() {
         .unwrap();
     Arc::new(broker).cleanup_once(&store).await.unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
-    let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE task_id = $1")
-            .bind(task.id.as_str())
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deskplane_cleanup WHERE workload_id = $1 AND workload_kind = 'task'",
+    )
+    .bind(task.workload.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
     assert_eq!(
         pending, 1,
         "terminal cleanup survives grant renewal/revocation"
@@ -1164,7 +1190,7 @@ async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
         tasks::insert(
             &mut conn,
             &NewTask {
-                id: task.id.clone(),
+                id: task_id(&task),
                 org: task.org.clone(),
                 project: task.project.clone(),
                 agent: task.agent.clone(),
@@ -1190,11 +1216,11 @@ async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
         .unwrap();
         if state == TaskState::TimedOut {
             sqlx::query("UPDATE tasks SET backend_handle = '{}'::jsonb WHERE id = $1")
-                .bind(task.id.as_str())
+                .bind(task.workload.as_str())
                 .execute(&mut conn)
                 .await
                 .unwrap();
-            blocked = Some(task.id.clone());
+            blocked = Some(task_id(&task));
         }
         let mut grant = http_task_token_grant();
         // The MCP transport uses the same canonical API release contract.
@@ -1233,7 +1259,10 @@ async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
         .execute(&mut conn)
         .await
         .unwrap();
-    broker.cleanup_task(&store, &blocked).await.unwrap();
+    broker
+        .cleanup_workload(&store, &Workload::Task(blocked))
+        .await
+        .unwrap();
     assert_eq!(
         server.received_requests().await.unwrap().len(),
         terminal_count
@@ -1338,12 +1367,126 @@ async fn concurrent_cleanup_workers_claim_one_release_attempt() {
         .await
         .unwrap();
     let (first, second) = tokio::join!(
-        broker.cleanup_task(&store, &task.id),
-        broker.cleanup_task(&store, &task.id)
+        broker.cleanup_workload(&store, &task.workload),
+        broker.cleanup_workload(&store, &task.workload)
     );
     first.unwrap();
     second.unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn migrated_session_cleanup_releases_with_the_original_task_subject() {
+    use daimyo_store::sessions::{self, NewSession};
+    use daimyo_types::session::SessionState;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sessions/release"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let broker = Arc::new(broker_with_release(
+        Arc::new(secrets()),
+        Url::parse(&format!("{}/api/sessions/release", server.uri())).unwrap(),
+    ));
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let session = daimyo_types::ids::SessionId::generate();
+    let mut ctx = context();
+    ctx.workload = Workload::Session(session.clone());
+    ctx.session = Some(session.clone());
+    let subject = format!("task:{}/{}/{}/{}", ctx.org, ctx.project, ctx.agent, session);
+    let mut conn = db.connect().await;
+    sessions::insert(
+        &mut conn,
+        &NewSession {
+            id: session.clone(),
+            org: ctx.org.clone(),
+            project: ctx.project.clone(),
+            agent: ctx.agent.clone(),
+            revision: ctx.revision.clone(),
+            turn_operation: parse("shape"),
+            owner: subject.clone(),
+            state: SessionState::Closed,
+            idle_ttl_s: 600,
+            max_lifetime_s: 3600,
+            expires_at: ctx.deadline,
+        },
+    )
+    .await
+    .unwrap();
+    broker
+        .mint(
+            &store,
+            &ctx,
+            None,
+            &[http_task_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Reconstruct the pre-0045 schema and serialized TaskClaims, then exercise
+    // the actual migration rather than duplicating its JSON rewrite in Rust.
+    sqlx::raw_sql(
+        "UPDATE deskplane_cleanup SET claims = (claims - 'workload') || \
+             jsonb_build_object('task', workload_id); \
+         ALTER TABLE grants_issued DROP CONSTRAINT grants_issued_workload_kind_check, \
+             DROP COLUMN workload_kind; \
+         ALTER TABLE grants_issued RENAME COLUMN workload_id TO task_id; \
+         ALTER INDEX grants_issued_workload_idx RENAME TO grants_issued_task_idx; \
+         ALTER TABLE deskplane_cleanup DROP CONSTRAINT deskplane_cleanup_workload_kind_check, \
+             DROP COLUMN workload_kind; \
+         ALTER TABLE deskplane_cleanup RENAME COLUMN workload_id TO task_id; \
+         ALTER TABLE sandboxes DROP CONSTRAINT sandboxes_owner_kind_check;",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../daimyo-store/migrations/0045_workload_identity.sql"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let (kind, snapshot): (String, Value) = sqlx::query_as(
+        "SELECT workload_kind, claims FROM deskplane_cleanup WHERE workload_id = $1",
+    )
+    .bind(session.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(kind, "session");
+    let claims: daimyo_identity::TaskClaims = serde_json::from_value(snapshot).unwrap();
+    assert_eq!(claims.workload.kind().as_str(), "task");
+    let owner: String = sqlx::query_scalar("SELECT owner FROM sessions WHERE id = $1")
+        .bind(session.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(owner, subject.replacen("task:", "session:", 1));
+
+    broker.cleanup_once(&store).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let auth = requests[0]
+        .headers
+        .get("authorization")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let released = token_claims(auth.strip_prefix("Bearer ").unwrap());
+    assert_eq!(released["sub"], subject);
+    assert_eq!(released["purpose"], "deskplane-release");
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0);
 }
 
 #[tokio::test]
@@ -1365,23 +1508,27 @@ async fn closed_session_waits_for_durable_retiring_pod_completion() {
     ));
     let db = TestDb::new().await;
     let store = db.store().await;
-    let task = context();
-    let session: daimyo_types::ids::SessionId = parse(task.id.as_str());
+    let session = daimyo_types::ids::SessionId::generate();
+    let mut session_context = context();
+    // A session pod's grants name the session, not a turn: cleanup waits on the
+    // session row and its pod handles.
+    session_context.workload = Workload::Session(session.clone());
+    session_context.session = Some(session.clone());
     let mut conn = db.connect().await;
     sessions::insert(
         &mut conn,
         &NewSession {
             id: session.clone(),
-            org: task.org.clone(),
-            project: task.project.clone(),
-            agent: task.agent.clone(),
-            revision: task.revision.clone(),
+            org: session_context.org.clone(),
+            project: session_context.project.clone(),
+            agent: session_context.agent.clone(),
+            revision: session_context.revision.clone(),
             turn_operation: parse("shape"),
             owner: "user:shdrch".into(),
             state: SessionState::Closed,
             idle_ttl_s: 600,
             max_lifetime_s: 3600,
-            expires_at: task.deadline,
+            expires_at: session_context.deadline,
         },
     )
     .await
@@ -1393,7 +1540,7 @@ async fn closed_session_waits_for_durable_retiring_pod_completion() {
     broker
         .mint(
             &store,
-            &task,
+            &session_context,
             None,
             &[http_task_token_grant()],
             &parse("shape"),
@@ -1463,8 +1610,8 @@ async fn remint_during_release_preserves_new_cleanup_generation() {
     let pending = {
         let broker = broker.clone();
         let store = store.share();
-        let id = task.id.clone();
-        tokio::spawn(async move { broker.cleanup_task(&store, &id).await })
+        let workload = task.workload.clone();
+        tokio::spawn(async move { broker.cleanup_workload(&store, &workload).await })
     };
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while server.received_requests().await.unwrap().is_empty() {
@@ -1487,13 +1634,16 @@ async fn remint_during_release_preserves_new_cleanup_generation() {
     pending.await.unwrap().unwrap();
     let mut conn = db.connect().await;
     let generation: i64 =
-        sqlx::query_scalar("SELECT generation FROM deskplane_cleanup WHERE task_id = $1")
-            .bind(task.id.as_str())
+        sqlx::query_scalar("SELECT generation FROM deskplane_cleanup WHERE workload_id = $1")
+            .bind(task.workload.as_str())
             .fetch_one(&mut conn)
             .await
             .unwrap();
     assert_eq!(generation, 2);
-    broker.cleanup_task(&store, &task.id).await.unwrap();
+    broker
+        .cleanup_workload(&store, &task.workload)
+        .await
+        .unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
@@ -1528,16 +1678,24 @@ async fn permanent_release_errors_park_identity_without_losing_recovery_state() 
         .unwrap();
     let mut conn = db.connect().await;
     for _ in 0..3 {
-        sqlx::query("UPDATE deskplane_cleanup SET next_attempt_at = now() WHERE task_id = $1")
-            .bind(task.id.as_str())
+        sqlx::query("UPDATE deskplane_cleanup SET next_attempt_at = now() WHERE workload_id = $1")
+            .bind(task.workload.as_str())
             .execute(&mut conn)
             .await
             .unwrap();
-        assert!(broker.cleanup_task(&store, &task.id).await.is_err());
+        assert!(
+            broker
+                .cleanup_workload(&store, &task.workload)
+                .await
+                .is_err()
+        );
     }
-    let parked: bool = sqlx::query_scalar("SELECT next_attempt_at = 'infinity'::timestamptz FROM deskplane_cleanup WHERE task_id = $1")
-        .bind(task.id.as_str()).fetch_one(&mut conn).await.unwrap();
+    let parked: bool = sqlx::query_scalar("SELECT next_attempt_at = 'infinity'::timestamptz FROM deskplane_cleanup WHERE workload_id = $1")
+        .bind(task.workload.as_str()).fetch_one(&mut conn).await.unwrap();
     assert!(parked);
-    broker.cleanup_task(&store, &task.id).await.unwrap();
+    broker
+        .cleanup_workload(&store, &task.workload)
+        .await
+        .unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
 }

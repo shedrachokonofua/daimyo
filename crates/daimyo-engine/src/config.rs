@@ -143,16 +143,16 @@ pub(crate) async fn configure_git_identity(
         .engine_tx()
         .await
         .map_err(|err| err.to_string())?;
-    let row = daimyo_store::orgs::get(&mut tx, launch.task.org.as_str())
+    let row = daimyo_store::orgs::get(&mut tx, launch.target.org.as_str())
         .await
         .map_err(|err| err.to_string())?
-        .ok_or_else(|| format!("org {} is gone", launch.task.org))?;
+        .ok_or_else(|| format!("org {} is gone", launch.target.org))?;
     let org: daimyo_types::crd::OrgSpec =
         serde_json::from_value(row.spec).map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
     daimyo_launcher::git_identity_env(
         &mut launch.env,
-        &launch.task,
+        &launch.target,
         org.git.map(|git| git.identity).unwrap_or_default(),
         deps.cfg.git_identity_email_domain.as_deref(),
     );

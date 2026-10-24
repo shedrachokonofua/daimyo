@@ -22,6 +22,7 @@ use daimyo_types::ids::{AgentName, OperationName, ProjectName};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -476,7 +477,12 @@ async fn authorize_runner(
         Problem::new(ProblemKind::PolicyDenied)
             .with_detail("only the workflow-runner task may report script calls")
     };
-    let Principal::Task { org, task, .. } = principal else {
+    let Principal::Workload {
+        org,
+        workload: Workload::Task(task),
+        ..
+    } = principal
+    else {
         return Err(denied());
     };
     if org.as_str() != run.org_id {

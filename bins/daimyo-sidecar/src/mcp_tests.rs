@@ -256,7 +256,7 @@ fn mcp_grants_with(
     tools: Option<Vec<daimyo_types::tool_policy::McpTool>>,
 ) -> GrantsFile {
     GrantsFile::new(
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
         vec![IssuedGrant::Mcp {
             name: "web".into(),
             upstream: upstream.parse().unwrap(),
@@ -273,7 +273,7 @@ fn mcp_grants_with(
 /// through network policy).
 fn unauthenticated_mcp_grants(upstream: &str, tools: Option<Vec<String>>) -> GrantsFile {
     GrantsFile::new(
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
         vec![IssuedGrant::Mcp {
             name: "web".into(),
             upstream: upstream.parse().unwrap(),

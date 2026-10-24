@@ -1,13 +1,12 @@
 //! The sidecar's client of the Daimyo API for tool approvals (§9.4).
 //!
-//! An `ask` decision parks the call on an approval through the task's own
-//! Daimyo API grant (`POST /v1/tasks/{id}/tool-approvals`), polls it until it
+//! An `ask` decision parks the call on an approval through the workload's own
+//! Daimyo API grant (`POST /v1/tasks/{id}/tool-approvals` for a task,
+//! `POST /v1/sessions/{id}/tool-approvals` for a session), polls it until it
 //! resolves or expires. Rule, person, session-scope and expiry decisions are
-//! audited through `POST /v1/tasks/{id}/tool-calls`. The credential
+//! audited through the matching `tool-calls` route. The credential
 //! never leaves the sidecar: the client sends the API grant's task token
-//! itself, and the routes accept only the task's own token.
-//! The grants file's task identity may name a session; the API resolves its
-//! running turn while these request paths and payloads stay unchanged.
+//! itself, and the routes accept only the workload's own token.
 //!
 //! A grants file without an API grant (the conformance kit's in-memory
 //! grants) has no client, and the policy engine fails every `ask` closed.
@@ -71,8 +70,9 @@ pub struct ApprovalApi {
     upstream: Url,
     /// The task token the API grant carries.
     token: String,
-    /// The task or session identity in the grants file, not a resolved turn.
-    task: String,
+    /// The workload identity in the grants file: its kind picks the API
+    /// route, its id names the task or session.
+    workload: daimyo_types::workload::Workload,
     client: reqwest::Client,
 }
 
@@ -89,12 +89,23 @@ impl ApprovalApi {
         Some(Self {
             upstream,
             token,
-            task: grants.task.to_string(),
+            workload: grants.workload.clone(),
             client: reqwest::Client::builder()
                 .timeout(REQUEST_TIMEOUT)
                 .build()
                 .expect("reqwest client builds"),
         })
+    }
+
+    /// The API root the workload's routes live under: `/v1/tasks/{id}/` for
+    /// a task, `/v1/sessions/{id}/` for a session.
+    fn root(&self) -> String {
+        match self.workload {
+            daimyo_types::workload::Workload::Task(_) => format!("/v1/tasks/{}/", self.workload),
+            daimyo_types::workload::Workload::Session(_) => {
+                format!("/v1/sessions/{}/", self.workload)
+            }
+        }
     }
 
     /// Parks `call` on an approval (§9.4), returning the parked approval's
@@ -116,7 +127,7 @@ impl ApprovalApi {
             "timeoutSecs": timeout_secs,
         });
         let response = self
-            .post(&format!("/v1/tasks/{}/tool-approvals", self.task), &body)
+            .post(&format!("{}tool-approvals", self.root()), &body)
             .await?;
         let parsed: Value = response.json().await.map_err(ApprovalError::Transport)?;
         if parsed.get("allowed").and_then(Value::as_bool) == Some(true) {
@@ -144,7 +155,7 @@ impl ApprovalApi {
         approval: &str,
         deadline: std::time::Instant,
     ) -> Result<ApprovalPoll, ApprovalError> {
-        let path = format!("/v1/tasks/{}/tool-approvals/{approval}", self.task);
+        let path = format!("{}tool-approvals/{approval}", self.root());
         let mut retry = POLL_RETRY_BASE;
         loop {
             let read = match self.get(&path).await {
@@ -186,7 +197,7 @@ impl ApprovalApi {
             "policy": policy,
             "decision": decision.as_str(),
         });
-        self.post(&format!("/v1/tasks/{}/tool-calls", self.task), &body)
+        self.post(&format!("{}tool-calls", self.root()), &body)
             .await?;
         Ok(())
     }
@@ -333,7 +344,7 @@ mod tests {
 
     fn grants(upstream: Url) -> GrantsFile {
         GrantsFile {
-            task: SESSION.parse().unwrap(),
+            workload: daimyo_types::workload::Workload::Session(SESSION.parse().unwrap()),
             grants: vec![IssuedGrant::DaimyoApi {
                 name: "daimyo_api".into(),
                 upstream,
@@ -349,9 +360,12 @@ mod tests {
     async fn session_grants_identity_is_used_for_park_poll_and_audit() {
         let requests = Requests::default();
         let app = axum::Router::new()
-            .route("/v1/tasks/{task}/tool-approvals", post(record))
-            .route("/v1/tasks/{task}/tool-approvals/{approval}", get(record))
-            .route("/v1/tasks/{task}/tool-calls", post(record))
+            .route("/v1/sessions/{session}/tool-approvals", post(record))
+            .route(
+                "/v1/sessions/{session}/tool-approvals/{approval}",
+                get(record),
+            )
+            .route("/v1/sessions/{session}/tool-calls", post(record))
             .with_state(requests.clone());
         let (upstream, server) = spawn(app).await;
         let api = ApprovalApi::from_grants(&grants(upstream)).unwrap();
@@ -378,19 +392,19 @@ mod tests {
             vec![
                 RecordedRequest {
                     method: Method::POST,
-                    path: format!("/v1/tasks/{SESSION}/tool-approvals"),
+                    path: format!("/v1/sessions/{SESSION}/tool-approvals"),
                     authorization: format!("Bearer {TOKEN}"),
                     body: json!({"server": "mcp", "tool": "read", "args": args, "policy": "ask", "timeoutSecs": 60}),
                 },
                 RecordedRequest {
                     method: Method::GET,
-                    path: format!("/v1/tasks/{SESSION}/tool-approvals/approval"),
+                    path: format!("/v1/sessions/{SESSION}/tool-approvals/approval"),
                     authorization: format!("Bearer {TOKEN}"),
                     body: Value::Null,
                 },
                 RecordedRequest {
                     method: Method::POST,
-                    path: format!("/v1/tasks/{SESSION}/tool-calls"),
+                    path: format!("/v1/sessions/{SESSION}/tool-calls"),
                     authorization: format!("Bearer {TOKEN}"),
                     body: json!({"server": "mcp", "tool": "read", "policy": "ask", "decision": "allow"}),
                 },
@@ -402,7 +416,7 @@ mod tests {
     #[tokio::test]
     async fn conflict_reports_no_running_turn_without_exposing_problem_body_or_args() {
         let app = axum::Router::new().route(
-            "/v1/tasks/{task}/tool-approvals",
+            "/v1/sessions/{session}/tool-approvals",
             post(|| async {
                 (
                     StatusCode::CONFLICT,

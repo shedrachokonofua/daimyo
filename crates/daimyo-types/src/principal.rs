@@ -3,11 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+use crate::workload::Workload;
 
 /// The authenticated caller of a request.
 ///
 /// `User` and `Service` principals come from inbound OIDC tokens (§7.1, P1);
-/// `Task` principals come from task tokens issued by Daimyo (§7.2).
+/// `Workload` principals come from task tokens issued by Daimyo (§7.2), which
+/// identify either a one-shot task or a session pod.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Principal {
     /// A human user; `sub` is `user:<id>`.
@@ -27,17 +29,18 @@ pub enum Principal {
         /// Prefixed principal id, e.g. `ci:seven30/marrow`.
         id: String,
     },
-    /// The workload identity of a task, presented through the sidecar.
-    Task {
-        /// Organization that owns the task.
+    /// The workload identity of a task or a session, presented through the
+    /// sidecar.
+    Workload {
+        /// Organization that owns the workload.
         org: OrgName,
         /// Project the agent belongs to.
         project: ProjectName,
-        /// Agent the task executes.
+        /// Agent the workload executes.
         agent: AgentName,
-        /// The task itself.
-        task: TaskId,
-        /// Revision the task pins.
+        /// The task or session itself.
+        workload: Workload,
+        /// Revision the workload pins.
         revision: RevisionId,
         /// Delegation chain, innermost first (§7.3).
         act: Option<Actor>,
@@ -50,7 +53,7 @@ impl Principal {
         match self {
             Principal::User { org, .. }
             | Principal::Service { org, .. }
-            | Principal::Task { org, .. } => org,
+            | Principal::Workload { org, .. } => org,
         }
     }
 
@@ -59,13 +62,13 @@ impl Principal {
         match self {
             Principal::User { id, .. } => format!("user:{id}"),
             Principal::Service { id, .. } => id.clone(),
-            Principal::Task {
+            Principal::Workload {
                 org,
                 project,
                 agent,
-                task,
+                workload,
                 ..
-            } => task_sub(org, project, agent, task),
+            } => workload_sub(org, project, agent, workload),
         }
     }
 
@@ -75,24 +78,44 @@ impl Principal {
     pub fn person(&self) -> Option<&str> {
         match self {
             Principal::User { id, .. } | Principal::Service { id, .. } => Some(id),
-            Principal::Task { .. } => None,
+            Principal::Workload { .. } => None,
         }
     }
 
-    /// The task context, when this principal is a task.
-    pub fn task_id(&self) -> Option<&TaskId> {
+    /// The workload this principal runs, when it is a workload principal.
+    pub fn workload(&self) -> Option<&Workload> {
         match self {
-            Principal::Task { task, .. } => Some(task),
+            Principal::Workload { workload, .. } => Some(workload),
             _ => None,
         }
     }
+
+    /// The task id, when this principal runs a one-shot task. A session
+    /// principal has none: its identity is a session, never a task.
+    pub fn task_id(&self) -> Option<&TaskId> {
+        self.workload().and_then(Workload::task)
+    }
 }
 
-/// The `sub` of the `Task` principal of task `task` (§7.2):
-/// `task:<org>/<project>/<agent>/<task>`.
+/// The `sub` of the `Workload` principal of `workload` (§7.2):
+/// `task:<org>/<project>/<agent>/<task>` or
+/// `session:<org>/<project>/<agent>/<session>`.
 ///
 /// A task created through a call records it as its `principal`, which is how
 /// the tasks a task called are found again (§7.3).
+pub fn workload_sub(
+    org: impl std::fmt::Display,
+    project: impl std::fmt::Display,
+    agent: impl std::fmt::Display,
+    workload: &Workload,
+) -> String {
+    match workload {
+        Workload::Task(task) => task_sub(org, project, agent, task),
+        Workload::Session(session) => session_sub(org, project, agent, session),
+    }
+}
+
+/// The `sub` of a task principal (§7.2): `task:<org>/<project>/<agent>/<task>`.
 pub fn task_sub(
     org: impl std::fmt::Display,
     project: impl std::fmt::Display,
@@ -100,6 +123,17 @@ pub fn task_sub(
     task: impl std::fmt::Display,
 ) -> String {
     format!("task:{org}/{project}/{agent}/{task}")
+}
+
+/// The `sub` of a session principal (§7.2):
+/// `session:<org>/<project>/<agent>/<session>`.
+pub fn session_sub(
+    org: impl std::fmt::Display,
+    project: impl std::fmt::Display,
+    agent: impl std::fmt::Display,
+    session: impl std::fmt::Display,
+) -> String {
+    format!("session:{org}/{project}/{agent}/{session}")
 }
 
 /// One link of an RFC 8693 `act` delegation chain.
@@ -162,11 +196,11 @@ mod tests {
 
     #[test]
     fn task_sub_is_the_task_path() {
-        let principal = Principal::Task {
+        let principal = Principal::Workload {
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
-            task: TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            workload: Workload::Task(TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap()),
             revision: crate::ids::RevisionId::new("r-12").unwrap(),
             act: Some(Actor::new("user:shdrch", None)),
         };
@@ -178,6 +212,28 @@ mod tests {
             )
         );
         assert_eq!(principal.task_id().map(|r| r.to_string().len()), Some(26));
+    }
+
+    #[test]
+    fn session_sub_uses_the_session_prefix() {
+        let session = crate::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap();
+        let principal = Principal::Workload {
+            org: OrgName::new("seven30").unwrap(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("marrow").unwrap(),
+            workload: Workload::Session(session.clone()),
+            revision: crate::ids::RevisionId::new("r-12").unwrap(),
+            act: None,
+        };
+        assert_eq!(
+            principal.sub(),
+            format!("session:seven30/marrow/marrow/{session}")
+        );
+        assert_eq!(
+            principal.workload().and_then(Workload::session),
+            Some(&session)
+        );
+        assert_eq!(principal.task_id(), None);
     }
 
     #[test]

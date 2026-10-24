@@ -262,7 +262,7 @@ fn eval_when(expr: &Expr, tool: &str, args: &Value, context: &ToolPolicyContext)
     scope.add("tool", json!(tool));
     scope.add("args", args.clone());
     scope.add("agent", json!(context.agent));
-    scope.add("task", json!(context.task));
+    scope.add("task", json!(context.id));
     scope.add("session", json!(context.session.as_deref().unwrap_or("")));
     scope.add("principal", json!(context.principal()));
     match expr.eval(&scope, "tool policy when") {
@@ -380,7 +380,9 @@ mod tests {
             });
         }
         GrantsFile {
-            task: TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            workload: daimyo_types::workload::Workload::Task(
+                TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            ),
             grants,
             tool_policies: Some(policies),
             journal: None,
@@ -393,7 +395,8 @@ mod tests {
             org: "qa".into(),
             project: "e2e".into(),
             agent: "researcher".into(),
-            task: "01J9Z8GYB2M3N4P5Q6R7S8T9V0".into(),
+            id: "01J9Z8GYB2M3N4P5Q6R7S8T9V0".into(),
+            workload_kind: daimyo_types::workload::WorkloadKind::Task,
             session: Some("01JSESSION0000000000000000".into()),
         }
     }
@@ -410,7 +413,9 @@ mod tests {
     #[test]
     fn a_file_without_policies_has_no_gate() {
         let file = GrantsFile::new(
-            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            daimyo_types::workload::Workload::Task(
+                TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            ),
             Vec::new(),
         );
         assert!(PolicyGate::from_grants(&file).is_none());

@@ -7,14 +7,16 @@ use chrono::{DateTime, Duration, Utc};
 use daimyo_identity::{TaskClaims, TaskTokenIssuer};
 use daimyo_store::Store;
 use daimyo_store::grants::{self, GrantRow};
-use daimyo_types::contract::{InterruptedToolCall, TaskContext};
+use daimyo_types::contract::InterruptedToolCall;
 use daimyo_types::crd::{GrantAuth, GrantSpec, SecretRef};
 use daimyo_types::grants::{GrantCredential, GrantsFile, IssuedGrant, JournalSink, SecretString};
-use daimyo_types::ids::{OperationName, OrgName, TaskId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId};
 use daimyo_types::principal::Actor;
+use daimyo_types::task::TriggerInfo;
 use daimyo_types::tool_policy::{
     DEFAULT_APPROVAL_TIMEOUT_SECS, ToolPolicies, ToolPolicyContext, ToolPolicyEntry,
 };
+use daimyo_types::workload::Workload;
 use sqlx::postgres::PgConnection;
 use url::Url;
 
@@ -124,6 +126,35 @@ impl BrokerConfig {
     }
 }
 
+/// The facts a mint is made for: the workload identity, the metadata that
+/// names its credentials, and the deadline they expire with.
+///
+/// A one-shot task and a session pod both mint grants, but only a task has a
+/// task id. Carrying the [`Workload`] here keeps a session mint from wearing
+/// a fabricated task id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MintContext {
+    /// The task or session the grants are minted for.
+    pub workload: Workload,
+    /// Organization that owns the workload.
+    pub org: OrgName,
+    /// Project the agent belongs to.
+    pub project: ProjectName,
+    /// Agent the workload executes.
+    pub agent: AgentName,
+    /// Revision the workload pins.
+    pub revision: RevisionId,
+    /// When the workload's credentials must stop working.
+    pub deadline: DateTime<Utc>,
+    /// How the workload was started.
+    pub trigger: TriggerInfo,
+    /// The session a turn belongs to, or the session itself for a session
+    /// pod; `None` for a one-shot task. It widens an `s3` grant's `<self>`
+    /// with `sessions/<id>/` (§11c.2) and is what a policy rule sees as the
+    /// session.
+    pub session: Option<SessionId>,
+}
+
 /// Mints per-task grants and revokes them when the task ends (§9).
 pub struct Broker {
     models: Arc<dyn ModelKeys>,
@@ -221,13 +252,13 @@ impl Broker {
     pub async fn mint(
         &self,
         store: &Store,
-        task: &TaskContext,
+        context: &MintContext,
         owner: Option<&str>,
         grants: &[GrantSpec],
         operation: &OperationName,
         act: Option<Actor>,
     ) -> Result<GrantsFile> {
-        self.mint_set(store, task, owner, grants, operation, act)
+        self.mint_set(store, context, owner, grants, operation, act)
             .await
             .map(|set| set.file)
     }
@@ -239,13 +270,13 @@ impl Broker {
     pub async fn mint_set(
         &self,
         store: &Store,
-        task: &TaskContext,
+        context: &MintContext,
         owner: Option<&str>,
         grants: &[GrantSpec],
         operation: &OperationName,
         act: Option<Actor>,
     ) -> Result<MintedSet> {
-        self.mint_set_inner(store, task, owner, grants, operation, act, None)
+        self.mint_set_inner(store, context, owner, grants, operation, act, None)
             .await
     }
 
@@ -254,14 +285,14 @@ impl Broker {
     pub async fn mint_set_for_secret(
         &self,
         store: &Store,
-        task: &TaskContext,
+        context: &MintContext,
         owner: Option<&str>,
         grants: &[GrantSpec],
         operation: &OperationName,
         act: Option<Actor>,
         binding: &SecretBinding,
     ) -> Result<MintedSet> {
-        self.mint_set_inner(store, task, owner, grants, operation, act, Some(binding))
+        self.mint_set_inner(store, context, owner, grants, operation, act, Some(binding))
             .await
     }
 
@@ -269,7 +300,7 @@ impl Broker {
     async fn mint_set_inner(
         &self,
         store: &Store,
-        task: &TaskContext,
+        context: &MintContext,
         owner: Option<&str>,
         grants: &[GrantSpec],
         operation: &OperationName,
@@ -282,12 +313,12 @@ impl Broker {
             ));
         }
         let mut conn = store.engine_conn().await?;
-        check_grants(&mut conn, &task.org, grants).await?;
-        let mut recorder = Recorder::new(task);
+        check_grants(&mut conn, &context.org, grants).await?;
+        let mut recorder = Recorder::new(context);
         match self
             .mint_recorded(
                 &mut conn,
-                task,
+                context,
                 owner,
                 grants,
                 operation,
@@ -298,8 +329,8 @@ impl Broker {
             .await
         {
             Ok(issued) => {
-                let policies = self.tool_policies(&mut conn, task, &issued).await?;
-                let file = GrantsFile::new(task.id.clone(), issued);
+                let policies = self.tool_policies(&mut conn, context, &issued).await?;
+                let file = GrantsFile::new(context.workload.clone(), issued);
                 // The policy block is what makes the sidecar enforce tool
                 // permissions at all: without it, only the bare allowlists
                 // apply and no `ask` or `deny` is honoured (§9.4).
@@ -319,7 +350,7 @@ impl Broker {
         }
     }
 
-    /// The tool permission policies of one task's grants file (§9.4): the
+    /// The tool permission policies of one workload's grants file (§9.4): the
     /// org's entries, the pinned revision's harness entries and the `mcp`
     /// grants' tool lists, with the timeout an `ask` approval waits and the
     /// call context CEL rules see.
@@ -330,11 +361,11 @@ impl Broker {
     pub async fn tool_policies(
         &self,
         conn: &mut PgConnection,
-        task: &TaskContext,
+        context: &MintContext,
         issued: &[IssuedGrant],
     ) -> Result<Option<ToolPolicies>> {
-        let org = org_tool_policies(conn, &task.org).await?;
-        let harness = revision_tool_policies(conn, task).await?;
+        let org = org_tool_policies(conn, &context.org).await?;
+        let harness = revision_tool_policies(conn, context).await?;
         if !carries_policy_block(&org, &harness, issued) {
             return Ok(None);
         }
@@ -343,11 +374,12 @@ impl Broker {
             harness,
             approval_timeout_secs: self.cfg.tool_approval_timeout_secs,
             context: ToolPolicyContext {
-                org: task.org.to_string(),
-                project: task.project.to_string(),
-                agent: task.agent.to_string(),
-                task: task.id.to_string(),
-                session: task.session.as_ref().map(|session| session.id.to_string()),
+                org: context.org.to_string(),
+                project: context.project.to_string(),
+                agent: context.agent.to_string(),
+                id: context.workload.to_string(),
+                workload_kind: context.workload.kind(),
+                session: context.session.as_ref().map(ToString::to_string),
             },
         }))
     }
@@ -358,7 +390,7 @@ impl Broker {
     async fn mint_recorded(
         &self,
         conn: &mut PgConnection,
-        task: &TaskContext,
+        context: &MintContext,
         owner: Option<&str>,
         grants: &[GrantSpec],
         operation: &OperationName,
@@ -383,9 +415,9 @@ impl Broker {
                         .models
                         .create(ModelKeyRequest::new(
                             model.budget_usd,
-                            duration_seconds(task.deadline),
+                            duration_seconds(context.deadline),
                             model.models.clone(),
-                            task_metadata(task),
+                            workload_metadata(context),
                         ))
                         .await?;
                     recorder
@@ -399,16 +431,17 @@ impl Broker {
                 }
                 (None, Some(git_grant), None, None, None, None, None) => {
                     if git_identity.is_none() {
-                        git_identity = Some(self.mint_git_identity(conn, task, grants).await?);
+                        git_identity = Some(self.mint_git_identity(conn, context, grants).await?);
                     }
                     let (token, external_ref) =
                         git_identity.as_ref().expect("git identity initialized");
                     recorder
                         .record(conn, &spec.name, KIND_GIT, external_ref.clone())
                         .await?;
+
                     issued.push(IssuedGrant::Git {
                         name: spec.name.clone(),
-                        upstream: self.git_upstream(conn, &task.org).await?,
+                        upstream: self.git_upstream(conn, &context.org).await?,
                         repo: git_grant.repo.clone(),
                         access: git_grant.access,
                         token: token.clone(),
@@ -416,13 +449,13 @@ impl Broker {
                 }
                 (None, None, Some(http), None, None, None, None) => {
                     let credential = self
-                        .grant_credential(task, http.auth.as_ref(), operation, act.clone())
+                        .grant_credential(context, http.auth.as_ref(), operation, act.clone())
                         .await?;
                     recorder.record(conn, &spec.name, KIND_HTTP, None).await?;
                     self.record_deskplane_cleanup(
                         conn,
                         recorder,
-                        task,
+                        context,
                         operation,
                         act.clone(),
                         http.auth.as_ref(),
@@ -437,13 +470,13 @@ impl Broker {
                 }
                 (None, None, None, Some(mcp), None, None, None) => {
                     let credential = self
-                        .grant_credential(task, mcp.auth.as_ref(), operation, act.clone())
+                        .grant_credential(context, mcp.auth.as_ref(), operation, act.clone())
                         .await?;
                     recorder.record(conn, &spec.name, KIND_MCP, None).await?;
                     self.record_deskplane_cleanup(
                         conn,
                         recorder,
-                        task,
+                        context,
                         operation,
                         act.clone(),
                         mcp.auth.as_ref(),
@@ -457,14 +490,14 @@ impl Broker {
                     });
                 }
                 (None, None, None, None, Some(s3), None, None) => {
-                    let grant = self.s3_grant(conn, task, owner, spec, s3).await?;
+                    let grant = self.s3_grant(conn, context, owner, spec, s3).await?;
                     recorder.record(conn, &spec.name, KIND_S3, None).await?;
                     issued.push(grant);
                 }
                 (None, None, None, None, None, Some(tunnel), None) => {
                     let (aud, upstream) = Self::tunnel_info(tunnel);
                     let token = self
-                        .mint_task_token(task, aud, operation, act.clone())
+                        .mint_task_token(context, aud, operation, act.clone())
                         .await?;
                     recorder.record(conn, &spec.name, KIND_TUNNEL, None).await?;
                     issued.push(IssuedGrant::Tunnel {
@@ -487,10 +520,10 @@ impl Broker {
                     })?;
                     let token = issuer
                         .mint(
-                            task.org.as_str(),
+                            context.org.as_str(),
                             &kubernetes.service_account,
                             binding,
-                            task.deadline,
+                            context.deadline,
                         )
                         .await?;
                     recorder
@@ -498,7 +531,10 @@ impl Broker {
                             conn,
                             &spec.name,
                             KIND_KUBERNETES,
-                            Some(format!("{}-tasks/{}", task.org, kubernetes.service_account)),
+                            Some(format!(
+                                "{}-tasks/{}",
+                                context.org, kubernetes.service_account
+                            )),
                         )
                         .await?;
                     issued.push(IssuedGrant::Kubernetes {
@@ -519,13 +555,13 @@ impl Broker {
         let token = self
             .issuer
             .issue(TaskClaims {
-                org: task.org.clone(),
-                project: task.project.clone(),
-                agent: task.agent.clone(),
-                task: task.id.clone(),
-                revision: task.revision.clone(),
+                org: context.org.clone(),
+                project: context.project.clone(),
+                agent: context.agent.clone(),
+                workload: context.workload.clone(),
+                revision: context.revision.clone(),
                 operation: operation.clone(),
-                trigger: task.trigger.clone(),
+                trigger: context.trigger.clone(),
                 aud: DAIMYO_AUDIENCE.to_owned(),
                 exp: recorder.expires_at,
                 act,
@@ -544,18 +580,22 @@ impl Broker {
 
     /// Revokes what a failed mint created: deletes its model keys and marks
     /// its rows revoked. A key whose delete fails keeps its unrevoked row, so
-    /// the sweep deletes it once the task ends or the grant expires (§9.3).
+    /// the sweep deletes it once the workload ends or the grant expires (§9.3).
     async fn roll_back(&self, conn: &mut PgConnection, minted: &[GrantRow]) {
         let mut deleted = BTreeSet::new();
         for row in minted {
             if let Err(err) = self.delete_external(row, &mut deleted).await {
-                tracing::warn!(task = %row.task_id, grant = %row.name, error = %err,
-                    "failed mint could not delete external credential; the sweep retries");
+                tracing::warn!(
+                    workload = %row.workload,
+                    grant = %row.name,
+                    error = %err,
+                    "a failed mint could not delete its external credential; the sweep revokes it"
+                );
                 continue;
             }
             if let Err(err) = grants::mark_revoked(conn, &row.id).await {
                 tracing::warn!(
-                    task = %row.task_id,
+                    workload = %row.workload,
                     grant = %row.name,
                     error = %err,
                     "a failed mint could not mark its grant revoked"
@@ -564,20 +604,24 @@ impl Broker {
         }
     }
 
-    /// Deletes every external key of the task and marks its grants revoked.
+    /// Deletes every external key of the workload and marks its grants revoked.
     ///
-    /// Calling it again, or on a task that never had grants, does nothing.
-    pub async fn revoke(&self, conn: &mut PgConnection, task: &TaskId) -> Result<()> {
-        self.revoke_where(conn, task, |_| true).await
+    /// Calling it again, or on a workload that never had grants, does nothing.
+    pub async fn revoke(&self, conn: &mut PgConnection, workload: &Workload) -> Result<()> {
+        self.revoke_where(conn, workload, |_| true).await
     }
 
-    /// Marks every unrevoked grant of the task revoked except its model
+    /// Marks every unrevoked grant of the workload revoked except its model
     /// grants, whose LiteLLM keys stay live (§8.4).
     ///
     /// The engine uses this while the task's spend is still provisional: the
     /// sweeper reads those keys to settle the ledger row, then revokes them.
-    pub async fn revoke_except_models(&self, conn: &mut PgConnection, task: &TaskId) -> Result<()> {
-        let rows = grants::list_unrevoked_for_task(conn, task).await?;
+    pub async fn revoke_except_models(
+        &self,
+        conn: &mut PgConnection,
+        workload: &Workload,
+    ) -> Result<()> {
+        let rows = grants::list_unrevoked_for(conn, workload).await?;
         let mut deleted = BTreeSet::new();
         for row in rows.iter().filter(|row| row.kind != KIND_MODEL) {
             self.delete_external(row, &mut deleted).await?;
@@ -590,32 +634,32 @@ impl Broker {
     pub async fn revoke_set(
         &self,
         conn: &mut PgConnection,
-        task: &TaskId,
+        workload: &Workload,
         set: &str,
     ) -> Result<()> {
-        self.revoke_where(conn, task, |mint| mint == set).await
+        self.revoke_where(conn, workload, |mint| mint == set).await
     }
 
-    /// Revokes every set of the task except `keep`: what a renewed or
+    /// Revokes every set of the workload except `keep`: what a renewed or
     /// relaunched holder no longer uses.
     pub async fn revoke_superseded(
         &self,
         conn: &mut PgConnection,
-        task: &TaskId,
+        workload: &Workload,
         keep: &str,
     ) -> Result<()> {
-        self.revoke_where(conn, task, |mint| mint != keep).await
+        self.revoke_where(conn, workload, |mint| mint != keep).await
     }
 
-    /// Deletes the external keys and marks revoked the task's unrevoked
+    /// Deletes the external keys and marks revoked the workload's unrevoked
     /// rows whose mint id `pick` selects.
     async fn revoke_where(
         &self,
         conn: &mut PgConnection,
-        task: &TaskId,
+        workload: &Workload,
         pick: impl Fn(&str) -> bool,
     ) -> Result<()> {
-        let rows = grants::list_unrevoked_for_task(conn, task).await?;
+        let rows = grants::list_unrevoked_for(conn, workload).await?;
         let mut deleted = BTreeSet::new();
         for row in rows.iter().filter(|row| pick(mint_of(&row.id))) {
             self.delete_external(row, &mut deleted).await?;
@@ -641,7 +685,7 @@ impl Broker {
         &self,
         conn: &mut PgConnection,
         recorder: &Recorder,
-        task: &TaskContext,
+        context: &MintContext,
         operation: &OperationName,
         act: Option<Actor>,
         auth: Option<&GrantAuth>,
@@ -656,13 +700,13 @@ impl Broker {
             return Err(BrokerError::Grant("invalid deskplaneReleaseUrl".into()));
         }
         let claims = TaskClaims {
-            org: task.org.clone(),
-            project: task.project.clone(),
-            agent: task.agent.clone(),
-            task: task.id.clone(),
-            revision: task.revision.clone(),
+            org: context.org.clone(),
+            project: context.project.clone(),
+            agent: context.agent.clone(),
+            workload: context.workload.clone(),
+            revision: context.revision.clone(),
             operation: operation.clone(),
-            trigger: task.trigger.clone(),
+            trigger: context.trigger.clone(),
             aud: "deskplane".into(),
             exp: recorder.expires_at,
             act,
@@ -672,8 +716,8 @@ impl Broker {
         })?;
         daimyo_store::deskplane_cleanup::upsert(
             conn,
-            task.org.as_str(),
-            &task.id,
+            context.org.as_str(),
+            &context.workload,
             target.as_str(),
             &claims,
         )
@@ -690,7 +734,7 @@ impl Broker {
     /// no `auth` reads and mints nothing.
     async fn grant_credential(
         &self,
-        task: &TaskContext,
+        context: &MintContext,
         auth: Option<&GrantAuth>,
         operation: &OperationName,
         act: Option<Actor>,
@@ -715,7 +759,9 @@ impl Broker {
                 }))
             }
             GrantAuth::TaskToken { audience } => {
-                let token = self.mint_task_token(task, audience, operation, act).await?;
+                let token = self
+                    .mint_task_token(context, audience, operation, act)
+                    .await?;
                 Ok(Some(GrantCredential {
                     header: "Authorization".to_owned(),
                     token: SecretString::new(format!("Bearer {token}")),
@@ -724,10 +770,11 @@ impl Broker {
         }
     }
 
-    /// Mints a task token for `task` with `aud` = `audience`, expiring at `deadline + GRACE`.
+    /// Mints a task token for the context's workload with `aud` = `audience`,
+    /// expiring at `deadline + GRACE`.
     async fn mint_task_token(
         &self,
-        task: &TaskContext,
+        context: &MintContext,
         audience: &str,
         operation: &OperationName,
         act: Option<Actor>,
@@ -735,15 +782,15 @@ impl Broker {
         let token = self
             .issuer
             .issue(TaskClaims {
-                org: task.org.clone(),
-                project: task.project.clone(),
-                agent: task.agent.clone(),
-                task: task.id.clone(),
-                revision: task.revision.clone(),
+                org: context.org.clone(),
+                project: context.project.clone(),
+                agent: context.agent.clone(),
+                workload: context.workload.clone(),
+                revision: context.revision.clone(),
                 operation: operation.clone(),
-                trigger: task.trigger.clone(),
+                trigger: context.trigger.clone(),
                 aud: audience.to_owned(),
-                exp: task.deadline + GRACE,
+                exp: context.deadline + GRACE,
                 act,
             })
             .await?;
@@ -766,12 +813,15 @@ fn duration_seconds(deadline: DateTime<Utc>) -> String {
 }
 
 /// Metadata LiteLLM stores on the key (§9.1).
-fn task_metadata(task: &TaskContext) -> BTreeMap<String, String> {
+///
+/// The `task` key keeps its name and the bare workload id for a session pod
+/// too, so an existing dashboard or key alias keeps resolving.
+fn workload_metadata(context: &MintContext) -> BTreeMap<String, String> {
     BTreeMap::from([
-        ("org".to_owned(), task.org.to_string()),
-        ("project".to_owned(), task.project.to_string()),
-        ("agent".to_owned(), task.agent.to_string()),
-        ("task".to_owned(), task.id.to_string()),
+        ("org".to_owned(), context.org.to_string()),
+        ("project".to_owned(), context.project.to_string()),
+        ("agent".to_owned(), context.agent.to_string()),
+        ("task".to_owned(), context.workload.to_string()),
     ])
 }
 
@@ -814,13 +864,13 @@ async fn org_tool_policies(conn: &mut PgConnection, org: &OrgName) -> Result<Vec
 /// group. An image agent, or a harness agent with every group off, has none.
 async fn revision_tool_policies(
     conn: &mut PgConnection,
-    task: &TaskContext,
+    context: &MintContext,
 ) -> Result<Vec<ToolPolicyEntry>> {
     let Some(row) = daimyo_store::revisions::get(
         conn,
-        task.org.as_str(),
-        task.agent.as_str(),
-        task.revision.as_str(),
+        context.org.as_str(),
+        context.agent.as_str(),
+        context.revision.as_str(),
     )
     .await?
     else {
@@ -832,7 +882,7 @@ async fn revision_tool_policies(
     serde_json::from_value(value.clone()).map_err(|err| {
         BrokerError::Grant(format!(
             "revision {} toolPolicies does not parse: {err}",
-            task.revision
+            context.revision
         ))
     })
 }
@@ -846,7 +896,7 @@ impl Broker {
     async fn s3_grant(
         &self,
         conn: &mut PgConnection,
-        task: &TaskContext,
+        context: &MintContext,
         owner: Option<&str>,
         spec: &GrantSpec,
         s3: &daimyo_types::crd::S3Grant,
@@ -857,13 +907,13 @@ impl Broker {
                 spec.name
             ))
         })?;
-        let bucket = org_bucket(conn, &task.org).await?.ok_or_else(|| {
+        let bucket = org_bucket(conn, &context.org).await?.ok_or_else(|| {
             BrokerError::Grant(format!(
                 "grant {}: org {} has no storage bucket",
-                spec.name, task.org
+                spec.name, context.org
             ))
         })?;
-        let prefixes = resolve_s3_prefixes(&s3.prefixes, task, owner)
+        let prefixes = resolve_s3_prefixes(&s3.prefixes, context, owner)
             .map_err(|reason| s3_refusal(&spec.name, reason))?;
         Ok(IssuedGrant::S3 {
             name: spec.name.clone(),
@@ -883,7 +933,7 @@ impl Broker {
     pub async fn journal_sink(
         &self,
         conn: &mut PgConnection,
-        context: &TaskContext,
+        org: &OrgName,
         prefix: String,
         interval_secs: u64,
         start_sequence: u64,
@@ -892,9 +942,9 @@ impl Broker {
         let storage = self.cfg.storage.as_ref().ok_or_else(|| {
             BrokerError::Grant("the server has no S3 credential to journal with".to_owned())
         })?;
-        let bucket = org_bucket(conn, &context.org).await?.ok_or_else(|| {
-            BrokerError::Grant(format!("org {} has no storage bucket", context.org))
-        })?;
+        let bucket = org_bucket(conn, org)
+            .await?
+            .ok_or_else(|| BrokerError::Grant(format!("org {org} has no storage bucket")))?;
         Ok(JournalSink {
             endpoint: storage.endpoint.clone(),
             region: storage.region.clone(),
@@ -930,15 +980,16 @@ async fn org_bucket(conn: &mut PgConnection, org: &OrgName) -> Result<Option<Str
 
 /// Replaces `<self>` and `<owner>` in an `s3` grant's prefixes (§11c.2).
 ///
-/// `<self>` expands to the task's own `agents/<agent>/`, `tasks/<id>/` and,
-/// for a session turn, `sessions/<id>/`. `<owner>` expands to the creating
-/// caller's `users/<sub>/`. A prefix that names an unknown placeholder, or
-/// that is not a §11c.1 prefix once resolved, is refused — and so is one
-/// under `memory/`, which the agent-facing S3 endpoint never grants (§11c.3):
-/// a mounted store is written back only by the sidecar's sync.
+/// `<self>` expands to the workload's own `agents/<agent>/`, `tasks/<id>/`
+/// and, for a session pod or a session turn, `sessions/<id>/`. `<owner>`
+/// expands to the creating caller's `users/<sub>/`. A prefix that names an
+/// unknown placeholder, or that is not a §11c.1 prefix once resolved, is
+/// refused — and so is one under `memory/`, which the agent-facing S3
+/// endpoint never grants (§11c.3): a mounted store is written back only by
+/// the sidecar's sync.
 fn resolve_s3_prefixes(
     prefixes: &[daimyo_types::crd::S3Prefix],
-    task: &TaskContext,
+    context: &MintContext,
     owner: Option<&str>,
 ) -> std::result::Result<Vec<daimyo_types::crd::S3Prefix>, String> {
     if prefixes.is_empty() {
@@ -952,7 +1003,7 @@ fn resolve_s3_prefixes(
                 prefix.prefix
             ));
         }
-        for one in expand_prefix(&prefix.prefix, task, owner)? {
+        for one in expand_prefix(&prefix.prefix, context, owner)? {
             daimyo_types::files::normalize(&one)
                 .map_err(|err| format!("prefix {one:?} is not a valid object prefix: {err}"))?;
             if one.starts_with("memory/") {
@@ -993,7 +1044,7 @@ fn known_placeholders(prefix: &str) -> bool {
 /// Expands one declared prefix into the concrete prefixes it names.
 fn expand_prefix(
     prefix: &str,
-    task: &TaskContext,
+    context: &MintContext,
     owner: Option<&str>,
 ) -> std::result::Result<Vec<String>, String> {
     let owner = owner
@@ -1001,17 +1052,17 @@ fn expand_prefix(
         .filter(|sub| !sub.is_empty());
     if prefix.contains("<owner>") && owner.is_none() {
         return Err(format!(
-            "prefix {prefix:?} uses <owner> but the task has no user owner"
+            "prefix {prefix:?} uses <owner> but the workload has no user owner"
         ));
     }
     let mut out = vec![prefix.to_owned()];
     if prefix.contains("<self>") {
         let mut selves = vec![
-            format!("agents/{}/", task.agent),
-            format!("tasks/{}/", task.id),
+            format!("agents/{}/", context.agent),
+            format!("tasks/{}/", context.workload),
         ];
-        if let Some(session) = &task.session {
-            selves.push(format!("sessions/{}/", session.id));
+        if let Some(session) = &context.session {
+            selves.push(format!("sessions/{session}/"));
         }
         out = selves
             .into_iter()
@@ -1098,11 +1149,11 @@ fn mint_of(row_id: &str) -> &str {
 
 /// Records one mint's credentials in `grants_issued`, each the moment it exists.
 struct Recorder {
-    /// Distinguishes this mint's rows from any other mint for the same task.
+    /// Distinguishes this mint's rows from any other mint for the same workload.
     mint_id: String,
-    /// The task the grants belong to.
-    task_id: TaskId,
-    /// The task's org.
+    /// The workload the grants belong to.
+    workload: Workload,
+    /// The workload's org.
     org: OrgName,
     /// When every credential of this mint expires.
     expires_at: DateTime<Utc>,
@@ -1112,12 +1163,12 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn new(task: &TaskContext) -> Self {
+    fn new(context: &MintContext) -> Self {
         Self {
             mint_id: ulid::Ulid::generate().to_string(),
-            task_id: task.id.clone(),
-            org: task.org.clone(),
-            expires_at: task.deadline + GRACE,
+            workload: context.workload.clone(),
+            org: context.org.clone(),
+            expires_at: context.deadline + GRACE,
             minted: Vec::new(),
         }
     }
@@ -1133,11 +1184,11 @@ impl Recorder {
     ) -> Result<()> {
         let row = GrantRow {
             id: format!(
-                "{task}:{name}:{mint}",
-                task = self.task_id,
+                "{workload}:{name}:{mint}",
+                workload = self.workload,
                 mint = self.mint_id
             ),
-            task_id: self.task_id.to_string(),
+            workload: self.workload.clone(),
             name: name.to_owned(),
             kind: kind.to_owned(),
             external_ref,
@@ -1218,19 +1269,17 @@ mod tests {
     #[test]
     fn an_invalid_s3_prefix_is_refused_as_the_grant_it_is() {
         use daimyo_types::crd::{S3Access, S3Prefix};
-        use daimyo_types::ids::{AgentName, ProjectName, RevisionId};
+        use daimyo_types::ids::{AgentName, ProjectName, RevisionId, TaskId};
         use daimyo_types::task::{TriggerInfo, TriggerKind};
-        let task = TaskContext {
-            id: TaskId::generate(),
+        let task = MintContext {
+            workload: Workload::Task(TaskId::generate()),
             org: OrgName::new("seven30").expect("a valid org"),
             project: ProjectName::new("marrow").expect("a valid project"),
             agent: AgentName::new("marrow").expect("a valid agent"),
             revision: RevisionId::new("r-1").expect("a valid revision"),
-            config_version: 1,
             deadline: Utc::now(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
             session: None,
-            resume: None,
         };
         let prefixes = [S3Prefix {
             prefix: "agents/<self>/home/".to_owned(),

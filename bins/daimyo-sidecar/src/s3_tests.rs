@@ -24,7 +24,7 @@ const BUCKET: &str = "daimyo-dev";
 fn grants(prefixes: Vec<S3Prefix>) -> GrantsFile {
     let storage = StorageConfig::from_env();
     GrantsFile::new(
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
         vec![IssuedGrant::S3 {
             name: "objects".into(),
             endpoint: storage.endpoint.parse().unwrap(),

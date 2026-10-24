@@ -29,6 +29,7 @@ use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
 use daimyo_types::session::SessionState;
 use daimyo_types::task::{FailureReason, TaskState};
+use daimyo_types::workload::Workload;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -1687,6 +1688,146 @@ async fn a_session_past_its_lifetime_closes() {
     harness.until(&created.id, SessionState::Closed).await;
     shutdown.cancel();
     engine.await.expect("stops");
+}
+/// A session's sandboxes outlive the pod: going cold finishes it and revokes
+/// its grants, and the sandboxes stay until the session closes (§10).
+#[tokio::test]
+async fn a_sessions_sandboxes_survive_going_cold_and_go_on_close() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let cleaner = RecordingCleaner::new();
+    let plain = deps_with(&harness, Arc::new(FakeBackend::new()), false).await;
+    let deps = Arc::new(EngineDeps {
+        store: plain.store.share(),
+        live: plain.live.clone(),
+        backend: plain.backend.clone(),
+        broker: plain.broker.clone(),
+        archive: plain.archive.clone(),
+        metrics: plain.metrics.clone(),
+        a2a_http: plain.a2a_http.clone(),
+        authz: plain.authz.clone(),
+        cfg: plain.cfg.clone(),
+        sandbox: Some(cleaner.clone() as Arc<dyn daimyo_engine::SandboxCleaner>),
+        workflow: plain.workflow.clone(),
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| {
+        row.state == SessionState::Cold && row.lease_owner.is_none()
+    })
+    .await;
+    // Cooling releases the lease only after pod teardown finishes, so the
+    // predicate above also waits for the cleanup path under test.
+    assert!(
+        cleaner.cleaned().is_empty(),
+        "going cold leaves the session's sandboxes: {:?}",
+        cleaner.cleaned()
+    );
+
+    Sessions::new(deps.clone())
+        .close(&harness.principal(), &created.id)
+        .await
+        .expect("closed");
+    cleaner.until_cleaned(&created.id).await;
+
+    // Expiry is a supervisor close, not an API close. Keep its pod alive
+    // until the lifetime deadline changes so this exercises close_expired.
+    let mut hot_request = harness.create(None);
+    hot_request.idle_ttl = Some(Duration::from_secs(600));
+    let expired = Sessions::new(deps.clone())
+        .create(&harness.principal(), &hot_request)
+        .await
+        .expect("created for expiry");
+    until_row(&harness, &expired.id, |row| {
+        row.pod_handle.is_some() && row.lease_owner.is_some()
+    })
+    .await;
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner");
+    sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(expired.id.as_str())
+        .execute(&mut owner)
+        .await
+        .expect("expire session");
+    sqlx::query("SELECT pg_notify($1, 'w:sessions')")
+        .bind(daimyo_store::log_wake::LOG_CHANNEL)
+        .execute(&mut owner)
+        .await
+        .expect("announce expiry");
+    cleaner.until_cleaned(&expired.id).await;
+    assert_eq!(harness.row(&expired.id).await.state, SessionState::Closed);
+
+    // A close may commit on a replica that dies before starting release.
+    // The live supervisor must finish it without the API cleanup task.
+    hot_request.idempotency_key = ulid::Ulid::generate().to_string();
+    let adopted = Sessions::new(deps.clone())
+        .create(&harness.principal(), &hot_request)
+        .await
+        .expect("created for committed close");
+    until_row(&harness, &adopted.id, |row| {
+        row.pod_handle.is_some() && row.lease_owner.is_some()
+    })
+    .await;
+    assert!(
+        daimyo_store::sessions::transition(
+            &mut owner,
+            &adopted.id,
+            SessionState::Hot,
+            SessionState::Closed,
+        )
+        .await
+        .expect("commit close without release")
+    );
+    sqlx::query("SELECT pg_notify($1, 'w:sessions')")
+        .bind(daimyo_store::log_wake::LOG_CHANNEL)
+        .execute(&mut owner)
+        .await
+        .expect("announce committed close");
+    cleaner.until_cleaned(&adopted.id).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// A [`daimyo_engine::SandboxCleaner`] that records the workloads it cleaned.
+struct RecordingCleaner {
+    cleaned: std::sync::Mutex<Vec<Workload>>,
+}
+
+impl RecordingCleaner {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cleaned: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn cleaned(&self) -> Vec<Workload> {
+        self.cleaned.lock().expect("lock").clone()
+    }
+
+    async fn until_cleaned(&self, session: &SessionId) {
+        let workload = Workload::Session(session.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        // API release and supervisor adoption may both invoke the idempotent
+        // cleaner; the contract is cleanup, not exactly one invocation.
+        while !self.cleaned().contains(&workload) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "close never cleaned {workload:?}: {:?}",
+                self.cleaned()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+#[async_trait]
+impl daimyo_engine::SandboxCleaner for RecordingCleaner {
+    async fn delete_owned_by(&self, workload: &Workload) {
+        self.cleaned.lock().expect("lock").push(workload.clone());
+    }
 }
 
 #[tokio::test]
@@ -4094,7 +4235,7 @@ async fn open_model_keys(harness: &Harness, id: &SessionId) -> Vec<String> {
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     let keys: Vec<String> = sqlx::query_scalar(
         "SELECT external_ref FROM grants_issued \
-         WHERE task_id = $1 AND kind = 'model' AND revoked_at IS NULL ORDER BY external_ref",
+         WHERE workload_id = $1 AND workload_kind = 'session' AND kind = 'model' AND revoked_at IS NULL ORDER BY external_ref",
     )
     .bind(id.as_str())
     .fetch_all(&mut conn)
@@ -5562,11 +5703,11 @@ async fn a_turn_outcome_retries_in_the_same_pod_until_the_grade_passes() {
     assert!(grades[1].passed, "the revision passes");
     // The retry stayed in the session's pod: one launch for the session, and
     // the turn's task was sent twice, the second message carrying feedback.
-    let session_pod = TaskId::new(created.id.to_string()).expect("session task id");
+    let session_pod = Workload::Session(created.id.clone());
     let pods = backend
         .specs()
         .into_iter()
-        .filter(|spec| spec.task.id == session_pod)
+        .filter(|spec| spec.target.workload == session_pod)
         .count();
     assert_eq!(pods, 1, "one pod for both attempts");
     let messages: Vec<_> = backend
@@ -5660,11 +5801,11 @@ struct BlockingGrader {
 #[async_trait]
 impl Backend for BlockingGrader {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        if spec.task.agent.as_str() != "grader" {
+        if spec.target.agent.as_str() != "grader" {
             return self.inner.start(spec).await;
         }
         self.inner.specs.lock().expect("lock").push(spec.clone());
-        let handle = Handle(json!({"task": spec.task.id.to_string(), "stubborn": true}));
+        let handle = Handle(json!({"task": spec.target.workload.to_string(), "stubborn": true}));
         Ok((handle, self.stubborn.url().clone()))
     }
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
@@ -7233,7 +7374,7 @@ async fn warming_a_cold_session_launches_one_pod_and_writes_no_turn() {
     let launches_before = backend
         .specs()
         .iter()
-        .filter(|spec| spec.task.id.to_string() == created.id.to_string())
+        .filter(|spec| spec.target.workload == Workload::Session(created.id.clone()))
         .count();
     let log_before = session_log(&harness, &created.id).await;
     let turns_before = {
@@ -7260,7 +7401,7 @@ async fn warming_a_cold_session_launches_one_pod_and_writes_no_turn() {
     let launches: Vec<_> = backend
         .specs()
         .into_iter()
-        .filter(|spec| spec.task.id.to_string() == created.id.to_string())
+        .filter(|spec| spec.target.workload == Workload::Session(created.id.clone()))
         .collect();
     assert_eq!(
         launches.len(),
@@ -8136,12 +8277,7 @@ fn launches_of(backend: &RecordingBackend, id: &SessionId) -> Vec<LaunchSpec> {
     backend
         .specs()
         .into_iter()
-        .filter(|spec| {
-            spec.task
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id == *id)
-        })
+        .filter(|spec| spec.target.workload == Workload::Session(id.clone()))
         .collect()
 }
 
@@ -8396,12 +8532,7 @@ async fn a_cold_rewind_restores_from_the_journal_alone() {
         .specs()
         .into_iter()
         .rev()
-        .find(|spec| {
-            spec.task
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id == id)
-        })
+        .find(|spec| spec.target.workload == Workload::Session(id.clone()))
         .expect("the turn launched");
     assert!(
         launch.journal_restore.is_some(),

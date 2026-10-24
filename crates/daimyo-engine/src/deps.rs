@@ -36,21 +36,21 @@ pub trait TaskTerminal: Send + Sync {
     async fn on_task_terminal(&self, task_id: &str);
 }
 
-/// Deletes the sandboxes a task owns when the task ends (§10).
+/// Deletes the sandboxes a workload owns when it ends or closes (§10).
 ///
 /// This is the port the engine settles through: [`daimyo_sandbox::SandboxService`]
 /// implements it, and the sweeper path calls it too, so a crash still cleans up.
 #[async_trait]
 pub trait SandboxCleaner: Send + Sync {
-    /// Deletes every sandbox owned by `task`; idempotent.
-    async fn delete_owned_by_task(&self, task: &daimyo_types::ids::TaskId);
+    /// Deletes every sandbox owned by `workload`; idempotent.
+    async fn delete_owned_by(&self, workload: &daimyo_types::workload::Workload);
 }
 
 #[async_trait]
 impl SandboxCleaner for daimyo_sandbox::SandboxService {
-    async fn delete_owned_by_task(&self, task: &daimyo_types::ids::TaskId) {
-        if let Err(err) = daimyo_sandbox::SandboxService::delete_owned_by_task(self, task).await {
-            tracing::warn!(task_id = %task, error = %err, "task-owned sandbox cleanup failed");
+    async fn delete_owned_by(&self, workload: &daimyo_types::workload::Workload) {
+        if let Err(err) = daimyo_sandbox::SandboxService::delete_owned_by(self, workload).await {
+            tracing::warn!(%workload, error = %err, "workload-owned sandbox cleanup failed");
         }
     }
 }
@@ -96,7 +96,7 @@ impl EngineDeps {
     pub(crate) async fn refresh_tool_policies(
         &self,
         handle: &daimyo_launcher::Handle,
-        context: &daimyo_types::contract::TaskContext,
+        context: &daimyo_broker::MintContext,
     ) -> Result<(), String> {
         let mut file = self
             .backend

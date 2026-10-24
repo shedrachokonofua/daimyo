@@ -31,6 +31,7 @@ use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, Revision
 use daimyo_types::principal::{Actor, Principal};
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{FailureReason, TaskState, TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
 use object_store::ObjectStoreExt;
 use serde_json::{Value, json};
 use sqlx::Connection;
@@ -248,7 +249,10 @@ impl RecordingCleaner {
 
 #[async_trait]
 impl daimyo_engine::SandboxCleaner for RecordingCleaner {
-    async fn delete_owned_by_task(&self, task: &TaskId) {
+    async fn delete_owned_by(&self, workload: &Workload) {
+        let Some(task) = workload.task() else {
+            panic!("these tests only clean task sandboxes, got {workload}");
+        };
         self.cleaned.lock().expect("lock").push(task.clone());
     }
 }
@@ -772,7 +776,7 @@ impl Harness {
             Err(_) => return false,
         };
         let unrevoked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+            "SELECT count(*) FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' AND revoked_at IS NULL",
         )
         .bind(task.as_str())
         .fetch_one(&mut *tx)
@@ -1892,11 +1896,11 @@ async fn task_principal_with_allowed_call_creates_child_with_act_chain() {
         harness.permitting_task_invoke(),
     ));
     let caller_task = TaskId::generate();
-    let caller = Principal::Task {
+    let caller = Principal::Workload {
         org: harness.org.clone(),
         project: harness.project.clone(),
         agent: AgentName::new("caller").unwrap(),
-        task: caller_task,
+        workload: Workload::Task(caller_task),
         revision: RevisionId::from_number(1).unwrap(),
         act: Some(Actor::new("user:shdrch", None)),
     };
@@ -1951,11 +1955,11 @@ async fn task_principal_calling_outside_its_calls_is_denied() {
         harness.permitting_task_invoke(),
     ));
     // The seeded revisions allow no calls at all.
-    let caller = Principal::Task {
+    let caller = Principal::Workload {
         org: harness.org.clone(),
         project: harness.project.clone(),
         agent: AgentName::new(AGENT).unwrap(),
-        task: TaskId::generate(),
+        workload: Workload::Task(TaskId::generate()),
         revision: RevisionId::from_number(1).unwrap(),
         act: Some(Actor::new("user:shdrch", None)),
     };
@@ -2044,7 +2048,8 @@ async fn terminal_task_deletes_its_sandboxes() {
         Duration::from_secs(30),
         second.clone() as Arc<dyn daimyo_engine::SandboxCleaner>,
     );
-    daimyo_engine::cleanup_task_sandboxes(&finish_deps, &created.id).await;
+    daimyo_engine::cleanup_workload_sandboxes(&finish_deps, &Workload::Task(created.id.clone()))
+        .await;
     assert_eq!(
         second.cleaned(),
         vec![created.id.clone()],
@@ -2495,7 +2500,7 @@ async fn an_adopted_task_stores_each_agent_event_once() {
     harness.store.close().await;
     disabled
         .broker
-        .cleanup_task(&harness.store, &created.id)
+        .cleanup_workload(&harness.store, &Workload::Task(created.id.clone()))
         .await
         .expect("unconfigured cleanup needs no task store after adopted backend teardown");
 }
@@ -2551,7 +2556,9 @@ async fn an_adopted_task_releases_its_deskplane_owner_after_backend_teardown() {
             .engine_conn()
             .await
             .expect("engine connection");
-        sqlx::query_scalar("SELECT claims FROM deskplane_cleanup WHERE task_id = $1")
+        sqlx::query_scalar(
+            "SELECT claims FROM deskplane_cleanup WHERE workload_id = $1 AND workload_kind = 'task'",
+        )
             .bind(created.id.as_str())
             .fetch_optional(&mut *conn)
             .await
@@ -2559,7 +2566,10 @@ async fn an_adopted_task_releases_its_deskplane_owner_after_backend_teardown() {
     };
     let recorded = recorded.expect("minting a Deskplane grant records a cleanup identity");
     assert_eq!(recorded["aud"], "deskplane");
-    assert_eq!(recorded["task"], created.id.as_str());
+    assert_eq!(
+        recorded["workload"],
+        json!({"kind": "task", "id": created.id.as_str()})
+    );
     assert_eq!(recorded["agent"], DESKPLANE_AGENT);
 
     first.abort();
@@ -2621,7 +2631,9 @@ async fn an_adopted_task_releases_its_deskplane_owner_after_backend_teardown() {
                 .engine_conn()
                 .await
                 .expect("engine connection");
-            sqlx::query_scalar("SELECT count(*) FROM deskplane_cleanup WHERE task_id = $1")
+            sqlx::query_scalar(
+                "SELECT count(*) FROM deskplane_cleanup WHERE workload_id = $1 AND workload_kind = 'task'",
+            )
                 .bind(created.id.as_str())
                 .fetch_one(&mut *conn)
                 .await
@@ -2933,7 +2945,7 @@ struct OrphaningBackend {
 #[async_trait]
 impl Backend for OrphaningBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        let id = spec.task.id.to_string();
+        let id = spec.target.workload.to_string();
         let name = format!("task-{}", id.to_lowercase());
         let mut objects = self.objects.lock().expect("lock");
         for (kind, suffix) in [
@@ -3144,7 +3156,7 @@ async fn a_grant_mint_failure_ends_the_task_in_failed_start_without_an_orphan_ke
     );
     let mut conn = harness.store.engine_conn().await.expect("conn");
     let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+        "SELECT count(*) FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' AND revoked_at IS NULL",
     )
     .bind(created.id.as_str())
     .fetch_one(&mut *conn)
@@ -4036,8 +4048,12 @@ impl QuotaBackend {
 
 #[async_trait]
 impl Backend for QuotaBackend {
-    async fn discard_unrecorded(&self, namespace: &str, task: &TaskId) -> Result<(), LaunchError> {
-        self.inner.discard_unrecorded(namespace, task).await?;
+    async fn discard_unrecorded(
+        &self,
+        namespace: &str,
+        workload: &Workload,
+    ) -> Result<(), LaunchError> {
+        self.inner.discard_unrecorded(namespace, workload).await?;
         self.cleanups.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -4150,7 +4166,9 @@ async fn a_launch_retried_through_capacity_refusals_mints_one_grant_set() {
 
     let mut tx = harness.store.engine_tx().await.expect("tx");
     let minted: Vec<(String, i64)> =
-        sqlx::query_as("SELECT name, count(*) FROM grants_issued WHERE task_id = $1 GROUP BY name")
+        sqlx::query_as(
+            "SELECT name, count(*) FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' GROUP BY name",
+        )
             .bind(created.id.as_str())
             .fetch_all(&mut *tx)
             .await
@@ -4197,7 +4215,7 @@ async fn adopting_an_unlaunched_task_revokes_the_unreachable_grant_set() {
     let sets: Vec<(String, i64, i64)> = sqlx::query_as(
         "SELECT name, count(*) FILTER (WHERE revoked_at IS NULL), \
          count(*) FILTER (WHERE revoked_at IS NOT NULL) \
-         FROM grants_issued WHERE task_id = $1 GROUP BY name",
+         FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'task' GROUP BY name",
     )
     .bind(created.id.as_str())
     .fetch_all(&mut *tx)
@@ -4627,14 +4645,14 @@ async fn seed_caller_on(
     )
 }
 
-/// The `Task` principal of `task`, an [`CALLER`] task, as its calls present
+/// The workload principal of `task`, a [`CALLER`] task, as its calls present
 /// it (§7.3).
 fn caller_principal(harness: &Harness, task: &TaskId) -> Principal {
-    Principal::Task {
+    Principal::Workload {
         org: harness.org.clone(),
         project: harness.project.clone(),
         agent: AgentName::new(CALLER).unwrap(),
-        task: task.clone(),
+        workload: Workload::Task(task.clone()),
         revision: RevisionId::from_number(1).unwrap(),
         act: Some(Actor::new("user:shdrch", None)),
     }
@@ -5313,7 +5331,7 @@ async fn org_tool_policy_changes_rewrite_only_its_running_tasks() {
         "unchanged policies do not rewrite grants"
     );
     for mut file in replacements {
-        assert_eq!(file.task, task.id);
+        assert_eq!(file.workload, Workload::Task(task.id.clone()));
         file.tool_policies = before.tool_policies.clone();
         assert_eq!(
             serde_json::to_value(file).unwrap(),
@@ -5714,7 +5732,7 @@ struct SlowLaunch {
 impl Backend for SlowLaunch {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         let started = self.inner.start(spec).await;
-        if spec.task.agent.as_str() == self.slow {
+        if spec.target.agent.as_str() == self.slow {
             tokio::time::sleep(self.delay).await;
         }
         started

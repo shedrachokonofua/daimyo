@@ -79,13 +79,13 @@ impl Default for FakeBackend {
 impl Backend for FakeBackend {
     async fn prepare_grants(
         &self,
-        context: &daimyo_types::contract::TaskContext,
+        target: &crate::LaunchTarget,
     ) -> Result<SecretBinding, LaunchError> {
         let mut bindings = self.bindings.lock().expect("fake backend lock");
         Ok(bindings
-            .entry(context.id.to_string())
+            .entry(target.workload.to_string())
             .or_insert_with(|| SecretBinding {
-                name: crate::manifest::object_name(&context.id, "-grants"),
+                name: crate::manifest::object_name(&target.workload, "-grants"),
                 uid: format!(
                     "fake-secret-{}",
                     self.next_binding
@@ -107,18 +107,18 @@ impl Backend for FakeBackend {
     async fn discard_unrecorded(
         &self,
         _namespace: &str,
-        task: &daimyo_types::ids::TaskId,
+        workload: &daimyo_types::workload::Workload,
     ) -> Result<(), LaunchError> {
         self.bindings
             .lock()
             .expect("fake backend lock")
-            .remove(task.as_str());
+            .remove(&workload.to_string());
         Ok(())
     }
 
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         let url = EchoAgent::spawn().await.map_err(LaunchError::Fake)?;
-        let task = spec.task.id.to_string();
+        let task = spec.target.workload.to_string();
         self.agents
             .lock()
             .expect("fake backend lock")

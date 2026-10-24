@@ -18,6 +18,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::workload::WorkloadKind;
+
 /// The default `ask` timeout in seconds (§9.4): an approval nobody resolves
 /// denies after it, while the task keeps running.
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u32 = 600;
@@ -253,31 +255,33 @@ fn default_approval_timeout_secs() -> u32 {
     DEFAULT_APPROVAL_TIMEOUT_SECS
 }
 
-/// The task context of one sidecar's policy decisions (§9.4): what CEL
+/// The workload context of one sidecar's policy decisions (§9.4): what CEL
 /// `when` rules see beyond the call itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolPolicyContext {
-    /// Organization of the task.
+    /// Organization of the workload.
     pub org: String,
     /// Project of the agent.
     pub project: String,
-    /// Agent running the task.
+    /// Agent running the workload.
     pub agent: String,
-    /// The task's id.
-    pub task: String,
+    /// The workload's id: the task id, or the session id of a session pod.
+    pub id: String,
+    /// Whether `id` names a task or a session.
+    pub workload_kind: WorkloadKind,
     /// The session a turn belongs to, for session tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
 
 impl ToolPolicyContext {
-    /// The `sub` of the task these policies belong to (§7.1): CEL rules see
-    /// it as `principal`.
+    /// The `sub` of the workload these policies belong to (§7.1): CEL rules
+    /// see it as `principal`.
     pub fn principal(&self) -> String {
         format!(
-            "task:{}/{}/{}/{}",
-            self.org, self.project, self.agent, self.task
+            "{}:{}/{}/{}/{}",
+            self.workload_kind, self.org, self.project, self.agent, self.id
         )
     }
 }
@@ -536,24 +540,33 @@ mod tests {
     }
 
     #[test]
-    fn the_context_principal_is_the_task_sub() {
+    fn the_context_principal_carries_the_workload_kind() {
         let context = ToolPolicyContext {
             org: "qa".into(),
             project: "e2e".into(),
             agent: "researcher".into(),
-            task: "01J9Z8GYB2M3N4P5Q6R7S8T9V0".into(),
+            id: "01J9Z8GYB2M3N4P5Q6R7S8T9V0".into(),
+            workload_kind: WorkloadKind::Task,
             session: None,
         };
         assert_eq!(
             context.principal(),
             "task:qa/e2e/researcher/01J9Z8GYB2M3N4P5Q6R7S8T9V0"
         );
+        let context = ToolPolicyContext {
+            workload_kind: WorkloadKind::Session,
+            ..context
+        };
+        assert_eq!(
+            context.principal(),
+            "session:qa/e2e/researcher/01J9Z8GYB2M3N4P5Q6R7S8T9V0"
+        );
     }
 
     #[test]
     fn the_policies_block_defaults_its_timeout() {
         let block: ToolPolicies = serde_json::from_value(json!({
-            "context": { "org": "qa", "project": "e2e", "agent": "a", "task": "t" }
+            "context": { "org": "qa", "project": "e2e", "agent": "a", "id": "01J9Z8GYB2M3N4P5Q6R7S8T9V0", "workloadKind": "task" }
         }))
         .unwrap();
         assert_eq!(block.approval_timeout_secs, DEFAULT_APPROVAL_TIMEOUT_SECS);

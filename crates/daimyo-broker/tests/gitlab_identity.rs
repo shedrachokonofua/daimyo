@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
+use daimyo_broker::MintContext;
 use daimyo_broker::{Broker, BrokerConfig};
 use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
@@ -221,6 +222,18 @@ fn context() -> TaskContext {
         resume: None,
     }
 }
+fn mint_context(task: &TaskContext) -> MintContext {
+    MintContext {
+        workload: daimyo_types::workload::Workload::Task(task.id.clone()),
+        org: task.org.clone(),
+        project: task.project.clone(),
+        agent: task.agent.clone(),
+        revision: task.revision.clone(),
+        deadline: task.deadline,
+        trigger: task.trigger.clone(),
+        session: None,
+    }
+}
 
 fn git(name: &str, repo: &str, access: GitAccess) -> GrantSpec {
     serde_json::from_value(json!({"name": name, "git": {"repo": repo, "access": access}}))
@@ -235,7 +248,7 @@ async fn mint(
     fix.broker
         .mint(
             &fix.store,
-            task,
+            &mint_context(task),
             None,
             grants,
             &"shape".parse().unwrap(),
@@ -257,7 +270,7 @@ async fn requests(fix: &Fixture, method: &str, suffix: &str) -> Vec<Request> {
 
 async fn open_grants(fix: &mut Fixture, task: &TaskContext) -> i64 {
     sqlx::query_scalar(
-        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+        "SELECT count(*) FROM grants_issued WHERE workload_id = $1 AND revoked_at IS NULL",
     )
     .bind(task.id.as_str())
     .fetch_one(&mut fix.conn)
@@ -328,7 +341,7 @@ async fn multi_git_grants_share_one_pat_and_persist_one_identity_and_max_members
         ]
     );
     let refs: Vec<Option<String>> = sqlx::query_scalar(
-        "SELECT external_ref FROM grants_issued WHERE task_id = $1 AND kind = 'git'",
+        "SELECT external_ref FROM grants_issued WHERE workload_id = $1 AND kind = 'git'",
     )
     .bind(task.id.as_str())
     .fetch_all(&mut fix.conn)
@@ -370,7 +383,7 @@ async fn per_agent_base_url_override_is_refused_before_the_admin_token_is_sent()
         .broker
         .mint(
             &fix.store,
-            &context(),
+            &mint_context(&context()),
             None,
             &[git("source", "seven30/*", GitAccess::Read)],
             &"shape".parse().unwrap(),
@@ -390,7 +403,7 @@ async fn a_failed_reconcile_undoes_memberships_it_just_added() {
         .broker
         .mint(
             &fix.store,
-            &context(),
+            &mint_context(&context()),
             None,
             &[
                 git("group", "seven30/*", GitAccess::Write),
@@ -527,12 +540,18 @@ async fn revoke_deduplicates_shared_pat_and_treats_404_as_already_revoked() {
         )
         .await;
         fix.broker
-            .revoke(&mut fix.conn, &task.id)
+            .revoke(
+                &mut fix.conn,
+                &daimyo_types::workload::Workload::Task(task.id.clone()),
+            )
             .await
             .expect("revoke");
         assert_eq!(open_grants(&mut fix, &task).await, 0);
         fix.broker
-            .revoke(&mut fix.conn, &task.id)
+            .revoke(
+                &mut fix.conn,
+                &daimyo_types::workload::Workload::Task(task.id.clone()),
+            )
             .await
             .expect("idempotent revoke");
         assert_eq!(
@@ -602,7 +621,7 @@ async fn per_agent_mint_names_the_missing_admin_token_setting() {
         .broker
         .mint(
             &fix.store,
-            &task,
+            &mint_context(&task),
             None,
             &[git("source", "seven30/*", GitAccess::Read)],
             &"shape".parse().unwrap(),

@@ -19,9 +19,10 @@ use daimyo_store::Store;
 use daimyo_store::sandboxes::{self, SandboxState};
 use daimyo_types::crd::{Duration as CrdDuration, Resources, SandboxClassSpec};
 use daimyo_types::events::SANDBOX_V1;
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, SessionId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
+use daimyo_types::workload::Workload;
 
 /// The org the tests run in.
 const ORG: &str = "seven30";
@@ -66,11 +67,11 @@ fn user() -> Principal {
 }
 
 fn task_principal(task: &str) -> Principal {
-    Principal::Task {
+    Principal::Workload {
         org: OrgName::new(ORG).unwrap(),
         project: ProjectName::new("siege").unwrap(),
         agent: AgentName::new("siege").unwrap(),
-        task: TaskId::new(task).unwrap(),
+        workload: Workload::Task(TaskId::new(task).unwrap()),
         revision: RevisionId::new("r-1").unwrap(),
         act: None,
     }
@@ -667,6 +668,73 @@ async fn a_task_principal_may_only_create_classes_its_revision_lists() {
     );
 }
 
+/// The NotFound regression: a session pod's sandbox used to look its deadline
+/// up in `tasks` and find nothing. The session's own `expires_at` clamps it.
+#[tokio::test]
+async fn a_session_principal_creates_a_sandbox_clamped_to_the_session_expiry() {
+    let store = store().await;
+    seed(&store, true).await;
+    seed_task(&store, TASK).await;
+    let session = SessionId::generate();
+    let expires_at = Utc::now() + TimeDelta::minutes(10);
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        daimyo_store::sessions::insert(
+            &mut tx,
+            &daimyo_store::sessions::NewSession {
+                id: session.clone(),
+                org: OrgName::new(ORG).unwrap(),
+                project: ProjectName::new("siege").unwrap(),
+                agent: AgentName::new("siege").unwrap(),
+                revision: RevisionId::new("r-1").unwrap(),
+                turn_operation: daimyo_types::ids::OperationName::new("chat").unwrap(),
+                owner: "user:shdrch".to_owned(),
+                state: daimyo_types::session::SessionState::Hot,
+                idle_ttl_s: 600,
+                max_lifetime_s: 3600,
+                expires_at,
+            },
+        )
+        .await
+        .expect("session");
+        tx.commit().await.expect("commit");
+    }
+    let service = permitting_service(store.share());
+    let principal = Principal::Workload {
+        org: OrgName::new(ORG).unwrap(),
+        project: ProjectName::new("siege").unwrap(),
+        agent: AgentName::new("siege").unwrap(),
+        workload: Workload::Session(session.clone()),
+        revision: RevisionId::new("r-1").unwrap(),
+        act: None,
+    };
+
+    // No cluster, so the pod is never created; the row is committed first.
+    let _ = service
+        .create(&principal, request(None))
+        .await
+        .expect_err("no cluster: the pod is never created");
+
+    let mut tx = store.engine_tx().await.expect("tx");
+    let rows = sandboxes::list_owned_by_workload(&mut tx, &Workload::Session(session))
+        .await
+        .expect("list");
+    drop(tx);
+    assert_eq!(rows.len(), 1, "the session owns a sandbox");
+    assert_eq!(rows[0].owner_kind, sandboxes::OwnerKind::Session);
+    let granted = rows[0].expires_at - Utc::now();
+    let grace = TimeDelta::from_std(daimyo_types::task::CANCEL_GRACE).unwrap();
+    let cap = (expires_at - Utc::now()) + grace;
+    assert!(
+        granted <= cap + TimeDelta::seconds(5),
+        "the ttl is clamped to the session expiry plus grace, granted {granted:?} over {cap:?}"
+    );
+    assert!(
+        granted > TimeDelta::minutes(9),
+        "the clamp uses the session's expiry, not a refusal, granted {granted:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_class_that_is_not_ready_is_refused() {
     let store = store().await;
@@ -968,7 +1036,7 @@ async fn a_task_ending_deletes_its_sandboxes() {
     // The pod does not exist, so deleting it is a no-op the reaper tolerates.
     let (cluster, client) = mock_cluster().await;
     SandboxService::new(client, store.share(), SandboxConfig::default())
-        .delete_owned_by_task(&TaskId::new(TASK).unwrap())
+        .delete_owned_by(&Workload::Task(TaskId::new(TASK).unwrap()))
         .await
         .expect("the task's sandboxes are gone");
     assert_eq!(
@@ -978,12 +1046,16 @@ async fn a_task_ending_deletes_its_sandboxes() {
     );
 
     let mut tx = store.engine_tx().await.expect("tx");
-    let mine = sandboxes::list_owned_by_task(&mut tx, TASK)
-        .await
-        .expect("list");
-    let theirs = sandboxes::list_owned_by_task(&mut tx, OTHER_TASK)
-        .await
-        .expect("list");
+    let mine =
+        sandboxes::list_owned_by_workload(&mut tx, &Workload::Task(TaskId::new(TASK).unwrap()))
+            .await
+            .expect("list");
+    let theirs = sandboxes::list_owned_by_workload(
+        &mut tx,
+        &Workload::Task(TaskId::new(OTHER_TASK).unwrap()),
+    )
+    .await
+    .expect("list");
     drop(tx);
     assert!(mine.is_empty(), "the task's own sandboxes are deleted");
     assert_eq!(theirs.len(), 1, "another task's sandbox is untouched");

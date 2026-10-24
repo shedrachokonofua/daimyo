@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, class, owner_kind, owner, state, image, pod, failure_message,\n               expires_at, labels, created_at, updated_at\n        FROM sandboxes\n        WHERE owner_kind = 'task' AND owner = $1 AND state <> 'deleted'\n        ",
+  "query": "\n        SELECT id, org_id, class, owner_kind, owner, state, image, pod, failure_message,\n               expires_at, labels, created_at, updated_at\n        FROM sandboxes\n        WHERE owner_kind = $1 AND owner = $2 AND state <> 'deleted'\n        ",
   "describe": {
     "columns": [
       {
@@ -149,6 +149,7 @@
     ],
     "parameters": {
       "Left": [
+        "Text",
         "Text"
       ]
     },
@@ -168,5 +169,5 @@
       false
     ]
   },
-  "hash": "5c6556ce50d07cfb27d358f558f72f294e1aec1852148a35ac82d29c89141c13"
+  "hash": "759c9bb5b299acfe9b3bc3df5d2cd21c4ae9b2afaa6a8cbbacee7e44b6b598f1"
 }

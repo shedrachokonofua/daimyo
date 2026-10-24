@@ -19,6 +19,6 @@ pub use error::LaunchError;
 pub use fake::FakeBackend;
 pub use kata::{KataPodBackend, START_TIMEOUT};
 pub use manifest::SIDECAR_BIN;
-pub use spec::{JournalRestore, KataConfig, LaunchSpec, git_identity_env};
+pub use spec::{JournalRestore, KataConfig, LaunchSpec, LaunchTarget, git_identity_env};
 #[cfg(test)]
 mod tests;

@@ -122,7 +122,7 @@ pub(crate) struct TaskObjects {
 pub(crate) fn task_objects(spec: &LaunchSpec, cfg: &KataConfig) -> TaskObjects {
     let labels = labels(spec);
     let meta = |suffix: &str| ObjectMeta {
-        name: Some(object_name(&spec.task.id, suffix)),
+        name: Some(object_name(&spec.target.workload, suffix)),
         namespace: Some(spec.namespace.clone()),
         labels: Some(labels.clone()),
         ..ObjectMeta::default()
@@ -135,9 +135,10 @@ pub(crate) fn task_objects(spec: &LaunchSpec, cfg: &KataConfig) -> TaskObjects {
 }
 
 /// `task-<id>[-grants|-config]`, lowercase: ULIDs render uppercase, but
-/// object names must be lowercase RFC 1123.
-pub(crate) fn object_name(id: &daimyo_types::ids::TaskId, suffix: &str) -> String {
-    format!("task-{id}{suffix}").to_lowercase()
+/// object names must be lowercase RFC 1123. A session pod's name uses its
+/// session id, exactly as it did before workloads were explicit.
+pub(crate) fn object_name(workload: &daimyo_types::workload::Workload, suffix: &str) -> String {
+    format!("task-{workload}{suffix}").to_lowercase()
 }
 
 fn has_kubernetes_grant(spec: &LaunchSpec) -> bool {
@@ -149,10 +150,10 @@ fn has_kubernetes_grant(spec: &LaunchSpec) -> bool {
 
 fn labels(spec: &LaunchSpec) -> BTreeMap<String, String> {
     let mut labels = BTreeMap::from([
-        (LABEL_ORG.to_owned(), spec.task.org.to_string()),
-        (LABEL_PROJECT.to_owned(), spec.task.project.to_string()),
-        (LABEL_AGENT.to_owned(), spec.task.agent.to_string()),
-        (LABEL_TASK.to_owned(), spec.task.id.to_string()),
+        (LABEL_ORG.to_owned(), spec.target.org.to_string()),
+        (LABEL_PROJECT.to_owned(), spec.target.project.to_string()),
+        (LABEL_AGENT.to_owned(), spec.target.agent.to_string()),
+        (LABEL_TASK.to_owned(), spec.target.workload.to_string()),
     ]);
     if has_kubernetes_grant(spec) {
         labels.insert(LABEL_KUBERNETES.to_owned(), "true".to_owned());
@@ -694,7 +695,7 @@ fn grants_volume(spec: &LaunchSpec) -> Volume {
     Volume {
         name: GRANTS_VOLUME.to_owned(),
         secret: Some(SecretVolumeSource {
-            secret_name: Some(object_name(&spec.task.id, "-grants")),
+            secret_name: Some(object_name(&spec.target.workload, "-grants")),
             items: Some(vec![KeyToPath {
                 key: GRANTS_KEY.to_owned(),
                 path: GRANTS_KEY.to_owned(),
@@ -722,7 +723,7 @@ fn config_volume(spec: &LaunchSpec) -> Volume {
     Volume {
         name: CONFIG_VOLUME.to_owned(),
         config_map: Some(ConfigMapVolumeSource {
-            name: object_name(&spec.task.id, "-config"),
+            name: object_name(&spec.target.workload, "-config"),
             items: Some(items),
             ..ConfigMapVolumeSource::default()
         }),

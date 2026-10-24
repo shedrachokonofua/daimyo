@@ -204,6 +204,15 @@ async fn org_bucket(
         })
 }
 
+/// Whether `principal` is the task the artifact belongs to.
+///
+/// Only a task workload compares with the artifact's task id. A session
+/// workload never does: a session's own artifacts go through
+/// [`crate::session::authorize_turn`], which checks the session explicitly.
+fn is_own_task(principal: &Principal, task: &daimyo_types::ids::TaskId) -> bool {
+    principal.workload().and_then(|workload| workload.task()) == Some(task)
+}
+
 /// A session turn's artifacts belong to the session's transcript (§11a.5):
 /// anyone but the turn itself also needs `action` on the turn's session.
 async fn authorize_turn_artifact(
@@ -217,7 +226,7 @@ async fn authorize_turn_artifact(
     let Some(session) = &row.session_id else {
         return Ok(());
     };
-    if principal.task_id().is_some_and(|id| id == &view.id) {
+    if is_own_task(principal, &view.id) {
         return Ok(());
     }
     crate::session::authorize_turn(
@@ -244,7 +253,7 @@ async fn authorize_artifact_write(
             .with_detail(format!("stored task could not be read: {err}"))
     })?;
     // The task itself always writes its own artifacts (§7.4 rule 2).
-    if principal.task_id().is_some_and(|id| id == &view.id) {
+    if is_own_task(principal, &view.id) {
         return Ok(view);
     }
     // Users with `task::read`/owner rule per §7.4 write through the same check
@@ -298,7 +307,7 @@ async fn authorize_artifact_read(
         Problem::new(ProblemKind::Unavailable)
             .with_detail(format!("stored task could not be read: {err}"))
     })?;
-    if principal.task_id().is_some_and(|id| id == &view.id) {
+    if is_own_task(principal, &view.id) {
         return Ok(view);
     }
     let decision = authorize(

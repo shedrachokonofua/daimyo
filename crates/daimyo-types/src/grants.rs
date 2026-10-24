@@ -16,14 +16,14 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crd::GitAccess;
-use crate::ids::TaskId;
 use crate::tool_policy::{McpTool, ToolPolicies};
+use crate::workload::Workload;
 
 /// The contents of `/grants/grants.json` in the per-task Secret.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GrantsFile {
-    /// The task these grants belong to.
-    pub task: TaskId,
+    /// The workload these grants belong to.
+    pub workload: Workload,
     /// The issued grants.
     pub grants: Vec<IssuedGrant>,
     /// The journal sink the sidecar streams progress to (§8.7); absent for
@@ -41,10 +41,10 @@ pub struct GrantsFile {
 }
 
 impl GrantsFile {
-    /// Builds a grants file for `task`, with no policy block.
-    pub fn new(task: TaskId, grants: Vec<IssuedGrant>) -> Self {
+    /// Builds a grants file for `workload`, with no policy block.
+    pub fn new(workload: Workload, grants: Vec<IssuedGrant>) -> Self {
         Self {
-            task,
+            workload,
             grants,
             journal: None,
             tool_policies: None,
@@ -284,6 +284,10 @@ impl<'de> Deserialize<'de> for SecretString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::TaskId;
+    fn task_workload() -> Workload {
+        Workload::Task(TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap())
+    }
 
     #[test]
     fn kubernetes_grant_round_trips_and_masks_token() {
@@ -311,7 +315,7 @@ mod tests {
     #[test]
     fn grants_file_round_trips_with_the_raw_secret() {
         let file = GrantsFile::new(
-            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            task_workload(),
             vec![IssuedGrant::DaimyoApi {
                 name: "daimyo".into(),
                 upstream: url::Url::parse("http://127.0.0.1:15003").unwrap(),
@@ -325,7 +329,7 @@ mod tests {
         );
         assert_eq!(
             json,
-            r#"{"task":"01J9Z8GYB2M3N4P5Q6R7S8T9V0","grants":[{"kind":"daimyo_api","name":"daimyo","upstream":"http://127.0.0.1:15003/","token":"task-token"}]}"#
+            r#"{"workload":{"kind":"task","id":"01J9Z8GYB2M3N4P5Q6R7S8T9V0"},"grants":[{"kind":"daimyo_api","name":"daimyo","upstream":"http://127.0.0.1:15003/","token":"task-token"}]}"#
         );
         let back: GrantsFile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, file);
@@ -339,7 +343,7 @@ mod tests {
     #[test]
     fn tunnel_grant_round_trips_and_masks_token() {
         let file = GrantsFile::new(
-            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            task_workload(),
             vec![IssuedGrant::Tunnel {
                 name: "browser-tunnel".into(),
                 upstream: url::Url::parse("wss://desktop.home.shdr.ch/api/tunnel").unwrap(),
@@ -359,7 +363,7 @@ mod tests {
     #[test]
     fn git_and_http_grants_round_trip_and_mask_secrets() {
         let file = GrantsFile::new(
-            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            task_workload(),
             vec![
                 IssuedGrant::Git {
                     name: "plan-artifacts".into(),
@@ -410,7 +414,7 @@ mod tests {
     #[test]
     fn http_grant_without_auth_carries_no_credential() {
         let file = GrantsFile::new(
-            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            task_workload(),
             vec![IssuedGrant::Http {
                 name: "pagerduty".into(),
                 upstream: url::Url::parse("https://api.pagerduty.com").unwrap(),
@@ -431,7 +435,7 @@ mod tests {
     #[test]
     fn mcp_grant_round_trips_and_masks_secrets() {
         let file = GrantsFile::new(
-            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            task_workload(),
             vec![IssuedGrant::Mcp {
                 name: "web".into(),
                 upstream: url::Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
@@ -488,7 +492,7 @@ mod tests {
     #[test]
     fn mcp_grant_without_auth_carries_no_credential() {
         let file = GrantsFile::new(
-            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            task_workload(),
             vec![IssuedGrant::Mcp {
                 name: "web".into(),
                 upstream: url::Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
@@ -506,7 +510,7 @@ mod tests {
         assert_eq!(back, file);
 
         // A file written before auth became optional still parses with its credential.
-        let legacy = r#"{"task":"01J9Z8GYB2M3N4P5Q6R7S8T9V0","grants":[{"kind":"mcp","name":"d","upstream":"http://d/mcp","header":"Authorization","token":"Bearer t","tools":null}]}"#;
+        let legacy = r#"{"workload":{"kind":"task","id":"01J9Z8GYB2M3N4P5Q6R7S8T9V0"},"grants":[{"kind":"mcp","name":"d","upstream":"http://d/mcp","header":"Authorization","token":"Bearer t","tools":null}]}"#;
         let legacy: GrantsFile = serde_json::from_str(legacy).unwrap();
         let IssuedGrant::Mcp { credential, .. } = &legacy.grants[0] else {
             panic!("expected an mcp grant");

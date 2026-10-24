@@ -5,6 +5,22 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Workload identity (0045)
+
+Migration `0045_workload_identity.sql` is a contract migration: it renames
+columns and changes workload identity semantics, rather than using an
+expand/contract rollout. Ship this release as a downtime upgrade: scale the
+server to zero before the migration hook runs, then start only the new server
+version. Do not run old and new servers concurrently against the migrated schema.
+Cycle pre-upgrade session pods during the downtime window so they restart with
+newly minted `session:` credentials before admitting work; their old `task:`
+credentials do not identify sessions after cutover.
+
+The migration classifies existing workload rows, rewrites authorization-bearing
+session principals, and preserves legacy Deskplane cleanup claims as task
+identities so releases use the original minted subject. Audit and memory author
+history are not rewritten.
+
 ## Images
 
 CI pushes every deployable image tagged with the full commit SHA
@@ -79,7 +95,9 @@ responses (except 408/429) park after three attempts; transient failures park
 after 24. Parked rows remain durable, with `next_attempt_at = 'infinity'`, and
 an error is logged; Deskplane idle leases remain the safety backstop. After
 repairing endpoint/auth configuration, an operator may re-arm affected rows with
-`UPDATE deskplane_cleanup SET attempts = 0, next_attempt_at = now() WHERE task_id = '<task-id>'`.
+`UPDATE deskplane_cleanup SET attempts = 0, next_attempt_at = now() WHERE workload_kind = '<task-or-session>' AND workload_id = '<workload-id>'`.
+Use the row's workload kind, not the kind in its saved claims: migrated session
+rows deliberately retain task claims for the original Deskplane subject.
 Retries use the currently configured validated release URL, so correcting the
 canonical endpoint also fixes previously minted retry identities.
 

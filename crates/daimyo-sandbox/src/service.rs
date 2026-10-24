@@ -21,7 +21,6 @@ use daimyo_store::{LockKey, Store};
 use daimyo_types::crd::{Quotas, SandboxClassSpec};
 use daimyo_types::events::{CloudEvent, SANDBOX_V1, sandbox_subject};
 use daimyo_types::ids::OrgName;
-use daimyo_types::ids::TaskId;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
 
@@ -432,13 +431,14 @@ impl SandboxService {
         self.destroy(&row).await.map_err(Into::into)
     }
 
-    /// Deletes every sandbox a task owns.
+    /// Deletes every sandbox a workload owns.
     ///
-    /// The engine calls this on every terminal transition, so it authorizes
-    /// nothing: the task ending is the authority (§10).
-    pub async fn delete_owned_by_task(&self, task: &TaskId) -> Result<()> {
+    /// The engine calls this on every terminal transition of a task and when
+    /// a session closes, so it authorizes nothing: the workload ending is
+    /// the authority (§10).
+    pub async fn delete_owned_by(&self, workload: &daimyo_types::workload::Workload) -> Result<()> {
         let mut tx = self.store.engine_tx().await?;
-        let owned = sandboxes::list_owned_by_task(&mut tx, task.as_str()).await?;
+        let owned = sandboxes::list_owned_by_workload(&mut tx, workload).await?;
         drop(tx);
         for row in owned {
             self.destroy(&row).await?;
@@ -675,7 +675,7 @@ impl SandboxService {
                 image: &image,
                 resources: &class.resources,
                 ttl_seconds: ttl.num_seconds(),
-                owner_task: principal.task_id().map(|task| task.as_str()),
+                owner_task: principal.workload().map(|workload| workload.as_str()),
             },
             &self.cfg,
         );
@@ -851,9 +851,9 @@ impl SandboxService {
         }
     }
 
-    /// The `calls` and `sandboxes` a task principal's revision permits (§7.4).
+    /// The `calls` and `sandboxes` a workload principal's revision permits (§7.4).
     async fn task_context(&self, principal: &Principal) -> Result<AuthzContext> {
-        let Principal::Task {
+        let Principal::Workload {
             org,
             agent,
             revision,
@@ -930,7 +930,10 @@ impl SandboxService {
         conn: &mut sqlx::PgConnection,
     ) -> Result<TimeDelta> {
         let deadline = match principal {
-            Principal::Task { task, .. } => Some(
+            Principal::Workload {
+                workload: daimyo_types::workload::Workload::Task(task),
+                ..
+            } => Some(
                 daimyo_store::tasks::get(conn, task)
                     .await?
                     .ok_or_else(|| SandboxError::NotFound {
@@ -938,11 +941,22 @@ impl SandboxService {
                     })?
                     .deadline,
             ),
+            Principal::Workload {
+                workload: daimyo_types::workload::Workload::Session(session),
+                ..
+            } => Some(
+                daimyo_store::sessions::get(conn, session)
+                    .await?
+                    .ok_or_else(|| SandboxError::NotFound {
+                        id: session.to_string(),
+                    })?
+                    .expires_at,
+            ),
             _ => None,
         };
         crate::ttl::clamp_ttl(requested, class, principal, Utc::now(), deadline).ok_or_else(|| {
             SandboxError::Invalid {
-                detail: "the owning task has no time left".to_owned(),
+                detail: "the owning workload has no time left".to_owned(),
             }
         })
     }
@@ -1361,10 +1375,18 @@ fn request_hash(req: &CreateSandbox) -> String {
     }))
 }
 
-/// The row's owner: a task owns as itself, anyone else as their `sub`.
+/// The row's owner: a task or session owns as itself, anyone else as their
+/// `sub`.
 fn owner_of(principal: &Principal) -> (OwnerKind, String) {
     match principal {
-        Principal::Task { task, .. } => (OwnerKind::Task, task.to_string()),
+        Principal::Workload {
+            workload: daimyo_types::workload::Workload::Task(task),
+            ..
+        } => (OwnerKind::Task, task.to_string()),
+        Principal::Workload {
+            workload: daimyo_types::workload::Workload::Session(session),
+            ..
+        } => (OwnerKind::Session, session.to_string()),
         other => (OwnerKind::Principal, other.sub()),
     }
 }

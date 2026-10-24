@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::Resources;
 use daimyo_types::grants::GrantsFile;
+use daimyo_types::ids::{AgentName, OrgName, ProjectName};
+use daimyo_types::workload::Workload;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -13,18 +14,18 @@ use url::Url;
 /// Add non-secret Git attribution for a per-agent GitLab identity.
 pub fn git_identity_env(
     env: &mut BTreeMap<String, String>,
-    task: &TaskContext,
+    target: &LaunchTarget,
     mode: daimyo_types::crd::GitIdentityMode,
     email_domain: Option<&str>,
 ) {
     if mode != daimyo_types::crd::GitIdentityMode::PerAgent {
         return;
     }
-    let username = format!("daimyo-{}-{}", task.org, task.agent);
+    let username = format!("daimyo-{}-{}", target.org, target.agent);
     let email = format!(
         "{}.{}@{}",
-        task.agent,
-        task.org,
+        target.agent,
+        target.org,
         email_domain.unwrap_or("daimyo.invalid")
     );
     env.insert("GIT_AUTHOR_NAME".to_owned(), username.clone());
@@ -33,13 +34,29 @@ pub fn git_identity_env(
     env.insert("GIT_COMMITTER_EMAIL".to_owned(), email);
 }
 
+/// The workload a launch starts, and the metadata that names its objects.
+///
+/// A session pod's object names use the session id, so the identity is a
+/// [`Workload`], never a task id standing in for one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchTarget {
+    /// The task or session being launched.
+    pub workload: Workload,
+    /// Organization that owns the workload.
+    pub org: OrgName,
+    /// Project the agent belongs to.
+    pub project: ProjectName,
+    /// Agent the workload executes.
+    pub agent: AgentName,
+}
+
 /// Everything a backend needs to start one task (§8.3).
 ///
 /// `grants` holds secrets, so this type's `Debug` output redacts it.
 #[derive(Clone, PartialEq, Serialize)]
 pub struct LaunchSpec {
-    /// The task context the agent receives.
-    pub task: TaskContext,
+    /// The workload whose pod is launched.
+    pub target: LaunchTarget,
     /// The revision image, addressed by digest.
     pub image: String,
     /// CPU, memory, and workspace size for the agent container.
@@ -100,7 +117,7 @@ pub struct JournalRestore {
 impl std::fmt::Debug for LaunchSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LaunchSpec")
-            .field("task", &self.task)
+            .field("target", &self.target)
             .field("image", &self.image)
             .field("resources", &self.resources)
             .field("env", &self.env)

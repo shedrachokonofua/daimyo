@@ -8,6 +8,7 @@ use cedar_policy::{
     Schema,
 };
 use daimyo_types::principal::Principal;
+use daimyo_types::workload::WorkloadKind;
 use serde_json::{Value, json};
 
 use crate::action::Action;
@@ -133,26 +134,28 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
             .expect("service attributes are restricted expressions");
             (uid, vec![entity, org_entity(org.as_str())])
         }
-        Principal::Task {
+        Principal::Workload {
             org,
             project: _,
             agent,
-            task,
+            workload,
             act,
             ..
         } => {
             let sub = principal.sub();
             // The caller the task acts for: the outermost link of its act
-            // chain (§7.3), or the task itself when it carries none.
+            // chain (§7.3), or the workload itself when it carries none.
             let caller = act
                 .as_ref()
                 .and_then(|actor| actor.chain().pop())
                 .unwrap_or_else(|| sub.clone());
-            let uid = uid("Task", task.as_str());
+            // The entity type stays `Task` for both kinds: production policies
+            // reference it, and `workload_kind` is what tells them apart.
+            let uid = uid("Task", workload.as_str());
             let entity = Entity::new(
                 uid.clone(),
                 named(
-                    task.as_str(),
+                    workload.as_str(),
                     org.as_str(),
                     &[
                         ("sub", str_expr(&sub)),
@@ -163,7 +166,8 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
                             str_expr(caller.strip_prefix("user:").unwrap_or(&caller)),
                         ),
                         ("agent_home", str_expr(&format!("agents/{}/home/", agent))),
-                        ("task_prefix", str_expr(&format!("tasks/{}/", task))),
+                        ("task_prefix", str_expr(&format!("tasks/{}/", workload))),
+                        ("workload_kind", str_expr(workload.kind().as_str())),
                     ],
                 ),
                 parents_of(&[("Org", org.as_str())]),
@@ -262,6 +266,9 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                     ),
                     ("agent_home", str_expr(&format!("agents/{}/home/", agent))),
                     ("task_prefix", str_expr(&format!("tasks/{}/", task))),
+                    // A `Task` resource is a one-shot task's record: sessions
+                    // are `Session` resources, so the only kind here is `task`.
+                    ("workload_kind", str_expr(WorkloadKind::Task.as_str())),
                 ],
                 &[("Org", org.as_str())],
             ),

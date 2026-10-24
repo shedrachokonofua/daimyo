@@ -242,7 +242,7 @@ fn reserved_secret() -> String {
 async fn prepare_grants_reserves_only_an_empty_secret_and_returns_its_uid() {
     let (client, mut seen) = recording(vec![Step::ReserveGrants]);
     let backend = KataPodBackend::new(client, config());
-    let binding = backend.prepare_grants(&spec().task).await.unwrap();
+    let binding = backend.prepare_grants(&spec().target).await.unwrap();
     assert_eq!(binding.name, format!("task-{}-grants", TASK.to_lowercase()));
     assert_eq!(binding.uid, "reserved-grants-uid");
     let requests = paths(&mut seen, 1).await;
@@ -268,7 +268,7 @@ async fn start_populates_the_reserved_secret_before_creating_config_or_pod() {
         ),
     ]);
     let backend = KataPodBackend::new(client, config());
-    backend.prepare_grants(&spec().task).await.unwrap();
+    backend.prepare_grants(&spec().target).await.unwrap();
     let error = backend.start(&spec()).await.unwrap_err();
     assert!(matches!(error, LaunchError::Capacity(_)), "{error}");
     let requests = paths(&mut seen, 7).await;
@@ -326,7 +326,7 @@ async fn kubernetes_readiness_failure_preserves_the_secret_for_the_same_minted_r
     }
     let (client, mut seen) = recording(steps);
     let backend = KataPodBackend::new(client, config());
-    let binding = backend.prepare_grants(&spec.task).await.unwrap();
+    let binding = backend.prepare_grants(&spec.target).await.unwrap();
     assert_eq!(binding.uid, "reserved-grants-uid");
     for _ in 0..2 {
         let error = backend.start(&spec).await.unwrap_err();
@@ -603,14 +603,14 @@ async fn an_unrecorded_launch_discards_deterministic_objects_before_re_mint() {
     let backend = KataPodBackend::new(client, config());
     let spec = spec();
     backend
-        .discard_unrecorded(&spec.namespace, &spec.task.id)
+        .discard_unrecorded(&spec.namespace, &spec.target.workload)
         .await
         .unwrap();
     let seen = paths(&mut seen, 3).await;
     for (path, suffix) in seen.iter().zip(["", "-grants", "-config"]) {
         assert!(path.starts_with("DELETE"), "{seen:?}");
         assert!(
-            path.contains(&manifest::object_name(&spec.task.id, suffix)),
+            path.contains(&manifest::object_name(&spec.target.workload, suffix)),
             "{seen:?}"
         );
     }

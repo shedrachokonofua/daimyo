@@ -292,7 +292,11 @@ async fn month_total_sums_by_scope() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].row.task_id, "task-1");
     assert!(pending[0].row.provisional);
-    assert!(pending[0].recorded_at <= Utc::now());
+    let database_now: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut conn)
+        .await
+        .expect("database time");
+    assert!(pending[0].recorded_at <= database_now);
 
     let none = ledger::provisional(
         &mut conn,

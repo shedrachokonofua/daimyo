@@ -193,7 +193,7 @@ fn client() -> Client<HttpConnector, Full<Bytes>> {
 /// A grants file with one model grant pointing at `upstream`.
 fn model_grants(upstream: &str) -> GrantsFile {
     GrantsFile::new(
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
         vec![IssuedGrant::Model {
             name: "primary".into(),
             upstream: upstream.parse().unwrap(),
@@ -206,7 +206,10 @@ fn model_grants(upstream: &str) -> GrantsFile {
 async fn readiness_implies_the_policy_decision_endpoint_answers() {
     use daimyo_types::tool_policy::{ToolPolicies, ToolPolicy, ToolPolicyContext, ToolPolicyEntry};
 
-    let mut grants = GrantsFile::new("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(), Vec::new());
+    let mut grants = GrantsFile::new(
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
+        Vec::new(),
+    );
     grants.tool_policies = Some(ToolPolicies {
         org: Vec::new(),
         harness: vec![ToolPolicyEntry {
@@ -219,7 +222,8 @@ async fn readiness_implies_the_policy_decision_endpoint_answers() {
             org: "qa".into(),
             project: "e2e".into(),
             agent: "researcher".into(),
-            task: grants.task.to_string(),
+            id: grants.workload.as_str().to_string(),
+            workload_kind: daimyo_types::workload::WorkloadKind::Task,
             session: None,
         },
     });
@@ -599,7 +603,7 @@ fn spawn_tls_upstream(pki: &TestPki) -> (u16, Arc<Mutex<Vec<String>>>) {
 /// One http grant per `(name, upstream, prefix)`, all sending `PRIVATE-TOKEN`.
 fn http_grants(grants: &[(&str, &str, &str)]) -> GrantsFile {
     GrantsFile::new(
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
         grants
             .iter()
             .map(|(name, upstream, prefix)| IssuedGrant::Http {
@@ -746,7 +750,7 @@ async fn http_task_token_grant_injects_bearer_and_strips_the_client() {
     let upstream = Arc::new(Upstream::plain(b"ok"));
     let base = spawn_upstream(Arc::clone(&upstream)).await;
     let grants = GrantsFile::new(
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
         vec![IssuedGrant::Http {
             name: "deskplane".into(),
             upstream: base.parse().unwrap(),
@@ -787,7 +791,7 @@ async fn http_task_token_grant_injects_bearer_and_strips_the_client() {
 
 fn kubernetes_grants(upstream: &str, ca_pem: String) -> GrantsFile {
     GrantsFile::new(
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
         vec![IssuedGrant::Kubernetes {
             name: "cluster".into(),
             upstream: upstream.parse().unwrap(),

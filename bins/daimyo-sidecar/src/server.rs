@@ -387,7 +387,7 @@ async fn proxy_request(
     journal: Option<JournalHandle>,
     mut request: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
-    let span = proxy::trace(&mut request, grants.task().as_str(), proxy::task_root());
+    let span = proxy::trace(&mut request, grants.workload(), proxy::task_root());
     let current = grants.current();
     let listener = refreshed(&listener, &grants, &current);
     let state = policy.current(&grants);
