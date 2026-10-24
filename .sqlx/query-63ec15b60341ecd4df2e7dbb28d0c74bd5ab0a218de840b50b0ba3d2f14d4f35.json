@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, task_id, name, kind, external_ref, expires_at, revoked_at\n        FROM grants_issued\n        WHERE task_id = $1 AND revoked_at IS NULL\n        ORDER BY id\n        ",
+  "query": "\n        SELECT id, workload_id, workload_kind, name, kind, external_ref, expires_at, revoked_at\n        FROM grants_issued\n        WHERE workload_id = $1 AND workload_kind = $2\n        ORDER BY id\n        ",
   "describe": {
     "columns": [
       {
@@ -16,17 +16,28 @@
       },
       {
         "ordinal": 1,
-        "name": "task_id",
+        "name": "workload_id",
         "type_info": "Text",
         "origin": {
           "Table": {
             "table": "grants_issued",
-            "name": "task_id"
+            "name": "workload_id"
           }
         }
       },
       {
         "ordinal": 2,
+        "name": "workload_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "grants_issued",
+            "name": "workload_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "name",
         "type_info": "Text",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "kind",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "external_ref",
         "type_info": "Text",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "expires_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "revoked_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -83,10 +94,12 @@
     ],
     "parameters": {
       "Left": [
+        "Text",
         "Text"
       ]
     },
     "nullable": [
+      false,
       false,
       false,
       false,
@@ -96,5 +109,5 @@
       true
     ]
   },
-  "hash": "199340c0e0647140a1b76fbfdbc1806405e0842857b1792acaeb611ace5546cd"
+  "hash": "63ec15b60341ecd4df2e7dbb28d0c74bd5ab0a218de840b50b0ba3d2f14d4f35"
 }

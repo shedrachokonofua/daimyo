@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.workload_id, c.workload_kind FROM deskplane_cleanup c WHERE c.workload_id IN ( SELECT c.workload_id FROM deskplane_cleanup c LEFT JOIN tasks t ON c.workload_kind = 'task' AND t.id = c.workload_id LEFT JOIN sessions s ON c.workload_kind = 'session' AND s.id = c.workload_id WHERE c.next_attempt_at <= now() AND ((t.state = ANY($1::text[]) AND t.backend_handle IS NULL) OR (s.state = 'closed' AND s.pod_handle IS NULL AND s.retiring_pod_handle IS NULL) OR (t.id IS NULL AND s.id IS NULL))) GROUP BY c.workload_id, c.workload_kind ORDER BY min(c.next_attempt_at), c.workload_id LIMIT 128",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workload_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deskplane_cleanup",
+            "name": "workload_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "workload_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deskplane_cleanup",
+            "name": "workload_kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "29e7c64ace57c4f80530ca7b15d296e4317c122eeb4bcad3fa23b264cc925069"
+}

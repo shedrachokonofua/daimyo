@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deskplane_cleanup SET next_attempt_at = CASE WHEN $5 THEN 'infinity'::timestamptz ELSE now() + make_interval(secs => $6::double precision) END WHERE workload_id = $1 AND workload_kind = $2 AND release_url = $3 AND generation = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Bool",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2691c77c6916d868c14e43eab068f2162071301366238defbc59da414e803738"
+}
