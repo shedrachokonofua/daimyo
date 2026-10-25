@@ -5,6 +5,80 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Standalone schedules (0047)
+
+Migration `0047_standalone_schedules.sql` is additive: it preserves nested CEL
+input and adds source, static JSON input, resource UID and target readiness to
+the existing schedule table. Existing rows remain `source=spec`. Keep these
+columns on recovery; do not reverse the migration or drop JSON/source data.
+
+Before release, migrate org Cedar policies that explicitly apply `schedule::*`
+to Agent/Workflow entity IDs to named Schedule entities. All seven actions
+(`schedule::create`, `schedule::update`, `schedule::delete`, `schedule::read`,
+`schedule::pause`, `schedule::resume`, `schedule::run`) use Schedule identity
+`{org, project, kind, owner, name}` with a Project parent. Project/org ancestry
+continues to apply. API creation and retargeting (including endpoint changes)
+also require `agent::invoke` on the target Operation with caller context, not
+a guessed `task::create` permission. GitOps definition authors need Kubernetes
+RBAC; scheduled execution still uses ordinary task admission.
+
+Release order:
+
+1. Land the reviewed Daimyo release and pass the required CI image pipeline;
+   resolve the immutable server digest for the actual merged SHA. Bring the
+   ordinary chart checkout to that release without overwriting other work.
+2. Take an approved completed PostgreSQL backup before migration. Apply the new
+   Schedule CRD and wait for `Established` before starting the new server.
+   Helm upgrades do not install or update CRDs from `crds/`.
+3. Run the isolated released-image gate, preserving pre-existing shared CRDs.
+   Then inspect and apply the saved IaC plan for the intended server digest,
+   Schedule RBAC and CRD dependency only. Keep sidecar/harness pins unchanged
+   unless independently required. The pre-upgrade hook applies migration 0047.
+4. Wait for rollout completion and verify every serving replica uses the
+   released digest. Do not create standalone Schedule CRs (API or GitOps)
+   while any old server remains: its owner replacement/deletion is not
+   source-aware and can remove resource rows.
+5. Smoke against a verified harmless existing operation: create, list
+   convergence, manual and automatic fire with static input and signed trigger,
+   pause/resume, delete, and list removal. Remove the throwaway Schedule. Do not
+   create or edit a production Agent just for the smoke.
+
+Once standalone resources exist, an older server is not a valid blind Helm
+rollback, even though it can read the additive schema. Prefer roll-forward
+recovery. Only consider downgrade after an approved recovery procedure has
+disabled/deleted standalone CRs and confirmed their resource rows cannot fire
+or be lost; pausing alone does not protect definitions from old reconciliation.
+Do not mix old and new servers with enabled standalone resources.
+
+### Pending Task 9 IaC delivery
+
+The following is the intended Task 9 resource/dependency from
+`docs/plans/2026-10-25-standalone-schedules.md`, not a claim of a deployed or
+implemented aether change. Task 9 release, IaC, production reads and smoke
+remain pending; this documentation change does not inspect or modify aether.
+
+The intended resource address is
+`module.home.module.kubernetes.kubectl_manifest.daimyo_schedule_crd`:
+
+```hcl
+resource "kubectl_manifest" "daimyo_schedule_crd" {
+  depends_on = [terraform_data.daimyo_chart_present]
+  yaml_body = file("${local.daimyo_chart_path}/crds/daimyo-schedules.yaml")
+  server_side_apply = true
+}
+```
+
+Add `kubectl_manifest.daimyo_schedule_crd` to `helm_release.daimyo.depends_on`
+and pin `local.daimyo_server_tag` to the CI-published digest, recording the
+release SHA and migration 0047 in the release comment. Keep the separately
+managed Agent CRD resource. Deployment must go through
+`module.home.module.kubernetes.helm_release.daimyo`, not a direct Helm upgrade
+or imperative production CRD apply. Target-plan/apply the CRD first, then the
+release, and stop for unrelated or destructive changes. Production mutations,
+including the one-off backup, require the approved release procedure. The
+plan's intended Task 9 work is not satisfied by documenting this block.
+
+
 ## Workload identity (0045)
 
 Migration `0045_workload_identity.sql` is a contract migration: it renames

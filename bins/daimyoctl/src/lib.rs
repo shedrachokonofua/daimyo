@@ -151,7 +151,7 @@ pub enum Command {
         #[command(subcommand)]
         action: EvalAction,
     },
-    /// List, pause, resume or run schedules (section 12.6).
+    /// Manage, list, pause, resume or run schedules (section 12.6).
     Schedules {
         /// The subcommand.
         #[command(subcommand)]
@@ -584,9 +584,48 @@ pub enum WorkflowsAction {
     },
 }
 
-/// The `approvals` subcommands.
+/// The `schedules` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum SchedulesAction {
+    /// Create or replace an API-managed standalone schedule from JSON.
+    Put {
+        /// The schedule name.
+        name: String,
+        /// The organization (defaults to --org).
+        #[arg(long)]
+        org: Option<String>,
+        /// The target project.
+        #[arg(long)]
+        project: String,
+        /// A JSON resource spec (not a Kubernetes CR).
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Merge a JSON patch into an API-managed standalone schedule.
+    Patch {
+        /// The schedule name.
+        name: String,
+        /// The organization (defaults to --org).
+        #[arg(long)]
+        org: Option<String>,
+        /// The target project.
+        #[arg(long)]
+        project: String,
+        /// An RFC 7396 JSON merge patch object.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Delete an API-managed standalone schedule.
+    Delete {
+        /// The schedule name.
+        name: String,
+        /// The organization (defaults to --org).
+        #[arg(long)]
+        org: Option<String>,
+        /// The target project.
+        #[arg(long)]
+        project: String,
+    },
     /// List the org schedules.
     Ls {
         /// The organization (defaults to --org).

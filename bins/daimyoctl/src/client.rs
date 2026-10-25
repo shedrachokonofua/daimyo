@@ -103,6 +103,14 @@ impl Client {
         decode(response).await
     }
 
+    /// `PATCH {path}` with a JSON merge patch, decoding the JSON response.
+    pub async fn patch<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+        let response = self
+            .request(self.http.patch(self.url(path)).json(body))
+            .await?;
+        decode(response).await
+    }
+
     /// `PUT {path}` with raw bytes (files, archives).
     pub async fn put_bytes(&self, path: &str, body: Vec<u8>) -> Result<()> {
         let request = self.http.put(self.url(path)).body(body);

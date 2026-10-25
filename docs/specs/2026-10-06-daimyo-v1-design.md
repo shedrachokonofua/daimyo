@@ -374,13 +374,15 @@ A task's calls end with it: when a task is cancelled, times out, or is lost, eve
 
 ### 7.4 Authorization: Cedar
 
-Entities: `User`, `Service`, `Task`, `Group`, `Org`, `Project`, `Agent`, `Operation`, `Task` (as resource), `Workflow`, `WorkflowRun`, `Approval`, `Sandbox`, `SandboxClass`, `File`.
+Entities: `User`, `Service`, `Task`, `Group`, `Org`, `Project`, `Agent`, `Operation`, `Task` (as resource), `Workflow`, `WorkflowRun`, `Approval`, `Sandbox`, `SandboxClass`, `File`, `Schedule`.
 
 A session pod's token is the same `Task` entity as a one-shot task's, so policies that name the entity keep their meaning for both; the entity carries one extra attribute, `workload_kind` (`"task"` or `"session"`), that a policy can match on. A `Task` resource names a task row and carries `workload_kind = "task"`.
 
 Actions: `agent::invoke`, `agent::read`, `task::read`, `task::cancel`, `workflow::start`, `workflow::read`, `workflow::cancel`, `approval::read`, `approval::resolve`, `sandbox::create`, `sandbox::use`, `sandbox::delete`, `artifact::read`, `artifact::write`, `file::read`, `file::write`, `file::delete`, `audit::verify` (no baseline permit; org admins get it from an org `Policy`), `schedule::read`, `schedule::pause`, `schedule::resume`, `schedule::run`.
 
 Configuration actions: `project::create`, `project::delete`, `agent::create`, `agent::update`, `agent::delete`.
+
+All seven schedule actions (`schedule::create`, `schedule::update`, `schedule::delete`, `schedule::read`, `schedule::pause`, `schedule::resume`, `schedule::run`) authorize a named `Schedule`, for both nested and standalone definitions, never the owning Agent or Workflow. `Resource::Schedule {org, project, kind, owner, name}` has a Project parent and string attributes `org`, `project`, `kind`, `owner`, `name`; its entity ID encodes org/kind/owner/name unambiguously, while `name` is only the schedule name. Standalone schedules use `kind = agent`, `owner = target.agent`. A policy can restrict `resource.name like "orion-*"` without granting access to other names. Existing org policies that explicitly scope `schedule::*` to Agent/Workflow entity IDs must migrate to Schedule entities. Project-parent and org-based permissions retain their ancestry. Creating or retargeting through the API additionally authorizes `agent::invoke` on the target Operation with the same caller context as task admission; there is no `task::create` action to substitute. GitOps authors instead need Kubernetes RBAC to write the CR.
 
 Built-in baseline policies (always on):
 
@@ -996,17 +998,61 @@ One durable pull consumer per org on `TRIGGERS` and on task and workflow state s
 `Agent.spec.schedules[]` and `Workflow.spec.schedules[]`: `{name, cron, timezone (default UTC), input (CEL over {scheduledAt}), operation (agents only), endpoint?, overlap: skip|allow (default skip), jitter?}`.
 
 - **Shape.** `name` is a DNS label, unique within the agent or workflow. `cron` is a 5-field POSIX expression (`minute hour day-of-month month day-of-week`; lists, ranges and steps allowed; names are not). `timezone` is an IANA name (`Europe/Zurich`); an unknown name, an DST-aware: a minute a spring-forward skips never fires, and a minute a fall-back repeats fires once at its earlier offset. An unparseable cron, a `jitter` outside `0s`–`1h`, or a schedule `input` that does not compile is `Ready=False` with reason `ScheduleInvalid` (a bad expression is `CelInvalid`). An agent schedule names an `operation` the agent serves; omitting it is `ScheduleInvalid`. `jitter` delays each fire by a deterministic offset in `[0, jitter)`, derived from the schedule and the slot, so replicas agree on it.
-- **Mirroring.** The controller mirrors each entry into a `schedules` row (`org_id`, owner kind `agent`|`workflow`, owner name, schedule name, project, cron, timezone, input, operation, endpoint, overlap, jitter, `paused`, `next_fire_at`, `last_slot`). Applying a CR replaces that owner's rows in the same transaction and drops entries that disappeared; deleting the CR deletes them. `paused` and `last_slot` survive a re-apply of an entry that keeps the same name. `next_fire_at` is recomputed when the cron, timezone or jitter changes and otherwise kept, so an apply never skips or repeats a slot.
+- **Mirroring.** The controller mirrors each entry into a `schedules` row (`org_id`, owner kind `agent`|`workflow`, owner name, schedule name, project, cron, timezone, input, operation, endpoint, overlap, jitter, `paused`, `next_fire_at`, `last_slot`). Nested entries have `source = spec`; reapplying or deleting an Agent/Workflow replaces or deletes only those rows, never standalone `source = resource` rows. `paused` and `last_slot` survive a re-apply of an entry that keeps the same name. `next_fire_at` is recomputed when the cron, timezone or jitter changes and otherwise kept, so an apply never skips or repeats a slot.
 - **Firing.** One schedule loop per install runs under `LockKey::Schedules` (its own advisory lock, D17; the workflow timer loop keeps `LockKey::Timers`). The holder checks the lock with `AdvisoryLockGuard::lost()` and stops the round the moment the session no longer holds it. Each round claims due rows (`next_fire_at <= now`, `FOR UPDATE SKIP LOCKED`), fires each one, and commits. A fire creates the task or workflow run with idempotency key `schedule/<kind>/<owner>/<name>/<scheduledAt>` — `scheduledAt` is the slot in UTC, `YYYYMMDDTHHMMSSZ` — and trigger `{kind: schedule, by: schedule:<org>/<kind>/<owner>/<name>}`. The key is claimed in the same transaction as the run, so a second replica, a restart, or a crash between create and commit fires that slot once. The row's `next_fire_at` advances to the next slot after the one just taken before the transaction commits.
   Between rounds the holder waits for the earliest `next_fire_at`, a transactional `w:schedules` notification, or `[polling].backstopMs` (default 5000 ms), whichever comes first. Notifications invalidate the cached deadline; they do not claim rows or replace the lock and transaction checks. Workflow timers use the same deadline-aware pattern with `w:timers` and their earliest due timer.
 - **Missed slots.** An outage does not replay. When the loop wakes and more than one slot has passed, only the most recent is fired; the skipped slots are counted (`daimyo_schedule_slots_skipped_total`) and never fire later. A schedule whose owner has no `Ready` revision (agents) or whose run fails admission records the slot as skipped and still advances, so one bad slot cannot stall the schedule.
 - **Overlap.** `overlap: skip` (the default) does not start a fire while the previous task or workflow run from the same schedule is still non-terminal; the slot counts as skipped and `next_fire_at` advances. `overlap: allow` starts one anyway.
-- **Input.** The schedule's `input` is CEL evaluated over `{scheduledAt}` (the slot as an RFC 3339 UTC string). An empty `input` starts a task with `{}` and a workflow run with `{}`. An evaluation that fails skips the slot.
+- **Input.** Nested schedule `input` remains CEL evaluated over `{scheduledAt}` (the slot as an RFC 3339 UTC string). An empty nested `input` starts a task with `{}` and a workflow run with `{}`. An evaluation that fails skips the slot. Standalone resource input is static JSON as described below, never CEL.
 - **Principal.** Scheduled work runs as the service principal `schedule:<org>/<kind>/<owner>/<name>` (Cedar `Service`). A workflow schedule's principal carries its workflow's name, so baseline Cedar lets it start and read that workflow and read the runs it owns (§7.4, item 4). Other principals pass baseline admission the way any service principal does; an org `Policy` can `forbid` a schedule. `trigger.by` is that principal's `sub`.
-- **Pause and run-now.** `POST /v1/orgs/{org}/schedules/{name}:pause` and `:resume` (body `{owner: <agent|workflow name>, kind: agent|workflow}`) stop and restart firing without changing the CR; a resume fires on the next future slot, not on the slots that passed while paused. `:run-now` starts one extra run immediately with idempotency key `schedule/<kind>/<owner>/<name>/manual/<ulid>`, outside the slot sequence, and does not move `next_fire_at`. Pause, resume and run-now are Cedar actions `schedule::pause`, `schedule::resume` and `schedule::run` on the owning `Agent` or `Workflow`; reading schedules is `schedule::read`. Baseline permits grant all four to org users and services.
+- **Pause and run-now.** `POST /v1/orgs/{org}/schedules/{name}:pause` and `:resume` (body `{owner: <agent|workflow name>, kind: agent|workflow}`) stop and restart firing without changing the CR; a resume fires on the next future slot, not on the slots that passed while paused. `:run-now` starts one extra run immediately with idempotency key `schedule/<kind>/<owner>/<name>/manual/<ulid>`, outside the slot sequence, and does not move `next_fire_at`. Pause, resume and run-now authorize `schedule::pause`, `schedule::resume` and `schedule::run` on the named Schedule; reading schedules is `schedule::read`. Baseline permits grant these four to org users and services.
 - **Paused slots.** A slot that comes due while the schedule is paused is consumed unfired and counted once as `skipped_paused`, so a resume never counts it as missed.
-- **Surfaces.** `GET /v1/orgs/{org}/schedules` lists the org's schedules. `daimyoctl schedules ls|get|pause|resume|run-now`. MCP `schedules_list`.
+- **Surfaces.** `GET /v1/orgs/{org}/schedules` lists both sources. Documents include `source` (`spec` or `resource`), `project`, and agent `target: {agent, operation, endpoint?}` (absent for workflows), with camelCase fields such as `nextFireAt`. `daimyoctl schedules ls|get|pause|resume|run-now` retain their arguments; list display includes source, project and target. MCP `schedules_list`.
 - **Metrics.** `daimyo_schedule_fires_total{org,kind,result}` counts fires by result (`fired`, `skipped_overlap`, `skipped_paused`, `skipped_quota`, `skipped_missed`, `skipped_error`). `skipped_quota` is a run the org's concurrent-task quota refused (§8.2); the rejected task carries the quota message. `skipped_paused` counts each slot that came due while the schedule was paused. `daimyo_schedule_slots_skipped_total{org}` counts slots dropped by the missed-slot rule.
+
+#### Standalone Schedule resources
+
+An independent Schedule targets an existing agent operation in the same org and project, without modifying the Agent or creating a revision:
+
+```yaml
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Schedule
+metadata:
+  name: hourly
+  namespace: org-personal
+  labels:
+    daimyo.shdr.ch/instance: home
+spec:
+  project: personal
+  target:
+    agent: echo
+    operation: say
+  cron: '0 7 * * *'
+  timezone: America/Toronto
+  input:
+    message: hello
+  overlap: skip
+  jitter: 60s
+```
+
+`target.endpoint` defaults to `stable`, timezone to UTC, overlap to `skip`, jitter to zero, and omitted or null input to `{}`. Non-null `input` must be a JSON object, including arbitrary nested JSON; scalars and arrays are rejected. It is not a CEL expression. Each automatic fire merges the object with `scheduledAt`, the nominal slot as an RFC 3339 UTC string; the engine's value overwrites a supplied `scheduledAt`. Run-now uses the invocation time with the same precedence. Normal task admission validates the resulting object against the operation schema when firing.
+
+Standalone rows keep `kind = agent`, `owner = target.agent`, `source = resource`; they do not introduce a `schedule` owner kind. The collision key remains `(org_id, kind, owner, name)`: nested and resource definitions cannot share it (API `409 Conflict`, CR `Ready=False` with `ScheduleConflict`). Schedule CR names are also unique across the org config namespace, even for different target agents or projects. The firing principal remains `schedule:<org>/agent/<agent>/<name>`; the signed task token retains `{kind: "schedule", by: "service:schedule:<org>/agent/<agent>/<name>"}`. There is no new token format or reserved `orion-` prefix.
+
+Reapplying or deleting the target Agent preserves standalone definitions and their pause/history state. Missing agent or operation, a missing/unready resolved endpoint revision, or a target in another project makes the Schedule `Ready=False` and prevents firing; it does not delete it. The controller refreshes readiness when dependencies recover, schedules the next future slot rather than replaying unavailable slots, and preserves pause state. Retargeting atomically moves the stored definition without leaving two active copies; changing cadence recomputes its next fire.
+
+Managed endpoints are `PUT|PATCH|DELETE /v1/orgs/{org}/projects/{project}/schedules/{name}`. PUT takes the resource spec without `project` (supplied by the path), not a Kubernetes CR wrapper:
+
+```json
+{"target":{"agent":"echo","operation":"say"},"cron":"0 7 * * *","timezone":"America/Toronto","input":{"message":"hello"},"overlap":"skip","jitter":"60s"}
+```
+
+PATCH applies RFC 7396 merge patch to the live CR spec, not a possibly stale mirrored row; null removes optional fields. PUT/PATCH return `202 Accepted` with a ScheduleDoc after synchronous CR persistence; the controller updates the list asynchronously. DELETE returns `204 No Content`, also with asynchronous list removal. Writes use live ownership/resourceVersion/UID checks and never adopt an existing GitOps CR. API-managed CRs carry exactly `daimyo.shdr.ch/managed-by=api` and `daimyo.shdr.ch/instance=<installation>`; GitOps CRs use the installation label to participate in reconciliation but remain read-only to API definition writes. Runtime pause/resume/run-now remain separate from definition ownership.
+
+API callers need the relevant named Schedule action. Creation and any change to target agent, operation or endpoint additionally require `agent::invoke` on the target Operation, using the caller's admission context, without creating a task or consuming budget during authoring. Updating a resource must authorize its existing identity and any new identity when retargeting. GitOps CR writes use Kubernetes RBAC, not API Cedar authoring checks; subsequent fires still pass ordinary task admission as the schedule service principal.
+
+Use `daimyoctl schedules put hourly --org personal --project personal --file hourly.json`, `patch` with the same flags for a merge patch object, or `delete hourly --org personal --project personal`. Both file commands reject nonobject JSON before contacting the API; there is no adoption flag. Install the CRD before server startup and do not create resources during a mixed-version rollout; see `docs/ops/upgrades.md` for recovery restrictions.
+
 
 ### 12.4 Webhooks
 
