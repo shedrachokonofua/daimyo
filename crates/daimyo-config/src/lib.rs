@@ -38,5 +38,6 @@ pub use harness::{BUNDLE_FILES_KEY, HarnessImages, render_harness_offline};
 pub use platform::{DREAMER_AGENT, DREAMER_OPERATION, RUNNER_AGENT, is_platform_agent};
 pub use resolve::{NotReadyReason, ResolveError, resolve_endpoint};
 pub use schedules::conditions as validate_agent_schedules;
+pub use schedules::validate_schedule_resource;
 
 pub use daimyo_types::crd::{ConfigRef, GrantSpec, Resources};

@@ -16,7 +16,7 @@ use daimyo_identity::{
 use daimyo_launcher::{Backend, FakeBackend, KataConfig, KataPodBackend};
 use daimyo_store::{Store, orgs};
 use daimyo_types::crd::{
-    Agent, ConfigBundle, HarnessKind, Org, Policy, Project, SandboxClass, Workflow,
+    Agent, ConfigBundle, HarnessKind, Org, Policy, Project, SandboxClass, Schedule, Workflow,
     config_namespace, tasks_namespace,
 };
 use daimyo_types::ids::OrgName;
@@ -559,6 +559,7 @@ pub fn crds_yaml() -> Result<String, Error> {
         SandboxClass::crd(),
         Workflow::crd(),
         Policy::crd(),
+        Schedule::crd(),
     ] {
         out.push_str(&serde_yaml::to_string(&crd).map_err(Error::Yaml)?);
         out.push_str("---\n");

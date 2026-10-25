@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use daimyo_cron::{CronError, MAX_JITTER_SECS, Schedule as Cron};
 use daimyo_store::schedules::NewSchedule;
-use daimyo_types::crd::{Condition, ScheduleOverlap, ScheduleSpec};
+use daimyo_types::crd::{Condition, ScheduleOverlap, ScheduleResourceSpec, ScheduleSpec};
 use daimyo_types::ids::is_dns_label;
 
 /// Reason of the `Ready=False` condition for a malformed schedule (§12.6).
@@ -80,4 +80,132 @@ fn problems(specs: &[ScheduleSpec], agent: bool) -> Vec<String> {
         }
     }
     problems
+}
+
+/// The `Ready=False` conditions for one standalone [`Schedule`] resource.
+///
+/// Static JSON input is data, not CEL, so it is not compiled. Endpoint, when
+/// present, must be a DNS label; empty target identifiers are already rejected
+/// by [`AgentName`] and [`OperationName`].
+pub fn validate_schedule_resource(name: &str, spec: &ScheduleResourceSpec) -> Vec<Condition> {
+    let nested = ScheduleSpec {
+        name: name.to_owned(),
+        cron: spec.cron.clone(),
+        timezone: spec.timezone.clone(),
+        input: None,
+        operation: Some(spec.target.operation.clone()),
+        endpoint: spec.target.endpoint.clone(),
+        overlap: spec.overlap,
+        jitter: spec.jitter,
+    };
+    let mut result = conditions(&[nested], true);
+    if spec
+        .target
+        .endpoint
+        .as_deref()
+        .is_some_and(|endpoint| !is_dns_label(endpoint))
+    {
+        result.push(Condition::new(
+            "Ready",
+            "False",
+            SCHEDULE_INVALID,
+            "target.endpoint is not a DNS label",
+        ));
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daimyo_types::crd::ScheduleTargetSpec;
+    use daimyo_types::ids::{AgentName, OperationName, ProjectName};
+
+    fn resource(cron: &str) -> ScheduleResourceSpec {
+        ScheduleResourceSpec {
+            project: ProjectName::new("personal").unwrap(),
+            target: ScheduleTargetSpec {
+                agent: AgentName::new("echo").unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+            },
+            cron: cron.to_owned(),
+            timezone: None,
+            input: None,
+            overlap: ScheduleOverlap::Skip,
+            jitter: None,
+        }
+    }
+
+    #[test]
+    fn resource_accepts_every_minute_toronto_and_one_hour_jitter() {
+        assert!(validate_schedule_resource("hourly", &resource("* * * * *")).is_empty());
+        let mut toronto = resource("0 * * * *");
+        toronto.timezone = Some("America/Toronto".to_owned());
+        assert!(validate_schedule_resource("hourly", &toronto).is_empty());
+        let mut bounded = resource("0 * * * *");
+        bounded.jitter = Some(daimyo_types::crd::Duration::parse("3600s").unwrap());
+        assert!(validate_schedule_resource("hourly", &bounded).is_empty());
+    }
+
+    #[test]
+    fn omitted_timezone_is_utc_and_bad_cron_timezone_or_jitter_fail() {
+        let spec = resource("0 * * * *");
+        assert_eq!(spec.timezone, None);
+        assert!(!validate_schedule_resource("hourly", &resource("not cron")).is_empty());
+        let mut zone = resource("0 * * * *");
+        zone.timezone = Some("Not/AZone".to_owned());
+        assert!(!validate_schedule_resource("hourly", &zone).is_empty());
+        let mut jitter = resource("0 * * * *");
+        jitter.jitter = Some(daimyo_types::crd::Duration::parse("3601s").unwrap());
+        assert!(
+            validate_schedule_resource("hourly", &jitter)
+                .iter()
+                .any(|condition| condition.message.contains("jitter"))
+        );
+    }
+
+    #[test]
+    fn nested_duplicate_names_stay_rejected_and_static_cel_text_is_data() {
+        let first = ScheduleSpec {
+            name: "hourly".into(),
+            cron: "0 * * * *".into(),
+            timezone: None,
+            input: None,
+            operation: Some(OperationName::new("say").unwrap()),
+            endpoint: None,
+            overlap: ScheduleOverlap::Skip,
+            jitter: None,
+        };
+        let mut second = first.clone();
+        assert!(
+            conditions(&[first, second.clone()], true)
+                .iter()
+                .any(|condition| condition.message.contains("duplicated"))
+        );
+        second.name = "nightly".into();
+        second.input = Some("this is not cel !!!".into());
+        assert!(conditions(&[second], true).is_empty());
+        let mut resource = resource("0 * * * *");
+        resource.input = Some(
+            serde_json::json!({"message": "this is not cel !!!"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert!(validate_schedule_resource("hourly", &resource).is_empty());
+    }
+
+    #[test]
+    fn endpoint_must_be_a_dns_label() {
+        let mut spec = resource("0 * * * *");
+        spec.target.endpoint = Some("stable".into());
+        assert!(validate_schedule_resource("hourly", &spec).is_empty());
+        spec.target.endpoint = Some("Not_A_Label".into());
+        assert!(
+            validate_schedule_resource("hourly", &spec)
+                .iter()
+                .any(|condition| condition.message.contains("DNS label"))
+        );
+    }
 }
