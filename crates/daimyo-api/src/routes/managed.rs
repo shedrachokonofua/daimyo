@@ -1,4 +1,5 @@
 //! Managed CR writes. The controller remains the only compiler/publisher of revisions.
+//! Apply retries stale resource versions, never field ownership conflicts or replacement CRs.
 use crate::{
     dto::AgentView,
     extract::Path,
@@ -98,6 +99,14 @@ fn kube_problem(error: kube::Error) -> Problem {
     }
 }
 
+fn resource_version_conflict(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(status)
+        if status.code == 409
+            && status.reason == "Conflict"
+            && status.message.contains("the object has been modified")
+            && !status.message.contains("conflict with"))
+}
+
 async fn kube_request<T>(
     request: impl Future<Output = Result<T, kube::Error>>,
 ) -> Result<T, Problem> {
@@ -152,36 +161,63 @@ impl ManagedCrStore for KubeManagedCrStore {
                 serde_json::to_value(created).map_err(|e| unavailable(e.to_string()))?,
             )
         };
-        owned(self, &live)?;
-        let live = if let Some(fields) = apply_owned_fields(&live["metadata"]["managedFields"]) {
-            // Update and Apply are different Kubernetes manager identities. Transfer
-            // only our own main-resource fields so SSA can prune omitted spec fields.
-            let migration = json!({"metadata": {
-                "uid": live["metadata"]["uid"],
-                "resourceVersion": live["metadata"]["resourceVersion"],
-                "managedFields": fields
-            }});
-            let migrated = kube_request(api.patch(
-                name,
-                &PatchParams {
-                    field_manager: Some(MANAGER.into()),
-                    ..Default::default()
-                },
-                &Patch::Merge(&migration),
-            ))
-            .await?;
-            std::borrow::Cow::Owned(
-                serde_json::to_value(migrated).map_err(|e| unavailable(e.to_string()))?,
-            )
-        } else {
-            live
-        };
-        document["metadata"]["resourceVersion"] = live["metadata"]["resourceVersion"].clone();
-        document["metadata"]["uid"] = live["metadata"]["uid"].clone();
-        let object =
-            kube_request(api.patch(name, &PatchParams::apply(MANAGER), &Patch::Apply(&document)))
-                .await?;
-        serde_json::to_value(object).map_err(|e| unavailable(e.to_string()))
+        let uid = live["metadata"]["uid"]
+            .as_str()
+            .ok_or_else(|| conflict("managed resource has no UID"))?
+            .to_owned();
+        let mut live = live;
+        for attempt in 0..5 {
+            owned(self, &live)?;
+            document["metadata"]["resourceVersion"] = live["metadata"]["resourceVersion"].clone();
+            document["metadata"]["uid"] = json!(uid);
+            let write = async {
+                if let Some(fields) = apply_owned_fields(&live["metadata"]["managedFields"]) {
+                    // Update and Apply are different manager identities. Transfer only
+                    // our main-resource fields so SSA can prune omitted spec fields.
+                    let migration = json!({"metadata": {
+                        "uid": uid,
+                        "resourceVersion": live["metadata"]["resourceVersion"],
+                        "managedFields": fields
+                    }});
+                    let migrated = api
+                        .patch(
+                            name,
+                            &PatchParams {
+                                field_manager: Some(MANAGER.into()),
+                                ..Default::default()
+                            },
+                            &Patch::Merge(&migration),
+                        )
+                        .await?;
+                    document["metadata"]["resourceVersion"] =
+                        json!(migrated.metadata.resource_version);
+                }
+                api.patch(name, &PatchParams::apply(MANAGER), &Patch::Apply(&document))
+                    .await
+            };
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), write)
+                .await
+                .map_err(|_| unavailable("Kubernetes configuration request timed out"))?;
+            match result {
+                Ok(object) => {
+                    return serde_json::to_value(object).map_err(|e| unavailable(e.to_string()));
+                }
+                Err(error) if attempt < 4 && resource_version_conflict(&error) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10 * (attempt + 1))).await;
+                    let Some(fresh) = kube_request(api.get_opt(name)).await? else {
+                        return Err(kube_problem(error));
+                    };
+                    if fresh.metadata.uid.as_deref() != Some(uid.as_str()) {
+                        return Err(kube_problem(error));
+                    }
+                    live = std::borrow::Cow::Owned(
+                        serde_json::to_value(fresh).map_err(|e| unavailable(e.to_string()))?,
+                    );
+                }
+                Err(error) => return Err(kube_problem(error)),
+            }
+        }
+        unreachable!("the final apply attempt always returns")
     }
     async fn delete(
         &self,
@@ -1541,6 +1577,169 @@ mod precondition_tests {
     use super::*;
     use http_body_util::{BodyExt, Full};
     use parking_lot::Mutex;
+
+    fn live(version: &str, migrating: bool) -> Value {
+        json!({"apiVersion":"daimyo.shdr.ch/v1alpha1","kind":"Schedule",
+            "metadata":{"name":"daily","namespace":"org-acme","uid":"original",
+                "resourceVersion":version,"labels":{MANAGED:"api",INSTANCE:"test"},
+                "managedFields":[{"manager":MANAGER,"operation":if migrating {"Update"} else {"Apply"},
+                    "apiVersion":"daimyo.shdr.ch/v1alpha1","fieldsType":"FieldsV1","fieldsV1":{"f:spec":{}}}]},
+            "spec":{}})
+    }
+
+    fn stale_version() -> Value {
+        json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","code":409,
+            "message":"Operation cannot be fulfilled on schedules.daimyo.shdr.ch daily: the object has been modified; please apply your changes to the latest version and try again"})
+    }
+
+    // Each scripted write checks both preconditions; unexpected retries fail immediately.
+    async fn scripted_apply(
+        create: bool,
+        steps: Vec<(&'static str, Option<&'static str>, u16, Value)>,
+    ) -> Result<Value, Problem> {
+        let steps = Arc::new(Mutex::new(std::collections::VecDeque::from(steps)));
+        let captured = steps.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let captured = captured.clone();
+            async move {
+                let (method, version, code, response) =
+                    captured.lock().pop_front().expect("unexpected request");
+                let actual_method = request.method().clone();
+                if method == "MERGE" || method == "APPLY" {
+                    assert_eq!(actual_method, http::Method::PATCH);
+                    assert_eq!(
+                        request.headers()[http::header::CONTENT_TYPE],
+                        if method == "MERGE" {
+                            "application/merge-patch+json"
+                        } else {
+                            "application/apply-patch+yaml"
+                        }
+                    );
+                    assert!(!request.uri().to_string().contains("force=true"));
+                } else {
+                    assert_eq!(actual_method.as_str(), method);
+                }
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                if let Some(version) = version {
+                    let patch: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(patch["metadata"]["resourceVersion"], version);
+                    assert_eq!(patch["metadata"]["uid"], "original");
+                }
+                Ok::<_, std::io::Error>(
+                    http::Response::builder()
+                        .status(code)
+                        .header("content-type", "application/json")
+                        .body(Full::new(bytes::Bytes::from(response.to_string())))
+                        .unwrap(),
+                )
+            }
+        });
+        let store = KubeManagedCrStore::new(kube::Client::new(service, "default"), "test");
+        let previous = live("1", true);
+        let doc = document(&store, "org-acme", "Schedule", "daily", json!({}));
+        let result = store
+            .apply(
+                "org-acme",
+                "Schedule",
+                "daily",
+                doc,
+                (!create).then_some(&previous),
+            )
+            .await;
+        assert!(steps.lock().is_empty(), "script was not completed");
+        result
+    }
+
+    #[tokio::test]
+    async fn create_and_update_retry_migration_and_ssa_with_fresh_preconditions() {
+        for create in [true, false] {
+            let mut steps = Vec::new();
+            if create {
+                steps.push(("POST", None, 201, live("1", true)));
+            }
+            steps.extend([
+                ("MERGE", Some("1"), 409, stale_version()),
+                ("GET", None, 200, live("2", true)),
+                ("MERGE", Some("2"), 200, live("3", false)),
+                ("APPLY", Some("3"), 409, stale_version()),
+                ("GET", None, 200, live("4", false)),
+                ("APPLY", Some("4"), 200, live("5", false)),
+            ]);
+            assert_eq!(
+                scripted_apply(create, steps).await.unwrap()["metadata"]["resourceVersion"],
+                "5"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn field_manager_conflict_surfaces_without_retry() {
+        let error = json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","code":409,
+            "message":"Apply failed with 1 conflict: conflict with gitops: .spec.schedule",
+            "details":{"causes":[{"reason":"FieldManagerConflict","field":".spec.schedule"}]}});
+        let result = scripted_apply(
+            false,
+            vec![
+                ("MERGE", Some("1"), 200, live("2", false)),
+                ("APPLY", Some("2"), 409, error),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(result.kind, ProblemKind::Conflict);
+    }
+
+    #[tokio::test]
+    async fn retry_rejects_replacement_or_foreign_resource() {
+        for replacement in [true, false] {
+            let mut fresh = live("2", true);
+            if replacement {
+                fresh["metadata"]["uid"] = json!("replacement");
+            } else {
+                fresh["metadata"]["labels"][MANAGED] = json!("gitops");
+            }
+            let error = scripted_apply(
+                false,
+                vec![
+                    ("MERGE", Some("1"), 409, stale_version()),
+                    ("GET", None, 200, fresh),
+                ],
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind, ProblemKind::Conflict);
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_returns_original_conflict_if_resource_disappears() {
+        let missing = json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404,"message":"not found"});
+        let error = scripted_apply(
+            false,
+            vec![
+                ("MERGE", Some("1"), 409, stale_version()),
+                ("GET", None, 404, missing),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, ProblemKind::Conflict);
+    }
+
+    #[tokio::test]
+    async fn resource_version_retries_are_bounded() {
+        let mut steps = Vec::new();
+        for attempt in 0..5 {
+            steps.push(("MERGE", Some("1"), 409, stale_version()));
+            if attempt < 4 {
+                steps.push(("GET", None, 200, live("1", true)));
+            }
+        }
+        assert_eq!(
+            scripted_apply(false, steps).await.unwrap_err().kind,
+            ProblemKind::Conflict
+        );
+    }
 
     #[tokio::test]
     async fn racing_create_conflicts_without_attempting_apply() {
