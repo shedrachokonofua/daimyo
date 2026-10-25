@@ -105,13 +105,12 @@ entity MemoryStore in [Org, Project] = {
   "namespace": String,
   "owner": String,
 };
-entity Schedule in [Org, Project] = {
+entity Schedule in [Project] = {
   "name": String,
   "org": String,
   "project": String,
-  "agent": String,
-  "operation": String,
-  "call": String,
+  "kind": String,
+  "owner": String,
 };
 
 action
@@ -144,11 +143,7 @@ action
   "session::read",
   "session::close",
   "session::rewind",
-  "audit::verify",
-  "schedule::read",
-  "schedule::pause",
-  "schedule::resume",
-  "schedule::run"
+  "audit::verify"
 appliesTo {
   principal: [User, Service, Task],
   resource: [Org, Project, Agent, Operation, Task, Workflow, WorkflowRun, Approval, Sandbox, SandboxClass, Artifact, Dataset, File, Session, MemoryStore, Schedule],
@@ -177,6 +172,19 @@ action "agent::create", "agent::update", "agent::delete"
 appliesTo {
   principal: [User, Service, Task],
   resource: [Agent],
+  context: {
+    "calls": Set<String>,
+    "sandboxes": Set<String>,
+    "memory": Set<String>,
+    "memory_write": Set<String>,
+  }
+};
+
+action "schedule::create", "schedule::update", "schedule::delete",
+  "schedule::read", "schedule::pause", "schedule::resume", "schedule::run"
+appliesTo {
+  principal: [User, Service, Task],
+  resource: [Schedule],
   context: {
     "calls": Set<String>,
     "sandboxes": Set<String>,

@@ -83,6 +83,12 @@ pub enum Action {
     /// `audit::verify` — verify the org audit hash chain. No baseline
     /// policy permits it: org admins get it from an org Policy.
     AuditVerify,
+    /// `schedule::create` - create a schedule definition.
+    ScheduleCreate,
+    /// `schedule::update` - update a schedule definition.
+    ScheduleUpdate,
+    /// `schedule::delete` - delete a schedule definition.
+    ScheduleDelete,
     /// `schedule::read` — list and read schedules (section 12.6).
     ScheduleRead,
     /// `schedule::pause` — stop a schedule firing.
@@ -132,6 +138,9 @@ impl Action {
             Self::SessionClose => "session::close",
             Self::SessionRewind => "session::rewind",
             Self::AuditVerify => "audit::verify",
+            Self::ScheduleCreate => "schedule::create",
+            Self::ScheduleUpdate => "schedule::update",
+            Self::ScheduleDelete => "schedule::delete",
             Self::ScheduleRead => "schedule::read",
             Self::SchedulePause => "schedule::pause",
             Self::ScheduleResume => "schedule::resume",

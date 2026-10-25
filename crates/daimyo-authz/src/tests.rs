@@ -1542,17 +1542,20 @@ fn standalone_schedule(org_name: &str) -> Resource {
     Resource::Schedule {
         org: org(org_name),
         project: project("marrow"),
-        agent: agent("echo"),
-        operation: operation("ask"),
+        kind: "agent".to_owned(),
+        owner: "echo".to_owned(),
         name: "hourly".to_owned(),
     }
 }
 
 #[test]
-fn an_org_principal_controls_its_named_schedule() {
+fn an_org_admin_controls_its_named_schedule() {
     let authz = authorizer(&[]);
-    for principal in [user("seven30", "ada", &[]), service("seven30", "ci:marrow")] {
+    for principal in [user("seven30", "ada", &["admin"])] {
         for action in [
+            Action::ScheduleCreate,
+            Action::ScheduleUpdate,
+            Action::ScheduleDelete,
             Action::ScheduleRead,
             Action::SchedulePause,
             Action::ScheduleResume,
@@ -1588,4 +1591,97 @@ fn a_task_cannot_control_a_named_schedule() {
         standalone_schedule("seven30"),
     ));
     assert!(!decision.allowed, "{decision:?}");
+}
+
+fn schedule_actions() -> [Action; 7] {
+    [
+        Action::ScheduleCreate,
+        Action::ScheduleUpdate,
+        Action::ScheduleDelete,
+        Action::ScheduleRead,
+        Action::SchedulePause,
+        Action::ScheduleResume,
+        Action::ScheduleRun,
+    ]
+}
+
+#[test]
+fn a_service_schedule_policy_is_restricted_by_name_project_and_org() {
+    let authz = authorizer(&[("orion-schedules", r#"
+permit(principal == Service::"orion", action, resource is Schedule)
+when { resource.org == "personal" && resource.project == "personal"
+    && resource.name like "orion-*" && resource.kind == "agent" && resource.owner == "runner" };
+"#)]);
+    for action in schedule_actions() {
+        for (org_name, project_name, name, allowed) in [
+            ("personal", "personal", "orion-test", true),
+            ("personal", "personal", "other-test", false),
+            ("personal", "other", "orion-test", false),
+            ("other", "personal", "orion-test", false),
+        ] {
+            let resource = Resource::Schedule {
+                org: org(org_name),
+                project: project(project_name),
+                kind: "agent".to_owned(),
+                owner: "runner".to_owned(),
+                name: name.to_owned(),
+            };
+            let decision = authz.evaluate(&request(service("personal", "orion"), action, resource.clone()));
+            assert_eq!(decision.allowed, allowed, "{action:?} {resource:?}: {decision:?}");
+            let stranger = authz.evaluate(&request(service("personal", "stranger"), action, resource));
+            assert!(!stranger.allowed, "{stranger:?}");
+        }
+    }
+}
+
+#[test]
+fn schedule_services_have_no_implicit_control_and_old_parent_permits_are_gone() {
+    let authz = authorizer(&[]);
+    for action in schedule_actions() {
+        for principal in [service("seven30", "orion"), user("seven30", "ada", &[])] {
+            let decision = authz.evaluate(&request(principal, action, standalone_schedule("seven30")));
+            assert!(!decision.allowed, "{decision:?}");
+        }
+        for resource in [agent_resource("seven30"), schedule_workflow_resource("every-min")] {
+            let decision = authz.evaluate(&request(user("seven30", "ada", &["admin"]), action, resource));
+            assert!(!decision.allowed, "{decision:?}");
+        }
+    }
+}
+
+#[test]
+fn schedule_project_and_org_ancestry_support_scoped_group_policies() {
+    let authz = authorizer(&[("project-schedulers", r#"
+permit(principal is User in Group::"schedulers", action, resource is Schedule)
+when { resource in Project::"marrow" && resource in Org::"seven30" };
+"#)]);
+    for action in schedule_actions() {
+        let own = standalone_schedule("seven30");
+        assert!(authz.evaluate(&request(user("seven30", "ada", &["schedulers"]), action, own)).allowed);
+        let mut other = standalone_schedule("seven30");
+        if let Resource::Schedule { project: target, .. } = &mut other {
+            *target = project("other");
+        }
+        assert!(!authz.evaluate(&request(user("seven30", "ada", &["schedulers"]), action, other)).allowed);
+    }
+}
+
+#[test]
+fn schedule_authoring_grant_does_not_bypass_target_invocation_or_workload_calls() {
+    let authz = authorizer(&[
+        ("schedule-author", r#"permit(principal == Service::"orion", action, resource is Schedule);"#),
+        ("target-boundary", r#"
+forbid(principal == Service::"orion", action == Action::"agent::invoke", resource is Operation)
+unless { resource.org == "seven30" && resource.call == "marrow.say" };
+"#),
+        ("task-invoke", r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#),
+    ]);
+    assert!(authz.evaluate(&request(service("seven30", "orion"), Action::ScheduleCreate, standalone_schedule("seven30"))).allowed);
+    for (target, allowed) in [("say", true), ("secret", false)] {
+        assert_eq!(authz.evaluate(&request(service("seven30", "orion"), Action::AgentInvoke, operation_resource("seven30", target))).allowed, allowed);
+    }
+    let mut req = request(task_principal("seven30"), Action::AgentInvoke, operation_resource("seven30", "say"));
+    assert!(!authz.evaluate(&req).allowed, "empty caller context must fail closed");
+    req.context.calls.push("marrow.say".to_owned());
+    assert!(authz.evaluate(&req).allowed);
 }

@@ -51,6 +51,39 @@ impl Admission {
         Self { deps }
     }
 
+    /// Checks invocation permission without admitting a task or claiming any
+    /// idempotency, quota or budget state. The decision is audited normally.
+    pub async fn authorize_operation(
+        &self,
+        principal: &Principal,
+        org: &OrgName,
+        project: &ProjectName,
+        agent: &AgentName,
+        operation: &OperationName,
+    ) -> Result<(), Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = caller_context(&mut tx, principal).await;
+        let decision = authorize(
+            &self.deps,
+            principal,
+            Action::AgentInvoke,
+            Resource::Operation {
+                org: org.clone(),
+                project: project.clone(),
+                agent: agent.clone(),
+                operation: operation.clone(),
+            },
+            &caller,
+            None,
+        )
+        .await?;
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(denied_invocation(principal, &caller, agent, operation, decision))
+        }
+    }
+
     /// Admits one task, in the order §8.2 fixes.
     ///
     /// A repeated `idempotency_key` from the same principal returns the task
