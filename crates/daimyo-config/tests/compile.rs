@@ -1976,3 +1976,86 @@ async fn an_agent_may_not_take_the_built_in_dreamer_name() {
         "{conditions:?}"
     );
 }
+
+fn live_schedule(uid: &str, instance: &str) -> daimyo_types::crd::Schedule {
+    serde_json::from_value(json!({
+        "apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "Schedule",
+        "metadata": {"name": "hourly", "namespace": "org-seven30", "uid": uid,
+            "generation": 1, "resourceVersion": "1",
+            "labels": {"daimyo.shdr.ch/instance": instance}},
+        "spec": {"project": "marrow", "target": {"agent": "echo", "operation": "ask"},
+            "cron": "0 * * * *"}
+    })).unwrap()
+}
+
+#[tokio::test]
+async fn schedule_apply_rechecks_live_uid_and_installation_before_mirroring() {
+    for (uid, instance) in [("uid-new", "daimyo"), ("uid-old", "another-install")] {
+        let store = fresh_store().await;
+        let cached = live_schedule("uid-old", "daimyo");
+        let live = live_schedule(uid, instance);
+        let (client, mut requests) = scripted_kube(vec![serde_json::to_value(live).unwrap()]);
+        let settled = daimyo_config::apply_schedule(&store, client, &cached).await.unwrap();
+        assert_eq!(settled, daimyo_config::Settled::Done);
+        let (get, _) = requests.recv().await.unwrap();
+        assert!(get.starts_with("GET /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/schedules/hourly"), "{get}");
+        assert!(requests.try_recv().is_err(), "a stale object must not patch the replacement");
+        let mut tx = store.engine_tx().await.unwrap();
+        assert!(daimyo_store::schedules::list_resource_keys(&mut tx).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn schedule_apply_replaces_a_missed_uid_and_patches_target_status() {
+    let store = fresh_store().await;
+    let old = live_schedule("uid-old", "daimyo");
+    daimyo_config::reconcile_schedule(&store, &org(), &old, chrono::Utc::now())
+        .await.unwrap();
+    let current = live_schedule("uid-new", "daimyo");
+    let (client, mut requests) = scripted_kube(vec![
+        serde_json::to_value(&current).unwrap(), serde_json::to_value(&current).unwrap(),
+    ]);
+    assert_eq!(daimyo_config::apply_schedule(&store, client, &current).await.unwrap(),
+        daimyo_config::Settled::Waiting);
+    requests.recv().await.unwrap();
+    let (patch, body) = requests.recv().await.unwrap();
+    assert!(patch.starts_with("PATCH /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/schedules/hourly/status?"), "{patch}");
+    assert_eq!(body["metadata"]["uid"], "uid-new");
+    assert_eq!(body["metadata"]["resourceVersion"], "1");
+    let ready = body["status"]["conditions"].as_array().unwrap().iter()
+        .find(|condition| condition["type"] == "Ready").unwrap();
+    assert_eq!(ready["status"], "False");
+    assert_eq!(ready["reason"], daimyo_config::TARGET_NOT_FOUND);
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::schedules::get(&mut tx, org().as_str(), "agent", "echo", "hourly")
+        .await.unwrap().unwrap();
+    assert_eq!(row.resource_uid.as_deref(), Some("uid-new"));
+    assert!(!row.target_ready);
+}
+
+#[tokio::test]
+async fn schedule_invalid_recreation_cannot_leave_the_previous_uid_firing() {
+    let store = fresh_store().await;
+    let old = live_schedule("uid-old", "daimyo");
+    daimyo_config::reconcile_schedule(&store, &org(), &old, chrono::Utc::now()).await.unwrap();
+    let mut tx = store.engine_tx().await.unwrap();
+    daimyo_store::schedules::set_target_ready(&mut tx, org().as_str(), "hourly", "uid-old", true)
+        .await.unwrap();
+    tx.commit().await.unwrap();
+    let mut current = live_schedule("uid-new", "daimyo");
+    current.spec.cron = "invalid".into();
+    let (client, mut requests) = scripted_kube(vec![
+        serde_json::to_value(&current).unwrap(), serde_json::to_value(&current).unwrap(),
+    ]);
+    assert_eq!(daimyo_config::apply_schedule(&store, client, &current).await.unwrap(),
+        daimyo_config::Settled::Done);
+    requests.recv().await.unwrap();
+    let (_, body) = requests.recv().await.unwrap();
+    assert!(body["status"]["conditions"].as_array().unwrap().iter()
+        .any(|condition| condition["reason"] == daimyo_config::SCHEDULE_INVALID));
+    let mut tx = store.engine_tx().await.unwrap();
+    assert!(daimyo_store::schedules::get(&mut tx, org().as_str(), "agent", "echo", "hourly")
+        .await.unwrap().is_none());
+    assert!(daimyo_store::schedules::claim_due(&mut tx, chrono::Utc::now() + chrono::Duration::days(1), 10)
+        .await.unwrap().is_empty());
+}

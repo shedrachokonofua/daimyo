@@ -32,7 +32,8 @@ pub use controller::{
     Controller, ControllerConfig, ControllerError, DEFAULT_INSTANCE, DEPENDENCY_REASONS,
     INSTANCE_LABEL, Mirrored, ObjectKey, ReconcileOutcome, Settled, apply_org, ensure_dreamer,
     ensure_runner, image_digest, instance_selector, recheck_all_attestations, recheck_attestations,
-    reconcile_agent, remove_deleted, resync_deleted, waits_on_dependency, watcher_config,
+    reconcile_agent, apply_schedule, remove_deleted, remove_deleted_with_uid, resync_deleted,
+    waits_on_dependency, watcher_config,
 };
 pub use forms::resolve_workflow_forms;
 pub use harness::{BUNDLE_FILES_KEY, HarnessImages, render_harness_offline};

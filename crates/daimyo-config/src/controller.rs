@@ -1548,6 +1548,27 @@ pub async fn remove_deleted<K: Mirrored>(
     Ok(())
 }
 
+/// Removes an observed deletion without deleting a recreated Schedule's row.
+pub async fn remove_deleted_with_uid<K: Mirrored>(
+    store: &Store,
+    key: &ObjectKey,
+    uid: Option<&str>,
+) -> Result<(), ControllerError> {
+    if K::KIND != MirroredKind::Schedule {
+        return remove_deleted::<K>(store, key).await;
+    }
+    let Some((org, name)) = store_key(key) else {
+        return Ok(());
+    };
+    let Some(uid) = uid else {
+        return Ok(());
+    };
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::schedules::delete_resource(&mut tx, &org, &name, Some(uid)).await?;
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    Ok(())
+}
+
 /// Removes the store rows of every `K` object absent from `live`, the keys
 /// of a complete list of this install's `K` objects: deletes missed while no
 /// controller watched. Returns the `(org, name)` of each removed object.
@@ -1847,6 +1868,7 @@ where
     let mut queue = WatchQueue::new(&config.instance);
     // Every listed or applied object; complete once the list is done.
     let mut live: HashSet<ObjectKey> = HashSet::new();
+    let mut live_uids = HashMap::new();
     let mut listing = false;
     // `(attempt, due)` of the pending resync, if any.
     let mut resync: Option<(u32, Instant)> = None;
@@ -1866,6 +1888,7 @@ where
                     Ok(Event::Apply(object) | Event::InitApply(object)) => {
                         let key = object_key(&object);
                         live.insert(key.clone());
+                        live_uids.insert(key.clone(), object.meta().uid.clone());
                         let changed = queue.observe(object);
                         if changed.is_some() && !listing {
                             mark_siblings::<K>(&mut siblings, &key);
@@ -1874,10 +1897,15 @@ where
                     }
                     Ok(Event::Delete(object)) => {
                         let key = object_key(&object);
+                        if live_uids.get(&key).is_some_and(|uid| uid != &object.meta().uid) {
+                            continue;
+                        }
+                        live_uids.remove(&key);
                         live.remove(&key);
                         queue.delete(&object);
                         mark_siblings::<K>(&mut siblings, &key);
-                        if let Err(err) = remove_deleted::<K>(&store, &key).await {
+                        let uid = object.meta().uid.clone();
+                        if let Err(err) = remove_deleted_with_uid::<K>(&store, &key, uid.as_deref()).await {
                             tracing::warn!(
                                 kind = %K::kind(&()),
                                 namespace = key.0.as_deref().unwrap_or_default(),
@@ -1891,6 +1919,7 @@ where
                     }
                     Ok(Event::Init) => {
                         live.clear();
+                        live_uids.clear();
                         listing = true;
                         resync = None;
                         Vec::new()
@@ -2595,11 +2624,23 @@ pub async fn apply_schedule(
     let namespace = schedule.namespace().unwrap_or_default();
     let org = org_from_namespace(&namespace)?;
     let name = schedule.name_any();
-    let conditions = crate::schedule_resource::reconcile_schedule(
+    let api: Api<daimyo_types::crd::Schedule> = Api::namespaced(client, &namespace);
+    let Some(live) = api.get_opt(&name).await? else {
+        return Ok(Settled::Done);
+    };
+    // Delayed target refreshes and retries may refer to a deleted incarnation.
+    if live.metadata.uid != schedule.metadata.uid
+        || live.metadata.labels.as_ref().and_then(|labels| labels.get(INSTANCE_LABEL))
+            != schedule.metadata.labels.as_ref().and_then(|labels| labels.get(INSTANCE_LABEL))
+    {
+        return Ok(Settled::Done);
+    }
+    let conditions = crate::schedule_resource::reconcile_current_schedule(
         store,
         &org,
-        schedule,
+        &live,
         chrono::Utc::now(),
+        true,
     )
     .await?;
     let waiting = conditions.iter().any(|condition| {
@@ -2611,8 +2652,20 @@ pub async fn apply_schedule(
                     | crate::schedule_resource::TARGET_NOT_READY
             )
     });
-    let api: Api<daimyo_types::crd::Schedule> = Api::namespaced(client, &namespace);
-    patch_status(&api, &name, schedule.status.as_ref(), status_from(&conditions)).await?;
+    if let Some(status) = status_update(live.status.as_ref(), status_from(&conditions)) {
+        let patch = StatusPatch {
+            api_version: "daimyo.shdr.ch/v1alpha1".to_owned(),
+            kind: "Schedule".to_owned(),
+            metadata: ObjectMeta {
+                name: Some(name.clone()),
+                uid: live.metadata.uid.clone(),
+                resource_version: live.metadata.resource_version.clone(),
+                ..ObjectMeta::default()
+            },
+            status: &status,
+        };
+        api.patch_status(&name, &PatchParams::apply("daimyo-config").force(), &Patch::Apply(&patch)).await?;
+    }
     Ok(if waiting {
         Settled::Waiting
     } else {

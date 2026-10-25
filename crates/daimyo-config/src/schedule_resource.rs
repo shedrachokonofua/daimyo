@@ -41,6 +41,17 @@ pub async fn reconcile_schedule(
     schedule: &Schedule,
     now: DateTime<Utc>,
 ) -> Result<Vec<Condition>, ControllerError> {
+    reconcile_current_schedule(store, org, schedule, now, false).await
+}
+
+/// A live Kubernetes read authorizes replacing a previous CR's UID.
+pub(crate) async fn reconcile_current_schedule(
+    store: &Store,
+    org: &OrgName,
+    schedule: &Schedule,
+    now: DateTime<Utc>,
+    current_uid: bool,
+) -> Result<Vec<Condition>, ControllerError> {
     let name = schedule.metadata.name.clone().unwrap_or_default();
     let uid = schedule
         .metadata
@@ -55,12 +66,28 @@ pub async fn reconcile_schedule(
             "schedule has no name",
         )]);
     }
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::schedules::lock_config(&mut tx, org.as_str()).await?;
+    if current_uid {
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT resource_uid FROM schedules WHERE org_id = $1 AND name = $2 AND source = 'resource'",
+        )
+        .bind(org.as_str())
+        .bind(&name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(StoreError::from)?;
+        if let Some(previous) = previous.filter(|previous| previous != &uid) {
+            daimyo_store::schedules::delete_resource(&mut tx, org.as_str(), &name, Some(&previous)).await?;
+        }
+    }
     let problems = validate_schedule_resource(&name, &schedule.spec);
     if !problems.is_empty() {
-        disable(store, org, &name, &uid).await?;
+        disable(&mut tx, org, &name, &uid).await?;
+        tx.commit().await.map_err(StoreError::from)?;
         return Ok(problems);
     }
-    let resolved = resolve_target(store, org, &schedule.spec).await?;
+    let resolved = resolve_target(&mut tx, org, &schedule.spec).await?;
     let ready = matches!(resolved, Target::Ready);
     let condition = match &resolved {
         Target::Ready => Condition::new(
@@ -73,9 +100,10 @@ pub async fn reconcile_schedule(
             Condition::new("Ready", "False", reason.clone(), message.clone())
         }
     };
-    if let Err(error) = mirror(store, org, &name, &uid, schedule, now, ready).await {
+    if let Err(error) = mirror(&mut tx, org, &name, &uid, schedule, now, ready).await {
         if let ControllerError::Store(StoreError::ScheduleConflict { name: collided }) = &error {
-            disable(store, org, &name, &uid).await?;
+            disable(&mut tx, org, &name, &uid).await?;
+            tx.commit().await.map_err(StoreError::from)?;
             return Ok(vec![Condition::new(
                 "Ready",
                 "False",
@@ -85,6 +113,7 @@ pub async fn reconcile_schedule(
         }
         return Err(error);
     }
+    tx.commit().await.map_err(StoreError::from)?;
     Ok(vec![condition])
 }
 
@@ -95,13 +124,12 @@ enum Target {
 }
 
 async fn resolve_target(
-    store: &Store,
+    tx: &mut sqlx::PgConnection,
     org: &OrgName,
     spec: &ScheduleResourceSpec,
 ) -> Result<Target, ControllerError> {
-    let mut tx = store.engine_tx().await?;
     let agent_name = spec.target.agent.as_str();
-    let Some(agent) = daimyo_store::agents::get(&mut tx, org.as_str(), agent_name).await? else {
+    let Some(agent) = daimyo_store::agents::get(&mut *tx, org.as_str(), agent_name).await? else {
         return Ok(Target::Unavailable {
             reason: TARGET_NOT_FOUND.into(),
             message: format!("agent {agent_name} not found"),
@@ -118,7 +146,7 @@ async fn resolve_target(
     }
     let endpoint = spec.target.endpoint.as_deref().unwrap_or("stable");
     let revision = match resolve_endpoint(
-        &mut tx,
+        &mut *tx,
         org.as_str(),
         agent_name,
         endpoint,
@@ -145,7 +173,7 @@ async fn resolve_target(
         }
     };
     let Some(row) =
-        daimyo_store::revisions::get(&mut tx, org.as_str(), agent_name, revision.as_str()).await?
+        daimyo_store::revisions::get(&mut *tx, org.as_str(), agent_name, revision.as_str()).await?
     else {
         return Ok(Target::Unavailable {
             reason: TARGET_NOT_FOUND.into(),
@@ -178,7 +206,7 @@ async fn resolve_target(
 }
 
 async fn mirror(
-    store: &Store,
+    tx: &mut sqlx::PgConnection,
     org: &OrgName,
     name: &str,
     uid: &str,
@@ -213,24 +241,16 @@ async fn mirror(
         input: serde_json::Value::Object(spec.input.clone().unwrap_or_default()),
         target_ready,
     };
-    let mut tx = store.engine_tx().await?;
-    daimyo_store::schedules::upsert_resource(&mut tx, org.as_str(), &resource).await?;
-    tx.commit()
-        .await
-        .map_err(daimyo_store::StoreError::from)?;
+    daimyo_store::schedules::upsert_resource(tx, org.as_str(), &resource).await?;
     Ok(())
 }
 
 /// Stops an already mirrored definition from firing after a bad update.
-async fn disable(store: &Store, org: &OrgName, name: &str, uid: &str) -> Result<(), ControllerError> {
+async fn disable(tx: &mut sqlx::PgConnection, org: &OrgName, name: &str, uid: &str) -> Result<(), ControllerError> {
     if uid.is_empty() {
         return Ok(());
     }
-    let mut tx = store.engine_tx().await?;
-    daimyo_store::schedules::set_target_ready(&mut tx, org.as_str(), name, uid, false).await?;
-    tx.commit()
-        .await
-        .map_err(daimyo_store::StoreError::from)?;
+    daimyo_store::schedules::set_target_ready(tx, org.as_str(), name, uid, false).await?;
     Ok(())
 }
 
