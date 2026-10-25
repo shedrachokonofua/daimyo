@@ -139,7 +139,7 @@ pub fn check_request(tools: &[String], body: &[u8]) -> Verdict {
 const PARK_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// What parking one `ask` call produced (§9.4).
-pub(crate) enum Parked {
+pub enum Parked {
     /// The call may proceed.
     Allow,
     /// A person denied the call; the note goes to the agent.
@@ -279,7 +279,7 @@ pub async fn decide_request(
 }
 
 /// Parks one `ask` call on an approval and waits for its resolution (§9.4).
-pub(crate) async fn park(
+pub async fn park(
     policy: &std::sync::Arc<crate::policy::PolicyState>,
     server: Option<&str>,
     tool: &str,
@@ -363,7 +363,7 @@ pub(crate) async fn park(
 
 /// Audits one rule decision (§9.4), returning whether the record landed: an
 /// `allow` whose audit failed is refused, so no decision escapes the audit.
-pub(crate) async fn audit(
+pub async fn audit(
     policy: &std::sync::Arc<crate::policy::PolicyState>,
     server: Option<&str>,
     tool: &str,

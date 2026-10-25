@@ -312,7 +312,7 @@ impl PolicyWatch {
         Arc::new(Self {
             state: Mutex::new(Cached {
                 generation: 0,
-                state: build(grants),
+                state: PolicyState::from_grants(grants),
             }),
         })
     }
@@ -326,20 +326,22 @@ impl PolicyWatch {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cached.generation != generation {
-            cached.state = build(&file);
+            cached.state = PolicyState::from_grants(&file);
             cached.generation = generation;
         }
         cached.state.clone()
     }
 }
 
-/// Builds the state `grants` carries, or `None` without a policy block.
-fn build(grants: &GrantsFile) -> Option<Arc<PolicyState>> {
-    let gate = PolicyGate::from_grants(grants)?;
-    Some(Arc::new(PolicyState {
-        gate,
-        api: ApprovalApi::from_grants(grants).map(Arc::new),
-    }))
+impl PolicyState {
+    /// The state `grants` carries, or `None` without a policy block.
+    pub fn from_grants(grants: &GrantsFile) -> Option<Arc<Self>> {
+        let gate = PolicyGate::from_grants(grants)?;
+        Some(Arc::new(Self {
+            gate,
+            api: ApprovalApi::from_grants(grants).map(Arc::new),
+        }))
+    }
 }
 
 #[cfg(test)]
