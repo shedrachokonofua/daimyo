@@ -1927,8 +1927,13 @@ async fn authorize_operation_loads_caller_context_without_admission_side_effects
         .expect_err("missing revision fails closed");
     assert_eq!(missing_revision.kind, ProblemKind::PolicyDenied);
     let mut tx = harness.store.engine_tx().await.expect("tx");
-    for table in ["tasks", "idempotency_keys", "ledger", "grants_issued"] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+    for (table, query) in [
+        ("tasks", "SELECT count(*) FROM tasks"),
+        ("idempotency_keys", "SELECT count(*) FROM idempotency_keys"),
+        ("ledger", "SELECT count(*) FROM ledger"),
+        ("grants_issued", "SELECT count(*) FROM grants_issued"),
+    ] {
+        let count: i64 = sqlx::query_scalar(query)
             .fetch_one(&mut *tx)
             .await
             .expect("count state rows");
