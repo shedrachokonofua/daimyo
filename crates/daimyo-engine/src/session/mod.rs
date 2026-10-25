@@ -792,8 +792,9 @@ impl Sessions {
 /// stream stays open while the session does and ends after its close.
 ///
 /// A commit that appends to the log `NOTIFY`s, and the stream wakes on it.
-/// `backstop` is how often it re-reads anyway, covering a notification missed
-/// while the listener was reconnecting.
+/// Initial replay need not wait for `LISTEN`: attaching the listener triggers
+/// another read to cover commits before it was ready. `backstop` is how often
+/// it re-reads anyway, covering a notification missed while reconnecting.
 pub fn session_event_stream(
     store: daimyo_store::Store,
     session: SessionId,
@@ -840,7 +841,15 @@ async fn drive_events(
 ) -> Result<(), Problem> {
     let mut sent = after.unwrap_or(0);
     let mut wake = daimyo_store::log_wake::LogWake::session(&store, session.as_str());
+    let attached = daimyo_store::log_wake::listener_attached_for(&store);
+    tokio::pin!(attached);
+    // An already-attached listener covers the first read; only a pending
+    // attachment needs an extra pass to recover commits before LISTEN.
+    let mut attaching = futures::FutureExt::now_or_never(attached.as_mut()).is_none();
     loop {
+        // Only discard hints before the read they cover: a commit during the
+        // read or a backpressured send must still trigger another pass.
+        wake.drain();
         let (closed, page) = session_log_page(&store, &session, sent, LOG_PAGE).await?;
         let full = page.len() as i64 == LOG_PAGE;
         for event in page {
@@ -855,8 +864,10 @@ async fn drive_events(
         if closed {
             return Ok(());
         }
-        wake.drain();
         tokio::select! {
+            // Initial replay may precede LISTEN. Re-read once it attaches so
+            // commits in that gap do not have to wait for the backstop.
+            _ = &mut attached, if attaching => attaching = false,
             _ = wake.changed() => {}
             () = tokio::time::sleep(backstop) => {}
         }

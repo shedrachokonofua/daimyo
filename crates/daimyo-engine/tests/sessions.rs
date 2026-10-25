@@ -4103,6 +4103,17 @@ async fn a_live_session_stream_delivers_every_event_then_ends_on_close() {
         .await
         .expect("created");
     let task = turn_ids(&harness, &created.id).await.remove(0);
+    // More than the stream's 32 buffered events keeps its first, open-state
+    // page in flight until we resume consuming after the close.
+    progress(&harness, &task, 0..64).await;
+    let mut close_barrier =
+        daimyo_store::log_wake::LogWake::session(&harness.deps.store, "test-close-barrier");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        daimyo_store::log_wake::listener_attached_for(&harness.deps.store),
+    )
+    .await
+    .expect("listener attached before the live writes");
     let mut stream = Box::pin(daimyo_engine::session::session_event_stream(
         harness.deps.store.share(),
         created.id.clone(),
@@ -4118,11 +4129,22 @@ async fn a_live_session_stream_delivers_every_event_then_ends_on_close() {
                 .expect("no error"),
         );
     }
-    progress(&harness, &task, 0..20).await;
+    progress(&harness, &task, 64..84).await;
     sessions
         .close(&harness.principal(), &created.id)
         .await
         .expect("closed");
+    // PostgreSQL delivers notifications in commit order. This later hint
+    // proves the close hint reached the stream while its first page was
+    // still blocked, rather than racing the final drain below.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::log_wake::notify_session(&mut conn, "test-close-barrier")
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), close_barrier.changed())
+        .await
+        .expect("close notification dispatched before draining the stream");
     while let Some(item) = tokio::time::timeout(Duration::from_secs(10), stream.next())
         .await
         .expect("the stream ends after the close")
@@ -4130,7 +4152,7 @@ async fn a_live_session_stream_delivers_every_event_then_ends_on_close() {
         seen.push(item.expect("no error"));
     }
     let order: Vec<i64> = seen.iter().filter_map(progress_index).collect();
-    assert_eq!(order, (0..20).collect::<Vec<_>>(), "every live event, once");
+    assert_eq!(order, (0..84).collect::<Vec<_>>(), "every event, once");
     let last = seen.last().expect("events");
     assert_eq!(last.r#type, daimyo_types::events::SESSION_V1);
     assert_eq!(last.data["state"], "closed");
