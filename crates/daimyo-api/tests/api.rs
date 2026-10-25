@@ -3587,11 +3587,27 @@ async fn a_request_naming_no_org_takes_the_org_its_issuer_trusts() {
     assert_eq!(problem["reason"], json!("org-required"), "{problem}");
 }
 
+struct SchedulePageReader;
+
+#[async_trait::async_trait]
+impl daimyo_engine::AuthzSource for SchedulePageReader {
+    async fn authorizer(&self, _org: &OrgName) -> Result<Arc<daimyo_authz::Authorizer>, daimyo_types::problem::Problem> {
+        let policies = [(
+            "schedule-page-reader".to_owned(),
+            format!(r#"permit (principal is User, action == Action::"schedule::read", resource is Schedule)
+                when {{ principal.sub == "user:alice" && resource.org == "{ORG}"
+                    && resource.project == "{PROJECT}" && resource.kind == "agent"
+                    && resource.owner == "{AGENT}" && ["h2-a", "h2-b", "h2-c"].contains(resource.name) }};"#),
+        )];
+        Ok(Arc::new(daimyo_authz::Authorizer::new(&policies).unwrap()))
+    }
+}
+
 /// The schedule list pages on an opaque cursor, and every allowed list writes
 /// exactly one audit row, an empty page included (H2-14, N-B2).
 #[tokio::test]
 async fn lists_page_on_an_opaque_cursor_and_each_list_is_audited() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::build(Arc::new(SchedulePageReader), default_signer()).await;
     let token = fixture.token("alice");
     seed_schedules(&fixture, &["h2-a", "h2-b", "h2-c"]).await;
     let path = format!("/v1/orgs/{ORG}/schedules");
