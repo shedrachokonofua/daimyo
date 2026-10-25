@@ -457,6 +457,12 @@ fn schedule_spec(
     serde_json::from_value(spec).map_err(|error| invalid(error.to_string()))
 }
 
+// Admission depends on the schedule identity and spec, not controller status or finalizers.
+fn same_admitted_schedule(observed: Option<&Value>, current: Option<&Value>) -> bool {
+    observed.map(|value| (&value["metadata"]["uid"], &value["spec"]))
+        == current.map(|value| (&value["metadata"]["uid"], &value["spec"]))
+}
+
 pub(crate) async fn write_schedule(
     state: &ApiState,
     principal: &Principal,
@@ -512,8 +518,8 @@ pub(crate) async fn write_schedule(
         )
         .await?;
     }
-    // Authorize before acquiring a pooled lock connection; the UID/version
-    // re-read below binds this decision to the exact live spec being patched.
+    // Authorize before acquiring a pooled lock connection; the UID/spec
+    // re-read below binds this decision without rejecting controller-only writes.
     let target_changed = old.as_ref().is_none_or(|old| {
         old.target.agent != typed.target.agent
             || old.target.operation != typed.target.operation
@@ -534,13 +540,7 @@ pub(crate) async fn write_schedule(
     }
     let mut lock = write_lock(state, &org, &project, None).await?;
     let previous = store.get(&namespace, "Schedule", &name).await?;
-    if observed
-        .as_ref()
-        .map(|v| (&v["metadata"]["uid"], &v["metadata"]["resourceVersion"]))
-        != previous
-            .as_ref()
-            .map(|v| (&v["metadata"]["uid"], &v["metadata"]["resourceVersion"]))
-    {
+    if !same_admitted_schedule(observed.as_ref(), previous.as_ref()) {
         return Err(conflict(
             "schedule changed during admission; retry the request",
         ));
@@ -691,9 +691,7 @@ pub(crate) async fn delete_schedule(
         .get(&namespace, "Schedule", &name)
         .await?
         .ok_or_else(|| conflict("schedule disappeared during admission"))?;
-    if previous["metadata"]["uid"] != current["metadata"]["uid"]
-        || previous["metadata"]["resourceVersion"] != current["metadata"]["resourceVersion"]
-    {
+    if !same_admitted_schedule(Some(&previous), Some(&current)) {
         return Err(conflict(
             "schedule changed during admission; retry the request",
         ));
@@ -1605,6 +1603,23 @@ mod precondition_tests {
                 "managedFields":[{"manager":MANAGER,"operation":if migrating {"Update"} else {"Apply"},
                     "apiVersion":"daimyo.shdr.ch/v1alpha1","fieldsType":"FieldsV1","fieldsV1":{"f:spec":{}}}]},
             "spec":{}})
+    }
+
+    #[test]
+    fn admission_ignores_controller_writes_but_rejects_spec_or_identity_changes() {
+        let observed = live("1", false);
+        let mut current = live("2", false);
+        current["status"] = json!({"observedGeneration":1});
+        current["metadata"]["finalizers"] = json!(["daimyo.shdr.ch/schedule"]);
+        assert!(same_admitted_schedule(Some(&observed), Some(&current)));
+        current["spec"]["paused"] = json!(true);
+        assert!(!same_admitted_schedule(Some(&observed), Some(&current)));
+        current["spec"] = observed["spec"].clone();
+        current["metadata"]["uid"] = json!("replacement");
+        assert!(!same_admitted_schedule(Some(&observed), Some(&current)));
+        assert!(!same_admitted_schedule(Some(&observed), None));
+        assert!(!same_admitted_schedule(None, Some(&current)));
+        assert!(same_admitted_schedule(None, None));
     }
 
     fn stale_version() -> Value {
