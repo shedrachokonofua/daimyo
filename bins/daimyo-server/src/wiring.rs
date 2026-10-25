@@ -13,7 +13,10 @@ use daimyo_events::{NatsConfig, NatsConn, NatsRouter, OutboxPublisher, ensure_st
 use daimyo_identity::{
     LocalSigner, OpenBao, OpenBaoAuthMethod, Signer, TaskTokenIssuer, TransitSigner,
 };
-use daimyo_launcher::{Backend, FakeBackend, KataConfig, KataPodBackend};
+use daimyo_launcher::{
+    Backend, FakeBackend, KataConfig, KataPodBackend, MoleculeBackend, MoleculeRunners,
+    RoutedBackend,
+};
 use daimyo_store::{Store, orgs};
 use daimyo_types::crd::{
     Agent, ConfigBundle, HarnessKind, Org, Policy, Project, SandboxClass, Workflow,
@@ -26,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::Error;
-use crate::config::{Config, LauncherKind, Roles, SecretsKind, SignerKind};
+use crate::config::{Config, LauncherKind, MoleculeSection, Roles, SecretsKind, SignerKind};
 
 /// The broker's configuration (§9.1). Model, git and API grants point at the
 /// configured upstreams; the `s3` grant and the journal sink re-sign with the
@@ -57,6 +60,7 @@ fn broker_config(config: &Config) -> Result<BrokerConfig, Error> {
 
 /// Starts every selected role and returns when they have all stopped.
 pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) -> Result<(), Error> {
+    let molecule = molecule_runners(&config)?;
     let work_backstop = config.polling.backstop();
     let store = Store::connect(&config.database.api_url, &config.database.engine_url).await?;
     let nats = NatsRouter::connect(&nats_config(&config))
@@ -81,7 +85,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             })?),
             LauncherKind::Fake => None,
         };
-    let backend = backend(&config, kubernetes_client.clone()).await?;
+    let backend = backend(&config, kubernetes_client.clone(), molecule.clone()).await?;
     let llm = Arc::new(LiteLlm::new(
         config.litellm.upstream.clone(),
         daimyo_types::grants::SecretString::new(read_secret(&config.litellm.admin_key_file)?),
@@ -230,6 +234,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 authz: authz_source(store.share()),
                 secrets: secrets.clone(),
             },
+            molecule.clone(),
         )
         .await
         .map_err(|err| Error::Messaging(format!("the api state could not be built: {err:?}")))?
@@ -274,6 +279,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 authz: authz_source(store.share()),
                 secrets: secrets.clone(),
             },
+            molecule.clone(),
         )
         .await
         .map_err(|err| {
@@ -638,10 +644,31 @@ async fn signer(
     }
 }
 
+/// The molecule runner-pool client the config's `[molecule]` section
+/// describes; `None` when the section is absent (SPEC-0003 §13). The token
+/// file is read here, at startup, so a missing or empty one fails the boot
+/// with a usage error.
+fn molecule_runners(config: &Config) -> Result<Option<MoleculeRunners>, Error> {
+    config
+        .molecule
+        .as_ref()
+        .map(MoleculeSection::client)
+        .transpose()
+        .map_err(Error::Usage)
+}
+
 /// The launch backend the config selects.
-async fn backend(config: &Config, client: Option<kube::Client>) -> Result<Arc<dyn Backend>, Error> {
-    match config.launcher.kind {
-        LauncherKind::Fake => Ok(Arc::new(FakeBackend::new())),
+///
+/// The pod backend is always wrapped in a [`RoutedBackend`] (SPEC-0003 §4.1):
+/// molecule-runtime launches route to the runner pool when `[molecule]`
+/// names one, and are refused with a clear error otherwise.
+async fn backend(
+    config: &Config,
+    client: Option<kube::Client>,
+    molecule: Option<MoleculeRunners>,
+) -> Result<Arc<dyn Backend>, Error> {
+    let pod: Arc<dyn Backend> = match config.launcher.kind {
+        LauncherKind::Fake => Arc::new(FakeBackend::new()),
         LauncherKind::Kata => {
             let mut cfg = KataConfig {
                 runtime_class: config.launcher.runtime_class.clone(),
@@ -652,14 +679,18 @@ async fn backend(config: &Config, client: Option<kube::Client>) -> Result<Arc<dy
             cfg.image_pull_secrets = config.launcher.image_pull_secrets.clone();
             // The sidecar exports its proxy spans where the server does (§15.4).
             cfg.otlp_traces_endpoint = config.otel.endpoint.clone();
-            Ok(Arc::new(KataPodBackend::new(
+            Arc::new(KataPodBackend::new(
                 client.ok_or_else(|| {
                     Error::Usage("launcher.kind = kata needs a cluster".to_owned())
                 })?,
                 cfg,
-            )))
+            ))
         }
-    }
+    };
+    Ok(Arc::new(RoutedBackend::new(
+        pod,
+        molecule.map(MoleculeBackend::new),
+    )))
 }
 
 /// The sandbox service the API routes call (§10).

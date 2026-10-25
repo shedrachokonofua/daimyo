@@ -1,0 +1,956 @@
+//! Tests of the molecule runner-pool client and backend against an
+//! in-process fake runner bound to `127.0.0.1:0` (so discovery is real DNS
+//! resolution of the literal address, at the fake's bound port).
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::Runtime;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use daimyo_types::crd::Resources;
+use daimyo_types::grants::GrantsFile;
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, TaskId};
+use serde_json::{Value, json};
+
+use super::*;
+
+pub(crate) const TASK: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+pub(crate) const TOKEN: &str = "runner-token";
+const BOOT: &str = "01JTESTBOOT000000000000000";
+const RESTORED_BOOT: &str = "01JRESTARTED000000000000";
+
+/// A launch spec whose runtime is the given one.
+pub(crate) fn spec(runtime: Runtime) -> LaunchSpec {
+    LaunchSpec {
+        runtime,
+        target: crate::LaunchTarget {
+            workload: Workload::Task(TaskId::new(TASK).unwrap()),
+            org: OrgName::new("seven30").unwrap(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("marrow").unwrap(),
+        },
+        image: format!("molecule-agent@sha256:{}", "a".repeat(64)),
+        resources: Resources {
+            cpu: "1".to_owned(),
+            memory: "2Gi".to_owned(),
+            workspace: "4Gi".to_owned(),
+            requests: None,
+        },
+        env: BTreeMap::new(),
+        grants: GrantsFile::new(Workload::Task(TaskId::new(TASK).unwrap()), Vec::new()),
+        config_bundle: json!({"model": "marrow-author"}),
+        deadline: "2026-10-06T21:15:00Z".parse().unwrap(),
+        sidecar_image: "sidecar".to_owned(),
+        namespace: "seven30-tasks".to_owned(),
+        restore: None,
+        journal_restore: None,
+        files: None,
+        memory_fetch: None,
+        workspace_readonly_in_sidecar: false,
+    }
+}
+
+/// A molecule handle JSON for a run the fake created (or not).
+pub(crate) fn handle_json(addr: SocketAddr, boot_id: &str) -> Value {
+    json!({
+        "runtime": MOLECULE_RUNTIME,
+        "task": TASK,
+        "runner": format!("http://{addr}"),
+        "bootId": boot_id,
+        "url": format!("http://{addr}/a2a/{TASK}/s3cr3t"),
+    })
+}
+
+/// What the fake runner answers and records.
+#[derive(Clone)]
+pub(crate) struct FakeRunner {
+    /// The runner's boot id.
+    boot_id: String,
+    /// When true, `POST /v1/runs` answers 503.
+    full: bool,
+    /// When set, `POST /v1/runs` answers 422 with this restore container.
+    restore: Option<String>,
+    /// When true, `POST /v1/runs` answers 409: no component is held.
+    missing: bool,
+    /// The exec answer.
+    exec: ExecOutput,
+    exec_delay: Duration,
+    /// When true, `POST .../inputs` answers 502.
+    inputs_fail: bool,
+    /// When true, per-run routes answer 410: the runner holds no run.
+    run_gone: bool,
+    /// Bearer headers seen on `/v1/*`, in order.
+    auth: Arc<Mutex<Vec<String>>>,
+    /// `POST /v1/runs` bodies, in order.
+    starts: Arc<Mutex<Vec<Value>>>,
+    /// Deleted workloads, in order.
+    deletes: Arc<Mutex<Vec<String>>>,
+    /// Grants bodies PUT, in order.
+    grants_puts: Arc<Mutex<Vec<Value>>>,
+    /// Exec argvs, in order.
+    execs: Arc<Mutex<Vec<Vec<String>>>>,
+    /// Inputs bodies, in order.
+    inputs: Arc<Mutex<Vec<Value>>>,
+    /// Live runs: workload → its info.
+    runs: Arc<Mutex<HashMap<String, RunInfo>>>,
+    /// The grants file `GET .../grants` answers (the last PUT, or the
+    /// launch's).
+    grants: Arc<Mutex<Value>>,
+}
+
+impl Default for FakeRunner {
+    fn default() -> Self {
+        Self {
+            boot_id: BOOT.to_owned(),
+            full: false,
+            missing: false,
+            restore: None,
+            exec: ExecOutput {
+                code: 0,
+                stdout: "{}".to_owned(),
+                stderr: String::new(),
+            },
+            exec_delay: Duration::ZERO,
+            run_gone: false,
+            inputs_fail: false,
+            auth: Arc::new(Mutex::new(Vec::new())),
+            starts: Arc::new(Mutex::new(Vec::new())),
+            deletes: Arc::new(Mutex::new(Vec::new())),
+            grants_puts: Arc::new(Mutex::new(Vec::new())),
+            execs: Arc::new(Mutex::new(Vec::new())),
+            inputs: Arc::new(Mutex::new(Vec::new())),
+            runs: Arc::new(Mutex::new(HashMap::new())),
+            grants: Arc::new(Mutex::new(json!(GrantsFile::new(
+                Workload::Task(TaskId::new(TASK).unwrap()),
+                Vec::new()
+            )))),
+        }
+    }
+}
+
+impl FakeRunner {
+    pub(crate) async fn spawn() -> (Self, SocketAddr) {
+        Self::spawn_with(|_| {}).await
+    }
+
+    async fn full() -> (Self, SocketAddr) {
+        Self::spawn_with(|fake| fake.full = true).await
+    }
+
+    async fn restoring(container: &str) -> (Self, SocketAddr) {
+        Self::spawn_with(|fake| fake.restore = Some(container.to_owned())).await
+    }
+
+    async fn missing_component() -> (Self, SocketAddr) {
+        Self::spawn_with(|fake| fake.missing = true).await
+    }
+
+    async fn run_gone() -> (Self, SocketAddr) {
+        Self::spawn_with(|fake| fake.run_gone = true).await
+    }
+
+    async fn spawn_with(configure: impl FnOnce(&mut Self)) -> (Self, SocketAddr) {
+        let mut fake = Self::default();
+        configure(&mut fake);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/v1/runs", post(start_run))
+            .route("/v1/runs/{workload}", get(get_run).delete(delete_run))
+            .route(
+                "/v1/runs/{workload}/grants",
+                get(read_grants).put(replace_grants),
+            )
+            .route("/v1/runs/{workload}/exec", post(exec))
+            .route("/v1/runs/{workload}/inputs", post(inputs))
+            .with_state(fake.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        (fake, addr)
+    }
+
+    /// A backend over a pool resolving only to this fake.
+    fn backend(addr: SocketAddr) -> MoleculeBackend {
+        MoleculeBackend::new(MoleculeRunners::new(
+            "127.0.0.1".to_owned(),
+            addr.port(),
+            TOKEN.to_owned(),
+        ))
+    }
+
+    /// Every run reads as the restarted runner's: the boot id changed.
+    fn reboot(&self, boot_id: &str) {
+        for info in self.runs.lock().unwrap().values_mut() {
+            info.boot_id = boot_id.to_owned();
+        }
+    }
+
+    pub(crate) fn starts(&self) -> Vec<Value> {
+        self.starts.lock().unwrap().clone()
+    }
+
+    pub(crate) fn deletes(&self) -> Vec<String> {
+        self.deletes.lock().unwrap().clone()
+    }
+
+    fn auths(&self) -> Vec<String> {
+        self.auth.lock().unwrap().clone()
+    }
+
+    pub(crate) fn grants_puts(&self) -> Vec<Value> {
+        self.grants_puts.lock().unwrap().clone()
+    }
+
+    pub(crate) fn execs(&self) -> Vec<Vec<String>> {
+        self.execs.lock().unwrap().clone()
+    }
+
+    pub(crate) fn inputs(&self) -> Vec<Value> {
+        self.inputs.lock().unwrap().clone()
+    }
+
+    /// The auth header is right on every call, or the call is a 401.
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        let value = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        self.auth.lock().unwrap().push(value.clone());
+        value == format!("Bearer {TOKEN}")
+    }
+}
+
+async fn start_run(
+    State(fake): State<FakeRunner>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if !fake.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if fake.missing {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"error": "no such component"})),
+        )
+            .into_response();
+    }
+    if fake.full {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"error": "at maxRuns"})),
+        )
+            .into_response();
+    }
+    if let Some(restore) = &fake.restore {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            axum::Json(json!({"error": "restore blew up", "restore": restore})),
+        )
+            .into_response();
+    }
+    let workload = body["target"]["workload"]["id"]
+        .as_str()
+        .expect("a workload id")
+        .to_owned();
+    let grants = body["grants"].clone();
+    fake.starts.lock().unwrap().push(body);
+    let info = RunInfo {
+        boot_id: fake.boot_id.clone(),
+        path: format!("/a2a/{workload}/s3cr3t"),
+    };
+    *fake.grants.lock().unwrap() = grants;
+    fake.runs.lock().unwrap().insert(workload, info.clone());
+    (
+        StatusCode::CREATED,
+        axum::Json(serde_json::to_value(info).unwrap()),
+    )
+        .into_response()
+}
+
+async fn get_run(
+    State(fake): State<FakeRunner>,
+    headers: HeaderMap,
+    AxumPath(workload): AxumPath<String>,
+) -> Response {
+    if !fake.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match fake.runs.lock().unwrap().get(&workload) {
+        Some(info) => (
+            StatusCode::OK,
+            axum::Json(serde_json::to_value(info).unwrap()),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": "no such run"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_run(
+    State(fake): State<FakeRunner>,
+    headers: HeaderMap,
+    AxumPath(workload): AxumPath<String>,
+) -> Response {
+    if !fake.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    fake.runs.lock().unwrap().remove(&workload);
+    fake.deletes.lock().unwrap().push(workload);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn read_grants(State(fake): State<FakeRunner>, headers: HeaderMap) -> Response {
+    if !fake.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if fake.run_gone {
+        return gone();
+    }
+    let grants = fake.grants.lock().unwrap().clone();
+    axum::Json(grants).into_response()
+}
+
+async fn replace_grants(
+    State(fake): State<FakeRunner>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if !fake.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if fake.run_gone {
+        return gone();
+    }
+    fake.grants_puts.lock().unwrap().push(body.clone());
+    *fake.grants.lock().unwrap() = body;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn exec(
+    State(fake): State<FakeRunner>,
+    headers: HeaderMap,
+    AxumPath(_workload): AxumPath<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if !fake.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if fake.run_gone {
+        return gone();
+    }
+    tokio::time::sleep(fake.exec_delay).await;
+    let args: Vec<String> = serde_json::from_value(body["args"].clone()).expect("args list");
+    fake.execs.lock().unwrap().push(args);
+    axum::Json(serde_json::to_value(&fake.exec).unwrap()).into_response()
+}
+
+async fn inputs(
+    State(fake): State<FakeRunner>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if !fake.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if fake.run_gone {
+        return gone();
+    }
+    if fake.inputs_fail {
+        return (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(json!({"error": "fetch failed"})),
+        )
+            .into_response();
+    }
+    fake.inputs.lock().unwrap().push(body);
+    StatusCode::NO_CONTENT.into_response()
+}
+/// The 410 every per-run route answers when the run is gone.
+fn gone() -> Response {
+    (
+        StatusCode::GONE,
+        axum::Json(json!({"error": "no such run"})),
+    )
+        .into_response()
+}
+
+/// A two-runner fleet at one port: v4 and v6 `localhost` addresses, each
+/// with its own answer. The v4 runner refuses every start with 409 and
+/// holds nothing; the v6 runner creates and holds runs.
+async fn fleet() -> (u16, SocketAddr) {
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    bind_runner(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port,
+        StubMode::Missing,
+    )
+    .await;
+    assert!(
+        bind_runner(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            port,
+            StubMode::Good
+        )
+        .await,
+        "v6 runner binds"
+    );
+    (
+        port,
+        SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
+    )
+}
+
+/// Binds one stub runner on `host`:`port`; false when the stack refuses.
+async fn bind_runner(ip: std::net::IpAddr, port: u16, mode: StubMode) -> bool {
+    let Ok(listener) = tokio::net::TcpListener::bind((ip, port)).await else {
+        return false;
+    };
+    tokio::spawn(async move {
+        axum::serve(listener, stub_app(mode)).await.ok();
+    });
+    true
+}
+
+/// What a stub runner does with a start.
+#[derive(Clone, Copy, PartialEq)]
+enum StubMode {
+    /// Every start answers 409; nothing is held.
+    Missing,
+    /// Every start answers 503.
+    Full,
+    /// Runs are created and held.
+    Good,
+}
+
+/// A runner stub.
+fn stub_app(mode: StubMode) -> axum::Router {
+    #[derive(Clone)]
+    struct Stub {
+        mode: StubMode,
+    }
+    async fn stub_start(State(stub): State<Stub>) -> Response {
+        if stub.mode == StubMode::Missing {
+            (
+                StatusCode::CONFLICT,
+                axum::Json(json!({"error": "no such component"})),
+            )
+                .into_response()
+        } else if stub.mode == StubMode::Full {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(json!({"error": "at maxRuns"})),
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::CREATED,
+                axum::Json(json!({"bootId": "01JPOOL", "path": format!("/a2a/{TASK}/s")})),
+            )
+                .into_response()
+        }
+    }
+
+    async fn stub_get(State(stub): State<Stub>, AxumPath(_workload): AxumPath<String>) -> Response {
+        if stub.mode == StubMode::Missing {
+            (
+                StatusCode::NOT_FOUND,
+                axum::Json(json!({"error": "no such run"})),
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::OK,
+                axum::Json(json!({"bootId": "01JPOOL", "path": format!("/a2a/{TASK}/s")})),
+            )
+                .into_response()
+        }
+    }
+
+    async fn stub_delete() -> StatusCode {
+        StatusCode::NO_CONTENT
+    }
+
+    axum::Router::new()
+        .route("/v1/runs", post(stub_start))
+        .route("/v1/runs/{workload}", get(stub_get).delete(stub_delete))
+        .with_state(Stub { mode })
+}
+
+/// A port nothing listens on (bound, then dropped).
+async fn dead_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+#[tokio::test]
+async fn start_returns_the_handle_and_posts_the_token() {
+    let (fake, addr) = FakeRunner::spawn().await;
+    let backend = FakeRunner::backend(addr);
+    let (handle, url) = backend
+        .start(&spec(Runtime::Molecule))
+        .await
+        .expect("start");
+    let base = format!("http://{addr}");
+    assert_eq!(
+        handle.0,
+        json!({
+            "runtime": "molecule",
+            "task": TASK,
+            "runner": base,
+            "bootId": BOOT,
+            "url": format!("{base}/a2a/{TASK}/s3cr3t"),
+        })
+    );
+    assert_eq!(url.as_str(), format!("{base}/a2a/{TASK}/s3cr3t"));
+    assert_eq!(fake.auths(), vec![format!("Bearer {TOKEN}")]);
+    let posted = fake.starts();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0]["runtime"], json!("molecule"));
+}
+
+#[tokio::test]
+async fn start_is_capacity_when_every_runner_refuses() {
+    let (fake, addr) = FakeRunner::full().await;
+    let error = FakeRunner::backend(addr)
+        .start(&spec(Runtime::Molecule))
+        .await
+        .expect_err("a full pool refuses");
+    assert!(
+        matches!(&error, LaunchError::Capacity(detail) if detail.contains("full")),
+        "{error}"
+    );
+    // The runner was actually called and refused.
+    assert_eq!(fake.auths().len(), 1);
+}
+
+#[tokio::test]
+async fn start_is_capacity_when_every_runner_is_unreachable() {
+    let dead = dead_port().await;
+    let backend = MoleculeBackend::new(MoleculeRunners::new(
+        "127.0.0.1".to_owned(),
+        dead,
+        TOKEN.to_owned(),
+    ));
+    let error = backend
+        .start(&spec(Runtime::Molecule))
+        .await
+        .expect_err("an unreachable pool refuses");
+    assert!(matches!(error, LaunchError::Capacity(_)), "{error}");
+}
+
+#[tokio::test]
+async fn start_maps_a_restore_failure_to_restore() {
+    let (fake, addr) = FakeRunner::restoring("restore-journal").await;
+    let error = FakeRunner::backend(addr)
+        .start(&spec(Runtime::Molecule))
+        .await
+        .expect_err("a failed restore refuses");
+    match error {
+        LaunchError::Restore {
+            container,
+            exit_code,
+            detail,
+        } => {
+            assert_eq!(container, "restore-journal");
+            assert_eq!(exit_code, 1);
+            assert!(detail.contains("restore blew up"), "{detail}");
+        }
+        other => panic!("{other}"),
+    }
+    assert_eq!(fake.auths().len(), 1);
+}
+
+#[tokio::test]
+async fn locate_finds_the_run_while_its_runner_holds_it() {
+    let (_fake, addr) = FakeRunner::spawn().await;
+    let backend = FakeRunner::backend(addr);
+    let (handle, url) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    assert_eq!(backend.locate(&handle).await.unwrap(), Some(url));
+}
+
+#[tokio::test]
+async fn locate_is_none_for_a_run_the_runner_does_not_hold() {
+    let (fake, addr) = FakeRunner::spawn().await;
+    let backend = FakeRunner::backend(addr);
+    // The run was never started: the GET is a 404.
+    let handle = Handle(handle_json(addr, BOOT));
+    assert_eq!(backend.locate(&handle).await.unwrap(), None);
+    // A restarted runner answers with a new boot id: gone too.
+    let (handle, _) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    fake.reboot(RESTORED_BOOT);
+    assert_eq!(backend.locate(&handle).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn locate_is_none_when_the_runner_left_the_service() {
+    let (_fake, addr) = FakeRunner::spawn().await;
+    let backend = FakeRunner::backend(addr);
+    let (handle, _) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    // A second backend over another port resolves a set without the runner.
+    let dead = dead_port().await;
+    let elsewhere = MoleculeBackend::new(MoleculeRunners::new(
+        "127.0.0.1".to_owned(),
+        dead,
+        TOKEN.to_owned(),
+    ));
+    assert_eq!(elsewhere.locate(&handle).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn start_skips_a_runner_missing_the_component() {
+    let (port, v6) = fleet().await;
+    let backend = MoleculeBackend::new(MoleculeRunners::new(
+        "localhost".to_owned(),
+        port,
+        TOKEN.to_owned(),
+    ));
+    let (handle, url) = backend
+        .start(&spec(Runtime::Molecule))
+        .await
+        .expect("the healthy runner accepts after the 409");
+    assert_eq!(handle.0["runner"], json!(format!("http://{v6}")));
+    assert_eq!(handle.0["url"], json!(format!("http://{v6}/a2a/{TASK}/s")));
+    assert_eq!(url.as_str(), format!("http://{v6}/a2a/{TASK}/s"));
+    // The pool is idempotent across calls: finishing the run is a no-op
+    // on the runner that holds it.
+    backend.finish(&handle).await.unwrap();
+}
+
+#[tokio::test]
+async fn start_is_start_not_capacity_when_every_runner_misses_the_component() {
+    let (fake, addr) = FakeRunner::missing_component().await;
+    let error = FakeRunner::backend(addr)
+        .start(&spec(Runtime::Molecule))
+        .await
+        .expect_err("no runner holds the component");
+    match &error {
+        LaunchError::Start {
+            detail, timeout, ..
+        } => {
+            assert_eq!(*timeout, Duration::ZERO);
+            assert!(detail.contains("no molecule runner holds"), "{detail}");
+        }
+        other => panic!("{other}"),
+    }
+    assert_eq!(fake.auths().len(), 1);
+}
+
+#[tokio::test]
+async fn start_is_capacity_when_a_missing_refusal_mixes_with_a_full_runner() {
+    // One runner is full, another lacks the component: capacity wins, it
+    // is the signal the supervisors retry (§4.2).
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    bind_runner(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port,
+        StubMode::Missing,
+    )
+    .await;
+    assert!(
+        bind_runner(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            port,
+            StubMode::Full
+        )
+        .await,
+        "v6 runner binds"
+    );
+    let backend = MoleculeBackend::new(MoleculeRunners::new(
+        "localhost".to_owned(),
+        port,
+        TOKEN.to_owned(),
+    ));
+    let error = backend
+        .start(&spec(Runtime::Molecule))
+        .await
+        .expect_err("the fleet refuses");
+    assert!(matches!(&error, LaunchError::Capacity(_)), "{error}");
+}
+
+#[tokio::test]
+async fn per_run_routes_report_a_gone_run_as_a_molecule_error() {
+    let (fake, addr) = FakeRunner::run_gone().await;
+    let backend = FakeRunner::backend(addr);
+    let handle = Handle(handle_json(addr, BOOT));
+    assert_eq!(
+        backend
+            .exec_in_sidecar(&handle, &["snapshot".to_owned()], Duration::from_secs(5))
+            .await
+            .err()
+            .map(|error| error.to_string()),
+        Some(format!(
+            "molecule runner: run {TASK} is gone from its runner"
+        ))
+    );
+    assert_eq!(
+        backend
+            .replace_grants(&handle, &spec(Runtime::Molecule).grants)
+            .await
+            .err()
+            .map(|error| error.to_string()),
+        Some(format!(
+            "molecule runner: run {TASK} is gone from its runner"
+        ))
+    );
+    assert_eq!(
+        backend
+            .read_grants(&handle)
+            .await
+            .err()
+            .map(|error| error.to_string()),
+        Some(format!(
+            "molecule runner: run {TASK} is gone from its runner"
+        ))
+    );
+    assert_eq!(
+        backend
+            .fetch_inputs(&handle, &json!([]))
+            .await
+            .err()
+            .map(|error| error.to_string()),
+        Some(format!(
+            "molecule runner: run {TASK} is gone from its runner"
+        ))
+    );
+    let _ = fake;
+}
+
+#[tokio::test]
+async fn locate_errors_when_a_listed_runner_does_not_answer() {
+    let dead = dead_port().await;
+    let backend = MoleculeBackend::new(MoleculeRunners::new(
+        "127.0.0.1".to_owned(),
+        dead,
+        TOKEN.to_owned(),
+    ));
+    let addr: SocketAddr = format!("127.0.0.1:{dead}").parse().unwrap();
+    let handle = Handle(handle_json(addr, BOOT));
+    let error = backend.locate(&handle).await.expect_err("unreachable");
+    assert!(matches!(error, LaunchError::Molecule(_)), "{error}");
+}
+
+#[tokio::test]
+async fn finish_is_idempotent_and_gone_runners_are_finished() {
+    let (fake, addr) = FakeRunner::spawn().await;
+    let backend = FakeRunner::backend(addr);
+    let (handle, _) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    backend.finish(&handle).await.unwrap();
+    backend.finish(&handle).await.unwrap();
+    assert_eq!(fake.deletes(), vec![TASK.to_owned(), TASK.to_owned()]);
+
+    // The runner's address left the DNS answer: nothing to delete.
+    let dead = dead_port().await;
+    let elsewhere = MoleculeBackend::new(MoleculeRunners::new(
+        "127.0.0.1".to_owned(),
+        dead,
+        TOKEN.to_owned(),
+    ));
+    let (handle, _) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    elsewhere.finish(&handle).await.unwrap();
+
+    // The listed address refuses the connection: the runner died mid-call.
+    let dead_backend = MoleculeBackend::new(MoleculeRunners::new(
+        "127.0.0.1".to_owned(),
+        dead,
+        TOKEN.to_owned(),
+    ));
+    let dead_addr: SocketAddr = format!("127.0.0.1:{dead}").parse().unwrap();
+    dead_backend
+        .finish(&Handle(handle_json(dead_addr, BOOT)))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn discard_unrecorded_deletes_on_every_runner_and_skips_the_gone() {
+    let (fake, addr) = FakeRunner::spawn().await;
+    let backend = FakeRunner::backend(addr);
+    let workload = Workload::Task(TaskId::new(TASK).unwrap());
+    backend
+        .discard_unrecorded("seven30-tasks", &workload)
+        .await
+        .unwrap();
+    assert_eq!(fake.deletes(), vec![TASK.to_owned()]);
+    backend
+        .discard_unrecorded("seven30-tasks", &workload)
+        .await
+        .unwrap();
+    assert_eq!(fake.deletes(), vec![TASK.to_owned(), TASK.to_owned()]);
+
+    // A pool that does not resolve to anything alive is skipped.
+    let dead = dead_port().await;
+    let gone = MoleculeBackend::new(MoleculeRunners::new(
+        "127.0.0.1".to_owned(),
+        dead,
+        TOKEN.to_owned(),
+    ));
+    gone.discard_unrecorded("seven30-tasks", &workload)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn exec_maps_a_nonzero_exit_like_the_kata_backend() {
+    let (fake, addr) = FakeRunner::spawn_with(|fake| {
+        fake.exec = ExecOutput {
+            code: 3,
+            stdout: String::new(),
+            stderr: "boom".to_owned(),
+        };
+    })
+    .await;
+    let backend = FakeRunner::backend(addr);
+    let (handle, _) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    let error = backend
+        .exec_in_sidecar(&handle, &["snapshot".to_owned()], Duration::from_secs(5))
+        .await
+        .expect_err("a nonzero exit fails");
+    assert_eq!(error.to_string(), "backend handle: sidecar exited 3: boom");
+    assert_eq!(fake.execs(), vec![vec!["snapshot".to_owned()]]);
+}
+
+#[tokio::test]
+async fn exec_times_out_like_the_kata_backend() {
+    let (_fake, addr) =
+        FakeRunner::spawn_with(|fake| fake.exec_delay = Duration::from_secs(1)).await;
+    let backend = FakeRunner::backend(addr);
+    let (handle, _) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    // The runner stalls longer than the caller's deadline.
+    let error = backend
+        .exec_in_sidecar(&handle, &["snapshot".to_owned()], Duration::ZERO)
+        .await
+        .expect_err("a zero timeout abandons");
+    assert!(
+        matches!(error, LaunchError::ExecTimeout(timeout) if timeout == Duration::ZERO),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn grants_round_trip_through_the_runner() {
+    let (fake, addr) = FakeRunner::spawn().await;
+    let backend = FakeRunner::backend(addr);
+    let (handle, _) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    let read = backend.read_grants(&handle).await.unwrap();
+    assert_eq!(read, spec(Runtime::Molecule).grants);
+
+    let mut renewed = spec(Runtime::Molecule).grants;
+    renewed.grants.push(daimyo_types::grants::IssuedGrant::Mcp {
+        name: "web".to_owned(),
+        upstream: Url::parse("http://web-mcp.example:8000/mcp").unwrap(),
+        credential: None,
+        tools: None,
+    });
+    backend.replace_grants(&handle, &renewed).await.unwrap();
+    assert_eq!(fake.grants_puts().len(), 1);
+    assert_eq!(backend.read_grants(&handle).await.unwrap(), renewed);
+}
+
+#[tokio::test]
+async fn inputs_post_to_the_runner_and_a_fetch_failure_is_inputs() {
+    let (fake, addr) = FakeRunner::spawn().await;
+    let backend = FakeRunner::backend(addr);
+    let (handle, _) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    let files = json!([{"url": "http://minio/x", "path": "inputs/x.txt"}]);
+    backend.fetch_inputs(&handle, &files).await.unwrap();
+    assert_eq!(fake.inputs(), vec![files]);
+
+    let (failing, addr) = FakeRunner::spawn_with(|fake| fake.inputs_fail = true).await;
+    let backend = FakeRunner::backend(addr);
+    let (handle, _) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    let error = backend
+        .fetch_inputs(&handle, &json!([]))
+        .await
+        .expect_err("a failed fetch fails");
+    assert!(
+        matches!(&error, LaunchError::Inputs(detail) if detail.contains("fetch failed")),
+        "{error}"
+    );
+    // A failed fetch recorded nothing delivered.
+    assert!(failing.inputs().is_empty());
+}
+
+#[test]
+fn rendezvous_orders_by_hash_descending_and_stably() {
+    let hash = |workload: &str, addr: &SocketAddr| {
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(workload.as_bytes());
+        hasher.update(addr.to_string().as_bytes());
+        hasher.finalize()
+    };
+    let addrs: Vec<SocketAddr> = (0..5u8)
+        .map(|last| SocketAddr::new([10, 0, 0, last].into(), 8090))
+        .collect();
+    let mut ordered = addrs.clone();
+    rendezvous_order(TASK, &mut ordered);
+    let mut again = addrs.clone();
+    rendezvous_order(TASK, &mut again);
+    assert_eq!(ordered, again, "the order is deterministic");
+    let mut sorted = ordered.clone();
+    sorted.sort();
+    let mut original = addrs.clone();
+    original.sort();
+    assert_eq!(sorted, original, "a permutation of the addresses");
+    assert!(
+        ordered
+            .windows(2)
+            .all(|pair| hash(TASK, &pair[0]) >= hash(TASK, &pair[1])),
+        "descending by hash: {ordered:?}"
+    );
+}
+
+#[test]
+fn the_handle_round_trips_and_refuses_the_malformed() {
+    let addr: SocketAddr = "127.0.0.1:8090".parse().unwrap();
+    let value = handle_json(addr, BOOT);
+    let handle = MoleculeHandle::from_json(&value).unwrap();
+    assert_eq!(handle.task, TASK);
+    assert_eq!(handle.runner, "http://127.0.0.1:8090");
+    assert_eq!(handle.boot_id, BOOT);
+    assert_eq!(
+        handle.a2a_url().unwrap().as_str(),
+        format!("http://127.0.0.1:8090/a2a/{TASK}/s3cr3t")
+    );
+    assert_eq!(handle.to_handle().0, value);
+
+    // A pod handle is not a molecule handle.
+    let pod = json!({"namespace": "seven30-tasks", "pod": "pod-1"});
+    assert!(MoleculeHandle::from_json(&pod).is_err());
+    // A handle whose runner is no URL is malformed.
+    let broken = json!({
+        "runtime": "molecule",
+        "task": TASK,
+        "runner": "not a url",
+        "bootId": BOOT,
+        "url": format!("http://{addr}/a2a/{TASK}/s3cr3t"),
+    });
+    assert!(MoleculeHandle::from_json(&broken).is_err());
+}
+
+#[test]
+fn ipv6_handles_match_the_discovered_socket_address() {
+    let addr: SocketAddr = "[::1]:8090".parse().unwrap();
+    let handle = MoleculeHandle::from_json(&handle_json(addr, BOOT)).unwrap();
+    assert_eq!(handle.socket_addr().unwrap(), addr);
+    assert_eq!(
+        MoleculeRunners::base_url(&addr).as_str(),
+        "http://[::1]:8090/"
+    );
+}

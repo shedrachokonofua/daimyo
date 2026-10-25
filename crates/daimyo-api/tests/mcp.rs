@@ -365,6 +365,7 @@ impl Fixture {
                     authz: Arc::new(StoreAuthz::new(store.share())),
                     secrets: Arc::new(StaticSecrets::new()),
                 },
+                None,
             )
             .await
             .expect("the api state builds");

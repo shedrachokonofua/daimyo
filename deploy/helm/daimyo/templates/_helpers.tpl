@@ -64,6 +64,29 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 {{- end -}}
 
+{{- define "daimyo.moleculeImage" -}}
+{{- $tag := default .Chart.AppVersion .Values.molecule.image.tag -}}
+{{- if hasPrefix "sha256:" $tag -}}
+{{- printf "%s@%s" .Values.molecule.image.repository $tag -}}
+{{- else -}}
+{{- printf "%s:%s" .Values.molecule.image.repository $tag -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "daimyo.moleculeConfigToml" -}}
+{{- /* The runner's config file (bins/daimyo-molecule, camelCase keys), mounted
+       at /etc/daimyo-molecule/config.toml. The StatefulSet checksums this
+       helper so a config change rolls the runners. */ -}}
+listen = "0.0.0.0:8090"
+tokenFile = "/var/run/daimyo/molecule/token"
+components = "/opt/molecule/components"
+runs = "/var/lib/daimyo-molecule/runs"
+maxRuns = {{ .Values.molecule.maxRuns }}
+contextWindow = {{ .Values.molecule.contextWindow }}
+spawnMaxDepth = {{ .Values.molecule.spawnMaxDepth }}
+spawnMaxConcurrency = {{ .Values.molecule.spawnMaxConcurrency }}
+{{- end -}}
+
 {{- define "daimyo.configNamespace" -}}
 {{- /* `org-<org>` (crates/daimyo-types/src/crd.rs: config_namespace). */ -}}
 {{- printf "org-%s" . -}}

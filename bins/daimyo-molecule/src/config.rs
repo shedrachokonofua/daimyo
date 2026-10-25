@@ -1,0 +1,119 @@
+//! The runner's configuration file (SPEC-0003 §13).
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// Where the config is read from when neither `--config` nor the
+/// environment names a file.
+pub const DEFAULT_PATH: &str = "/etc/daimyo-molecule/config.toml";
+
+/// The environment variable naming the config file.
+pub const PATH_ENV: &str = "DAIMYO_MOLECULE_CONFIG";
+
+/// `daimyo-molecule.toml`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RunnerConfig {
+    /// Where the runner API and the runs' A2A agents listen.
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
+    /// File holding the bearer token the engine authenticates with.
+    pub token_file: PathBuf,
+    /// Directory of components: `molecule-agent.wasm` plus the command
+    /// components (`git.wasm`, `coreutils.wasm` with its `.names`, …).
+    pub components: PathBuf,
+    /// Directory the runs' workspaces live under.
+    pub runs: PathBuf,
+    /// Runs one runner holds at once; more are refused with `503`.
+    #[serde(default = "default_max_runs")]
+    pub max_runs: usize,
+    /// The model context window the agent manages its history against.
+    #[serde(default = "default_context_window")]
+    pub context_window: u32,
+    /// How deep the agent's subagents may nest (molecule §2.4).
+    #[serde(default = "default_spawn_max_depth")]
+    pub spawn_max_depth: u32,
+    /// How many subagents of one run execute at once.
+    #[serde(default = "default_spawn_max_concurrency")]
+    pub spawn_max_concurrency: u32,
+}
+
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 8090))
+}
+
+fn default_max_runs() -> usize {
+    32
+}
+
+fn default_context_window() -> u32 {
+    131_072
+}
+
+fn default_spawn_max_depth() -> u32 {
+    2
+}
+
+fn default_spawn_max_concurrency() -> u32 {
+    4
+}
+
+impl RunnerConfig {
+    /// Reads and parses `path`.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| anyhow::anyhow!("reading {}: {error}", path.display()))?;
+        toml::from_str(&text).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
+    }
+
+    /// The bearer token, read from [`RunnerConfig::token_file`]; an empty file
+    /// is refused, since every request would then authenticate.
+    pub fn token(&self) -> anyhow::Result<String> {
+        let token = std::fs::read_to_string(&self.token_file)
+            .map_err(|error| anyhow::anyhow!("reading {}: {error}", self.token_file.display()))?
+            .trim()
+            .to_owned();
+        anyhow::ensure!(
+            !token.is_empty(),
+            "the runner token file {} is empty",
+            self.token_file.display()
+        );
+        Ok(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_fill_everything_but_the_paths() {
+        let config: RunnerConfig = toml::from_str(
+            r#"
+            tokenFile = "/t"
+            components = "/c"
+            runs = "/r"
+            "#,
+        )
+        .expect("parses");
+        assert_eq!(config.listen, default_listen());
+        assert_eq!(config.max_runs, 32);
+        assert_eq!(config.spawn_max_depth, 2);
+    }
+
+    #[test]
+    fn unknown_keys_are_refused() {
+        let error = toml::from_str::<RunnerConfig>(
+            r#"
+            tokenFile = "/t"
+            components = "/c"
+            runs = "/r"
+            maxRun = 3
+            "#,
+        )
+        .expect_err("a typo is an error, not a silent default");
+        assert!(error.to_string().contains("maxRun"), "{error}");
+    }
+}

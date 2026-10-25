@@ -269,6 +269,12 @@ impl Journal {
         &self.manifest
     }
 
+    /// The recovery point the last committed manifest names; a snapshot
+    /// samples it before and after packing (§11a.2).
+    pub fn committed_position(&self) -> Option<JournalPosition> {
+        self.committed_position.clone()
+    }
+
     /// Appends events; a tool result flushes and syncs at once (§8.7).
     pub async fn append(&mut self, events: Vec<IncomingEvent>) -> Result<u64, Error> {
         if events
@@ -1278,7 +1284,7 @@ pub async fn restore_journal(
 /// spools its uploads there, and a `restore-journal` replay leaves its
 /// baseline marker there for the sidecar of the same pod to consume — the
 /// spool volume is shared between the init container and the sidecar.
-pub(crate) fn staging_dir(spool: &Path) -> PathBuf {
+pub fn staging_dir(spool: &Path) -> PathBuf {
     spool.join("journal")
 }
 

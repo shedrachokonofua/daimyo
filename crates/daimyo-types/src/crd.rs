@@ -1104,18 +1104,28 @@ pub enum HarnessKind {
     ClaudeCode,
     /// omp, `omp -p --mode json`.
     Omp,
+    /// The molecule agent: a wasm component run by the molecule runner pool,
+    /// one instance per task or session turn, no pod (SPEC-0003).
+    Molecule,
 }
 
 impl HarnessKind {
     /// Every harness kind, in declaration order.
-    pub const ALL: [HarnessKind; 2] = [Self::ClaudeCode, Self::Omp];
+    pub const ALL: [HarnessKind; 3] = [Self::ClaudeCode, Self::Omp, Self::Molecule];
 
-    /// The wire name: `claude-code` or `omp`.
+    /// The wire name: `claude-code`, `omp` or `molecule`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Omp => "omp",
+            Self::Molecule => "molecule",
         }
+    }
+
+    /// Whether the kind runs as wasm instances in the molecule runner pool
+    /// rather than in a pod.
+    pub fn is_molecule(self) -> bool {
+        self == Self::Molecule
     }
 
     /// Whether the kind's pinned CLI has a dial for `slot` (§6.3): Claude
@@ -2600,6 +2610,12 @@ spec:
                 && HarnessKind::Omp.supports(HarnessModelSlot::Compaction),
             "omp 18.8.7 has smol/task roles and compactionModel"
         );
+        assert!(
+            HarnessModelSlot::ALL
+                .iter()
+                .all(|slot| !HarnessKind::Molecule.supports(*slot)),
+            "molecule runs one model; its subagents use the same one"
+        );
     }
 
     #[test]
@@ -2617,7 +2633,7 @@ spec:
         let harness = &spec["properties"]["harness"];
         assert_eq!(
             harness["properties"]["kind"]["enum"],
-            json!(["claude-code", "omp"])
+            json!(["claude-code", "omp", "molecule"])
         );
         assert_eq!(
             harness["properties"]["systemPrompt"]["x-kubernetes-preserve-unknown-fields"],

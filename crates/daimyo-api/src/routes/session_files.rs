@@ -311,16 +311,177 @@ fn listing_doc(listing: &WorkspaceListing) -> FileListingDoc {
 /// The sandbox service as a session's live-pod workspace reader (§11a).
 ///
 /// Resolves the session row's launcher handle to its pod and runs the
-/// sandbox file operations against the pod's `agent` container.
+/// sandbox file operations against the pod's `agent` container. A handle
+/// whose `runtime` is `molecule` is served by the runner the handle names
+/// instead (SPEC-0003 §4.3), answering the same problems as the pod path.
 pub struct SessionPodReader {
     service: std::sync::Arc<daimyo_sandbox::SandboxService>,
+    molecule: Option<daimyo_launcher::MoleculeRunners>,
 }
 
 impl SessionPodReader {
-    /// Wraps the sandbox service that owns the cluster client.
-    pub fn new(service: std::sync::Arc<daimyo_sandbox::SandboxService>) -> Self {
-        Self { service }
+    /// Wraps the sandbox service that owns the cluster client; `molecule`
+    /// is the runner-pool client, when this server has one configured.
+    pub fn new(
+        service: std::sync::Arc<daimyo_sandbox::SandboxService>,
+        molecule: Option<daimyo_launcher::MoleculeRunners>,
+    ) -> Self {
+        Self { service, molecule }
     }
+}
+
+/// The pool client and parsed handle when `handle` is a molecule run's;
+/// `None` leaves the call on the pod path. A molecule handle on a server
+/// with no pool, or a malformed one, is `unavailable`, the same as a pod
+/// the cluster cannot reach.
+fn molecule_target(
+    molecule: &Option<daimyo_launcher::MoleculeRunners>,
+    handle: &serde_json::Value,
+) -> Result<
+    Option<(
+        daimyo_launcher::MoleculeRunners,
+        daimyo_launcher::MoleculeHandle,
+    )>,
+    daimyo_types::problem::Problem,
+> {
+    if handle.get("runtime").and_then(|runtime| runtime.as_str())
+        != Some(daimyo_launcher::MOLECULE_RUNTIME)
+    {
+        return Ok(None);
+    }
+    let runners = molecule.clone().ok_or_else(|| {
+        molecule_unavailable_detail("this server has no molecule runner pool configured".to_owned())
+    })?;
+    let run = daimyo_launcher::MoleculeHandle::from_json(handle)
+        .map_err(|error| molecule_unavailable_detail(error.to_string()))?;
+    Ok(Some((runners, run)))
+}
+
+/// The pod path's not-found for a workspace path (§11a).
+fn molecule_not_found(relative: &str) -> daimyo_types::problem::Problem {
+    daimyo_types::problem::Problem::new(daimyo_types::problem::ProblemKind::NotFound)
+        .with_detail(format!("path {relative} not found in the sandbox"))
+}
+
+/// The pod path's `unavailable` for a workspace call that failed without a
+/// definitive answer (§11a): a live read falls back to the journal, a write
+/// is a retryable 503.
+fn molecule_unavailable(error: daimyo_launcher::RunnerError) -> daimyo_types::problem::Problem {
+    molecule_unavailable_detail(format!(
+        "the molecule runner could not serve the workspace: {error}"
+    ))
+}
+
+/// `unavailable` with the shared retry hint.
+fn molecule_unavailable_detail(detail: String) -> daimyo_types::problem::Problem {
+    daimyo_types::problem::Problem::new(daimyo_types::problem::ProblemKind::Unavailable)
+        .with_detail(detail)
+        .with_extra("retry_after", json!(crate::DEFAULT_RETRY_AFTER_SECS))
+}
+
+/// Maps a runner failure to the problem the pod path gives (§11a): 404 is
+/// its not-found, 422 the dir/file mismatch of what the route expected,
+/// and anything else — including a 410 run-gone, which says nothing about
+/// the path — the `unavailable` a failed pod exec answers, so a live read
+/// falls back to the journal and a write is a retryable 503.
+fn molecule_problem(
+    error: daimyo_launcher::RunnerError,
+    relative: &str,
+    directory: bool,
+) -> daimyo_types::problem::Problem {
+    match error {
+        daimyo_launcher::RunnerError::NotFound(_) => molecule_not_found(relative),
+        daimyo_launcher::RunnerError::WrongKind(_) => {
+            daimyo_types::problem::Problem::new(daimyo_types::problem::ProblemKind::InvalidInput)
+                .with_detail(if directory {
+                    format!("{relative} is not a directory")
+                } else {
+                    format!("{relative} is a directory, not a file")
+                })
+        }
+        error => molecule_unavailable(error),
+    }
+}
+
+/// The runner base URL of a parsed molecule handle.
+fn runner_base(
+    run: &daimyo_launcher::MoleculeHandle,
+) -> Result<url::Url, daimyo_types::problem::Problem> {
+    run.runner_url()
+        .map_err(|error| molecule_unavailable_detail(error.to_string()))
+}
+
+/// The molecule path of `read_file` (SPEC-0003 §4.3).
+async fn molecule_read_file(
+    runners: &daimyo_launcher::MoleculeRunners,
+    run: &daimyo_launcher::MoleculeHandle,
+    relative: &str,
+) -> Result<Vec<u8>, daimyo_types::problem::Problem> {
+    runners
+        .read_file(&runner_base(run)?, &run.task, relative)
+        .await
+        .map_err(|error| molecule_problem(error, relative, false))
+}
+
+/// The molecule path of `archive` (SPEC-0003 §4.3).
+async fn molecule_archive(
+    runners: &daimyo_launcher::MoleculeRunners,
+    run: &daimyo_launcher::MoleculeHandle,
+    relative: Option<&str>,
+) -> Result<Vec<u8>, daimyo_types::problem::Problem> {
+    runners
+        .archive(&runner_base(run)?, &run.task, relative)
+        .await
+        .map_err(|error| molecule_problem(error, relative.unwrap_or("/"), true))
+}
+
+/// The molecule path of `list` (SPEC-0003 §4.3): the runner's entries map
+/// one to one onto workspace entries.
+async fn molecule_list(
+    runners: &daimyo_launcher::MoleculeRunners,
+    run: &daimyo_launcher::MoleculeHandle,
+    relative: Option<&str>,
+    recursive: bool,
+) -> Result<Vec<WorkspaceEntry>, daimyo_types::problem::Problem> {
+    let entries = runners
+        .list(&runner_base(run)?, &run.task, relative, recursive)
+        .await
+        .map_err(|error| molecule_problem(error, relative.unwrap_or("/"), true))?;
+    Ok(entries.into_iter().map(workspace_entry).collect())
+}
+
+/// One runner listing entry as a workspace entry.
+fn workspace_entry(entry: daimyo_launcher::RunnerEntry) -> WorkspaceEntry {
+    WorkspaceEntry {
+        path: entry.path,
+        kind: match entry.kind {
+            daimyo_launcher::RunnerEntryKind::File => WorkspaceEntryKind::File,
+            daimyo_launcher::RunnerEntryKind::Dir => WorkspaceEntryKind::Dir,
+            daimyo_launcher::RunnerEntryKind::Symlink => WorkspaceEntryKind::Symlink,
+        },
+        size: entry.size,
+        modified: entry.modified,
+        target: entry.target,
+    }
+}
+
+/// The molecule path of `write_file` (SPEC-0003 §4.3): the body streams
+/// straight through to the runner, as the pod path streams it to the pod.
+async fn molecule_write_file(
+    runners: &daimyo_launcher::MoleculeRunners,
+    run: &daimyo_launcher::MoleculeHandle,
+    relative: &str,
+    contents: daimyo_engine::session::workspace::ByteStream,
+) -> Result<(), daimyo_types::problem::Problem> {
+    runners
+        .write_file(
+            &runner_base(run)?,
+            &run.task,
+            relative,
+            reqwest::Body::wrap_stream(contents),
+        )
+        .await
+        .map_err(|error| molecule_problem(error, relative, false))
 }
 
 #[async_trait::async_trait]
@@ -332,6 +493,9 @@ impl daimyo_engine::session::workspace::LiveWorkspace for SessionPodReader {
         session: &str,
         relative: &str,
     ) -> Result<Vec<u8>, daimyo_types::problem::Problem> {
+        if let Some((runners, run)) = molecule_target(&self.molecule, handle)? {
+            return molecule_read_file(&runners, &run, relative).await;
+        }
         self.service
             .read_session_file(handle, session, relative)
             .await
@@ -344,6 +508,9 @@ impl daimyo_engine::session::workspace::LiveWorkspace for SessionPodReader {
         session: &str,
         relative: Option<&str>,
     ) -> Result<Vec<u8>, daimyo_types::problem::Problem> {
+        if let Some((runners, run)) = molecule_target(&self.molecule, handle)? {
+            return molecule_archive(&runners, &run, relative).await;
+        }
         self.service
             .session_archive(handle, session, relative)
             .await
@@ -357,6 +524,9 @@ impl daimyo_engine::session::workspace::LiveWorkspace for SessionPodReader {
         relative: Option<&str>,
         recursive: bool,
     ) -> Result<Vec<WorkspaceEntry>, daimyo_types::problem::Problem> {
+        if let Some((runners, run)) = molecule_target(&self.molecule, handle)? {
+            return molecule_list(&runners, &run, relative, recursive).await;
+        }
         let entries = self
             .service
             .list_session_files(handle, session, relative, recursive)
@@ -385,8 +555,309 @@ impl daimyo_engine::session::workspace::LiveWorkspace for SessionPodReader {
         relative: &str,
         contents: daimyo_engine::session::workspace::ByteStream,
     ) -> Result<(), daimyo_types::problem::Problem> {
+        if let Some((runners, run)) = molecule_target(&self.molecule, handle)? {
+            return molecule_write_file(&runners, &run, relative, contents).await;
+        }
         self.service
             .write_session_file(handle, session, relative, contents)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The molecule workspace path against an in-process fake runner.
+
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use axum::extract::{Path as AxumPath, RawQuery};
+    use axum::routing::get;
+    use daimyo_launcher::{MOLECULE_RUNTIME, MoleculeHandle, MoleculeRunners};
+    use daimyo_types::problem::ProblemKind;
+
+    use super::*;
+
+    const TOKEN: &str = "runner-token";
+    const WORKLOAD: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+
+    /// What the fake runner serves and records.
+    #[derive(Clone, Default)]
+    struct FakeRunner {
+        /// Bearer headers seen on `/v1/*`, in order.
+        auth: Arc<Mutex<Vec<String>>>,
+        /// Files it serves: path → bytes; the path `dir` answers 422.
+        files: Arc<HashMap<String, Vec<u8>>>,
+        /// Written bodies, by path.
+        writes: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        /// Listing queries seen (`path=...&recursive=...`).
+        queries: Arc<Mutex<Vec<String>>>,
+        /// When true, file routes answer 410: the run is gone.
+        gone: bool,
+    }
+
+    impl FakeRunner {
+        fn authorized(&self, headers: &HeaderMap) -> bool {
+            let value = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            self.auth.lock().unwrap().push(value.clone());
+            value == format!("Bearer {TOKEN}")
+        }
+
+        async fn spawn(self) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/runs/{workload}/files/{*path}",
+                    get(read_file).put(write_file),
+                )
+                .route("/v1/runs/{workload}/list", get(list))
+                .route("/v1/runs/{workload}/archive", get(archive))
+                .with_state(self);
+            let serve = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            (addr, serve)
+        }
+    }
+
+    async fn read_file(
+        State(fake): State<FakeRunner>,
+        headers: HeaderMap,
+        AxumPath((_workload, path)): AxumPath<(String, String)>,
+    ) -> Response {
+        if !fake.authorized(&headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        if fake.gone {
+            return gone_response();
+        }
+        if path == "dir" {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": "not a regular file"})),
+            )
+                .into_response();
+        }
+        match fake.files.get(&path) {
+            Some(bytes) => bytes.clone().into_response(),
+            None => (StatusCode::NOT_FOUND, Json(json!({"error": "gone"}))).into_response(),
+        }
+    }
+
+    fn gone_response() -> Response {
+        (StatusCode::GONE, Json(json!({"error": "no such run"}))).into_response()
+    }
+
+    async fn write_file(
+        State(fake): State<FakeRunner>,
+        headers: HeaderMap,
+        AxumPath((_workload, path)): AxumPath<(String, String)>,
+        body: axum::body::Bytes,
+    ) -> Response {
+        if !fake.authorized(&headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        if fake.gone {
+            return gone_response();
+        }
+        fake.writes.lock().unwrap().insert(path, body.to_vec());
+        StatusCode::NO_CONTENT.into_response()
+    }
+
+    async fn list(
+        State(fake): State<FakeRunner>,
+        headers: HeaderMap,
+        RawQuery(query): RawQuery,
+    ) -> Response {
+        if !fake.authorized(&headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        fake.queries.lock().unwrap().push(query.unwrap_or_default());
+        Json(json!([
+            {"path": "a.txt", "type": "file", "size": 3, "modified": "2026-10-25T10:00:00Z"},
+            {"path": "sub", "type": "dir", "size": 0},
+            {"path": "link", "type": "symlink", "size": 0, "target": "a.txt"},
+        ]))
+        .into_response()
+    }
+
+    async fn archive(State(fake): State<FakeRunner>, headers: HeaderMap) -> Response {
+        if !fake.authorized(&headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        b"tar-bytes".to_vec().into_response()
+    }
+
+    fn runners(addr: std::net::SocketAddr) -> MoleculeRunners {
+        MoleculeRunners::new("127.0.0.1".to_owned(), addr.port(), TOKEN.to_owned())
+    }
+
+    fn handle(addr: std::net::SocketAddr) -> serde_json::Value {
+        json!({
+            "runtime": MOLECULE_RUNTIME,
+            "task": WORKLOAD,
+            "runner": format!("http://{addr}"),
+            "bootId": "01JTESTBOOT000000000000000",
+            "url": format!("http://{addr}/a2a/{WORKLOAD}/s3cr3t"),
+        })
+    }
+
+    #[tokio::test]
+    async fn molecule_reads_and_writes_serve_the_runner_the_handle_names() {
+        let mut files = HashMap::new();
+        files.insert("a.txt".to_owned(), b"hello".to_vec());
+        let fake = FakeRunner {
+            files: Arc::new(files),
+            ..FakeRunner::default()
+        };
+        let (addr, _serve) = fake.clone().spawn().await;
+        let runners = runners(addr);
+        let run = MoleculeHandle::from_json(&handle(addr)).unwrap();
+
+        // A file read comes back with its bytes; the write streams through.
+        let bytes = molecule_read_file(&runners, &run, "a.txt").await.unwrap();
+        assert_eq!(bytes, b"hello");
+        let body = futures::stream::iter([Ok::<_, SandboxError>(bytes::Bytes::from("written"))]);
+        molecule_write_file(&runners, &run, "sub/new.txt", Box::pin(body))
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.writes.lock().unwrap().get("sub/new.txt"),
+            Some(&b"written".to_vec())
+        );
+        let archive = molecule_archive(&runners, &run, None).await.unwrap();
+        assert_eq!(archive, b"tar-bytes");
+        // Every call carried the bearer token.
+        assert!(
+            fake.auth
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|value| value == &format!("Bearer {TOKEN}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_gone_answer_is_unavailable_not_not_found() {
+        // 410 on a file route means the run itself is gone; it must not
+        // become the definitive not-found, so a live read falls back to the
+        // journal and a write is a retryable 503 (§11a).
+        let fake = FakeRunner {
+            gone: true,
+            ..FakeRunner::default()
+        };
+        let (addr, _serve) = fake.spawn().await;
+        let runners = runners(addr);
+        let run = MoleculeHandle::from_json(&handle(addr)).unwrap();
+
+        let problem = molecule_read_file(&runners, &run, "a.txt")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(problem.kind, ProblemKind::Unavailable);
+        assert_eq!(problem.extra.get("retry_after"), Some(&json!(30)));
+
+        let body = futures::stream::iter([Ok::<_, SandboxError>(bytes::Bytes::from("x"))]);
+        let problem = molecule_write_file(&runners, &run, "a.txt", Box::pin(body))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(problem.kind, ProblemKind::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn molecule_errors_are_the_pod_paths_problems() {
+        let fake = FakeRunner::default();
+        let (addr, _serve) = fake.clone().spawn().await;
+        let runners = runners(addr);
+        let run = MoleculeHandle::from_json(&handle(addr)).unwrap();
+
+        // 404 is the pod path's not-found.
+        let problem = molecule_read_file(&runners, &run, "missing.txt")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(problem.kind, ProblemKind::NotFound);
+        assert_eq!(
+            problem.detail.as_deref(),
+            Some("path missing.txt not found in the sandbox")
+        );
+        // 422 is the pod path's dir/file mismatch.
+        let problem = molecule_read_file(&runners, &run, "dir")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(problem.kind, ProblemKind::InvalidInput);
+        assert_eq!(
+            problem.detail.as_deref(),
+            Some("dir is a directory, not a file")
+        );
+        // A listed directory path answers the directory wording.
+        let problem = molecule_problem(
+            daimyo_launcher::RunnerError::WrongKind("not a directory".to_owned()),
+            "a.txt",
+            true,
+        );
+        assert_eq!(problem.kind, ProblemKind::InvalidInput);
+        assert_eq!(problem.detail.as_deref(), Some("a.txt is not a directory"));
+        // Anything else is the pod path's unavailable, with a retry hint.
+        let problem = molecule_problem(daimyo_launcher::RunnerError::Unauthorized, "a.txt", false);
+        assert_eq!(problem.kind, ProblemKind::Unavailable);
+        assert_eq!(problem.extra.get("retry_after"), Some(&json!(30)));
+    }
+
+    #[tokio::test]
+    async fn molecule_list_maps_the_runners_entries() {
+        let fake = FakeRunner::default();
+        let (addr, _serve) = fake.clone().spawn().await;
+        let runners = runners(addr);
+        let run = MoleculeHandle::from_json(&handle(addr)).unwrap();
+
+        let entries = molecule_list(&runners, &run, None, true).await.unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].kind, WorkspaceEntryKind::File);
+        assert_eq!(entries[0].path, "a.txt");
+        assert_eq!(entries[0].size, 3);
+        assert!(entries[0].modified.is_some());
+        assert_eq!(entries[1].kind, WorkspaceEntryKind::Dir);
+        assert_eq!(entries[2].kind, WorkspaceEntryKind::Symlink);
+        assert_eq!(entries[2].target.as_deref(), Some("a.txt"));
+        // The query forwards path and recursive.
+        let queries = fake.queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        assert!(queries[0].contains("recursive=true"), "{}", queries[0]);
+    }
+
+    #[test]
+    fn the_molecule_path_is_chosen_by_the_handles_runtime() {
+        let pool = Some(MoleculeRunners::new(
+            "127.0.0.1".to_owned(),
+            8090,
+            TOKEN.to_owned(),
+        ));
+        // A pod handle carries no runtime: the pod path.
+        let pod = json!({"namespace": "seven30-tasks", "pod": "pod-1"});
+        assert!(molecule_target(&pool, &pod).unwrap().is_none());
+        // A molecule handle takes the runner path.
+        let molecule = json!({
+            "runtime": "molecule",
+            "task": WORKLOAD,
+            "runner": "http://127.0.0.1:8090",
+            "bootId": "b",
+            "url": "http://127.0.0.1:8090/a2a/x/y",
+        });
+        assert!(molecule_target(&pool, &molecule).unwrap().is_some());
+        // No pool configured: unavailable, not a silent fallthrough.
+        let problem = molecule_target(&None, &molecule).err().unwrap();
+        assert_eq!(problem.kind, ProblemKind::Unavailable);
+        // A malformed molecule handle is unavailable, as a broken pod handle is.
+        let broken = json!({"runtime": "molecule", "task": WORKLOAD});
+        let problem = molecule_target(&pool, &broken).err().unwrap();
+        assert_eq!(problem.kind, ProblemKind::Unavailable);
     }
 }

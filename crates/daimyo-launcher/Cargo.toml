@@ -1,6 +1,6 @@
 [package]
 name = "daimyo-launcher"
-description = "Launch backend trait, the Kubernetes Kata pod backend and a fake backend for tests."
+description = "Launch backend trait, the Kubernetes Kata pod backend, the molecule runner-pool backend and a fake backend for tests."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -29,3 +29,4 @@ thiserror.workspace = true
 [dev-dependencies]
 insta.workspace = true
 tower-test.workspace = true
+axum.workspace = true

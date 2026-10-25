@@ -162,7 +162,7 @@ fn parse_url_dir(args: &[String], command: &str) -> Result<(Url, PathBuf), Error
 /// A presigned single PUT must not use chunked transfer encoding: MinIO
 /// rejects a streaming signature the presigned URL did not name. Stream the
 /// spool file with its known length, keeping memory independent of its size.
-pub(crate) async fn upload(url: &Url, packed: &archive::Packed) -> Result<(), Error> {
+pub async fn upload(url: &Url, packed: &archive::Packed) -> Result<(), Error> {
     let file = tokio::fs::File::open(&packed.path)
         .await
         .map_err(|source| Error::Io {

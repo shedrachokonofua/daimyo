@@ -58,6 +58,58 @@ sidecarImage:
   repository: registry.gitlab.home.shdr.ch/so/daimyo/daimyo-sidecar
   tag: ""
 
+# -- Molecule runner pool (spec 2026-10-25-molecule-runtime-design.md,
+# D-M1/D-M8/D-M11): agents whose harness is `kind: molecule` run as wasm
+# instances on a StatefulSet of `daimyo-molecule` runners instead of in pods.
+# One switch renders the StatefulSet, the headless Service the engine
+# discovers runners through, the NetworkPolicy, the bearer-token Secret
+# (generated once, kept across upgrades) and both TOML sections. Nothing here
+# is customer-visible: customers set `harness.kind: molecule` and nothing
+# else. See docs/ops/molecule-runners.md.
+molecule:
+  # -- Run the molecule runner pool.
+  enabled: false
+  # -- Runner replicas.
+  replicas: 2
+  # -- Docker image of `daimyo-molecule`.
+  image:
+    # -- Image repository.
+    repository: registry.gitlab.home.shdr.ch/so/daimyo/daimyo-molecule
+    # -- Image tag. Defaults to the chart appVersion.
+    tag: ""
+    # -- Image pull policy.
+    pullPolicy: IfNotPresent
+  # -- Pinned agent component, `molecule-agent@sha256:<hex>` (D-M4). Rendered
+  # into the server's `[harness.images]` as the key `molecule`, so revisions
+  # record and fingerprint it like a harness image; it is a wasm component
+  # digest, not an OCI image, and the pre-pull DaemonSet skips it. Take the
+  # value from the image's
+  # /opt/molecule/components/agents/molecule-agent.sha256
+  # (docs/ops/molecule-runners.md). Empty with `enabled: true` leaves molecule
+  # agents `Ready=False` (`HarnessImageMissing`).
+  agentComponent: ""
+  # -- Runs one runner holds at once (`maxRuns`). Past it the runner answers
+  # 503 and the engine retries another runner until the task deadline.
+  maxRuns: 32
+  # -- Model context window handed to every run (`contextWindow`).
+  contextWindow: 131072
+  # -- Subagent spawn limits (`spawnMaxDepth` / `spawnMaxConcurrency`,
+  # molecule's defaults).
+  spawnMaxDepth: 2
+  spawnMaxConcurrency: 4
+  # -- Resource requests/limits for one runner pod.
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: 4
+      memory: 8Gi
+  runs:
+    # -- sizeLimit of each runner's emptyDir holding the run workspaces
+    # (/var/lib/daimyo-molecule/runs, spec §7): the one bound on run disk.
+    volumeSize: 20Gi
+
 # -- Number of `daimyo-server` replicas (spec §18.4: 2 in production).
 replicaCount: 2
 

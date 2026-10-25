@@ -119,7 +119,7 @@ flowchart TB
 | **Workflow engine** | Owns workflow runs, steps, approvals, durable timers, and event waits (§11). |
 | **Trigger consumer** | Consumes trigger streams, evaluates `Agent` and `Workflow` triggers, starts tasks idempotently (§12). |
 | **Outbox publisher** | Moves committed events from the `outbox` table to JetStream with deduplication. |
-| **Launcher** | Backend trait `start / stream / cancel / finish`; v1 implementation `KataPodBackend` (§8.3). |
+| **Launcher** | Backend trait `start / stream / cancel / finish`; v1 implementation `KataPodBackend` (§8.3). `RoutedBackend` sends `harness.kind: molecule` launches to the molecule runner pool instead (`MoleculeBackend`, SPEC-0003). |
 | **Broker** | Mints, delivers, and revokes per-task grants (§9). |
 | **Sandbox service** | Creates, executes in, transfers files to, and deletes sandbox pods (§10). |
 | **Identity** | Validates inbound tokens, issues task tokens, serves per-org OIDC discovery and JWKS (§7). |
@@ -241,7 +241,7 @@ metadata: { name: researcher, namespace: org-personal }
 spec:
   project: personal
   harness:
-    kind: claude-code          # claude-code | omp
+    kind: claude-code          # claude-code | omp | molecule (SPEC-0003)
     model: opus                # model alias resolved by the model grant (LiteLLM)
     systemPrompt: |            # or { configMap: name, key: prompt.md }
       You research topics and write cited reports.
@@ -267,7 +267,7 @@ spec:
 - **Pinned session protocols.** Claude 2.1.123 `--help` defines realtime stream-json input, partial output, and `--resume`; the matching [agent SDK 0.2.123](https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.2.123.tgz) defines newline-delimited user messages and `control_request` interrupt, with `jsonSchema` only at initialization. omp 18.8.7 [RPC mode source](https://unpkg.com/@oh-my-pi/pi-coding-agent@18.8.7/src/modes/rpc/rpc-mode.ts) defines `ready`, `get_state` (including `sessionFile`), `prompt`, and `abort`; [prompt-result handling](https://unpkg.com/@oh-my-pi/pi-coding-agent@18.8.7/src/modes/rpc/rpc-prompt-results.ts) distinguishes nonterminal retry/follow-up `agent_end`, which does not end a Daimyo turn. These protocols are covered by fake-CLI two-turn, interrupt, crash/resume, and delta tests; Claude additionally runs offline against the test Anthropic endpoint.
 - **Harness text and results.** All built-in harnesses retain every assistant text block as a durable final `text` event, preserving the `msg`/`block` of its live deltas. The transcript is the complete conversation output; the operation's `{text}` result is the last assistant answer, not concatenated progress narration (Claude Code's native result, omp's last assistant text).
 - **Model slots.** Optional `harness.models: {small?, subagent?, compaction?}` pins secondary model aliases. Each alias must occur in a model grant (`HarnessModelSlotNotGranted` otherwise), and unsupported slots refuse compilation (`HarnessModelSlotUnsupported`). Unset slots fall back to `harness.model`. Claude Code 2.1.123 maps `small` to `ANTHROPIC_SMALL_FAST_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL`, and `subagent` to `CLAUDE_CODE_SUBAGENT_MODEL`; it exposes no compaction model dial. omp 18.8.7 maps `small` and `subagent` to `modelRoles.smol` and `modelRoles.task` in `config.yml`, registers their aliases in `models.yml`, and sets the main entry's `compactionModel`. The broker sends the complete grant models list to LiteLLM when minting the key; neither proxy narrows it to the main model.
-- **Not a built-in harness.** Codex is not a built-in harness; an image agent or a `harness.image` may run it. The built-in kinds are `claude-code` and `omp`. An Agent whose `harness.kind` is `codex` is refused at admission: the CRD enum rejects it, and a value that still reaches the compiler is not a known kind.
+- **Not a built-in harness.** Codex is not a built-in harness; an image agent or a `harness.image` may run it. The built-in CLI kinds are `claude-code` and `omp`; `molecule` runs as wasm instances in the molecule runner pool instead of a pod (`docs/specs/2026-10-25-molecule-runtime-design.md`). An Agent whose `harness.kind` is `codex` is refused at admission: the CRD enum rejects it, and a value that still reaches the compiler is not a known kind.
 - **Image agents are unchanged**; `image` and `harness` are mutually exclusive (condition `HarnessAndImage`; neither is `ImageMissing`).
 
 ### 6.4 Outcomes (M7)

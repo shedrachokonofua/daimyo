@@ -2170,6 +2170,7 @@ impl Supervisor {
             None => grants,
         };
         LaunchSpec {
+            runtime: launch_runtime(&self.compiled),
             target: self.launch_target(),
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),
@@ -2185,6 +2186,16 @@ impl Supervisor {
             memory_fetch: memory.fetch,
             workspace_readonly_in_sidecar: journalled,
         }
+    }
+}
+
+/// Where a revision's launches run: the molecule runner pool for a molecule
+/// harness, a pod for everything else (SPEC-0003).
+pub(crate) fn launch_runtime(compiled: &CompiledRevision) -> daimyo_launcher::Runtime {
+    if compiled.harness.is_some_and(|kind| kind.is_molecule()) {
+        daimyo_launcher::Runtime::Molecule
+    } else {
+        daimyo_launcher::Runtime::Pod
     }
 }
 
