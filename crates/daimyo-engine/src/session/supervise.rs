@@ -3211,6 +3211,7 @@ impl Guard {
             None => grants,
         };
         Ok(daimyo_launcher::LaunchSpec {
+            runtime: crate::supervisor::launch_runtime(&self.compiled),
             target: self.launch_target()?,
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),

@@ -27,6 +27,7 @@ const GRANTS_TOKEN: &str = "sk-live-do-not-log";
 
 fn spec() -> LaunchSpec {
     LaunchSpec {
+        runtime: crate::Runtime::Pod,
         target: crate::LaunchTarget {
             workload: Workload::Task(TaskId::new(TASK).unwrap()),
             org: OrgName::new("seven30").unwrap(),

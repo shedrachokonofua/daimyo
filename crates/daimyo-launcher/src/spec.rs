@@ -50,11 +50,27 @@ pub struct LaunchTarget {
     pub agent: AgentName,
 }
 
+/// Where a launch runs: a pod, or a wasm run in the molecule runner pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Runtime {
+    /// A pod: the agent container plus `daimyo-sidecar` (§8.3).
+    #[default]
+    Pod,
+    /// A molecule run: a wasm component instance per task or turn in the
+    /// runner pool (SPEC-0003).
+    Molecule,
+}
+
 /// Everything a backend needs to start one task (§8.3).
 ///
 /// `grants` holds secrets, so this type's `Debug` output redacts it.
-#[derive(Clone, PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct LaunchSpec {
+    /// Where the launch runs. Image agents and pod harnesses are `pod`; a
+    /// `molecule` harness runs in the runner pool.
+    #[serde(default)]
+    pub runtime: Runtime,
     /// The workload whose pod is launched.
     pub target: LaunchTarget,
     /// The revision image, addressed by digest.
@@ -117,6 +133,7 @@ pub struct JournalRestore {
 impl std::fmt::Debug for LaunchSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LaunchSpec")
+            .field("runtime", &self.runtime)
             .field("target", &self.target)
             .field("image", &self.image)
             .field("resources", &self.resources)
