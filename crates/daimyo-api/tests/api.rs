@@ -2844,11 +2844,51 @@ async fn the_openapi_document_lists_attestation_revocation_and_the_task_fields()
     assert!(paths.contains_key("/v1/orgs/{org}/attestations/{id}:revoke"));
     assert!(paths.contains_key("/v1/orgs/{org}/attestations/{id}"));
     let task = &doc["components"]["schemas"]["TaskView"]["properties"];
-    for field in ["endpoint", "configVersion", "fingerprint"] {
+    for field in ["endpoint", "configVersion", "fingerprint", "trigger"] {
         assert!(
             task.get(field).is_some(),
             "TaskView documents {field}: {task}"
         );
+    }
+    let schemas = &doc["components"]["schemas"];
+    assert!(
+        schemas["TaskView"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("trigger"))
+    );
+    assert_eq!(
+        task["trigger"]["$ref"],
+        "#/components/schemas/TriggerInfoDoc"
+    );
+    let trigger = &schemas["TriggerInfoDoc"];
+    assert_eq!(trigger["type"], "object");
+    for field in ["kind", "by"] {
+        assert!(
+            trigger["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field))
+        );
+    }
+    assert_eq!(trigger["properties"]["by"]["type"], "string");
+    assert_eq!(
+        trigger["properties"]["kind"]["$ref"],
+        "#/components/schemas/TriggerKindDoc"
+    );
+    assert_eq!(schemas["TriggerKindDoc"]["type"], "string");
+    let kinds = schemas["TriggerKindDoc"]["enum"].as_array().unwrap();
+    let canonical = [
+        TriggerKind::Api,
+        TriggerKind::A2a,
+        TriggerKind::Mcp,
+        TriggerKind::Trigger,
+        TriggerKind::Workflow,
+        TriggerKind::Schedule,
+    ];
+    assert_eq!(kinds.len(), canonical.len());
+    for kind in canonical {
+        assert!(kinds.contains(&serde_json::to_value(kind).unwrap()));
     }
 }
 
@@ -5679,6 +5719,150 @@ async fn standalone_schedule_accepted_documents_preserve_matching_uid_runtime() 
     );
 }
 
+/// Schedule starts use real engine admission, not a pre-seeded task view.
+struct ScheduleLauncher(Arc<EngineDeps>);
+
+#[async_trait::async_trait]
+impl daimyo_workflow::TaskLauncher for ScheduleLauncher {
+    async fn start_task(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        req: daimyo_workflow::CreateTaskRequest,
+    ) -> Result<daimyo_workflow::TaskRef, daimyo_types::problem::Problem> {
+        let view = daimyo_engine::Admission::new(self.0.clone())
+            .create_task(
+                principal,
+                &daimyo_engine::CreateTask {
+                    org: req.org,
+                    project: req.project,
+                    agent: req.agent,
+                    operation: req.operation,
+                    input: req.input,
+                    endpoint: req.endpoint,
+                    idempotency_key: req.idempotency_key,
+                    trigger: req.trigger,
+                    deadline: None,
+                    request_id: None,
+                    files: Vec::new(),
+                    outcome: None,
+                },
+            )
+            .await?;
+        Ok(daimyo_workflow::TaskRef { id: view.id })
+    }
+
+    async fn task_state(
+        &self,
+        task: &TaskId,
+    ) -> Result<daimyo_workflow::TaskSnapshot, daimyo_types::problem::Problem> {
+        let unavailable = || daimyo_types::problem::Problem::new(ProblemKind::Unavailable);
+        let mut tx = self.0.store.engine_tx().await.map_err(|_| unavailable())?;
+        let row = daimyo_store::tasks::get(&mut tx, task)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(|| daimyo_types::problem::Problem::new(ProblemKind::NotFound))?;
+        Ok(daimyo_workflow::TaskSnapshot {
+            state: row.state,
+            value: row.result,
+            failure_message: row.failure_message,
+        })
+    }
+
+    async fn cancel_task(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        task: &TaskId,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        daimyo_engine::Admission::new(self.0.clone())
+            .cancel(principal, task, None)
+            .await?;
+        Ok(())
+    }
+}
+
+async fn assert_schedule_task_trigger(fixture: &Fixture, token: &str, task: &str, name: &str) {
+    let expected =
+        json!({"kind": "schedule", "by": format!("schedule:{ORG}/agent/{AGENT}/{name}")});
+    let read = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{task}"),
+            Some(token),
+            None,
+        ))
+        .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(json_body(read).await["trigger"], expected);
+    let list = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks?org={ORG}"),
+            Some(token),
+            None,
+        ))
+        .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list = json_body(list).await;
+    let item = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == task)
+        .expect("scheduled task is listed");
+    assert_eq!(item["trigger"], expected);
+}
+
+#[tokio::test]
+async fn standalone_schedule_automatic_fire_exposes_trigger_in_task_get_and_list() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let mut spec = standalone_schedule_spec();
+    spec["input"] = json!({"text": "automatic fire"});
+    let created = fixture
+        .call(request(
+            "PUT",
+            &standalone_schedule_path("hourly"),
+            Some(&token),
+            Some(spec),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    mirror_standalone_schedule(&fixture, &managed, "hourly").await;
+    let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T01:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE schedules SET next_fire_at = $2 WHERE org_id = $1 AND name = 'hourly'")
+        .bind(ORG)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let deps = daimyo_workflow::ScheduleDeps {
+        store: fixture.store.share(),
+        tasks: Arc::new(ScheduleLauncher(fixture.engine.clone())),
+        workflows: daimyo_workflow::WorkflowAdmission::new(
+            workflow_deps(&fixture.store),
+            Arc::new(BaselineAuthz),
+        ),
+        metrics: None,
+    };
+    assert_eq!(daimyo_workflow::fire_due(&deps, now).await.unwrap(), 1);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let task: String = sqlx::query_scalar(
+        "SELECT last_run_id FROM schedules WHERE org_id = $1 AND name = 'hourly'",
+    )
+    .bind(ORG)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_schedule_task_trigger(&fixture, &token, &task, "hourly").await;
+}
+
 #[tokio::test]
 async fn standalone_schedule_run_now_merges_static_input_and_rejects_unready_target() {
     let managed = Arc::new(ManagedFixture::default());
@@ -5709,6 +5893,8 @@ async fn standalone_schedule_run_now_merges_static_input_and_rejects_unready_tar
         ))
         .await;
     assert_eq!(run.status(), StatusCode::OK);
+    let run = json_body(run).await;
+    let task_id = run["runId"].as_str().expect("manual fire returns its task");
     let after = chrono::Utc::now();
     let org = OrgName::new(ORG).unwrap();
     let mut tx = fixture.store.org_tx(&org).await.unwrap();
@@ -5728,6 +5914,7 @@ async fn standalone_schedule_run_now_merges_static_input_and_rejects_unready_tar
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    assert_schedule_task_trigger(&fixture, &token, task_id, "hourly").await;
     let denied = fixture
         .call(request(
             "POST",

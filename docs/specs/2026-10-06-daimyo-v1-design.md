@@ -1194,6 +1194,8 @@ The kit runs in-cluster as a Job in the org's `<org>-tasks` namespace. Its pod c
 
 ### 14.1 REST (JSON, `/v1`)
 
+Task documents, including `GET /v1/tasks/{id}`, task list items, and tasks nested in session turns, include the required persisted `trigger: {kind, by}` recorded at admission. `kind` is `api`, `a2a`, `mcp`, `trigger`, `workflow`, or `schedule`; `by` is the originating principal subject. Automatic and manual agent schedule fires both use `{kind: "schedule", by: "schedule:<org>/agent/<agent>/<name>"}`. Existing task-read authorization still governs access. `daimyoctl` preserves this object in JSON output without changing human-readable list columns.
+
 | Method | Path |
 |---|---|
 | `POST` | `/v1/orgs/{org}/projects` (body `{name, description?}`; `202`) |

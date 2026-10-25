@@ -109,6 +109,8 @@ struct TaskDoc {
     operation: String,
     /// Revision the task pins.
     revision: String,
+    /// Who or what started the task, as recorded at admission.
+    trigger: daimyo_types::task::TriggerInfo,
     /// Current state.
     state: String,
     /// Why the task failed, once it has.
@@ -125,6 +127,32 @@ struct TaskDoc {
     /// The agent's blocked report, once `needs_review`.
     #[serde(default)]
     blocked: Option<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod task_doc_tests {
+    use super::*;
+
+    #[test]
+    fn task_json_preserves_required_trigger_in_get_and_list() {
+        let trigger = json!({"kind": "schedule", "by": "schedule:seven30/agent/echo/hourly"});
+        let mut wire = json!({
+            "id": "01JA0EXK2CHVARG90P8QW3S7D6", "org": "seven30",
+            "project": "marrow", "agent": "echo", "operation": "say",
+            "revision": "r-1", "state": "admitted",
+            "deadline": "2026-10-09T01:00:00Z", "trigger": trigger,
+        });
+        let task: TaskDoc = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&task).unwrap()["trigger"], trigger);
+        let page: Page<TaskDoc> =
+            serde_json::from_value(json!({"items": [wire.clone()], "nextCursor": null})).unwrap();
+        assert_eq!(
+            serde_json::to_value(Page::from_items(page.items)).unwrap()["items"][0]["trigger"],
+            trigger
+        );
+        wire.as_object_mut().unwrap().remove("trigger");
+        assert!(serde_json::from_value::<TaskDoc>(wire).is_err());
+    }
 }
 
 /// Runs the OIDC device flow and caches the access and refresh tokens.

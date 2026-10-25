@@ -5,9 +5,37 @@ use daimyo_types::contract::Blocked;
 use daimyo_types::crd::Condition;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::outcome::Grade;
-use daimyo_types::task::{FailureReason, TaskState};
+use daimyo_types::task::{FailureReason, TaskState, TriggerInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// OpenAPI description of the canonical task trigger.
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+pub struct TriggerInfoDoc {
+    /// The channel the task came in on.
+    pub kind: TriggerKindDoc,
+    /// Principal subject; schedules use `schedule:<org>/agent/<agent>/<name>`.
+    pub by: String,
+}
+
+/// The canonical trigger kind's wire values.
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKindDoc {
+    /// A REST or CLI call.
+    Api,
+    /// An A2A message.
+    #[serde(rename = "a2a")]
+    A2a,
+    /// An MCP tool call.
+    Mcp,
+    /// A trigger matched an event.
+    Trigger,
+    /// A workflow step.
+    Workflow,
+    /// An automatic or manual schedule fire.
+    Schedule,
+}
 
 /// A task as the API returns it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -31,6 +59,9 @@ pub struct TaskView {
     /// Revision the task pins.
     #[schema(value_type = String)]
     pub revision: RevisionId,
+    /// Who or what started the task, as recorded at admission.
+    #[schema(value_type = TriggerInfoDoc)]
+    pub trigger: TriggerInfo,
     /// Current state.
     #[schema(value_type = String)]
     pub state: TaskState,

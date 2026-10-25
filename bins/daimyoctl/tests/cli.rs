@@ -577,6 +577,7 @@ async fn chat_api() -> (String, std::sync::Arc<parking_lot::Mutex<ChatLog>>) {
                                 "id": "01JA0EXK2CHVARG90P8QW3S7D6", "org": "seven30",
                                 "project": "marrow", "agent": "echo", "operation": "say",
                                 "revision": "r-1", "state": "succeeded",
+                                "trigger": {"kind": "api", "by": "user:alice"},
                                 "failureReason": Value::Null, "result": {"echo": "hi"},
                                 "blocked": Value::Null,
                                 "createdAt": "2026-10-09T00:00:00Z",

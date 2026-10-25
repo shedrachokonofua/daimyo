@@ -136,6 +136,8 @@ use crate::state::ApiState;
     ),
     components(schemas(
         TaskView,
+        crate::dto::TriggerInfoDoc,
+        crate::dto::TriggerKindDoc,
         Page<TaskView>,
         ArtifactDoc,
         WorkflowRunDoc,
