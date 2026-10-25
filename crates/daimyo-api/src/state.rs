@@ -576,10 +576,10 @@ async fn cached_org_authorizer(
         let mut cache = cache
             .lock()
             .map_err(|_| unavailable("org authorizer cache lock poisoned"))?;
-        if let Some((cached_fingerprint, authorizer)) = cache.entries.get(org) {
-            if *cached_fingerprint == fingerprint {
-                return Ok(authorizer.clone());
-            }
+        if let Some((cached_fingerprint, authorizer)) = cache.entries.get(org)
+            && *cached_fingerprint == fingerprint
+        {
+            return Ok(authorizer.clone());
         }
         cache.compiling.retain(|_, gate| gate.strong_count() > 0);
         match cache.compiling.get(org).and_then(Weak::upgrade) {
@@ -598,10 +598,10 @@ async fn cached_org_authorizer(
         let cache = cache
             .lock()
             .map_err(|_| unavailable("org authorizer cache lock poisoned"))?;
-        if let Some((cached_fingerprint, authorizer)) = cache.entries.get(org) {
-            if *cached_fingerprint == fingerprint {
-                return Ok(authorizer.clone());
-            }
+        if let Some((cached_fingerprint, authorizer)) = cache.entries.get(org)
+            && *cached_fingerprint == fingerprint
+        {
+            return Ok(authorizer.clone());
         }
     }
     let policies: Vec<(String, String)> =
@@ -617,10 +617,10 @@ async fn cached_org_authorizer(
         *entry = (fingerprint, authorizer.clone());
         return Ok(authorizer);
     }
-    if cache.entries.len() == ORG_AUTHORIZER_CACHE_CAPACITY {
-        if let Some(oldest) = cache.insertion_order.pop_front() {
-            cache.entries.remove(&oldest);
-        }
+    if cache.entries.len() == ORG_AUTHORIZER_CACHE_CAPACITY
+        && let Some(oldest) = cache.insertion_order.pop_front()
+    {
+        cache.entries.remove(&oldest);
     }
     cache.insertion_order.push_back(org.clone());
     cache

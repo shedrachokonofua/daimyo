@@ -3653,10 +3653,22 @@ async fn store_authz_query_errors_never_fall_back_to_cached_permits() {
         .connect(owner_url.as_str())
         .await
         .unwrap();
-    sqlx::query("REVOKE SELECT ON policies FROM daimyo_api")
+    // Custom test URLs can leave the API pool connected as the schema owner,
+    // so revoking daimyo_api's privileges does not reliably break its reads.
+    // A missing required column fails even for owners and BYPASSRLS roles.
+    sqlx::query("ALTER TABLE public.policies DROP COLUMN text")
         .execute(&owner)
         .await
         .unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    let error = daimyo_store::policies::list_by_org(&mut tx, org.as_str())
+        .await
+        .expect_err("the real policy query must fail before checking the cache");
+    let daimyo_store::StoreError::Sql(sqlx::Error::Database(error)) = error else {
+        panic!("expected a PostgreSQL query error, got {error:?}");
+    };
+    assert_eq!(error.code().as_deref(), Some("42703"), "undefined column");
+    tx.rollback().await.unwrap();
     assert!(fixture.engine.authz.authorizer(&org).await.is_err());
     assert_eq!(
         cached_audit_status(&fixture).await,

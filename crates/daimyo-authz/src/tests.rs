@@ -129,15 +129,16 @@ fn baseline_loads_share_the_validated_schema_and_policies() {
 #[test]
 fn baseline_reuse_keeps_fresh_org_policies_strict_and_isolated() {
     let baseline = Authorizer::new(&[]).unwrap();
+    // Unlike invocation, configuration writes need an admin or an org permit.
     let req = request(
         user("personal", "writer", &[]),
-        Action::AgentInvoke,
-        operation_resource("personal", "say"),
+        Action::AgentUpdate,
+        agent_resource("personal"),
     );
     assert!(!baseline.evaluate(&req).allowed);
     let policies = vec![(
-        "invoke".to_owned(),
-        r#"permit(principal is User, action == Action::"agent::invoke", resource is Operation);"#
+        "update".to_owned(),
+        r#"permit(principal is User, action == Action::"agent::update", resource is Agent);"#
             .to_owned(),
     )];
     let permitted = Authorizer::for_org(&policies).unwrap();
