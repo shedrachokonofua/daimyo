@@ -389,6 +389,7 @@ impl Fixture {
                 Url::parse(BASE_URL).unwrap(),
                 sandbox.clone(),
                 workflow,
+                None,
             )
         };
         let state = api_state(daimyo_api::WorkflowSetup {

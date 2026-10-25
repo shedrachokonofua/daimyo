@@ -110,7 +110,9 @@ impl ApiState {
     ///
     /// The task-token verifier reads each org's keys from `signer` and keeps
     /// them per org; the orgs the store knows are loaded up front, and an org
-    /// created later is loaded on its first task token.
+    /// created later is loaded on its first task token. `molecule` is the
+    /// runner-pool client for molecule-runtime sessions' workspace routes
+    /// (SPEC-0003 §4.3); `None` when this server has no pool.
     pub async fn new(
         engine: Arc<EngineDeps>,
         signer: Arc<dyn Signer>,
@@ -118,6 +120,7 @@ impl ApiState {
         public_base_url: Url,
         sandbox: Arc<daimyo_sandbox::SandboxService>,
         workflow: WorkflowSetup,
+        molecule: Option<daimyo_launcher::MoleculeRunners>,
     ) -> Result<Self, Problem> {
         let verifier = task_token_verifier(&engine.store, &signer, public_base_url.clone()).await?;
         let authenticator = Authenticator::new(
@@ -167,6 +170,7 @@ impl ApiState {
             sessions: daimyo_engine::session::Sessions::new(engine.clone()).with_live_workspace(
                 std::sync::Arc::new(crate::routes::session_files::SessionPodReader::new(
                     sandbox.clone(),
+                    molecule,
                 )),
             ),
             nats_health: Arc::new(crate::NatsHealth::new()),
