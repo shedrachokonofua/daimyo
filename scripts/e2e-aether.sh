@@ -14,7 +14,7 @@
 #   --id     reuse a fixed 8-hex id instead of generating one (re-runs).
 #   --tag    image tag (commit SHA, short or full, or `main`) to resolve every digest from.
 #   --m3     also run the M3 probes (sandboxes + `calls` delegation) below.
-#   --m8     also run the M8 schedules probe (1-minute cron across a kill).
+#   --m8     also run nested and standalone schedule lifecycle/safety probes.
 #   --harness <kind>=<tag>  pin a harness image (claude-code, omp) to the
 #            digest of daimyo-harness-<kind> at exactly <tag> (repeatable; no
 #            fallback to main). Sets config.harness.images.<kind>.
@@ -30,7 +30,7 @@
 #            image, then continues with the usual probes. Migrate is on in both steps.
 #
 # Prerequisites on the Mac: kubectl with context `admin@aether-k8s`, helm,
-# python3 (+PyYAML for ConfigMap mirroring), openssl (the signer key), and
+# python3 (+PyYAML for ConfigMap mirroring), jq, openssl (the signer key), and
 # `glab` authenticated to `gitlab.home.shdr.ch` (digests + deploy token).
 # Images are never built here: they come from CI (`main` or the given tag).
 #
@@ -285,6 +285,7 @@ teardown() {
     exit "$code"
   fi
   set +e
+  [ -z "${SCHEDULE_WATCHER:-}" ] || kill "$SCHEDULE_WATCHER" 2>/dev/null
   # The Org goes first: its controller runs in $SYS_NS and clears the Org's finalizer.
   org_teardown
   log "teardown: deleting namespaces $SYS_NS $CFG_NS $TASKS_NS"
@@ -326,7 +327,12 @@ trap teardown EXIT
 
 # --- 0. digests -------------------------------------------------------------
 log "resolving image digests for tag $TAG"
-SERVER_DIGEST="$(digest daimyo-server "$TAG")"
+# A standalone gate must never silently exercise main instead of its branch.
+if [ "$M8" -eq 1 ]; then
+  SERVER_DIGEST="$(digest daimyo-server "$TAG" strict)"
+else
+  SERVER_DIGEST="$(digest daimyo-server "$TAG")"
+fi
 SIDECAR_DIGEST="$(digest daimyo-sidecar "$TAG")"
 CTL_DIGEST="$(digest daimyoctl "$TAG")"
 ECHO_DIGEST="$(digest echo-agent "$TAG")"
@@ -413,7 +419,7 @@ done
 # --- 3. CRDs -----------------------------------------------------------------
 # Shared with production: never replace an existing CRD (its schema belongs
 # to the deployed release) and remember the ones created here for teardown.
-for kind in orgs projects agents configbundles sandboxclasses policies; do
+for kind in orgs projects agents configbundles sandboxclasses policies schedules; do
   crd="${kind}.daimyo.shdr.ch"
   if "${KUBECTL[@]}" get crd "$crd" >/dev/null 2>&1; then
     log "CRD $crd exists (shared); leaving it as is"
@@ -1272,6 +1278,13 @@ fi
 
 # --- 13. M8: schedules (§12.6) ------------------------------------------------------
 if [ "$M8" -eq 1 ]; then
+  # The test issuer has no group claims. Grant only this disposable org's
+  # operator the named Schedule actions; do not weaken the production baseline.
+  command -v jq >/dev/null || fail '--m8 requires jq'
+  jq -n --arg ns "$CFG_NS" --arg instance "$FULLNAME" \
+    '{apiVersion:"daimyo.shdr.ch/v1alpha1",kind:"Policy",metadata:{name:"e2e-schedule-operator",namespace:$ns,labels:{"daimyo.shdr.ch/instance":$instance}},spec:{text:"permit (principal is User, action in [Action::\"schedule::create\", Action::\"schedule::update\", Action::\"schedule::delete\", Action::\"schedule::read\", Action::\"schedule::pause\", Action::\"schedule::resume\", Action::\"schedule::run\"], resource is Schedule) when { principal.sub == \"user:e2e\" };"}}' \
+    | "${KUBECTL[@]}" create -f - >/dev/null
+  wait_ready policy e2e-schedule-operator
   log "=== M8 SCHEDULES: a 1-minute cron on ticker fires across a server kill ==="
   sed -e "s/E2E_ORG/${ORG}/g" \
     -e "s|E2E_AGENT_IMAGE|${ECHO_IMAGE}|g" -e "s/E2E_INSTANCE/${FULLNAME}/g" \
@@ -1332,7 +1345,7 @@ if [ "$M8" -eq 1 ]; then
   log "=== M8 SCHEDULES: pause, run-now and resume through the API ==="
   api_post "/v1/orgs/${ORG}/schedules/every-minute:pause" '{"owner":"ticker","kind":"agent"}' \
     > "$WORK/sched-pause.json" || fail "pause failed"
-  ROW_PAUSED=$(psql_q "SELECT paused || '|' || next_fire_at FROM schedules WHERE ${SCHED_WHERE}")
+  ROW_PAUSED=$(psql_q "SELECT CASE WHEN paused THEN 't' ELSE 'f' END || '|' || next_fire_at FROM schedules WHERE ${SCHED_WHERE}")
   [ "${ROW_PAUSED%%|*}" = "t" ] || fail "pause did not set paused: $ROW_PAUSED"
   FROZEN_NEXT="${ROW_PAUSED#*|}"
   RUN_NOW=$(api_post "/v1/orgs/${ORG}/schedules/every-minute:run-now" '{"owner":"ticker","kind":"agent"}') \
@@ -1354,7 +1367,7 @@ if [ "$M8" -eq 1 ]; then
   log "run-now started $MANUAL_ID as $SCHED_PRIN (key $MANUAL_KEY); next_fire_at unmoved"
   api_post "/v1/orgs/${ORG}/schedules/every-minute:resume" '{"owner":"ticker","kind":"agent"}' \
     > "$WORK/sched-resume.json" || fail "resume failed"
-  ROW_RESUMED=$(psql_q "SELECT paused || '|' || next_fire_at FROM schedules WHERE ${SCHED_WHERE}")
+  ROW_RESUMED=$(psql_q "SELECT CASE WHEN paused THEN 't' ELSE 'f' END || '|' || next_fire_at FROM schedules WHERE ${SCHED_WHERE}")
   [ "${ROW_RESUMED%%|*}" = "f" ] || fail "resume did not clear paused: $ROW_RESUMED"
   python3 - "${ROW_RESUMED#*|}" <<'EOF'
 import sys
@@ -1375,6 +1388,325 @@ EOF
   [ "$(psql_q "SELECT count(*) FROM schedules WHERE ${SCHED_WHERE}")" = "0" ] \
     || fail "deleting the ticker agent left its schedule row"
   log "ticker agent deleted; its schedule row is gone"
+
+  log "=== M8 STANDALONE: managed lifecycle, signed workload identity and safety ==="
+  command -v jq >/dev/null || fail "--m8 requires jq"
+  # Keep HTTP errors as data so negative cases assert exact public status codes.
+  schedule_request() { # <method> <path> <body> <expected-status> <output> [token]
+    local status
+    status=$("${KUBECTL[@]}" -n "$SYS_NS" exec "$ISSUER_POD" -- python3 -c '
+import sys, urllib.request, urllib.error
+base, method, path, body, token = sys.argv[1:]
+req = urllib.request.Request(base + path, method=method,
+    data=body.encode() if body else None,
+    headers={"authorization": "Bearer " + token, "content-type": "application/json"})
+try:
+    response = urllib.request.urlopen(req, timeout=15)
+except urllib.error.HTTPError as error:
+    response = error
+print(response.status)
+print(response.read().decode())
+' "http://${API_SVC}:80" "$1" "$2" "$3" "${6:-$CLI_TOKEN}")
+    printf '%s\n' "${status#*$'\n'}" > "$5"
+    [ "${status%%$'\n'*}" = "$4" ] || { cat "$5" >&2; fail "$1 $2: expected $4, got ${status%%$'\n'*}"; }
+  }
+  schedule_poll() { # <description> <command> [args...]
+    local description="$1"; shift
+    local attempt
+    for attempt in $(seq 1 90); do
+      if "$@"; then return 0; fi
+      sleep 2
+    done
+    fail "timed out: $description"
+  }
+  NAME=standalone-probe
+  SCHEDULE_URL="/v1/orgs/${ORG}/projects/marrow/schedules/${NAME}"
+  SCHEDULE_ACTIONS="/v1/orgs/${ORG}/schedules/${NAME}"
+  SCHEDULE_TARGET='{"kind":"agent","owner":"echo"}'
+  RESOURCE_WHERE="org_id = '${ORG}' AND kind = 'agent' AND owner = 'echo' AND name = '${NAME}' AND source = 'resource'"
+  RESOURCE_PRINCIPAL="schedule:${ORG}/agent/echo/${NAME}"
+  resource_count() { [ "$(psql_q "SELECT count(*) FROM schedules WHERE ${RESOURCE_WHERE}")" = "$1" ]; }
+  resource_listed() {
+    local cursor='' page
+    for page in $(seq 1 100); do
+      api_get "/v1/orgs/${ORG}/schedules?limit=100&cursor=${cursor}" > "$WORK/standalone-list.json" || return 1
+      if jq -e --arg name "$NAME" '.items[] | select(.name == $name and .source == "resource" and .project == "marrow" and .target.agent == "echo")' \
+        "$WORK/standalone-list.json" > "$WORK/standalone-row.json"; then return 0; fi
+      cursor=$(jq -r '.nextCursor // empty' "$WORK/standalone-list.json")
+      [ -n "$cursor" ] || return 1
+    done
+    return 1
+  }
+  resource_absent() { resource_count 0 && ! resource_listed; }
+  resource_condition() { # <status> [reason]
+    "${KUBECTL[@]}" -n "$CFG_NS" get schedule "$NAME" -o json > "$WORK/standalone-cr.json" || return 1
+    jq -e --arg status "$1" --arg reason "${2:-}" '
+      any(.status.conditions[]; .type == "Ready" and .status == $status and ($reason == "" or .reason == $reason))
+    ' "$WORK/standalone-cr.json" >/dev/null
+  }
+  resource_tasks() { psql_q "SELECT count(*) FROM tasks WHERE org_id = '${ORG}' AND principal = '${RESOURCE_PRINCIPAL}'"; }
+  resource_fires() {
+    psql_q "SELECT coalesce(json_agg(row_to_json(f)), '[]'::json) FROM
+      (SELECT k.key, t.id, t.state, t.input, t.trigger, t.principal, t.created_at
+       FROM tasks t JOIN idempotency_keys k ON k.resource_id = t.id AND k.org_id = t.org_id AND k.scope = 'tasks'
+       WHERE t.org_id = '${ORG}' AND t.principal = '${RESOURCE_PRINCIPAL}' ORDER BY k.key) f" > "$WORK/standalone-fires.json"
+  }
+  resource_new_auto() { # <previous-id>
+    resource_listed || return 1
+    AUTO_ID=$(jq -r '.lastRunId // empty' "$WORK/standalone-row.json")
+    [ -n "$AUTO_ID" ] && [ "$AUTO_ID" != "$1" ] || return 1
+    [ "$(psql_q "SELECT count(*) FROM idempotency_keys WHERE resource_id = '${AUTO_ID}' AND key NOT LIKE '%/manual/%'")" = "1" ]
+  }
+  task_succeeded() {
+    api_get "/v1/tasks/$1" > "$WORK/standalone-task-$1.json" || return 1
+    case "$(jq -r .state "$WORK/standalone-task-$1.json")" in
+      succeeded) return 0 ;;
+      failed|rejected|cancelled) cat "$WORK/standalone-task-$1.json" >&2; fail "standalone task $1 failed" ;;
+    esac
+    return 1
+  }
+  check_resource_task() { # <id> <manual|automatic>
+    schedule_poll "task $1 succeeds" task_succeeded "$1"
+    resource_fires
+    python3 - "$WORK/standalone-task-$1.json" "$WORK/standalone-fires.json" "$1" "$2" "$RESOURCE_PRINCIPAL" <<'EOF'
+import json, sys
+from datetime import datetime, timezone
+task = json.load(open(sys.argv[1]))
+rows = [r for r in json.load(open(sys.argv[2])) if r["id"] == sys.argv[3]]
+assert len(rows) == 1, rows
+row = rows[0]
+assert row["principal"] == sys.argv[5], row
+assert row["trigger"] == {"kind": "schedule", "by": "service:" + sys.argv[5]}, row
+data = row["input"]
+assert data["text"] == "standalone-patched" and data["nested"] == {"keep": True, "added": 2}, data
+at = datetime.fromisoformat(data["scheduledAt"].replace("Z", "+00:00"))
+assert at.tzinfo is not None
+if sys.argv[4] == "automatic":
+    slot = datetime.strptime(row["key"].rsplit("/", 1)[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    assert at == slot, (at, slot)
+else:
+    assert "/manual/" in row["key"], row
+    created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+    assert abs((created - at).total_seconds()) < 30, (at, created)
+assert task["result"]["echo"] == data, task
+print("standalone task", row["id"], sys.argv[4], "input/output", json.dumps(data), "trigger", row["trigger"])
+EOF
+  }
+  # Slow echo keeps grants alive long enough to capture the actual signed token,
+  # not an API definition or an unsigned database attribution lookalike.
+  mkdir "$WORK/schedule-grants"
+  (
+    for sample in $(seq 1 2400); do
+      "${KUBECTL[@]}" -n "$TASKS_NS" get secrets -o json > "$WORK/schedule-grants/$sample.json" 2>/dev/null || true
+      sleep 1
+    done
+  ) &
+  SCHEDULE_WATCHER=$!
+  schedule_request PUT "$SCHEDULE_URL" \
+    '{"target":{"agent":"echo","operation":"say"},"cron":"0 0 1 1 *","input":{"text":"standalone-probe","scheduledAt":"spoof","sleepMs":10000,"nested":{"keep":true}},"overlap":"skip"}' \
+    202 "$WORK/standalone-created.json"
+  jq -e '.source == "resource" and .kind == "agent" and .owner == "echo" and .project == "marrow" and .target.operation == "say"' "$WORK/standalone-created.json" >/dev/null
+  schedule_poll 'standalone list convergence' resource_listed
+  schedule_request PATCH "$SCHEDULE_URL" '{"cron":"* * * * *","input":{"text":"standalone-patched","nested":{"added":2}}}' 202 "$WORK/standalone-patched.json"
+  schedule_poll 'standalone ready' resource_condition True
+  resource_patch_mirrored() { [ "$(psql_q "SELECT count(*) FROM schedules WHERE ${RESOURCE_WHERE} AND target_ready AND cron = '* * * * *' AND input_json ->> 'text' = 'standalone-patched'")" = '1' ]; }
+  schedule_poll 'PATCH input and cadence mirrored before restart' resource_patch_mirrored
+  # Restart after mirroring and before the next due slot; compare all task IDs
+  # and nominal-slot keys after the lifecycle, not merely request counts.
+  "${KUBECTL[@]}" -n "$SYS_NS" delete pod -l "app.kubernetes.io/instance=${RELEASE},app.kubernetes.io/component=server" >/dev/null
+  "${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
+  schedule_poll 'first automatic resource fire after restart' resource_new_auto ''
+  FIRST_AUTO_ID="$AUTO_ID"
+  check_resource_task "$FIRST_AUTO_ID" automatic
+  schedule_request POST "${SCHEDULE_ACTIONS}:pause" "$SCHEDULE_TARGET" 200 "$WORK/standalone-paused.json"
+  jq -e '.paused == true' "$WORK/standalone-paused.json" >/dev/null
+  # Reapplying the target must preserve resource UID, pause and cadence state.
+  PRESERVED=$(psql_q "SELECT resource_uid || '|' || paused || '|' || next_fire_at || '|' || coalesce(last_slot, '') || '|' || coalesce(last_run_id, '') FROM schedules WHERE ${RESOURCE_WHERE}")
+  "${KUBECTL[@]}" apply -f "$WORK/org-agent.yaml" >/dev/null
+  "${KUBECTL[@]}" -n "$CFG_NS" patch agent echo --type merge -p '{"spec":{"schedules":[{"name":"reapply-proof","cron":"0 0 1 1 *","operation":"say"}]}}' >/dev/null
+  reapply_mirrored() { [ "$(psql_q "SELECT count(*) FROM schedules WHERE org_id = '${ORG}' AND owner = 'echo' AND name = 'reapply-proof' AND source = 'spec'")" = '1' ]; }
+  schedule_poll 'target reapply executes replace_owner' reapply_mirrored
+  wait_ready agent echo
+  [ "$(psql_q "SELECT resource_uid || '|' || paused || '|' || next_fire_at || '|' || coalesce(last_slot, '') || '|' || coalesce(last_run_id, '') FROM schedules WHERE ${RESOURCE_WHERE}")" = "$PRESERVED" ] || fail 'Agent reapply changed standalone runtime state'
+  PAUSED_COUNT=$(resource_tasks)
+  sleep 75
+  [ "$(resource_tasks)" = "$PAUSED_COUNT" ] || fail 'paused resource fired across a future cron slot'
+  schedule_request POST "${SCHEDULE_ACTIONS}:run-now" "$SCHEDULE_TARGET" 200 "$WORK/standalone-manual.json"
+  RESOURCE_MANUAL_ID=$(jq -er .runId "$WORK/standalone-manual.json")
+  check_resource_task "$RESOURCE_MANUAL_ID" manual
+  [ "$(psql_q "SELECT next_fire_at FROM schedules WHERE ${RESOURCE_WHERE}")" = "$(printf '%s' "$PRESERVED" | cut -d'|' -f3)" ] || fail 'manual resource run moved cadence'
+  schedule_request POST "${SCHEDULE_ACTIONS}:resume" "$SCHEDULE_TARGET" 200 "$WORK/standalone-resumed.json"
+  python3 - "$WORK/standalone-resumed.json" <<'EOF'
+import json, sys
+from datetime import datetime, timezone
+doc = json.load(open(sys.argv[1]))
+assert doc["paused"] is False
+assert datetime.fromisoformat(doc["nextFireAt"].replace("Z", "+00:00")) > datetime.now(timezone.utc)
+EOF
+  schedule_poll 'resumed resource fires a future slot' resource_new_auto "$FIRST_AUTO_ID"
+  RESUMED_AUTO_ID="$AUTO_ID"
+  [ "$RESUMED_AUTO_ID" != "$FIRST_AUTO_ID" ] || fail 'resume reused the old automatic task'
+  check_resource_task "$RESUMED_AUTO_ID" automatic
+
+  # Nested collision: API rejects synchronously; GitOps preserves the nested
+  # definition and marks the losing standalone CR unready.
+  "${KUBECTL[@]}" -n "$CFG_NS" patch agent echo --type merge -p '{"spec":{"schedules":[{"name":"nested-collision","cron":"0 0 1 1 *","operation":"say"}]}}' >/dev/null
+  wait_ready agent echo
+  schedule_request PUT "/v1/orgs/${ORG}/projects/marrow/schedules/nested-collision" '{"target":{"agent":"echo","operation":"say"},"cron":"* * * * *"}' 409 "$WORK/standalone-collision.json"
+  gitops_schedule() { # <name> <operation>
+    jq -n --arg name "$1" --arg namespace "$CFG_NS" --arg instance "$FULLNAME" --arg operation "$2" \
+      '{apiVersion:"daimyo.shdr.ch/v1alpha1",kind:"Schedule",metadata:{name:$name,namespace:$namespace,labels:{"daimyo.shdr.ch/instance":$instance}},spec:{project:"marrow",target:{agent:"echo",operation:$operation},cron:"0 0 1 1 *"}}' \
+      | "${KUBECTL[@]}" create -f - >/dev/null
+  }
+  gitops_schedule nested-collision say
+  SAVED_NAME="$NAME"; NAME=nested-collision
+  schedule_poll 'GitOps collision reports Ready=False' resource_condition False ScheduleConflict
+  NAME="$SAVED_NAME"
+  [ "$(psql_q "SELECT count(*) FROM schedules WHERE org_id = '${ORG}' AND owner = 'echo' AND name = 'nested-collision' AND source = 'spec'")" = "1" ] || fail 'GitOps collision overwrote nested schedule'
+  "${KUBECTL[@]}" -n "$CFG_NS" delete schedule nested-collision >/dev/null
+  "${KUBECTL[@]}" -n "$CFG_NS" patch agent echo --type merge -p '{"spec":{"schedules":[]}}' >/dev/null
+  wait_ready agent echo
+
+  # This principal explicitly has schedule-create permission and an explicit
+  # invoke forbid, overriding the baseline user invoke permit.
+  for effect in permit forbid; do
+    if [ "$effect" = permit ]; then
+      statement='permit (principal is User, action == Action::"schedule::create", resource is Schedule) when { principal.sub == "user:schedule-author" };'
+    else
+      statement='forbid (principal is User, action == Action::"agent::invoke", resource is Operation) when { principal.sub == "user:schedule-author" };'
+    fi
+    jq -n --arg name "schedule-author-$effect" --arg ns "$CFG_NS" --arg instance "$FULLNAME" --arg text "$statement" \
+      '{apiVersion:"daimyo.shdr.ch/v1alpha1",kind:"Policy",metadata:{name:$name,namespace:$ns,labels:{"daimyo.shdr.ch/instance":$instance}},spec:{text:$text}}' \
+      | "${KUBECTL[@]}" create -f - >/dev/null
+    wait_ready policy "schedule-author-$effect"
+  done
+  AUTHOR_TOKEN=$("${KUBECTL[@]}" -n "$SYS_NS" exec "$ISSUER_POD" -- python3 -c '
+import json, urllib.request
+req = urllib.request.Request("http://127.0.0.1:8080/token", data=b"{\"sub\":\"schedule-author\"}", headers={"content-type":"application/json"})
+print(json.load(urllib.request.urlopen(req, timeout=10))["token"])
+')
+  schedule_request PUT "/v1/orgs/${ORG}/projects/marrow/schedules/unauthorized-target" '{"target":{"agent":"echo","operation":"say"},"cron":"* * * * *"}' 403 "$WORK/standalone-denied.json" "$AUTHOR_TOKEN"
+  [ -z "$("${KUBECTL[@]}" -n "$CFG_NS" get schedule unauthorized-target --ignore-not-found -o name)" ] || fail 'denied author created a CR'
+  [ "$(psql_q "SELECT count(*) FROM tasks WHERE org_id = '${ORG}' AND principal = 'user:schedule-author'")" = "0" ] || fail 'authoring denial created a task'
+
+  # Removing only the operation retains the schedule and does not pause it.
+  "${KUBECTL[@]}" -n "$CFG_NS" patch agent echo --type json -p '[{"op":"replace","path":"/spec/operations/0/name","value":"other"}]' >/dev/null
+  schedule_poll 'missing operation disables retained resource' resource_condition False TargetNotFound
+  resource_count 1 || fail 'missing operation deleted resource row'
+  [ "$(psql_q "SELECT count(*) FROM schedules WHERE ${RESOURCE_WHERE} AND NOT paused AND NOT target_ready")" = '1' ] || fail 'missing operation changed operator pause state'
+  resource_listed || fail 'unavailable resource disappeared from list'
+  UNAVAILABLE_LAST_ID=$(jq -r '.lastRunId // empty' "$WORK/standalone-row.json")
+  MISSING_COUNT=$(resource_tasks)
+  sleep 75
+  [ "$(resource_tasks)" = "$MISSING_COUNT" ] || fail 'missing operation resource fired'
+  schedule_request POST "${SCHEDULE_ACTIONS}:run-now" "$SCHEDULE_TARGET" 409 "$WORK/standalone-unavailable.json"
+  "${KUBECTL[@]}" apply -f "$WORK/org-agent.yaml" >/dev/null
+  wait_ready agent echo
+  schedule_poll 'target recovery without Schedule edit' resource_condition True
+  schedule_poll 'resource fires after operation recovery' resource_new_auto "$UNAVAILABLE_LAST_ID"
+  RECOVERED_ID="$AUTO_ID"
+  check_resource_task "$RECOVERED_ID" automatic
+
+  gitops_schedule readonly-schedule say
+  wait_ready schedule readonly-schedule
+  for method in PUT PATCH DELETE; do
+    schedule_request "$method" "/v1/orgs/${ORG}/projects/marrow/schedules/readonly-schedule" \
+      '{"target":{"agent":"echo","operation":"say"},"cron":"* * * * *"}' 409 "$WORK/standalone-readonly-$method.json"
+  done
+  "${KUBECTL[@]}" -n "$CFG_NS" delete schedule readonly-schedule >/dev/null
+
+  # Normal API delete must converge in both the list and durable mirror.
+  schedule_request DELETE "$SCHEDULE_URL" '' 204 "$WORK/standalone-deleted.json"
+  schedule_poll 'API deletion removes row and list item' resource_absent
+  DELETED_COUNT=$(resource_tasks)
+  sleep 75
+  [ "$(resource_tasks)" = "$DELETED_COUNT" ] || fail 'deleted resource fired'
+  [ -z "$("${KUBECTL[@]}" -n "$CFG_NS" get schedule "$NAME" --ignore-not-found -o name)" ] || fail 'API deletion left CR'
+
+  # A completed initial relist must remove a deletion missed while stopped.
+  schedule_request PUT "$SCHEDULE_URL" '{"target":{"agent":"echo","operation":"say"},"cron":"0 0 1 1 *"}' 202 "$WORK/standalone-relist-created.json"
+  schedule_poll 'relist fixture mirrored' resource_count 1
+  SERVER_REPLICAS=$("${KUBECTL[@]}" -n "$SYS_NS" get "deploy/${FULLNAME}-server" -o jsonpath='{.spec.replicas}')
+  "${KUBECTL[@]}" -n "$SYS_NS" scale "deploy/${FULLNAME}-server" --replicas=0 >/dev/null
+  "${KUBECTL[@]}" -n "$SYS_NS" wait --for=delete pod -l "app.kubernetes.io/instance=${RELEASE},app.kubernetes.io/component=server" --timeout=180s >/dev/null
+  "${KUBECTL[@]}" -n "$CFG_NS" delete schedule "$NAME" >/dev/null
+  resource_count 1 || fail 'relist fixture row disappeared before restart'
+  "${KUBECTL[@]}" -n "$SYS_NS" scale "deploy/${FULLNAME}-server" --replicas="$SERVER_REPLICAS" >/dev/null
+  "${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
+  schedule_poll 'completed relist cleans missed deletion' resource_absent
+
+  resource_fires
+  # Include every task, even additional legitimate slots during slow cluster
+  # operations, and detect unkeyed duplicate dispatches as well as duplicate IDs.
+  [ "$(jq length "$WORK/standalone-fires.json")" = "$(resource_tasks)" ] || fail 'resource task is missing its unique idempotency key'
+  jq -r '.[] | [.id, (if (.key | contains("/manual/")) then "manual" else "automatic" end)] | @tsv' "$WORK/standalone-fires.json" > "$WORK/standalone-task-ids.tsv"
+  while IFS=$'\t' read -r task_id fire_kind; do
+    check_resource_task "$task_id" "$fire_kind"
+  done < "$WORK/standalone-task-ids.tsv"
+  python3 - "$WORK/standalone-fires.json" <<'EOF'
+import json, sys
+rows = json.load(open(sys.argv[1]))
+assert len(rows) >= 4, rows
+assert len({r["id"] for r in rows}) == len(rows), "duplicate task IDs"
+assert len({r["key"] for r in rows}) == len(rows), "duplicate slot keys"
+assert all(r["state"] == "succeeded" for r in rows), rows
+print("standalone unique task IDs and slot keys:", [(r["key"], r["id"]) for r in rows])
+EOF
+  kill "$SCHEDULE_WATCHER" 2>/dev/null || true
+  wait "$SCHEDULE_WATCHER" 2>/dev/null || true
+  SCHEDULE_WATCHER=''
+  # Verify signatures with the installation's public key in the issuer pod,
+  # which already provides cryptography; private signing material stays local.
+  openssl pkey -in "$WORK/signer.pem" -pubout -out "$WORK/schedule-public.pem" 2>/dev/null
+  python3 - "$WORK/schedule-grants" "$WORK/schedule-public.pem" "$WORK/standalone-fires.json" <<'EOF' > "$WORK/schedule-token-evidence.json"
+import base64, glob, json, sys
+tokens = set()
+def walk(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "token" and isinstance(item, str) and item.count(".") == 2:
+                tokens.add(item)
+            walk(item)
+    elif isinstance(value, list):
+        for item in value:
+            walk(item)
+for path in glob.glob(sys.argv[1] + "/*.json"):
+    try:
+        for secret in json.load(open(path))["items"]:
+            data = secret.get("data", {}).get("grants.json")
+            if data:
+                walk(json.loads(base64.b64decode(data)))
+    except (ValueError, KeyError):
+        continue
+print(json.dumps({"tokens": sorted(tokens), "public": open(sys.argv[2]).read(), "tasks": json.load(open(sys.argv[3]))}))
+EOF
+  "${KUBECTL[@]}" -n "$SYS_NS" exec -i "$ISSUER_POD" -- python3 -c '
+import base64, json, sys
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+data = json.load(sys.stdin)
+key = serialization.load_pem_public_key(data["public"].encode())
+seen = set()
+decode = lambda text: base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+for token in data["tokens"]:
+    header, payload, signature = token.split(".")
+    claims = json.loads(decode(payload))
+    if not any(claims.get("sub", "").endswith("/" + t["id"]) for t in data["tasks"]):
+        continue
+    assert json.loads(decode(header))["alg"] == "ES256"
+    raw = decode(signature)
+    assert len(raw) == 64
+    der = encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+    key.verify(der, (header + "." + payload).encode(), ec.ECDSA(hashes.SHA256()))
+    for task in data["tasks"]:
+        if claims["sub"].endswith("/" + task["id"]):
+            assert claims["trigger"] == task["trigger"], (claims, task)
+            seen.add(task["id"])
+assert seen == {t["id"] for t in data["tasks"]}, "missing signed task-token evidence: " + str({t["id"] for t in data["tasks"]} - seen)
+print("verified ES256 signed schedule triggers for task IDs", sorted(seen))
+' < "$WORK/schedule-token-evidence.json"
+  log "standalone lifecycle, collisions, target authorization/recovery, restart/relist and GitOps read-only passed"
 fi
 
 log ""
