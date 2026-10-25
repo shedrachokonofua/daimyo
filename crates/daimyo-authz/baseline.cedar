@@ -16,6 +16,35 @@ unless {
   resource has org && principal has org && resource.org == principal.org
 };
 
+// The external-model trust boundary cannot be widened by an org permit.
+@id("baseline-external-own-task")
+forbid (principal is Task, action, resource)
+when { principal has external && principal.external }
+unless {
+  context.external_own_task != "" && (
+    (resource is Task && resource.name == context.external_own_task
+      && action in [Action::"task::read", Action::"task::cancel"])
+    || (resource is Artifact && resource.task == context.external_own_task
+      && action in [Action::"artifact::read", Action::"artifact::write"])
+  )
+};
+
+@id("baseline-external-task-lifecycle")
+permit (principal is Task, action, resource is Task)
+when {
+  principal has external && principal.external
+  && resource.name == context.external_own_task
+  && action in [Action::"task::read", Action::"task::cancel"]
+};
+
+@id("baseline-external-task-artifacts")
+permit (principal is Task, action, resource is Artifact)
+when {
+  principal has external && principal.external
+  && resource.task == context.external_own_task
+  && action in [Action::"artifact::read", Action::"artifact::write"]
+};
+
 // Configuration writes default to org admins only. Group entities carry the
 // authenticated org; rule 1 still denies every cross-org request. Org policies
 // may grant additional writers or forbid these default permits.
@@ -79,7 +108,8 @@ forbid (
   resource is Artifact
 )
 unless {
-  resource has task && principal has name && resource.task == principal.name
+  resource has task && principal has name && (resource.task == principal.name
+    || (principal has external && principal.external && resource.task == context.external_own_task))
 };
 
 // Users and services that may read a task may attach artifacts to it (the

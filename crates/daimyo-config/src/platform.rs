@@ -62,6 +62,7 @@ pub fn is_platform_agent(name: &str) -> bool {
 /// own principal, not the runner's.
 pub fn runner_spec(image: &str) -> AgentSpec {
     AgentSpec {
+        trust: Default::default(),
         project: ProjectName::new(PLATFORM_PROJECT).expect("platform project name is valid"),
         description: Some("Runs script workflows (spec §11.5).".to_owned()),
         contract: "v1".to_owned(),
@@ -104,6 +105,7 @@ pub fn runner_spec(image: &str) -> AgentSpec {
 /// its input.
 pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
     AgentSpec {
+        trust: Default::default(),
         project: ProjectName::new(PLATFORM_PROJECT).expect("platform project name is valid"),
         description: Some("Consolidates a memory store (spec §11c.3).".to_owned()),
         contract: "v1".to_owned(),

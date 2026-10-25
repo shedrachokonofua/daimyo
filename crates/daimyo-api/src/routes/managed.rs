@@ -696,6 +696,7 @@ pub(crate) async fn write_agent(
             bundle.as_ref(),
             schemas.as_ref(),
             &state.managed_harness_images,
+            &org_spec.external_agents.allowed_hosts,
         ),
     )
     .await
@@ -707,6 +708,8 @@ pub(crate) async fn write_agent(
         return Err(invalid("agent spec failed compiler validation")
             .with_extra("errors", json!(conditions)));
     }
+    let summary = serde::Deserialize::deserialize(&spec)
+        .map_err(|e| unavailable(format!("invalid agent summary: {e}")))?;
     let mut doc = document(store, namespace, "Agent", agent.as_str(), spec);
     doc["metadata"]["labels"]["daimyo.shdr.ch/org"] = json!(org);
     doc["metadata"]["labels"]["daimyo.shdr.ch/project"] = json!(project);
@@ -716,16 +719,7 @@ pub(crate) async fn write_agent(
         .await?;
     let labels = metadata_labels(&applied)?;
     drop(lock);
-    agent_view(
-        state,
-        &org,
-        project,
-        agent,
-        typed.description,
-        labels,
-        typed.sessions,
-    )
-    .await
+    agent_view(state, &org, project, agent, labels, summary).await
 }
 
 fn metadata_labels(object: &Value) -> Result<BTreeMap<String, String>, Problem> {
@@ -740,9 +734,8 @@ async fn agent_view(
     org: &OrgName,
     project: ProjectName,
     agent: AgentName,
-    description: Option<String>,
     labels: BTreeMap<String, String>,
-    sessions: Option<daimyo_types::crd::SessionsSpec>,
+    mut summary: crate::dto::AgentSpecSummary,
 ) -> Result<Value, Problem> {
     let revisions = crate::state::agent_revisions(state.store(), org, agent.as_str()).await?;
     let endpoints = crate::state::agent_endpoints(state.store(), org, agent.as_str()).await?;
@@ -751,9 +744,13 @@ async fn agent_view(
     serde_json::to_value(AgentView {
         name: agent,
         project,
-        description,
+        model: summary.take_model(),
+        trust: summary.trust,
+        calls: summary.calls,
+        grants: summary.grants,
+        description: summary.description,
         labels,
-        sessions: sessions.map(Into::into),
+        sessions: summary.sessions,
         revisions,
         endpoints,
         operations,
@@ -789,33 +786,19 @@ pub(crate) async fn delete_agent(
             return Err(conflict("agent belongs to a different project"));
         }
     }
-    let description = previous
-        .as_ref()
-        .and_then(|previous| previous["spec"]["description"].as_str())
-        .map(str::to_owned);
     let labels = previous
         .as_ref()
         .map(metadata_labels)
         .transpose()?
         .unwrap_or_default();
-    let sessions = serde_json::from_value(
-        previous
-            .as_ref()
-            .and_then(|doc| doc["spec"].get("sessions"))
-            .cloned()
-            .unwrap_or_default(),
-    )
-    .map_err(|e| unavailable(format!("invalid agent sessions: {e}")))?;
-    let snapshot = agent_view(
-        state,
-        &org,
-        project,
-        agent.clone(),
-        description,
-        labels,
-        sessions,
-    )
-    .await?;
+    let summary = previous
+        .as_ref()
+        .map_or_else(
+            || Ok(crate::dto::AgentSpecSummary::default()),
+            |doc| serde::Deserialize::deserialize(&doc["spec"]),
+        )
+        .map_err(|e| unavailable(format!("invalid agent summary: {e}")))?;
+    let snapshot = agent_view(state, &org, project, agent.clone(), labels, summary).await?;
     if let Some(previous) = &previous {
         store
             .delete(&namespace, "Agent", agent.as_str(), previous)

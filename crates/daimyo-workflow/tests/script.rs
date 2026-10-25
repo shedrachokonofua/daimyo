@@ -527,6 +527,7 @@ async fn step_state(store: &Store, wfrun: &str, path: &str) -> Option<WorkflowSt
 /// The runner task's principal: the only caller allowed to report calls.
 fn runner(task: &str) -> Principal {
     Principal::Workload {
+        trust: Default::default(),
         org: ORG.parse().unwrap(),
         project: PROJECT.parse().unwrap(),
         agent: AgentName::new("workflow-runner").unwrap(),

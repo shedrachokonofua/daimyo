@@ -47,6 +47,7 @@ fn broker_config(config: &Config) -> Result<BrokerConfig, Error> {
     // sidecar and the API agree on when an `ask` approval denies (§9.4).
     .with_tool_approval_timeout(config.tool_policies.approval_timeout_secs);
     broker.call_deadline_default = EngineConfig::default().deadline_default;
+    broker.agent_call_limits = config.agent_calls;
     broker.deskplane_release_url = config.deskplane_release_url.clone();
     broker.git_admin_token_secret = config.git.admin_token_secret.clone();
     broker.git_identity_email_domain = config.git.identity_email_domain.clone();
@@ -133,6 +134,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
 
     let engine_cfg = EngineConfig {
         poll_interval: work_backstop,
+        agent_call_limits: config.agent_calls,
         sidecar_image: config.launcher.sidecar_image.clone(),
         runner_image: config.harness.runner_image(),
         git_identity_email_domain: config.git.identity_email_domain.clone(),
@@ -1207,6 +1209,19 @@ mod tests {
             "{dev}\n[launcher]\nkind = \"fake\"\nsidecarImage = \"sidecar\"\n"
         ))
         .expect("the dev config parses")
+    }
+
+    #[test]
+    fn broker_receives_server_agent_call_limits() {
+        let mut config = dev();
+        config.agent_calls = daimyo_types::grants::AgentCallLimits {
+            concurrent: 2,
+            total: 7,
+        };
+        assert_eq!(
+            broker_config(&config).unwrap().agent_call_limits,
+            config.agent_calls
+        );
     }
 
     /// Regression: the server built its broker without the storage credential,

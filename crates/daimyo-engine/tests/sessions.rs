@@ -169,6 +169,7 @@ impl Harness {
         let project = ProjectName::new(PROJECT).unwrap();
 
         let mut spec = serde_json::to_value(OrgSpec {
+            external_agents: Default::default(),
             issuers: Vec::new(),
             namespaces: daimyo_types::crd::Namespaces {
                 config: "org-seven30".to_owned(),
@@ -322,6 +323,7 @@ async fn seed(
     mounts: Vec<MemoryMount>,
 ) {
     let compiled = daimyo_config::CompiledRevision {
+        trust: Default::default(),
         image: "registry.example/marrow@sha256:4f".to_owned(),
         harness: None,
         harness_image_custom: false,
@@ -375,6 +377,7 @@ async fn seed(
         project.as_str(),
         AGENT,
         &serde_json::to_value(daimyo_types::crd::AgentSpec {
+            trust: Default::default(),
             project: project.clone(),
             description: None,
             contract: "v1".into(),
@@ -429,6 +432,7 @@ async fn seed(
 /// Seeds the grader agent an outcome names (§6.4).
 async fn seed_grader(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
     let compiled = daimyo_config::CompiledRevision {
+        trust: Default::default(),
         image: "registry.example/grader@sha256:4f".to_owned(),
         harness: None,
         harness_image_custom: false,
@@ -546,7 +550,13 @@ async fn session_work_after_idle(miss_notification: bool) {
             .await
             .expect("enable queued turn notify");
     }
+    // Bound claim and delivery, not the subsequent stream/terminal DB writes.
+    // Running means the pod acknowledged the turn; a fast turn may already end.
     until_turn_within(&harness, &created.id, Duration::from_secs(2), |turn| {
+        numbered(turn, 1) && matches!(turn.state, TaskState::Running | TaskState::Succeeded)
+    })
+    .await;
+    until_turn(&harness, &created.id, |turn| {
         numbered(turn, 1) && turn.state == TaskState::Succeeded
     })
     .await;
@@ -566,6 +576,10 @@ async fn session_work_after_idle(miss_notification: bool) {
             .expect("enable queued turn notify");
     }
     until_turn_within(&harness, &created.id, Duration::from_secs(2), |turn| {
+        numbered(turn, 2) && matches!(turn.state, TaskState::Running | TaskState::Succeeded)
+    })
+    .await;
+    until_turn(&harness, &created.id, |turn| {
         numbered(turn, 2) && turn.state == TaskState::Succeeded
     })
     .await;
@@ -598,12 +612,18 @@ async fn session_adoption_bounds_expiry_with_a_sixty_second_backstop() {
     .await
     .expect("future lease");
     let (engine, shutdown) = start(deps);
+    // Adoption must deliver before the backstop bound; finishing the agent's
+    // stream is separate from discovering the expired lease.
     until_turn_within(
         &harness,
         &created.id,
         ttl + Duration::from_secs(2),
-        |turn| numbered(turn, 1) && turn.state == TaskState::Succeeded,
+        |turn| numbered(turn, 1) && matches!(turn.state, TaskState::Running | TaskState::Succeeded),
     )
+    .await;
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Succeeded
+    })
     .await;
     assert_ne!(
         harness.row(&created.id).await.lease_owner.as_deref(),
@@ -6555,6 +6575,7 @@ fn storage_broker(harness: &Harness) -> Arc<Broker> {
             git_identity_email_domain: None,
             tool_approval_timeout_secs: 0,
             call_deadline_default: daimyo_engine::EngineConfig::default().deadline_default,
+            agent_call_limits: Default::default(),
             deskplane_release_url: harness.cleanup.release_url(),
             storage: Some(daimyo_broker::S3Upstream {
                 endpoint: storage.endpoint.parse().unwrap(),

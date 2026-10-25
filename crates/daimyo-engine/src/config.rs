@@ -46,6 +46,8 @@ pub struct EngineConfig {
     pub adoption_interval: Duration,
     /// Concurrent tasks assumed when the org row carries no quota (§17).
     pub quota_default_concurrent_tasks: u32,
+    /// Per-parent agent-call budgets, also enforced on direct API/MCP creation.
+    pub agent_call_limits: daimyo_types::grants::AgentCallLimits,
     /// Image of the `daimyo-sidecar` injected into every task pod (§8.3).
     pub sidecar_image: String,
     /// Image of the built-in `workflow-runner` (§11.5), pinned to a digest;
@@ -107,6 +109,7 @@ impl Default for EngineConfig {
             poll_interval: Duration::from_secs(5),
             adoption_interval: Duration::from_secs(1),
             quota_default_concurrent_tasks: 10,
+            agent_call_limits: Default::default(),
             sidecar_image: String::new(),
             runner_image: None,
             git_identity_email_domain: None,
@@ -157,4 +160,14 @@ pub(crate) async fn configure_git_identity(
         deps.cfg.git_identity_email_domain.as_deref(),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn engine_agent_call_limits_match_sidecar_defaults() {
+        let limits = super::EngineConfig::default().agent_call_limits;
+        assert_eq!(limits, daimyo_types::grants::AgentCallLimits::default());
+        assert_eq!((limits.concurrent, limits.total), (4, 16));
+    }
 }

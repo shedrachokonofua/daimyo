@@ -477,6 +477,19 @@ fn the_pod_carries_the_configured_priority_class() {
 }
 
 #[test]
+fn server_agent_call_limits_reach_the_sidecar_grants_secret() {
+    let mut launch = spec();
+    launch.grants.agent_call_limits = daimyo_types::grants::AgentCallLimits {
+        concurrent: 2,
+        total: 7,
+    };
+    let objects = manifest::task_objects(&launch, &config());
+    let bytes = &objects.secret.data.as_ref().unwrap()["grants.json"].0;
+    let delivered: GrantsFile = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(delivered.agent_call_limits, launch.grants.agent_call_limits);
+}
+
+#[test]
 fn the_secret_and_config_map_hold_the_task_inputs() {
     let objects = manifest::task_objects(&spec(), &config());
     let grants_name = format!("task-{}-grants", TASK.to_lowercase());

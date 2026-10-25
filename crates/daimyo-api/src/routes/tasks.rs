@@ -110,6 +110,28 @@ pub async fn create_task(
     }
 }
 
+/// The authenticated workload's active parent turn and persisted child-call counts.
+#[utoipa::path(
+    get,
+    path = "/v1/workload/parent",
+    tag = "tasks",
+    responses(
+        (status = 200, description = "Authenticated active task and childCalls counts.", body = serde_json::Value),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not an active workload.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn workload_parent(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+) -> Response {
+    match state.admission().active_parent(&principal).await {
+        Ok(parent) => Json(parent).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
 /// `GET /v1/tasks`.
 #[utoipa::path(
     get,
@@ -130,6 +152,7 @@ pub async fn list_tasks(
 ) -> Response {
     let request = ListTasks {
         org: query.org,
+        parent: query.parent,
         project: query.project,
         agent: query.agent,
         state: query.state,
@@ -338,6 +361,7 @@ fn task_doc(view: &TaskView) -> TaskDoc {
         fingerprint: view.fingerprint.clone(),
         turn: view.turn,
         parent_turn: view.parent_turn,
+        parent_task_id: view.parent_task_id.clone(),
     }
 }
 

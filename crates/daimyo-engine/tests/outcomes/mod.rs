@@ -358,20 +358,79 @@ async fn a_failing_grade_comes_back_as_feedback_and_then_passes() {
 }
 
 #[tokio::test]
+async fn depth_three_callee_can_grade_and_follow_up_without_using_agent_call_budget() {
+    let (harness, backend) = world().await;
+    let mut deps =
+        harness.deps_with_backend_and_authz(Duration::from_secs(30), backend, permitting());
+    Arc::get_mut(&mut deps).unwrap().cfg.agent_call_limits =
+        daimyo_types::grants::AgentCallLimits {
+            concurrent: 0,
+            total: 0,
+        };
+    let admission = Admission::new(deps.clone());
+    let root = admission
+        .create_task(&harness.principal(), &harness.request(AGENT, json!({})))
+        .await
+        .expect("root");
+    let child = admission
+        .create_task(&harness.principal(), &harness.request(AGENT, json!({})))
+        .await
+        .expect("child");
+    let callee = admission
+        .create_task(
+            &harness.principal(),
+            &request(&harness, json!({"mode":"draft"}), 3),
+        )
+        .await
+        .expect("callee");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    daimyo_store::tasks::set_parent(&mut tx, &child.id, &root.id)
+        .await
+        .expect("parent");
+    daimyo_store::tasks::set_parent(&mut tx, &callee.id, &child.id)
+        .await
+        .expect("parent");
+    tx.commit().await.expect("commit");
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let engine = tokio::spawn(async move { Engine::new(deps).run(token).await });
+    let row = harness.terminal_recorded(&callee.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Succeeded, "{:?}", row.failure_message);
+    assert_eq!(harness.grades(&row.id).await.len(), 2);
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let calls: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tasks WHERE parent_task_id = $1 AND agent_call")
+            .bind(callee.id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .expect("calls");
+    assert_eq!(
+        calls, 0,
+        "graders and follow-ups do not consume agent calls"
+    );
+}
+
+#[tokio::test]
 async fn exhausted_iterations_fail_with_reason_outcome() {
     let (harness, backend) = world().await;
     let row = run(
         &harness,
         backend,
         json!({"mode": "echo", "text": "draft"}),
-        1,
+        3,
     )
     .await;
     assert_eq!(row.state, TaskState::Failed);
     assert_eq!(row.failure_reason, Some(FailureReason::Outcome));
     let grades = harness.grades(&row.id).await;
-    assert_eq!(grades.len(), 1);
-    assert!(!grades[0].passed);
+    assert_eq!(
+        grades.len(),
+        3,
+        "system follow-ups may exceed delegation depth"
+    );
+    assert!(grades.iter().all(|grade| !grade.passed));
     // The rejected result is still the task's result (§6.4).
     assert!(row.result.is_some(), "the rejected result is kept");
 }

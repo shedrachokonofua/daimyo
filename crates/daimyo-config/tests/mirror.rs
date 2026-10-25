@@ -118,6 +118,7 @@ async fn task_may_invoke(store: &Store) -> bool {
     let org = OrgName::new(ORG).unwrap();
     let mut request = AuthzRequest {
         principal: Principal::Workload {
+            trust: Default::default(),
             org: org.clone(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),

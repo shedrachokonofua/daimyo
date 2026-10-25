@@ -10,10 +10,10 @@ use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
 use crate::dto::{
-    AgentSessionsView, AgentView, ApprovalDoc, CreateTaskRequest, DatasetDoc, DatasetSummaryDoc,
-    EndpointView, JsonDoc, ListApprovalsQuery, ListTasksQuery, OperationView, Page, ProblemDoc,
-    ResolveApprovalRequest, RevisionView, StartWorkflowRunRequest, StepTaskDoc, TaskView,
-    WebhookAccepted, WorkflowRunDoc,
+    AgentGrantView, AgentSessionsView, AgentView, ApprovalDoc, CreateTaskRequest, DatasetDoc,
+    DatasetSummaryDoc, EndpointView, JsonDoc, ListApprovalsQuery, ListTasksQuery, OperationView,
+    Page, ProblemDoc, ResolveApprovalRequest, RevisionView, StartWorkflowRunRequest, StepTaskDoc,
+    TaskView, WebhookAccepted, WorkflowRunDoc,
 };
 use crate::routes::artifacts::ArtifactDoc;
 use crate::routes::attestations::{
@@ -37,6 +37,7 @@ use crate::state::ApiState;
     paths(
         crate::routes::tasks::create_task,
         crate::routes::tasks::list_tasks,
+        crate::routes::tasks::workload_parent,
         crate::routes::tasks::get_task,
         crate::routes::tasks::cancel_task,
         crate::routes::tasks::task_events,
@@ -146,6 +147,7 @@ use crate::state::ApiState;
         WebhookAccepted,
         AgentView,
         AgentSessionsView,
+        AgentGrantView,
         Page<AgentView>,
         RevisionView,
         EndpointView,

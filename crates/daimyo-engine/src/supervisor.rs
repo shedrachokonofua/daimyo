@@ -1927,6 +1927,7 @@ impl Supervisor {
     fn mint_context(&self) -> MintContext {
         let context = &self.context;
         MintContext {
+            trust: self.compiled.trust,
             workload: Workload::Task(context.id.clone()),
             org: context.org.clone(),
             project: context.project.clone(),

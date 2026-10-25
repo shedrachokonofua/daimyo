@@ -47,6 +47,7 @@ entity Task in [Org] = {
   "agent_home": String,
   "task_prefix": String,
   "workload_kind": String,
+  "external"?: Bool,
   "org": String,
 };
 
@@ -149,6 +150,7 @@ appliesTo {
     "sandboxes": Set<String>,
     "memory": Set<String>,
     "memory_write": Set<String>,
+    "external_own_task": String,
   }
 };
 
@@ -162,6 +164,7 @@ appliesTo {
     "sandboxes": Set<String>,
     "memory": Set<String>,
     "memory_write": Set<String>,
+    "external_own_task": String,
   }
 };
 
@@ -174,5 +177,6 @@ appliesTo {
     "sandboxes": Set<String>,
     "memory": Set<String>,
     "memory_write": Set<String>,
+    "external_own_task": String,
   }
 };

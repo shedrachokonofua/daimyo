@@ -16,6 +16,10 @@ pub struct TaskView {
     /// Task id: a 26-character ULID.
     #[schema(value_type = String)]
     pub id: TaskId,
+    /// Task that delegated this child, inferred from authenticated identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub parent_task_id: Option<TaskId>,
     /// Owning organization.
     #[schema(value_type = String)]
     pub org: OrgName,
@@ -249,6 +253,95 @@ impl From<daimyo_types::crd::SessionsSpec> for AgentSessionsView {
     }
 }
 
+/// A grant's identity and kind, without its credentials or configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct AgentGrantView {
+    /// The declared grant name.
+    pub name: String,
+    /// The grant's capability kind, without its configuration.
+    pub kind: String,
+}
+
+/// Allowlisted fields shared by mirrored and API-managed agent views.
+#[derive(Default, Deserialize)]
+pub(crate) struct AgentSpecSummary {
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub sessions: Option<AgentSessionsView>,
+    #[serde(default)]
+    pub trust: daimyo_types::crd::AgentTrust,
+    #[serde(default)]
+    pub calls: Vec<String>,
+    #[serde(default)]
+    harness: Option<AgentHarnessSummary>,
+    #[serde(default, deserialize_with = "deserialize_grant_summaries")]
+    pub grants: Vec<AgentGrantView>,
+}
+
+#[derive(Deserialize)]
+struct AgentHarnessSummary {
+    model: Option<String>,
+}
+
+impl AgentSpecSummary {
+    pub fn take_model(&mut self) -> Option<String> {
+        self.harness.take().and_then(|harness| harness.model)
+    }
+}
+
+fn deserialize_grant_summaries<'de, D>(deserializer: D) -> Result<Vec<AgentGrantView>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Grant {
+        name: String,
+        #[serde(default)]
+        model: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        git: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        http: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        mcp: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        s3: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        tunnel: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        kubernetes: Option<serde::de::IgnoredAny>,
+    }
+    let grants = Vec::<Grant>::deserialize(deserializer)?;
+    Ok(grants
+        .into_iter()
+        .flat_map(|grant| {
+            [
+                ("model", grant.model),
+                ("git", grant.git),
+                ("http", grant.http),
+                ("mcp", grant.mcp),
+                ("s3", grant.s3),
+                ("tunnel", grant.tunnel),
+                ("kubernetes", grant.kubernetes),
+            ]
+            .into_iter()
+            .filter(|(_, value)| value.is_some())
+            .map(move |(kind, _)| AgentGrantView {
+                name: grant.name.clone(),
+                kind: kind.to_owned(),
+            })
+        })
+        .collect())
+}
+
+fn agent_trust_schema() -> utoipa::openapi::schema::Object {
+    utoipa::openapi::schema::ObjectBuilder::new()
+        .schema_type(utoipa::openapi::schema::Type::String)
+        .enum_values(Some(["private", "external"]))
+        .build()
+}
+
 /// An agent with its revisions and endpoints.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -268,6 +361,19 @@ pub struct AgentView {
     /// Session opt-in and bounds; absent when the agent has no sessions block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<AgentSessionsView>,
+    /// Trust boundary; omitted Agent spec values default to private.
+    #[serde(default)]
+    #[schema(schema_with = agent_trust_schema)]
+    pub trust: daimyo_types::crd::AgentTrust,
+    /// The harness's primary model alias, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Declared operations this agent may call.
+    #[serde(default)]
+    pub calls: Vec<String>,
+    /// Grant names and kinds only; never URLs or secret references.
+    #[serde(default)]
+    pub grants: Vec<AgentGrantView>,
     /// Revisions, newest first.
     pub revisions: Vec<RevisionView>,
     /// Named endpoints, ordered by name.
@@ -311,6 +417,11 @@ pub struct ListTasksQuery {
     #[param(value_type = Option<String>)]
     #[schema(value_type = Option<String>)]
     pub org: Option<OrgName>,
+    /// Restrict to children of this task; does not grant task-read access.
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    #[schema(value_type = Option<String>)]
+    pub parent: Option<TaskId>,
     /// Restrict to one project.
     #[serde(default)]
     #[param(value_type = Option<String>)]

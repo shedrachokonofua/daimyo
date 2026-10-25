@@ -48,6 +48,7 @@ fn schema() -> Value {
 
 fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
     daimyo_types::crd::AgentSpec {
+        trust: Default::default(),
         project: ProjectName::new("marrow").unwrap(),
         description: None,
         contract: "v1".to_owned(),
@@ -124,6 +125,118 @@ fn git_grant(repo: &str) -> daimyo_types::crd::GrantSpec {
 }
 
 #[tokio::test]
+async fn external_agents_reject_personal_capabilities_and_match_exact_hosts() {
+    use daimyo_types::crd::AgentTrust;
+    let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    spec.config = None;
+    spec.trust = AgentTrust::External;
+    let images = HarnessImages::default();
+    let schemas = InMemorySchemas::new();
+    for grant in [
+        json!({"name":"source", "git":{"repo":"group/*", "access":"read"}}),
+        json!({"name":"cluster", "kubernetes":{"serviceAccount":"reader"}}),
+        json!({"name":"personal-files", "s3":{"prefixes":[{"prefix":"<owner>", "access":"read"}]}}),
+        json!({"name":"ambiguous", "model":{"models":["safe"]}, "git":{"repo":"group/*", "access":"read"}}),
+        json!({"name":"remote", "mcp":{"url":"https://blocked.example/mcp"}}),
+        json!({"name":"remote", "http":{"baseUrl":"https://allowed.example.attacker.test/", "pathPrefixes":["/"]}}),
+        json!({"name":"remote", "mcp":{"url":"https://allowed.example@attacker.test/mcp"}}),
+    ] {
+        spec.grants = vec![serde_json::from_value(grant).unwrap()];
+        let failures =
+            compile_revision(&spec, None, &schemas, &images, &["allowed.example".into()])
+                .await
+                .unwrap_err();
+        assert!(
+            failures
+                .iter()
+                .any(|condition| condition.reason == "ExternalAgentGrantDenied"
+                    && condition.message.contains(&spec.grants[0].name))
+        );
+    }
+    spec.grants = vec![
+        serde_json::from_value(json!({
+            "name":"remote", "mcp":{"url":"https://ALLOWED.example/mcp"}
+        }))
+        .unwrap(),
+    ];
+    assert!(
+        compile_revision(&spec, None, &schemas, &images, &[])
+            .await
+            .is_err()
+    );
+    let revision = compile_revision(&spec, None, &schemas, &images, &["allowed.example".into()])
+        .await
+        .unwrap();
+    assert_eq!(revision.trust, AgentTrust::External);
+    for grant in [
+        json!({"name":"model", "model":{"models":["safe"]}}),
+        json!({"name":"public", "http":{"baseUrl":"https://allowed.example/", "pathPrefixes":["/"]}}),
+    ] {
+        spec.grants = vec![serde_json::from_value(grant).unwrap()];
+        assert!(
+            compile_revision(&spec, None, &schemas, &images, &["allowed.example".into()])
+                .await
+                .is_ok()
+        );
+    }
+    spec.grants.clear();
+    spec.calls.push("other.ask".into());
+    assert!(
+        compile_revision(&spec, None, &schemas, &images, &[])
+            .await
+            .unwrap_err()
+            .iter()
+            .any(|condition| condition.reason == "ExternalAgentGrantDenied"
+                && condition.message.contains("other.ask"))
+    );
+    spec.calls.clear();
+    spec.memory.push(daimyo_types::memory::MemoryMount {
+        store: "personal-notes".into(),
+        ..Default::default()
+    });
+    assert!(
+        compile_revision(&spec, None, &schemas, &images, &[])
+            .await
+            .unwrap_err()
+            .iter()
+            .any(|condition| condition.reason == "ExternalAgentGrantDenied"
+                && condition.message.contains("personal-notes"))
+    );
+    spec.memory.clear();
+    spec.trust = AgentTrust::Private;
+    let revision = compile_revision(&spec, None, &schemas, &images, &[])
+        .await
+        .unwrap();
+    let legacy = serde_json::to_value(revision).unwrap();
+    assert!(
+        legacy.get("trust").is_none(),
+        "preserve private revision hashes"
+    );
+    assert_eq!(
+        serde_json::from_value::<daimyo_config::CompiledRevision>(legacy)
+            .unwrap()
+            .trust,
+        AgentTrust::Private
+    );
+}
+
+#[test]
+fn legacy_agents_and_revisions_default_to_private() {
+    use daimyo_types::crd::AgentTrust;
+    let spec: daimyo_types::crd::AgentSpec =
+        serde_json::from_value(json!({"project":"marrow"})).unwrap();
+    assert_eq!(spec.trust, AgentTrust::Private);
+    let mut serialized = serde_json::to_value(&spec).unwrap();
+    serialized["trust"] = json!("external");
+    assert_eq!(
+        serde_json::from_value::<daimyo_types::crd::AgentSpec>(serialized)
+            .unwrap()
+            .trust,
+        AgentTrust::External
+    );
+}
+
+#[tokio::test]
 async fn malformed_git_pattern_is_git_grant_invalid() {
     let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
     spec.grants = vec![git_grant("so/*/project")];
@@ -132,6 +245,7 @@ async fn malformed_git_pattern_is_git_grant_invalid() {
         Some(&json!({})),
         &InMemorySchemas::new(),
         &HarnessImages::default(),
+        &[],
     )
     .await
     .unwrap_err();
@@ -312,6 +426,7 @@ async fn tag_only_image_is_not_ready_with_image_not_digest() {
         Some(&json!({"prompt": "hi"})),
         &InMemorySchemas::new(),
         &HarnessImages::new(),
+        &[],
     )
     .await
     .expect_err("a tag is not a digest");
@@ -334,6 +449,7 @@ async fn bad_schema_is_schema_invalid() {
         Some(&json!({})),
         &InMemorySchemas::new(),
         &HarnessImages::new(),
+        &[],
     )
     .await
     .expect_err("schema does not compile");
@@ -1348,7 +1464,7 @@ async fn harness_model_slot_outside_the_grant_is_refused() {
     let harness = spec.harness.as_mut().expect("harness");
     harness.models.small = Some("moira/unknown".to_owned());
     harness.models.subagent = Some("moira/unknown".to_owned());
-    let failure = compile_revision(&spec, None, &InMemorySchemas::new(), &slot_images())
+    let failure = compile_revision(&spec, None, &InMemorySchemas::new(), &slot_images(), &[])
         .await
         .expect_err("a slot outside the grant must refuse the revision");
     let refused: Vec<&daimyo_types::crd::Condition> = failure
@@ -1385,7 +1501,7 @@ async fn harness_model_slot_unsupported_by_the_kind_is_refused() {
         json!({"compaction": "moira/smol"}),
     )];
     for spec in &cases {
-        let failure = compile_revision(spec, None, &InMemorySchemas::new(), &slot_images())
+        let failure = compile_revision(spec, None, &InMemorySchemas::new(), &slot_images(), &[])
             .await
             .expect_err("an unsupported slot must refuse the revision");
         assert!(
@@ -1407,7 +1523,7 @@ async fn harness_model_slots_compile_into_the_config() {
         "claude-code",
         json!({"small": "moira/smol", "subagent": "moira/smol"}),
     );
-    let compiled = compile_revision(&claude, None, &InMemorySchemas::new(), &slot_images())
+    let compiled = compile_revision(&claude, None, &InMemorySchemas::new(), &slot_images(), &[])
         .await
         .expect("granted slots compile");
     assert_eq!(
@@ -1418,7 +1534,7 @@ async fn harness_model_slots_compile_into_the_config() {
         "omp",
         json!({"small": "moira/smol", "subagent": "moira/smol", "compaction": "moira/smol"}),
     );
-    let compiled = compile_revision(&omp, None, &InMemorySchemas::new(), &slot_images())
+    let compiled = compile_revision(&omp, None, &InMemorySchemas::new(), &slot_images(), &[])
         .await
         .expect("omp takes every slot");
     assert_eq!(
@@ -1426,7 +1542,7 @@ async fn harness_model_slots_compile_into_the_config() {
         json!({"small": "moira/smol", "subagent": "moira/smol", "compaction": "moira/smol"})
     );
     let bare = researcher_with_slots("claude-code", json!({}));
-    let compiled = compile_revision(&bare, None, &InMemorySchemas::new(), &slot_images())
+    let compiled = compile_revision(&bare, None, &InMemorySchemas::new(), &slot_images(), &[])
         .await
         .expect("a harness without slots compiles");
     assert!(compiled.config_contents["harness"].get("models").is_none());
@@ -1575,7 +1691,9 @@ fn scripted_kube(
 /// `SecretOutsideOrg` instead of leaving it ready until the mint refuses it.
 #[tokio::test]
 async fn an_org_change_recompiles_its_agents() {
-    for git_scope in [false, true] {
+    for scope in 0..3 {
+        let git_scope = scope == 1;
+        let external_scope = scope == 2;
         let store = fresh_store().await;
         let config = open_config();
         let labels = BTreeMap::from([(INSTANCE_LABEL.to_owned(), config.instance.clone())]);
@@ -1583,7 +1701,8 @@ async fn an_org_change_recompiles_its_agents() {
         daimyo_store::orgs::upsert(
             &mut conn,
             org().as_str(),
-            &json!({"secrets": {"openbaoPath": "orgs/seven30"}}),
+            &json!({"secrets": {"openbaoPath": "orgs/seven30"},
+                "externalAgents": {"allowedHosts": ["allowed.example"]}}),
             1,
         )
         .await
@@ -1592,8 +1711,16 @@ async fn an_org_change_recompiles_its_agents() {
 
         // Generation 1 compiles with unrestricted git and an in-scope secret.
         let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+        if external_scope {
+            spec.trust = daimyo_types::crd::AgentTrust::External;
+        }
         spec.grants = vec![if git_scope {
             git_grant("so/sub/*")
+        } else if external_scope {
+            serde_json::from_value(
+                json!({"name":"public", "mcp":{"url":"https://allowed.example/mcp"}}),
+            )
+            .unwrap()
         } else {
             http_secret_grant("orgs/seven30/gitlab")
         }];
@@ -1671,7 +1798,9 @@ async fn an_org_change_recompiles_its_agents() {
         assert_eq!(ready["status"], "False", "{body}");
         assert_eq!(
             ready["reason"],
-            if git_scope {
+            if external_scope {
+                reason::EXTERNAL_AGENT_GRANT_DENIED
+            } else if git_scope {
                 reason::GIT_GRANT_INVALID
             } else {
                 reason::SECRET_OUTSIDE_ORG

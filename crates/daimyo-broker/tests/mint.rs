@@ -114,6 +114,7 @@ where
 /// A task whose deadline is a fixed instant, so the key duration is predictable.
 fn context() -> MintContext {
     MintContext {
+        trust: Default::default(),
         workload: Workload::Task(TaskId::generate()),
         org: parse::<OrgName>("seven30"),
         project: parse::<ProjectName>("marrow"),

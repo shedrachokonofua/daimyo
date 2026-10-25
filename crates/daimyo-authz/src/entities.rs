@@ -31,6 +31,8 @@ pub struct AuthzContext {
     pub memory: Vec<String>,
     /// The mounted stores the task may write; a `read` mount is absent.
     pub memory_write: Vec<String>,
+    /// Server-resolved running turn of an external session; never client input.
+    pub external_own_task: Option<daimyo_types::ids::TaskId>,
 }
 
 /// One authorization request: who wants to do what to which resource.
@@ -57,7 +59,7 @@ pub(crate) fn compile(
     req: &AuthzRequest,
 ) -> Result<CompiledRequest, Box<cedar_policy::RequestValidationError>> {
     let action = action_uid(req.action);
-    let context = Context::from_json_value(context_json(&req.context), Some((schema, &action)))
+    let context = Context::from_json_value(context_json(req), Some((schema, &action)))
         .expect("context matches the schema: calls and sandboxes are string sets");
     let (principal, mut entities) = principal_entities(&req.principal);
     entities.extend(resource_entities(&req.resource));
@@ -69,12 +71,26 @@ pub(crate) fn compile(
     Ok(CompiledRequest { request, entities })
 }
 
-fn context_json(context: &AuthzContext) -> Value {
+fn context_json(req: &AuthzRequest) -> Value {
+    let context = &req.context;
+    let same_org = match &req.resource {
+        Resource::Task { org, .. } | Resource::Artifact { org, .. } => org == req.principal.org(),
+        _ => false,
+    };
+    let own_task = if req.principal.is_external() && same_org {
+        req.principal
+            .task_id()
+            .or(context.external_own_task.as_ref())
+            .map(|id| id.as_str())
+    } else {
+        None
+    };
     json!({
         "calls": context.calls,
         "sandboxes": context.sandboxes,
         "memory": context.memory,
         "memory_write": context.memory_write,
+        "external_own_task": own_task.unwrap_or_default(),
     })
 }
 
@@ -168,6 +184,10 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
                         ("agent_home", str_expr(&format!("agents/{}/home/", agent))),
                         ("task_prefix", str_expr(&format!("tasks/{}/", workload))),
                         ("workload_kind", str_expr(workload.kind().as_str())),
+                        (
+                            "external",
+                            RestrictedExpression::new_bool(principal.is_external()),
+                        ),
                     ],
                 ),
                 parents_of(&[("Org", org.as_str())]),

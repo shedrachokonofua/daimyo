@@ -247,8 +247,28 @@ async fn mirror_agent(
     }
     let contents = bundle_contents(&mut tx, org.as_str(), agent, bundle).await?;
 
-    let compiled =
-        compile_revision(agent, contents.as_ref(), schemas, &config.harness_images).await;
+    let org_row = daimyo_store::orgs::get(&mut tx, org.as_str()).await?;
+    let external_hosts = org_row
+        .as_ref()
+        .and_then(|row| row.spec.pointer("/externalAgents/allowedHosts"))
+        .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+        .transpose();
+    let compiled = match external_hosts {
+        Ok(hosts) => {
+            compile_revision(
+                agent,
+                contents.as_ref(),
+                schemas,
+                &config.harness_images,
+                hosts.as_deref().unwrap_or(&[]),
+            )
+            .await
+        }
+        Err(error) => Err(vec![compile::not_ready(
+            compile::ConditionReason::ExternalAgentGrantDenied,
+            format!("org externalAgents.allowedHosts: {error}"),
+        )]),
+    };
     let mut spec_failures = crate::cel::validate_agent_cel(agent);
     spec_failures.extend(crate::schedules::conditions(&agent.schedules, true));
     spec_failures.extend(memory_mount_conditions(&mut tx, org, agent).await?);
@@ -256,7 +276,6 @@ async fn mirror_agent(
     // refuses the same paths again at mint.
     let openbao_path = daimyo_store::orgs::openbao_path(&mut tx, org.as_str()).await?;
     spec_failures.extend(compile::validate_grant_secrets(agent, &openbao_path));
-    let org_row = daimyo_store::orgs::get(&mut tx, org.as_str()).await?;
     let allowed_repos = org_row
         .as_ref()
         .and_then(|row| row.spec.pointer("/git/allowedRepos"))

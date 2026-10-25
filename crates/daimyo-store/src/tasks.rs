@@ -272,6 +272,84 @@ pub struct TaskFilter<'a> {
     pub limit: i64,
 }
 
+/// The recorded delegation parent; separate from a session's turn-history link.
+pub async fn parent(conn: &mut PgConnection, task: &TaskId) -> Result<Option<TaskId>> {
+    Ok(parent_link(conn, task).await?.map(|(id, _)| id))
+}
+
+/// The parent link and whether it is an agent-initiated delegation.
+pub async fn parent_link(conn: &mut PgConnection, task: &TaskId) -> Result<Option<(TaskId, bool)>> {
+    let (parent, agent_call): (Option<String>, bool) =
+        sqlx::query_as("SELECT parent_task_id, agent_call FROM tasks WHERE id = $1")
+            .bind(task.as_str())
+            .fetch_one(conn)
+            .await?;
+    parent
+        .map(|id| parse_id("parent task", id).map(|id| (id, agent_call)))
+        .transpose()
+}
+
+/// Persisted agent-call counts; callers lock the parent before count-and-insert.
+pub async fn call_counts(conn: &mut PgConnection, parent: &TaskId) -> Result<(i64, i64)> {
+    Ok(sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE state IN ('pending', 'admitted', 'starting', 'running', 'canceling')) FROM tasks WHERE parent_task_id = $1 AND agent_call")
+        .bind(parent.as_str()).fetch_one(conn).await?)
+}
+
+/// Records the authenticated caller's task, in the insertion transaction.
+pub async fn set_parent(conn: &mut PgConnection, task: &TaskId, parent: &TaskId) -> Result<()> {
+    record_parent(conn, task, parent, true).await
+}
+
+/// Records a trusted engine-generated child without consuming agent call limits.
+pub async fn set_system_parent(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    parent: &TaskId,
+) -> Result<()> {
+    record_parent(conn, task, parent, false).await
+}
+
+async fn record_parent(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    parent: &TaskId,
+    agent_call: bool,
+) -> Result<()> {
+    sqlx::query("UPDATE tasks SET parent_task_id = $2, agent_call = $3 WHERE id = $1 AND parent_task_id IS NULL")
+        .bind(task.as_str()).bind(parent.as_str()).bind(agent_call).execute(conn).await?;
+    Ok(())
+}
+
+/// Lists one parent's children, retaining the ordinary scope and keyset filters.
+pub async fn list_children(
+    conn: &mut PgConnection,
+    parent: &TaskId,
+    filter: &TaskFilter<'_>,
+) -> Result<Vec<TaskRow>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE parent_task_id = $1 \
+         AND ($2::text IS NULL OR org_id = $2) AND ($3::text IS NULL OR project = $3) \
+         AND ($4::text IS NULL OR agent = $4) AND ($5::text IS NULL OR state = $5) \
+         AND ($6::text IS NULL OR id < $6) ORDER BY id DESC LIMIT $7",
+    )
+    .bind(parent.as_str())
+    .bind(filter.org.map(OrgName::as_str))
+    .bind(filter.project.map(ProjectName::as_str))
+    .bind(filter.agent.map(AgentName::as_str))
+    .bind(filter.state.map(|state| state.to_string()))
+    .bind(filter.cursor)
+    .bind(filter.limit)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut rows = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(row) = get(&mut *conn, &parse_id("task", id)?).await? {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
 /// Inserts a task row.
 pub async fn insert(conn: &mut PgConnection, task: &NewTask) -> Result<()> {
     sqlx::query!(
@@ -553,13 +631,10 @@ fn terminal_message(
 /// Asks every live task `parent` started through a call to cancel, because
 /// the parent ended `ended` (§7.3, §8.5).
 ///
-/// A call runs as the parent's `Task` principal, so its task records the
-/// parent's `task:<org>/<project>/<agent>/<id>` sub as `principal`, with an
-/// `api`, `a2a` or `mcp` trigger. Tasks the parent's events triggered carry
-/// the trigger's own principal, and session turns and workflow steps follow
-/// their session's or run's lifecycle, so none of them is touched. Only the
-/// direct calls are flagged: each cancels its own calls when its cancel
-/// lands. A task already asked to cancel keeps the message it was asked with.
+/// Recorded parent links cover both task-token and session-token children.
+/// The principal fallback covers tasks created before ancestry was recorded.
+/// Only direct calls are flagged: each cancels its own calls when its cancel
+/// lands. A task already asked to cancel keeps its original message.
 ///
 /// Returns the flagged calls that are still `admitted`. They have no instance,
 /// so the caller settles each to `canceled` at once instead of letting it
@@ -572,30 +647,19 @@ pub async fn cancel_calls(
     let principal = task_sub(&parent.org_id, &parent.project, &parent.agent, &parent.id);
     let message = format!("parent task {} ended {ended}", parent.id);
     let active: Vec<String> = ACTIVE_STATES.iter().map(ToString::to_string).collect();
-    let flagged = sqlx::query!(
-        r#"
-        UPDATE tasks
-        SET cancel_requested = true,
-            cancel_message = CASE WHEN cancel_requested THEN cancel_message ELSE $2 END,
-            updated_at = now()
-        WHERE principal = $1
-          AND ended_at IS NULL
-          AND state = ANY($3::text[])
-          AND session_id IS NULL
-          AND trigger->>'kind' IN ('api', 'a2a', 'mcp')
-        RETURNING id, state
-        "#,
-        principal,
-        message,
-        &active
-    )
-    .fetch_all(conn)
-    .await?;
+    let flagged: Vec<(String, String)> = sqlx::query_as(
+        "UPDATE tasks SET cancel_requested = true, \
+         cancel_message = CASE WHEN cancel_requested THEN cancel_message ELSE $2 END, updated_at = now() \
+         WHERE (parent_task_id = $4 OR (parent_task_id IS NULL AND principal = $1)) \
+         AND ended_at IS NULL AND state = ANY($3::text[]) AND session_id IS NULL \
+         AND trigger->>'kind' IN ('api', 'a2a', 'mcp') RETURNING id, state")
+        .bind(principal).bind(message).bind(&active).bind(&parent.id)
+        .fetch_all(conn).await?;
     let admitted = TaskState::Admitted.to_string();
     flagged
         .into_iter()
-        .filter(|row| row.state == admitted)
-        .map(|row| parse_id::<TaskId>("task", row.id))
+        .filter(|(_, state)| *state == admitted)
+        .map(|(id, _)| parse_id::<TaskId>("task", id))
         .collect()
 }
 
@@ -607,24 +671,19 @@ pub async fn flagged_admitted_calls(
     parent: &TaskRow,
 ) -> Result<Vec<TaskId>> {
     let principal = task_sub(&parent.org_id, &parent.project, &parent.agent, &parent.id);
-    let calls = sqlx::query!(
-        r#"
-        SELECT id
-        FROM tasks
-        WHERE principal = $1
-          AND state = 'admitted'
-          AND cancel_requested
-          AND ended_at IS NULL
-          AND session_id IS NULL
-          AND trigger->>'kind' IN ('api', 'a2a', 'mcp')
-        "#,
-        principal
+    let calls: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM tasks \
+         WHERE (parent_task_id = $2 OR (parent_task_id IS NULL AND principal = $1)) \
+         AND state = 'admitted' AND cancel_requested AND ended_at IS NULL \
+         AND session_id IS NULL AND trigger->>'kind' IN ('api', 'a2a', 'mcp')",
     )
+    .bind(principal)
+    .bind(&parent.id)
     .fetch_all(conn)
     .await?;
     calls
         .into_iter()
-        .map(|row| parse_id::<TaskId>("task", row.id))
+        .map(|id| parse_id::<TaskId>("task", id))
         .collect()
 }
 

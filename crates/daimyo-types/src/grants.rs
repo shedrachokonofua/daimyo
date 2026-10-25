@@ -29,6 +29,9 @@ pub struct GrantsFile {
     /// Resolved child-task tools declared by the pinned revision (§11a).
     #[serde(default)]
     pub calls: Vec<GrantedCall>,
+    /// Server-configured child-call budget for each parent task/turn.
+    #[serde(default, rename = "agentCallLimits")]
+    pub agent_call_limits: AgentCallLimits,
     /// The journal sink the sidecar streams progress to (§8.7); absent for
     /// tasks and sessions that do not journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +53,7 @@ impl GrantsFile {
             workload,
             grants,
             calls: Vec::new(),
+            agent_call_limits: AgentCallLimits::default(),
             journal: None,
             tool_policies: None,
             memory: None,
@@ -72,6 +76,25 @@ impl GrantsFile {
     pub fn with_tool_policies(mut self, policies: ToolPolicies) -> Self {
         self.tool_policies = Some(policies);
         self
+    }
+}
+
+/// Per-parent-turn limits enforced by the built-in agents MCP server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct AgentCallLimits {
+    /// Maximum simultaneously running calls; zero disables calls.
+    pub concurrent: u32,
+    /// Maximum admitted calls, including failures, in one turn.
+    pub total: u32,
+}
+
+impl Default for AgentCallLimits {
+    fn default() -> Self {
+        Self {
+            concurrent: 4,
+            total: 16,
+        }
     }
 }
 
@@ -355,7 +378,7 @@ mod tests {
         );
         assert_eq!(
             json,
-            r#"{"workload":{"kind":"task","id":"01J9Z8GYB2M3N4P5Q6R7S8T9V0"},"grants":[{"kind":"daimyo_api","name":"daimyo","upstream":"http://127.0.0.1:15003/","token":"task-token"}],"calls":[]}"#
+            r#"{"workload":{"kind":"task","id":"01J9Z8GYB2M3N4P5Q6R7S8T9V0"},"grants":[{"kind":"daimyo_api","name":"daimyo","upstream":"http://127.0.0.1:15003/","token":"task-token"}],"calls":[],"agentCallLimits":{"concurrent":4,"total":16}}"#
         );
         let back: GrantsFile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, file);
@@ -571,5 +594,21 @@ mod tests {
             serde_json::json!({"type": "object"})
         );
         assert_eq!(serde_json::from_value::<GrantsFile>(json).unwrap(), file);
+    }
+
+    #[test]
+    fn agent_call_limits_default_and_round_trip_in_grants() {
+        let legacy = serde_json::json!({"workload": {"kind": "task", "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"}, "grants": []});
+        let mut file: GrantsFile = serde_json::from_value(legacy).unwrap();
+        assert_eq!(file.agent_call_limits.concurrent, 4);
+        assert_eq!(file.agent_call_limits.total, 16);
+        file.agent_call_limits.concurrent = 2;
+        file.agent_call_limits.total = 7;
+        let value = serde_json::to_value(&file).unwrap();
+        assert_eq!(
+            value["agentCallLimits"],
+            serde_json::json!({"concurrent": 2, "total": 7})
+        );
+        assert_eq!(serde_json::from_value::<GrantsFile>(value).unwrap(), file);
     }
 }

@@ -68,6 +68,7 @@ fn user() -> Principal {
 
 fn task_principal(task: &str) -> Principal {
     Principal::Workload {
+        trust: Default::default(),
         org: OrgName::new(ORG).unwrap(),
         project: ProjectName::new("siege").unwrap(),
         agent: AgentName::new("siege").unwrap(),
@@ -701,6 +702,7 @@ async fn a_session_principal_creates_a_sandbox_clamped_to_the_session_expiry() {
     }
     let service = permitting_service(store.share());
     let principal = Principal::Workload {
+        trust: Default::default(),
         org: OrgName::new(ORG).unwrap(),
         project: ProjectName::new("siege").unwrap(),
         agent: AgentName::new("siege").unwrap(),

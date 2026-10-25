@@ -30,6 +30,18 @@ spec:
                     nullable: true
                     type: number
                 type: object
+              externalAgents:
+                default:
+                  allowedHosts: []
+                description: Hosts external agents may access through HTTP and MCP grants.
+                properties:
+                  allowedHosts:
+                    default: []
+                    description: Exact URL hosts allowed for HTTP and MCP grants; empty permits none.
+                    items:
+                      type: string
+                    type: array
+                type: object
               git:
                 description: |-
                   Git host the org's `git` grants point at (§9.1).

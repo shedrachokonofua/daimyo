@@ -599,6 +599,7 @@ impl Rig {
         let org = OrgName::new(ORG).unwrap();
         let project = ProjectName::new(PROJECT).unwrap();
         let spec = serde_json::to_value(OrgSpec {
+            external_agents: Default::default(),
             issuers: Vec::new(),
             namespaces: daimyo_types::crd::Namespaces {
                 config: "org-seven30".to_owned(),
@@ -666,6 +667,7 @@ impl Rig {
                 git_identity_email_domain: None,
                 tool_approval_timeout_secs: 0,
                 call_deadline_default: daimyo_engine::EngineConfig::default().deadline_default,
+                agent_call_limits: Default::default(),
                 deskplane_release_url: self.cleanup.release_url(),
                 storage: Some(S3Upstream {
                     endpoint: storage.endpoint.parse().expect("endpoint"),
@@ -790,6 +792,7 @@ async fn seed_agent(
     durability: Option<DurabilitySpec>,
 ) {
     let compiled = CompiledRevision {
+        trust: Default::default(),
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness: None,
         harness_image_custom: false,
@@ -837,6 +840,7 @@ async fn seed_agent(
         project.as_str(),
         AGENT,
         &serde_json::to_value(daimyo_types::crd::AgentSpec {
+            trust: Default::default(),
             project: project.clone(),
             description: None,
             contract: compiled.contract.clone(),
@@ -2274,6 +2278,7 @@ async fn closing_a_session_during_resume_launch_does_not_redeliver_the_canceled_
 
 async fn seed_grader(conn: &mut sqlx::PgConnection, org: &OrgName, project: &ProjectName) {
     let compiled = daimyo_config::CompiledRevision {
+        trust: Default::default(),
         image: "registry.example/grader@sha256:4f".to_owned(),
         harness: None,
         harness_image_custom: false,

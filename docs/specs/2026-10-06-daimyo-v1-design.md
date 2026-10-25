@@ -914,6 +914,14 @@ A tool call creates a child task through the loopback API (`127.0.0.1:15003`) wi
 
 The baseline permits a workload token (task or session) to cancel a child task only when the child's `owner` equals the workload principal's `sub`. The org boundary and any org forbid still apply. This permits disconnect cancellation without granting reads of the parent workload or cancellation of unrelated tasks; child event reads still require the org's task-read policy.
 
+Every child task records `parent_task_id`, exposed as `parentTaskId` in task views. Admission infers it exclusively from authenticated workload identity: a task token names its own task; a session token names the session's running, non-superseded turn, locked through child insertion. Queued, finished and superseded turns cannot become the parent. The create body cannot choose the parent. Non-workload callers create root tasks. This delegation link is distinct from a session's `parentTurn` history link.
+
+Admission walks the recorded task-parent chain before creating an agent-initiated child. A parent chain of three delegation levels already occupies the maximum depth (root, child, grandchild); another child is refused with `403 policy-denied`, naming each agent and task in the chain. Repeated task ids are also refused, so corrupt cyclic ancestry cannot loop. This applies to generic REST/MCP task creation as well as the agents tool. Under the parent row lock, admission also counts persisted agent calls and refuses the fifth concurrent or seventeenth total call with `Too many agent calls in this turn`; `[agentCalls]` configures both engine and sidecar limits. Idempotent retries return an already-created child without consuming another call.
+
+`GET /v1/tasks?parent=<task id>` filters to immediate children while retaining all existing org, scope, policy, session visibility and pagination checks. The filter grants no additional read permission. `GET /v1/workload/parent` returns only the authenticated workload's active `{task, childCalls: {total, concurrent}}`, without requiring permission to read the parent transcript. Persisted counts cover immediate agent-initiated children, with `concurrent` counting nonterminal states, allowing sidecar per-turn budgets to survive a restart. A session with no running turn is refused; the sidecar must not substitute its session id for a turn id. Child idempotency keys include this resolved task id so separate turns cannot collide.
+
+Outcome graders and follow-up attempts are trusted engine-generated children, recorded with `agent_call = false`. They retain parent links for visibility and cancellation, but do not consume agent-call counts or add delegation depth. Only a crate-internal outcome admission entry point can select this exemption; no request body or tool argument can opt out. Input validation, Cedar authorization (including external-model forbids), quotas and budgets still apply.
+
 ## 11b. No machines
 
 Daimyo has no machines: no machine API, no machine classes, no SSH or port tunnelling, no sharing or fork of persistent computers. Persistent dev environments, desktops, browsers, and computer use are external systems reached as MCP servers, granted per agent with `mcp` grants (§9.1) — for example Coder for dev workspaces, or Deskplane for desktop and browser sessions with watch and takeover URLs. Daimyo has no API specific to any of them. Their tools get the same per-tool allowlists and tool permission policies (§9.4) as any MCP server; where the allowlist must be a hard boundary, use the server's own auth to enforce it as well (§9.1). On aether, `<org>-tasks` egress is opened to each MCP server an org grants.
@@ -1149,8 +1157,9 @@ The kit runs in-cluster as a Job in the org's `<org>-tasks` namespace. Its pod c
 | `PUT`, `PATCH` | `/v1/orgs/{org}/projects/{project}/agents/{agent}` (`PUT`: complete camelCase `AgentSpec`; `PATCH`: RFC 7396 JSON Merge Patch; API-managed only for existing resources; `202` with `AgentView`, poll GET for readiness) |
 | `DELETE` | `/v1/orgs/{org}/projects/{project}/agents/{agent}` (API-managed only; `202` with an `AgentView` snapshot) |
 | `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks` |
-| `GET` | `/v1/tasks?org=&project=&agent=&state=&limit=&cursor=` |
+| `GET` | `/v1/tasks?org=&project=&agent=&state=&parent=&limit=&cursor=` (`parent` restricts to immediate delegated children without widening authorization) |
 | `GET` | `/v1/tasks/{id}` |
+| `GET` | `/v1/workload/parent` (workload identity only; active task and persisted child-call counts, §11a.8) |
 | `GET` | `/v1/tasks/{id}/events` (SSE) |
 | `POST` | `/v1/tasks/{id}:cancel` |
 | `GET`, `PUT` | `/v1/tasks/{id}/artifacts/{name}` |
@@ -1183,6 +1192,8 @@ The kit runs in-cluster as a Job in the org's `<org>-tasks` namespace. Its pod c
 An OpenAPI 3.1 document is generated from the Rust types and served at `/v1/openapi.json`; every operation documents its 4xx problem responses.
 
 Agent views (REST list/get, MCP `agents_list`/`agent_get`, and `daimyoctl` JSON output) include `labels`, the Agent CR's complete `metadata.labels` string map; unlabeled agents return `{}`. Labels are mirrored separately from the revisioned spec, and a label-only edit or removal becomes visible without a new spec generation or compiled revision. Views also expose `sessions` from `spec.sessions` when configured: `{enabled, idleTtl?, maxLifetime?}` with duration strings. An absent block means sessions are disabled. Clients can discover thread agents by requiring both `labels["orion.shdr.ch/thread"]` (the operation to invoke) and `sessions.enabled == true`.
+
+Agent views also include `trust` (`private` by default, or `external`), optional `model` (the primary `spec.harness.model` alias), `calls` (the declared operation targets, default `[]`), and `grants` (default `[]`). Each grant is exactly `{name, kind}`, where kind is `model`, `git`, `http`, `mcp`, `s3`, `tunnel`, or `kubernetes`; no grant configuration, URL, URL credentials, secret reference, or harness prompt is exposed. Image-based agents omit `model`. API-managed PUT/PATCH/DELETE responses use the same summary. `daimyoctl agents ls` includes a `TRUST` column; its JSON output preserves these fields.
 
 A request that names no org (no `/v1/orgs/{org}` segment, no `?org=`, no task or resource id that names one) takes the one org that trusts the token's issuer and accepts its claims, as `/mcp` does (§14.3). No such org is `401`; several are `422` with reason `org-required`, and the caller names one with `?org=`. `GET /v1/approvals?assignee=me&state=open` and the memory-store routes work this way.
 

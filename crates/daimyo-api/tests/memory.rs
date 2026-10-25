@@ -412,6 +412,7 @@ impl Fixture {
     async fn task_token(&self, project: &str, agent: &str, operation: &str) -> String {
         self.task_issuer
             .issue(TaskClaims {
+                trust: Default::default(),
                 org: OrgName::new(ORG).unwrap(),
                 project: ProjectName::new(project).unwrap(),
                 agent: AgentName::new(agent).unwrap(),
@@ -596,6 +597,7 @@ fn compiled_revision(operation: &str, mounts: &[MemoryMount]) -> Value {
 /// The agent spec the fixture seeds.
 fn agent_spec(project: &str, operation: &str, mounts: &[MemoryMount]) -> AgentSpec {
     AgentSpec {
+        trust: Default::default(),
         project: ProjectName::new(project).unwrap(),
         description: Some("An echo agent.".to_owned()),
         contract: "v1".to_owned(),
@@ -1941,6 +1943,7 @@ async fn session_token(fixture: &Fixture, session: &str, agent: &str, operation:
     fixture
         .task_issuer
         .issue(TaskClaims {
+            trust: Default::default(),
             org: OrgName::new(ORG).unwrap(),
             project: ProjectName::new(PROJECT).unwrap(),
             agent: AgentName::new(agent).unwrap(),

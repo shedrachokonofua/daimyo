@@ -449,19 +449,26 @@ impl Fixture {
 
     /// A task token for `org` naming `task`.
     async fn task_token(&self, org: &str, task: &TaskId) -> String {
-        self.workload_token(org, Workload::Task(task.clone())).await
+        self.workload_token(org, Workload::Task(task.clone()), Default::default())
+            .await
     }
 
     /// A session token for `org` naming `session`.
     async fn session_token(&self, org: &str, session: &SessionId) -> String {
-        self.workload_token(org, Workload::Session(session.clone()))
+        self.workload_token(org, Workload::Session(session.clone()), Default::default())
             .await
     }
 
     /// A workload token with the fixture's agent and delegation claims.
-    async fn workload_token(&self, org: &str, workload: Workload) -> String {
+    async fn workload_token(
+        &self,
+        org: &str,
+        workload: Workload,
+        trust: daimyo_types::crd::AgentTrust,
+    ) -> String {
         self.task_issuer
             .issue(TaskClaims {
+                trust,
                 org: OrgName::new(org).unwrap(),
                 project: ProjectName::new(PROJECT).unwrap(),
                 agent: AgentName::new(AGENT).unwrap(),
@@ -597,6 +604,7 @@ fn compiled_revision() -> Value {
 /// The agent spec the fixture seeds.
 fn agent_spec() -> AgentSpec {
     AgentSpec {
+        trust: Default::default(),
         project: ProjectName::new(PROJECT).unwrap(),
         description: Some("An echo agent.".to_owned()),
         contract: "v1".to_owned(),
@@ -733,6 +741,137 @@ fn tasks_path() -> String {
     format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/operations/{OPERATION}/tasks")
 }
 
+#[tokio::test]
+async fn external_task_token_can_read_only_its_own_task_not_personal_api_data() {
+    let fixture = Fixture::new().await;
+    let user = fixture.token("alice");
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks?org={ORG}"),
+            Some(&user),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = json_body(response).await;
+    let task = TaskId::new(page["items"][0]["id"].as_str().unwrap()).unwrap();
+    let token = fixture
+        .workload_token(
+            ORG,
+            Workload::Task(task.clone()),
+            daimyo_types::crd::AgentTrust::External,
+        )
+        .await;
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{task}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    for path in [
+        format!("/v1/tasks?org={ORG}"),
+        format!("/v1/orgs/{ORG}/agents"),
+        format!("/v1/orgs/{ORG}/datasets"),
+    ] {
+        let response = fixture
+            .call(request("GET", &path, Some(&token), None))
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    let mut invoke = request(
+        "POST",
+        &tasks_path(),
+        Some(&token),
+        Some(json!({"input":{"text":"no"}})),
+    );
+    invoke
+        .headers_mut()
+        .insert("idempotency-key", "external-denied".parse().unwrap());
+    assert_eq!(fixture.call(invoke).await.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn external_session_token_reads_active_turn_but_not_session_history() {
+    let fixture = Fixture::new().await;
+    let turn = seeded_task(&fixture).await;
+    let session = SessionId::generate();
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    daimyo_store::sessions::insert(
+        &mut tx,
+        &daimyo_store::sessions::NewSession {
+            id: session.clone(),
+            org: OrgName::new(ORG).unwrap(),
+            project: ProjectName::new(PROJECT).unwrap(),
+            agent: AgentName::new(AGENT).unwrap(),
+            revision: RevisionId::from_number(1).unwrap(),
+            turn_operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
+            owner: "user:alice".into(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 600,
+            max_lifetime_s: 3600,
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET session_id = $1 WHERE id = $2")
+        .bind(session.as_str())
+        .bind(turn.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let token = fixture
+        .workload_token(
+            ORG,
+            Workload::Session(session.clone()),
+            daimyo_types::crd::AgentTrust::External,
+        )
+        .await;
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{turn}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE tasks SET state = 'succeeded' WHERE id = $1")
+        .bind(turn.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{turn}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "an old turn is not the active own task"
+    );
+}
+
 /// The E2E K5c regression: with NATS unavailable, `/readyz` still answers
 /// ready within 100 ms. It reports the background checker's last probe (fed
 /// here, while the real NATS is up) instead of probing NATS itself.
@@ -851,6 +990,52 @@ async fn schema_invalid_input_is_invalid_with_errors() {
     );
 }
 
+struct PermittingAgentCalls;
+
+#[async_trait::async_trait]
+impl daimyo_engine::AuthzSource for PermittingAgentCalls {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<daimyo_authz::Authorizer>, daimyo_types::problem::Problem> {
+        Ok(Arc::new(daimyo_authz::Authorizer::new(&[("test-agent-calls".to_owned(),
+            r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#.to_owned())]).expect("policy")))
+    }
+}
+
+#[tokio::test]
+async fn direct_task_api_cannot_bypass_agent_call_concurrency_budget() {
+    let fixture = Fixture::with_authz(Arc::new(PermittingAgentCalls)).await;
+    let parent = seeded_task(&fixture).await;
+    let mut tx = fixture.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE revisions SET compiled = jsonb_set(compiled, '{calls}', $1::jsonb) WHERE org_id = $2 AND agent = $3")
+        .bind(json!([format!("{AGENT}.{OPERATION}")])).bind(ORG).bind(AGENT).execute(&mut *tx).await.expect("allowed call");
+    tx.commit().await.expect("commit");
+    let token = fixture.task_token(ORG, &parent).await;
+    for index in 0..5 {
+        let mut create = request(
+            "POST",
+            &tasks_path(),
+            Some(&token),
+            Some(json!({"input":{"text":"hi"},"agentCall":false,"internal":true})),
+        );
+        create.headers_mut().insert(
+            "idempotency-key",
+            format!("direct-call-{index}").parse().unwrap(),
+        );
+        let response = fixture.call(create).await;
+        if index < 4 {
+            assert_eq!(response.status(), StatusCode::OK);
+        } else {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                json_body(response).await["detail"],
+                "Too many agent calls in this turn"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_task_token_of_another_org_is_policy_denied() {
     let fixture = Fixture::new().await;
@@ -891,6 +1076,72 @@ async fn a_task_token_of_another_org_is_policy_denied() {
     assert_eq!(
         body.get("type").and_then(Value::as_str),
         Some("https://daimyo.home.shdr.ch/errors/policy-denied")
+    );
+}
+
+#[tokio::test]
+async fn parent_filter_and_workload_identity_do_not_accept_forged_parent_input() {
+    let fixture = Fixture::new().await;
+    let parent = seeded_task(&fixture).await;
+    let user = fixture.token("alice");
+    let mut create = request(
+        "POST",
+        &tasks_path(),
+        Some(&user),
+        Some(json!({
+            "input": {"text":"hi"}, "parentTaskId": parent, "parent": parent
+        })),
+    );
+    create
+        .headers_mut()
+        .insert("idempotency-key", "parent-filter".parse().unwrap());
+    let response = fixture.call(create).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let child = json_body(response).await;
+    assert!(
+        child.get("parentTaskId").is_none_or(Value::is_null),
+        "user input cannot forge ancestry"
+    );
+    let child_id = TaskId::new(child["id"].as_str().unwrap()).unwrap();
+    let mut tx = fixture.store.engine_tx().await.expect("tx");
+    daimyo_store::tasks::set_parent(&mut tx, &child_id, &parent)
+        .await
+        .expect("record parent");
+    tx.commit().await.expect("commit");
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks?org={ORG}&parent={parent}"),
+            Some(&user),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = json_body(response).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], child["id"]);
+    assert_eq!(page["items"][0]["parentTaskId"], json!(parent));
+    let token = fixture.task_token(ORG, &parent).await;
+    let response = fixture
+        .call(request("GET", "/v1/workload/parent", Some(&token), None))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await,
+        json!({"task":parent,"childCalls":{"total":1,"concurrent":1}})
+    );
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/workload/parent?org={ORG}"),
+            Some(&user),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(response).await["detail"],
+        "a workload identity is required"
     );
 }
 
@@ -4302,10 +4553,81 @@ async fn agent_discovery_openapi_describes_labels_and_sessions() {
     let agent = &schemas["AgentView"]["properties"];
     assert_eq!(agent["labels"]["additionalProperties"]["type"], "string");
     assert!(agent.get("sessions").is_some());
+    assert_eq!(agent["trust"]["enum"], json!(["private", "external"]));
+    for field in ["model", "calls", "grants"] {
+        assert!(agent.get(field).is_some(), "{field} is documented");
+    }
     let sessions = &schemas["AgentSessionsView"]["properties"];
     assert_eq!(sessions["enabled"]["type"], "boolean");
     assert!(sessions.get("idleTtl").is_some());
     assert!(sessions.get("maxLifetime").is_some());
+}
+
+#[tokio::test]
+async fn agent_views_expose_only_safe_configuration_summaries() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    for trust in [None, Some("external")] {
+        let mut summary = json!({
+            "harness": {"model": "safe-model", "systemPrompt": "hidden-prompt"},
+            "calls": ["personal/worker/ask"],
+            "grants": [
+                {"name": "llm", "model": {"models": ["safe-model"]}},
+                {"name": "web", "http": {"url": "https://url-user:url-password@example.com", "auth": {"secret": {"path": "secret-path", "key": "secret-key"}}}},
+                {"name": "tools", "mcp": {"url": "https://mcp-user:mcp-password@example.com", "auth": {"secret": {"path": "secret-path", "key": "secret-key"}}}},
+                {"name": "repo", "git": {}}, {"name": "bucket", "s3": {}},
+                {"name": "socket", "tunnel": {}}, {"name": "cluster", "kubernetes": {}}
+            ]
+        });
+        if let Some(trust) = trust {
+            summary["trust"] = json!(trust);
+        }
+        let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+        sqlx::query("UPDATE agents SET spec = $3 WHERE org_id = $1 AND name = $2")
+            .bind(ORG)
+            .bind(AGENT)
+            .bind(&summary)
+            .execute(&mut *tx)
+            .await
+            .expect("summary persists");
+        tx.commit().await.expect("summary commit");
+        for path in [
+            format!("/v1/orgs/{ORG}/agents"),
+            format!("/v1/orgs/{ORG}/agents/{AGENT}"),
+        ] {
+            let response = fixture
+                .call(request("GET", &path, Some(&token), None))
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = json_body(response).await;
+            let agent = &body["items"][0];
+            assert_eq!(agent["trust"], trust.unwrap_or("private"));
+            assert_eq!(agent["model"], "safe-model");
+            assert_eq!(agent["calls"], summary["calls"]);
+            assert_eq!(
+                agent["grants"],
+                json!([
+                    {"name":"llm", "kind":"model"}, {"name":"web", "kind":"http"},
+                    {"name":"tools", "kind":"mcp"}, {"name":"repo", "kind":"git"},
+                    {"name":"bucket", "kind":"s3"}, {"name":"socket", "kind":"tunnel"},
+                    {"name":"cluster", "kind":"kubernetes"}
+                ])
+            );
+            let text = body.to_string();
+            for hidden in [
+                "url-user",
+                "url-password",
+                "mcp-user",
+                "mcp-password",
+                "secret-path",
+                "secret-key",
+                "hidden-prompt",
+            ] {
+                assert!(!text.contains(hidden), "{path} leaks {hidden}: {body}");
+            }
+            assert!(agent.get("harness").is_none());
+        }
+    }
 }
 
 #[tokio::test]
@@ -4338,6 +4660,11 @@ async fn agent_views_expose_metadata_labels_including_empty_labels() {
             let body = json_body(response).await;
             assert_eq!(body["items"][0]["labels"], labels, "{path}: {body}");
             assert_eq!(body["items"][0]["sessions"], sessions, "{path}: {body}");
+            let agent = &body["items"][0];
+            assert_eq!(agent["trust"], "private");
+            assert_eq!(agent["calls"], json!([]));
+            assert_eq!(agent["grants"], json!([]));
+            assert!(agent.get("model").is_none());
         }
     }
 }

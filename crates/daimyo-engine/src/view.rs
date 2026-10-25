@@ -51,6 +51,9 @@ pub struct CreateTask {
 pub struct TaskView {
     /// Task id.
     pub id: TaskId,
+    /// Authenticated workload's task that created this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<TaskId>,
     /// Owning organization.
     pub org: OrgName,
     /// Project the agent belongs to.
@@ -115,6 +118,7 @@ impl TaskView {
     pub fn from_row(row: &TaskRow) -> Result<Self, String> {
         Ok(Self {
             id: parse("task id", &row.id)?,
+            parent_task_id: None,
             org: parse("org", &row.org_id)?,
             project: parse("project", &row.project)?,
             agent: parse("agent", &row.agent)?,
@@ -174,6 +178,8 @@ where
 pub struct ListTasks {
     /// Restrict to one organization.
     pub org: Option<OrgName>,
+    /// Restrict to children of this task; authorization is unchanged.
+    pub parent: Option<TaskId>,
     /// Restrict to one project.
     pub project: Option<ProjectName>,
     /// Restrict to one agent.

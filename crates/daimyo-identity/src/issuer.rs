@@ -22,6 +22,9 @@ use crate::signer::Signer;
 /// it is given and does not add the grace period itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskClaims {
+    /// Trust boundary pinned to the workload's revision.
+    #[serde(default)]
+    pub trust: daimyo_types::crd::AgentTrust,
     /// The workload being identified: a task or a session.
     pub workload: Workload,
     /// Organization that owns the workload.
@@ -157,6 +160,7 @@ struct TokenClaims<'a> {
     agent: &'a str,
     revision: &'a str,
     operation: &'a str,
+    trust: daimyo_types::crd::AgentTrust,
     trigger: &'a TriggerInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     act: Option<&'a Actor>,
@@ -182,6 +186,7 @@ impl<'a> TokenClaims<'a> {
             agent: claims.agent.as_str(),
             revision: claims.revision.as_str(),
             operation: claims.operation.as_str(),
+            trust: claims.trust,
             trigger: &claims.trigger,
             act: claims.act.as_ref(),
             purpose: None,

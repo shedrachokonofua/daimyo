@@ -111,6 +111,8 @@ pub struct Clients {
     pub buffered: BufferedClient,
     /// The active Kubernetes CA's connection pool, replaced on CA rotation.
     kubernetes: Arc<std::sync::Mutex<Option<(String, ProxyClient)>>>,
+    /// MCP identities and per-parent-turn child-call budgets.
+    pub(crate) agents: Arc<crate::agents::AgentState>,
 }
 
 impl Clients {
@@ -125,6 +127,7 @@ impl Clients {
             streaming: Client::builder(TokioExecutor::new()).build(connector.clone()),
             buffered: Client::builder(TokioExecutor::new()).build(connector),
             kubernetes: Arc::new(std::sync::Mutex::new(None)),
+            agents: Arc::default(),
         }
     }
 
@@ -234,7 +237,7 @@ pub async fn dispatch(
         && *request.method() == http::Method::POST
         && request.uri().path() == crate::agents::MCP_PATH
     {
-        return crate::agents::serve_mcp(grants, request).await;
+        return crate::agents::serve_mcp(grants, Arc::clone(&clients.agents), request).await;
     }
     // The built-in `daimyo` endpoint precedes every grant route (§11c.3).
     if listener.bind.port() == ports::MCP

@@ -175,17 +175,18 @@ pub(crate) async fn agents_page(
         let revisions = agent_revisions(state.store(), &path.org, &row.name).await?;
         let endpoints = agent_endpoints(state.store(), &path.org, &row.name).await?;
         let operations = agent_operations(state.store(), &path.org, &row.name, &endpoints).await?;
+        let mut summary: crate::dto::AgentSpecSummary = serde::Deserialize::deserialize(&row.spec)
+            .map_err(|err| unavailable(format!("invalid stored agent summary: {err}")))?;
         items.push(AgentView {
             name,
             project,
+            model: summary.take_model(),
+            trust: summary.trust,
+            calls: summary.calls,
+            grants: summary.grants,
             labels: row.labels,
-            sessions: serde_json::from_value(row.spec.get("sessions").cloned().unwrap_or_default())
-                .map_err(|err| unavailable(format!("invalid stored sessions: {err}")))?,
-            description: row
-                .spec
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
+            sessions: summary.sessions,
+            description: summary.description,
             revisions: redact_conditions(revisions),
             endpoints,
             operations,

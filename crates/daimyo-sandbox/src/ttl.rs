@@ -83,6 +83,7 @@ mod tests {
 
     fn task_principal() -> Principal {
         Principal::Workload {
+            trust: Default::default(),
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("siege").unwrap(),
             agent: AgentName::new("siege").unwrap(),

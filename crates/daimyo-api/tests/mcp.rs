@@ -485,6 +485,7 @@ fn compiled_revision() -> Value {
 /// The agent spec the fixture seeds.
 fn agent_spec() -> AgentSpec {
     AgentSpec {
+        trust: Default::default(),
         project: ProjectName::new(PROJECT).unwrap(),
         description: Some("An echo agent.".to_owned()),
         contract: "v1".to_owned(),
@@ -1007,6 +1008,71 @@ async fn agent_views_expose_metadata_labels_including_empty_labels() {
         let agents = call_tool(&client, "agents_list", json!({"org": ORG})).await;
         assert_eq!(agents["items"][0]["labels"], labels);
         assert_eq!(agents["items"][0]["sessions"], sessions);
+        for agent in [&agent, &agents["items"][0]] {
+            assert_eq!(agent["trust"], "private");
+            assert_eq!(agent["calls"], json!([]));
+            assert_eq!(agent["grants"], json!([]));
+            assert!(agent.get("model").is_none());
+        }
+    }
+    client.cancel().await.expect("the client closes");
+}
+
+#[tokio::test]
+async fn agent_views_expose_only_safe_configuration_summaries() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let client = mcp_client(&fixture, &token).await;
+    for trust in [None, Some("external")] {
+        let mut spec = json!({
+            "harness": {"model": "safe-model", "systemPrompt": "hidden-prompt"},
+            "calls": ["personal/worker/ask"],
+            "grants": [
+                {"name":"web", "http":{"url":"https://url-user:url-password@example.com", "auth":{"secret":{"path":"secret-path", "key":"secret-key"}}}},
+                {"name":"tools", "mcp":{"url":"https://mcp-user:mcp-password@example.com", "auth":{"secret":{"path":"secret-path", "key":"secret-key"}}}}
+            ]
+        });
+        if let Some(trust) = trust {
+            spec["trust"] = json!(trust);
+        }
+        let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+        sqlx::query("UPDATE agents SET spec = $3 WHERE org_id = $1 AND name = $2")
+            .bind(ORG)
+            .bind(AGENT)
+            .bind(&spec)
+            .execute(&mut *tx)
+            .await
+            .expect("summary persists");
+        tx.commit().await.expect("summary commit");
+        let agent = call_tool(
+            &client,
+            "agent_get",
+            json!({"org":ORG, "project":PROJECT, "agent":AGENT}),
+        )
+        .await;
+        let agents = call_tool(&client, "agents_list", json!({"org":ORG})).await;
+        for agent in [&agent, &agents["items"][0]] {
+            assert_eq!(agent["trust"], trust.unwrap_or("private"));
+            assert_eq!(agent["model"], "safe-model");
+            assert_eq!(agent["calls"], spec["calls"]);
+            assert_eq!(
+                agent["grants"],
+                json!([{"name":"web", "kind":"http"}, {"name":"tools", "kind":"mcp"}])
+            );
+            assert!(agent.get("harness").is_none());
+            let text = agent.to_string();
+            for hidden in [
+                "url-user",
+                "url-password",
+                "mcp-user",
+                "mcp-password",
+                "secret-path",
+                "secret-key",
+                "hidden-prompt",
+            ] {
+                assert!(!text.contains(hidden), "agent view leaks {hidden}: {agent}");
+            }
+        }
     }
     client.cancel().await.expect("the client closes");
 }

@@ -442,6 +442,8 @@ struct TaskTokenClaims {
     agent: String,
     revision: String,
     #[serde(default)]
+    trust: daimyo_types::crd::AgentTrust,
+    #[serde(default)]
     act: Option<Actor>,
 }
 
@@ -550,6 +552,7 @@ fn map_task(org: &OrgName, claims: TaskTokenClaims) -> Result<Principal, AuthErr
     }
     let (kind, id) = task_workload(&claims).ok_or(AuthError::InvalidTaskToken)?;
     Ok(Principal::Workload {
+        trust: claims.trust,
         org: org.clone(),
         project: ProjectName::new(&claims.project).map_err(|_| AuthError::InvalidTaskToken)?,
         agent: AgentName::new(&claims.agent).map_err(|_| AuthError::InvalidTaskToken)?,

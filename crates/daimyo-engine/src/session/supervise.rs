@@ -3342,6 +3342,7 @@ impl Guard {
     fn grant_context(&self, deadline: chrono::DateTime<Utc>) -> Result<MintContext, String> {
         let session = self.session()?;
         Ok(MintContext {
+            trust: self.compiled.trust,
             workload: Workload::Session(session.clone()),
             org: self.org()?,
             project: self.project()?,

@@ -537,6 +537,7 @@ async fn issued_task_token_verifies_as_task_principal_with_deadline_grace() {
     let act = Actor::new("user:shdrch", None);
     let token = issuer
         .issue(TaskClaims {
+            trust: Default::default(),
             org: org(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
@@ -565,6 +566,7 @@ async fn issued_task_token_verifies_as_task_principal_with_deadline_grace() {
             workload: Workload::Task(got_task),
             revision,
             act: got_act,
+            trust,
         } => {
             assert_eq!(got_org, &org());
             assert_eq!(project.as_str(), "marrow");
@@ -572,6 +574,7 @@ async fn issued_task_token_verifies_as_task_principal_with_deadline_grace() {
             assert_eq!(got_task, &task);
             assert_eq!(revision.as_str(), "r-1");
             assert_eq!(got_act, &Some(act));
+            assert_eq!(*trust, daimyo_types::crd::AgentTrust::Private);
         }
         other => panic!("expected a task principal, got {other:?}"),
     }
@@ -656,9 +659,33 @@ async fn a_session_token_authenticates_as_a_session_and_a_task_token_as_a_task()
     );
 }
 
+#[tokio::test]
+async fn external_trust_survives_signed_task_and_session_tokens() {
+    let signer = Arc::new(LocalSigner::generate([org()]));
+    let base = Url::parse("https://daimyo.example").unwrap();
+    let issuer = TaskTokenIssuer::new(base.clone(), signer.clone());
+    let auth = Authenticator::new(reqwest::Client::new(), TaskTokenVerifier::new(base, signer));
+    for workload in [
+        Workload::Task(TaskId::generate()),
+        Workload::Session(SessionId::generate()),
+    ] {
+        let mut claims = claims_for(workload);
+        claims.trust = daimyo_types::crd::AgentTrust::External;
+        let token = issuer.issue(claims).await.unwrap();
+        assert!(
+            auth.authenticate(&org(), &[], &token)
+                .await
+                .unwrap()
+                .is_external()
+        );
+        assert_eq!(jwt::unverified_claims(&token).unwrap()["trust"], "external");
+    }
+}
+
 /// Claims identifying `workload`, otherwise the same as a task token.
 fn claims_for(workload: Workload) -> TaskClaims {
     TaskClaims {
+        trust: Default::default(),
         workload,
         org: org(),
         project: ProjectName::new("marrow").unwrap(),
@@ -839,6 +866,7 @@ fn task_authenticator(signer: Arc<PerOrgSigner>) -> Authenticator {
 async fn issue_task_token(signer: Arc<PerOrgSigner>, org: &OrgName) -> String {
     TaskTokenIssuer::new(base_url(), signer)
         .issue(TaskClaims {
+            trust: Default::default(),
             org: org.clone(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
@@ -1300,6 +1328,7 @@ impl Signer for RotatingSigner {
 async fn issue_rotating_token(issuer: &TaskTokenIssuer) -> String {
     issuer
         .issue(TaskClaims {
+            trust: Default::default(),
             org: org(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),

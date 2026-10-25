@@ -51,6 +51,19 @@ impl Admission {
         Self { deps }
     }
 
+    /// The caller's active task and persisted call counts, without granting task reads.
+    pub async fn active_parent(&self, principal: &Principal) -> Result<Value, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let task = workload_parent(&mut tx, principal).await?.ok_or_else(|| {
+            Problem::new(ProblemKind::PolicyDenied).with_detail("a workload identity is required")
+        })?;
+        let (total, concurrent) = tasks::call_counts(&mut tx, &task)
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(json!({"task": task, "childCalls": {"total": total, "concurrent": concurrent}}))
+    }
+
     /// Admits one task, in the order §8.2 fixes.
     ///
     /// A repeated `idempotency_key` from the same principal returns the task
@@ -64,6 +77,25 @@ impl Admission {
         &self,
         principal: &Principal,
         req: &CreateTask,
+    ) -> Result<TaskView, Problem> {
+        self.create_task_inner(principal, req, true).await
+    }
+
+    /// Only the engine's outcome loop can exempt its generated graders/follow-ups.
+    /// Authorization still applies; no request field can select this path.
+    pub(crate) async fn create_outcome_task(
+        &self,
+        principal: &Principal,
+        req: &CreateTask,
+    ) -> Result<TaskView, Problem> {
+        self.create_task_inner(principal, req, false).await
+    }
+
+    async fn create_task_inner(
+        &self,
+        principal: &Principal,
+        req: &CreateTask,
+        agent_call: bool,
     ) -> Result<TaskView, Problem> {
         let endpoint = req.endpoint.as_deref().unwrap_or("stable");
 
@@ -236,6 +268,21 @@ impl Admission {
             }
         }
 
+        let parent = workload_parent(&mut tx, principal).await?;
+        if let Some(parent) = &parent
+            && agent_call
+        {
+            check_parent_chain(&mut tx, parent).await?;
+            let (total, concurrent) = tasks::call_counts(&mut tx, parent)
+                .await
+                .map_err(unavailable)?;
+            let limits = self.deps.cfg.agent_call_limits;
+            if total >= i64::from(limits.total) || concurrent >= i64::from(limits.concurrent) {
+                return Err(Problem::new(ProblemKind::PolicyDenied)
+                    .with_detail("Too many agent calls in this turn"));
+            }
+        }
+
         // 5. Quotas: org, then project, then agent; the first exceeded scope
         // is reported (Q4). Count-and-insert is serialized per org, so
         // concurrent admissions never overrun a limit.
@@ -257,6 +304,8 @@ impl Admission {
                 &compiled,
                 TaskState::Rejected,
                 deadline_at,
+                parent.as_ref(),
+                agent_call,
             )
             .await?;
             idempotency::release(&mut tx, key, task.as_str())
@@ -308,6 +357,8 @@ impl Admission {
                 &compiled,
                 TaskState::Rejected,
                 deadline_at,
+                parent.as_ref(),
+                agent_call,
             )
             .await?;
             idempotency::release(&mut tx, key, task.as_str())
@@ -355,6 +406,8 @@ impl Admission {
             &compiled,
             TaskState::Pending,
             deadline_at,
+            parent.as_ref(),
+            agent_call,
         )
         .await?;
         let events = TaskEvents::new(&req.org, &req.project, &req.agent, &task);
@@ -564,7 +617,11 @@ impl Admission {
                 cursor: cursor.as_deref(),
                 limit: limit as i64,
             };
-            let rows = tasks::list(&mut tx, &filter).await.map_err(unavailable)?;
+            let rows = match &query.parent {
+                Some(parent) => tasks::list_children(&mut tx, parent, &filter).await,
+                None => tasks::list(&mut tx, &filter).await,
+            }
+            .map_err(unavailable)?;
             for row in &rows {
                 if let Some(session) = &row.session_id {
                     let allowed = match readable.get(session) {
@@ -720,6 +777,12 @@ async fn authorize_task(
     )
     .await?;
     decision.or_deny()?;
+    // The external workload already passed the non-overridable own-task check.
+    // Requiring transcript access here would either break its active turn or
+    // grant it the whole session's personal history.
+    if principal.is_external() {
+        return Ok(view);
+    }
     if let Some(session) = &row.session_id {
         let session_action = match action {
             Action::TaskRead => Action::SessionRead,
@@ -789,6 +852,9 @@ pub(crate) async fn caller_context(conn: &mut PgConnection, principal: &Principa
         sandboxes: compiled.sandboxes,
         ..AuthzContext::default()
     };
+    if principal.is_external() && principal.task_id().is_none() {
+        context.external_own_task = workload_parent(conn, principal).await.ok().flatten();
+    }
     // The stores the revision mounts are the task's memory grant: it reads
     // every mount and writes only the ones attached `access: write` (§11c.3).
     for mount in &compiled.memory {
@@ -798,6 +864,83 @@ pub(crate) async fn caller_context(conn: &mut PgConnection, principal: &Principa
         }
     }
     context
+}
+
+/// Resolves only authenticated identity, never a task id supplied in input.
+pub(crate) async fn workload_parent(
+    conn: &mut PgConnection,
+    principal: &Principal,
+) -> Result<Option<TaskId>, Problem> {
+    let row = match principal.workload() {
+        None => return Ok(None),
+        Some(daimyo_types::workload::Workload::Task(task)) => tasks::get_for_update(conn, task)
+            .await
+            .map_err(unavailable)?,
+        Some(daimyo_types::workload::Workload::Session(session)) => {
+            daimyo_store::sessions::running_turn(conn, session)
+                .await
+                .map_err(unavailable)?
+        }
+    }
+    .ok_or_else(|| {
+        Problem::new(ProblemKind::PolicyDenied)
+            .with_detail("authenticated workload has no active parent task")
+    })?;
+    let Principal::Workload {
+        org,
+        project,
+        agent,
+        ..
+    } = principal
+    else {
+        unreachable!()
+    };
+    if row.org_id != org.as_str()
+        || row.project != project.as_str()
+        || row.agent != agent.as_str()
+        || row.state.is_terminal()
+    {
+        return Err(Problem::new(ProblemKind::PolicyDenied)
+            .with_detail("authenticated workload has no active parent task"));
+    }
+    row.task_id().map(Some).map_err(unavailable)
+}
+
+async fn check_parent_chain(conn: &mut PgConnection, parent: &TaskId) -> Result<(), Problem> {
+    let mut next = Some(parent.clone());
+    let mut seen = std::collections::HashSet::new();
+    let mut chain = Vec::new();
+    let mut depth = 1;
+    while let Some(id) = next {
+        let row = load_row(conn, &id).await?;
+        chain.push(format!("{} ({})", row.agent, id));
+        if !seen.insert(id.clone()) {
+            chain.reverse();
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail(format!(
+                    "Agent call depth limit (3) reached: {}",
+                    chain.join(" -> ")
+                ))
+                .with_extra("chain", json!(chain)));
+        }
+        next = match tasks::parent_link(conn, &id).await.map_err(unavailable)? {
+            Some((parent, agent_call)) => {
+                depth += usize::from(agent_call);
+                Some(parent)
+            }
+            None => None,
+        };
+    }
+    if depth >= 3 {
+        chain.reverse();
+        return Err(Problem::new(ProblemKind::PolicyDenied)
+            .with_detail(format!(
+                "Agent call depth limit (3) reached: {}",
+                chain.join(" -> ")
+            ))
+            .with_extra("chain", json!(chain)));
+    }
+    Ok(())
 }
 
 trait DecisionExt {
@@ -922,6 +1065,8 @@ async fn insert_task(
     compiled: &CompiledRevision,
     state: TaskState,
     deadline: DateTime<Utc>,
+    parent: Option<&TaskId>,
+    agent_call: bool,
 ) -> Result<(), Problem> {
     tasks::insert(
         conn,
@@ -953,6 +1098,17 @@ async fn insert_task(
     )
     .await
     .map_err(unavailable)?;
+    if let Some(parent) = parent {
+        if agent_call {
+            tasks::set_parent(conn, id, parent)
+                .await
+                .map_err(unavailable)?;
+        } else {
+            tasks::set_system_parent(conn, id, parent)
+                .await
+                .map_err(unavailable)?;
+        }
+    }
     Ok(())
 }
 
@@ -1230,6 +1386,7 @@ async fn load_view(conn: &mut PgConnection, task: &TaskId) -> Result<TaskView, P
 /// The task view, with its grades once it has ended (§6.4).
 async fn view_of(row: &tasks::TaskRow, conn: &mut PgConnection) -> Result<TaskView, Problem> {
     let mut view = TaskView::from_row(row).map_err(row_unreadable)?;
+    view.parent_task_id = tasks::parent(conn, &view.id).await.map_err(unavailable)?;
     if row.state.is_terminal()
         && row.outcome.is_some()
         && let Ok(task) = row.task_id()

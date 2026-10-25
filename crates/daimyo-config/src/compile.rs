@@ -108,6 +108,8 @@ pub mod reason {
     /// A harness agent declares something its kind cannot run, e.g. a
     /// `kubernetes` grant on a molecule agent (SPEC-0003 §10).
     pub const HARNESS_UNSUPPORTED: &str = "HarnessUnsupported";
+    /// An external agent requests a capability outside its trust boundary.
+    pub const EXTERNAL_AGENT_GRANT_DENIED: &str = "ExternalAgentGrantDenied";
     /// Validation passed.
     pub const VALID: &str = "Valid";
 }
@@ -177,6 +179,8 @@ pub enum ConditionReason {
     GrantNameReserved,
     /// A harness agent declares something its kind cannot run (SPEC-0003 §10).
     HarnessUnsupported,
+    /// An external agent requests a capability outside its trust boundary.
+    ExternalAgentGrantDenied,
 }
 
 impl ConditionReason {
@@ -213,6 +217,7 @@ impl ConditionReason {
             Self::KubernetesGrantInvalid => reason::KUBERNETES_GRANT_INVALID,
             Self::GrantNameReserved => reason::GRANT_NAME_RESERVED,
             Self::HarnessUnsupported => reason::HARNESS_UNSUPPORTED,
+            Self::ExternalAgentGrantDenied => reason::EXTERNAL_AGENT_GRANT_DENIED,
         }
     }
 }
@@ -400,6 +405,9 @@ pub struct CompiledOperation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompiledRevision {
+    /// Trust boundary pinned with the revision; legacy revisions are private.
+    #[serde(default, skip_serializing_if = "private_trust")]
+    pub trust: daimyo_types::crd::AgentTrust,
     /// Image reference, a digest once the revision is ready. For a harness
     /// agent, the agent's `harness.image` when set, else the server's
     /// built-in image for its kind (§6.3).
@@ -466,8 +474,13 @@ pub async fn compile_revision(
     bundle_contents: Option<&Value>,
     schemas: &dyn SchemaResolver,
     harness_images: &HarnessImages,
+    external_allowed_hosts: &[String],
 ) -> Result<CompiledRevision, Vec<Condition>> {
     let mut conditions = Vec::new();
+    conditions.extend(validate_external_agent_grants(
+        agent,
+        external_allowed_hosts,
+    ));
     if let Err(message) = agent.resources.validate() {
         conditions.push(Condition::new(
             "Ready",
@@ -644,6 +657,7 @@ pub async fn compile_revision(
     }
 
     Ok(seal(CompiledRevision {
+        trust: agent.trust,
         image,
         harness: agent.harness.as_ref().map(|harness| harness.kind),
         harness_image_custom: agent
@@ -669,6 +683,67 @@ pub async fn compile_revision(
             .filter(|entries| !entries.is_empty()),
         content_hash: String::new(),
     }))
+}
+
+/// Refuses external agents' personal capabilities and non-allowlisted URL hosts.
+pub fn validate_external_agent_grants(
+    agent: &AgentSpec,
+    allowed_hosts: &[String],
+) -> Vec<Condition> {
+    if agent.trust != daimyo_types::crd::AgentTrust::External {
+        return Vec::new();
+    }
+    let mut failures = Vec::new();
+    let mut deny = |grant: String| {
+        failures.push(not_ready(
+            ConditionReason::ExternalAgentGrantDenied,
+            format!("external agent may not hold grant {grant}"),
+        ))
+    };
+    for grant in &agent.grants {
+        let kinds = [
+            grant.model.is_some(),
+            grant.http.is_some(),
+            grant.mcp.is_some(),
+            grant.git.is_some(),
+            grant.s3.is_some(),
+            grant.tunnel.is_some(),
+            grant.kubernetes.is_some(),
+        ];
+        let allowed = kinds.iter().filter(|set| **set).count() == 1
+            && (grant.model.is_some()
+                || grant
+                    .http
+                    .as_ref()
+                    .map(|http| &http.base_url)
+                    .or_else(|| grant.mcp.as_ref().map(|mcp| &mcp.url))
+                    .is_some_and(|url| {
+                        url.host_str().is_some_and(|host| {
+                            allowed_hosts.iter().any(|allowed| {
+                                url::Host::parse(allowed)
+                                    .ok()
+                                    .is_some_and(|allowed| allowed.to_string() == host)
+                            })
+                        })
+                    }));
+        if !allowed {
+            deny(grant.name.clone());
+        }
+    }
+    for mount in &agent.memory {
+        deny(format!("memory:{}", mount.store));
+    }
+    for call in &agent.calls {
+        deny(format!("calls:{call}"));
+    }
+    for sandbox in &agent.sandboxes {
+        deny(format!("sandboxes:{sandbox}"));
+    }
+    failures
+}
+
+fn private_trust(trust: &daimyo_types::crd::AgentTrust) -> bool {
+    *trust == daimyo_types::crd::AgentTrust::Private
 }
 
 /// Fills in `content_hash` from the canonical JSON of every other field.
@@ -1235,6 +1310,7 @@ mod tests {
 
     fn agent(image: &str) -> AgentSpec {
         AgentSpec {
+            trust: Default::default(),
             project: ProjectName::new("marrow").unwrap(),
             description: None,
             contract: "v1".to_owned(),
@@ -1313,6 +1389,7 @@ mod tests {
             Some(&json!({})),
             &InMemorySchemas::new(),
             &harness_images(),
+            &[],
         )
         .await
     }
@@ -1330,6 +1407,7 @@ mod tests {
             Some(&json!({"prompt": "hi"})),
             &InMemorySchemas::new(),
             &no_harness_images(),
+            &[],
         )
         .await
         .expect_err("tag image");
@@ -1385,12 +1463,24 @@ mod tests {
         let agent = agent(&format!("registry.example/marrow@{DIGEST}"));
         let contents = json!({"prompt": "hi", "n": 1});
         let images = no_harness_images();
-        let first = compile_revision(&agent, Some(&contents), &InMemorySchemas::new(), &images)
-            .await
-            .unwrap();
-        let second = compile_revision(&agent, Some(&contents), &InMemorySchemas::new(), &images)
-            .await
-            .unwrap();
+        let first = compile_revision(
+            &agent,
+            Some(&contents),
+            &InMemorySchemas::new(),
+            &images,
+            &[],
+        )
+        .await
+        .unwrap();
+        let second = compile_revision(
+            &agent,
+            Some(&contents),
+            &InMemorySchemas::new(),
+            &images,
+            &[],
+        )
+        .await
+        .unwrap();
         assert_eq!(first.content_hash, second.content_hash);
         assert_eq!(first.content_hash.len(), 64);
     }
@@ -1420,6 +1510,7 @@ mod tests {
             Some(&json!({"b": 1, "a": {"d": 1, "c": 2}})),
             &InMemorySchemas::new(),
             &images,
+            &[],
         )
         .await
         .unwrap();
@@ -1428,6 +1519,7 @@ mod tests {
             Some(&json!({"a": {"c": 2, "d": 1}, "b": 1})),
             &InMemorySchemas::new(),
             &images,
+            &[],
         )
         .await
         .unwrap();
@@ -1441,6 +1533,7 @@ mod tests {
             None,
             &InMemorySchemas::new(),
             &no_harness_images(),
+            &[],
         )
         .await
         .expect_err("missing bundle");
@@ -1482,9 +1575,15 @@ mod tests {
         });
         let mut schemas = InMemorySchemas::new();
         schemas.insert("schemas", "say.input.json", schema());
-        let compiled = compile_revision(&agent, Some(&json!({})), &schemas, &no_harness_images())
-            .await
-            .unwrap();
+        let compiled = compile_revision(
+            &agent,
+            Some(&json!({})),
+            &schemas,
+            &no_harness_images(),
+            &[],
+        )
+        .await
+        .unwrap();
         assert_eq!(compiled.operations[0].input_schema, schema());
     }
 
@@ -1535,6 +1634,7 @@ mod tests {
             Some(&json!({})),
             &InMemorySchemas::new(),
             &no_harness_images(),
+            &[],
         )
         .await
         .expect("a custom harness image compiles without a configured one");
@@ -1585,6 +1685,7 @@ mod tests {
             Some(&json!({})),
             &InMemorySchemas::new(),
             &other,
+            &[],
         )
         .await
         .unwrap();
@@ -1648,7 +1749,7 @@ mod tests {
 
         let mut maps = InMemorySchemas::new();
         maps.insert_text("researcher", "prompt.md", "Cite every claim.");
-        let compiled = compile_revision(&spec, Some(&json!({})), &maps, &harness_images())
+        let compiled = compile_revision(&spec, Some(&json!({})), &maps, &harness_images(), &[])
             .await
             .unwrap();
         assert_eq!(
@@ -1711,6 +1812,7 @@ mod tests {
             Some(&json!({})),
             &ForbiddenConfigMaps,
             &harness_images(),
+            &[],
         )
         .await
         .expect_err("configmap forbidden");
@@ -1737,6 +1839,7 @@ mod tests {
             Some(&bundle),
             &InMemorySchemas::new(),
             &harness_images(),
+            &[],
         )
         .await
         .unwrap();
@@ -1751,6 +1854,7 @@ mod tests {
             Some(&json!({})),
             &InMemorySchemas::new(),
             &harness_images(),
+            &[],
         )
         .await
         .expect_err("skill missing");
@@ -1996,7 +2100,14 @@ mod tests {
     async fn compile_molecule(agent: &AgentSpec) -> Result<CompiledRevision, Vec<Condition>> {
         let images =
             HarnessImages::from([(HarnessKind::Molecule, format!("molecule-agent@{DIGEST}"))]);
-        compile_revision(agent, Some(&json!({})), &InMemorySchemas::new(), &images).await
+        compile_revision(
+            agent,
+            Some(&json!({})),
+            &InMemorySchemas::new(),
+            &images,
+            &[],
+        )
+        .await
     }
 
     #[tokio::test]

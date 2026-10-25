@@ -29,6 +29,18 @@ pub struct AgentDoc {
     /// Session opt-in and bounds from the Agent spec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<daimyo_types::crd::SessionsSpec>,
+    /// Trust boundary; absent values default to private.
+    #[serde(default)]
+    pub trust: daimyo_types::crd::AgentTrust,
+    /// The harness's primary model alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Declared operation calls.
+    #[serde(default)]
+    pub calls: Vec<String>,
+    /// Grant names and kinds only.
+    #[serde(default)]
+    pub grants: Vec<AgentGrantDoc>,
     /// The agent's revisions.
     #[serde(default)]
     pub revisions: Vec<RevisionDoc>,
@@ -37,10 +49,41 @@ pub struct AgentDoc {
     pub endpoints: Vec<EndpointDoc>,
 }
 
+/// A grant summary with no credential-bearing configuration.
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct AgentGrantDoc {
+    /// Declared grant name.
+    pub name: String,
+    /// Capability kind, without upstream or credential configuration.
+    pub kind: String,
+}
+
 #[cfg(test)]
 mod agent_doc_tests {
     use super::AgentDoc;
     use serde_json::json;
+
+    #[test]
+    fn agent_json_preserves_safe_configuration_summaries() {
+        let doc: AgentDoc = serde_json::from_value(json!({
+            "name":"worker", "project":"personal", "trust":"external",
+            "model":"safe-model", "calls":["personal/worker/ask"],
+            "grants":[{"name":"web", "kind":"http"}]
+        }))
+        .unwrap();
+        let output = serde_json::to_value(doc).unwrap();
+        assert_eq!(output["trust"], "external");
+        assert_eq!(output["model"], "safe-model");
+        assert_eq!(output["calls"], json!(["personal/worker/ask"]));
+        assert_eq!(output["grants"], json!([{"name":"web", "kind":"http"}]));
+        let empty: AgentDoc =
+            serde_json::from_value(json!({"name":"worker", "project":"personal"})).unwrap();
+        let output = serde_json::to_value(empty).unwrap();
+        assert_eq!(output["trust"], "private");
+        assert_eq!(output["calls"], json!([]));
+        assert_eq!(output["grants"], json!([]));
+        assert!(output.get("model").is_none());
+    }
 
     #[test]
     fn agent_json_preserves_labels_and_session_opt_in() {
@@ -218,6 +261,10 @@ pub async fn agents(
                 &[
                     ("NAME", |a: &AgentDoc| a.name.clone()),
                     ("PROJECT", |a: &AgentDoc| a.project.clone()),
+                    ("TRUST", |a: &AgentDoc| match a.trust {
+                        daimyo_types::crd::AgentTrust::Private => "private".to_owned(),
+                        daimyo_types::crd::AgentTrust::External => "external".to_owned(),
+                    }),
                     ("REVISION", |a: &AgentDoc| {
                         a.revisions
                             .first()

@@ -68,6 +68,7 @@ fn authenticated_routes(
             post(tasks::create_task),
         )
         .route("/v1/tasks", get(tasks::list_tasks))
+        .route("/v1/workload/parent", get(tasks::workload_parent))
         // The cancel route is `POST /v1/tasks/{id}:cancel`. A path parameter
         // spans a whole segment, so the `:cancel` suffix arrives inside `id`
         // and the handler strips it.

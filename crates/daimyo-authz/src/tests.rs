@@ -50,6 +50,7 @@ fn service(org_name: &str, id: &str) -> Principal {
 
 fn task_principal(org_name: &str) -> Principal {
     Principal::Workload {
+        trust: Default::default(),
         org: org(org_name),
         project: project("marrow"),
         agent: agent("marrow"),
@@ -61,6 +62,7 @@ fn task_principal(org_name: &str) -> Principal {
 
 fn session_principal(org_name: &str) -> Principal {
     Principal::Workload {
+        trust: Default::default(),
         org: org(org_name),
         project: project("marrow"),
         agent: agent("marrow"),
@@ -104,6 +106,90 @@ fn request(principal: Principal, action: Action, resource: Resource) -> AuthzReq
         resource,
         context: AuthzContext::default(),
     }
+}
+
+#[test]
+fn external_workloads_cannot_escape_own_task_even_with_org_permits() {
+    let authz = authorizer(&[("wide", "permit(principal, action, resource);")]);
+    let mut principal = task_principal("personal");
+    if let Principal::Workload { trust, .. } = &mut principal {
+        *trust = daimyo_types::crd::AgentTrust::External;
+    }
+    assert!(
+        authz
+            .evaluate(&request(
+                principal.clone(),
+                Action::TaskRead,
+                task_resource("personal", "user:owner")
+            ))
+            .allowed
+    );
+    assert!(
+        !authz
+            .evaluate(&request(
+                principal.clone(),
+                Action::AgentRead,
+                agent_resource("personal")
+            ))
+            .allowed
+    );
+    assert!(
+        !authz
+            .evaluate(&request(
+                principal.clone(),
+                Action::DatasetRead,
+                Resource::Dataset {
+                    org: org("personal"),
+                    name: "private".into()
+                }
+            ))
+            .allowed
+    );
+    let mut other = task_resource("personal", "user:owner");
+    if let Resource::Task { task, .. } = &mut other {
+        *task = TaskId::generate();
+    }
+    assert!(
+        !authz
+            .evaluate(&request(principal.clone(), Action::TaskRead, other))
+            .allowed
+    );
+    assert!(
+        !authz
+            .evaluate(&request(
+                principal,
+                Action::TaskRead,
+                task_resource("elsewhere", "user:owner")
+            ))
+            .allowed
+    );
+}
+
+#[test]
+fn external_session_scope_requires_server_resolved_active_turn() {
+    let authz = authorizer(&[("wide", "permit(principal, action, resource);")]);
+    let mut principal = session_principal("personal");
+    if let Principal::Workload { trust, .. } = &mut principal {
+        *trust = daimyo_types::crd::AgentTrust::External;
+    }
+    let mut req = request(
+        principal,
+        Action::TaskRead,
+        task_resource("personal", "user:owner"),
+    );
+    assert!(!authz.evaluate(&req).allowed);
+    req.context.external_own_task = Some(task_id());
+    assert!(authz.evaluate(&req).allowed);
+    req.resource = Resource::Artifact {
+        org: org("personal"),
+        id: "result".into(),
+        task: task_id(),
+    };
+    req.action = Action::ArtifactWrite;
+    assert!(authz.evaluate(&req).allowed);
+    req.resource = agent_resource("personal");
+    req.action = Action::AgentRead;
+    assert!(!authz.evaluate(&req).allowed);
 }
 
 fn authorizer(policies: &[(&str, &str)]) -> Authorizer {

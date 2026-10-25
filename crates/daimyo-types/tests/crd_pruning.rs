@@ -325,6 +325,42 @@ fn chart_crds_match_the_generated_crds() {
     }
 }
 
+#[test]
+fn trust_and_external_host_policy_survive_structural_pruning() {
+    let crds = chart_crds();
+    let spec_schema = |kind: &str| {
+        let (_, crd) = crds
+            .iter()
+            .find(|(name, _)| name == kind)
+            .expect("chart CRD");
+        &version_schema(crd, "v1alpha1").expect("served version")["properties"]["spec"]
+    };
+    let agent_schema = spec_schema("Agent");
+    for trust in ["private", "external"] {
+        let spec = serde_json::json!({"project": "personal", "trust": trust});
+        check_spec::<AgentSpec>(&spec, agent_schema).expect("trust survives pruning");
+    }
+    let default_agent: AgentSpec = serde_json::from_value(serde_json::json!({
+        "project": "personal"
+    }))
+    .expect("legacy agent spec");
+    assert_eq!(
+        serde_json::to_value(default_agent).expect("agent serializes")["trust"],
+        "private"
+    );
+    let host_schema = &spec_schema("Org")["properties"]["externalAgents"];
+    let mut policy = serde_json::json!({"allowedHosts": ["tools.example.org"]});
+    let expected = policy.clone();
+    let mut pruner = Pruner {
+        dropped: Vec::new(),
+        errors: Vec::new(),
+    };
+    pruner.prune(&mut policy, host_schema, "spec.externalAgents");
+    assert!(pruner.dropped.is_empty(), "{:?}", pruner.dropped);
+    assert!(pruner.errors.is_empty(), "{:?}", pruner.errors);
+    assert_eq!(policy, expected);
+}
+
 fn duration(text: &str) -> Duration {
     Duration::parse(text).expect("valid duration")
 }

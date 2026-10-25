@@ -32,6 +32,9 @@ pub enum Principal {
     /// The workload identity of a task or a session, presented through the
     /// sidecar.
     Workload {
+        /// Signed trust boundary of the pinned revision; legacy tokens are private.
+        #[serde(default)]
+        trust: crate::crd::AgentTrust,
         /// Organization that owns the workload.
         org: OrgName,
         /// Project the agent belongs to.
@@ -94,6 +97,17 @@ impl Principal {
     /// principal has none: its identity is a session, never a task.
     pub fn task_id(&self) -> Option<&TaskId> {
         self.workload().and_then(Workload::task)
+    }
+
+    /// Whether the workload runs an external model and has own-task-only API access.
+    pub fn is_external(&self) -> bool {
+        matches!(
+            self,
+            Self::Workload {
+                trust: crate::crd::AgentTrust::External,
+                ..
+            }
+        )
     }
 }
 
@@ -197,6 +211,7 @@ mod tests {
     #[test]
     fn task_sub_is_the_task_path() {
         let principal = Principal::Workload {
+            trust: Default::default(),
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
@@ -218,6 +233,7 @@ mod tests {
     fn session_sub_uses_the_session_prefix() {
         let session = crate::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap();
         let principal = Principal::Workload {
+            trust: Default::default(),
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),

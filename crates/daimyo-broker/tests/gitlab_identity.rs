@@ -248,6 +248,7 @@ fn context() -> TaskContext {
 }
 fn mint_context(task: &TaskContext) -> MintContext {
     MintContext {
+        trust: Default::default(),
         workload: daimyo_types::workload::Workload::Task(task.id.clone()),
         org: task.org.clone(),
         project: task.project.clone(),

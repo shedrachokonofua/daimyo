@@ -388,7 +388,7 @@ pub async fn admit_list(
     action: Action,
     org: &OrgName,
 ) -> Result<(), Problem> {
-    if principal.org() == org {
+    if principal.org() == org && !principal.is_external() {
         return Ok(());
     }
     let decision = authorizer
@@ -408,7 +408,11 @@ pub async fn admit_list(
         })?;
     // Rule 1 is a forbid, so the decision is a deny; the refusal holds either way.
     Err(Problem::new(ProblemKind::PolicyDenied)
-        .with_detail(foreign_org_detail(principal))
+        .with_detail(if principal.is_external() {
+            "external agents may access only their own task".to_owned()
+        } else {
+            foreign_org_detail(principal)
+        })
         .with_extra("policies", json!(decision.policy_ids)))
 }
 

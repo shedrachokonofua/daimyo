@@ -1930,8 +1930,10 @@ async fn unavailable_live_broker_still_replays_and_pings() {
         .drain()
         .await
         .unwrap();
+    // This request also compiles Cedar authorization (about 2s alone), outside
+    // the handler's separate 1s live-subscription deadline. Allow setup headroom.
     let response = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(10),
         fixture.call(request(
             "GET",
             &format!("/v1/sessions/{session}/events"),

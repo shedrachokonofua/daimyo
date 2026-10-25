@@ -261,7 +261,7 @@ impl daimyo_engine::SandboxCleaner for RecordingCleaner {
 /// grants, so tests can read the minted task token.
 struct GrantsCaptor {
     inner: daimyo_launcher::FakeBackend,
-    grants: Mutex<Vec<IssuedGrant>>,
+    grants: Mutex<std::collections::BTreeMap<String, Vec<IssuedGrant>>>,
     env: Mutex<std::collections::BTreeMap<String, String>>,
     files: Mutex<Option<String>>,
 }
@@ -270,7 +270,7 @@ impl GrantsCaptor {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: daimyo_launcher::FakeBackend::new(),
-            grants: Mutex::new(Vec::new()),
+            grants: Mutex::new(std::collections::BTreeMap::new()),
             env: Mutex::new(std::collections::BTreeMap::new()),
             files: Mutex::new(None),
         })
@@ -281,11 +281,12 @@ impl GrantsCaptor {
         self.files.lock().expect("lock").clone()
     }
 
-    /// The Daimyo API grant's task token from the captured launch spec.
-    fn daimyo_api_token(&self) -> Option<String> {
+    /// Select by task: the engine may launch both the parent and the child.
+    fn daimyo_api_token(&self, task: &TaskId) -> Option<String> {
         self.grants
             .lock()
             .expect("lock")
+            .get(task.as_str())?
             .iter()
             .find_map(|grant| match grant {
                 IssuedGrant::DaimyoApi { token, .. } => Some(token.expose().to_owned()),
@@ -297,7 +298,10 @@ impl GrantsCaptor {
 #[async_trait]
 impl Backend for GrantsCaptor {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        *self.grants.lock().expect("lock") = spec.grants.grants.clone();
+        self.grants
+            .lock()
+            .expect("lock")
+            .insert(spec.target.workload.to_string(), spec.grants.grants.clone());
         *self.env.lock().expect("lock") = spec.env.clone();
         *self.files.lock().expect("lock") = spec.files.clone();
         self.inner.start(spec).await
@@ -405,6 +409,7 @@ impl Harness {
         let project = ProjectName::new(PROJECT).unwrap();
 
         let mut spec = serde_json::to_value(OrgSpec {
+            external_agents: Default::default(),
             issuers: Vec::new(),
             namespaces: daimyo_types::crd::Namespaces {
                 config: "org-seven30".to_owned(),
@@ -932,6 +937,7 @@ async fn seed_operation(
     grants: Vec<GrantSpec>,
 ) {
     let compiled = daimyo_config::CompiledRevision {
+        trust: Default::default(),
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness: None,
         harness_image_custom: false,
@@ -1872,6 +1878,280 @@ async fn policy_denial_creates_no_row() {
     assert_eq!(count, 0, "a denied request creates no task row");
 }
 
+#[tokio::test]
+async fn direct_workload_admission_serializes_concurrent_and_total_call_limits() {
+    let harness = Harness::new(None).await;
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    seed_agent(
+        &mut tx,
+        &harness.org,
+        &harness.project,
+        "caller",
+        json!({"type":"object"}),
+        vec!["marrow.say".into()],
+    )
+    .await;
+    tx.commit().await.expect("seed");
+    let mut deps = harness.deps_with_backend_and_authz(
+        Duration::from_secs(30),
+        harness.backend.clone() as Arc<dyn Backend>,
+        harness.permitting_task_invoke(),
+    );
+    Arc::get_mut(&mut deps).unwrap().cfg.agent_call_limits =
+        daimyo_types::grants::AgentCallLimits {
+            concurrent: 1,
+            total: 2,
+        };
+    let admission = Admission::new(deps);
+    let parent = admission
+        .create_task(&harness.principal(), &harness.request("caller", json!({})))
+        .await
+        .expect("parent");
+    let caller = Principal::Workload {
+        trust: Default::default(),
+        org: harness.org.clone(),
+        project: harness.project.clone(),
+        agent: AgentName::new("caller").unwrap(),
+        workload: Workload::Task(parent.id.clone()),
+        revision: RevisionId::from_number(1).unwrap(),
+        act: None,
+    };
+    let first_request = harness.request(AGENT, json!({}));
+    let second_request = harness.request(AGENT, json!({}));
+    let (first, second) = tokio::join!(
+        admission.create_task(&caller, &first_request),
+        admission.create_task(&caller, &second_request)
+    );
+    let (child, error) = match (first, second) {
+        (Ok(child), Err(error)) | (Err(error), Ok(child)) => (child, error),
+        other => panic!("expected one admitted call: {other:?}"),
+    };
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("Too many agent calls in this turn")
+    );
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE tasks SET state = 'succeeded', ended_at = now() WHERE id = $1")
+        .bind(child.id.as_str())
+        .execute(&mut *tx)
+        .await
+        .expect("finish child");
+    tx.commit().await.expect("commit");
+    let second = admission
+        .create_task(&caller, &harness.request(AGENT, json!({})))
+        .await
+        .expect("second total call");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE tasks SET state = 'succeeded', ended_at = now() WHERE id = $1")
+        .bind(second.id.as_str())
+        .execute(&mut *tx)
+        .await
+        .expect("finish child");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        admission
+            .create_task(&caller, &harness.request(AGENT, json!({})))
+            .await
+            .expect_err("total exhausted")
+            .detail
+            .as_deref(),
+        Some("Too many agent calls in this turn")
+    );
+}
+
+#[tokio::test]
+async fn session_children_follow_the_running_turn_not_queued_or_previous_turns() {
+    let harness = Harness::new(None).await;
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    seed_agent(
+        &mut tx,
+        &harness.org,
+        &harness.project,
+        "caller",
+        json!({"type":"object"}),
+        vec!["marrow.say".into()],
+    )
+    .await;
+    let session = daimyo_types::ids::SessionId::generate();
+    daimyo_store::sessions::insert(
+        &mut tx,
+        &daimyo_store::sessions::NewSession {
+            id: session.clone(),
+            org: harness.org.clone(),
+            project: harness.project.clone(),
+            agent: AgentName::new("caller").unwrap(),
+            revision: RevisionId::from_number(1).unwrap(),
+            turn_operation: OperationName::new("say").unwrap(),
+            owner: harness.principal().sub(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 3600,
+            max_lifetime_s: 86400,
+            expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+        },
+    )
+    .await
+    .expect("session");
+    tx.commit().await.expect("seed");
+    let admission = Admission::new(harness.deps_with_backend_and_authz(
+        Duration::from_secs(30),
+        harness.backend.clone() as Arc<dyn Backend>,
+        harness.permitting_task_invoke(),
+    ));
+    let running = admission
+        .create_task(&harness.principal(), &harness.request("caller", json!({})))
+        .await
+        .expect("running turn");
+    let queued = admission
+        .create_task(&harness.principal(), &harness.request("caller", json!({})))
+        .await
+        .expect("queued turn");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE tasks SET session_id = $1, state = CASE WHEN id = $2 THEN 'running' ELSE 'pending' END WHERE id = $2 OR id = $3")
+        .bind(session.as_str()).bind(running.id.as_str()).bind(queued.id.as_str()).execute(&mut *tx).await.expect("turns");
+    tx.commit().await.expect("turns commit");
+    let caller = Principal::Workload {
+        trust: Default::default(),
+        org: harness.org.clone(),
+        project: harness.project.clone(),
+        agent: AgentName::new("caller").unwrap(),
+        workload: Workload::Session(session),
+        revision: RevisionId::from_number(1).unwrap(),
+        act: None,
+    };
+    let child = admission
+        .create_task(&caller, &harness.request(AGENT, json!({})))
+        .await
+        .expect("child");
+    assert_eq!(child.parent_task_id, Some(running.id.clone()));
+    assert_eq!(
+        admission.active_parent(&caller).await.expect("parent"),
+        json!({"task":running.id,"childCalls":{"total":1,"concurrent":1}})
+    );
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let parent_row = tasks::get(&mut tx, &running.id)
+        .await
+        .expect("parent read")
+        .expect("parent");
+    tasks::cancel_calls(&mut tx, &parent_row, TaskState::Canceled)
+        .await
+        .expect("cascade");
+    let canceled: bool = sqlx::query_scalar("SELECT cancel_requested FROM tasks WHERE id = $1")
+        .bind(child.id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .expect("cancel flag");
+    assert!(
+        canceled,
+        "canceling a turn cascades to its session-token children"
+    );
+    sqlx::query("UPDATE tasks SET state = 'succeeded' WHERE id = $1")
+        .bind(running.id.as_str())
+        .execute(&mut *tx)
+        .await
+        .expect("end turn");
+    tx.commit().await.expect("end commit");
+    assert!(
+        admission.active_parent(&caller).await.is_err(),
+        "queued turns are not active parents"
+    );
+    assert!(
+        admission
+            .create_task(&caller, &harness.request(AGENT, json!({})))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn delegation_depth_and_cycles_are_refused_with_the_recorded_chain() {
+    let harness = Harness::new(None).await;
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    seed_agent(
+        &mut tx,
+        &harness.org,
+        &harness.project,
+        "caller",
+        json!({"type":"object"}),
+        vec!["caller.say".into()],
+    )
+    .await;
+    tx.commit().await.expect("seed");
+    let admission = Admission::new(harness.deps_with_backend_and_authz(
+        Duration::from_secs(30),
+        harness.backend.clone() as Arc<dyn Backend>,
+        harness.permitting_task_invoke(),
+    ));
+    let root = admission
+        .create_task(&harness.principal(), &harness.request("caller", json!({})))
+        .await
+        .expect("root");
+    let workload = |id: TaskId| Principal::Workload {
+        trust: Default::default(),
+        org: harness.org.clone(),
+        project: harness.project.clone(),
+        agent: AgentName::new("caller").unwrap(),
+        workload: Workload::Task(id),
+        revision: RevisionId::from_number(1).unwrap(),
+        act: None,
+    };
+    let child = admission
+        .create_task(
+            &workload(root.id.clone()),
+            &harness.request("caller", json!({})),
+        )
+        .await
+        .expect("child");
+    let grandchild = admission
+        .create_task(
+            &workload(child.id.clone()),
+            &harness.request("caller", json!({})),
+        )
+        .await
+        .expect("third level");
+    let error = admission
+        .create_task(
+            &workload(grandchild.id.clone()),
+            &harness.request("caller", json!({})),
+        )
+        .await
+        .expect_err("fourth level refused");
+    let detail = error.detail.expect("chain detail");
+    for id in [&root.id, &child.id, &grandchild.id] {
+        assert!(detail.contains(id.as_str()), "{detail}");
+    }
+    assert!(detail.contains("caller"));
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    daimyo_store::tasks::set_parent(&mut tx, &root.id, &child.id)
+        .await
+        .expect("legacy cycle");
+    tx.commit().await.expect("cycle");
+    assert!(
+        admission
+            .create_task(&workload(root.id), &harness.request("caller", json!({})))
+            .await
+            .is_err()
+    );
+    let foreign = Principal::User {
+        org: OrgName::new("elsewhere").unwrap(),
+        id: "outsider".into(),
+        groups: vec![],
+    };
+    assert!(
+        admission
+            .list(
+                &foreign,
+                &daimyo_engine::ListTasks {
+                    org: Some(harness.org.clone()),
+                    parent: Some(child.id),
+                    limit: 50,
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+    );
+}
+
 /// A task principal whose revision allows `agent.operation` creates a child task
 /// whose `act` chain links the caller (§7.3, S5).
 #[tokio::test]
@@ -1897,8 +2177,13 @@ async fn task_principal_with_allowed_call_creates_child_with_act_chain() {
         harness.backend.clone() as Arc<dyn Backend>,
         harness.permitting_task_invoke(),
     ));
-    let caller_task = TaskId::generate();
+    let caller_task = admission
+        .create_task(&harness.principal(), &harness.request("caller", json!({})))
+        .await
+        .expect("parent task")
+        .id;
     let caller = Principal::Workload {
+        trust: Default::default(),
         org: harness.org.clone(),
         project: harness.project.clone(),
         agent: AgentName::new("caller").unwrap(),
@@ -1910,6 +2195,26 @@ async fn task_principal_with_allowed_call_creates_child_with_act_chain() {
         .create_task(&caller, &harness.request(AGENT, json!({"x": 1})))
         .await
         .expect("allowed call admitted");
+    assert_eq!(child.parent_task_id, caller.task_id().cloned());
+    let children = admission
+        .list(
+            &harness.principal(),
+            &daimyo_engine::ListTasks {
+                parent: caller.task_id().cloned(),
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("list children");
+    assert_eq!(
+        children
+            .items
+            .iter()
+            .map(|task| &task.id)
+            .collect::<Vec<_>>(),
+        vec![&child.id]
+    );
 
     let row = harness.row(&child.id).await;
     let act: Value = row.act.clone().expect("child task stores its act chain");
@@ -1935,7 +2240,7 @@ async fn task_principal_with_allowed_call_creates_child_with_act_chain() {
     engine.await.expect("engine stops");
     assert_eq!(row.state, TaskState::Succeeded);
     let token = captor
-        .daimyo_api_token()
+        .daimyo_api_token(&child.id)
         .expect("the launch spec carries a Daimyo API grant");
     assert_eq!(
         token_act(&token),
@@ -1958,6 +2263,7 @@ async fn task_principal_calling_outside_its_calls_is_denied() {
     ));
     // The seeded revisions allow no calls at all.
     let caller = Principal::Workload {
+        trust: Default::default(),
         org: harness.org.clone(),
         project: harness.project.clone(),
         agent: AgentName::new(AGENT).unwrap(),
@@ -3493,6 +3799,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
     let harness = Harness::new(None).await;
     let mut tx = harness.store.engine_tx().await.expect("engine transaction");
     let compiled = daimyo_config::CompiledRevision {
+        trust: Default::default(),
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness: None,
         harness_image_custom: false,
@@ -3594,6 +3901,8 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
             .grants
             .lock()
             .expect("lock")
+            .get(created.id.as_str())
+            .expect("launched workload grants")
             .iter()
             .any(|grant| matches!(grant, IssuedGrant::Mcp { name, .. } if name == "web")),
         "the mcp grant was minted"
@@ -4651,6 +4960,7 @@ async fn seed_caller_on(
 /// it (§7.3).
 fn caller_principal(harness: &Harness, task: &TaskId) -> Principal {
     Principal::Workload {
+        trust: Default::default(),
         org: harness.org.clone(),
         project: harness.project.clone(),
         agent: AgentName::new(CALLER).unwrap(),

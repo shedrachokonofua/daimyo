@@ -1652,16 +1652,23 @@ async fn agent_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Pr
     let endpoints = crate::state::agent_endpoints(state.store(), &args.org, &row.name).await?;
     let operations =
         crate::state::agent_operations(state.store(), &args.org, &row.name, &endpoints).await?;
-    Ok(json!({
-        "name": row.name,
-        "project": row.project,
-        "description": row.spec.get("description"),
-        "labels": row.labels,
-        "sessions": row.spec.get("sessions"),
-        "revisions": revisions,
-        "endpoints": endpoints,
-        "operations": operations,
-    }))
+    let mut summary: crate::dto::AgentSpecSummary = serde::Deserialize::deserialize(&row.spec)
+        .map_err(|err| crate::state::unavailable(format!("invalid stored agent summary: {err}")))?;
+    serde_json::to_value(crate::dto::AgentView {
+        name: args.agent,
+        project: args.project,
+        model: summary.take_model(),
+        trust: summary.trust,
+        calls: summary.calls,
+        grants: summary.grants,
+        description: summary.description,
+        labels: row.labels,
+        sessions: summary.sessions,
+        revisions,
+        endpoints,
+        operations,
+    })
+    .map_err(|err| crate::state::unavailable(format!("invalid agent view: {err}")))
 }
 
 /// Arguments of `task_create` (advertised by [`tool_shape`]).

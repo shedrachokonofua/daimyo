@@ -229,6 +229,12 @@ async fn authorize_turn_artifact(
     if is_own_task(principal, &view.id) {
         return Ok(());
     }
+    if principal.is_external() {
+        let context = crate::admission::caller_context(conn, principal).await;
+        if context.external_own_task.as_ref() == Some(&view.id) {
+            return Ok(());
+        }
+    }
     crate::session::authorize_turn(
         deps,
         conn,
@@ -338,6 +344,12 @@ async fn authorize(
     request_id: Option<&str>,
 ) -> Result<daimyo_authz::Decision, Problem> {
     let authorizer = deps.authz.authorizer(principal.org()).await?;
+    let context = if principal.is_external() {
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        crate::admission::caller_context(&mut conn, principal).await
+    } else {
+        daimyo_authz::AuthzContext::default()
+    };
     authorizer
         .authorize(
             &deps.store,
@@ -345,7 +357,7 @@ async fn authorize(
                 principal: principal.clone(),
                 action,
                 resource,
-                context: daimyo_authz::AuthzContext::default(),
+                context,
             },
             request_id,
         )

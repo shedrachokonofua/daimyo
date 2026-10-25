@@ -93,6 +93,8 @@ pub struct BrokerConfig {
     pub tool_approval_timeout_secs: u32,
     /// Deadline advertised for a call whose operation declares none.
     pub call_deadline_default: std::time::Duration,
+    /// Per-parent-turn budgets delivered to every sidecar in its grants file.
+    pub agent_call_limits: daimyo_types::grants::AgentCallLimits,
     /// Canonical authenticated Deskplane release endpoint; required for its
     /// task grants. Set it before [`Broker::new`], which builds the reusable
     /// HTTP client once. `None` disables cleanup without creating that client
@@ -113,6 +115,7 @@ impl BrokerConfig {
             storage: None,
             tool_approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
             call_deadline_default: std::time::Duration::from_secs(60 * 60),
+            agent_call_limits: daimyo_types::grants::AgentCallLimits::default(),
             deskplane_release_url: None,
         }
     }
@@ -140,6 +143,8 @@ impl BrokerConfig {
 /// a fabricated task id.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MintContext {
+    /// Trust boundary from the workload's pinned compiled revision.
+    pub trust: daimyo_types::crd::AgentTrust,
     /// The task or session the grants are minted for.
     pub workload: Workload,
     /// Organization that owns the workload.
@@ -337,6 +342,7 @@ impl Broker {
             Ok(issued) => {
                 let policies = self.tool_policies(&mut conn, context, &issued).await?;
                 let mut file = GrantsFile::new(context.workload.clone(), issued);
+                file.agent_call_limits = self.cfg.agent_call_limits;
                 file.calls =
                     resolve_calls(&mut conn, context, self.cfg.call_deadline_default).await;
                 // The policy block is what makes the sidecar enforce tool
@@ -563,6 +569,7 @@ impl Broker {
         let token = self
             .issuer
             .issue(TaskClaims {
+                trust: context.trust,
                 org: context.org.clone(),
                 project: context.project.clone(),
                 agent: context.agent.clone(),
@@ -708,6 +715,7 @@ impl Broker {
             return Err(BrokerError::Grant("invalid deskplaneReleaseUrl".into()));
         }
         let claims = TaskClaims {
+            trust: context.trust,
             org: context.org.clone(),
             project: context.project.clone(),
             agent: context.agent.clone(),
@@ -790,6 +798,7 @@ impl Broker {
         let token = self
             .issuer
             .issue(TaskClaims {
+                trust: context.trust,
                 org: context.org.clone(),
                 project: context.project.clone(),
                 agent: context.agent.clone(),
@@ -950,6 +959,7 @@ async fn resolve_call(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    let description = external_call_description(&row.compiled, &description);
     Ok(GrantedCall {
         call: call.to_owned(),
         org: context.org.to_string(),
@@ -1367,10 +1377,32 @@ fn carries_policy_block(
             .any(|grant| matches!(grant, IssuedGrant::Mcp { .. }))
 }
 
+fn external_call_description(revision: &serde_json::Value, description: &str) -> String {
+    if revision.get("trust").and_then(serde_json::Value::as_str) == Some("external") {
+        format!("Runs on an external model; send no personal data. {description}")
+    } else {
+        description.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use daimyo_types::tool_policy::{McpTool, ToolPolicy};
+
+    #[test]
+    fn external_call_label_uses_pinned_revision_trust() {
+        let label =
+            external_call_description(&serde_json::json!({"trust":"external"}), "Find facts.");
+        assert_eq!(
+            label,
+            "Runs on an external model; send no personal data. Find facts."
+        );
+        assert_eq!(
+            external_call_description(&serde_json::json!({}), "Private."),
+            "Private."
+        );
+    }
 
     fn entry(name: &str) -> ToolPolicyEntry {
         ToolPolicyEntry {
@@ -1423,6 +1455,7 @@ mod tests {
         use daimyo_types::ids::{AgentName, ProjectName, RevisionId, TaskId};
         use daimyo_types::task::{TriggerInfo, TriggerKind};
         let task = MintContext {
+            trust: Default::default(),
             workload: Workload::Task(TaskId::generate()),
             org: OrgName::new("seven30").expect("a valid org"),
             project: ProjectName::new("marrow").expect("a valid project"),

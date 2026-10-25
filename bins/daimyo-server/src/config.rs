@@ -85,6 +85,9 @@ pub struct Config {
     /// Lost-notification backstop shared by the database work loops.
     #[serde(default)]
     pub polling: PollingSection,
+    /// Child-call budgets enforced per parent turn by the agents MCP server.
+    #[serde(default)]
+    pub agent_calls: daimyo_types::grants::AgentCallLimits,
 }
 
 /// Kubernetes API configuration; credentials stay in the broker and sidecar.
@@ -896,6 +899,18 @@ mod tests {
         toml::from_str(&format!(
             "{dev}\n[launcher]\nkind = \"fake\"\nsidecarImage = \"sidecar\"\n{extra}"
         ))
+    }
+
+    #[test]
+    fn agent_call_limits_default_and_override() {
+        let limits = dev("").unwrap().agent_calls;
+        assert_eq!((limits.concurrent, limits.total), (4, 16));
+        let limits = dev("[agentCalls]\nconcurrent = 2\ntotal = 7\n")
+            .unwrap()
+            .agent_calls;
+        assert_eq!((limits.concurrent, limits.total), (2, 7));
+        assert!(dev("[agentCalls]\nunknown = 1\n").is_err());
+        assert!(dev("[agentCalls]\nconcurrent = -1\n").is_err());
     }
 
     #[test]

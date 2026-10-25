@@ -678,6 +678,13 @@ spec:
                   - subject
                   type: object
                 type: array
+              trust:
+                default: private
+                description: Trust boundary of the model running this agent.
+                enum:
+                - private
+                - external
+                type: string
             required:
             - project
             type: object

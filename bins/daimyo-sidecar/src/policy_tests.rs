@@ -274,6 +274,7 @@ async fn spawn_upstream(upstream: Arc<Upstream>) -> String {
 /// the sidecar parks and audits through, and the policy block under test.
 fn grants(mcp: &str, api: &str, policies: ToolPolicies, tools: Option<Vec<McpTool>>) -> GrantsFile {
     GrantsFile {
+        agent_call_limits: Default::default(),
         workload: daimyo_types::workload::Workload::Task(TASK.parse().unwrap()),
         grants: vec![
             IssuedGrant::Mcp {

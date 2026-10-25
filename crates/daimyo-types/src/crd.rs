@@ -377,6 +377,31 @@ pub struct OrgSpec {
     /// with each agent's own entries on the more restrictive decision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_policies: Vec<ToolPolicyEntry>,
+    /// Hosts external agents may access through HTTP and MCP grants.
+    #[serde(default)]
+    pub external_agents: ExternalAgentsSpec,
+}
+
+/// Org policy for grants held by external-model agents.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalAgentsSpec {
+    /// Exact URL hosts allowed for HTTP and MCP grants; empty permits none.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+}
+
+/// Whether an agent may receive personal capabilities.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentTrust {
+    /// Personal agents, with the ordinary org authorization policy.
+    #[default]
+    Private,
+    /// External-model agents, restricted to non-personal grants and their task.
+    External,
 }
 
 /// `Project` spec (§6.1).
@@ -1458,6 +1483,9 @@ impl AgentSpec {
 pub struct AgentSpec {
     /// Project the agent belongs to.
     pub project: ProjectName,
+    /// Trust boundary of the model running this agent.
+    #[serde(default)]
+    pub trust: AgentTrust,
     /// What the agent does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,

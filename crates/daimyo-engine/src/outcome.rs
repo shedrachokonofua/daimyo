@@ -273,7 +273,7 @@ async fn attached_grader(
     row: &TaskRow,
     request: &CreateTask,
 ) -> Result<Option<TaskId>, String> {
-    let sub = task_principal(row)?.sub();
+    let sub = task_sub(row);
     let key = idempotency::KeyRef {
         org_id: &row.org_id,
         scope: IDEMPOTENCY_SCOPE,
@@ -329,8 +329,12 @@ fn remaining(deps: &EngineDeps, row: &TaskRow) -> Duration {
 }
 
 /// The caller's task principal, so the child authorizes as its call (§7.3).
-fn task_principal(row: &TaskRow) -> Result<Principal, String> {
+fn task_principal(
+    row: &TaskRow,
+    trust: daimyo_types::crd::AgentTrust,
+) -> Result<Principal, String> {
     Ok(Principal::Workload {
+        trust,
         org: parse(&row.org_id)?,
         project: parse(&row.project)?,
         agent: parse(&row.agent)?,
@@ -505,12 +509,25 @@ async fn admit_child(
     heart: &Heart,
     build: impl Fn() -> Result<CreateTask, String>,
 ) -> Result<TaskView, String> {
-    let principal = task_principal(caller)?;
+    let mut conn = deps
+        .store
+        .engine_conn()
+        .await
+        .map_err(|err| err.to_string())?;
+    let revision =
+        daimyo_store::revisions::get(&mut conn, &caller.org_id, &caller.agent, &caller.revision)
+            .await
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "caller revision is gone".to_owned())?;
+    let compiled: daimyo_config::CompiledRevision =
+        serde_json::from_value(revision.compiled).map_err(|err| err.to_string())?;
+    let principal = task_principal(caller, compiled.trust)?;
+    drop(conn);
     let admission = crate::Admission::new(deps.clone());
     let mut wait = ADMIT_RETRY_FIRST;
     loop {
         let request = build()?;
-        let problem = match Box::pin(admission.create_task(&principal, &request)).await {
+        let problem = match Box::pin(admission.create_outcome_task(&principal, &request)).await {
             Ok(view) => return Ok(view),
             Err(problem) => problem,
         };
