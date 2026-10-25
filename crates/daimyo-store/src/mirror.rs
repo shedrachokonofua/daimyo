@@ -69,6 +69,9 @@ pub enum MirroredKind {
     Workflow,
     /// `Policy`: the `policies` row.
     Policy,
+    /// `Schedule`: a standalone schedule row (`source = resource`), named by
+    /// the CR name rather than by `kind = schedule`.
+    Schedule,
 }
 
 /// Deletes the rows mirrored from the `kind` object `name` of org `org_id`.
@@ -97,12 +100,23 @@ pub async fn delete(
             .await?;
         }
         MirroredKind::Agent => {
+            crate::schedules::lock_config(&mut *conn, org_id).await?;
             if is_platform_row(&mut *conn, org_id, name).await? {
                 // The built-in runner is no CR's, so no CR deletion removes it.
                 return Ok(());
             }
+            // Nested schedules leave with the agent. A standalone schedule
+            // that targeted it stays, but cannot fire until the agent returns.
             sqlx::query!(
-                "DELETE FROM schedules WHERE org_id = $1 AND kind = 'agent' AND owner = $2",
+                "UPDATE schedules SET target_ready = false, updated_at = now() \
+                 WHERE org_id = $1 AND kind = 'agent' AND owner = $2 AND source = 'resource'",
+                org_id,
+                name
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query!(
+                "DELETE FROM schedules WHERE org_id = $1 AND kind = 'agent' AND owner = $2 AND source = 'spec'",
                 org_id,
                 name
             )
@@ -151,7 +165,7 @@ pub async fn delete(
         }
         MirroredKind::Workflow => {
             sqlx::query!(
-                "DELETE FROM schedules WHERE org_id = $1 AND kind = 'workflow' AND owner = $2",
+                "DELETE FROM schedules WHERE org_id = $1 AND kind = 'workflow' AND owner = $2 AND source = 'spec'",
                 org_id,
                 name
             )
@@ -174,6 +188,11 @@ pub async fn delete(
             )
             .execute(conn)
             .await?;
+        }
+        MirroredKind::Schedule => {
+            // Event deletion has no UID here; a completed relist confirms the
+            // name is absent. UID-scoped deletion is `schedules::delete_resource`.
+            crate::schedules::delete_resource(conn, org_id, name, None).await?;
         }
     }
     Ok(())
@@ -252,6 +271,7 @@ pub async fn list_keys(
             .into_iter()
             .map(|row| (row.org_id, row.name))
             .collect(),
+        MirroredKind::Schedule => crate::schedules::list_resource_keys(conn).await?,
     };
     Ok(keys)
 }

@@ -930,6 +930,133 @@ impl ScheduleSpec {
         self.timezone.as_deref().unwrap_or("UTC")
     }
 }
+
+/// The agent operation a standalone `Schedule` fires (§12.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScheduleTargetSpec {
+    /// Agent that owns the operation.
+    pub agent: AgentName,
+    /// Operation to run.
+    pub operation: OperationName,
+    /// Endpoint to resolve the revision from; `stable` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+}
+
+/// `Schedule` spec: a standalone cron that fires one agent operation (§12.6).
+///
+/// Distinct from the nested [`ScheduleSpec`], whose `input` is CEL. This
+/// resource's `input` is a static JSON object.
+#[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[kube(
+    group = "daimyo.shdr.ch",
+    version = "v1alpha1",
+    kind = "Schedule",
+    namespaced = true,
+    status = "Status",
+    shortname = "dschedule"
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScheduleResourceSpec {
+    /// Project the target agent belongs to.
+    pub project: ProjectName,
+    /// Agent operation this schedule fires.
+    pub target: ScheduleTargetSpec,
+    /// 5-field cron: minute hour day-of-month month day-of-week.
+    pub cron: String,
+    /// IANA timezone the cron is evaluated in; UTC when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Static JSON object merged into the fired task input. Explicit null
+    /// means omitted, the same as an RFC 7396 removal.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_schedule_input"
+    )]
+    pub input: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Behaviour while the previous fire is still running; skip when absent.
+    #[serde(default, skip_serializing_if = "ScheduleOverlap::is_skip")]
+    pub overlap: ScheduleOverlap,
+    /// Upper bound of the per-slot delay, from 0s to 1h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<Duration>,
+}
+
+impl schemars::JsonSchema for ScheduleResourceSpec {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ScheduleResourceSpec")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = generator
+            .subschema_for::<ScheduleResourceSpecFields>()
+            .to_value();
+        if let Some(input) = schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+            .and_then(|properties| properties.get_mut("input"))
+        {
+            *input = serde_json::json!({
+                "description": "Static JSON object merged into the fired task input. Not CEL.",
+                "type": "object",
+                "nullable": true,
+                "x-kubernetes-preserve-unknown-fields": true,
+            });
+        }
+        schemars::Schema::try_from(schema).expect("schedule resource schema is an object")
+    }
+}
+
+/// The derived shape of [`ScheduleResourceSpec`], without the custom `input`
+/// schema. The public schema replaces `input` so nested JSON survives
+/// structural pruning.
+#[derive(schemars::JsonSchema)]
+#[schemars(
+    rename = "ScheduleResourceSpec",
+    description = "`Schedule` spec: a standalone cron that fires one agent operation (§12.6). `input` is a static JSON object, not CEL."
+)]
+#[allow(dead_code)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleResourceSpecFields {
+    /// Project the target agent belongs to.
+    project: ProjectName,
+    /// Agent operation this schedule fires.
+    target: ScheduleTargetSpec,
+    /// 5-field cron: minute hour day-of-month month day-of-week.
+    cron: String,
+    /// IANA timezone the cron is evaluated in; UTC when absent.
+    #[serde(default)]
+    timezone: Option<String>,
+    /// Static JSON object merged into the fired task input. Not CEL.
+    #[serde(default)]
+    input: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Behaviour while the previous fire is still running; skip when absent.
+    #[serde(default)]
+    overlap: ScheduleOverlap,
+    /// Upper bound of the per-slot delay, from 0s to 1h.
+    #[serde(default)]
+    jitter: Option<Duration>,
+}
+
+/// Accepts an object or JSON null. Null is the omitted input, matching an
+/// RFC 7396 removal; arrays and scalars are rejected.
+fn deserialize_schedule_input<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Object(object)) => Ok(Some(object)),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "schedule input must be a JSON object, not {other}"
+        ))),
+    }
+}
 /// A trigger starting tasks from NATS events (§6.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TriggerSpec {

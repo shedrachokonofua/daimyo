@@ -1050,6 +1050,7 @@ impl Controller {
         self.spawn_watch(&mut tasks, shutdown, apply_sandbox_class_owned);
         self.spawn_watch(&mut tasks, shutdown, apply_workflow_owned);
         self.spawn_watch(&mut tasks, shutdown, apply_policy_owned);
+        self.spawn_watch(&mut tasks, shutdown, apply_schedule_owned);
         // The attestation recheck (M5, F3): revisions compiled before their
         // attestation arrived become `Ready` without a spec change.
         let (client, store, config, recheck_shutdown) = (
@@ -1151,6 +1152,9 @@ async fn attestation_recheck_loop(
             && let Err(err) = refresh_gated_agent(&store, &client, &config, gate).await
         {
             tracing::warn!(error = %err, "attestation gate status refresh failed");
+        }
+        if let Err(err) = refresh_schedule_targets(&store, &client, &config, None).await {
+            tracing::warn!(error = %err, "schedule target refresh failed");
         }
     }
 }
@@ -1254,6 +1258,56 @@ fn gate_moved(agent: &Agent, gate: &str) -> bool {
         .is_ok_and(|org| gate == format!("{}/{}", org.as_str(), agent.name_any()))
 }
 
+/// Re-reads this install's Schedule CRs so a target that became ready, or
+/// lost its operation, updates status without a Schedule spec change.
+///
+/// The live object is reconciled, never a cached copy: a deleted or recreated
+/// CR cannot be resurrected by an older target event.
+async fn refresh_schedule_targets(
+    store: &Store,
+    client: &kube::Client,
+    config: &ControllerConfig,
+    target: Option<(&str, &str)>,
+) -> Result<(), ControllerError> {
+    let api: Api<Watched<daimyo_types::crd::Schedule>> = match target {
+        Some((namespace, _)) => Api::namespaced_with(client.clone(), namespace, &()),
+        None => Api::all(client.clone()),
+    };
+    let schedules = api
+        .list(&ListParams::default().labels(&instance_selector(&config.instance)?))
+        .await?;
+    for schedule in schedules {
+        let Watched::Valid(schedule) = schedule else {
+            continue;
+        };
+        if !in_org_namespace(&schedule)
+            || !has_instance(&schedule.metadata, &config.instance)
+            || target.is_some_and(|(_, agent)| schedule.spec.target.agent.as_str() != agent)
+        {
+            continue;
+        }
+        if let Err(err) = apply_schedule(store, client.clone(), &schedule).await {
+            tracing::warn!(
+                schedule = %schedule.name_any(),
+                error = %err,
+                "schedule target refresh failed"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refreshes this installation's schedules affected by an Agent change.
+pub async fn refresh_agent_schedules(
+    store: &Store,
+    client: &kube::Client,
+    config: &ControllerConfig,
+    org: &OrgName,
+    agent: &str,
+) -> Result<(), ControllerError> {
+    refresh_schedule_targets(store, client, config, Some((&config_namespace(org), agent))).await
+}
+
 type WatchFut = Pin<Box<dyn Future<Output = Result<Settled, ControllerError>> + Send>>;
 
 fn apply_org_owned(
@@ -1335,6 +1389,14 @@ fn apply_policy_owned(
         apply_policy(&store, client, &policy, &config.instance).await?;
         Ok(Settled::Done)
     })
+}
+fn apply_schedule_owned(
+    store: Store,
+    client: kube::Client,
+    schedule: daimyo_types::crd::Schedule,
+    _config: ControllerConfig,
+) -> WatchFut {
+    Box::pin(async move { apply_schedule(&store, client, &schedule).await })
 }
 
 /// The label selector scoping every watch to `instance` (§18).
@@ -1496,6 +1558,12 @@ impl Mirrored for Policy {
         self.status.as_ref()
     }
 }
+impl Mirrored for daimyo_types::crd::Schedule {
+    const KIND: MirroredKind = MirroredKind::Schedule;
+    fn current_status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
+}
 
 /// The `(org, name)` the store mirrors the object `key` under: a
 /// cluster-scoped object is the org itself, a namespaced one lives in
@@ -1519,6 +1587,27 @@ pub async fn remove_deleted<K: Mirrored>(
     };
     let mut tx = store.engine_tx().await?;
     daimyo_store::mirror::delete(&mut tx, K::KIND, &org, &name).await?;
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    Ok(())
+}
+
+/// Removes an observed deletion without deleting a recreated Schedule's row.
+pub async fn remove_deleted_with_uid<K: Mirrored>(
+    store: &Store,
+    key: &ObjectKey,
+    uid: Option<&str>,
+) -> Result<(), ControllerError> {
+    if K::KIND != MirroredKind::Schedule {
+        return remove_deleted::<K>(store, key).await;
+    }
+    let Some((org, name)) = store_key(key) else {
+        return Ok(());
+    };
+    let Some(uid) = uid else {
+        return Ok(());
+    };
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::schedules::delete_resource(&mut tx, &org, &name, Some(uid)).await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     Ok(())
 }
@@ -1821,6 +1910,7 @@ where
     let mut queue = WatchQueue::new(&config.instance);
     // Every listed or applied object; complete once the list is done.
     let mut live: HashSet<ObjectKey> = HashSet::new();
+    let mut live_uids = HashMap::new();
     let mut listing = false;
     // `(attempt, due)` of the pending resync, if any.
     let mut resync: Option<(u32, Instant)> = None;
@@ -1840,6 +1930,7 @@ where
                     Ok(Event::Apply(object) | Event::InitApply(object)) => {
                         let key = object_key(&object);
                         live.insert(key.clone());
+                        live_uids.insert(key.clone(), object.meta().uid.clone());
                         let changed = queue.observe(object);
                         if changed.is_some() && !listing {
                             mark_siblings::<K>(&mut siblings, &key);
@@ -1848,10 +1939,15 @@ where
                     }
                     Ok(Event::Delete(object)) => {
                         let key = object_key(&object);
+                        if live_uids.get(&key).is_some_and(|uid| uid != &object.meta().uid) {
+                            continue;
+                        }
+                        live_uids.remove(&key);
                         live.remove(&key);
                         queue.delete(&object);
                         mark_siblings::<K>(&mut siblings, &key);
-                        if let Err(err) = remove_deleted::<K>(&store, &key).await {
+                        let uid = object.meta().uid.clone();
+                        if let Err(err) = remove_deleted_with_uid::<K>(&store, &key, uid.as_deref()).await {
                             tracing::warn!(
                                 kind = %K::kind(&()),
                                 namespace = key.0.as_deref().unwrap_or_default(),
@@ -1861,10 +1957,18 @@ where
                             );
                             resync.get_or_insert((1, Instant::now() + retry_delay(1)));
                         }
+                        if K::KIND == MirroredKind::Agent
+                            && let Some((org, name)) = store_key(&key)
+                            && let Ok(org) = OrgName::new(org)
+                            && let Err(err) = refresh_agent_schedules(&store, &client, &config, &org, &name).await
+                        {
+                            tracing::warn!(error = %err, "deleted agent schedule refresh failed");
+                        }
                         Vec::new()
                     }
                     Ok(Event::Init) => {
                         live.clear();
+                        live_uids.clear();
                         listing = true;
                         resync = None;
                         Vec::new()
@@ -1898,6 +2002,14 @@ where
                         );
                     }
                     for (org, name) in removed {
+                        if K::KIND == MirroredKind::Agent
+                            && let Ok(org_name) = OrgName::new(org.clone())
+                            && let Err(err) =
+                                refresh_agent_schedules(&store, &client, &config, &org_name, &name)
+                                    .await
+                        {
+                            tracing::warn!(error = %err, "relisted agent schedule refresh failed");
+                        }
                         tracing::info!(
                             kind = %K::kind(&()),
                             %org,
@@ -2397,7 +2509,7 @@ async fn reconcile_live_agent(
         );
         return Ok((Settled::Done, false, outcome));
     }
-    let api: Api<Agent> = Api::namespaced(client, &namespace);
+    let api: Api<Agent> = Api::namespaced(client.clone(), &namespace);
     let patched =
         patch_status(&api, &name, agent.status.as_ref(), status_from(&conditions)).await?;
     let settled = if waits_on_dependency(&conditions) {
@@ -2405,6 +2517,7 @@ async fn reconcile_live_agent(
     } else {
         Settled::Done
     };
+    refresh_agent_schedules(store, &client, config, &org, &name).await?;
     Ok((settled, patched, outcome))
 }
 
@@ -2574,6 +2687,84 @@ pub async fn apply_policy(
     };
     patch_status(&api, &name, policy.status.as_ref(), status).await?;
     Ok(())
+}
+/// Mirrors one standalone `Schedule` and reports target readiness on its status.
+///
+/// The CR stays the definition. A missing or not-ready target keeps the row
+/// and returns [`Settled::Waiting`] so the watch retries until the target can
+/// fire. Validation and name collisions settle: retrying the same spec cannot
+/// succeed until the CR changes.
+pub async fn apply_schedule(
+    store: &Store,
+    client: kube::Client,
+    schedule: &daimyo_types::crd::Schedule,
+) -> Result<Settled, ControllerError> {
+    let namespace = schedule.namespace().unwrap_or_default();
+    let org = org_from_namespace(&namespace)?;
+    let name = schedule.name_any();
+    let api: Api<daimyo_types::crd::Schedule> = Api::namespaced(client, &namespace);
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::schedules::lock_config(&mut tx, org.as_str()).await?;
+    let Some(live) = api.get_opt(&name).await? else {
+        return Ok(Settled::Done);
+    };
+    // Delayed target refreshes and retries may refer to a deleted incarnation.
+    if live.metadata.uid != schedule.metadata.uid
+        || live
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(INSTANCE_LABEL))
+            != schedule
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(INSTANCE_LABEL))
+    {
+        return Ok(Settled::Done);
+    }
+    let conditions = crate::schedule_resource::reconcile_current_schedule(
+        &mut tx,
+        &org,
+        &live,
+        chrono::Utc::now(),
+        true,
+    )
+    .await?;
+    let waiting = conditions.iter().any(|condition| {
+        condition.r#type == "Ready"
+            && condition.status != "True"
+            && matches!(
+                condition.reason.as_str(),
+                crate::schedule_resource::TARGET_NOT_FOUND
+                    | crate::schedule_resource::TARGET_NOT_READY
+            )
+    });
+    if let Some(status) = status_update(live.status.as_ref(), status_from(&conditions)) {
+        let patch = StatusPatch {
+            api_version: "daimyo.shdr.ch/v1alpha1".to_owned(),
+            kind: "Schedule".to_owned(),
+            metadata: ObjectMeta {
+                name: Some(name.clone()),
+                uid: live.metadata.uid.clone(),
+                resource_version: live.metadata.resource_version.clone(),
+                ..ObjectMeta::default()
+            },
+            status: &status,
+        };
+        api.patch_status(
+            &name,
+            &PatchParams::apply("daimyo-config").force(),
+            &Patch::Apply(&patch),
+        )
+        .await?;
+    }
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    Ok(if waiting {
+        Settled::Waiting
+    } else {
+        Settled::Done
+    })
 }
 
 /// When a CR was created: the order its org's policies load in.
@@ -2903,7 +3094,15 @@ mod tests {
         let store = daimyo_store::Store::connect(&owner, &owner).await.unwrap();
         let mut object = agent(Some("daimyo"), "uid-1", 1);
         let response = serde_json::to_value(&object).unwrap();
-        let (client, _requests) = scripted(vec![response.clone(), response.clone(), response]);
+        let schedules = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []});
+        let (client, _requests) = scripted(vec![
+            response.clone(),
+            schedules.clone(),
+            response.clone(),
+            schedules.clone(),
+            response,
+            schedules,
+        ]);
         let config = super::ControllerConfig::default();
         let mut initial_revision = None;
         for thread_operation in [None, Some("chat"), None] {
@@ -2951,7 +3150,13 @@ mod tests {
             .unwrap()
             .insert("orion.shdr.ch/thread".to_owned(), "chat".to_owned());
         let response = serde_json::to_value(&current).unwrap();
-        let (client, _requests) = scripted(vec![response.clone(), response]);
+        let schedules = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []});
+        let (client, _requests) = scripted(vec![
+            response.clone(),
+            schedules.clone(),
+            response,
+            schedules,
+        ]);
         let config = super::ControllerConfig::default();
         super::apply_agent(&store, client.clone(), &current, &config)
             .await
@@ -2999,7 +3204,10 @@ mod tests {
             .await
             .unwrap();
             tx.commit().await.unwrap();
-            let (client, _requests) = scripted(vec![serde_json::to_value(&object).unwrap()]);
+            let (client, _requests) = scripted(vec![
+                serde_json::to_value(&object).unwrap(),
+                json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []}),
+            ]);
             super::apply_agent(&store, client, &object, &super::ControllerConfig::default())
                 .await
                 .unwrap();

@@ -346,6 +346,7 @@ fn task_doc(view: &TaskView) -> TaskDoc {
         agent: view.agent.clone(),
         operation: view.operation.clone(),
         revision: view.revision.clone(),
+        trigger: view.trigger.clone(),
         state: view.state,
         failure_reason: view.failure_reason,
         failure_message: view.failure_message.clone(),

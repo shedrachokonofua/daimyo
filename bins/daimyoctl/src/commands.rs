@@ -152,6 +152,8 @@ struct TaskDoc {
     operation: String,
     /// Revision the task pins.
     revision: String,
+    /// Who or what started the task, as recorded at admission.
+    trigger: daimyo_types::task::TriggerInfo,
     /// Current state.
     state: String,
     /// Why the task failed, once it has.
@@ -168,6 +170,32 @@ struct TaskDoc {
     /// The agent's blocked report, once `needs_review`.
     #[serde(default)]
     blocked: Option<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod task_doc_tests {
+    use super::*;
+
+    #[test]
+    fn task_json_preserves_required_trigger_in_get_and_list() {
+        let trigger = json!({"kind": "schedule", "by": "schedule:seven30/agent/echo/hourly"});
+        let mut wire = json!({
+            "id": "01JA0EXK2CHVARG90P8QW3S7D6", "org": "seven30",
+            "project": "marrow", "agent": "echo", "operation": "say",
+            "revision": "r-1", "state": "admitted",
+            "deadline": "2026-10-09T01:00:00Z", "trigger": trigger,
+        });
+        let task: TaskDoc = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&task).unwrap()["trigger"], trigger);
+        let page: Page<TaskDoc> =
+            serde_json::from_value(json!({"items": [wire.clone()], "nextCursor": null})).unwrap();
+        assert_eq!(
+            serde_json::to_value(Page::from_items(page.items)).unwrap()["items"][0]["trigger"],
+            trigger
+        );
+        wire.as_object_mut().unwrap().remove("trigger");
+        assert!(serde_json::from_value::<TaskDoc>(wire).is_err());
+    }
 }
 
 /// Runs the OIDC device flow and caches the access and refresh tokens.
@@ -1758,6 +1786,12 @@ struct ScheduleDoc {
     owner: String,
     /// Schedule name.
     name: String,
+    /// Definition source: `spec` or `resource`.
+    source: String,
+    /// The target project.
+    project: String,
+    /// The operation target, when applicable.
+    target: Option<ScheduleTarget>,
     /// The cron expression.
     cron: String,
     /// Whether firing is suspended.
@@ -1765,6 +1799,24 @@ struct ScheduleDoc {
     /// When the schedule is next due.
     #[serde(rename = "nextFireAt")]
     next_fire_at: String,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct ScheduleTarget {
+    agent: String,
+    operation: String,
+    endpoint: Option<String>,
+}
+
+fn schedule_target(row: &ScheduleDoc) -> String {
+    row.target.as_ref().map_or_else(String::new, |target| {
+        format!(
+            "{}.{}@{}",
+            target.agent,
+            target.operation,
+            target.endpoint.as_deref().unwrap_or("stable")
+        )
+    })
 }
 
 /// The schedule document `get` prints: the API's own document, with every
@@ -1777,21 +1829,75 @@ fn find_schedule<'a>(items: &'a [Value], kind: &str, owner: &str, name: &str) ->
     })
 }
 
-/// Lists, reads, pauses, resumes or runs schedules (§12.6).
+/// Manages, lists, reads, pauses, resumes or runs schedules (§12.6).
 pub async fn schedules(
     client: &Client,
     action: SchedulesAction,
     org: Option<&str>,
     format: Format,
 ) -> Result<ExitCode> {
+    let patch = matches!(&action, SchedulesAction::Patch { .. });
     let verb = match &action {
-        SchedulesAction::Ls { .. } => None,
-        SchedulesAction::Get { .. } => None,
+        SchedulesAction::Ls { .. }
+        | SchedulesAction::Get { .. }
+        | SchedulesAction::Put { .. }
+        | SchedulesAction::Patch { .. }
+        | SchedulesAction::Delete { .. } => None,
         SchedulesAction::Pause { .. } => Some("pause"),
         SchedulesAction::Resume { .. } => Some("resume"),
         SchedulesAction::RunNow { .. } => Some("run-now"),
     };
     match action {
+        SchedulesAction::Put {
+            org: action,
+            project,
+            name,
+            file,
+        }
+        | SchedulesAction::Patch {
+            org: action,
+            project,
+            name,
+            file,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let body: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).with_context(|| {
+                    format!("the schedule file {} could not be read", file.display())
+                })?)
+                .context("the schedule file is not valid JSON")?;
+            if !body.is_object() {
+                bail!("the schedule file must contain a JSON object");
+            }
+            let path = format!(
+                "/v1/orgs/{}/projects/{}/schedules/{}",
+                url_encode(&org),
+                url_encode(&project),
+                url_encode(&name)
+            );
+            let answer: Value = if patch {
+                client.patch(&path, &body).await?
+            } else {
+                client.put(&path, &body).await?
+            };
+            print_json(&answer, format);
+        }
+        SchedulesAction::Delete {
+            org: action,
+            project,
+            name,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            client
+                .delete(&format!(
+                    "/v1/orgs/{}/projects/{}/schedules/{}",
+                    url_encode(&org),
+                    url_encode(&project),
+                    url_encode(&name)
+                ))
+                .await?;
+            print_json(&json!({ "deleted": name }), format);
+        }
         SchedulesAction::Ls { org: action } => {
             let org = crate::resolve_org(action, org)?;
             let page: Page<ScheduleDoc> = client.get(&format!("/v1/orgs/{org}/schedules")).await?;
@@ -1801,6 +1907,9 @@ pub async fn schedules(
                     ("KIND", |row: &ScheduleDoc| row.kind.clone()),
                     ("OWNER", |row: &ScheduleDoc| row.owner.clone()),
                     ("NAME", |row: &ScheduleDoc| row.name.clone()),
+                    ("SOURCE", |row: &ScheduleDoc| row.source.clone()),
+                    ("PROJECT", |row: &ScheduleDoc| row.project.clone()),
+                    ("TARGET", schedule_target),
                     ("CRON", |row: &ScheduleDoc| row.cron.clone()),
                     ("PAUSED", |row: &ScheduleDoc| row.paused.to_string()),
                     ("NEXT", |row: &ScheduleDoc| row.next_fire_at.clone()),

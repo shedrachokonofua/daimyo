@@ -472,6 +472,39 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                 &[("Org", org.as_str()), ("Agent", agent.as_str())],
             ),
         ],
+        Resource::Schedule {
+            org,
+            project,
+            kind,
+            owner,
+            name,
+        } => {
+            let id = schedule_id(org.as_str(), kind, owner, name);
+            vec![
+                org_entity(org.as_str()),
+                child(
+                    "Project",
+                    project.as_str(),
+                    org.as_str(),
+                    "Org",
+                    org.as_str(),
+                ),
+                Entity::new(
+                    uid("Schedule", &id),
+                    named(
+                        name,
+                        org.as_str(),
+                        &[
+                            ("project", str_expr(project.as_str())),
+                            ("kind", str_expr(kind)),
+                            ("owner", str_expr(owner)),
+                        ],
+                    ),
+                    parents_of(&[("Project", project.as_str())]),
+                )
+                .expect("schedule attributes are restricted expressions"),
+            ]
+        }
     }
 }
 
@@ -492,7 +525,25 @@ fn resource_uid(resource: &Resource) -> EntityUid {
         Resource::File { key, .. } => uid("File", key),
         Resource::MemoryStore { name, .. } => uid("MemoryStore", name),
         Resource::Session { session, .. } => uid("Session", session.as_str()),
+        Resource::Schedule {
+            org,
+            kind,
+            owner,
+            name,
+            ..
+        } => uid("Schedule", &schedule_id(org.as_str(), kind, owner, name)),
     }
+}
+
+// Length prefixes keep even delimiter-containing names distinct.
+fn schedule_id(org: &str, kind: &str, owner: &str, name: &str) -> String {
+    format!(
+        "{}:{org}{}:{kind}{}:{owner}{}:{name}",
+        org.len(),
+        kind.len(),
+        owner.len(),
+        name.len()
+    )
 }
 
 fn org_entity(org: &str) -> Entity {
@@ -632,4 +683,26 @@ fn schedule_workflow_name(id: &str) -> Option<&str> {
         return None;
     }
     Some(wf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::schedule_id;
+
+    #[test]
+    fn schedule_identity_includes_org_kind_owner_and_name_without_delimiter_collisions() {
+        let own = schedule_id("personal", "agent", "runner", "tick");
+        for identity in [
+            schedule_id("other", "agent", "runner", "tick"),
+            schedule_id("personal", "workflow", "runner", "tick"),
+            schedule_id("personal", "agent", "other", "tick"),
+            schedule_id("personal", "agent", "runner", "other"),
+        ] {
+            assert_ne!(own, identity);
+        }
+        assert_ne!(
+            schedule_id("personal", "agent", "runner/a", "b"),
+            schedule_id("personal", "agent", "runner", "a/b")
+        );
+    }
 }

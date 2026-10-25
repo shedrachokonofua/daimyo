@@ -5,6 +5,91 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Standalone schedules (0049)
+
+Migration `0049_standalone_schedules.sql` is additive: it preserves nested CEL
+input and adds source, static JSON input, resource UID and target readiness to
+the existing schedule table. Existing rows remain `source=spec`. Keep these
+columns on recovery; do not reverse the migration or drop JSON/source data.
+
+Before release, migrate org Cedar policies that explicitly apply `schedule::*`
+to Agent/Workflow entity IDs to named Schedule entities. All seven actions
+(`schedule::create`, `schedule::update`, `schedule::delete`, `schedule::read`,
+`schedule::pause`, `schedule::resume`, `schedule::run`) use Schedule identity
+`{org, project, kind, owner, name}` with a Project parent. Project/org ancestry
+continues to apply. API creation and retargeting (including endpoint changes)
+also require `agent::invoke` on the target Operation with caller context, not
+a guessed `task::create` permission. GitOps definition authors need Kubernetes
+RBAC; scheduled execution still uses ordinary task admission.
+
+All seven are admin-only in the baseline. Non-admin users and services must
+receive explicit Schedule policies; old broad Agent/Workflow-parent grants
+do not carry forward as implicit schedule grants. Project-group policies can
+still use Project ancestry to scope their explicit Schedule permissions.
+
+Review Schedule RBAC with least privilege: cluster-wide CR access remains
+read/watch, with Schedule definition/status writes only in the existing
+per-org config Role. An earlier Task 3 implementation accidentally widened
+write verbs for all CR kinds globally; the integrated release restores that
+boundary rather than carrying the broad grant into deployment.
+
+Release order:
+
+1. Land the reviewed Daimyo release and pass the required CI image pipeline;
+   resolve the immutable server digest for the actual merged SHA. Bring the
+   ordinary chart checkout to that release without overwriting other work.
+2. Take an approved completed PostgreSQL backup before migration. Apply the new
+   Schedule CRD and wait for `Established` before starting the new server.
+   Helm upgrades do not install or update CRDs from `crds/`.
+3. Run the isolated released-image gate, preserving pre-existing shared CRDs.
+   Then inspect and apply the saved IaC plan for the intended server digest,
+   Schedule RBAC and CRD dependency only. Keep sidecar/harness pins unchanged
+   unless independently required. The pre-upgrade hook applies migration 0049.
+4. Wait for rollout completion and verify every serving replica uses the
+   released digest. Do not create standalone Schedule CRs (API or GitOps)
+   while any old server remains: its owner replacement/deletion is not
+   source-aware and can remove resource rows.
+5. Smoke against a verified harmless existing operation: create, list
+   convergence, manual and automatic fire with static input and signed trigger,
+   pause/resume, delete, and list removal. Remove the throwaway Schedule. Do not
+   create or edit a production Agent just for the smoke.
+
+Once standalone resources exist, an older server is not a valid blind Helm
+rollback, even though it can read the additive schema. Prefer roll-forward
+recovery. Only consider downgrade after an approved recovery procedure has
+disabled/deleted standalone CRs and confirmed their resource rows cannot fire
+or be lost; pausing alone does not protect definitions from old reconciliation.
+Do not mix old and new servers with enabled standalone resources.
+
+### Pending Task 9 IaC delivery
+
+The following is the intended Task 9 resource/dependency from
+`docs/plans/2026-10-25-standalone-schedules.md`, not a claim of a deployed or
+implemented aether change. Task 9 release, IaC, production reads and smoke
+remain pending; this documentation change does not inspect or modify aether.
+
+The intended resource address is
+`module.home.module.kubernetes.kubectl_manifest.daimyo_schedule_crd`:
+
+```hcl
+resource "kubectl_manifest" "daimyo_schedule_crd" {
+  depends_on = [terraform_data.daimyo_chart_present]
+  yaml_body = file("${local.daimyo_chart_path}/crds/daimyo-schedules.yaml")
+  server_side_apply = true
+}
+```
+
+Add `kubectl_manifest.daimyo_schedule_crd` to `helm_release.daimyo.depends_on`
+and pin `local.daimyo_server_tag` to the CI-published digest, recording the
+release SHA and migration 0049 in the release comment. Keep the separately
+managed Agent CRD resource. Deployment must go through
+`module.home.module.kubernetes.helm_release.daimyo`, not a direct Helm upgrade
+or imperative production CRD apply. Target-plan/apply the CRD first, then the
+release, and stop for unrelated or destructive changes. Production mutations,
+including the one-off backup, require the approved release procedure. The
+plan's intended Task 9 work is not satisfied by documenting this block.
+
+
 ## Workload identity (0045)
 
 Migration `0045_workload_identity.sql` is a contract migration: it renames
@@ -44,6 +129,91 @@ same answer where skopeo is installed. Set the chart values to
 `config.harness.images.*`, which the chart already renders as digests). A tag
 can move; a digest cannot. Not every SHA has every image tagged: deploy a SHA
 that CI tagged for all the images you need.
+
+### Opt-in branch images for the isolated gate
+
+A normal feature-branch push does not start an image pipeline. For pre-merge
+validation, manually start a web/API pipeline with `DAIMYO_BRANCH_IMAGES=1`.
+This generic opt-in publishes only the server and CLI images under immutable
+full-commit-SHA tags; it does not publish `main`/`latest` tags or deploy anything.
+For the standalone-schedules branch, use a normal push (never force-push):
+
+```sh
+git push origin HEAD:standalone-schedules
+GITLAB_HOST=gitlab.home.shdr.ch glab ci run --repo https://gitlab.home.shdr.ch/so/daimyo -b standalone-schedules --variables DAIMYO_BRANCH_IMAGES:1
+GITLAB_HOST=gitlab.home.shdr.ch glab ci status --repo https://gitlab.home.shdr.ch/so/daimyo --branch standalone-schedules
+GATE_SHA=$(git rev-parse HEAD)
+```
+
+Specify the full HTTPS repository explicitly: this checkout's SSH remote may
+use `ssh.gitlab.home.shdr.ch`, which does not match the API host selected by
+`GITLAB_HOST`. The equivalent API invocation avoids remote-host inference:
+
+```sh
+printf '%s\n' '{"ref":"standalone-schedules","variables":[{"key":"DAIMYO_BRANCH_IMAGES","value":"1"}]}' |
+  GITLAB_HOST=gitlab.home.shdr.ch glab api --method POST projects/so%2Fdaimyo/pipeline \
+    --header 'Content-Type: application/json' --input -
+```
+
+Use either creation command, not both; replace the branch/ref together for
+other feature branches. Keep the returned pipeline ID/URL to track that exact
+run rather than whichever pipeline happens to be newest on the branch.
+
+Before running the gate, wait for that pipeline's server and CLI image jobs to
+succeed and verify the pipeline SHA equals `GATE_SHA`. Resolve both
+`daimyo-server` and `daimyoctl` registry tags for that exact full SHA using the
+registry API pattern above. Do not substitute a prior successful pipeline,
+short SHA, mutable branch tag, or fallback server/CLI image.
+
+From the matching checkout, with the isolated gate's normal cluster/tooling
+prerequisites satisfied, run:
+
+```sh
+scripts/e2e-aether.sh --tag "$GATE_SHA" --m3 --m8
+```
+
+The gate's image-specific fallback to older sidecar/echo images is acceptable
+when those components are unchanged: branch-image pipelines intentionally do
+not rebuild them. Record the resolved digests alongside the exact server/CLI
+SHA and gate output. This disposable-install validation does not authorize a
+production deployment or satisfy the pending Task 9 release procedure.
+
+### Standalone pre-release validation record (2026-10-25)
+
+The isolated M1 + nested/standalone M8 lifecycle passed against server and CLI
+images published for `906867854d3f259e6e1a8d4154cd6d27ef46ed53` by branch
+pipeline `8233`. This is pre-release evidence, not a production release:
+the server digest was
+`sha256:8d71b8af175972bd69aee1b67eeedf54a4551df7332876960f78d0cae7e64b51`.
+The subsequent SDK-fixture and gate-only corrections do not change server or
+CLI sources. Full remote Rust workspace tests passed (1,730 tests, no failures
+or ignored tests), as did workspace build, Clippy with warnings denied, and
+format checking. Remote TypeScript SDK verification passed all 204 tests and
+`tsc --noEmit` after matching the already-fixed upstream sandbox fixture.
+
+Recorded deviations and reasons:
+
+- The operator approved omitting unrelated M3 sandbox regression coverage:
+  `sandbox-shell` had neither the requested SHA nor a `main` image. No sandbox
+  image publication or broader CI opt-in was introduced for unchanged code.
+- A private flattened kubeconfig snapshot isolated the gate from a transient
+  missing-context error in shared credentials; no cluster context was changed.
+- The gate omits an absent first-page cursor rather than sending an invalid
+  empty opaque cursor. Four cluster-free pagination regression cases cover it.
+- Manual-run cadence is compared immediately around admission, away from a
+  minute boundary. Paused clocks intentionally consume slots, so comparing
+  against the pre-75-second pause baseline incorrectly attributed that normal
+  clock advance to manual admission.
+- The generic opt-in branch-image pipeline allows immutable pre-merge server
+  and CLI validation without publishing mutable release tags or doing Task 9.
+
+The successful disposable install was `6bfae776` / Org `e2e6bfae`. All four
+standalone tasks completed with unique nominal/manual keys and verified ES256
+signed schedule triggers; collision, authoring denial, target recovery,
+GitOps read-only ownership, deletion and missed-delete relist checks passed.
+Its namespaces, Org, cluster role/binding and deploy token `133` were removed;
+pre-existing shared CRDs were retained. Task 9 remains explicitly pending.
+
 
 ### Deskplane terminal cleanup
 

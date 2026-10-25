@@ -11,6 +11,7 @@
 #     main fallback (campaign 2 RD2-01);
 #   - m8_check_slots: the M8 fired slots are counted from the database rows, not the
 #     server's per-process metrics (campaign 2 RD2-02).
+#   - resource_listed: the first page omits cursor and later pages use nextCursor.
 #
 #   bash scripts/tests/e2e-aether-test.sh
 set -euo pipefail
@@ -222,6 +223,51 @@ echo "20261011T025100Z|2026-10-11 02:53:00|f|01RUN" > "$m8/row2.log"
 if m8_check_slots "$m8/two.log" "$m8/row2.log" 20261011T025030 "$prin" > "$m8/out" 2>&1; then
   bad "m8: two fired slots passed the three-slot check"
 else pass "m8: fewer than three fired slots fail the check"; fi
+
+# --- 6. Standalone schedule list pagination --------------------------------------
+# Fake the transport, not the helper: reject an empty cursor as the API does.
+WORK="$work/standalone"
+mkdir -p "$WORK"
+NAME=standalone-probe
+list_path="/v1/orgs/${ORG}/schedules?limit=100"
+next_cursor=azE6YWdlbnQfZWNobx9vdGhlcg
+api_get() {
+  printf '%s\n' "$1" >> "$WORK/requests"
+  case "$1" in
+    "$list_path")
+      [ "$list_case" != error ] || return 1
+      if [ "$list_case" = first ]; then
+        printf '%s\n' '{"items":[{"name":"standalone-probe","source":"resource","project":"marrow","target":{"agent":"echo"}}]}'
+      else
+        printf '{"items":[{"name":"standalone-probe","source":"nested","project":"marrow","target":{"agent":"echo"}}],"nextCursor":"%s"}\n' "$next_cursor"
+      fi ;;
+    "$list_path&cursor=$next_cursor")
+      if [ "$list_case" = later ]; then
+        printf '%s\n' '{"items":[{"name":"standalone-probe","source":"resource","project":"marrow","target":{"agent":"echo"}}],"nextCursor":null}'
+      else
+        printf '%s\n' '{"items":[],"nextCursor":null}'
+      fi ;;
+    *) return 1 ;;
+  esac
+}
+for list_case in first later absent error; do
+  : > "$WORK/requests"
+  listed=0
+  if resource_listed; then listed=1; fi
+  expected_listed=0
+  expected_requests="$list_path"
+  case "$list_case" in
+    first) expected_listed=1 ;;
+    later|absent)
+      [ "$list_case" != later ] || expected_listed=1
+      expected_requests="$(printf '%s\n%s' "$list_path" "$list_path&cursor=$next_cursor")" ;;
+  esac
+  if [ "$listed" = "$expected_listed" ] && [ "$(cat "$WORK/requests")" = "$expected_requests" ]; then
+    pass "standalone list: $list_case result and page requests"
+  else
+    bad "standalone list: $list_case returned $listed; requests: $(cat "$WORK/requests")"
+  fi
+done
 
 
 if [ "$failures" -ne 0 ]; then

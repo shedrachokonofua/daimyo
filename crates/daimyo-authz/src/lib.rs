@@ -1,7 +1,8 @@
 //! Cedar entities, baseline policies and audited authorization (spec §7.4).
 //!
-//! [`Authorizer`] loads the embedded schema and the baseline policies, then
-//! validates any org policies against that schema. [`Authorizer::authorize`]
+//! [`Authorizer`] shares the embedded schema and strictly validated baseline
+//! policies across loads, then strictly validates each fresh org policy set
+//! against that schema. [`Authorizer::authorize`]
 //! evaluates one request, reports the policy ids that determined it, and
 //! appends the decision to the audit chain. It is the only way to evaluate a
 //! request, so no decision, allow or deny, escapes the audit (§15.2).
@@ -31,6 +32,7 @@ use daimyo_types::principal::{Actor, Principal};
 use daimyo_types::problem::{Problem, ProblemKind};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The Cedar schema covering every §7.4 entity and action.
 const SCHEMA: &str = include_str!("../schema.cedarschema");
@@ -40,6 +42,43 @@ const BASELINE: &str = include_str!("../baseline.cedar");
 const BASELINE_HOLDER: &str = "baseline";
 /// Minimum stack budget for entity construction and policy evaluation.
 const EVAL_STACK: usize = 4 * 1024 * 1024;
+
+struct Baseline {
+    schema: Arc<Schema>,
+    policies: Arc<PolicySet>,
+    claims: HashMap<String, String>,
+}
+
+// Fallible initialization preserves the constructor's owned AuthzError result.
+static VALIDATED_BASELINE: OnceLock<Baseline> = OnceLock::new();
+static BASELINE_INIT: Mutex<()> = Mutex::new(());
+
+fn validated_baseline() -> Result<&'static Baseline, AuthzError> {
+    if let Some(baseline) = VALIDATED_BASELINE.get() {
+        return Ok(baseline);
+    }
+    // Serialize the first strict validation, including concurrent org loads.
+    let _initializing = BASELINE_INIT.lock().expect("baseline initialization lock");
+    if let Some(baseline) = VALIDATED_BASELINE.get() {
+        return Ok(baseline);
+    }
+    let (schema, _) = Schema::from_cedarschema_str(SCHEMA).map_err(Box::new)?;
+    let mut policies = PolicySet::default();
+    let mut claims = HashMap::new();
+    for policy in baseline_policies() {
+        claims.insert(policy.id().to_string(), BASELINE_HOLDER.to_owned());
+        policies
+            .add(policy)
+            .expect("baseline policies have unique ids and parse");
+    }
+    validate(&schema, &policies)?;
+    let _ = VALIDATED_BASELINE.set(Baseline {
+        schema: Arc::new(schema),
+        policies: Arc::new(policies),
+        claims,
+    });
+    Ok(VALIDATED_BASELINE.get().expect("baseline initialized"))
+}
 
 static POLICY_ERRORS: std::sync::LazyLock<prometheus::IntCounterVec> =
     std::sync::LazyLock::new(|| {
@@ -73,11 +112,12 @@ pub struct Decision {
 
 /// Evaluates Cedar policies for one organization.
 ///
-/// Constructed once per org from that org's `Policy` resources. The baseline
-/// policies are always loaded and cannot be replaced.
+/// Constructed once per org from that org's `Policy` resources. The immutable
+/// baseline and schema are parsed and strictly validated once per process;
+/// fresh org policies are always strictly validated and cannot replace them.
 pub struct Authorizer {
-    schema: Schema,
-    policies: PolicySet,
+    schema: Arc<Schema>,
+    policies: Arc<PolicySet>,
     cedar: CedarAuthorizer,
 }
 
@@ -125,14 +165,17 @@ impl Authorizer {
     }
 
     fn load(org_policies: &[(String, String)], collisions: Collisions) -> Result<Self, AuthzError> {
-        let (schema, _) = Schema::from_cedarschema_str(SCHEMA).map_err(Box::new)?;
-        let mut policies = PolicySet::default();
-        let mut claims = baseline_claims();
-        for policy in baseline_policies() {
-            policies
-                .add(policy)
-                .expect("baseline policies have unique ids and parse");
+        let baseline = validated_baseline()?;
+        if org_policies.is_empty() {
+            return Ok(Self {
+                schema: baseline.schema.clone(),
+                policies: baseline.policies.clone(),
+                cedar: CedarAuthorizer::new(),
+            });
         }
+        let mut policies = baseline.policies.as_ref().clone();
+        let mut claims = baseline.claims.clone();
+        let mut dynamic = PolicySet::default();
         for (name, text) in org_policies {
             let statements = parse_org_policy(name, text)?;
             if collisions == Collisions::LeaveOut && first_claim(&statements, &claims).is_some() {
@@ -140,6 +183,12 @@ impl Authorizer {
             }
             for policy in statements {
                 let statement_id = policy.id().to_string();
+                dynamic
+                    .add(policy.clone())
+                    .map_err(|source| AuthzError::PolicySet {
+                        id: statement_id.clone(),
+                        source: Box::new(source),
+                    })?;
                 policies
                     .add(policy)
                     .map_err(|source| AuthzError::PolicySet {
@@ -149,10 +198,12 @@ impl Authorizer {
                 claims.insert(statement_id, name.clone());
             }
         }
-        validate(&schema, &policies)?;
+        // Cedar type checking is per policy: the baseline already passed the
+        // same strict schema validation, so only fresh org policies need it.
+        validate(&baseline.schema, &dynamic)?;
         Ok(Self {
-            schema,
-            policies,
+            schema: baseline.schema.clone(),
+            policies: Arc::new(policies),
             cedar: CedarAuthorizer::new(),
         })
     }
@@ -296,8 +347,8 @@ pub struct PolicyConflict {
 pub fn policy_conflicts(
     org_policies: &[(String, String)],
 ) -> Result<Vec<PolicyConflict>, AuthzError> {
-    let (schema, _) = Schema::from_cedarschema_str(SCHEMA).map_err(Box::new)?;
-    let mut claims = baseline_claims();
+    let baseline = validated_baseline()?;
+    let mut claims = baseline.claims.clone();
     let mut conflicts = Vec::new();
     for (name, text) in org_policies {
         let Ok(statements) = parse_org_policy(name, text) else {
@@ -311,7 +362,7 @@ pub fn policy_conflicts(
             });
             continue;
         }
-        if !valid_alone(&schema, &statements) {
+        if !valid_alone(&baseline.schema, &statements) {
             continue;
         }
         for policy in &statements {
@@ -495,14 +546,6 @@ fn baseline_policies() -> Vec<Policy> {
         .collect()
 }
 
-/// The ids the baseline policies hold, each claimed by [`BASELINE_HOLDER`].
-fn baseline_claims() -> HashMap<String, String> {
-    baseline_policies()
-        .iter()
-        .map(|policy| (policy.id().to_string(), BASELINE_HOLDER.to_owned()))
-        .collect()
-}
-
 /// The first policy id of `statements` already in `claims`, with its holder.
 fn first_claim(
     statements: &[Policy],
@@ -525,13 +568,10 @@ fn validate(schema: &Schema, policies: &PolicySet) -> Result<(), AuthzError> {
     }
 }
 
-/// Whether `statements` validate on their own, alongside the baseline.
+/// Whether fresh `statements` validate against the already-validated schema.
 fn valid_alone(schema: &Schema, statements: &[Policy]) -> bool {
     let mut set = PolicySet::default();
-    for policy in baseline_policies()
-        .into_iter()
-        .chain(statements.iter().cloned())
-    {
+    for policy in statements.iter().cloned() {
         if set.add(policy).is_err() {
             return false;
         }

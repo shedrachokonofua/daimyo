@@ -875,6 +875,7 @@ fn turn_doc(turn: &daimyo_engine::session::TurnView) -> TurnDoc {
             agent: turn.task.agent.clone(),
             operation: turn.task.operation.clone(),
             revision: turn.task.revision.clone(),
+            trigger: turn.task.trigger.clone(),
             state: turn.task.state,
             failure_reason: turn.task.failure_reason,
             failure_message: turn.task.failure_message.clone(),

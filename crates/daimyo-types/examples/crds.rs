@@ -11,7 +11,9 @@
 //! (bins/daimyo-server/src/wiring.rs: `crds_yaml`) prints. Keep both lists in
 //! sync when a resource is added.
 
-use daimyo_types::crd::{Agent, ConfigBundle, Org, Policy, Project, SandboxClass, Workflow};
+use daimyo_types::crd::{
+    Agent, ConfigBundle, Org, Policy, Project, SandboxClass, Schedule, Workflow,
+};
 use kube::CustomResourceExt;
 
 fn main() {
@@ -23,6 +25,7 @@ fn main() {
         SandboxClass::crd(),
         Workflow::crd(),
         Policy::crd(),
+        Schedule::crd(),
     ] {
         println!(
             "{}---",

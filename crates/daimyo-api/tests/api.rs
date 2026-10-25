@@ -278,13 +278,23 @@ impl Fixture {
         Self::build(authz, default_signer()).await
     }
 
+    async fn with_store_authz() -> Self {
+        Self::build_with_managed_and_workflow_authz(
+            Arc::new(BaselineAuthz),
+            default_signer(),
+            None,
+            None,
+        )
+        .await
+    }
+
     /// Builds a fixture whose workflow routes authorize with `authz`.
     async fn with_workflow_authz(authz: Arc<dyn daimyo_workflow::AuthzSource>) -> Self {
         Self::build_with_managed_and_workflow_authz(
             Arc::new(BaselineAuthz),
             default_signer(),
             None,
-            authz,
+            Some(authz),
         )
         .await
     }
@@ -311,15 +321,20 @@ impl Fixture {
         signer: Arc<dyn Signer>,
         managed: Option<Arc<dyn daimyo_api::routes::managed::ManagedCrStore>>,
     ) -> Self {
-        Self::build_with_managed_and_workflow_authz(authz, signer, managed, Arc::new(BaselineAuthz))
-            .await
+        Self::build_with_managed_and_workflow_authz(
+            authz,
+            signer,
+            managed,
+            Some(Arc::new(BaselineAuthz)),
+        )
+        .await
     }
 
     async fn build_with_managed_and_workflow_authz(
         authz: Arc<dyn daimyo_engine::AuthzSource>,
         signer: Arc<dyn Signer>,
         managed: Option<Arc<dyn daimyo_api::routes::managed::ManagedCrStore>>,
-        workflow_authz: Arc<dyn daimyo_workflow::AuthzSource>,
+        workflow_authz: Option<Arc<dyn daimyo_workflow::AuthzSource>>,
     ) -> Self {
         let admin = database_url();
         let database = daimyo_store::create_test_database(&admin)
@@ -336,6 +351,16 @@ impl Fixture {
             signer.clone(),
         ));
         seed(&store, issuer.url()).await;
+        let (authz, workflow_authz) = match workflow_authz {
+            Some(workflow_authz) => (authz, workflow_authz),
+            None => {
+                let source = Arc::new(daimyo_api::StoreAuthz::new(store.share()));
+                (
+                    source.clone() as Arc<dyn daimyo_engine::AuthzSource>,
+                    source as Arc<dyn daimyo_workflow::AuthzSource>,
+                )
+            }
+        };
 
         let nats = NatsRouter::connect(&NatsConfig {
             default: NatsConn {
@@ -3095,11 +3120,51 @@ async fn the_openapi_document_lists_attestation_revocation_and_the_task_fields()
     assert!(paths.contains_key("/v1/orgs/{org}/attestations/{id}:revoke"));
     assert!(paths.contains_key("/v1/orgs/{org}/attestations/{id}"));
     let task = &doc["components"]["schemas"]["TaskView"]["properties"];
-    for field in ["endpoint", "configVersion", "fingerprint"] {
+    for field in ["endpoint", "configVersion", "fingerprint", "trigger"] {
         assert!(
             task.get(field).is_some(),
             "TaskView documents {field}: {task}"
         );
+    }
+    let schemas = &doc["components"]["schemas"];
+    assert!(
+        schemas["TaskView"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("trigger"))
+    );
+    assert_eq!(
+        task["trigger"]["$ref"],
+        "#/components/schemas/TriggerInfoDoc"
+    );
+    let trigger = &schemas["TriggerInfoDoc"];
+    assert_eq!(trigger["type"], "object");
+    for field in ["kind", "by"] {
+        assert!(
+            trigger["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field))
+        );
+    }
+    assert_eq!(trigger["properties"]["by"]["type"], "string");
+    assert_eq!(
+        trigger["properties"]["kind"]["$ref"],
+        "#/components/schemas/TriggerKindDoc"
+    );
+    assert_eq!(schemas["TriggerKindDoc"]["type"], "string");
+    let kinds = schemas["TriggerKindDoc"]["enum"].as_array().unwrap();
+    let canonical = [
+        TriggerKind::Api,
+        TriggerKind::A2a,
+        TriggerKind::Mcp,
+        TriggerKind::Trigger,
+        TriggerKind::Workflow,
+        TriggerKind::Schedule,
+    ];
+    assert_eq!(kinds.len(), canonical.len());
+    for kind in canonical {
+        assert!(kinds.contains(&serde_json::to_value(kind).unwrap()));
     }
 }
 
@@ -3380,6 +3445,224 @@ async fn a_task_token_cannot_write_a_dataset() {
         ))
         .await;
     assert_eq!(put.status(), StatusCode::FORBIDDEN);
+}
+
+async fn write_cached_policy(fixture: &Fixture, org: &OrgName, name: &str, text: &str) {
+    let mut tx = fixture.store.org_tx(org).await.unwrap();
+    daimyo_store::policies::upsert(
+        &mut tx,
+        org.as_str(),
+        name,
+        None,
+        text,
+        chrono::Utc::now(),
+        1,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn cached_audit_status(fixture: &Fixture) -> StatusCode {
+    fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/audit:verify"),
+            Some(&fixture.token("alice")),
+            None,
+        ))
+        .await
+        .status()
+}
+
+#[tokio::test]
+async fn store_authz_reuses_rows_and_immediately_observes_policy_changes() {
+    let fixture = Fixture::with_store_authz().await;
+    let org = OrgName::new(ORG).unwrap();
+    let other = OrgName::new(OTHER).unwrap();
+    let source = &fixture.engine.authz;
+    let initial = source.authorizer(&org).await.unwrap();
+    let isolated = source.authorizer(&other).await.unwrap();
+    assert!(Arc::ptr_eq(
+        &initial,
+        &source.authorizer(&org).await.unwrap()
+    ));
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::FORBIDDEN);
+
+    let allow =
+        r#"permit (principal is User, action == Action::"audit::verify", resource is Org);"#;
+    let deny = r#"forbid (principal is User, action == Action::"audit::verify", resource is Org);"#;
+    write_cached_policy(&fixture, &org, "audit", allow).await;
+    let granted = source.authorizer(&org).await.unwrap();
+    assert!(!Arc::ptr_eq(&initial, &granted));
+    assert!(Arc::ptr_eq(
+        &granted,
+        &source.authorizer(&org).await.unwrap()
+    ));
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::OK);
+    let other_response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{OTHER}/audit:verify"),
+            Some(&fixture.token("alice")),
+            None,
+        ))
+        .await;
+    assert_eq!(other_response.status(), StatusCode::FORBIDDEN);
+    write_cached_policy(&fixture, &org, "audit", allow).await;
+    assert!(
+        Arc::ptr_eq(&granted, &source.authorizer(&org).await.unwrap()),
+        "metadata-only writes do not change effective policy content"
+    );
+
+    write_cached_policy(&fixture, &org, "audit", deny).await;
+    assert!(!Arc::ptr_eq(
+        &granted,
+        &source.authorizer(&org).await.unwrap()
+    ));
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::FORBIDDEN);
+    write_cached_policy(&fixture, &org, "audit", allow).await;
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::OK);
+
+    write_cached_policy(&fixture, &org, "revoke", deny).await;
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::FORBIDDEN);
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    sqlx::query("DELETE FROM policies WHERE org_id = $1 AND name = 'revoke'")
+        .bind(ORG)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::OK);
+
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    sqlx::query("DELETE FROM policies WHERE org_id = $1")
+        .bind(ORG)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::FORBIDDEN);
+    assert!(Arc::ptr_eq(
+        &isolated,
+        &source.authorizer(&other).await.unwrap()
+    ));
+
+    write_cached_policy(&fixture, &org, "audit", allow).await;
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::OK);
+    write_cached_policy(&fixture, &org, "audit", "not cedar").await;
+    assert!(source.authorizer(&org).await.is_err());
+    assert_eq!(
+        cached_audit_status(&fixture).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn store_authz_eviction_preserves_authorization() {
+    let fixture = Fixture::with_store_authz().await;
+    let org = OrgName::new(ORG).unwrap();
+    write_cached_policy(
+        &fixture,
+        &org,
+        "audit",
+        r#"permit (principal is User, action == Action::"audit::verify", resource is Org);"#,
+    )
+    .await;
+    let before = fixture.engine.authz.authorizer(&org).await.unwrap();
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::OK);
+    for index in 0..64 {
+        let name = OrgName::new(format!("cache-{index}")).unwrap();
+        let mut tx = fixture.store.org_tx(&name).await.unwrap();
+        daimyo_store::orgs::upsert(&mut tx, name.as_str(), &json!({}), 1)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        fixture.engine.authz.authorizer(&name).await.unwrap();
+    }
+    let after = fixture.engine.authz.authorizer(&org).await.unwrap();
+    assert!(
+        !Arc::ptr_eq(&before, &after),
+        "oldest of 65 orgs is evicted"
+    );
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn store_authz_hashes_names_and_load_order_and_shares_concurrent_misses() {
+    let fixture = Fixture::with_store_authz().await;
+    let org = OrgName::new(ORG).unwrap();
+    write_cached_policy(
+        &fixture, &org, "first",
+        r#"@id("audit-order") permit (principal is User, action == Action::"audit::verify", resource is Org);"#,
+    ).await;
+    write_cached_policy(
+        &fixture, &org, "second",
+        r#"@id("audit-order") forbid (principal is User, action == Action::"audit::verify", resource is Org);"#,
+    ).await;
+    let source = &fixture.engine.authz;
+    let (left, right) = tokio::join!(source.authorizer(&org), source.authorizer(&org));
+    let before = left.unwrap();
+    assert!(Arc::ptr_eq(&before, &right.unwrap()));
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::OK);
+
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    sqlx::query("UPDATE policies SET created_at = created_at - interval '1 day' WHERE org_id = $1 AND name = 'second'")
+        .bind(ORG).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let reordered = source.authorizer(&org).await.unwrap();
+    assert!(!Arc::ptr_eq(&before, &reordered));
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::FORBIDDEN);
+
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    sqlx::query("UPDATE policies SET name = 'renamed' WHERE org_id = $1 AND name = 'second'")
+        .bind(ORG)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(!Arc::ptr_eq(
+        &reordered,
+        &source.authorizer(&org).await.unwrap()
+    ));
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn store_authz_query_errors_never_fall_back_to_cached_permits() {
+    let fixture = Fixture::with_store_authz().await;
+    let org = OrgName::new(ORG).unwrap();
+    write_cached_policy(
+        &fixture,
+        &org,
+        "audit",
+        r#"permit (principal is User, action == Action::"audit::verify", resource is Org);"#,
+    )
+    .await;
+    assert_eq!(cached_audit_status(&fixture).await, StatusCode::OK);
+    let mut conn = fixture.store.engine_conn().await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    let mut owner_url = Url::parse(&database_url()).unwrap();
+    owner_url.set_path(&database);
+    let owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(owner_url.as_str())
+        .await
+        .unwrap();
+    sqlx::query("REVOKE SELECT ON policies FROM daimyo_api")
+        .execute(&owner)
+        .await
+        .unwrap();
+    assert!(fixture.engine.authz.authorizer(&org).await.is_err());
+    assert_eq!(
+        cached_audit_status(&fixture).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    owner.close().await;
 }
 
 /// Grants `audit::verify` to the org's `admins` group, as an org admin
@@ -3839,11 +4122,32 @@ async fn a_request_naming_no_org_takes_the_org_its_issuer_trusts() {
     assert_eq!(problem["reason"], json!("org-required"), "{problem}");
 }
 
+struct SchedulePageReader;
+
+#[async_trait::async_trait]
+impl daimyo_engine::AuthzSource for SchedulePageReader {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<daimyo_authz::Authorizer>, daimyo_types::problem::Problem> {
+        let policies = [(
+            "schedule-page-reader".to_owned(),
+            format!(
+                r#"permit (principal is User, action == Action::"schedule::read", resource is Schedule)
+                when {{ principal.sub == "user:alice" && resource.org == "{ORG}"
+                    && resource.project == "{PROJECT}" && resource.kind == "agent"
+                    && resource.owner == "{AGENT}" && ["h2-a", "h2-b", "h2-c"].contains(resource.name) }};"#
+            ),
+        )];
+        Ok(Arc::new(daimyo_authz::Authorizer::new(&policies).unwrap()))
+    }
+}
+
 /// The schedule list pages on an opaque cursor, and every allowed list writes
 /// exactly one audit row, an empty page included (H2-14, N-B2).
 #[tokio::test]
 async fn lists_page_on_an_opaque_cursor_and_each_list_is_audited() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::build(Arc::new(SchedulePageReader), default_signer()).await;
     let token = fixture.token("alice");
     seed_schedules(&fixture, &["h2-a", "h2-b", "h2-c"]).await;
     let path = format!("/v1/orgs/{ORG}/schedules");
@@ -4762,6 +5066,7 @@ struct ManagedFixture {
     applied: parking_lot::Mutex<Vec<(Value, Option<Value>)>>,
     deleted: parking_lot::Mutex<Vec<Value>>,
     agent_apply_gate: Option<Arc<AgentApplyGate>>,
+    schedule_apply_race: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -4851,6 +5156,20 @@ impl daimyo_api::routes::managed::ManagedCrStore for ManagedFixture {
         }
         let mut objects = self.objects.lock();
         let key = Self::key(namespace, kind, name);
+        if kind == "Schedule"
+            && self
+                .schedule_apply_race
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(live) = objects.get_mut(&key) {
+                live["metadata"]["resourceVersion"] = json!("concurrent-version");
+                live["spec"]["cron"] = json!("30 * * * *");
+            }
+            return Err(daimyo_types::problem::Problem::new(
+                daimyo_types::problem::ProblemKind::Conflict,
+            )
+            .with_detail("resourceVersion changed"));
+        }
         assert_eq!(
             objects.get(&key),
             previous,
@@ -4864,7 +5183,13 @@ impl daimyo_api::routes::managed::ManagedCrStore for ManagedFixture {
         document["metadata"]["resourceVersion"] = json!(version.to_string());
         document["metadata"]["uid"] = previous
             .map(|p| p["metadata"]["uid"].clone())
-            .unwrap_or_else(|| json!(format!("uid-{kind}-{name}")));
+            .unwrap_or_else(|| {
+                if kind == "Schedule" {
+                    json!(format!("uid-{kind}-{name}-{}", ulid::Ulid::generate()))
+                } else {
+                    json!(format!("uid-{kind}-{name}"))
+                }
+            });
         self.applied
             .lock()
             .push((document.clone(), previous.cloned()));
@@ -5519,4 +5844,1130 @@ async fn agent_create_after_project_delete_cannot_recreate_an_orphan() {
     assert!(managed.object("Project", PROJECT).is_none());
     assert!(managed.object("Agent", "racing-agent").is_none());
     assert!(managed.applied.lock().is_empty());
+}
+
+fn standalone_schedule_spec() -> Value {
+    json!({"target": {"agent": AGENT, "operation": OPERATION}, "cron": "0 * * * *"})
+}
+
+fn standalone_schedule_path(name: &str) -> String {
+    format!("/v1/orgs/{ORG}/projects/{PROJECT}/schedules/{name}")
+}
+
+fn seed_schedule_targets(managed: &ManagedFixture) {
+    managed.seed("Project", PROJECT, json!({}), true);
+    managed.seed("Agent", AGENT, managed_agent_spec(), false);
+}
+
+#[tokio::test]
+async fn standalone_schedule_put_patch_delete_uses_live_definitions() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let path = standalone_schedule_path("hourly");
+    let mut spec = standalone_schedule_spec();
+    spec["input"] = json!({"text": "hello", "nested": {"keep": 1, "replace": 2}});
+    spec["timezone"] = json!("America/Toronto");
+    spec["jitter"] = json!("10s");
+    let created = fixture
+        .call(request("PUT", &path, Some(&token), Some(spec)))
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    let doc = json_body(created).await;
+    assert_eq!(doc["source"], "resource");
+    assert_eq!(doc["project"], PROJECT);
+    assert_eq!(doc["target"]["agent"], AGENT);
+    assert_eq!(doc["paused"], false);
+    assert_managed_labels(
+        &managed.object("Schedule", "hourly").unwrap(),
+        "Schedule",
+        "hourly",
+    );
+    // No controller reconciliation has happened: PATCH must read Kubernetes.
+    let patched = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&token),
+            Some(json!({
+                "input": {"nested": {"replace": 3, "new": true}}, "timezone": null
+            })),
+        ))
+        .await;
+    assert_eq!(patched.status(), StatusCode::ACCEPTED);
+    assert_eq!(json_body(patched).await["timezone"], "UTC");
+    let live = managed.object("Schedule", "hourly").unwrap();
+    assert_eq!(
+        live["spec"]["input"],
+        json!({"text": "hello", "nested": {"keep": 1, "replace": 3, "new": true}})
+    );
+    let cleared = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&token),
+            Some(json!({"input": null})),
+        ))
+        .await;
+    assert_eq!(cleared.status(), StatusCode::ACCEPTED);
+    assert!(managed.object("Schedule", "hourly").unwrap()["spec"]["input"].is_null());
+    let invalid = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&token),
+            Some(json!({"target": null})),
+        ))
+        .await;
+    assert_problem(invalid, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    let replaced = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(replaced.status(), StatusCode::ACCEPTED);
+    let live = managed.object("Schedule", "hourly").unwrap();
+    assert!(live["spec"].get("jitter").is_none());
+    assert!(live["spec"].get("timezone").is_none());
+    let deleted = fixture
+        .call(request("DELETE", &path, Some(&token), None))
+        .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert!(managed.object("Schedule", "hourly").is_none());
+    assert_eq!(
+        managed.deleted.lock().last().unwrap()["metadata"]["uid"],
+        live["metadata"]["uid"]
+    );
+    for method in ["PATCH", "DELETE"] {
+        let result = fixture
+            .call(request(
+                method,
+                &path,
+                Some(&token),
+                if method == "PATCH" {
+                    Some(json!({}))
+                } else {
+                    None
+                },
+            ))
+            .await;
+        assert_eq!(result.status(), StatusCode::NOT_FOUND);
+    }
+    let mut tx = fixture
+        .store
+        .org_tx(&OrgName::new(ORG).unwrap())
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE org_id = $1")
+        .bind(ORG)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "authoring checks must never create a task");
+}
+
+#[tokio::test]
+async fn standalone_schedule_rejects_invalid_specs_without_persistence() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    for patch in [
+        json!({"input": []}),
+        json!({"input": "not CEL"}),
+        json!({"input": 1}),
+        json!({"cron": "bad"}),
+        json!({"timezone": "Mars/Olympus"}),
+        json!({"jitter": "3601s"}),
+        json!({"unknown": true}),
+        json!({"project": "other"}),
+        json!({"target": {"agent": AGENT, "operation": OPERATION, "endpoint": "Bad_Endpoint"}}),
+        json!({"target": {"agent": "", "operation": OPERATION}}),
+    ] {
+        let mut spec = standalone_schedule_spec();
+        spec.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        let response = fixture
+            .call(request(
+                "PUT",
+                &standalone_schedule_path("hourly"),
+                Some(&token),
+                Some(spec),
+            ))
+            .await;
+        assert_problem(response, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+        assert!(managed.object("Schedule", "hourly").is_none());
+    }
+    assert!(managed.applied.lock().is_empty());
+}
+
+#[tokio::test]
+async fn standalone_schedule_forbids_adoption_project_moves_and_collisions() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let path = standalone_schedule_path("hourly");
+    let mut spec = standalone_schedule_spec();
+    spec["project"] = json!(PROJECT);
+    for ownership in ["gitops", "other-instance", "other-project"] {
+        managed.seed("Schedule", "hourly", spec.clone(), ownership != "gitops");
+        let key = ManagedFixture::key(&format!("org-{ORG}"), "Schedule", "hourly");
+        if ownership == "other-instance" {
+            managed.objects.lock().get_mut(&key).unwrap()["metadata"]["labels"]["daimyo.shdr.ch/instance"] =
+                json!("another");
+        } else if ownership == "other-project" {
+            managed.objects.lock().get_mut(&key).unwrap()["spec"]["project"] = json!("another");
+        }
+        for method in ["PUT", "PATCH", "DELETE"] {
+            let response = fixture
+                .call(request(
+                    method,
+                    &path,
+                    Some(&token),
+                    if method == "DELETE" {
+                        None
+                    } else {
+                        Some(standalone_schedule_spec())
+                    },
+                ))
+                .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::CONFLICT,
+                "{ownership} {method}"
+            );
+        }
+        managed.objects.lock().remove(&key);
+    }
+    seed_schedules(&fixture, &["hourly"]).await;
+    let response = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let mut live_agent = managed_agent_spec();
+    live_agent["schedules"] =
+        json!([{"name": "live-only", "cron": "0 * * * *", "operation": OPERATION}]);
+    managed.seed("Agent", AGENT, live_agent, false);
+    let response = fixture
+        .call(request(
+            "PUT",
+            &standalone_schedule_path("live-only"),
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(managed.applied.lock().is_empty());
+}
+
+struct ScheduleAuthorAuthz;
+
+#[async_trait::async_trait]
+impl daimyo_engine::AuthzSource for ScheduleAuthorAuthz {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<daimyo_authz::Authorizer>, daimyo_types::problem::Problem> {
+        let policies = [
+            ("schedule-writer".to_owned(), r#"permit (principal is User, action, resource is Schedule) when { principal.groups.contains("writers") && resource.name == "hourly" && resource.owner == "echo" };"#.to_owned()),
+            ("no-invoke".to_owned(), r#"forbid (principal is User, action == Action::"agent::invoke", resource) when { principal.groups.contains("writers") };"#.to_owned()),
+        ];
+        Ok(Arc::new(daimyo_authz::Authorizer::new(&policies).unwrap()))
+    }
+}
+
+#[tokio::test]
+async fn standalone_schedule_authorization_distinguishes_cadence_and_normalized_retarget() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::build_with_managed(
+        Arc::new(ScheduleAuthorAuthz),
+        default_signer(),
+        Some(managed.clone()),
+    )
+    .await;
+    let writer = fixture.issuer.token("writer", &["writers"]);
+    let admin = fixture.issuer.token("alice", &["admin"]);
+    let path = standalone_schedule_path("hourly");
+    let denied = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&writer),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(managed.object("Schedule", "hourly").is_none());
+    let created = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&admin),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    for patch in [
+        json!({"cron": "15 * * * *"}),
+        json!({"target": {"endpoint": "stable"}}),
+        json!({"target": {"endpoint": null}}),
+    ] {
+        let updated = fixture
+            .call(request("PATCH", &path, Some(&writer), Some(patch)))
+            .await;
+        assert_eq!(updated.status(), StatusCode::ACCEPTED);
+    }
+    let mut tx = fixture
+        .store
+        .org_tx(&OrgName::new(ORG).unwrap())
+        .await
+        .unwrap();
+    daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "preview", "r-1", None, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let denied = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&writer),
+            Some(json!({"target": {"endpoint": "preview"}})),
+        ))
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    // Old-owner permission must not authorize the new Schedule entity.
+    let denied = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&writer),
+            Some(json!({"target": {"agent": "elsewhere"}})),
+        ))
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        managed.object("Schedule", "hourly").unwrap()["spec"]["target"]["agent"],
+        AGENT
+    );
+}
+
+#[tokio::test]
+async fn standalone_schedule_conflicting_apply_preserves_the_other_writer() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let path = standalone_schedule_path("hourly");
+    let response = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    managed
+        .schedule_apply_race
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let response = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&token),
+            Some(json!({"cron": "15 * * * *"})),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        managed.object("Schedule", "hourly").unwrap()["spec"]["cron"],
+        "30 * * * *"
+    );
+    assert_eq!(managed.applied.lock().len(), 1);
+}
+
+async fn mirror_standalone_schedule(fixture: &Fixture, managed: &ManagedFixture, name: &str) {
+    let schedule: daimyo_types::crd::Schedule =
+        serde_json::from_value(managed.object("Schedule", name).unwrap()).unwrap();
+    let conditions = daimyo_config::reconcile_schedule(
+        &fixture.store,
+        &OrgName::new(ORG).unwrap(),
+        &schedule,
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(conditions[0].status, "True");
+}
+
+#[tokio::test]
+async fn standalone_schedule_accepted_documents_preserve_matching_uid_runtime() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let path = standalone_schedule_path("hourly");
+    let created = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    mirror_standalone_schedule(&fixture, &managed, "hourly").await;
+    let paused = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/schedules/hourly:pause"),
+            Some(&token),
+            Some(json!({"kind": "agent", "owner": AGENT})),
+        ))
+        .await;
+    assert_eq!(paused.status(), StatusCode::OK);
+    let updated = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&token),
+            Some(json!({"cron": "15 * * * *", "input": {"text": "new"}})),
+        ))
+        .await;
+    assert_eq!(updated.status(), StatusCode::ACCEPTED);
+    let doc = json_body(updated).await;
+    assert_eq!(doc["paused"], true);
+    assert_eq!(doc["cron"], "15 * * * *");
+    let list = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/schedules"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list = json_body(list).await;
+    assert_eq!(list["items"][0]["source"], "resource");
+    assert_eq!(list["items"][0]["target"]["operation"], OPERATION);
+    assert_eq!(list["items"][0]["project"], PROJECT);
+    // A new CR UID must not inherit an old row's paused/history state.
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    sqlx::query(
+        "UPDATE schedules SET resource_uid = 'stale-uid' WHERE org_id = $1 AND name = 'hourly'",
+    )
+    .bind(ORG)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let collision = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&token),
+            Some(json!({"cron": "20 * * * *"})),
+        ))
+        .await;
+    assert_eq!(
+        collision.status(),
+        StatusCode::CONFLICT,
+        "stale UID rows must not be silently adopted"
+    );
+}
+
+/// Schedule starts use real engine admission, not a pre-seeded task view.
+struct ScheduleLauncher(Arc<EngineDeps>);
+
+#[async_trait::async_trait]
+impl daimyo_workflow::TaskLauncher for ScheduleLauncher {
+    async fn start_task(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        req: daimyo_workflow::CreateTaskRequest,
+    ) -> Result<daimyo_workflow::TaskRef, daimyo_types::problem::Problem> {
+        let view = daimyo_engine::Admission::new(self.0.clone())
+            .create_task(
+                principal,
+                &daimyo_engine::CreateTask {
+                    org: req.org,
+                    project: req.project,
+                    agent: req.agent,
+                    operation: req.operation,
+                    input: req.input,
+                    endpoint: req.endpoint,
+                    idempotency_key: req.idempotency_key,
+                    trigger: req.trigger,
+                    deadline: None,
+                    request_id: None,
+                    files: Vec::new(),
+                    outcome: None,
+                },
+            )
+            .await?;
+        Ok(daimyo_workflow::TaskRef { id: view.id })
+    }
+
+    async fn task_state(
+        &self,
+        task: &TaskId,
+    ) -> Result<daimyo_workflow::TaskSnapshot, daimyo_types::problem::Problem> {
+        let unavailable = || daimyo_types::problem::Problem::new(ProblemKind::Unavailable);
+        let mut tx = self.0.store.engine_tx().await.map_err(|_| unavailable())?;
+        let row = daimyo_store::tasks::get(&mut tx, task)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(|| daimyo_types::problem::Problem::new(ProblemKind::NotFound))?;
+        Ok(daimyo_workflow::TaskSnapshot {
+            state: row.state,
+            value: row.result,
+            failure_message: row.failure_message,
+        })
+    }
+
+    async fn cancel_task(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        task: &TaskId,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        daimyo_engine::Admission::new(self.0.clone())
+            .cancel(principal, task, None)
+            .await?;
+        Ok(())
+    }
+}
+
+async fn assert_schedule_task_trigger(fixture: &Fixture, token: &str, task: &str, name: &str) {
+    let expected =
+        json!({"kind": "schedule", "by": format!("schedule:{ORG}/agent/{AGENT}/{name}")});
+    let read = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{task}"),
+            Some(token),
+            None,
+        ))
+        .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(json_body(read).await["trigger"], expected);
+    let list = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks?org={ORG}"),
+            Some(token),
+            None,
+        ))
+        .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list = json_body(list).await;
+    let item = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == task)
+        .expect("scheduled task is listed");
+    assert_eq!(item["trigger"], expected);
+}
+
+#[tokio::test]
+async fn standalone_schedule_automatic_fire_exposes_trigger_in_task_get_and_list() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let mut spec = standalone_schedule_spec();
+    spec["input"] = json!({"text": "automatic fire"});
+    let created = fixture
+        .call(request(
+            "PUT",
+            &standalone_schedule_path("hourly"),
+            Some(&token),
+            Some(spec),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    mirror_standalone_schedule(&fixture, &managed, "hourly").await;
+    let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T01:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE schedules SET next_fire_at = $2 WHERE org_id = $1 AND name = 'hourly'")
+        .bind(ORG)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let deps = daimyo_workflow::ScheduleDeps {
+        store: fixture.store.share(),
+        tasks: Arc::new(ScheduleLauncher(fixture.engine.clone())),
+        workflows: daimyo_workflow::WorkflowAdmission::new(
+            workflow_deps(&fixture.store),
+            Arc::new(BaselineAuthz),
+        ),
+        metrics: None,
+    };
+    assert_eq!(daimyo_workflow::fire_due(&deps, now).await.unwrap(), 1);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let task: String = sqlx::query_scalar(
+        "SELECT last_run_id FROM schedules WHERE org_id = $1 AND name = 'hourly'",
+    )
+    .bind(ORG)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_schedule_task_trigger(&fixture, &token, &task, "hourly").await;
+}
+
+#[tokio::test]
+async fn standalone_schedule_run_now_merges_static_input_and_rejects_unready_target() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let mut spec = standalone_schedule_spec();
+    spec["input"] = json!({"text": "static data", "scheduledAt": "spoof"});
+    let created = fixture
+        .call(request(
+            "PUT",
+            &standalone_schedule_path("hourly"),
+            Some(&token),
+            Some(spec),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    mirror_standalone_schedule(&fixture, &managed, "hourly").await;
+    let action_path = format!("/v1/orgs/{ORG}/schedules/hourly:run-now");
+    let target = json!({"kind": "agent", "owner": AGENT});
+    let before = chrono::Utc::now();
+    let run = fixture
+        .call(request(
+            "POST",
+            &action_path,
+            Some(&token),
+            Some(target.clone()),
+        ))
+        .await;
+    assert_eq!(run.status(), StatusCode::OK);
+    let run = json_body(run).await;
+    let task_id = run["runId"].as_str().expect("manual fire returns its task");
+    let after = chrono::Utc::now();
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    let (input, principal, trigger): (Value, String, Value) = sqlx::query_as("SELECT input, principal, trigger FROM tasks WHERE org_id = $1 AND principal LIKE 'schedule:%'")
+        .bind(ORG).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(input["text"], "static data");
+    let at = chrono::DateTime::parse_from_rfc3339(input["scheduledAt"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert!(at >= before && at <= after);
+    let expected = format!("schedule:{ORG}/agent/{AGENT}/hourly");
+    assert_eq!(principal, expected);
+    assert_eq!(trigger, json!({"kind": "schedule", "by": expected}));
+    sqlx::query("UPDATE schedules SET target_ready = false WHERE org_id = $1 AND name = 'hourly'")
+        .bind(ORG)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_schedule_task_trigger(&fixture, &token, task_id, "hourly").await;
+    let denied = fixture
+        .call(request(
+            "POST",
+            &action_path,
+            Some(&token),
+            Some(target.clone()),
+        ))
+        .await;
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    assert_eq!(json_body(denied).await["reason"], "target-not-ready");
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE org_id = $1")
+        .bind(ORG)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    sqlx::query("UPDATE schedules SET target_ready = true, operation = 'vanished' WHERE org_id = $1 AND name = 'hourly'").bind(ORG).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let denied = fixture
+        .call(request("POST", &action_path, Some(&token), Some(target)))
+        .await;
+    assert!(!denied.status().is_success());
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE org_id = $1")
+        .bind(ORG)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn standalone_schedule_checks_selected_target_and_endpoint() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let path = standalone_schedule_path("hourly");
+    for target in [
+        json!({"agent": AGENT, "operation": "missing"}),
+        json!({"agent": AGENT, "operation": OPERATION, "endpoint": "missing"}),
+    ] {
+        let mut spec = standalone_schedule_spec();
+        spec["target"] = target;
+        let response = fixture
+            .call(request("PUT", &path, Some(&token), Some(spec)))
+            .await;
+        assert_problem(response, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    }
+    let mut tx = fixture
+        .store
+        .org_tx(&OrgName::new(ORG).unwrap())
+        .await
+        .unwrap();
+    let mut compiled = compiled_revision();
+    compiled["operations"] = json!([{"name": "other"}]);
+    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-2", "hash-other", &compiled)
+        .await
+        .unwrap();
+    daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-2", true, &json!([]))
+        .await
+        .unwrap();
+    daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "preview", "r-2", None, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut spec = standalone_schedule_spec();
+    spec["target"]["endpoint"] = json!("preview");
+    let response = fixture
+        .call(request("PUT", &path, Some(&token), Some(spec)))
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "operation must exist on the selected endpoint, not merely the agent spec"
+    );
+    let mut live_agent = managed_agent_spec();
+    live_agent["project"] = json!("elsewhere");
+    managed.seed("Agent", AGENT, live_agent, false);
+    let response = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(managed.object("Schedule", "hourly").is_none());
+}
+
+#[tokio::test]
+async fn standalone_schedule_name_scopes_filter_list_pause_and_run_now() {
+    let fixture =
+        Fixture::build_with_managed(Arc::new(ScheduleAuthorAuthz), default_signer(), None).await;
+    seed_schedules(&fixture, &["hourly", "secret"]).await;
+    let writer = fixture.issuer.token("writer", &["writers"]);
+    let listed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/schedules"),
+            Some(&writer),
+            None,
+        ))
+        .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let items = json_body(listed).await["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "hourly");
+    assert_eq!(items[0]["source"], "spec");
+    assert_eq!(items[0]["target"]["agent"], AGENT);
+    let target = json!({"kind": "agent", "owner": AGENT});
+    let paused = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/schedules/hourly:pause"),
+            Some(&writer),
+            Some(target.clone()),
+        ))
+        .await;
+    assert_eq!(paused.status(), StatusCode::OK);
+    for action in ["pause", "resume", "run-now"] {
+        let denied = fixture
+            .call(request(
+                "POST",
+                &format!("/v1/orgs/{ORG}/schedules/secret:{action}"),
+                Some(&writer),
+                Some(target.clone()),
+            ))
+            .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    let secret = daimyo_store::schedules::get(&mut tx, ORG, "agent", AGENT, "secret")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!secret.paused);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE org_id = $1")
+        .bind(ORG)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn standalone_schedule_rejects_inverse_nested_collision_before_agent_mirror() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let created = fixture
+        .call(request(
+            "PUT",
+            &standalone_schedule_path("hourly"),
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    // A pending standalone CR is enough to reject an API nested definition.
+    managed.seed("Agent", AGENT, managed_agent_spec(), true);
+    let mut spec = managed_agent_spec();
+    spec["schedules"] = json!([{"name": "hourly", "cron": "0 * * * *", "operation": OPERATION}]);
+    let rejected = fixture
+        .call(request(
+            "PUT",
+            &managed_agent_path(AGENT),
+            Some(&token),
+            Some(spec),
+        ))
+        .await;
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert!(
+        managed.object("Agent", AGENT).unwrap()["spec"]["schedules"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn standalone_schedule_retarget_returns_new_definition_with_existing_pause_state() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    seed_gated_agent(&fixture, "next-agent", true).await;
+    managed.seed("Agent", "next-agent", managed_agent_spec(), false);
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    daimyo_store::endpoints::upsert(&mut tx, ORG, "next-agent", "stable", "r-1", None, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let path = standalone_schedule_path("hourly");
+    let created = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    mirror_standalone_schedule(&fixture, &managed, "hourly").await;
+    let paused = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/schedules/hourly:pause"),
+            Some(&token),
+            Some(json!({"kind": "agent", "owner": AGENT})),
+        ))
+        .await;
+    assert_eq!(paused.status(), StatusCode::OK);
+    let retargeted = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&token),
+            Some(json!({"target": {"agent": "next-agent"}})),
+        ))
+        .await;
+    assert_eq!(retargeted.status(), StatusCode::ACCEPTED);
+    let doc = json_body(retargeted).await;
+    assert_eq!(doc["owner"], "next-agent");
+    assert_eq!(doc["target"]["agent"], "next-agent");
+    assert_eq!(doc["paused"], true);
+    // Accepted means CR persisted, not that API wrote a new firing row.
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    assert!(
+        daimyo_store::schedules::get(&mut tx, ORG, "agent", AGENT, "hourly")
+            .await
+            .unwrap()
+            .unwrap()
+            .paused
+    );
+    assert!(
+        daimyo_store::schedules::get(&mut tx, ORG, "agent", "next-agent", "hourly")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.commit().await.unwrap();
+    mirror_standalone_schedule(&fixture, &managed, "hourly").await;
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    assert!(
+        daimyo_store::schedules::get(&mut tx, ORG, "agent", AGENT, "hourly")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        daimyo_store::schedules::get(&mut tx, ORG, "agent", "next-agent", "hourly")
+            .await
+            .unwrap()
+            .unwrap()
+            .paused
+    );
+}
+
+#[tokio::test]
+async fn standalone_schedule_recovery_document_recomputes_next_fire_and_keeps_runtime_history() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let path = standalone_schedule_path("hourly");
+    let created = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    mirror_standalone_schedule(&fixture, &managed, "hourly").await;
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    sqlx::query("UPDATE schedules SET target_ready = false, paused = true, next_fire_at = now() - interval '1 day', last_slot = '20261024T000000Z', last_run_id = 'previous-run' WHERE org_id = $1 AND name = 'hourly'")
+        .bind(ORG).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let before = chrono::Utc::now();
+    let updated = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&token),
+            Some(json!({"input": {"text": "recovered"}})),
+        ))
+        .await;
+    assert_eq!(updated.status(), StatusCode::ACCEPTED);
+    let doc = json_body(updated).await;
+    let next = chrono::DateTime::parse_from_rfc3339(doc["nextFireAt"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert!(next > before);
+    assert_eq!(doc["paused"], true);
+    assert_eq!(doc["lastSlot"], "20261024T000000Z");
+    assert_eq!(doc["lastRunId"], "previous-run");
+    // A response does not publish the recovered definition into firing state.
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    let row = daimyo_store::schedules::get(&mut tx, ORG, "agent", AGENT, "hourly")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!row.target_ready);
+    assert!(row.next_fire_at < before);
+}
+
+#[tokio::test]
+async fn standalone_schedule_validates_all_selectable_endpoint_revisions() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    let mut compiled = compiled_revision();
+    compiled["operations"] = json!([{"name": "other"}]);
+    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-2", "missing-operation", &compiled)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    for (index, weight, canary_ready, stable, canary, expected) in [
+        (0, 50, true, "r-1", "r-2", StatusCode::UNPROCESSABLE_ENTITY),
+        (1, 0, true, "r-1", "r-2", StatusCode::ACCEPTED),
+        (2, 100, true, "r-1", "r-2", StatusCode::UNPROCESSABLE_ENTITY),
+        (3, 50, false, "r-1", "r-2", StatusCode::ACCEPTED),
+        (4, 100, false, "r-2", "r-1", StatusCode::ACCEPTED),
+        (5, 50, false, "r-2", "r-1", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let mut tx = fixture.store.org_tx(&org).await.unwrap();
+        daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-2", canary_ready, &json!([]))
+            .await
+            .unwrap();
+        daimyo_store::endpoints::upsert(
+            &mut tx,
+            ORG,
+            AGENT,
+            "stable",
+            stable,
+            Some(canary),
+            Some(weight),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let response = fixture
+            .call(request(
+                "PUT",
+                &standalone_schedule_path(&format!("canary-{index}")),
+                Some(&token),
+                Some(standalone_schedule_spec()),
+            ))
+            .await;
+        assert_eq!(response.status(), expected, "case {index}");
+    }
+}
+
+#[tokio::test]
+async fn standalone_schedule_recreates_deleted_cr_without_waiting_for_controller_cleanup() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let path = standalone_schedule_path("hourly");
+    let created = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    mirror_standalone_schedule(&fixture, &managed, "hourly").await;
+    let old_uid = managed.object("Schedule", "hourly").unwrap()["metadata"]["uid"].clone();
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    sqlx::query("UPDATE schedules SET paused = true, last_slot = '20261024T000000Z', last_run_id = 'old-run' WHERE org_id = $1 AND name = 'hourly'")
+        .bind(ORG).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let deleted = fixture
+        .call(request("DELETE", &path, Some(&token), None))
+        .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    // Kubernetes has deleted the definition, but its former runtime row remains.
+    let recreated = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
+    assert_eq!(recreated.status(), StatusCode::ACCEPTED);
+    let doc = json_body(recreated).await;
+    assert_eq!(doc["paused"], false);
+    assert!(doc["lastSlot"].is_null());
+    assert!(doc["lastRunId"].is_null());
+    assert_ne!(
+        managed.object("Schedule", "hourly").unwrap()["metadata"]["uid"],
+        old_uid
+    );
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    let row = daimyo_store::schedules::get(&mut tx, ORG, "agent", AGENT, "hourly")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.resource_uid.as_deref(), old_uid.as_str());
+    assert!(row.paused, "API must not mutate stale runtime rows");
+}
+
+#[tokio::test]
+async fn standalone_schedule_missing_patch_names_the_requested_resource() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let response = fixture
+        .call(request(
+            "PATCH",
+            &standalone_schedule_path("missing-hourly"),
+            Some(&token),
+            Some(json!({"cron": "0 * * * *"})),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(
+        json_body(response).await["detail"]
+            .as_str()
+            .unwrap()
+            .contains("missing-hourly")
+    );
+}
+
+#[tokio::test]
+async fn standalone_schedule_checks_invocation_before_waiting_for_the_project_lock() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::build_with_managed(
+        Arc::new(ScheduleAuthorAuthz),
+        default_signer(),
+        Some(managed.clone()),
+    )
+    .await;
+    let token = fixture.issuer.token("writer", &["writers"]);
+    let org = OrgName::new(ORG).unwrap();
+    let mut lock = fixture.store.org_tx(&org).await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
+        .bind(format!("daimyo-api-managed:{ORG}"))
+        .bind(PROJECT)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let denied = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fixture.call(request(
+            "PUT",
+            &standalone_schedule_path("hourly"),
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        )),
+    )
+    .await
+    .expect("invocation denial must not wait for an unrelated project write");
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(managed.object("Schedule", "hourly").is_none());
+}
+
+#[test]
+fn standalone_schedule_openapi_overlap_is_optional() {
+    let schema = serde_json::to_value(
+        <daimyo_api::routes::managed::ScheduleSpecDoc as utoipa::PartialSchema>::schema(),
+    )
+    .unwrap();
+    let required = schema["required"].as_array().unwrap();
+    assert!(required.contains(&json!("target")));
+    assert!(required.contains(&json!("cron")));
+    assert!(!required.contains(&json!("overlap")));
 }

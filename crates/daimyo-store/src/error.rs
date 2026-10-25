@@ -40,6 +40,12 @@ pub enum StoreError {
         /// Why it failed.
         source: IdError,
     },
+    /// A spec schedule and a standalone resource claim the same name.
+    #[error("schedule {name} is already used by the other source")]
+    ScheduleConflict {
+        /// The colliding schedule name.
+        name: String,
+    },
 }
 
 impl StoreError {

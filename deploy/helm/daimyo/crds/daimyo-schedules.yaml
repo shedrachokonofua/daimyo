@@ -1,0 +1,117 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: schedules.daimyo.shdr.ch
+spec:
+  group: daimyo.shdr.ch
+  names:
+    kind: Schedule
+    plural: schedules
+    shortNames:
+    - dschedule
+    singular: schedule
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for ScheduleResourceSpec via `CustomResource`
+        properties:
+          spec:
+            description: '`Schedule` spec: a standalone cron that fires one agent operation (§12.6). `input` is a static JSON object, not CEL.'
+            properties:
+              cron:
+                description: '5-field cron: minute hour day-of-month month day-of-week.'
+                type: string
+              input:
+                description: Static JSON object merged into the fired task input. Not CEL.
+                nullable: true
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              jitter:
+                description: Upper bound of the per-slot delay, from 0s to 1h.
+                nullable: true
+                pattern: ^[0-9]+(s|m|h|d)$
+                type: string
+              overlap:
+                default: skip
+                description: Behaviour while the previous fire is still running; skip when absent.
+                enum:
+                - skip
+                - allow
+                type: string
+              project:
+                description: Project the target agent belongs to.
+                pattern: ^[a-z][a-z0-9-]{1,30}$
+                type: string
+              target:
+                description: Agent operation this schedule fires.
+                properties:
+                  agent:
+                    description: Agent that owns the operation.
+                    pattern: ^[a-z][a-z0-9-]{1,30}$
+                    type: string
+                  endpoint:
+                    description: Endpoint to resolve the revision from; `stable` when absent.
+                    nullable: true
+                    type: string
+                  operation:
+                    description: Operation to run.
+                    pattern: ^[a-z][a-z0-9-]{0,62}$
+                    type: string
+                required:
+                - agent
+                - operation
+                type: object
+              timezone:
+                description: IANA timezone the cron is evaluated in; UTC when absent.
+                nullable: true
+                type: string
+            required:
+            - cron
+            - project
+            - target
+            type: object
+          status:
+            description: The status subresource every Daimyo resource carries.
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                description: The resource's conditions, most recent last.
+                items:
+                  description: A status condition shared by every Daimyo resource (§6.2).
+                  properties:
+                    lastTransitionTime:
+                      description: When the condition last changed.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Human-readable message.
+                      type: string
+                    reason:
+                      description: Machine-readable reason, e.g. `ImageNotDigest`.
+                      type: string
+                    status:
+                      description: '`True`, `False` or `Unknown`.'
+                      type: string
+                    type:
+                      description: Condition type, e.g. `Ready` or `Compiled`.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        title: Schedule
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

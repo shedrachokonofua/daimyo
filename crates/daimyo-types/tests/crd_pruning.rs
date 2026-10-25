@@ -21,8 +21,9 @@ use std::path::{Path, PathBuf};
 use daimyo_types::crd::{
     Agent, AgentSpec, AgentStep, ApprovalStep, ConfigBundle, ConfigBundleSpec, Duration,
     FreeformJson, LoopStep, MapStep, Org, OrgSpec, ParallelStep, Policy, PolicySpec, Project,
-    ProjectSpec, RevisionRef, SandboxClass, SandboxClassSpec, StepBackoff, StepKind, StepRetry,
-    TimerStep, WaitEventStep, Workflow, WorkflowCallStep, WorkflowSpec, WorkflowStep,
+    ProjectSpec, RevisionRef, SandboxClass, SandboxClassSpec, Schedule, ScheduleResourceSpec,
+    StepBackoff, StepKind, StepRetry, TimerStep, WaitEventStep, Workflow, WorkflowCallStep,
+    WorkflowSpec, WorkflowStep,
 };
 use kube::CustomResourceExt;
 use serde::Deserialize;
@@ -280,6 +281,7 @@ fn examples_survive_structural_pruning() {
                 "SandboxClass" => check_spec::<SandboxClassSpec>(spec, spec_schema),
                 "Workflow" => check_spec::<WorkflowSpec>(spec, spec_schema),
                 "Policy" => check_spec::<PolicySpec>(spec, spec_schema),
+                "Schedule" => check_spec::<ScheduleResourceSpec>(spec, spec_schema),
                 other => Err(format!("unknown Daimyo kind {other}")),
             };
             checked += 1;
@@ -308,6 +310,7 @@ fn chart_crds_match_the_generated_crds() {
         SandboxClass::crd(),
         Workflow::crd(),
         Policy::crd(),
+        Schedule::crd(),
     ];
     assert_eq!(committed.len(), generated.len(), "one chart file per CRD");
     for crd in generated {
@@ -525,4 +528,57 @@ fn pinned_endpoints_survive_structural_pruning() {
     ));
     check_spec::<AgentSpec>(&agent["spec"], &schema["properties"]["spec"])
         .unwrap_or_else(|problem| panic!("{problem}"));
+}
+
+/// A real standalone Schedule, including nested JSON the apiserver must keep.
+fn standalone_schedule_document() -> Value {
+    serde_json::json!({
+        "apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "Schedule",
+        "metadata": {"name": "hourly", "namespace": "org-personal"},
+        "spec": {"project": "personal", "target": {"agent": "echo", "operation": "say"},
+                 "cron": "0 * * * *", "input": {"message": "hello", "nested": {"a": [1, true]}}}
+    })
+}
+
+#[test]
+fn standalone_schedule_round_trips_object_input_and_rejects_scalars() {
+    let document = standalone_schedule_document();
+    let schedule: Schedule = serde_json::from_value(document.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&schedule).unwrap()["spec"]["input"],
+        document["spec"]["input"]
+    );
+    for bad in [
+        serde_json::json!([]),
+        serde_json::json!("CEL is not accepted"),
+        serde_json::json!(1),
+    ] {
+        let mut invalid = document.clone();
+        invalid["spec"]["input"] = bad;
+        assert!(serde_json::from_value::<Schedule>(invalid).is_err());
+    }
+    let mut omitted = document.clone();
+    omitted["spec"]["input"] = serde_json::Value::Null;
+    let parsed: Schedule = serde_json::from_value(omitted).unwrap();
+    assert!(parsed.spec.input.is_none());
+}
+
+#[test]
+fn standalone_schedule_input_schema_preserves_nested_json() {
+    let crd = serde_json::to_value(Schedule::crd()).expect("CRD serializes");
+    let schema = version_schema(&crd, "v1alpha1").expect("v1alpha1 is served");
+    let input = &schema["properties"]["spec"]["properties"]["input"];
+    assert_eq!(input["type"], "object");
+    assert_eq!(input["x-kubernetes-preserve-unknown-fields"], true);
+    let document = standalone_schedule_document();
+    check_spec::<ScheduleResourceSpec>(&document["spec"], &schema["properties"]["spec"])
+        .unwrap_or_else(|problem| panic!("{problem}"));
+    let mut pruned = document["spec"].clone();
+    let mut pruner = Pruner {
+        dropped: Vec::new(),
+        errors: Vec::new(),
+    };
+    pruner.prune(&mut pruned, &schema["properties"]["spec"], "spec");
+    assert!(pruner.errors.is_empty(), "{:?}", pruner.errors);
+    assert_eq!(pruned["input"]["nested"]["a"], serde_json::json!([1, true]));
 }

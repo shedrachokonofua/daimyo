@@ -14,7 +14,8 @@ use daimyo_authz::{
     Action, AuthzContext, AuthzRequest, ListDecision, Resource, admit_list, audit_list,
 };
 use daimyo_store::schedules::{self, KIND_AGENT, KIND_WORKFLOW, ScheduleRow};
-use daimyo_types::ids::{AgentName, OrgName, ProjectName};
+use daimyo_types::crd::{ScheduleResourceSpec, ScheduleTargetSpec};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,12 @@ pub struct ScheduleDoc {
     pub project: String,
     /// Schedule name.
     pub name: String,
+    /// Definition source: `spec` for nested schedules, `resource` for a Schedule CR.
+    pub source: String,
+    /// Agent operation target; absent for workflow schedules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<ScheduleTargetDoc>)]
+    pub target: Option<ScheduleTargetSpec>,
     /// The 5-field cron expression.
     pub cron: String,
     /// IANA timezone the cron is evaluated in.
@@ -60,6 +67,18 @@ pub struct ScheduleDoc {
     /// The task or workflow run the last fire started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run_id: Option<String>,
+}
+
+/// The agent operation addressed by a schedule.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ScheduleTargetDoc {
+    /// Target agent name.
+    pub agent: String,
+    /// Target operation name.
+    pub operation: String,
+    /// Endpoint; defaults to `stable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
 }
 
 /// Query parameters of the schedule list.
@@ -451,6 +470,13 @@ fn with_action(mut path: SchedulePath, action: &str) -> SchedulePath {
 /// belongs to the schedule's service principal, the way a slot fire does;
 /// the caller is recorded by the Cedar check that admits this route.
 async fn run_now(state: &ApiState, row: &ScheduleRow) -> Response {
+    if row.source == "resource" && !row.target_ready {
+        return crate::problem_response(
+            Problem::new(ProblemKind::RevisionNotReady)
+                .with_detail("the schedule target is not ready")
+                .with_extra("reason", serde_json::json!("target-not-ready")),
+        );
+    }
     let org = match OrgName::new(row.org_id.clone()) {
         Ok(org) => org,
         Err(err) => return crate::problem_response(bad(err.to_string())),
@@ -464,7 +490,7 @@ async fn run_now(state: &ApiState, row: &ScheduleRow) -> Response {
             Ok(principal) => principal,
             Err(err) => return crate::problem_response(bad(err)),
         };
-    let input = match evaluate(&row.input, Utc::now()) {
+    let input = match daimyo_workflow::schedule_input(row, Utc::now()) {
         Ok(input) => input,
         Err(err) => return crate::problem_response(bad(err)),
     };
@@ -541,21 +567,6 @@ async fn run_now(state: &ApiState, row: &ScheduleRow) -> Response {
     Json(ScheduleRunDoc { run_id }).into_response()
 }
 
-/// Evaluates a schedule's CEL input over `{scheduledAt}`.
-fn evaluate(
-    input: &Option<String>,
-    at: chrono::DateTime<Utc>,
-) -> Result<serde_json::Value, String> {
-    let Some(input) = input else {
-        return Ok(serde_json::json!({}));
-    };
-    let expr = daimyo_expr::Expr::compile(input).map_err(|err| err.to_string())?;
-    let mut scope = daimyo_expr::Scope::new();
-    scope.add("scheduledAt", serde_json::json!(at.to_rfc3339()));
-    expr.eval(&scope, "schedule input")
-        .map_err(|err| err.to_string())
-}
-
 /// An `invalid-input` problem.
 fn bad(detail: String) -> Problem {
     Problem::new(ProblemKind::InvalidInput).with_detail(detail)
@@ -563,15 +574,12 @@ fn bad(detail: String) -> Problem {
 fn resource(org: &OrgName, row: &ScheduleRow) -> Option<Resource> {
     let project = ProjectName::new(row.project.clone()).ok()?;
     match row.kind.as_str() {
-        KIND_AGENT => Some(Resource::Agent {
+        KIND_AGENT | KIND_WORKFLOW => Some(Resource::Schedule {
             org: org.clone(),
             project,
-            agent: AgentName::new(row.owner.clone()).ok()?,
-        }),
-        KIND_WORKFLOW => Some(Resource::Workflow {
-            org: org.clone(),
-            project,
-            workflow: row.owner.clone(),
+            kind: row.kind.clone(),
+            owner: row.owner.clone(),
+            name: row.name.clone(),
         }),
         _ => None,
     }
@@ -585,11 +593,24 @@ fn not_found_schedule(name: &str) -> Problem {
 impl From<ScheduleRow> for ScheduleDoc {
     /// The API view of a stored schedule.
     fn from(row: ScheduleRow) -> Self {
+        let target = if row.kind == KIND_AGENT {
+            row.operation.as_ref().and_then(|operation| {
+                Some(ScheduleTargetSpec {
+                    agent: AgentName::new(row.owner.clone()).ok()?,
+                    operation: OperationName::new(operation.clone()).ok()?,
+                    endpoint: row.endpoint.clone(),
+                })
+            })
+        } else {
+            None
+        };
         Self {
             kind: row.kind,
             owner: row.owner,
             project: row.project,
             name: row.name,
+            source: row.source,
+            target,
             cron: row.cron,
             timezone: row.timezone,
             paused: row.paused,
@@ -597,5 +618,42 @@ impl From<ScheduleRow> for ScheduleDoc {
             last_slot: row.last_slot,
             last_run_id: row.last_run_id,
         }
+    }
+}
+
+impl ScheduleDoc {
+    /// Builds an accepted definition without waiting for controller convergence.
+    /// The caller supplies runtime only when it belongs to the applied CR UID.
+    pub(crate) fn from_resource(
+        _org: &str,
+        name: &str,
+        spec: &ScheduleResourceSpec,
+        runtime: Option<&ScheduleRow>,
+    ) -> Result<Self, Problem> {
+        let timezone = spec.timezone.as_deref().unwrap_or("UTC");
+        let cron = daimyo_cron::Schedule::parse(&spec.cron, timezone)
+            .map_err(|error| bad(error.to_string()))?;
+        let unchanged_cadence = runtime.filter(|row| {
+            row.target_ready
+                && row.cron == spec.cron
+                && row.timezone == timezone
+                && i64::from(row.jitter_secs)
+                    == spec.jitter.map_or(0, |jitter| jitter.as_secs() as i64)
+        });
+        Ok(Self {
+            kind: KIND_AGENT.to_owned(),
+            owner: spec.target.agent.to_string(),
+            project: spec.project.to_string(),
+            name: name.to_owned(),
+            source: "resource".to_owned(),
+            target: Some(spec.target.clone()),
+            cron: spec.cron.clone(),
+            timezone: timezone.to_owned(),
+            paused: runtime.is_some_and(|row| row.paused),
+            next_fire_at: unchanged_cadence
+                .map_or_else(|| cron.next_after(Utc::now()), |row| row.next_fire_at),
+            last_slot: runtime.and_then(|row| row.last_slot.clone()),
+            last_run_id: runtime.and_then(|row| row.last_run_id.clone()),
+        })
     }
 }

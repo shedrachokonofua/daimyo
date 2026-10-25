@@ -1879,6 +1879,84 @@ async fn policy_denial_creates_no_row() {
 }
 
 #[tokio::test]
+async fn authorize_operation_loads_caller_context_without_admission_side_effects() {
+    let harness = Harness::new(None).await;
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    seed_agent(
+        &mut tx,
+        &harness.org,
+        &harness.project,
+        "caller",
+        json!({"type": "object"}),
+        vec![format!("{AGENT}.say")],
+    )
+    .await;
+    tx.commit().await.expect("seed caller");
+    let admission = Admission::new(harness.deps_with_backend_and_authz(
+        Duration::from_secs(30),
+        harness.backend.clone() as Arc<dyn Backend>,
+        harness.permitting_task_invoke(),
+    ));
+    let target = AgentName::new(AGENT).unwrap();
+    let operation = OperationName::new("say").unwrap();
+    let mut caller = Principal::Workload {
+        trust: Default::default(),
+        org: harness.org.clone(),
+        project: harness.project.clone(),
+        agent: AgentName::new("caller").unwrap(),
+        workload: Workload::Task(TaskId::generate()),
+        revision: RevisionId::from_number(1).unwrap(),
+        act: None,
+    };
+    admission
+        .authorize_operation(&caller, &harness.org, &harness.project, &target, &operation)
+        .await
+        .expect("pinned calls grant loaded");
+    if let Principal::Workload { agent, .. } = &mut caller {
+        *agent = target.clone();
+    }
+    let missing_call = admission
+        .authorize_operation(&caller, &harness.org, &harness.project, &target, &operation)
+        .await
+        .expect_err("existing revision without calls denied");
+    assert_eq!(missing_call.kind, ProblemKind::PolicyDenied);
+    assert!(
+        missing_call
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not in this agent's calls")
+    );
+    if let Principal::Workload { revision, .. } = &mut caller {
+        *revision = RevisionId::from_number(999).unwrap();
+    }
+    let missing_revision = admission
+        .authorize_operation(&caller, &harness.org, &harness.project, &target, &operation)
+        .await
+        .expect_err("missing revision fails closed");
+    assert_eq!(missing_revision.kind, ProblemKind::PolicyDenied);
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    for (table, query) in [
+        ("tasks", "SELECT count(*) FROM tasks"),
+        ("idempotency_keys", "SELECT count(*) FROM idempotency_keys"),
+        ("ledger", "SELECT count(*) FROM ledger"),
+        ("grants_issued", "SELECT count(*) FROM grants_issued"),
+    ] {
+        let count: i64 = sqlx::query_scalar(query)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("count state rows");
+        assert_eq!(count, 0, "authorization-only must not write {table}");
+    }
+    let decisions: Vec<String> =
+        sqlx::query_scalar("SELECT decision FROM audit WHERE action = 'agent::invoke' ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await
+            .expect("audit decisions");
+    assert_eq!(decisions, vec!["allow", "deny", "deny"]);
+}
+
+#[tokio::test]
 async fn direct_workload_admission_serializes_concurrent_and_total_call_limits() {
     let harness = Harness::new(None).await;
     let mut tx = harness.store.engine_tx().await.expect("tx");

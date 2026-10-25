@@ -1,7 +1,7 @@
 //! Shared state for the HTTP layer: dependencies, org lookups and discovery.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,6 +18,7 @@ use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_workflow::{Approvals, WorkflowAdmission, WorkflowDeps};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::dto::{EndpointView, OperationView, RevisionView};
@@ -526,15 +527,106 @@ impl daimyo_workflow::AuthzSource for BaselineAuthz {
 /// [`daimyo_workflow::AuthzSource`] (M4 Task C): the server passes one
 /// `StoreAuthz` for both, so workflow admission, approvals and the trigger
 /// consumer authorize against the same policies the API uses.
+///
+/// Every lookup reads the database before consulting the cache: policy writes
+/// and revocations are visible on the next lookup, with no TTL or stale fallback.
+/// At most 64 orgs are retained, evicting the oldest inserted org (FIFO).
 pub struct StoreAuthz {
     store: Store,
+    cache: Mutex<OrgAuthorizers>,
+}
+
+const ORG_AUTHORIZER_CACHE_CAPACITY: usize = 64;
+
+#[derive(Default)]
+struct OrgAuthorizers {
+    entries: HashMap<OrgName, ([u8; 32], Arc<Authorizer>)>,
+    insertion_order: VecDeque<OrgName>,
+    // Weak gates track only active misses. Pruning before every new miss
+    // removes completed orgs; expired remnants cannot grow while idle.
+    compiling: HashMap<OrgName, Weak<tokio::sync::Mutex<()>>>,
 }
 
 impl StoreAuthz {
     /// Reads org policies from `store`.
     pub fn new(store: Store) -> Self {
-        Self { store }
+        Self {
+            store,
+            cache: Mutex::new(OrgAuthorizers::default()),
+        }
     }
+}
+
+async fn cached_org_authorizer(
+    cache: &Mutex<OrgAuthorizers>,
+    org: &OrgName,
+    rows: Vec<daimyo_store::policies::PolicyRow>,
+) -> Result<Arc<Authorizer>, Problem> {
+    // Only name and text reach for_org. Length prefixes preserve field and
+    // row boundaries; iteration preserves the store's effective load order.
+    let mut digest = Sha256::new();
+    for row in &rows {
+        for field in [&row.name, &row.text] {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field.as_bytes());
+        }
+    }
+    let fingerprint: [u8; 32] = digest.finalize().into();
+    let gate = {
+        let mut cache = cache
+            .lock()
+            .map_err(|_| unavailable("org authorizer cache lock poisoned"))?;
+        if let Some((cached_fingerprint, authorizer)) = cache.entries.get(org) {
+            if *cached_fingerprint == fingerprint {
+                return Ok(authorizer.clone());
+            }
+        }
+        cache.compiling.retain(|_, gate| gate.strong_count() > 0);
+        match cache.compiling.get(org).and_then(Weak::upgrade) {
+            Some(gate) => gate,
+            None => {
+                let gate = Arc::new(tokio::sync::Mutex::new(()));
+                cache.compiling.insert(org.clone(), Arc::downgrade(&gate));
+                gate
+            }
+        }
+    };
+    // Only same-org misses wait here. Neither waiting nor compilation holds
+    // the global mutex, so unrelated hits cannot queue behind validation.
+    let _compiling = gate.lock().await;
+    {
+        let cache = cache
+            .lock()
+            .map_err(|_| unavailable("org authorizer cache lock poisoned"))?;
+        if let Some((cached_fingerprint, authorizer)) = cache.entries.get(org) {
+            if *cached_fingerprint == fingerprint {
+                return Ok(authorizer.clone());
+            }
+        }
+    }
+    let policies: Vec<(String, String)> =
+        rows.into_iter().map(|row| (row.name, row.text)).collect();
+    let authorizer = Arc::new(
+        Authorizer::for_org(&policies)
+            .map_err(|err| unavailable(format!("org policies failed to load: {err}")))?,
+    );
+    let mut cache = cache
+        .lock()
+        .map_err(|_| unavailable("org authorizer cache lock poisoned"))?;
+    if let Some(entry) = cache.entries.get_mut(org) {
+        *entry = (fingerprint, authorizer.clone());
+        return Ok(authorizer);
+    }
+    if cache.entries.len() == ORG_AUTHORIZER_CACHE_CAPACITY {
+        if let Some(oldest) = cache.insertion_order.pop_front() {
+            cache.entries.remove(&oldest);
+        }
+    }
+    cache.insertion_order.push_back(org.clone());
+    cache
+        .entries
+        .insert(org.clone(), (fingerprint, authorizer.clone()));
+    Ok(authorizer)
 }
 
 #[async_trait]
@@ -544,11 +636,8 @@ impl AuthzSource for StoreAuthz {
         let rows = daimyo_store::policies::list_by_org(&mut tx, org.as_str())
             .await
             .map_err(unavailable_store)?;
-        let policies: Vec<(String, String)> =
-            rows.into_iter().map(|row| (row.name, row.text)).collect();
-        Authorizer::for_org(&policies)
-            .map(Arc::new)
-            .map_err(|err| unavailable(format!("org policies failed to load: {err}")))
+        drop(tx);
+        cached_org_authorizer(&self.cache, org, rows).await
     }
 }
 
@@ -718,4 +807,41 @@ pub(crate) async fn agent_operations(
             output_schema: operation.output_schema,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod org_authorizer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn held_org_compile_gate_does_not_block_another_org_cache_hit() {
+        let blocked_org = OrgName::new("blocked").unwrap();
+        let ready_org = OrgName::new("ready").unwrap();
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let held = gate.lock().await;
+        let expected = Arc::new(Authorizer::for_org(&[]).unwrap());
+        let mut cached = OrgAuthorizers::default();
+        cached
+            .compiling
+            .insert(blocked_org.clone(), Arc::downgrade(&gate));
+        cached.entries.insert(
+            ready_org.clone(),
+            (Sha256::digest([]).into(), expected.clone()),
+        );
+        cached.insertion_order.push_back(ready_org.clone());
+        let cache = Mutex::new(cached);
+
+        let blocked = cached_org_authorizer(&cache, &blocked_org, Vec::new());
+        tokio::pin!(blocked);
+        assert!(futures::poll!(blocked.as_mut()).is_pending());
+        let hit = cached_org_authorizer(&cache, &ready_org, Vec::new());
+        tokio::pin!(hit);
+        let std::task::Poll::Ready(result) = futures::poll!(hit.as_mut()) else {
+            panic!("an unrelated cached org must not wait for the held compile gate");
+        };
+        assert!(Arc::ptr_eq(&expected, &result.unwrap()));
+
+        drop(held);
+        blocked.await.unwrap();
+    }
 }

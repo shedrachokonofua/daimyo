@@ -39,6 +39,8 @@ workflow:
   # Docs-only commits (specs, plans) run no pipeline: every pipeline builds
   # the full image set, which is wasted work when nothing buildable changed.
   rules:
+    # Explicit manual branch pipelines publish immutable images for isolated gates.
+    - if: '$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $DAIMYO_BRANCH_IMAGES == "1" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
     - if: $CI_COMMIT_TAG
     - changes:
         paths:
@@ -98,6 +100,12 @@ default:
           - bins/**/*
           - Dockerfile
           - .dockerignore
+
+# Only server/CLI opt into manual branch images; mutable release tags stay excluded.
+.isolated-rust-image-rules:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $DAIMYO_BRANCH_IMAGES == "1" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
+    - !reference [.rust-image-rules, rules]
 
 # Job pods discard their local layer store at exit. Registry-backed caches
 # retain stable layers across pods/nodes; the 24h TTL refreshes apt metadata
@@ -397,7 +405,7 @@ ts-test:
     - bunx tsc --noEmit
 
 build:daimyo-server:
-  extends: [.buildah-image, .rust-image-rules]
+  extends: [.buildah-image, .isolated-rust-image-rules]
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-server
     DOCKERFILE: Dockerfile
@@ -425,7 +433,7 @@ build:daimyo-molecule:
     BUILD_ARGS: --target molecule
 
 build:daimyoctl:
-  extends: [.buildah-image, .rust-image-rules]
+  extends: [.buildah-image, .isolated-rust-image-rules]
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/daimyoctl
     DOCKERFILE: Dockerfile

@@ -2,7 +2,7 @@
 # Renders the chart's RBAC and asserts the per-org Roles of spec §18.2:
 # every org gets a Role + RoleBinding in its config namespace granting only
 # get/list/watch on configmaps (prompt and `configmap://` schema refs, D-11)
-# and create/patch/update/delete on agents/projects for API-managed writes,
+# and create/patch/update/delete on agents/projects/schedules for API-managed writes,
 # and a Role + RoleBinding in its tasks namespace (pods, exec, logs, grant
 # Secrets and config ConfigMaps) whose secrets/configmaps rules include
 # `list` for the orphan task-object reaper (30fa883).
@@ -44,7 +44,7 @@ expect() {
   fi
 }
 
-config_rules='- apiGroups: [""] resources: ["configmaps"] verbs: ["get", "list", "watch"] - apiGroups: ["daimyo.shdr.ch"] resources: ["agents", "projects"] verbs: ["create", "patch", "update", "delete"] '
+config_rules='- apiGroups: [""] resources: ["configmaps"] verbs: ["get", "list", "watch"] - apiGroups: ["daimyo.shdr.ch"] resources: ["agents", "projects", "schedules"] verbs: ["create", "patch", "update", "delete"] '
 # The tasks Role's flat rules (comments share the `^ ` prefix, so they land
 # in the line too): pods, exec, log, then secrets and configmaps with `list`
 # for the orphan reaper, and secrets `patch` for the grants refresh (§9.4).
@@ -82,6 +82,18 @@ if printf '%s\n' "$rendered" | grep -q '^Role|org-qa|'; then
   echo "unexpected Role in org-qa despite configNamespace" >&2
   failures=$((failures + 1))
 fi
+
+# Cluster-wide Schedule access is read/watch/status only; writes stay per-org.
+rendered="$(render)"
+server="$(printf '%s\n' "$rendered" | grep -F -- 'ClusterRole||rel-daimyo-server|' || true)"
+case "$server" in
+  *'resources: ["orgs", "projects", "agents", "configbundles", "sandboxclasses", "workflows", "policies", "schedules"] verbs: ["get", "list", "watch"]'*) ;;
+  *) printf 'server ClusterRole lacks read-only schedule watch: %s\n' "$server" >&2; failures=$((failures + 1)) ;;
+esac
+case "$server" in
+  *'resources: ["orgs/status", "projects/status", "agents/status", "configbundles/status", "sandboxclasses/status", "workflows/status", "policies/status", "schedules/status"] verbs: ["get", "patch", "update"]'*) ;;
+  *) printf 'server ClusterRole lacks schedule status: %s\n' "$server" >&2; failures=$((failures + 1)) ;;
+esac
 
 if [ "$failures" -ne 0 ]; then
   printf '%s assertion(s) failed; rendered:\n%s\n' "$failures" "$rendered" >&2

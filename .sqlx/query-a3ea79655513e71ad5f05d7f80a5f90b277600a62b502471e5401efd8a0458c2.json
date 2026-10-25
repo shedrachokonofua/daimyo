@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM schedules WHERE org_id = $1 AND kind = 'workflow' AND owner = $2 AND source = 'spec'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a3ea79655513e71ad5f05d7f80a5f90b277600a62b502471e5401efd8a0458c2"
+}

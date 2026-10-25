@@ -69,26 +69,7 @@ pub async fn resolve_endpoint(
     endpoint: &str,
     rng: &mut impl Rng,
 ) -> Result<RevisionId, ResolveError> {
-    let Some(row) = endpoints::get(conn, org, agent, endpoint).await? else {
-        if agents::get(conn, org, agent).await?.is_none() {
-            return Err(ResolveError::AgentNotFound {
-                agent: agent.to_owned(),
-            });
-        }
-        // An agent with no ready revision has no endpoint row at all: that is
-        // not ready, and the condition says why (campaign 2 I-D4).
-        if revisions::latest_ready(conn, org, agent).await?.is_none() {
-            return Err(ResolveError::NotReady {
-                agent: agent.to_owned(),
-                endpoint: endpoint.to_owned(),
-                condition: current_not_ready(conn, org, agent).await?,
-            });
-        }
-        return Err(ResolveError::NotFound {
-            agent: agent.to_owned(),
-            endpoint: endpoint.to_owned(),
-        });
-    };
+    let row = endpoint_row(conn, org, agent, endpoint).await?;
 
     let use_canary = match (row.canary_revision.as_deref(), row.canary_weight) {
         (Some(canary), Some(weight)) if weight > 0 => {
@@ -116,6 +97,73 @@ pub async fn resolve_endpoint(
             condition: other.as_ref().and_then(not_ready_reason),
         }),
     }
+}
+
+/// Resolves every revision that a task may select from this endpoint.
+///
+/// Weight-zero and unavailable canaries are excluded, matching task admission's
+/// stable fallback. A healthy weight-100 canary makes stable unreachable.
+/// Unlike a random probe, this detects an unavailable stable revision whenever
+/// any traffic can still select it. The array holds stable then canary.
+pub async fn resolve_endpoint_candidates(
+    conn: &mut PgConnection,
+    org: &str,
+    agent: &str,
+    endpoint: &str,
+) -> Result<[Option<RevisionId>; 2], ResolveError> {
+    let row = endpoint_row(conn, org, agent, endpoint).await?;
+    let canary = match (row.canary_revision.as_deref(), row.canary_weight) {
+        (Some(id), Some(weight)) if weight > 0 => {
+            revisions::get(conn, org, agent, id).await?.filter(runnable)
+        }
+        _ => None,
+    };
+    let stable = if canary.is_some() && row.canary_weight.is_some_and(|weight| weight >= 100) {
+        None
+    } else {
+        let revision = revisions::get(conn, org, agent, &row.revision).await?;
+        match revision {
+            Some(revision) if runnable(&revision) => Some(parse_revision(&revision.id)?),
+            other => {
+                return Err(ResolveError::NotReady {
+                    agent: agent.to_owned(),
+                    endpoint: endpoint.to_owned(),
+                    condition: other.as_ref().and_then(not_ready_reason),
+                });
+            }
+        }
+    };
+    let canary = canary
+        .map(|revision| parse_revision(&revision.id))
+        .transpose()?;
+    Ok([stable, canary])
+}
+
+async fn endpoint_row(
+    conn: &mut PgConnection,
+    org: &str,
+    agent: &str,
+    endpoint: &str,
+) -> Result<endpoints::EndpointRow, ResolveError> {
+    if let Some(row) = endpoints::get(conn, org, agent, endpoint).await? {
+        return Ok(row);
+    }
+    if agents::get(conn, org, agent).await?.is_none() {
+        return Err(ResolveError::AgentNotFound {
+            agent: agent.to_owned(),
+        });
+    }
+    if revisions::latest_ready(conn, org, agent).await?.is_none() {
+        return Err(ResolveError::NotReady {
+            agent: agent.to_owned(),
+            endpoint: endpoint.to_owned(),
+            condition: current_not_ready(conn, org, agent).await?,
+        });
+    }
+    Err(ResolveError::NotFound {
+        agent: agent.to_owned(),
+        endpoint: endpoint.to_owned(),
+    })
 }
 
 /// Whether new work may pin `revision`: ready, and not retired by a delete

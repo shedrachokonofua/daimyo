@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgConnection;
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 
 /// Owner kind of a schedule declared on an `Agent`.
 pub const KIND_AGENT: &str = "agent";
@@ -50,6 +50,14 @@ pub struct ScheduleRow {
     pub last_run_id: Option<String>,
     /// When the row was last written.
     pub updated_at: DateTime<Utc>,
+    /// `spec` for a nested schedule, `resource` for a standalone Schedule CR.
+    pub source: String,
+    /// Static JSON input of a resource schedule; never CEL.
+    pub input_json: Option<serde_json::Value>,
+    /// UID of the Schedule CR, when `source` is `resource`.
+    pub resource_uid: Option<String>,
+    /// Whether the target agent operation can currently be fired.
+    pub target_ready: bool,
 }
 
 /// A schedule entry the controller mirrors from a CR.
@@ -75,12 +83,14 @@ pub struct NewSchedule {
     pub next_fire_at: DateTime<Utc>,
 }
 
-/// Replaces the schedules of one owner with `entries`.
+/// Replaces the nested (`source = spec`) schedules of one owner with `entries`.
 ///
 /// An entry whose name already exists keeps its `paused`, `last_slot` and
 /// `last_run_id`, and keeps its `next_fire_at` when the cron, timezone and
-/// jitter are unchanged (§12.6). Entries absent from `entries` are deleted.
-/// Deleting every entry removes the owner's schedules.
+/// jitter are unchanged (§12.6). Spec entries absent from `entries` are
+/// deleted. Resource rows of the same owner are kept. A name that a resource
+/// row already uses is [`StoreError::ScheduleConflict`], and no spec row is
+/// deleted.
 pub async fn replace_owner(
     conn: &mut PgConnection,
     org_id: &str,
@@ -89,11 +99,29 @@ pub async fn replace_owner(
     project: &str,
     entries: &[NewSchedule],
 ) -> Result<()> {
+    lock_config(conn, org_id).await?;
     let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+    let collisions = sqlx::query_scalar!(
+        r#"
+        SELECT name FROM schedules
+        WHERE org_id = $1 AND kind = $2 AND owner = $3 AND source = 'resource'
+          AND name = ANY($4)
+        "#,
+        org_id,
+        kind,
+        owner,
+        &names
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    if let Some(name) = collisions.into_iter().next() {
+        return Err(StoreError::ScheduleConflict { name });
+    }
     sqlx::query!(
         r#"
         DELETE FROM schedules
-        WHERE org_id = $1 AND kind = $2 AND owner = $3 AND name <> ALL($4)
+        WHERE org_id = $1 AND kind = $2 AND owner = $3 AND source = 'spec'
+          AND name <> ALL($4)
         "#,
         org_id,
         kind,
@@ -103,13 +131,13 @@ pub async fn replace_owner(
     .execute(&mut *conn)
     .await?;
     for entry in entries {
-        sqlx::query!(
+        let result = sqlx::query!(
             r#"
             INSERT INTO schedules (
                 org_id, kind, owner, project, name, cron, timezone, input,
-                operation, endpoint, overlap, jitter_secs, next_fire_at
+                operation, endpoint, overlap, jitter_secs, next_fire_at, source
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'spec')
             ON CONFLICT (org_id, kind, owner, name) DO UPDATE
                 SET project = EXCLUDED.project,
                     cron = EXCLUDED.cron,
@@ -127,6 +155,7 @@ pub async fn replace_owner(
                         ELSE EXCLUDED.next_fire_at
                     END,
                     updated_at = now()
+                WHERE schedules.source = 'spec'
             "#,
             org_id,
             kind,
@@ -144,19 +173,25 @@ pub async fn replace_owner(
         )
         .execute(&mut *conn)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::ScheduleConflict {
+                name: entry.name.clone(),
+            });
+        }
     }
     Ok(())
 }
 
-/// Deletes every schedule of one owner. Deleting none is not an error.
+/// Deletes the nested schedules of one owner. Resource rows stay.
 pub async fn delete_owner(
     conn: &mut PgConnection,
     org_id: &str,
     kind: &str,
     owner: &str,
 ) -> Result<()> {
+    lock_config(conn, org_id).await?;
     sqlx::query!(
-        "DELETE FROM schedules WHERE org_id = $1 AND kind = $2 AND owner = $3",
+        "DELETE FROM schedules WHERE org_id = $1 AND kind = $2 AND owner = $3 AND source = 'spec'",
         org_id,
         kind,
         owner
@@ -164,6 +199,232 @@ pub async fn delete_owner(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// A standalone Schedule CR as one agent-schedule row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResourceSchedule {
+    /// UID of the Schedule CR.
+    pub uid: String,
+    /// Project the target agent belongs to.
+    pub project: String,
+    /// Target agent; stored as the row's owner.
+    pub agent: String,
+    /// Cadence and operation, with CEL `input` left empty.
+    pub entry: NewSchedule,
+    /// Static JSON object fired as the task input.
+    pub input: serde_json::Value,
+    /// Whether the target operation can currently be fired.
+    pub target_ready: bool,
+}
+
+/// Serializes definition changes of one org's schedules.
+pub async fn lock_config(conn: &mut PgConnection, org_id: &str) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('schedule-config'))")
+        .bind(org_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Inserts or retargets one standalone schedule.
+///
+/// A different project, a different UID, or a nested spec row at the
+/// destination is [`StoreError::ScheduleConflict`]. Pause, history and
+/// `next_fire_at` survive an unchanged cadence. A primary-key update moves
+/// the row to a new owner without a window that holds both definitions.
+/// Recreated resources must use [`upsert_resource_replacing_uid`] after a
+/// live CR read establishes that the previous identity is gone.
+pub async fn upsert_resource(
+    conn: &mut PgConnection,
+    org_id: &str,
+    resource: &ResourceSchedule,
+) -> Result<()> {
+    upsert_resource_inner(conn, org_id, resource, false).await
+}
+
+/// Like [`upsert_resource`], but replaces a resource row whose UID differs
+/// because the caller established that the previous CR is gone.
+/// A new UID starts a new runtime identity: project, pause, history and cadence
+/// are not inherited from the deleted CR. The same UID retains normal update
+/// semantics, including rejecting a project change.
+pub async fn upsert_resource_replacing_uid(
+    conn: &mut PgConnection,
+    org_id: &str,
+    resource: &ResourceSchedule,
+) -> Result<()> {
+    upsert_resource_inner(conn, org_id, resource, true).await
+}
+
+async fn upsert_resource_inner(
+    conn: &mut PgConnection,
+    org_id: &str,
+    resource: &ResourceSchedule,
+    allow_uid_change: bool,
+) -> Result<()> {
+    lock_config(conn, org_id).await?;
+    let name = &resource.entry.name;
+    let existing = sqlx::query!(
+        r#"
+        SELECT kind, owner, project, resource_uid, cron, timezone, jitter_secs,
+               paused, last_slot, last_run_id, next_fire_at, target_ready
+        FROM schedules
+        WHERE org_id = $1 AND name = $2 AND source = 'resource'
+        FOR UPDATE
+        "#,
+        org_id,
+        name
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    let same_identity = existing
+        .as_ref()
+        .is_some_and(|row| row.resource_uid.as_deref() == Some(resource.uid.as_str()));
+    if let Some(existing) = &existing
+        && ((same_identity && existing.project != resource.project)
+            || (!same_identity && !allow_uid_change))
+    {
+        return Err(StoreError::ScheduleConflict { name: name.clone() });
+    }
+    let destination = sqlx::query_scalar!(
+        r#"
+        SELECT source FROM schedules
+        WHERE org_id = $1 AND kind = 'agent' AND owner = $2 AND name = $3
+        "#,
+        org_id,
+        resource.agent,
+        name
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    if destination.as_deref() == Some("spec") {
+        return Err(StoreError::ScheduleConflict { name: name.clone() });
+    }
+    let previous = existing.as_ref().filter(|_| same_identity);
+    let cadence_same = previous.is_some_and(|row| {
+        row.cron == resource.entry.cron
+            && row.timezone == resource.entry.timezone
+            && row.jitter_secs == resource.entry.jitter_secs
+    });
+    let recovering = previous.is_some_and(|row| !row.target_ready && resource.target_ready);
+    let next_fire_at = if cadence_same && !recovering {
+        existing
+            .as_ref()
+            .map(|row| row.next_fire_at)
+            .unwrap_or(resource.entry.next_fire_at)
+    } else {
+        resource.entry.next_fire_at
+    };
+    let paused = previous.is_some_and(|row| row.paused);
+    let last_slot = previous.and_then(|row| row.last_slot.clone());
+    let last_run_id = previous.and_then(|row| row.last_run_id.clone());
+    if existing.is_some() {
+        sqlx::query!(
+            "DELETE FROM schedules WHERE org_id = $1 AND name = $2 AND source = 'resource'",
+            org_id,
+            name
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query!(
+        r#"
+        INSERT INTO schedules (
+            org_id, kind, owner, project, name, cron, timezone, input,
+            operation, endpoint, overlap, jitter_secs, paused, next_fire_at,
+            last_slot, last_run_id, source, input_json, resource_uid, target_ready
+        )
+        VALUES (
+            $1, 'agent', $2, $3, $4, $5, $6, NULL,
+            $7, $8, $9, $10, $11, $12,
+            $13, $14, 'resource', $15, $16, $17
+        )
+        "#,
+        org_id,
+        resource.agent,
+        resource.project,
+        name,
+        resource.entry.cron,
+        resource.entry.timezone,
+        resource.entry.operation,
+        resource.entry.endpoint,
+        resource.entry.overlap,
+        resource.entry.jitter_secs,
+        paused,
+        next_fire_at,
+        last_slot,
+        last_run_id,
+        resource.input,
+        resource.uid,
+        resource.target_ready
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Deletes one standalone schedule.
+///
+/// `uid` of `None` deletes by name, for a completed relist that confirmed the
+/// CR is gone. A UID deletes only the row still carrying that CR, so a stale
+/// deletion event cannot remove a recreated resource.
+pub async fn delete_resource(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+    uid: Option<&str>,
+) -> Result<()> {
+    lock_config(conn, org_id).await?;
+    sqlx::query!(
+        r#"
+        DELETE FROM schedules
+        WHERE org_id = $1 AND source = 'resource' AND name = $2
+          AND ($3::text IS NULL OR resource_uid = $3)
+        "#,
+        org_id,
+        name,
+        uid
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Sets whether one resource schedule's target can be fired.
+///
+/// A UID that no longer matches is left unchanged. Pause is not touched.
+pub async fn set_target_ready(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+    uid: &str,
+    ready: bool,
+) -> Result<()> {
+    lock_config(conn, org_id).await?;
+    sqlx::query!(
+        r#"
+        UPDATE schedules
+        SET target_ready = $4, updated_at = now()
+        WHERE org_id = $1 AND source = 'resource' AND name = $2 AND resource_uid = $3
+        "#,
+        org_id,
+        name,
+        uid,
+        ready
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Every standalone schedule, as `(org_id, name)`, for a controller relist.
+pub async fn list_resource_keys(conn: &mut PgConnection) -> Result<Vec<(String, String)>> {
+    let rows = sqlx::query!(
+        r#"SELECT org_id AS "org_id!", name AS "name!" FROM schedules WHERE source = 'resource'"#
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|row| (row.org_id, row.name)).collect())
 }
 /// Reads one schedule.
 pub async fn get(
@@ -173,11 +434,13 @@ pub async fn get(
     owner: &str,
     name: &str,
 ) -> Result<Option<ScheduleRow>> {
-    let row = sqlx::query!(
+    Ok(sqlx::query_as!(
+        ScheduleRow,
         r#"
         SELECT org_id, kind, owner, project, name, cron, timezone, input,
                operation, endpoint, overlap, jitter_secs, paused, next_fire_at,
-               last_slot, last_run_id, updated_at
+               last_slot, last_run_id, updated_at, source, input_json,
+               resource_uid, target_ready
         FROM schedules
         WHERE org_id = $1 AND kind = $2 AND owner = $3 AND name = $4
         "#,
@@ -187,26 +450,7 @@ pub async fn get(
         name
     )
     .fetch_optional(conn)
-    .await?;
-    Ok(row.map(|row| ScheduleRow {
-        org_id: row.org_id,
-        kind: row.kind,
-        owner: row.owner,
-        project: row.project,
-        name: row.name,
-        cron: row.cron,
-        timezone: row.timezone,
-        input: row.input,
-        operation: row.operation,
-        endpoint: row.endpoint,
-        overlap: row.overlap,
-        jitter_secs: row.jitter_secs,
-        paused: row.paused,
-        next_fire_at: row.next_fire_at,
-        last_slot: row.last_slot,
-        last_run_id: row.last_run_id,
-        updated_at: row.updated_at,
-    }))
+    .await?)
 }
 
 /// One page of an org's schedules after the keyset position `after`, in key
@@ -224,11 +468,13 @@ pub async fn list_page(
         Some((kind, owner, name)) => (Some(kind), Some(owner), Some(name)),
         None => (None, None, None),
     };
-    let rows = sqlx::query!(
+    Ok(sqlx::query_as!(
+        ScheduleRow,
         r#"
         SELECT org_id, kind, owner, project, name, cron, timezone, input,
                operation, endpoint, overlap, jitter_secs, paused, next_fire_at,
-               last_slot, last_run_id, updated_at
+               last_slot, last_run_id, updated_at, source, input_json,
+               resource_uid, target_ready
         FROM schedules
         WHERE org_id = $1
           AND ($2::text IS NULL OR (kind, owner, name) > ($2::text, $3::text, $4::text))
@@ -242,29 +488,7 @@ pub async fn list_page(
         limit
     )
     .fetch_all(conn)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| ScheduleRow {
-            org_id: row.org_id,
-            kind: row.kind,
-            owner: row.owner,
-            project: row.project,
-            name: row.name,
-            cron: row.cron,
-            timezone: row.timezone,
-            input: row.input,
-            operation: row.operation,
-            endpoint: row.endpoint,
-            overlap: row.overlap,
-            jitter_secs: row.jitter_secs,
-            paused: row.paused,
-            next_fire_at: row.next_fire_at,
-            last_slot: row.last_slot,
-            last_run_id: row.last_run_id,
-            updated_at: row.updated_at,
-        })
-        .collect())
+    .await?)
 }
 
 /// Claims up to `limit` schedules due at or before `now`.
@@ -277,13 +501,15 @@ pub async fn claim_due(
     now: DateTime<Utc>,
     limit: i64,
 ) -> Result<Vec<ScheduleRow>> {
-    let rows = sqlx::query!(
+    Ok(sqlx::query_as!(
+        ScheduleRow,
         r#"
         SELECT org_id, kind, owner, project, name, cron, timezone, input,
                operation, endpoint, overlap, jitter_secs, paused, next_fire_at,
-               last_slot, last_run_id, updated_at
+               last_slot, last_run_id, updated_at, source, input_json,
+               resource_uid, target_ready
         FROM schedules
-        WHERE next_fire_at <= $1
+        WHERE next_fire_at <= $1 AND target_ready
         ORDER BY next_fire_at
         LIMIT $2
         FOR UPDATE SKIP LOCKED
@@ -292,29 +518,7 @@ pub async fn claim_due(
         limit
     )
     .fetch_all(conn)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| ScheduleRow {
-            org_id: row.org_id,
-            kind: row.kind,
-            owner: row.owner,
-            project: row.project,
-            name: row.name,
-            cron: row.cron,
-            timezone: row.timezone,
-            input: row.input,
-            operation: row.operation,
-            endpoint: row.endpoint,
-            overlap: row.overlap,
-            jitter_secs: row.jitter_secs,
-            paused: row.paused,
-            next_fire_at: row.next_fire_at,
-            last_slot: row.last_slot,
-            last_run_id: row.last_run_id,
-            updated_at: row.updated_at,
-        })
-        .collect())
+    .await?)
 }
 /// Records a taken slot and moves the schedule to its next fire time.
 ///
@@ -492,7 +696,7 @@ pub async fn claim_due_excluding(
     excluded: &[&str],
 ) -> Result<Vec<ScheduleRow>> {
     Ok(sqlx::query_as(
-        "SELECT org_id, kind, owner, project, name, cron, timezone, input, operation, endpoint, overlap, jitter_secs, paused, next_fire_at, last_slot, last_run_id, updated_at FROM schedules WHERE next_fire_at <= $1 AND NOT ((org_id || '/' || kind || '/' || owner || '/' || name) = ANY($3::text[])) ORDER BY next_fire_at LIMIT $2 FOR UPDATE SKIP LOCKED",
+        "SELECT org_id, kind, owner, project, name, cron, timezone, input, operation, endpoint, overlap, jitter_secs, paused, next_fire_at, last_slot, last_run_id, updated_at, source, input_json, resource_uid, target_ready FROM schedules WHERE next_fire_at <= $1 AND target_ready AND NOT ((org_id || '/' || kind || '/' || owner || '/' || name) = ANY($3::text[])) ORDER BY next_fire_at LIMIT $2 FOR UPDATE SKIP LOCKED",
     )
     .bind(now)
     .bind(limit)
@@ -502,12 +706,14 @@ pub async fn claim_due_excluding(
 }
 
 /// Earliest slot outside the scheduler's temporary jitter/retry exclusions.
+///
+/// A resource whose target is not ready is not due: selecting it would spin.
 pub async fn next_due_excluding(
     conn: &mut PgConnection,
     excluded: &[&str],
 ) -> Result<Option<DateTime<Utc>>> {
     Ok(sqlx::query_scalar(
-        "SELECT min(next_fire_at) FROM schedules WHERE NOT ((org_id || '/' || kind || '/' || owner || '/' || name) = ANY($1::text[]))",
+        "SELECT min(next_fire_at) FROM schedules WHERE target_ready AND NOT ((org_id || '/' || kind || '/' || owner || '/' || name) = ANY($1::text[]))",
     )
     .bind(excluded)
     .fetch_one(conn)

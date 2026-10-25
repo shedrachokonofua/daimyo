@@ -17,14 +17,14 @@ metadata:
     {{- include "daimyo.labels" . | nindent 4 }}
 rules:
   - apiGroups: ["daimyo.shdr.ch"]
-    resources: ["orgs", "projects", "agents", "configbundles", "sandboxclasses", "workflows", "policies"]
+    resources: ["orgs", "projects", "agents", "configbundles", "sandboxclasses", "workflows", "policies", "schedules"]
     verbs: ["get", "list", "watch"]
   # The controller holds a finalizer on each Org (§6.1): it patches the Org's metadata.
   - apiGroups: ["daimyo.shdr.ch"]
     resources: ["orgs"]
     verbs: ["patch"]
   - apiGroups: ["daimyo.shdr.ch"]
-    resources: ["orgs/status", "projects/status", "agents/status", "configbundles/status", "sandboxclasses/status", "workflows/status", "policies/status"]
+    resources: ["orgs/status", "projects/status", "agents/status", "configbundles/status", "sandboxclasses/status", "workflows/status", "policies/status", "schedules/status"]
     verbs: ["get", "patch", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -45,7 +45,7 @@ subjects:
 ---
 {{- /* Per org: Roles in `<org>-tasks` (pods, exec, logs, grants Secrets and
        config ConfigMaps only) and in the `org-<org>` config namespace
-       (read referenced ConfigMaps and write API-managed Agents/Projects). */ -}}
+       (read referenced ConfigMaps and write API-managed Agents/Projects/Schedules). */ -}}
 {{- range $org := .Values.orgs }}
 {{- $tasks := $org.tasksNamespace | default (printf "%s-tasks" $org.name) }}
 {{- $config := $org.configNamespace | default (printf "org-%s" $org.name) }}
@@ -99,7 +99,7 @@ subjects:
     namespace: {{ $.Release.Namespace }}
 ---
 # The config namespace: read referenced ConfigMaps and manage API-owned
-# Agents/Projects. No writes to other CRs or to CR status subresources.
+# Agents/Projects/Schedules. No writes to other CRs or to CR status subresources.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -112,7 +112,7 @@ rules:
     resources: ["configmaps"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["daimyo.shdr.ch"]
-    resources: ["agents", "projects"]
+    resources: ["agents", "projects", "schedules"]
     verbs: ["create", "patch", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

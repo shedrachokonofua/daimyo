@@ -1654,19 +1654,10 @@ async fn a_message_to_a_stamped_session_readmits_it_and_evicts_another() {
     until_turn(&harness, &victim.id, |turn| turn.state.is_terminal()).await;
     until_turn(&harness, &other.id, |turn| turn.state.is_terminal()).await;
 
-    // Freeze `other`'s supervisor deterministically: a foreign lease
-    // owner with a live expiry makes its supervisor's next reload fail
-    // the lease-owner check (it stops without acting) and makes
-    // `claim_hot` skip the row, so `other` stays hot and idle with no
-    // supervisor to race the send. Clearing the lease below hands it
-    // back to the running engine, which then evicts it.
-    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
-    sqlx::query("UPDATE sessions SET lease_owner = 'frozen', lease_expires_at = now() + interval '1 hour' WHERE id = $1")
-        .bind(other.id.as_str())
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    conn.close().await.unwrap();
+    // Freeze both supervisors so the send exercises hot readmission, not
+    // a cold warm after the victim's supervisor acts on its eviction stamp.
+    freeze_lease(&harness, &victim.id).await;
+    freeze_lease(&harness, &other.id).await;
     backdate_activity(&harness, &other.id, 1).await;
 
     stamp_for_eviction(&harness, &victim.id).await;
@@ -1677,6 +1668,7 @@ async fn a_message_to_a_stamped_session_readmits_it_and_evicts_another() {
         harness.row(&other.id).await.evict_requested_at.is_some(),
         "the send stamped the other idle session"
     );
+    unfreeze_lease(&harness, &victim.id).await;
     until_turn(&harness, &victim.id, |turn| {
         numbered(turn, 2) && turn.state.is_terminal()
     })

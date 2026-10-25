@@ -64,6 +64,8 @@ pub struct TaskView {
     pub operation: OperationName,
     /// Revision the task pins.
     pub revision: RevisionId,
+    /// Who or what started the task, as recorded at admission.
+    pub trigger: TriggerInfo,
     /// Current state.
     pub state: TaskState,
     /// Why the task failed, when it did.
@@ -113,7 +115,7 @@ pub struct TaskView {
 impl TaskView {
     /// Builds the view of a stored task row.
     ///
-    /// A row whose identifiers or blocked payload do not parse is a store
+    /// A row whose identifiers, trigger, or blocked payload do not parse is a store
     /// invariant broken, reported as `unavailable` rather than served.
     pub fn from_row(row: &TaskRow) -> Result<Self, String> {
         Ok(Self {
@@ -124,6 +126,8 @@ impl TaskView {
             agent: parse("agent", &row.agent)?,
             operation: parse("operation", &row.operation)?,
             revision: parse("revision", &row.revision)?,
+            trigger: serde_json::from_value(row.trigger.clone())
+                .map_err(|err| format!("trigger payload: {err}"))?,
             // Rows written before the store was redacted may still name a key.
             failure_message: row
                 .failure_message

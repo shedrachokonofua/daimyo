@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE schedules SET target_ready = false, updated_at = now() WHERE org_id = $1 AND kind = 'agent' AND owner = $2 AND source = 'resource'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2a66636b46de9a5d4428a6f4e50b2687cb4f2facca63eb879000a0a59b3f5ed8"
+}
