@@ -1043,6 +1043,8 @@ Standalone rows keep `kind = agent`, `owner = target.agent`, `source = resource`
 
 Reapplying or deleting the target Agent preserves standalone definitions and their pause/history state. Missing agent or operation, a missing/unready resolved endpoint revision, or a target in another project makes the Schedule `Ready=False` and prevents firing; it does not delete it. The controller refreshes readiness when dependencies recover, schedules the next future slot rather than replaying unavailable slots, and preserves pause state. Retargeting atomically moves the stored definition without leaving two active copies; changing cadence recomputes its next fire.
 
+Pause/history preservation applies to updates and retargeting of the same Schedule CR UID. Deleting and recreating a Schedule produces a new resource identity: its runtime state starts fresh, even if the name is reused. The authoritative new UID replaces any stale mirrored row left by a missed deletion event and may select a new project; an old UID's delayed deletion must not remove the recreated definition.
+
 Managed endpoints are `PUT|PATCH|DELETE /v1/orgs/{org}/projects/{project}/schedules/{name}`. PUT takes the resource spec without `project` (supplied by the path), not a Kubernetes CR wrapper:
 
 ```json
