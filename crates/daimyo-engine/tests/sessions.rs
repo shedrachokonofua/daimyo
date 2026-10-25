@@ -6414,6 +6414,7 @@ fn storage_broker(harness: &Harness) -> Arc<Broker> {
             git_admin_token_secret: None,
             git_identity_email_domain: None,
             tool_approval_timeout_secs: 0,
+            call_deadline_default: daimyo_engine::EngineConfig::default().deadline_default,
             deskplane_release_url: harness.cleanup.release_url(),
             storage: Some(daimyo_broker::S3Upstream {
                 endpoint: storage.endpoint.parse().unwrap(),

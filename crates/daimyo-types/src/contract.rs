@@ -415,6 +415,9 @@ pub mod env {
 /// `GrantNameReserved`, because the grant's tools would never be reachable.
 pub const BUILTIN_MCP_SERVER: &str = "daimyo";
 
+/// Names whose MCP routes are owned by the sidecar, never upstream grants.
+pub const BUILTIN_MCP_SERVER_NAMES: &[&str] = &[BUILTIN_MCP_SERVER, "agents"];
+
 /// The ports the sidecar and the agent listen on (§9, §13.1).
 pub mod ports {
     /// Sidecar model proxy port.

@@ -536,13 +536,14 @@ The grants file names the workload it serves: `workload: {kind: "task", id: "<ta
 | `kubernetes` | A Secret-bound TokenRequest for `serviceAccount` in `<org>-tasks`, expiring at the task deadline + 5 min (minimum 600 s); the pre-created grant Secret supplies the name and UID bound before pod creation, and deleting it at teardown invalidates the token. The operator provisions RBAC, and `Org.spec.kubernetes.serviceAccounts` explicitly allowlists names (absent or empty permits none). Invalid DNS subdomains or names outside that list fail compile/admission with `KubernetesGrantInvalid`. | Reverse proxy `http://127.0.0.1:15009/` to server config `kubernetes.apiServer` (default `https://kubernetes.default.svc`), verified using `kubernetes.caFile` (default `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`), stripping client credentials and injecting the token. RBAC controls paths; watches/logs stream; upgrades return 501. The agent receives only a credential-free kubeconfig, never the token. Pods carry `daimyo.shdr.ch/kubernetes: "true"` for the scoped network policy exception. |
 | `tunnel` | A task token with `aud: <audience>` (`auth: {taskToken: {audience}}`), expiring at task deadline + 5 min | Outbound WebSocket client dialing the tunnel server; no agent-facing endpoint or env var. Reserved loopback ports (15000–15009, 8080) are always refused; optional `ports` allowlist enforced. On stream open, connects `127.0.0.1:<port>` over TCP and pumps data |
 | Daimyo API (implicit) | The task token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <task token>` |
+| `agents` (implicit) | Resolved `calls` from the caller's pinned revision, with the target endpoint's current operation schema and deadline | Built-in MCP server `http://localhost:15006/agents/mcp`, exposed only when at least one call resolves; creates child tasks through the loopback Daimyo API and returns their answers (§11a.8) |
 
-An `mcp` grant may not be named `daimyo` (`GrantNameReserved`): the sidecar
-serves its built-in memory MCP server (`memory_search`, §11c.3) at
-`POST /daimyo/mcp` before every grant route, so a grant of that name never
-reaches its upstream and its tools are invisible to the harness. Compile and
-API admission both refuse it. The same name on another grant kind is fine:
-only `mcp` grants take a `/<grant-name>/mcp` path.
+An `mcp` grant may not be named `daimyo` or `agents` (`GrantNameReserved`):
+the sidecar serves its built-in memory MCP server (`memory_search`, §11c.3)
+at `POST /daimyo/mcp` and its child-task tools at `POST /agents/mcp` before
+every grant route. A grant of either name would never reach its upstream.
+Compile and API admission both refuse it. The same name on another grant
+kind is fine: only `mcp` grants take a `/<grant-name>/mcp` path.
 
 `Org.spec.git.identity` defaults to `orgToken`; `perAgent` uses the GitLab user `daimyo_<org>_<agent>` and reconciles only Daimyo-managed group/project memberships from the revision's git grants (read = Reporter, write = Developer). Its per-task PAT is named `daimyo:<task>`, expires at 00:00 UTC on the UTC date after the grant expiry (deadline + 5 min, never earlier than tomorrow), and is revoked at task end. Configure the server's `git.adminTokenSecret = { path, key }` with a server-scoped OpenBao admin credential; it never enters the task. The existing required `git.defaultBaseUrl` remains the default host, with an optional org `git.baseUrl` override.
 
@@ -902,6 +903,16 @@ Branching is forking (§8.7). `POST /v1/sessions/{id}:fork` gains an optional `m
 A fork at a superseded turn is allowed. `atTurn` addresses a stored turn number, not a position among active turns, and a superseded turn is a valid point: it is how a client switches back to an old version without losing the current chain. The fork's history is that turn's chain — the active lineage up to and including it — and its manifest is filtered at that turn.
 
 The `:fork` response is the new session's view and carries `forkedFrom` and `forkedAtTurn`. `GET /v1/sessions` accepts `forkedFrom=<session id>` and returns only the sessions forked from it, ordered by creation time ascending with the session id as a tie-break, so a client can list the versions of one conversation in a stable order. A session view carries `forkedFrom` and `forkedAtTurn` for any session (both null when it was not forked).
+
+### 11a.8 Agents as tools
+
+Tasks and sessions discover delegated agents through tools, not prompt prose. At each grants mint the broker resolves the caller's pinned revision's `calls` (`<agent>.<operation>`) against each target's current `stable` endpoint, including its canary routing. It writes a `calls` list into the grants file: `{call, org, project, agent, operation, description, inputSchema, deadline}`. `org` and `project` identify the target agent's scope, so task creation does not require reading the parent task or session. `description` is the target Agent's `spec.description` (empty when absent); `inputSchema` is the endpoint revision's compiled operation schema, including the harness default `{prompt, files?}`. `deadline` is the operation's duration, or the server's default task deadline when none is declared. Missing targets, endpoints, revisions or operations are skipped and logged without failing the mint. Older grants files without `calls` read as an empty list.
+
+When the list is nonempty, the engine adds `agents` to `DAIMYO_MCP_SERVERS`. Its built-in MCP server exposes one tool per resolved call, named `<agent>_<operation>` with hyphens replaced by underscores (for example `trip_planner_ask`). The description is the callee's description plus: "Runs the <agent> agent's <operation> operation as a child task and returns its answer; may take up to <deadline>." The tool uses the resolved input schema.
+
+A tool call creates a child task through the loopback API (`127.0.0.1:15003`) with the workload's task token. On MCP initialization the server issues a random `Mcp-Session-Id`. The child's idempotency key derives from the workload id, MCP client session id and JSON-RPC request id, so retries in the same client session reuse the child without colliding with another client's request ids. The server follows `GET /v1/tasks/{id}/events` until terminal: success returns `result.text` when present, otherwise the result JSON; other terminal states return an error result naming the state, reason and message. There is no additional timeout beyond the parent's deadline. Disconnecting the client cancels the child; parent cancellation already cascades (§7.3). Cedar `baseline-task-calls` remains the authorization boundary: discovery grants no new permission, and undeclared calls are never exposed.
+
+The baseline permits a workload token (task or session) to cancel a child task only when the child's `owner` equals the workload principal's `sub`. The org boundary and any org forbid still apply. This permits disconnect cancellation without granting reads of the parent workload or cancellation of unrelated tasks; child event reads still require the org's task-read policy.
 
 ## 11b. No machines
 

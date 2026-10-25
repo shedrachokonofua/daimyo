@@ -12,17 +12,18 @@ Research basis: Orion `docs/subagents-research.md`. A specialist is called as a 
 
 An agent's `calls` (e.g. `["trip-planner.ask", "dev.chat"]`) become tools in its own tool list, described by the callee. The caller's prompt no longer has to name other agents.
 
-- **Grants file.** At mint the broker resolves each call to the target agent's current endpoint revision and adds to `GrantsFile` a `calls` list. Each entry has `call` (`<agent>.<operation>`), `agent`, `operation`, `description` (target `spec.description`), `inputSchema` (the operation's, or the harness default `{prompt, files?}`) and `deadline`. A target that fails to resolve is left out and logged; it never fails the mint.
+- **Grants file.** At mint the broker resolves each call to the target agent's current endpoint revision and adds to `GrantsFile` a `calls` list. Each entry has `call` (`<agent>.<operation>`), target `org` and `project` (for scoped task creation without reading the parent workload), `agent`, `operation`, `description` (target `spec.description`), `inputSchema` (the operation's, or the harness default `{prompt, files?}`) and `deadline`. A target that fails to resolve is left out and logged; it never fails the mint.
 - **Built-in MCP server `agents`** on the sidecar, path `/agents/mcp` on `ports::MCP`, dispatched before grant routes like the memory server. The engine adds `agents` to `DAIMYO_MCP_SERVERS` when the list is non-empty. `agents` joins `daimyo` in the reserved grant names (`GrantNameReserved`).
 - **Tools.** One per call:
   - **Name.** `<agent>_<operation>` with `-` replaced by `_`, e.g. `trip_planner_ask`, `dev_chat`.
   - **Description.** The callee's description, plus one line: "Runs the <agent> agent's <operation> operation as a child task and returns its answer; may take up to <deadline>."
   - **Input schema.** The operation's input schema.
-- **Call.** The server creates the child task through the loopback API (`127.0.0.1:15003`, task token). Its idempotency key is derived from the workload id and the MCP request id, so a retried request reuses it. The server follows `GET /v1/tasks/{id}/events` to a terminal state, then returns:
+- **Call.** The server creates the child task through the loopback API (`127.0.0.1:15003`, task token). On MCP initialization it issues a random `Mcp-Session-Id`. Its idempotency key is derived from the workload id, MCP client session id and JSON-RPC request id, so a retried request in the same client session reuses the child without colliding with another client's request ids. The server follows `GET /v1/tasks/{id}/events` to a terminal state, then returns:
   - on success, `result.text` when present, else the result JSON;
   - otherwise an error result naming the state, reason and message.
 
   There is no timeout beyond the parent's deadline. If the client disconnects, the child is cancelled; parent cancellation already cascades (§7.3).
+  Workload tokens may cancel only child tasks whose owner equals their own principal sub, including session tokens; org boundaries and forbids remain effective. Child event reads require the org's task-read policy.
 - **Policy is unchanged.** Cedar `baseline-task-calls` still decides; the tool only exists for calls the revision declares.
 - **Spec.** §9.1 gains the `agents` server row; §11a documents the tools.
 

@@ -387,6 +387,7 @@ mod tests {
             tool_policies: Some(policies),
             journal: None,
             memory: None,
+            calls: vec![],
         }
     }
 

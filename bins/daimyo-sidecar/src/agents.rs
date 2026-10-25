@@ -1,0 +1,330 @@
+//! Built-in tools for the caller's declared agent operations (§11a).
+
+use std::collections::HashSet;
+use std::pin::Pin;
+use std::sync::{LazyLock, Mutex};
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use daimyo_types::contract::ports;
+use daimyo_types::grants::{GrantedCall, GrantsFile};
+use daimyo_types::workload::Workload;
+use http::{Request, Response, StatusCode, header};
+use http_body_util::BodyExt;
+use hyper::body::{Body, Frame, Incoming};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use crate::proxy::ProxyBody;
+
+/// The built-in agent-tools endpoint, dispatched before grant routes.
+pub const MCP_PATH: &str = "/agents/mcp";
+
+const SESSION_HEADER: &str = "mcp-session-id";
+static SESSIONS: LazyLock<Mutex<HashSet<(Workload, String)>>> = LazyLock::new(Mutex::default);
+
+fn client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> =
+        std::sync::LazyLock::new(reqwest::Client::new);
+    &CLIENT
+}
+
+fn tool_name(call: &GrantedCall) -> String {
+    format!("{}_{}", call.agent, call.operation).replace('-', "_")
+}
+
+fn reply(id: Value, result: Value) -> Value {
+    json!({"jsonrpc":"2.0", "id":id, "result":result})
+}
+
+fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({"jsonrpc":"2.0", "id":id, "error":{"code":code,"message":message.into()}})
+}
+
+fn response(value: Value) -> Response<ProxyBody> {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(ProxyBody::once(Bytes::from(value.to_string())))
+        .expect("static response is valid")
+}
+
+/// Answers Streamable HTTP MCP requests using the minted call list.
+pub async fn serve_mcp(grants: &GrantsFile, request: Request<Incoming>) -> Response<ProxyBody> {
+    let session = request
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let message = match request.into_body().collect().await {
+        Ok(body) => match serde_json::from_slice::<Value>(&body.to_bytes()) {
+            Ok(message) => message,
+            Err(err) => return response(error(Value::Null, -32700, err.to_string())),
+        },
+        Err(err) => return response(error(Value::Null, -32700, err.to_string())),
+    };
+    if !message.is_object() {
+        return response(error(Value::Null, -32600, "expected one JSON-RPC request"));
+    }
+    let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() else {
+        return Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .body(ProxyBody::empty())
+            .expect("static response is valid");
+    };
+    let params = &message["params"];
+    match message["method"].as_str() {
+        Some("initialize") => {
+            let session = daimyo_types::ids::SessionId::generate().to_string();
+            SESSIONS
+                .lock()
+                .expect("MCP session registry poisoned")
+                .insert((grants.workload.clone(), session.clone()));
+            let mut initialized = response(reply(
+                id,
+                json!({
+                    "protocolVersion":params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                    "capabilities":{"tools":{}},
+                    "serverInfo":{"name":"agents","version":env!("CARGO_PKG_VERSION")}
+                }),
+            ));
+            initialized.headers_mut().insert(
+                SESSION_HEADER,
+                session.parse().expect("generated session id is a header"),
+            );
+            initialized
+        }
+        Some("ping") => response(reply(id, json!({}))),
+        Some("tools/list") => response(reply(
+            id,
+            json!({"tools": grants.calls.iter().map(|call| json!({
+            "name":tool_name(call),
+            "description":format!("{}\nRuns the {} agent's {} operation as a child task and returns its answer; may take up to {}.", call.description, call.agent, call.operation, call.deadline),
+            "inputSchema":call.input_schema,
+        })).collect::<Vec<_>>()}),
+        )),
+        Some("tools/call") => {
+            let Some(session) = session else {
+                return crate::proxy::problem(
+                    StatusCode::BAD_REQUEST,
+                    "Mcp-Session-Id is required; initialize first",
+                );
+            };
+            if !SESSIONS
+                .lock()
+                .expect("MCP session registry poisoned")
+                .contains(&(grants.workload.clone(), session.clone()))
+            {
+                return crate::proxy::problem(
+                    StatusCode::NOT_FOUND,
+                    "unknown MCP session; initialize again",
+                );
+            }
+            let Some(call) = grants
+                .calls
+                .iter()
+                .find(|call| Some(tool_name(call).as_str()) == params["name"].as_str())
+            else {
+                return response(error(id, -32601, "unknown agent tool"));
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !arguments.is_object() {
+                return response(error(id, -32602, "arguments must be an object"));
+            }
+            let cancel = CancellationToken::new();
+            let (send, receive) = oneshot::channel();
+            let workload = grants.workload.clone();
+            let call = call.clone();
+            let disconnected = cancel.clone();
+            tokio::spawn(async move {
+                let outcome =
+                    run_call(&workload, &call, &id, &session, arguments, disconnected).await;
+                let (text, is_error) = match outcome {
+                    Ok(text) => (text, false),
+                    Err(message) => (message, true),
+                };
+                let result = reply(
+                    id,
+                    json!({"content":[{"type":"text","text":text}],"isError":is_error}),
+                );
+                let _ = send.send(Bytes::from(result.to_string()));
+            });
+            // Send headers now, letting Hyper observe disconnects while the
+            // child runs. Dropping this pending body cancels the child.
+            Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(ProxyBody::agents(CallBody {
+                    receive,
+                    cancel,
+                    done: false,
+                }))
+                .expect("static response is valid")
+        }
+        Some(_) => response(error(id, -32601, "unknown method")),
+        None => response(error(id, -32600, "missing method")),
+    }
+}
+
+/// A pending JSON reply whose lifetime owns the child's cancellation signal.
+pub(crate) struct CallBody {
+    receive: oneshot::Receiver<Bytes>,
+    cancel: CancellationToken,
+    done: bool,
+}
+
+impl Drop for CallBody {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Body for CallBody {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut self.receive).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(result) => {
+                self.done = true;
+                Poll::Ready(Some(result.map(Frame::data).map_err(Into::into)))
+            }
+        }
+    }
+}
+
+async fn api_json(request: reqwest::RequestBuilder) -> Result<Value, String> {
+    request
+        .send()
+        .await
+        .map_err(|err| err.to_string())?
+        .error_for_status()
+        .map_err(|err| err.to_string())?
+        .json()
+        .await
+        .map_err(|err| err.to_string())
+}
+
+async fn run_call(
+    workload: &Workload,
+    call: &GrantedCall,
+    id: &Value,
+    session: &str,
+    input: Value,
+    cancel: CancellationToken,
+) -> Result<String, String> {
+    let base = format!("http://127.0.0.1:{}", ports::API);
+    let org = &call.org;
+    let project = &call.project;
+    let key = hex::encode(Sha256::digest(
+        format!("{workload}\n{session}\n{id}").as_bytes(),
+    ));
+    // Do not abandon creation on disconnect: once its id is known we can
+    // cancel even a child admitted while the client was going away.
+    let task = api_json(
+        client()
+            .post(format!(
+                "{base}/v1/orgs/{org}/projects/{project}/agents/{}/operations/{}/tasks",
+                call.agent, call.operation
+            ))
+            .header("Idempotency-Key", key)
+            .json(&json!({"input":input})),
+    )
+    .await?;
+    let child = task["id"].as_str().ok_or("task creation returned no id")?;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            if let Err(err) = client().post(format!("{base}/v1/tasks/{child}:cancel")).send().await.and_then(reqwest::Response::error_for_status) {
+                tracing::warn!(task = child, error = %err, "could not cancel disconnected agent tool child");
+            }
+            Err("agent tool client disconnected".to_owned())
+        }
+        result = wait_child(&base, child, task.clone()) => result,
+    }
+}
+
+fn terminal(task: &Value) -> bool {
+    task["state"].as_str().is_some_and(|state| {
+        state
+            .parse::<daimyo_types::task::TaskState>()
+            .is_ok_and(daimyo_types::task::TaskState::is_terminal)
+    })
+}
+
+async fn wait_child(base: &str, child: &str, mut task: Value) -> Result<String, String> {
+    let mut after = String::new();
+    while !terminal(&task) {
+        let mut events = client()
+            .get(format!("{base}/v1/tasks/{child}/events"))
+            .header("Last-Event-ID", &after)
+            .send()
+            .await
+            .map_err(|err| err.to_string())?
+            .error_for_status()
+            .map_err(|err| err.to_string())?;
+        let mut pending = Vec::new();
+        let mut event = String::new();
+        let mut data = String::new();
+        let mut ended = false;
+        while let Some(chunk) = events.chunk().await.map_err(|err| err.to_string())? {
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+                let line = String::from_utf8_lossy(&pending[..end])
+                    .trim_end_matches('\r')
+                    .to_owned();
+                pending.drain(..=end);
+                if let Some(kind) = line.strip_prefix("event:") {
+                    event = kind.trim().to_owned();
+                } else if let Some(sequence) = line.strip_prefix("id:") {
+                    after = sequence.trim().to_owned();
+                } else if let Some(part) = line.strip_prefix("data:") {
+                    data.push_str(part.strip_prefix(' ').unwrap_or(part));
+                    data.push('\n');
+                } else if line.is_empty() {
+                    if event == "daimyo.task.state.v1"
+                        && serde_json::from_str::<Value>(&data)
+                            .is_ok_and(|event| terminal(&event["data"]))
+                    {
+                        ended = true;
+                        break;
+                    }
+                    event.clear();
+                    data.clear();
+                }
+            }
+            if ended {
+                break;
+            }
+        }
+        task = api_json(client().get(format!("{base}/v1/tasks/{child}"))).await?;
+        if !terminal(&task) {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    if task["state"] == "succeeded" {
+        return Ok(task["result"]["text"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| task["result"].to_string()));
+    }
+    let (reason, message) = if task["state"] == "needs_review" {
+        (&task["blocked"]["reason"], &task["blocked"]["details"])
+    } else {
+        (&task["failureReason"], &task["failureMessage"])
+    };
+    Err(format!(
+        "child task {}: reason {reason}; message {message}",
+        task["state"]
+    ))
+}

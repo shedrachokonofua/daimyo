@@ -2281,6 +2281,7 @@ fn agent_env(
             IssuedGrant::Mcp { name, .. } => Some(name.as_str()),
             _ => None,
         })
+        .chain((!grants.calls.is_empty()).then_some("agents"))
         .collect();
     // A task with memory mounts also gets the sidecar's own MCP endpoint,
     // which serves `memory_search` over them (§11c.3).
@@ -2429,6 +2430,28 @@ mod tests {
         assert!(
             !env.values().any(|value| value.contains("glpat")),
             "no secret in the env"
+        );
+        assert!(!env.contains_key("DAIMYO_MCP_SERVERS"));
+        let mut grants = grants;
+        grants.calls.push(daimyo_types::grants::GrantedCall {
+            call: "worker.ask".into(),
+            org: "seven30".into(),
+            project: "marrow".into(),
+            agent: "worker".into(),
+            operation: "ask".into(),
+            description: "Worker".into(),
+            input_schema: daimyo_types::crd::HarnessSpec::ask_input_schema(),
+            deadline: "2h".into(),
+        });
+        let env = super::agent_env(
+            &context,
+            &grants,
+            &[],
+            &crate::TraceContext::for_task(&context.id),
+        );
+        assert_eq!(
+            env.get("DAIMYO_MCP_SERVERS").map(String::as_str),
+            Some(r#"[{"name":"agents","url":"http://127.0.0.1:15006/agents/mcp"}]"#)
         );
     }
 }

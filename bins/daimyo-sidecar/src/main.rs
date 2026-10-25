@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use tokio_util::sync::CancellationToken;
 
+pub mod agents;
 pub mod approval;
 pub mod archive;
 pub mod config;
@@ -29,6 +30,9 @@ pub mod tunnel;
 
 use config::SidecarConfig;
 use error::Error;
+
+#[cfg(test)]
+mod agents_tests;
 
 #[cfg(test)]
 #[path = "bin_tests.rs"]

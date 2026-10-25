@@ -344,6 +344,49 @@ fn task_principal_cannot_invoke_an_operation_outside_its_calls() {
 }
 
 #[test]
+fn workload_tokens_cancel_only_their_own_child_tasks() {
+    let authz = authorizer(&[]);
+    let child = |org_name: &str, owner: &str| Resource::Task {
+        org: org(org_name),
+        project: project("marrow"),
+        agent: agent("marrow"),
+        task: TaskId::new("01J00000000000000000000002").unwrap(),
+        owner: owner.to_owned(),
+    };
+    for principal in [task_principal("seven30"), session_principal("seven30")] {
+        let owner = principal.sub();
+        let allowed = authz.evaluate(&request(
+            principal.clone(),
+            Action::TaskCancel,
+            child("seven30", &owner),
+        ));
+        assert!(allowed.allowed, "{allowed:?}");
+        for (org, other_owner) in [
+            ("seven30", "user:shdrch"),
+            ("seven30", "task:unrelated"),
+            ("other", owner.as_str()),
+        ] {
+            let denied = authz.evaluate(&request(
+                principal.clone(),
+                Action::TaskCancel,
+                child(org, other_owner),
+            ));
+            assert!(!denied.allowed, "{denied:?}");
+        }
+        let forbid = authorizer(&[(
+            "no-child-cancel",
+            r#"forbid(principal, action == Action::"task::cancel", resource is Task);"#,
+        )]);
+        let denied = forbid.evaluate(&request(
+            principal,
+            Action::TaskCancel,
+            child("seven30", &owner),
+        ));
+        assert!(!denied.allowed, "{denied:?}");
+    }
+}
+
+#[test]
 fn org_forbid_overrides_the_default_permit() {
     let authz = authorizer(&[(
         "org-no-cancel",

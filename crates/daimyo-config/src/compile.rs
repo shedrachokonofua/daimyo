@@ -892,19 +892,19 @@ pub fn validate_kubernetes_grants(grants: &[GrantSpec], allowed: &[String]) -> R
     Ok(())
 }
 
-/// Refuses an `mcp` grant named after the sidecar's built-in memory MCP
-/// server (§11c.3).
+/// Refuses `mcp` grants named after the sidecar's built-in MCP servers.
 ///
-/// The sidecar answers `POST /<name>/mcp` for that server before every grant
-/// route (see [`daimyo_types::contract::BUILTIN_MCP_SERVER`]), so a grant of
-/// that name would forward nothing: the harness would see only the built-in
-/// `memory_search` tool. Only `mcp` grants take an `mcp`-port path; a
-/// `daimyo_api`, `http`, `git`, `s3` or `tunnel` grant may use the name.
+/// Built-in routes take precedence over upstream grants, so the names in
+/// [`daimyo_types::contract::BUILTIN_MCP_SERVER_NAMES`] would shadow a grant's
+/// tools. Only `mcp` grants take an MCP-port path; other grant kinds may use
+/// these names.
 pub fn validate_grant_names(grants: &[GrantSpec]) -> Result<(), String> {
     for grant in grants {
-        if grant.mcp.is_some() && grant.name == daimyo_types::contract::BUILTIN_MCP_SERVER {
+        if grant.mcp.is_some()
+            && daimyo_types::contract::BUILTIN_MCP_SERVER_NAMES.contains(&grant.name.as_str())
+        {
             return Err(format!(
-                "mcp grant {:?} is reserved for the sidecar's built-in memory server; rename the grant",
+                "mcp grant {:?} is reserved for a sidecar built-in MCP server; rename the grant",
                 grant.name,
             ));
         }
@@ -1201,6 +1201,9 @@ mod tests {
         };
         let message = validate_grant_names(&[mcp(daimyo_types::contract::BUILTIN_MCP_SERVER)])
             .expect_err("the built-in server's name is reserved");
+        assert!(message.contains("reserved"), "{message}");
+        let message = validate_grant_names(&[mcp("agents")])
+            .expect_err("the agents server's name is reserved");
         assert!(message.contains("reserved"), "{message}");
         assert!(validate_grant_names(&[mcp("control")]).is_ok());
         // Only the `mcp` port takes `/<name>/mcp`: the same name on another

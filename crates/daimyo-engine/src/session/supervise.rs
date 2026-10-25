@@ -3427,6 +3427,7 @@ fn agent_env(
             daimyo_types::grants::IssuedGrant::Mcp { name, .. } => Some(name.as_str()),
             _ => None,
         })
+        .chain((!grants.calls.is_empty()).then_some("agents"))
         .collect();
     // A session pod with memory mounts also gets the sidecar's own MCP
     // endpoint, which serves `memory_search` over them (§11c.3).

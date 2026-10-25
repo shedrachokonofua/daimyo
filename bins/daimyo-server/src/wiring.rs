@@ -43,6 +43,7 @@ fn broker_config(config: &Config) -> Result<BrokerConfig, Error> {
     // Written into every grants file that carries a policy block, so the
     // sidecar and the API agree on when an `ask` approval denies (§9.4).
     .with_tool_approval_timeout(config.tool_policies.approval_timeout_secs);
+    broker.call_deadline_default = EngineConfig::default().deadline_default;
     broker.deskplane_release_url = config.deskplane_release_url.clone();
     broker.git_admin_token_secret = config.git.admin_token_secret.clone();
     broker.git_identity_email_domain = config.git.identity_email_domain.clone();
