@@ -1537,3 +1537,55 @@ fn a_person_reaches_only_its_own_memory_namespace() {
         );
     }
 }
+
+fn standalone_schedule(org_name: &str) -> Resource {
+    Resource::Schedule {
+        org: org(org_name),
+        project: project("marrow"),
+        agent: agent("echo"),
+        operation: operation("ask"),
+        name: "hourly".to_owned(),
+    }
+}
+
+#[test]
+fn an_org_principal_controls_its_named_schedule() {
+    let authz = authorizer(&[]);
+    for principal in [user("seven30", "ada", &[]), service("seven30", "ci:marrow")] {
+        for action in [
+            Action::ScheduleRead,
+            Action::SchedulePause,
+            Action::ScheduleResume,
+            Action::ScheduleRun,
+        ] {
+            let decision = authz.evaluate(&request(
+                principal.clone(),
+                action,
+                standalone_schedule("seven30"),
+            ));
+            assert!(decision.allowed, "{principal:?} {action:?}: {decision:?}");
+        }
+    }
+}
+
+#[test]
+fn another_org_cannot_control_a_named_schedule() {
+    let authz = authorizer(&[]);
+    let decision = authz.evaluate(&request(
+        user("other", "ada", &[]),
+        Action::ScheduleRun,
+        standalone_schedule("seven30"),
+    ));
+    assert!(!decision.allowed, "{decision:?}");
+}
+
+#[test]
+fn a_task_cannot_control_a_named_schedule() {
+    let authz = authorizer(&[]);
+    let decision = authz.evaluate(&request(
+        task_principal("seven30"),
+        Action::SchedulePause,
+        standalone_schedule("seven30"),
+    ));
+    assert!(!decision.allowed, "{decision:?}");
+}

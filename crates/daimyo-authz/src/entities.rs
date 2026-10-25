@@ -452,6 +452,31 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                 &[("Org", org.as_str()), ("Agent", agent.as_str())],
             ),
         ],
+        Resource::Schedule {
+            org,
+            project,
+            agent,
+            operation,
+            name,
+        } => {
+            let call = format!("{agent}.{operation}");
+            vec![
+                org_entity(org.as_str()),
+                child("Project", project.as_str(), org.as_str(), "Org", org.as_str()),
+                named_entity(
+                    "Schedule",
+                    name,
+                    org.as_str(),
+                    &[
+                        ("project", str_expr(project.as_str())),
+                        ("agent", str_expr(agent.as_str())),
+                        ("operation", str_expr(operation.as_str())),
+                        ("call", str_expr(&call)),
+                    ],
+                    &[("Org", org.as_str()), ("Project", project.as_str())],
+                ),
+            ]
+        }
     }
 }
 
@@ -472,6 +497,7 @@ fn resource_uid(resource: &Resource) -> EntityUid {
         Resource::File { key, .. } => uid("File", key),
         Resource::MemoryStore { name, .. } => uid("MemoryStore", name),
         Resource::Session { session, .. } => uid("Session", session.as_str()),
+        Resource::Schedule { name, .. } => uid("Schedule", name),
     }
 }
 

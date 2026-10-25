@@ -163,6 +163,19 @@ pub enum Resource {
         /// revision-scoped `calls` of a creating `Task` principal.
         call: String,
     },
+    /// A standalone schedule targeting one operation of an agent.
+    Schedule {
+        /// The owning organization.
+        org: OrgName,
+        /// The project containing the target agent.
+        project: ProjectName,
+        /// The target agent.
+        agent: AgentName,
+        /// The target operation.
+        operation: OperationName,
+        /// The schedule's name.
+        name: String,
+    },
 }
 
 /// The resource's path, as audit records name it: `orgs/<org>/…`, with the
@@ -220,6 +233,16 @@ impl fmt::Display for Resource {
             } => write!(
                 f,
                 "orgs/{org}/projects/{project}/agents/{agent}/sessions/{session}"
+            ),
+            Self::Schedule {
+                org,
+                project,
+                agent,
+                operation,
+                name,
+            } => write!(
+                f,
+                "orgs/{org}/projects/{project}/agents/{agent}/operations/{operation}/schedules/{name}"
             ),
         }
     }

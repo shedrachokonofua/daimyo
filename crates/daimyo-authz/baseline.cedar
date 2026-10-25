@@ -503,6 +503,33 @@ permit (
   action == Action::"schedule::run",
   resource is Workflow
 );
+// A named schedule is its own resource. Org users and services may read it,
+// and may pause, resume or run it when they may invoke its target operation.
+// Nested agent and workflow schedules keep the parent-resource permits above.
+@id("baseline-schedule-read")
+permit (
+  principal is User,
+  action == Action::"schedule::read",
+  resource is Schedule
+);
+@id("baseline-schedule-read-service")
+permit (
+  principal is Service,
+  action == Action::"schedule::read",
+  resource is Schedule
+);
+@id("baseline-schedule-control")
+permit (
+  principal is User,
+  action in [Action::"schedule::pause", Action::"schedule::resume", Action::"schedule::run"],
+  resource is Schedule
+);
+@id("baseline-schedule-control-service")
+permit (
+  principal is Service,
+  action in [Action::"schedule::pause", Action::"schedule::resume", Action::"schedule::run"],
+  resource is Schedule
+);
 // Scheduled workflows (P-D1): a schedule's service principal may start and
 // read exactly the workflow that owns the schedule, and read its own runs.
 @id("baseline-workflow-schedule-start")

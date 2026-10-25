@@ -105,6 +105,14 @@ entity MemoryStore in [Org, Project] = {
   "namespace": String,
   "owner": String,
 };
+entity Schedule in [Org, Project] = {
+  "name": String,
+  "org": String,
+  "project": String,
+  "agent": String,
+  "operation": String,
+  "call": String,
+};
 
 action
   "agent::invoke",
@@ -143,7 +151,7 @@ action
   "schedule::run"
 appliesTo {
   principal: [User, Service, Task],
-  resource: [Org, Project, Agent, Operation, Task, Workflow, WorkflowRun, Approval, Sandbox, SandboxClass, Artifact, Dataset, File, Session, MemoryStore],
+  resource: [Org, Project, Agent, Operation, Task, Workflow, WorkflowRun, Approval, Sandbox, SandboxClass, Artifact, Dataset, File, Session, MemoryStore, Schedule],
   context: {
     "calls": Set<String>,
     "sandboxes": Set<String>,
