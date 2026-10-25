@@ -2285,7 +2285,7 @@ fn agent_env(
     // A task with memory mounts also gets the sidecar's own MCP endpoint,
     // which serves `memory_search` over them (§11c.3).
     if !memory.is_empty() {
-        names.push("daimyo");
+        names.push(daimyo_types::contract::BUILTIN_MCP_SERVER);
     }
     if let Some(servers) = env::mcp_servers_json(&names) {
         vars.insert(env::MCP_SERVERS.to_owned(), servers);

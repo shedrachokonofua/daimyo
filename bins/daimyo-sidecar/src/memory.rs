@@ -67,12 +67,15 @@ const SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The path of the built-in MCP endpoint on the `mcp` proxy port (§11c.3).
 ///
-/// The engine advertises exactly this URL, as the server named `daimyo`, in
-/// `DAIMYO_MCP_SERVERS` for a task with memory mounts.
+/// The engine advertises exactly this URL, as the server named
+/// [`daimyo_types::contract::BUILTIN_MCP_SERVER`], in `DAIMYO_MCP_SERVERS` for
+/// a task with memory mounts. The compiler refuses an `mcp` grant of that
+/// name (`GrantNameReserved`): `proxy::dispatch` answers this path before
+/// every grant route, so the grant would be unreachable.
 pub const MCP_PATH: &str = "/daimyo/mcp";
 
 /// The server name the built-in endpoint reports on `initialize`.
-const SERVER_NAME: &str = "daimyo";
+const SERVER_NAME: &str = daimyo_types::contract::BUILTIN_MCP_SERVER;
 
 /// The MCP protocol version answered when the client names none.
 const PROTOCOL_VERSION: &str = "2025-06-18";

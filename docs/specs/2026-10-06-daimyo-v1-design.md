@@ -537,6 +537,13 @@ The grants file names the workload it serves: `workload: {kind: "task", id: "<ta
 | `tunnel` | A task token with `aud: <audience>` (`auth: {taskToken: {audience}}`), expiring at task deadline + 5 min | Outbound WebSocket client dialing the tunnel server; no agent-facing endpoint or env var. Reserved loopback ports (15000–15009, 8080) are always refused; optional `ports` allowlist enforced. On stream open, connects `127.0.0.1:<port>` over TCP and pumps data |
 | Daimyo API (implicit) | The task token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <task token>` |
 
+An `mcp` grant may not be named `daimyo` (`GrantNameReserved`): the sidecar
+serves its built-in memory MCP server (`memory_search`, §11c.3) at
+`POST /daimyo/mcp` before every grant route, so a grant of that name never
+reaches its upstream and its tools are invisible to the harness. Compile and
+API admission both refuse it. The same name on another grant kind is fine:
+only `mcp` grants take a `/<grant-name>/mcp` path.
+
 `Org.spec.git.identity` defaults to `orgToken`; `perAgent` uses the GitLab user `daimyo_<org>_<agent>` and reconciles only Daimyo-managed group/project memberships from the revision's git grants (read = Reporter, write = Developer). Its per-task PAT is named `daimyo:<task>`, expires at 00:00 UTC on the UTC date after the grant expiry (deadline + 5 min, never earlier than tomorrow), and is revoked at task end. Configure the server's `git.adminTokenSecret = { path, key }` with a server-scoped OpenBao admin credential; it never enters the task. The existing required `git.defaultBaseUrl` remains the default host, with an optional org `git.baseUrl` override.
 
 For `perAgent` only, task and session launch environments set `GIT_AUTHOR_NAME` and `GIT_COMMITTER_NAME` to that username, and `GIT_AUTHOR_EMAIL` and `GIT_COMMITTER_EMAIL` to `<agent>.<org>@daimyo.invalid`. Server `git.identityEmailDomain` optionally replaces the email domain for both provisioning and commit attribution. `orgToken` launches do not add Git attribution variables.

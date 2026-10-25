@@ -659,6 +659,14 @@ pub(crate) async fn write_agent(
             message,
         ));
     }
+    if let Err(message) = daimyo_config::validate_grant_names(&typed.grants) {
+        conditions.push(daimyo_types::crd::Condition::new(
+            "Ready",
+            "False",
+            daimyo_config::ConditionReason::GrantNameReserved.as_str(),
+            message,
+        ));
+    }
     conditions.extend(validate_tunnel_grants(&typed));
     conditions.extend(daimyo_config::validate_agent_cel(&typed));
     conditions.extend(daimyo_config::validate_agent_schedules(

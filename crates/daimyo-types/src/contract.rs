@@ -407,6 +407,14 @@ pub mod env {
     pub const S3_DUMMY_SECRET: &str = "daimyo";
 }
 
+/// Name of the sidecar's built-in memory MCP server (§11c.3).
+///
+/// The sidecar answers `POST /<name>/mcp` on its `mcp` port for this server
+/// before every grant route (`bins/daimyo-sidecar/src/proxy.rs`), so an `mcp`
+/// grant may not take the name: the compiler refuses it with
+/// `GrantNameReserved`, because the grant's tools would never be reachable.
+pub const BUILTIN_MCP_SERVER: &str = "daimyo";
+
 /// The ports the sidecar and the agent listen on (§9, §13.1).
 pub mod ports {
     /// Sidecar model proxy port.

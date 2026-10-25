@@ -291,6 +291,12 @@ async fn mirror_agent(
             message,
         ));
     }
+    if let Err(message) = compile::validate_grant_names(&agent.grants) {
+        spec_failures.push(compile::not_ready(
+            compile::ConditionReason::GrantNameReserved,
+            message,
+        ));
+    }
     let compiled = match compiled {
         Ok(revision) if spec_failures.is_empty() => Ok(revision),
         Ok(_) => Err(spec_failures),

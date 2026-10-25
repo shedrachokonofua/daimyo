@@ -4912,6 +4912,40 @@ async fn managed_agent_writes_reject_more_than_one_kubernetes_grant() {
 }
 
 #[tokio::test]
+async fn managed_agent_writes_reject_reserved_mcp_grant_names() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let mut spec = managed_agent_spec();
+    // The sidecar's built-in memory MCP server takes this name on the mcp
+    // port, so a grant of the same name would forward nothing.
+    spec["grants"] = json!([{
+        "name": "daimyo",
+        "mcp": {"url": "http://control.daimyo-system.svc.cluster.local/mcp"}
+    }]);
+    let response = fixture
+        .call(request(
+            "PUT",
+            &managed_agent_path("new-agent"),
+            Some(&token),
+            Some(spec),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let problem = json_body(response).await;
+    assert!(
+        problem["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|condition| condition["reason"] == "GrantNameReserved"),
+        "{problem}"
+    );
+    assert!(managed.applied.lock().is_empty());
+}
+
+#[tokio::test]
 async fn managed_agent_writes_reject_requests_above_the_limits_or_malformed() {
     let managed = Arc::new(ManagedFixture::default());
     managed.seed("Project", PROJECT, json!({}), true);

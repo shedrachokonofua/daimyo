@@ -103,6 +103,8 @@ pub mod reason {
     pub const GIT_GRANT_INVALID: &str = "GitGrantInvalid";
     /// A Kubernetes ServiceAccount is malformed or outside the org allowlist.
     pub const KUBERNETES_GRANT_INVALID: &str = "KubernetesGrantInvalid";
+    /// An `mcp` grant takes a name the sidecar reserves for a built-in MCP server.
+    pub const GRANT_NAME_RESERVED: &str = "GrantNameReserved";
     /// Validation passed.
     pub const VALID: &str = "Valid";
 }
@@ -168,6 +170,8 @@ pub enum ConditionReason {
     GitGrantInvalid,
     /// A Kubernetes ServiceAccount is malformed or outside the org allowlist.
     KubernetesGrantInvalid,
+    /// An `mcp` grant takes the name of a built-in sidecar MCP server.
+    GrantNameReserved,
 }
 
 impl ConditionReason {
@@ -202,6 +206,7 @@ impl ConditionReason {
             Self::TunnelInvalid => reason::TUNNEL_INVALID,
             Self::GitGrantInvalid => reason::GIT_GRANT_INVALID,
             Self::KubernetesGrantInvalid => reason::KUBERNETES_GRANT_INVALID,
+            Self::GrantNameReserved => reason::GRANT_NAME_RESERVED,
         }
     }
 }
@@ -587,6 +592,9 @@ pub async fn compile_revision(
     if let Err(message) = validate_git_grants(&agent.grants, &[]) {
         conditions.push(not_ready(ConditionReason::GitGrantInvalid, message));
     }
+    if let Err(message) = validate_grant_names(&agent.grants) {
+        conditions.push(not_ready(ConditionReason::GrantNameReserved, message));
+    }
     for grant in &agent.grants {
         if let Some(kubernetes) = &grant.kubernetes
             && !valid_service_account(&kubernetes.service_account)
@@ -884,6 +892,26 @@ pub fn validate_kubernetes_grants(grants: &[GrantSpec], allowed: &[String]) -> R
     Ok(())
 }
 
+/// Refuses an `mcp` grant named after the sidecar's built-in memory MCP
+/// server (§11c.3).
+///
+/// The sidecar answers `POST /<name>/mcp` for that server before every grant
+/// route (see [`daimyo_types::contract::BUILTIN_MCP_SERVER`]), so a grant of
+/// that name would forward nothing: the harness would see only the built-in
+/// `memory_search` tool. Only `mcp` grants take an `mcp`-port path; a
+/// `daimyo_api`, `http`, `git`, `s3` or `tunnel` grant may use the name.
+pub fn validate_grant_names(grants: &[GrantSpec]) -> Result<(), String> {
+    for grant in grants {
+        if grant.mcp.is_some() && grant.name == daimyo_types::contract::BUILTIN_MCP_SERVER {
+            return Err(format!(
+                "mcp grant {:?} is reserved for the sidecar's built-in memory server; rename the grant",
+                grant.name,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn valid_service_account(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
@@ -1159,6 +1187,30 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_git_grants(&[git], &allowed).is_err());
+    }
+
+    #[test]
+    fn reserved_mcp_grant_names_are_refused() {
+        assert!(validate_grant_names(&[]).is_ok());
+        let mcp = |name: &str| -> GrantSpec {
+            serde_json::from_value(json!({
+                "name": name,
+                "mcp": {"url": "http://control.daimyo-system.svc.cluster.local/mcp"}
+            }))
+            .unwrap()
+        };
+        let message = validate_grant_names(&[mcp(daimyo_types::contract::BUILTIN_MCP_SERVER)])
+            .expect_err("the built-in server's name is reserved");
+        assert!(message.contains("reserved"), "{message}");
+        assert!(validate_grant_names(&[mcp("control")]).is_ok());
+        // Only the `mcp` port takes `/<name>/mcp`: the same name on another
+        // grant kind is not shadowed and stays valid.
+        let api: GrantSpec = serde_json::from_value(json!({
+            "name": daimyo_types::contract::BUILTIN_MCP_SERVER,
+            "daimyo_api": {"url": "http://127.0.0.1:15003/"}
+        }))
+        .unwrap();
+        assert!(validate_grant_names(&[api]).is_ok());
     }
 
     fn no_harness_images() -> HarnessImages {
