@@ -140,10 +140,24 @@ For the standalone-schedules branch, use a normal push (never force-push):
 
 ```sh
 git push origin HEAD:standalone-schedules
-GITLAB_HOST=gitlab.home.shdr.ch glab ci run -b standalone-schedules --variables DAIMYO_BRANCH_IMAGES:1
-GITLAB_HOST=gitlab.home.shdr.ch glab ci status --branch standalone-schedules
+GITLAB_HOST=gitlab.home.shdr.ch glab ci run --repo https://gitlab.home.shdr.ch/so/daimyo -b standalone-schedules --variables DAIMYO_BRANCH_IMAGES:1
+GITLAB_HOST=gitlab.home.shdr.ch glab ci status --repo https://gitlab.home.shdr.ch/so/daimyo --branch standalone-schedules
 GATE_SHA=$(git rev-parse HEAD)
 ```
+
+Specify the full HTTPS repository explicitly: this checkout's SSH remote may
+use `ssh.gitlab.home.shdr.ch`, which does not match the API host selected by
+`GITLAB_HOST`. The equivalent API invocation avoids remote-host inference:
+
+```sh
+printf '%s\n' '{"ref":"standalone-schedules","variables":[{"key":"DAIMYO_BRANCH_IMAGES","value":"1"}]}' |
+  GITLAB_HOST=gitlab.home.shdr.ch glab api --method POST projects/so%2Fdaimyo/pipeline \
+    --header 'Content-Type: application/json' --input -
+```
+
+Use either creation command, not both; replace the branch/ref together for
+other feature branches. Keep the returned pipeline ID/URL to track that exact
+run rather than whichever pipeline happens to be newest on the branch.
 
 Before running the gate, wait for that pipeline's server and CLI image jobs to
 succeed and verify the pipeline SHA equals `GATE_SHA`. Resolve both
