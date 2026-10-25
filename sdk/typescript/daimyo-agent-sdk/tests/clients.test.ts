@@ -7,6 +7,7 @@ const SBX = {
   id: "01J9Z8ABCDEFGHJKMNPQRSTVW",
   state: "ready",
   class: "shell",
+  image: "registry.example/shell@sha256:0000000000000000000000000000000000000000000000000000000000000000",
   owner: "task:seven30/marrow/echo/01J9Z8ABCDEFGHJKMNPQRSTVW",
   expiresAt: "2026-10-09T21:15:00Z",
   labels: { suite: "probe" },
