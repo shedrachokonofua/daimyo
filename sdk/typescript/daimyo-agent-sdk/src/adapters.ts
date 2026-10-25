@@ -88,10 +88,16 @@ type ToolCall = { name: string; args: unknown };
 const RESULT_LIMIT = 256 * 1024;
 
 /** Preserve MCP content only; ordinary tool output keeps the existing summary. */
-function fullToolResult(call: ToolCall | undefined, content: unknown): JsonRecord {
+function fullToolResult(call: ToolCall | undefined, content: unknown, details?: unknown): JsonRecord {
   const path = call ? record(call.args)?.["path"] : undefined;
   if (!call || !(call.name.startsWith("mcp__") ||
     ((call.name === "read" || call.name === "write") && typeof path === "string" && path.startsWith("xd://mcp__")))) return {};
+  // omp's MCP bridge renders images as text but retains the original blocks
+  // in details.rawContent (nested under xdev.inner for read/write dispatch).
+  const metadata = record(details);
+  const inner = record(record(metadata?.["xdev"])?.["inner"]);
+  const raw = metadata?.["rawContent"] ?? inner?.["rawContent"];
+  if (Array.isArray(raw)) content = raw;
   const result: ToolResultContentBlock[] = [];
   const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
   if (Array.isArray(blocks)) {
@@ -263,7 +269,7 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
         const isError = message["isError"] === true;
         yield {
           frame: "event",
-          event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(message["content"], isError), ...fullToolResult(toolCalls.get(callId), message["content"]) },
+          event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(message["content"], isError), ...fullToolResult(toolCalls.get(callId), message["content"], message["details"]) },
         };
       }
     } else if (type === "tool_execution_start") {
@@ -283,7 +289,7 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
       const isError = event["isError"] === true;
       yield {
         frame: "event",
-        event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(resultContent(event["result"]), isError), ...fullToolResult(toolCalls.get(callId), resultContent(event["result"])) },
+        event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(resultContent(event["result"]), isError), ...fullToolResult(toolCalls.get(callId), resultContent(event["result"]), record(event["result"])?.["details"]) },
       };
     } else if (type === "agent_settled") {
       break;

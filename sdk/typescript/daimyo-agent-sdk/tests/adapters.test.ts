@@ -151,17 +151,17 @@ describe("live adapter deltas", () => {
 describe("full MCP tool results", () => {
   const cap = 256 * 1024;
   const image = { type: "image", data: "aGVsbG8=", mimeType: "image/png" };
-  async function eventsFor(adapter: "omp-end" | "omp-message" | "claude", name: string, args: unknown, content: unknown) {
+  async function eventsFor(adapter: "omp-end" | "omp-message" | "claude", name: string, args: unknown, content: unknown, details?: unknown) {
     async function* lines() {
       if (adapter === "claude") {
         yield { type: "assistant", message: { content: [{ type: "tool_use", id: "call", name, input: args }] } };
         yield { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "call", content }] } };
       } else if (adapter === "omp-end") {
         yield { type: "tool_execution_start", toolCallId: "call", toolName: name, args };
-        yield { type: "tool_execution_end", toolCallId: "call", result: { content } };
+        yield { type: "tool_execution_end", toolCallId: "call", result: { content, details } };
       } else {
         yield { type: "message_end", message: { role: "assistant", content: [{ type: "toolCall", id: "call", name, arguments: args }] } };
-        yield { type: "message_end", message: { role: "toolResult", toolCallId: "call", content } };
+        yield { type: "message_end", message: { role: "toolResult", toolCallId: "call", content, details } };
       }
     }
     const { events } = await drain(adapter === "claude" ? fromClaudeStreamJson(lines()) : fromPiOmp(lines()));
@@ -210,6 +210,18 @@ describe("full MCP tool results", () => {
       expect(result[1]!.text.length).toBeGreaterThan(0);
       expect(new TextEncoder().encode(JSON.stringify(result)).byteLength).toBeLessThanOrEqual(cap);
       expect(oversized["resultTruncated"]).toBe(true);
+    });
+  }
+
+  for (const adapter of ["omp-end", "omp-message"] as const) {
+    test(`${adapter} preserves MCP bridge raw content instead of rendered placeholders`, async () => {
+      const rawContent = [{ type: "text", text: "snapshot" }, image];
+      for (const details of [{ rawContent }, { xdev: { inner: { rawContent } } }]) {
+        const event = await eventsFor(adapter, "write", { path: "xd://mcp__browser_snapshot" },
+          [{ type: "text", text: "snapshot [Image: image/png]" }], details);
+        expect(event["result"]).toEqual(rawContent);
+        expect(event["summary"]).toBe("snapshot [Image: image/png]");
+      }
     });
   }
 
