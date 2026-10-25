@@ -1426,10 +1426,14 @@ print(response.read().decode())
   RESOURCE_WHERE="org_id = '${ORG}' AND kind = 'agent' AND owner = 'echo' AND name = '${NAME}' AND source = 'resource'"
   RESOURCE_PRINCIPAL="schedule:${ORG}/agent/echo/${NAME}"
   resource_count() { [ "$(psql_q "SELECT count(*) FROM schedules WHERE ${RESOURCE_WHERE}")" = "$1" ]; }
+# BEGIN testable: standalone list pagination, with api_get supplied by the caller.
   resource_listed() {
-    local cursor='' page
+    local cursor='' page path
     for page in $(seq 1 100); do
-      api_get "/v1/orgs/${ORG}/schedules?limit=100&cursor=${cursor}" > "$WORK/standalone-list.json" || return 1
+      # An absent cursor starts the list; an empty cursor is invalid input.
+      path="/v1/orgs/${ORG}/schedules?limit=100"
+      [ -z "$cursor" ] || path="${path}&cursor=${cursor}"
+      api_get "$path" > "$WORK/standalone-list.json" || return 1
       if jq -e --arg name "$NAME" '.items[] | select(.name == $name and .source == "resource" and .project == "marrow" and .target.agent == "echo")' \
         "$WORK/standalone-list.json" > "$WORK/standalone-row.json"; then return 0; fi
       cursor=$(jq -r '.nextCursor // empty' "$WORK/standalone-list.json")
@@ -1437,6 +1441,7 @@ print(response.read().decode())
     done
     return 1
   }
+# END testable
   resource_absent() { resource_count 0 && ! resource_listed; }
   resource_condition() { # <status> [reason]
     "${KUBECTL[@]}" -n "$CFG_NS" get schedule.daimyo.shdr.ch "$NAME" -o json > "$WORK/standalone-cr.json" || return 1
