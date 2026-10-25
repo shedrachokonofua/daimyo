@@ -1277,7 +1277,6 @@ async fn a_turn_whose_tool_result_carries_content_blocks_succeeds_with_its_full_
     assert_eq!(tool_result["result"][1]["mimeType"], json!("image/png"));
 }
 
-
 /// The one rejection eviction cannot help: the org's only hot session is
 /// mid-message, so there is no idle victim and the create is rejected
 /// exactly as before. (The all-idle case evicts instead — see
