@@ -178,6 +178,42 @@ not rebuild them. Record the resolved digests alongside the exact server/CLI
 SHA and gate output. This disposable-install validation does not authorize a
 production deployment or satisfy the pending Task 9 release procedure.
 
+### Standalone pre-release validation record (2026-10-25)
+
+The isolated M1 + nested/standalone M8 lifecycle passed against server and CLI
+images published for `906867854d3f259e6e1a8d4154cd6d27ef46ed53` by branch
+pipeline `8233`. This is pre-release evidence, not a production release:
+the server digest was
+`sha256:8d71b8af175972bd69aee1b67eeedf54a4551df7332876960f78d0cae7e64b51`.
+The subsequent SDK-fixture and gate-only corrections do not change server or
+CLI sources. Full remote Rust workspace tests passed (1,730 tests, no failures
+or ignored tests), as did workspace build, Clippy with warnings denied, and
+format checking. Remote TypeScript SDK verification passed all 204 tests and
+`tsc --noEmit` after matching the already-fixed upstream sandbox fixture.
+
+Recorded deviations and reasons:
+
+- The operator approved omitting unrelated M3 sandbox regression coverage:
+  `sandbox-shell` had neither the requested SHA nor a `main` image. No sandbox
+  image publication or broader CI opt-in was introduced for unchanged code.
+- A private flattened kubeconfig snapshot isolated the gate from a transient
+  missing-context error in shared credentials; no cluster context was changed.
+- The gate omits an absent first-page cursor rather than sending an invalid
+  empty opaque cursor. Four cluster-free pagination regression cases cover it.
+- Manual-run cadence is compared immediately around admission, away from a
+  minute boundary. Paused clocks intentionally consume slots, so comparing
+  against the pre-75-second pause baseline incorrectly attributed that normal
+  clock advance to manual admission.
+- The generic opt-in branch-image pipeline allows immutable pre-merge server
+  and CLI validation without publishing mutable release tags or doing Task 9.
+
+The successful disposable install was `6bfae776` / Org `e2e6bfae`. All four
+standalone tasks completed with unique nominal/manual keys and verified ES256
+signed schedule triggers; collision, authoring denial, target recovery,
+GitOps read-only ownership, deletion and missed-delete relist checks passed.
+Its namespaces, Org, cluster role/binding and deploy token `133` were removed;
+pre-existing shared CRDs were retained. Task 9 remains explicitly pending.
+
 
 ### Deskplane terminal cleanup
 
