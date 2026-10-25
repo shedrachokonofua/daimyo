@@ -357,10 +357,11 @@ fn schedule_spec(
     mut spec: Value,
     previous: Option<&Value>,
     project: &ProjectName,
+    name: &str,
     patch: bool,
 ) -> Result<daimyo_types::crd::ScheduleResourceSpec, Problem> {
     if patch {
-        let mut live = previous.ok_or_else(|| not_found("schedule", "resource"))?["spec"].clone();
+        let mut live = previous.ok_or_else(|| not_found("schedule", name))?["spec"].clone();
         merge(&mut live, spec);
         spec = live;
     }
@@ -402,7 +403,7 @@ pub(crate) async fn write_schedule(
     {
         return Err(conflict("schedule belongs to a different project"));
     }
-    let typed = schedule_spec(spec.clone(), observed.as_ref(), &project, patch)?;
+    let typed = schedule_spec(spec.clone(), observed.as_ref(), &project, &name, patch)?;
     let action = if observed.is_some() {
         Action::ScheduleUpdate
     } else {
@@ -438,6 +439,26 @@ pub(crate) async fn write_schedule(
         )
         .await?;
     }
+    // Authorize before acquiring a pooled lock connection; the UID/version
+    // re-read below binds this decision to the exact live spec being patched.
+    let target_changed = old.as_ref().is_none_or(|old| {
+        old.target.agent != typed.target.agent
+            || old.target.operation != typed.target.operation
+            || old.target.endpoint.as_deref().unwrap_or("stable")
+                != typed.target.endpoint.as_deref().unwrap_or("stable")
+    });
+    if target_changed {
+        state
+            .admission()
+            .authorize_operation(
+                principal,
+                &org,
+                &project,
+                &typed.target.agent,
+                &typed.target.operation,
+            )
+            .await?;
+    }
     let mut lock = write_lock(state, &org, &project, None).await?;
     let previous = store.get(&namespace, "Schedule", &name).await?;
     if observed
@@ -460,7 +481,7 @@ pub(crate) async fn write_schedule(
             return Err(conflict("schedule is being deleted"));
         }
     }
-    let typed = schedule_spec(spec, previous.as_ref(), &project, patch)?;
+    let typed = schedule_spec(spec, previous.as_ref(), &project, &name, patch)?;
     let conditions = daimyo_config::validate_schedule_resource(&name, &typed);
     if !conditions.is_empty() {
         return Err(
@@ -496,7 +517,7 @@ pub(crate) async fn write_schedule(
             "name is already a nested schedule of the target agent",
         ));
     }
-    let collision: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schedules WHERE org_id = $1 AND name = $2 AND ((source = 'spec' AND kind = 'agent' AND owner = $3) OR (source = 'resource' AND (project <> $4 OR resource_uid IS DISTINCT FROM $5))))")
+    let collision: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schedules WHERE org_id = $1 AND name = $2 AND ((source = 'spec' AND kind = 'agent' AND owner = $3) OR (source = 'resource' AND $5::text IS NOT NULL AND (project <> $4 OR resource_uid IS DISTINCT FROM $5))))")
         .bind(org.as_str()).bind(&name).bind(typed.target.agent.as_str()).bind(project.as_str())
         .bind(previous.as_ref().and_then(|v| v["metadata"]["uid"].as_str()))
         .fetch_one(&mut *lock).await.map_err(|error| unavailable_store(error.into()))?;
@@ -517,7 +538,10 @@ pub(crate) async fn write_schedule(
         typed.target.endpoint.as_deref().unwrap_or("stable"),
     )
     .await
-    .map_err(|error| invalid(error.to_string()))?;
+    .map_err(|error| match error {
+        daimyo_config::ResolveError::Store(error) => unavailable_store(error),
+        error => invalid(error.to_string()),
+    })?;
     for revision in revisions.into_iter().flatten() {
         let revision = daimyo_store::revisions::get(
             &mut lock,
@@ -542,24 +566,6 @@ pub(crate) async fn write_schedule(
                 "target operation is not ready on every selectable endpoint revision",
             ));
         }
-    }
-    let target_changed = old.as_ref().is_none_or(|old| {
-        old.target.agent != typed.target.agent
-            || old.target.operation != typed.target.operation
-            || old.target.endpoint.as_deref().unwrap_or("stable")
-                != typed.target.endpoint.as_deref().unwrap_or("stable")
-    });
-    if target_changed {
-        state
-            .admission()
-            .authorize_operation(
-                principal,
-                &org,
-                &project,
-                &typed.target.agent,
-                &typed.target.operation,
-            )
-            .await?;
     }
     let mut doc = document(
         store,
