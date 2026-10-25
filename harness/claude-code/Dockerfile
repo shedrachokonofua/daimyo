@@ -23,9 +23,21 @@ FROM ${BUN_IMAGE} AS bun
 FROM ${NODE_IMAGE} AS runtime
 # Pinned: bump deliberately and rebuild; the verify stage re-checks the stream.
 ARG CLAUDE_CODE_VERSION=2.1.123
+# The `kubernetes` grant (gitlab identities and kubernetes grant spec) hands
+# the agent a kubeconfig for the sidecar's API-server proxy and expects the
+# real client: kubectl ships in the image, like git. Pinned to the cluster's
+# minor and checksum-verified; bump deliberately.
+ARG KUBECTL_VERSION=v1.36.5
+ARG TARGETARCH=amd64
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git jq procps ripgrep \
     && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl"; \
+    curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256"; \
+    echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum -c -; \
+    chmod 0755 /usr/local/bin/kubectl; \
+    kubectl version --client
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 RUN npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force \

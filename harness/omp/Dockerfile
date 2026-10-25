@@ -14,9 +14,21 @@
 FROM docker.io/oven/bun:1.3.14-slim AS runtime
 # Pinned: bump deliberately and rebuild.
 ARG OMP_VERSION=18.8.7
+# The `kubernetes` grant (§ spec: gitlab identities and kubernetes grant)
+# hands the agent a kubeconfig for the sidecar's API-server proxy and
+# expects the real client: kubectl ships in the image, like git. Pinned to
+# the cluster's minor and checksum-verified; bump deliberately.
+ARG KUBECTL_VERSION=v1.36.5
+ARG TARGETARCH=amd64
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git jq procps ripgrep \
     && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl"; \
+    curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256"; \
+    echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum -c -; \
+    chmod 0755 /usr/local/bin/kubectl; \
+    kubectl version --client
 ENV BUN_INSTALL=/opt/bun
 RUN bun add --global "@oh-my-pi/pi-coding-agent@${OMP_VERSION}" \
     && HOME=/tmp omp --version
