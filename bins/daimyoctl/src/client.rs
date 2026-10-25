@@ -432,22 +432,6 @@ pub fn credentials_path() -> Result<PathBuf> {
     Ok(config_dir(None)?.join("credentials.json"))
 }
 
-/// Reads the cached access token, when one exists.
-///
-/// The credentials file wins over the legacy bare-token file. This does not
-/// refresh; [`access_token`] does that before a request.
-pub fn cached_token() -> Result<Option<String>> {
-    cached_token_in(None)
-}
-
-/// [`cached_token`] reading `dir` instead of `~/.config/daimyoctl`.
-pub fn cached_token_in(dir: Option<&std::path::Path>) -> Result<Option<String>> {
-    if let Some(credentials) = read_credentials_in(dir)? {
-        return Ok(Some(credentials.access_token));
-    }
-    read_legacy_token(dir)
-}
-
 /// Reads the legacy bare-token file, when one exists.
 fn read_legacy_token(dir: Option<&std::path::Path>) -> Result<Option<String>> {
     let path = config_dir(dir)?.join("token");

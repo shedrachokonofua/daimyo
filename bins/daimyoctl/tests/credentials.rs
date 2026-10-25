@@ -10,11 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use daimyoctl::client::{
-    Client, ClientConfig, Credentials, cached_token_in, read_credentials_in, request_device_code,
+    Client, ClientConfig, Credentials, read_credentials_in, request_device_code,
     store_credentials_in,
 };
 use serde_json::{Value, json};
@@ -229,10 +229,6 @@ async fn no_refresh_when_the_access_token_is_fresh() {
     let base = serve(issuer.clone()).await;
     store_credentials_in(&credentials(&base, now_secs() + 600), Some(dir.path())).expect("store");
 
-    let token = cached_token_in(Some(dir.path()))
-        .expect("cache")
-        .expect("token");
-    assert_eq!(token, "access-old");
     let client = client("http://127.0.0.1:9".to_owned(), dir.path(), None);
     let _ = client.get::<Value>("/v1/unused").await;
     assert!(issuer.seen().is_empty(), "a fresh token was refreshed");
@@ -300,10 +296,6 @@ async fn legacy_token_file_is_still_read() {
     let dir = Dir::new();
     std::fs::write(dir.path().join("token"), "legacy-token\n").expect("legacy");
 
-    let token = cached_token_in(Some(dir.path()))
-        .expect("cache")
-        .expect("legacy");
-    assert_eq!(token, "legacy-token");
     let issuer = Issuer::new(Ok(json!({"access_token": "should-not-mint"})));
     let _base = serve(issuer.clone()).await;
     let client = client("http://127.0.0.1:9".to_owned(), dir.path(), None);
@@ -410,4 +402,81 @@ async fn device_flow_retries_without_offline_access_on_invalid_scope() {
             "openid profile".to_owned()
         ]
     );
+}
+
+/// The binary itself refreshes an expired cached token before calling the
+/// api: `main` must not hand the cached access token to the client as if the
+/// user had passed `--token`.
+#[tokio::test]
+async fn the_cli_refreshes_an_expired_cached_token() {
+    let home = Dir::new();
+    let config = home.path().join(".config/daimyoctl");
+    std::fs::create_dir_all(&config).expect("config dir");
+    let issuer = Issuer::new(Ok(json!({
+        "access_token": "access-new",
+        "refresh_token": "refresh-new",
+        "expires_in": 300
+    })));
+    let issuer_base = serve(issuer.clone()).await;
+    store_credentials_in(&credentials(&issuer_base, now_secs() - 3600), Some(&config))
+        .expect("store");
+
+    let bearers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = bearers.clone();
+    let api = Router::new().fallback(move |headers: HeaderMap| {
+        let seen = seen.clone();
+        async move {
+            let bearer = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            seen.lock().expect("bearers").push(bearer);
+            Json(json!({ "items": [] }))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, api).await.ok();
+    });
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_daimyoctl"))
+        .env("HOME", home.path())
+        .env_remove("DAIMYO_TOKEN")
+        .args([
+            "--server",
+            &format!("http://{address}"),
+            "--org",
+            "personal",
+            "-o",
+            "json",
+            "agents",
+            "ls",
+        ])
+        .output()
+        .await
+        .expect("daimyoctl runs");
+
+    assert_eq!(
+        issuer.seen().len(),
+        1,
+        "the expired token was not refreshed"
+    );
+    assert_eq!(
+        issuer.seen()[0].get("grant_type"),
+        Some("refresh_token"),
+        "the cli did not use the refresh grant"
+    );
+    let bearers = bearers.lock().expect("bearers").clone();
+    assert_eq!(
+        bearers,
+        vec!["Bearer access-new".to_owned()],
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stored = read_credentials_in(Some(&config))
+        .expect("read")
+        .expect("credentials");
+    assert_eq!(stored.refresh_token.as_deref(), Some("refresh-new"));
 }
