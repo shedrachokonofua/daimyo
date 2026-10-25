@@ -27,7 +27,7 @@ use crate::secrets::SecretStore;
 use daimyo_types::grants::SecretBinding;
 
 /// How long a credential outlives the task deadline (§7.2, §9.1).
-const GRACE: Duration = Duration::minutes(5);
+pub(crate) const GRANT_GRACE: Duration = Duration::minutes(5);
 
 /// Audience of the implicit Daimyo API task token (§9.1).
 const DAIMYO_AUDIENCE: &str = "daimyo";
@@ -771,7 +771,7 @@ impl Broker {
     }
 
     /// Mints a task token for the context's workload with `aud` = `audience`,
-    /// expiring at `deadline + GRACE`.
+    /// expiring at `deadline + GRANT_GRACE`.
     async fn mint_task_token(
         &self,
         context: &MintContext,
@@ -790,7 +790,7 @@ impl Broker {
                 operation: operation.clone(),
                 trigger: context.trigger.clone(),
                 aud: audience.to_owned(),
-                exp: context.deadline + GRACE,
+                exp: context.deadline + GRANT_GRACE,
                 act,
             })
             .await?;
@@ -808,7 +808,7 @@ impl Broker {
 
 /// LiteLLM `duration`: whole seconds from now until the deadline plus five minutes.
 fn duration_seconds(deadline: DateTime<Utc>) -> String {
-    let seconds = (deadline + GRACE - Utc::now()).num_seconds().max(0);
+    let seconds = (deadline + GRANT_GRACE - Utc::now()).num_seconds().max(0);
     format!("{seconds}s")
 }
 
@@ -1079,11 +1079,14 @@ fn expand_prefix(
 }
 
 /// Checks every grant before anything is minted: each sets exactly one kind,
-/// and every secret it reads lies under the org's OpenBao path (§7.5, §9.1).
+/// every secret it reads lies under the org's OpenBao path (§7.5, §9.1), and
+/// every git grant's repository pattern is inside the org's current
+/// `spec.git.allowedRepos` (an empty list permits any valid pattern).
 ///
-/// The config compile refuses the same paths (`SecretOutsideOrg`); this is
-/// the mint-time backstop, so a revision compiled before the check or under
-/// a since-changed org prefix can never read another org's secrets.
+/// The config compile refuses the same paths (`SecretOutsideOrg`,
+/// `GitGrantInvalid`); this is the mint-time backstop, so a revision compiled
+/// before the check or under a since-widened org scope can never read another
+/// org's secrets or repositories.
 async fn check_grants(conn: &mut PgConnection, org: &OrgName, grants: &[GrantSpec]) -> Result<()> {
     let prefix = daimyo_store::orgs::openbao_path(conn, org.as_str()).await?;
     for spec in grants {
@@ -1120,6 +1123,17 @@ async fn check_grants(conn: &mut PgConnection, org: &OrgName, grants: &[GrantSpe
                 )));
             }
         }
+        if spec.git.is_some() {
+            let row = daimyo_store::orgs::get(conn, org.as_str()).await?;
+            let allowed = row
+                .as_ref()
+                .and_then(|row| row.spec.pointer("/git/allowedRepos"))
+                .cloned()
+                .map(serde_json::from_value::<Vec<String>>)
+                .transpose()
+                .map_err(|error| BrokerError::Grant(format!("org git.allowedRepos: {error}")))?;
+            git_within_allowlist(spec, allowed.as_deref().unwrap_or(&[]))?;
+        }
         for secret in spec.secret_refs() {
             secret
                 .check_in_org(&prefix)
@@ -1128,6 +1142,37 @@ async fn check_grants(conn: &mut PgConnection, org: &OrgName, grants: &[GrantSpe
                     reason,
                 })?;
         }
+    }
+    Ok(())
+}
+
+/// Refuses a git grant whose pattern is not inside the org's current
+/// `allowedRepos`. An empty list permits every syntactically valid pattern,
+/// matching `daimyo_config::validate_git_grants`.
+fn git_within_allowlist(spec: &GrantSpec, allowed: &[String]) -> Result<()> {
+    use daimyo_types::git_pattern::RepoPattern;
+    let Some(git) = &spec.git else {
+        return Ok(());
+    };
+    let allowed = allowed
+        .iter()
+        .map(|pattern| {
+            RepoPattern::parse(pattern)
+                .map_err(|error| format!("org git.allowedRepos pattern {pattern:?}: {error}"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(BrokerError::Grant)?;
+    let pattern = RepoPattern::parse(&git.repo).map_err(|error| {
+        BrokerError::Grant(format!(
+            "git grant {:?} repo {:?}: {error}",
+            spec.name, git.repo
+        ))
+    })?;
+    if !allowed.is_empty() && !allowed.iter().any(|scope| pattern.within(scope)) {
+        return Err(BrokerError::Grant(format!(
+            "git grant {:?} repo {:?} is outside org git.allowedRepos",
+            spec.name, git.repo
+        )));
     }
     Ok(())
 }
@@ -1168,7 +1213,7 @@ impl Recorder {
             mint_id: ulid::Ulid::generate().to_string(),
             workload: context.workload.clone(),
             org: context.org.clone(),
-            expires_at: context.deadline + GRACE,
+            expires_at: context.deadline + GRANT_GRACE,
             minted: Vec::new(),
         }
     }

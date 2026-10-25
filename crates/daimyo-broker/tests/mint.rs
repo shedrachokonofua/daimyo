@@ -897,6 +897,44 @@ async fn kubernetes_mint_refuses_a_missing_binding_or_a_disallowed_service_accou
     assert_eq!(rows, 0, "a refused Kubernetes grant records nothing");
 }
 
+/// A revision compiled under a wide `allowedRepos` is still refused at mint
+/// once the org narrows the list: the ready revision keeps the old grant, so
+/// the broker is the backstop.
+#[tokio::test]
+async fn mint_refuses_a_git_grant_outside_a_narrowed_allowlist() {
+    let fix = fixture().await;
+    let task = context();
+    let (_db, store, mut conn) = fresh_db().await;
+    daimyo_store::orgs::upsert(
+        &mut conn,
+        "seven30",
+        &json!({"git": {"allowedRepos": ["other/*"]}, "secrets": {"openbaoPath": "orgs/seven30"}}),
+        1,
+    )
+    .await
+    .expect("org row");
+
+    let err = fix
+        .broker
+        .mint(&store, &task, None, &[git_grant()], &operation(), None)
+        .await
+        .expect_err("a git grant outside the narrowed allowlist is refused");
+    assert!(
+        err.to_string().contains("outside org git.allowedRepos"),
+        "{err}"
+    );
+    assert_eq!(
+        gateway_calls(&fix, "/key/generate").await,
+        0,
+        "nothing is minted for a refused git grant"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM grants_issued")
+        .fetch_one(&mut conn)
+        .await
+        .expect("count");
+    assert_eq!(rows, 0, "a refused git grant records nothing");
+}
+
 /// Keeps [`IssueError`] in the broker's error conversion so a signature change fails here.
 #[allow(dead_code)]
 fn _issue_error_is_the_broker_error(err: IssueError) -> daimyo_broker::BrokerError {

@@ -135,7 +135,7 @@ fn git_attribution_reaches_only_per_agent_pods() {
         for name in ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"] {
             assert_eq!(
                 vars.get(name).copied(),
-                expected_email.map(|_| "daimyo-seven30-marrow")
+                expected_email.map(|_| "daimyo_seven30_marrow")
             );
         }
         for name in ["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"] {
@@ -199,20 +199,17 @@ fn kubernetes_grant_mounts_a_credential_free_kubeconfig() {
     );
     let data = objects.config_map.data.unwrap();
     let kubeconfig: Value = serde_json::from_str(&data["kubeconfig"]).unwrap();
-    insta::assert_yaml_snapshot!(kubeconfig, @r#"
-    apiVersion: v1
-    kind: Config
-    clusters:
-      - name: daimyo
-        cluster:
-          server: "http://127.0.0.1:15009"
-    contexts:
-      - name: daimyo
-        context:
-          cluster: daimyo
-    current-context: daimyo
-    users: []
-    "#);
+    assert_eq!(
+        kubeconfig,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Config",
+            "clusters": [{"name": "daimyo", "cluster": {"server": "http://127.0.0.1:15009"}}],
+            "contexts": [{"name": "daimyo", "context": {"cluster": "daimyo"}}],
+            "current-context": "daimyo",
+            "users": []
+        })
+    );
     for secret in [
         "private-kubernetes-token",
         "private-cluster-ca",

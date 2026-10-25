@@ -537,7 +537,7 @@ The grants file names the workload it serves: `workload: {kind: "task", id: "<ta
 | `tunnel` | A task token with `aud: <audience>` (`auth: {taskToken: {audience}}`), expiring at task deadline + 5 min | Outbound WebSocket client dialing the tunnel server; no agent-facing endpoint or env var. Reserved loopback ports (15000–15009, 8080) are always refused; optional `ports` allowlist enforced. On stream open, connects `127.0.0.1:<port>` over TCP and pumps data |
 | Daimyo API (implicit) | The task token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <task token>` |
 
-`Org.spec.git.identity` defaults to `orgToken`; `perAgent` uses the GitLab user `daimyo-<org>-<agent>` and reconciles only Daimyo-managed group/project memberships from the revision's git grants (read = Reporter, write = Developer). Its per-task PAT is named `daimyo:<task>`, expires tomorrow, and is revoked at task end. Configure the server's `git.adminTokenSecret = { path, key }` with a server-scoped OpenBao admin credential; it never enters the task. The existing required `git.defaultBaseUrl` remains the default host, with an optional org `git.baseUrl` override.
+`Org.spec.git.identity` defaults to `orgToken`; `perAgent` uses the GitLab user `daimyo_<org>_<agent>` and reconciles only Daimyo-managed group/project memberships from the revision's git grants (read = Reporter, write = Developer). Its per-task PAT is named `daimyo:<task>`, expires at 00:00 UTC on the UTC date after the grant expiry (deadline + 5 min, never earlier than tomorrow), and is revoked at task end. Configure the server's `git.adminTokenSecret = { path, key }` with a server-scoped OpenBao admin credential; it never enters the task. The existing required `git.defaultBaseUrl` remains the default host, with an optional org `git.baseUrl` override.
 
 For `perAgent` only, task and session launch environments set `GIT_AUTHOR_NAME` and `GIT_COMMITTER_NAME` to that username, and `GIT_AUTHOR_EMAIL` and `GIT_COMMITTER_EMAIL` to `<agent>.<org>@daimyo.invalid`. Server `git.identityEmailDomain` optionally replaces the email domain for both provisioning and commit attribution. `orgToken` launches do not add Git attribution variables.
 
@@ -1065,6 +1065,10 @@ No variable contains a secret.
 | `DAIMYO_WORKSPACE` | `/workspace` |
 | `DAIMYO_CONFIG` | `/run/config/bundle.json` |
 | `KUBECONFIG` | `/run/daimyo/kubeconfig` only with a `kubernetes` grant; one cluster at `http://127.0.0.1:15009`, no user credentials |
+| `GIT_AUTHOR_NAME` | `daimyo_<org>_<agent>` for a `perAgent` org; absent for `orgToken` |
+| `GIT_AUTHOR_EMAIL` | `<agent>.<org>@daimyo.invalid` for a `perAgent` org, or `git.identityEmailDomain` when set; absent for `orgToken` |
+| `GIT_COMMITTER_NAME` | Same as `GIT_AUTHOR_NAME` |
+| `GIT_COMMITTER_EMAIL` | Same as `GIT_AUTHOR_EMAIL` |
 | `DAIMYO_JOURNAL` | `1` when the pod journals its progress (§8.7); absent otherwise |
 | `TRACEPARENT` | W3C trace context of the task's root span |
 

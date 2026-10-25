@@ -13,7 +13,7 @@
 - Conventional commits, scope = crate (`feat(sidecar): …`). Stage explicit paths only.
 - Defaults keep today's behaviour: an org without the new fields behaves exactly as before (`identity` defaults to `orgToken`; empty `allowedRepos` allows any; no `kubernetes` field means no kube access).
 - No secret value is ever logged, stored in `grants_issued`, or placed in the agent container; tokens live only in the broker and the sidecar.
-- Pattern syntax, allowlist semantics, role mapping (write→Developer 30, read→Reporter 20), PAT naming `daimyo:<task>`, PAT expiry = tomorrow (UTC date), user naming `daimyo-<org>-<agent>`, Kubernetes port `15009` (tool decisions retain `15008`), kubeconfig path `/run/daimyo/kubeconfig`, label `daimyo.shdr.ch/kubernetes: "true"`, upgrade refusal = 501: exactly as the spec says.
+- Pattern syntax, allowlist semantics, role mapping (write→Developer 30, read→Reporter 20), PAT naming `daimyo:<task>`, PAT expiry = the UTC date after the grant expiry (deadline + 5 min, never earlier than tomorrow), user naming `daimyo_<org>_<agent>`, Kubernetes port `15009` (tool decisions retain `15008`), kubeconfig path `/run/daimyo/kubeconfig`, label `daimyo.shdr.ch/kubernetes: "true"`, upgrade refusal = 501: exactly as the spec says.
 
 ---
 

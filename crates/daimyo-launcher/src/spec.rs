@@ -21,7 +21,7 @@ pub fn git_identity_env(
     if mode != daimyo_types::crd::GitIdentityMode::PerAgent {
         return;
     }
-    let username = format!("daimyo-{}-{}", target.org, target.agent);
+    let username = format!("daimyo_{}_{}", target.org, target.agent);
     let email = format!(
         "{}.{}@{}",
         target.agent,

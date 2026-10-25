@@ -851,7 +851,18 @@ pub fn validate_git_grants(grants: &[GrantSpec], allowed: &[String]) -> Result<(
 
 /// Checks Kubernetes ServiceAccount syntax and the org's explicit allowlist.
 /// An absent org configuration is represented by an empty allowlist and denies all grants.
+/// A revision carries at most one: the sidecar binds a single listener and keeps the last.
 pub fn validate_kubernetes_grants(grants: &[GrantSpec], allowed: &[String]) -> Result<(), String> {
+    let kubernetes: Vec<_> = grants
+        .iter()
+        .filter(|grant| grant.kubernetes.is_some())
+        .collect();
+    if kubernetes.len() > 1 {
+        return Err(format!(
+            "a revision carries at most one kubernetes grant, found {}",
+            kubernetes.len()
+        ));
+    }
     for grant in grants {
         let Some(kubernetes) = &grant.kubernetes else {
             continue;
@@ -1094,7 +1105,7 @@ mod tests {
         assert!(
             validate_kubernetes_grants(std::slice::from_ref(&grant), &["other".into()]).is_err()
         );
-        assert!(validate_kubernetes_grants(&[grant], &["dev".into()]).is_ok());
+        assert!(validate_kubernetes_grants(&[grant.clone(), grant], &["dev".into()]).is_err());
     }
 
     #[test]

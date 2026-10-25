@@ -67,7 +67,7 @@ impl Broker {
         {
             Some(identity) => to_u64(identity.gitlab_user_id)?,
             None => {
-                let username = format!("daimyo-{}-{}", context.org, context.agent);
+                let username = format!("daimyo_{}_{}", context.org, context.agent);
                 let email = format!(
                     "{}.{}@{}",
                     context.agent,
@@ -185,7 +185,7 @@ impl Broker {
                 user,
                 &format!("daimyo:{}", context.workload),
                 &scopes,
-                (Utc::now() + Duration::days(1)).date_naive(),
+                pat_expiry(context.deadline),
             )
             .await?;
         Ok((SecretString::new(token), Some(format!("gitlab-pat:{id}"))))
@@ -240,6 +240,19 @@ impl Broker {
     }
 }
 
+/// GitLab expires a PAT at 00:00 UTC on `expires_at`. The date is the UTC day
+/// after the mint's stored expiry (`deadline + GRACE`), and never earlier than
+/// tomorrow, so the token is still valid at that expiry. Revocation, not this
+/// date, is the real bound.
+fn pat_expiry(deadline: chrono::DateTime<Utc>) -> chrono::NaiveDate {
+    let grant_day = (deadline + crate::broker::GRANT_GRACE)
+        .date_naive()
+        .succ_opt()
+        .expect("grant expiry date has a successor");
+    let tomorrow = (Utc::now() + Duration::days(1)).date_naive();
+    grant_day.max(tomorrow)
+}
+
 fn desired_memberships(grants: &[GrantSpec]) -> Result<BTreeMap<(String, String), u8>> {
     let mut desired = BTreeMap::new();
     for git in grants.iter().filter_map(|grant| grant.git.as_ref()) {
@@ -256,6 +269,25 @@ fn desired_memberships(grants: &[GrantSpec]) -> Result<BTreeMap<(String, String)
             .entry((kind.to_owned(), path))
             .and_modify(|old: &mut u8| *old = (*old).max(level))
             .or_insert(level);
+    }
+    let covered: Vec<_> = desired
+        .iter()
+        .filter(|((kind, path), level)| {
+            desired
+                .iter()
+                .any(|((other_kind, other_path), other_level)| {
+                    other_kind == "group"
+                        && (kind, path) != (other_kind, other_path)
+                        && other_level >= level
+                        && path
+                            .strip_prefix(other_path.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in covered {
+        desired.remove(&key);
     }
     Ok(desired)
 }

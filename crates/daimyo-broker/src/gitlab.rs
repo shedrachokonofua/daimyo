@@ -78,6 +78,8 @@ struct Id {
 struct User {
     id: u64,
     username: String,
+    #[serde(default)]
+    email: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -167,22 +169,49 @@ impl GitlabAdmin {
             .map_err(|_| Self::error(call, "invalid response JSON"))
     }
 
-    async fn find_user(&self, username: &str) -> Result<Option<u64>> {
+    async fn find_user(&self, username: &str) -> Result<Option<User>> {
         let mut url = self.endpoint(&["users"])?;
         url.query_pairs_mut().append_pair("username", username);
         let call = "GET users?username";
         let users: Vec<User> =
             Self::decode(self.send(Method::GET, url, None, call).await?, call).await?;
-        Ok(users
-            .into_iter()
-            .find(|user| user.username == username)
-            .map(|user| user.id))
+        Ok(users.into_iter().find(|user| user.username == username))
+    }
+
+    /// The account an administrator sees, including its private email.
+    async fn user(&self, id: u64) -> Result<User> {
+        let call = format!("GET users/{id}");
+        let response = self
+            .send(
+                Method::GET,
+                self.endpoint(&["users", &id.to_string()])?,
+                None,
+                &call,
+            )
+            .await?;
+        Self::decode(response, &call).await
+    }
+
+    /// Adopts an existing username only when its admin-visible email is the
+    /// derived address; any other account is refused by name.
+    async fn adopt_user(&self, username: &str, email: &str, id: u64) -> Result<u64> {
+        let account = self.user(id).await?;
+        if account.username == username && account.email.as_deref() == Some(email) {
+            return Ok(id);
+        }
+        Err(Self::error(
+            "GET users/:id",
+            format!(
+                "GitLab user {username:?} already exists but its email is not the derived agent address; refusing to adopt it"
+            ),
+        ))
     }
 
     /// Finds an exact username or creates a confirmed user with a random password.
+    /// An existing account is adopted only when `GET /users/:id` reports `email`.
     pub async fn ensure_user(&self, username: &str, name: &str, email: &str) -> Result<u64> {
-        if let Some(id) = self.find_user(username).await? {
-            return Ok(id);
+        if let Some(user) = self.find_user(username).await? {
+            return self.adopt_user(username, email, user.id).await;
         }
         let call = "POST users";
         let response = self
@@ -197,9 +226,9 @@ impl GitlabAdmin {
             )
             .await?;
         if response.status() == StatusCode::CONFLICT
-            && let Some(id) = self.find_user(username).await?
+            && let Some(user) = self.find_user(username).await?
         {
-            return Ok(id);
+            return self.adopt_user(username, email, user.id).await;
         }
         Ok(Self::decode::<Id>(response, call).await?.id)
     }
@@ -458,7 +487,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v4/users"))
-            .and(query_param("username", "daimyo-o-a"))
+            .and(query_param("username", "daimyo_o_a"))
             .and(header("PRIVATE-TOKEN", "admin-secret"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
             .expect(1)
@@ -466,14 +495,14 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/api/v4/users"))
-            .and(body_json(json!({"username":"daimyo-o-a", "name":"Agent", "email":"a.o@daimyo.invalid", "skip_confirmation":true, "force_random_password":true})))
+            .and(body_json(json!({"username":"daimyo_o_a", "name":"Agent", "email":"a.o@daimyo.invalid", "skip_confirmation":true, "force_random_password":true})))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":7})))
             .expect(1)
             .mount(&server).await;
         let client = admin(&server);
         assert_eq!(
             client
-                .ensure_user("daimyo-o-a", "Agent", "a.o@daimyo.invalid")
+                .ensure_user("daimyo_o_a", "Agent", "a.o@daimyo.invalid")
                 .await
                 .unwrap(),
             7
@@ -482,18 +511,56 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/api/v4/users"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!([{"id":7,"username":"daimyo-o-a"}])),
+                ResponseTemplate::new(200).set_body_json(json!([{"id":7,"username":"daimyo_o_a"}])),
             )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/users/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"id":7,"username":"daimyo_o_a","email":"a.o@daimyo.invalid"}),
+            ))
             .expect(1)
             .mount(&server)
             .await;
         assert_eq!(
             client
-                .ensure_user("daimyo-o-a", "Agent", "a.o@daimyo.invalid")
+                .ensure_user("daimyo_o_a", "Agent", "a.o@daimyo.invalid")
                 .await
                 .unwrap(),
             7
         );
+    }
+
+    #[tokio::test]
+    async fn refuses_to_adopt_an_existing_user_whose_email_differs() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/users"))
+            .and(query_param("username", "daimyo_o_a"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!([{"id":7,"username":"daimyo_o_a"}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/users/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"id":7,"username":"daimyo_o_a","email":"someone-else@example.test"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = admin(&server)
+            .ensure_user("daimyo_o_a", "Agent", "a.o@daimyo.invalid")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("daimyo_o_a"), "{err}");
+        assert!(err.contains("email"), "{err}");
+        assert!(!err.contains("someone-else"), "{err}");
     }
 
     async fn resolve(server: &MockServer, kind: MemberOf) {
@@ -667,7 +734,7 @@ mod tests {
                 let body = if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     json!([])
                 } else {
-                    json!([{"id":7,"username":"daimyo-o-a"}])
+                    json!([{"id":7,"username":"daimyo_o_a"}])
                 };
                 ResponseTemplate::new(200).set_body_json(body)
             })
@@ -680,9 +747,17 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/users/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"id":7,"username":"daimyo_o_a","email":"a.o@daimyo.invalid"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
         assert_eq!(
             admin(&server)
-                .ensure_user("daimyo-o-a", "Agent", "a.o@daimyo.invalid")
+                .ensure_user("daimyo_o_a", "Agent", "a.o@daimyo.invalid")
                 .await
                 .unwrap(),
             7

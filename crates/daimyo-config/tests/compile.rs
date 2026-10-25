@@ -256,6 +256,56 @@ async fn kubernetes_grants_require_org_service_account_allowlist() {
 }
 
 #[tokio::test]
+async fn two_kubernetes_grants_are_kubernetes_grant_invalid() {
+    let store = fresh_store().await;
+    let mut conn = store.engine_conn().await.unwrap();
+    daimyo_store::orgs::upsert(
+        &mut conn,
+        org().as_str(),
+        &json!({
+            "kubernetes": {"serviceAccounts": ["dev", "reader"]},
+            "secrets": {"openbaoPath": "orgs/seven30"}
+        }),
+        1,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    spec.grants = ["dev", "reader"]
+        .into_iter()
+        .map(|name| {
+            serde_json::from_value(json!({
+                "name": name, "kubernetes": {"serviceAccount": name}
+            }))
+            .unwrap()
+        })
+        .collect();
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        1,
+        &spec,
+        Some(&bundle(&[(1, json!({}))])),
+        &open_config(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !matches!(outcome, ReconcileOutcome::Compiled { ready: true, .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        conditions
+            .iter()
+            .any(|condition| condition.reason == reason::KUBERNETES_GRANT_INVALID),
+        "{conditions:?}"
+    );
+}
+
+#[tokio::test]
 async fn tag_only_image_is_not_ready_with_image_not_digest() {
     let failure = compile_revision(
         &agent("registry.example/echo:latest", 1),

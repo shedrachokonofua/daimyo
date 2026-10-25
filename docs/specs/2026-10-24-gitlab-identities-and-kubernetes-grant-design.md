@@ -24,13 +24,13 @@ Today every git grant carries the org's single token from OpenBao `orgs/<org>/gi
 GitLab cannot verify an external OIDC token for git or API auth, but an instance administrator can mint a personal access token for any user (`POST /users/:user_id/personal_access_tokens`, admin only; [docs](https://docs.gitlab.com/api/user_tokens/)). Model grants already show the pattern: a per-task LiteLLM key, recorded in `grants_issued.external_ref`, revoked at task end, with a sweeper for leftovers (`broker.rs:338, 485-534`, `crates/daimyo-broker/src/cleanup.rs:159-198`).
 
 - **Mode.** `Org.spec.git.identity: orgToken | perAgent`. The default `orgToken` keeps today's behaviour; `personal` switches to `perAgent`. The admin credential is server configuration (`git.adminTokenSecret`, an OpenBao reference). It never reaches a task, like the LiteLLM master key.
-- **Identity.** Each agent gets a GitLab user `daimyo-<org>-<agent>` (bot-like: no password sign-in, `skip_confirmation`, email `<agent>.<org>@daimyo.invalid` unless configured). The broker creates it on the first mint and records it in a new `git_identities` table (org, agent, gitlab user id).
+- **Identity.** Each agent gets a GitLab user `daimyo_<org>_<agent>` (bot-like: no password sign-in, `skip_confirmation`, email `<agent>.<org>@daimyo.invalid` unless configured). Org and agent names may contain `-`, so the underscore keeps `ab-cd`/`ef` distinct from `ab`/`cd-ef`. The broker creates the user on the first mint and records it in `git_identities` (org, agent, gitlab user id). An existing GitLab user of that username is adopted only when admin `GET /users/:id` reports the derived email; any other account fails the mint, naming the username.
 - **Membership comes from grants.** On mint, the broker reconciles the user's GitLab memberships against the revision's git grants:
   - `<group>/*` gives membership in that group; a single repo gives membership in that project.
   - `write` maps to Developer and `read` to Reporter.
-  - Memberships Daimyo added that the current revision no longer grants are removed. Memberships Daimyo did not add are left alone (tracked in `git_memberships`).
+  - Memberships Daimyo added that the current revision no longer grants are removed. Memberships Daimyo did not add are left alone (tracked in `git_memberships`). A project or subgroup whose access is equal to or lower than an enclosing group's is not added: the group membership already covers it, and GitLab refuses a direct membership below the inherited level.
   - Protected branches stay GitLab's job: Developer cannot push to protected `main`, so an agent pushes branches and opens MRs (`git push -o merge_request.create`) but cannot merge.
-- **Token per task.** The broker mints a PAT named `daimyo:<task>` with scope `write_repository` if any git grant writes, else `read_repository`. GitLab expiry is a date, so it is set to tomorrow, and the real bound is revocation. The token id goes into `external_ref`, and the token is revoked with the rest of the set (`revoke`, `revoke_set`, `revoke_superseded`). The sweeper revokes any `daimyo:` PAT whose task is terminal. Session pods renew through the existing superseding mint (`crates/daimyo-engine/src/supervisor.rs:1883`).
+- **Token per task.** The broker mints a PAT named `daimyo:<task>` with scope `write_repository` if any git grant writes, else `read_repository`. GitLab expires a token at 00:00 UTC on `expires_at`, so the date is the UTC day after the grant expiry (deadline + 5 min) and never earlier than tomorrow; revocation is the real bound. The token id goes into `external_ref`, and the token is revoked with the rest of the set (`revoke`, `revoke_set`, `revoke_superseded`). The sweeper revokes any `daimyo:` PAT whose task is terminal. Session pods renew through the existing superseding mint (`crates/daimyo-engine/src/supervisor.rs:1883`).
 - **Attribution.** The launcher sets `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` to the agent's identity, so commits and pushes name the agent. GitLab's audit log names the token `daimyo:<task>`.
 - **Defence in depth.** The sidecar still forwards only granted repository paths. GitLab membership is the second fence if a sidecar rule is ever wrong.
 
@@ -50,7 +50,7 @@ Task pods are cut off from the API server on purpose. aether's `daimyo_tasks_egr
 - **Bad repo pattern, or a pattern outside `allowedRepos`.** The revision fails compile with `GitGrantInvalid`.
 - **ServiceAccount not on the org allowlist.** The revision fails compile with `KubernetesGrantInvalid`.
 - **Admin token missing, GitLab unreachable, or user/membership/PAT creation failing.** The mint fails and the task fails as for any grant mint error, naming the GitLab call; no partial token is left behind.
-- **PAT revocation failure.** Logged, and retried by the sweeper. The PAT expires the next day at the latest.
+- **PAT revocation failure.** Logged, and retried by the sweeper. The PAT expires at 00:00 UTC on the date after its grant expiry.
 - **TokenRequest failure.** The mint fails. The ServiceAccount missing from `<org>-tasks` is reported as such.
 
 ## Tests
