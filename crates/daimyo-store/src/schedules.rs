@@ -219,7 +219,7 @@ pub struct ResourceSchedule {
 }
 
 /// Serializes definition changes of one org's schedules.
-async fn lock_config(conn: &mut PgConnection, org_id: &str) -> Result<()> {
+pub async fn lock_config(conn: &mut PgConnection, org_id: &str) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('schedule-config'))")
         .bind(org_id)
         .execute(&mut *conn)
@@ -233,8 +233,8 @@ async fn lock_config(conn: &mut PgConnection, org_id: &str) -> Result<()> {
 /// destination is [`StoreError::ScheduleConflict`]. Pause, history and
 /// `next_fire_at` survive an unchanged cadence. A primary-key update moves
 /// the row to a new owner without a window that holds both definitions.
-/// `allow_uid_change` is for a caller that has already seen the previous CR
-/// gone; ordinary applies pass `false`.
+/// Recreated resources must use [`upsert_resource_replacing_uid`] after a
+/// live CR read establishes that the previous identity is gone.
 pub async fn upsert_resource(
     conn: &mut PgConnection,
     org_id: &str,
@@ -245,6 +245,9 @@ pub async fn upsert_resource(
 
 /// Like [`upsert_resource`], but replaces a resource row whose UID differs
 /// because the caller established that the previous CR is gone.
+/// A new UID starts a new runtime identity: project, pause, history and cadence
+/// are not inherited from the deleted CR. The same UID retains normal update
+/// semantics, including rejecting a project change.
 pub async fn upsert_resource_replacing_uid(
     conn: &mut PgConnection,
     org_id: &str,
@@ -274,9 +277,13 @@ async fn upsert_resource_inner(
     )
     .fetch_optional(&mut *conn)
     .await?;
+    let same_identity = existing.as_ref().is_some_and(|row| {
+        row.resource_uid.as_deref() == Some(resource.uid.as_str())
+    });
     if let Some(existing) = &existing {
-        let uid_moved = existing.resource_uid.as_deref() != Some(resource.uid.as_str());
-        if existing.project != resource.project || (uid_moved && !allow_uid_change) {
+        if (same_identity && existing.project != resource.project)
+            || (!same_identity && !allow_uid_change)
+        {
             return Err(StoreError::ScheduleConflict { name: name.clone() });
         }
     }
@@ -294,14 +301,13 @@ async fn upsert_resource_inner(
     if destination.as_deref() == Some("spec") {
         return Err(StoreError::ScheduleConflict { name: name.clone() });
     }
-    let cadence_same = existing.as_ref().is_some_and(|row| {
+    let previous = existing.as_ref().filter(|_| same_identity);
+    let cadence_same = previous.is_some_and(|row| {
         row.cron == resource.entry.cron
             && row.timezone == resource.entry.timezone
             && row.jitter_secs == resource.entry.jitter_secs
     });
-    let recovering = existing
-        .as_ref()
-        .is_some_and(|row| !row.target_ready && resource.target_ready);
+    let recovering = previous.is_some_and(|row| !row.target_ready && resource.target_ready);
     let next_fire_at = if cadence_same && !recovering {
         existing
             .as_ref()
@@ -310,9 +316,9 @@ async fn upsert_resource_inner(
     } else {
         resource.entry.next_fire_at
     };
-    let paused = existing.as_ref().is_some_and(|row| row.paused);
-    let last_slot = existing.as_ref().and_then(|row| row.last_slot.clone());
-    let last_run_id = existing.as_ref().and_then(|row| row.last_run_id.clone());
+    let paused = previous.is_some_and(|row| row.paused);
+    let last_slot = previous.and_then(|row| row.last_slot.clone());
+    let last_run_id = previous.and_then(|row| row.last_run_id.clone());
     if existing.is_some() {
         sqlx::query!(
             "DELETE FROM schedules WHERE org_id = $1 AND name = $2 AND source = 'resource'",

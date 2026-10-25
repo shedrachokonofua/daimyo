@@ -100,6 +100,7 @@ pub async fn delete(
             .await?;
         }
         MirroredKind::Agent => {
+            crate::schedules::lock_config(&mut *conn, org_id).await?;
             if is_platform_row(&mut *conn, org_id, name).await? {
                 // The built-in runner is no CR's, so no CR deletion removes it.
                 return Ok(());
