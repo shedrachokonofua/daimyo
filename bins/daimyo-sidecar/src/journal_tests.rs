@@ -121,6 +121,8 @@ fn tool_result(id: &str) -> AgentEvent {
         id: id.to_owned(),
         ok: true,
         summary: "hi".to_owned(),
+        result: None,
+        result_truncated: false,
     }
 }
 

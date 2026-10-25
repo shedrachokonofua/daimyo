@@ -260,6 +260,16 @@ pub enum AgentEvent {
         ok: bool,
         /// Short human-readable summary.
         summary: String,
+        /// Full MCP text/image content blocks, bounded by the harness.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        /// Whether content was dropped or cut to fit the result limit.
+        #[serde(
+            default,
+            rename = "resultTruncated",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        result_truncated: bool,
     },
     /// A file in the workspace changed.
     FileChange {
@@ -546,6 +556,16 @@ mod tests {
 
     #[test]
     fn agent_events_use_the_spec_tag_and_fields() {
+        let old = json!({"type": "tool_result", "id": "t1", "ok": true, "summary": "ok"});
+        let old_event: AgentEvent = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(old_event).unwrap(), old);
+        let full = json!({
+            "type": "tool_result", "id": "t1", "ok": true, "summary": "ok",
+            "result": [{"type": "text", "text": "complete"}, {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}],
+            "resultTruncated": true
+        });
+        let full_event: AgentEvent = serde_json::from_value(full.clone()).unwrap();
+        assert_eq!(serde_json::to_value(full_event).unwrap(), full);
         let cases: Vec<(AgentEvent, &str)> = vec![
             (
                 AgentEvent::Text {
@@ -577,6 +597,8 @@ mod tests {
                     id: "t1".into(),
                     ok: true,
                     summary: "ok".into(),
+                    result: None,
+                    result_truncated: false,
                 },
                 "tool_result",
             ),

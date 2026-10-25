@@ -76,5 +76,6 @@ export type {
   TextDeltaEvent,
   ToolCallEvent,
   ToolResultEvent,
+  ToolResultContentBlock,
   Trigger,
 } from "./events.ts";

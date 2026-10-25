@@ -147,3 +147,88 @@ describe("live adapter deltas", () => {
     expect(result).toBe("Next 😀!");
   });
 });
+
+describe("full MCP tool results", () => {
+  const cap = 256 * 1024;
+  const image = { type: "image", data: "aGVsbG8=", mimeType: "image/png" };
+  async function eventsFor(adapter: "omp-end" | "omp-message" | "claude", name: string, args: unknown, content: unknown, details?: unknown) {
+    async function* lines() {
+      if (adapter === "claude") {
+        yield { type: "assistant", message: { content: [{ type: "tool_use", id: "call", name, input: args }] } };
+        yield { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "call", content }] } };
+      } else if (adapter === "omp-end") {
+        yield { type: "tool_execution_start", toolCallId: "call", toolName: name, args };
+        yield { type: "tool_execution_end", toolCallId: "call", result: { content, details } };
+      } else {
+        yield { type: "message_end", message: { role: "assistant", content: [{ type: "toolCall", id: "call", name, arguments: args }] } };
+        yield { type: "message_end", message: { role: "toolResult", toolCallId: "call", content, details } };
+      }
+    }
+    const { events } = await drain(adapter === "claude" ? fromClaudeStreamJson(lines()) : fromPiOmp(lines()));
+    return events.find((event) => event["type"] === "tool_result")!;
+  }
+
+  for (const adapter of ["omp-end", "omp-message", "claude"] as const) {
+    test(`${adapter} retains full text and image content without changing summary`, async () => {
+      const text = "browser snapshot ".repeat(100);
+      const content = [{ type: "text", text }, image];
+      const event = await eventsFor(adapter, "read", { path: "xd://mcp__browser_snapshot" }, content);
+      expect(event["result"]).toEqual(content);
+      expect(event["summary"]).toBe((text + " ").slice(0, 200));
+      expect(event).not.toHaveProperty("resultTruncated");
+    });
+
+    test(`${adapter} wraps string results and recognizes direct MCP names`, async () => {
+      const text = "complete result".repeat(100);
+      const event = await eventsFor(adapter, "mcp__browser_snapshot", {}, text);
+      expect(event["result"]).toEqual([{ type: "text", text }]);
+      expect(event["summary"]).toBe(text.slice(0, 200));
+    });
+
+    test(`${adapter} does not expose ordinary tools`, async () => {
+      for (const [name, args] of [["bash", {}], ["read", { path: "notes.txt" }], ["other", { path: "xd://mcp__browser_snapshot" }]] as const) {
+        const event = await eventsFor(adapter, name, args, "ordinary output");
+        expect(event).not.toHaveProperty("result");
+        expect(event).not.toHaveProperty("resultTruncated");
+      }
+    });
+
+    test(`${adapter} drops images before truncating JSON-byte-bounded text`, async () => {
+      const text = "snapshot";
+      const largeImage = { ...image, data: "a".repeat(cap) };
+      const event = await eventsFor(adapter, "write", { path: "xd://mcp__browser_snapshot" }, [{ type: "text", text }, largeImage]);
+      expect(event["result"]).toEqual([{ type: "text", text }]);
+      expect(event["resultTruncated"]).toBe(true);
+      const oversized = await eventsFor(adapter, "write", { path: "xd://mcp__browser_snapshot" }, [
+        { type: "text", text: "prefix" },
+        { type: "text", text: '\"\\\n😀'.repeat(cap) },
+        largeImage,
+      ]);
+      const result = oversized["result"] as Array<{ type: string; text: string }>;
+      expect(result.map((block) => block.type)).toEqual(["text", "text"]);
+      expect(result[0]!.text).toBe("prefix");
+      expect(result[1]!.text.length).toBeGreaterThan(0);
+      expect(new TextEncoder().encode(JSON.stringify(result)).byteLength).toBeLessThanOrEqual(cap);
+      expect(oversized["resultTruncated"]).toBe(true);
+    });
+  }
+
+  for (const adapter of ["omp-end", "omp-message"] as const) {
+    test(`${adapter} preserves MCP bridge raw content instead of rendered placeholders`, async () => {
+      const rawContent = [{ type: "text", text: "snapshot" }, image];
+      for (const details of [{ rawContent }, { xdev: { inner: { rawContent } } }]) {
+        const event = await eventsFor(adapter, "write", { path: "xd://mcp__browser_snapshot" },
+          [{ type: "text", text: "snapshot [Image: image/png]" }], details);
+        expect(event["result"]).toEqual(rawContent);
+        expect(event["summary"]).toBe("snapshot [Image: image/png]");
+      }
+    });
+  }
+
+  test("Claude base64 image sources normalize to MCP image blocks", async () => {
+    const event = await eventsFor("claude", "mcp__browser_snapshot", {}, [
+      { type: "image", source: { type: "base64", data: image.data, media_type: image.mimeType } },
+    ]);
+    expect(event["result"]).toEqual([image]);
+  });
+});

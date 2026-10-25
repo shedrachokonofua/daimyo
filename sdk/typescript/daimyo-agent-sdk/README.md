@@ -46,6 +46,17 @@ Daimyo API (`DAIMYO_API_URL`): sandboxes (spec §10.1), artifacts
 from those CLIs (`pi --mode json` / omp RPC session events, Claude Code
 `--output-format stream-json`) and yield §13.4 events plus a final result.
 
+Tool results keep their existing short `summary`. For MCP calls, adapters also
+emit optional `result` text/image content blocks (`{type: "text", text}` or
+`{type: "image", data, mimeType}`). MCP calls are direct `mcp__*` tools or
+omp `read`/`write` calls targeting `xd://mcp__*`. The serialized `result` is
+limited to 256 KiB of UTF-8 JSON: images are removed first, then trailing text
+is shortened as needed. `resultTruncated: true` marks any removed or cut content.
+Non-MCP calls and old events omit both fields.
+When omp's MCP bridge supplies `details.rawContent` (or the `xdev.inner`
+equivalent), adapters preserve those original blocks rather than the rendered
+text placeholders, so screenshots retain their base64 image content.
+
 OMP and Claude Code adapters yield ephemeral `text_delta` events:
 `{type: "text_delta", msg, block, kind, offset, text}`. `kind` is `text`,
 `reasoning`, `tool_args`, or `tool_output`; `offset` counts Unicode scalar

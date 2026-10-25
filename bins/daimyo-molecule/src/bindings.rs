@@ -566,6 +566,8 @@ pub fn map_event(event: Event) -> Option<AgentEvent> {
             id: result.id,
             ok: !result.is_error,
             summary: truncate(&result.output, SUMMARY_MAX_BYTES),
+            result: None,
+            result_truncated: false,
         },
         Event::Plan(plan) => AgentEvent::Checkpoint {
             label: "plan".to_owned(),

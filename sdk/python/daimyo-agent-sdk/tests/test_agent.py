@@ -398,6 +398,20 @@ def test_event_vocabulary_shapes() -> None:
     ]
 
 
+def test_tool_result_content_round_trips_without_changing_old_events() -> None:
+    old = {"type": "tool_result", "id": "1", "ok": True, "summary": "done"}
+    assert ToolResult.model_validate(old).model_dump() == old
+    full = {
+        **old,
+        "result": [
+            {"type": "text", "text": "full result"},
+            {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+        ],
+        "resultTruncated": True,
+    }
+    assert ToolResult.model_validate(full).model_dump() == full
+
+
 def test_environment_accessors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAIMYO_TASK_ID", "01J")
     monkeypatch.setenv("DAIMYO_MODEL_BASE_URL", "http://127.0.0.1:15001/v1")
