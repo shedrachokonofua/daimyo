@@ -42,10 +42,14 @@ class ToolCall(_Event):
 class ToolResult(_Event):
     """A tool call finished."""
 
+    model_config = ConfigDict(extra="forbid", serialize_by_alias=True, validate_by_name=True)
+
     type: Literal["tool_result"] = "tool_result"
     id: str
     ok: bool
     summary: str
+    result: list[dict[str, Any]] | None = Field(default=None, exclude_if=lambda value: value is None)
+    result_truncated: bool = Field(default=False, alias="resultTruncated", exclude_if=lambda value: not value)
 
 
 class FileChangeKind:

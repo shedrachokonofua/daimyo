@@ -6,6 +6,8 @@
  * - `fromClaudeStreamJson`: Claude Code `--output-format stream-json`.
  */
 
+import type { ToolResultContentBlock } from "./events.ts";
+
 /** What one adapter yields: vocabulary events, then exactly one result. */
 export type AdapterOutput =
   | { frame: "event"; event: Record<string, unknown> }
@@ -82,6 +84,66 @@ function summarizeToolResult(content: unknown, isError: boolean): string {
   return isError ? "error" : "ok";
 }
 
+type ToolCall = { name: string; args: unknown };
+const RESULT_LIMIT = 256 * 1024;
+
+/** Preserve MCP content only; ordinary tool output keeps the existing summary. */
+function fullToolResult(call: ToolCall | undefined, content: unknown): JsonRecord {
+  const path = call ? record(call.args)?.["path"] : undefined;
+  if (!call || !(call.name.startsWith("mcp__") ||
+    ((call.name === "read" || call.name === "write") && typeof path === "string" && path.startsWith("xd://mcp__")))) return {};
+  const result: ToolResultContentBlock[] = [];
+  const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
+  if (Array.isArray(blocks)) {
+    for (const value of blocks) {
+      const block = record(value);
+      if (block?.["type"] === "text" && typeof block["text"] === "string") {
+        result.push({ type: "text", text: block["text"] });
+      } else if (block?.["type"] === "image") {
+        // Claude uses a base64 source; omp/MCP use data and mimeType directly.
+        const source = record(block["source"]);
+        const data = block["data"] ?? (source?.["type"] === "base64" ? source["data"] : undefined);
+        const mimeType = block["mimeType"] ?? source?.["media_type"];
+        if (typeof data === "string" && typeof mimeType === "string") result.push({ type: "image", data, mimeType });
+      }
+    }
+  }
+  const size = () => new TextEncoder().encode(JSON.stringify(result)).byteLength;
+  let truncated = false;
+  if (size() > RESULT_LIMIT) {
+    for (let index = result.length - 1; index >= 0 && size() > RESULT_LIMIT; index--) {
+      if (result[index]!.type === "image") {
+        result.splice(index, 1);
+        truncated = true;
+      }
+    }
+    // Remove trailing text blocks only when even their empty envelope cannot fit.
+    while (size() > RESULT_LIMIT) {
+      const last = result[result.length - 1];
+      if (!last || last.type !== "text") break;
+      const original = last.text;
+      last.text = "";
+      if (size() > RESULT_LIMIT) {
+        result.pop();
+      } else {
+        let low = 0;
+        let high = original.length;
+        while (low < high) {
+          const mid = Math.ceil((low + high) / 2);
+          last.text = original.slice(0, mid);
+          if (size() <= RESULT_LIMIT) low = mid;
+          else high = mid - 1;
+        }
+        // Do not leave half of a Unicode surrogate pair at the truncation boundary.
+        if (low > 0 && /[\uD800-\uDBFF]/.test(original[low - 1]!)) low--;
+        last.text = original.slice(0, low);
+      }
+      truncated = true;
+    }
+  }
+  return { result, ...(truncated ? { resultTruncated: true } : {}) };
+}
+
 /** Accepts each distinct model-error text once: a retrying CLI repeats the same upstream failure. */
 function distinctErrors(): (text: string) => boolean {
   const seen = new Set<string>();
@@ -127,6 +189,7 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
   let lastAssistantText: string | null = null;
   const calls = new Set<string>();
   const results = new Set<string>();
+  const toolCalls = new Map<string, ToolCall>();
   const fresh = distinctErrors();
   const delta = deltaEmitter();
   let assistantId: string | undefined;
@@ -186,6 +249,7 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
             lastAssistantText = emitted["text"] as string;
           }
           if (emitted["type"] === "tool_call") {
+            toolCalls.set(emitted["id"] as string, { name: emitted["name"] as string, args: emitted["args"] });
             if (calls.has(emitted["id"] as string)) continue;
             calls.add(emitted["id"] as string);
           }
@@ -199,14 +263,15 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
         const isError = message["isError"] === true;
         yield {
           frame: "event",
-          event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(message["content"], isError) },
+          event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(message["content"], isError), ...fullToolResult(toolCalls.get(callId), message["content"]) },
         };
       }
     } else if (type === "tool_execution_start") {
       const callId = stringField(event, "toolCallId") ?? crypto.randomUUID();
+      const toolName = stringField(event, "toolName") ?? "tool";
+      toolCalls.set(callId, { name: toolName, args: event["args"] ?? {} });
       if (calls.has(callId)) continue;
       calls.add(callId);
-      const toolName = stringField(event, "toolName") ?? "tool";
       yield {
         frame: "event",
         event: { type: "tool_call", id: callId, name: toolName, args: event["args"] ?? {} },
@@ -218,7 +283,7 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
       const isError = event["isError"] === true;
       yield {
         frame: "event",
-        event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(resultContent(event["result"]), isError) },
+        event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(resultContent(event["result"]), isError), ...fullToolResult(toolCalls.get(callId), resultContent(event["result"])) },
       };
     } else if (type === "agent_settled") {
       break;
@@ -280,6 +345,7 @@ function resultContent(result: unknown): unknown {
 export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput> {
   let finalResult: unknown = "";
   const fresh = distinctErrors();
+  const toolCalls = new Map<string, ToolCall>();
   const delta = deltaEmitter();
   let assistantId: string | undefined;
   const streamedBlocks = new Map<string, Map<number, { kind: string; finalized: boolean }>>();
@@ -355,6 +421,7 @@ export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): Asyn
         } else if (kind === "tool_use") {
           const id = stringField(b, "id") ?? crypto.randomUUID();
           const name = stringField(b, "name") ?? "tool";
+          toolCalls.set(id, { name, args: b["input"] ?? {} });
           yield { frame: "event", event: { type: "tool_call", id, name, args: b["input"] ?? {} } };
         }
       }
@@ -370,7 +437,7 @@ export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): Asyn
         const isError = b["is_error"] === true;
         yield {
           frame: "event",
-          event: { type: "tool_result", id, ok: !isError, summary: summarizeToolResult(b["content"], isError) },
+          event: { type: "tool_result", id, ok: !isError, summary: summarizeToolResult(b["content"], isError), ...fullToolResult(toolCalls.get(id), b["content"]) },
         };
       }
     } else if (type === "result") {

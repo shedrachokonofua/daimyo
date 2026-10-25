@@ -11,7 +11,12 @@ export type TextDeltaEvent = {
   text: string;
 };
 export type ToolCallEvent = { type: "tool_call"; id: string; name: string; args?: unknown };
-export type ToolResultEvent = { type: "tool_result"; id: string; ok: boolean; summary: string };
+export type ToolResultContentBlock = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+export type ToolResultEvent = {
+  type: "tool_result"; id: string; ok: boolean; summary: string;
+  result?: ToolResultContentBlock[];
+  resultTruncated?: boolean;
+};
 export type FileChangeKind = "create" | "modify" | "delete";
 export type FileChangeEvent = { type: "file_change"; path: string; kind: FileChangeKind };
 export type ArtifactEvent = { type: "artifact"; name: string; uri: string };
@@ -51,8 +56,8 @@ export function ToolCall(init: { id: string; name: string; args?: unknown }): To
 }
 
 /** A tool call finished. */
-export function ToolResult(init: { id: string; ok: boolean; summary: string }): ToolResultEvent {
-  return { type: "tool_result", id: init.id, ok: init.ok, summary: init.summary };
+export function ToolResult(init: Omit<ToolResultEvent, "type">): ToolResultEvent {
+  return { type: "tool_result", ...init };
 }
 
 /** A file in the workspace changed. */

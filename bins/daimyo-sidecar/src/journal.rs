@@ -556,6 +556,8 @@ impl Journal {
                 "tool_interrupted: the {} call was not repeated after its instance was lost",
                 call.name
             ),
+            result: None,
+            result_truncated: false,
         };
         self.pending.push(JournalLine {
             sequence: self.next_sequence,
