@@ -1039,7 +1039,7 @@ async fn schedules_reject_invalid_files_before_request() {
         token: None,
     })
     .unwrap();
-    let dir = std::env::temp_dir().join(format!("daimyoctl-schedules-{}", ulid::Ulid::new()));
+    let dir = std::env::temp_dir().join(format!("daimyoctl-schedules-{}", ulid::Ulid::generate()));
     std::fs::create_dir(&dir).unwrap();
     for (contents, expected) in [
         ("[]", "must contain a JSON object"),
@@ -1194,7 +1194,7 @@ async fn schedules_managed_writes_print_documents_and_delete_without_json() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    let file = std::env::temp_dir().join(format!("daimyoctl-schedule-{}.json", ulid::Ulid::new()));
+    let file = std::env::temp_dir().join(format!("daimyoctl-schedule-{}.json", ulid::Ulid::generate()));
     for (verb, body, expected) in [
         ("put", spec, document),
         (
