@@ -1151,10 +1151,19 @@ pub struct ScheduleSpecDoc {
     /// Plain JSON object; scheduledAt is supplied by the engine.
     pub input: Option<serde_json::Map<String, Value>>,
     /// Overlap policy, default skip.
-    #[schema(value_type = String, enum_values("skip", "allow"))]
-    pub overlap: Option<String>,
+    pub overlap: Option<ScheduleOverlapDoc>,
     /// Jitter duration, at most one hour.
     pub jitter: Option<String>,
+}
+
+/// Behavior when the previous scheduled run is still active.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleOverlapDoc {
+    /// Skip this occurrence while the preceding run is active.
+    Skip,
+    /// Admit concurrent occurrences.
+    Allow,
 }
 
 /// Target of a standalone agent schedule.
