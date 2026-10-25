@@ -7,7 +7,7 @@
 
 use clap::Parser;
 
-use daimyoctl::client::{Client, ClientConfig, cached_token};
+use daimyoctl::client::{Client, ClientConfig};
 use daimyoctl::{Cli, Command, output};
 
 #[tokio::main]
@@ -43,13 +43,11 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         "table" => output::Format::Table,
         other => anyhow::bail!("unknown output format {other:?}; use table or json"),
     };
-    let token = match cli.token.clone() {
-        Some(token) => Some(token),
-        None => cached_token()?,
-    };
+    // Only an explicit token goes in the config; the client reads the cache
+    // itself, so an expired access token is refreshed before the request.
     let client = Client::new(ClientConfig {
         server: cli.server.clone(),
-        token,
+        token: cli.token.clone(),
         config_dir: None,
     })?;
     let org = cli.org.as_deref();
