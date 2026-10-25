@@ -1899,29 +1899,46 @@ async fn authorize_operation_loads_caller_context_without_admission_side_effects
         revision: RevisionId::from_number(1).unwrap(),
         act: None,
     };
-    admission.authorize_operation(&caller, &harness.org, &harness.project, &target, &operation)
-        .await.expect("pinned calls grant loaded");
+    admission
+        .authorize_operation(&caller, &harness.org, &harness.project, &target, &operation)
+        .await
+        .expect("pinned calls grant loaded");
     if let Principal::Workload { agent, .. } = &mut caller {
         *agent = target.clone();
     }
-    let missing_call = admission.authorize_operation(&caller, &harness.org, &harness.project, &target, &operation)
-        .await.expect_err("existing revision without calls denied");
+    let missing_call = admission
+        .authorize_operation(&caller, &harness.org, &harness.project, &target, &operation)
+        .await
+        .expect_err("existing revision without calls denied");
     assert_eq!(missing_call.kind, ProblemKind::PolicyDenied);
-    assert!(missing_call.detail.as_deref().unwrap_or_default().contains("not in this agent's calls"));
+    assert!(
+        missing_call
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not in this agent's calls")
+    );
     if let Principal::Workload { revision, .. } = &mut caller {
         *revision = RevisionId::from_number(999).unwrap();
     }
-    let missing_revision = admission.authorize_operation(&caller, &harness.org, &harness.project, &target, &operation)
-        .await.expect_err("missing revision fails closed");
+    let missing_revision = admission
+        .authorize_operation(&caller, &harness.org, &harness.project, &target, &operation)
+        .await
+        .expect_err("missing revision fails closed");
     assert_eq!(missing_revision.kind, ProblemKind::PolicyDenied);
     let mut tx = harness.store.engine_tx().await.expect("tx");
     for table in ["tasks", "idempotency_keys", "ledger", "grants_issued"] {
         let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-            .fetch_one(&mut *tx).await.expect("count state rows");
+            .fetch_one(&mut *tx)
+            .await
+            .expect("count state rows");
         assert_eq!(count, 0, "authorization-only must not write {table}");
     }
-    let decisions: Vec<String> = sqlx::query_scalar("SELECT decision FROM audit WHERE action = 'agent::invoke' ORDER BY id")
-        .fetch_all(&mut *tx).await.expect("audit decisions");
+    let decisions: Vec<String> =
+        sqlx::query_scalar("SELECT decision FROM audit WHERE action = 'agent::invoke' ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await
+            .expect("audit decisions");
     assert_eq!(decisions, vec!["allow", "deny", "deny"]);
 }
 

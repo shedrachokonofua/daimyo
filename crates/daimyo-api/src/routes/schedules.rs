@@ -636,7 +636,8 @@ impl ScheduleDoc {
         let unchanged_cadence = runtime.filter(|row| {
             row.cron == spec.cron
                 && row.timezone == timezone
-                && i64::from(row.jitter_secs) == spec.jitter.map_or(0, |jitter| jitter.as_secs() as i64)
+                && i64::from(row.jitter_secs)
+                    == spec.jitter.map_or(0, |jitter| jitter.as_secs() as i64)
         });
         Ok(Self {
             kind: KIND_AGENT.to_owned(),

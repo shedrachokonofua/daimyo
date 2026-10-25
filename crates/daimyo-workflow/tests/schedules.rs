@@ -410,10 +410,14 @@ async fn overlap_skip_case(standalone: bool) {
     .await;
     if standalone {
         let mut tx = fresh.store.engine_tx().await.unwrap();
-        schedules::delete_owner(&mut tx, ORG, KIND_AGENT, "echo").await.unwrap();
+        schedules::delete_owner(&mut tx, ORG, KIND_AGENT, "echo")
+            .await
+            .unwrap();
         let mut definition = resource("hourly", "echo", "uid-overlap", at("2026-01-01T01:00:00Z"));
         definition.project = "marrow".into();
-        schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+        schedules::upsert_resource(&mut tx, ORG, &definition)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
     }
     let launcher = RecordingLauncher::new();
@@ -950,7 +954,12 @@ async fn schedule_errors_retry_before_sixty_second_backstop() {
     handle.await.unwrap();
 }
 
-fn resource(name: &str, agent: &str, uid: &str, next: DateTime<Utc>) -> schedules::ResourceSchedule {
+fn resource(
+    name: &str,
+    agent: &str,
+    uid: &str,
+    next: DateTime<Utc>,
+) -> schedules::ResourceSchedule {
     schedules::ResourceSchedule {
         uid: uid.into(),
         project: "core".into(),
@@ -988,7 +997,10 @@ async fn resource_rows_survive_spec_replace_and_owner_delete() {
         .unwrap()
         .unwrap();
     assert_eq!(row.source, "resource");
-    assert_eq!(row.input_json, Some(serde_json::json!({"message": "persist"})));
+    assert_eq!(
+        row.input_json,
+        Some(serde_json::json!({"message": "persist"}))
+    );
     assert_eq!(row.input, None);
     assert!(row.target_ready);
     schedules::delete_owner(&mut tx, ORG, KIND_AGENT, "echo")
@@ -1031,7 +1043,10 @@ async fn resource_rows_reject_collisions_in_both_directions() {
     let err = schedules::upsert_resource(&mut tx, ORG, &resource("shared", "echo", "uid", next))
         .await
         .unwrap_err();
-    assert!(matches!(err, daimyo_store::StoreError::ScheduleConflict { .. }));
+    assert!(matches!(
+        err,
+        daimyo_store::StoreError::ScheduleConflict { .. }
+    ));
     tx.rollback().await.unwrap();
 
     let mut tx = fixture.store.engine_tx().await.unwrap();
@@ -1058,7 +1073,10 @@ async fn resource_rows_reject_collisions_in_both_directions() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, daimyo_store::StoreError::ScheduleConflict { .. }));
+    assert!(matches!(
+        err,
+        daimyo_store::StoreError::ScheduleConflict { .. }
+    ));
     let still = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "shared")
         .await
         .unwrap()
@@ -1089,7 +1107,10 @@ async fn resource_rows_preserve_cadence_retarget_and_ignore_stale_uid() {
         .unwrap()
         .unwrap();
     assert!(kept.paused);
-    assert_eq!(kept.next_fire_at.timestamp_micros(), next.timestamp_micros());
+    assert_eq!(
+        kept.next_fire_at.timestamp_micros(),
+        next.timestamp_micros()
+    );
 
     written.entry.cron = "15 * * * *".into();
     written.entry.next_fire_at = later;
@@ -1101,7 +1122,10 @@ async fn resource_rows_preserve_cadence_retarget_and_ignore_stale_uid() {
         .unwrap()
         .unwrap();
     assert_eq!(updated.cron, "15 * * * *");
-    assert_eq!(updated.next_fire_at.timestamp_micros(), later.timestamp_micros());
+    assert_eq!(
+        updated.next_fire_at.timestamp_micros(),
+        later.timestamp_micros()
+    );
     assert!(updated.paused);
 
     written.agent = "other".into();
@@ -1208,23 +1232,34 @@ async fn resource_input_preserves_static_json_and_nested_cel() {
     let mut tx = fixture.store.engine_tx().await.unwrap();
     let mut definition = resource("static", "echo", "uid-static", slot);
     definition.input = serde_json::json!({"message": "hello", "scheduledAt": "spoof"});
-    schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+    schedules::upsert_resource(&mut tx, ORG, &definition)
+        .await
+        .unwrap();
     let mut row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "static")
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     let input = daimyo_workflow::schedule_input(&row, slot).unwrap();
     assert_eq!(input["message"], "hello");
     assert_eq!(at(input["scheduledAt"].as_str().unwrap()), slot);
     row.input_json = Some(serde_json::json!({}));
-    assert_eq!(daimyo_workflow::schedule_input(&row, slot).unwrap(),
-        serde_json::json!({"scheduledAt": slot.to_rfc3339()}));
+    assert_eq!(
+        daimyo_workflow::schedule_input(&row, slot).unwrap(),
+        serde_json::json!({"scheduledAt": slot.to_rfc3339()})
+    );
     row.input_json = Some(serde_json::json!([]));
     assert!(daimyo_workflow::schedule_input(&row, slot).is_err());
     row.source = "spec".into();
     row.input = Some("{\"message\": \"legacy\", \"at\": scheduledAt}".into());
-    assert_eq!(daimyo_workflow::schedule_input(&row, slot).unwrap(),
-        serde_json::json!({"message": "legacy", "at": slot.to_rfc3339()}));
+    assert_eq!(
+        daimyo_workflow::schedule_input(&row, slot).unwrap(),
+        serde_json::json!({"message": "legacy", "at": slot.to_rfc3339()})
+    );
     row.input = None;
-    assert_eq!(daimyo_workflow::schedule_input(&row, slot).unwrap(), serde_json::json!({}));
+    assert_eq!(
+        daimyo_workflow::schedule_input(&row, slot).unwrap(),
+        serde_json::json!({})
+    );
     row.source = "unknown".into();
     assert!(daimyo_workflow::schedule_input(&row, slot).is_err());
 }
@@ -1236,7 +1271,9 @@ async fn resource_input_two_replicas_pause_resume_and_delete() {
     let mut definition = resource("hourly", "echo", "uid-static", slot);
     definition.input = serde_json::json!({"message": "hello", "scheduledAt": "spoof"});
     let mut tx = fixture.store.engine_tx().await.unwrap();
-    schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+    schedules::upsert_resource(&mut tx, ORG, &definition)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let launcher = RecordingLauncher::new();
     let one = deps(&fixture.store, launcher.clone());
@@ -1253,23 +1290,42 @@ async fn resource_input_two_replicas_pause_resume_and_delete() {
     assert_eq!(accepted[0].0.sub(), subject);
     assert_eq!(accepted[0].1["message"], "hello");
     assert_eq!(at(accepted[0].1["scheduledAt"].as_str().unwrap()), slot);
-    assert_eq!(serde_json::to_value(&accepted[0].2).unwrap(),
-        serde_json::json!({"kind": "schedule", "by": subject}));
+    assert_eq!(
+        serde_json::to_value(&accepted[0].2).unwrap(),
+        serde_json::json!({"kind": "schedule", "by": subject})
+    );
     assert!(launcher.starts()[0].ends_with("20261025T070000Z"));
     assert_eq!(daimyo_workflow::fire_due(&one, now).await.unwrap(), 0);
 
     set_pause(&fixture.store, true, slot + chrono::Duration::hours(1)).await;
-    assert_eq!(daimyo_workflow::fire_due(&one, slot + chrono::Duration::hours(2)).await.unwrap(), 0);
+    assert_eq!(
+        daimyo_workflow::fire_due(&one, slot + chrono::Duration::hours(2))
+            .await
+            .unwrap(),
+        0
+    );
     let resumed_at = slot + chrono::Duration::hours(2) + chrono::Duration::minutes(15);
-    let next = daimyo_cron::Schedule::parse("0 * * * *", "UTC").unwrap().next_after(resumed_at);
+    let next = daimyo_cron::Schedule::parse("0 * * * *", "UTC")
+        .unwrap()
+        .next_after(resumed_at);
     set_pause(&fixture.store, false, next).await;
-    assert_eq!(daimyo_workflow::fire_due(&one, resumed_at).await.unwrap(), 0);
+    assert_eq!(
+        daimyo_workflow::fire_due(&one, resumed_at).await.unwrap(),
+        0
+    );
     assert_eq!(daimyo_workflow::fire_due(&one, next).await.unwrap(), 1);
     assert_eq!(launcher.starts().len(), 2);
     let mut tx = fixture.store.engine_tx().await.unwrap();
-    schedules::delete_resource(&mut tx, ORG, "hourly", Some("uid-static")).await.unwrap();
+    schedules::delete_resource(&mut tx, ORG, "hourly", Some("uid-static"))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(daimyo_workflow::fire_due(&one, next + chrono::Duration::hours(1)).await.unwrap(), 0);
+    assert_eq!(
+        daimyo_workflow::fire_due(&one, next + chrono::Duration::hours(1))
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(launcher.starts().len(), 2);
 }
 
@@ -1279,23 +1335,53 @@ async fn resource_uid_recreation_resets_runtime_and_rejects_stale_deletes() {
     let slot = at("2026-10-25T07:00:00Z");
     let mut tx = fixture.store.engine_tx().await.unwrap();
     let mut definition = resource("recreated", "echo", "uid-old", slot);
-    schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
-    schedules::record_fire(&mut tx, ORG, KIND_AGENT, "echo", "recreated",
-        "20261025T070000Z", Some("old-run"), slot + chrono::Duration::hours(1)).await.unwrap();
-    schedules::set_paused(&mut tx, ORG, KIND_AGENT, "echo", "recreated", true,
-        slot + chrono::Duration::hours(1)).await.unwrap();
+    schedules::upsert_resource(&mut tx, ORG, &definition)
+        .await
+        .unwrap();
+    schedules::record_fire(
+        &mut tx,
+        ORG,
+        KIND_AGENT,
+        "echo",
+        "recreated",
+        "20261025T070000Z",
+        Some("old-run"),
+        slot + chrono::Duration::hours(1),
+    )
+    .await
+    .unwrap();
+    schedules::set_paused(
+        &mut tx,
+        ORG,
+        KIND_AGENT,
+        "echo",
+        "recreated",
+        true,
+        slot + chrono::Duration::hours(1),
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     definition.uid = "uid-new".into();
     definition.project = "other".into();
     definition.entry.next_fire_at = slot + chrono::Duration::hours(4);
     let mut tx = fixture.store.engine_tx().await.unwrap();
-    assert!(matches!(schedules::upsert_resource(&mut tx, ORG, &definition).await,
-        Err(daimyo_store::StoreError::ScheduleConflict { .. })));
+    assert!(matches!(
+        schedules::upsert_resource(&mut tx, ORG, &definition).await,
+        Err(daimyo_store::StoreError::ScheduleConflict { .. })
+    ));
     tx.rollback().await.unwrap();
     let mut tx = fixture.store.engine_tx().await.unwrap();
-    schedules::upsert_resource_replacing_uid(&mut tx, ORG, &definition).await.unwrap();
-    schedules::delete_resource(&mut tx, ORG, "recreated", Some("uid-old")).await.unwrap();
-    let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "recreated").await.unwrap().unwrap();
+    schedules::upsert_resource_replacing_uid(&mut tx, ORG, &definition)
+        .await
+        .unwrap();
+    schedules::delete_resource(&mut tx, ORG, "recreated", Some("uid-old"))
+        .await
+        .unwrap();
+    let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "recreated")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.resource_uid.as_deref(), Some("uid-new"));
     assert_eq!(row.project, "other");
     assert!(!row.paused);
@@ -1312,22 +1398,34 @@ async fn resource_unavailable_target_does_not_fire_or_pause_and_recovers() {
     let mut definition = resource("waiting", "echo", "uid-waiting", slot);
     definition.target_ready = false;
     let mut tx = fixture.store.engine_tx().await.unwrap();
-    schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+    schedules::upsert_resource(&mut tx, ORG, &definition)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let launcher = RecordingLauncher::new();
     let services = deps(&fixture.store, launcher.clone());
     assert_eq!(daimyo_workflow::fire_due(&services, slot).await.unwrap(), 0);
     assert!(launcher.starts().is_empty());
     let mut tx = fixture.store.engine_tx().await.unwrap();
-    let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "waiting").await.unwrap().unwrap();
+    let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "waiting")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!row.paused);
     assert!(!row.target_ready);
     assert!(row.last_slot.is_none());
     definition.target_ready = true;
     definition.entry.next_fire_at = slot + chrono::Duration::hours(1);
-    schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+    schedules::upsert_resource(&mut tx, ORG, &definition)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(daimyo_workflow::fire_due(&services, slot).await.unwrap(), 0);
-    assert_eq!(daimyo_workflow::fire_due(&services, definition.entry.next_fire_at).await.unwrap(), 1);
+    assert_eq!(
+        daimyo_workflow::fire_due(&services, definition.entry.next_fire_at)
+            .await
+            .unwrap(),
+        1
+    );
     assert_eq!(launcher.starts().len(), 1);
 }

@@ -950,19 +950,32 @@ fn schedules_managed_arguments() {
 
     for verb in ["put", "patch"] {
         let cli = parse(&[
-            "schedules", verb, "hourly", "--org", "personal", "--project", "core", "--file",
+            "schedules",
+            verb,
+            "hourly",
+            "--org",
+            "personal",
+            "--project",
+            "core",
+            "--file",
             "/tmp/hourly.json",
         ]);
         let Command::Schedules { action } = cli.command else {
             panic!("expected schedules");
         };
         let (name, org, project, file) = match action {
-            SchedulesAction::Put { name, org, project, file } if verb == "put" => {
-                (name, org, project, file)
-            }
-            SchedulesAction::Patch { name, org, project, file } if verb == "patch" => {
-                (name, org, project, file)
-            }
+            SchedulesAction::Put {
+                name,
+                org,
+                project,
+                file,
+            } if verb == "put" => (name, org, project, file),
+            SchedulesAction::Patch {
+                name,
+                org,
+                project,
+                file,
+            } if verb == "patch" => (name, org, project, file),
             _ => panic!("wrong schedule action"),
         };
         assert_eq!(name, "hourly");
@@ -971,15 +984,47 @@ fn schedules_managed_arguments() {
         assert_eq!(file, std::path::PathBuf::from("/tmp/hourly.json"));
     }
     assert!(matches!(
-        parse(&["schedules", "delete", "hourly", "--org", "personal", "--project", "core"])
-            .command,
-        Command::Schedules { action: SchedulesAction::Delete { .. } }
+        parse(&[
+            "schedules",
+            "delete",
+            "hourly",
+            "--org",
+            "personal",
+            "--project",
+            "core"
+        ])
+        .command,
+        Command::Schedules {
+            action: SchedulesAction::Delete { .. }
+        }
     ));
     for args in [
-        vec!["daimyoctl", "schedules", "put", "hourly", "--project", "core"],
-        vec!["daimyoctl", "schedules", "patch", "hourly", "--file", "x.json"],
+        vec![
+            "daimyoctl",
+            "schedules",
+            "put",
+            "hourly",
+            "--project",
+            "core",
+        ],
+        vec![
+            "daimyoctl",
+            "schedules",
+            "patch",
+            "hourly",
+            "--file",
+            "x.json",
+        ],
         vec!["daimyoctl", "schedules", "delete", "hourly"],
-        vec!["daimyoctl", "schedules", "delete", "hourly", "--project", "core", "--adopt"],
+        vec![
+            "daimyoctl",
+            "schedules",
+            "delete",
+            "hourly",
+            "--project",
+            "core",
+            "--adopt",
+        ],
     ] {
         assert!(Cli::try_parse_from(args).is_err());
     }
@@ -992,7 +1037,8 @@ async fn schedules_reject_invalid_files_before_request() {
     let client = Client::new(ClientConfig {
         server: "http://127.0.0.1:1".into(),
         token: None,
-    }).unwrap();
+    })
+    .unwrap();
     let dir = std::env::temp_dir().join(format!("daimyoctl-schedules-{}", ulid::Ulid::new()));
     std::fs::create_dir(&dir).unwrap();
     for (contents, expected) in [
@@ -1007,29 +1053,38 @@ async fn schedules_reject_invalid_files_before_request() {
         for patch in [false, true] {
             let action = if patch {
                 SchedulesAction::Patch {
-                    name: "hourly".into(), org: Some("personal".into()),
-                    project: "core".into(), file: file.clone(),
+                    name: "hourly".into(),
+                    org: Some("personal".into()),
+                    project: "core".into(),
+                    file: file.clone(),
                 }
             } else {
                 SchedulesAction::Put {
-                    name: "hourly".into(), org: Some("personal".into()),
-                    project: "core".into(), file: file.clone(),
+                    name: "hourly".into(),
+                    org: Some("personal".into()),
+                    project: "core".into(),
+                    file: file.clone(),
                 }
             };
             let error = daimyoctl::commands::schedules(&client, action, None, Format::Json)
-                .await.unwrap_err();
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains(expected), "{error:#}");
         }
     }
     let error = daimyoctl::commands::schedules(
         &client,
         SchedulesAction::Put {
-            name: "hourly".into(), org: Some("personal".into()), project: "core".into(),
+            name: "hourly".into(),
+            org: Some("personal".into()),
+            project: "core".into(),
             file: dir.join("missing.json"),
         },
         None,
         Format::Json,
-    ).await.unwrap_err();
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("could not be read"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1042,19 +1097,40 @@ async fn schedules_list_displays_resource_target_and_camel_case() {
         "cron": "0 * * * *", "paused": false, "nextFireAt": "2026-10-25T03:00:00Z"
     });
     let listed = document.clone();
-    let app = Router::new().route("/v1/orgs/{org}/schedules", get(move || {
-        let listed = listed.clone();
-        async move { Json(json!({"items": [listed]})) }
-    }));
+    let app = Router::new().route(
+        "/v1/orgs/{org}/schedules",
+        get(move || {
+            let listed = listed.clone();
+            async move { Json(json!({"items": [listed]})) }
+        }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.ok(); });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
     for format in ["json", "table"] {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_daimyoctl"))
-            .args(["--server", &server, "--token", "token", "--org", "personal", "-o", format,
-                "schedules", "ls"])
-            .output().await.unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            .args([
+                "--server",
+                &server,
+                "--token",
+                "token",
+                "--org",
+                "personal",
+                "-o",
+                format,
+                "schedules",
+                "ls",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         if format == "json" {
             let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(printed["items"][0]["nextFireAt"], document["nextFireAt"]);
@@ -1063,7 +1139,12 @@ async fn schedules_list_displays_resource_target_and_camel_case() {
             assert_eq!(printed["items"][0]["target"]["operation"], "say");
         } else {
             let printed = String::from_utf8(output.stdout).unwrap();
-            for value in ["resource", "core", "echo.say@stable", "2026-10-25T03:00:00Z"] {
+            for value in [
+                "resource",
+                "core",
+                "echo.say@stable",
+                "2026-10-25T03:00:00Z",
+            ] {
                 assert!(printed.contains(value), "{printed}");
             }
         }
@@ -1110,26 +1191,77 @@ async fn schedules_managed_writes_print_documents_and_delete_without_json() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.ok(); });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
     let file = std::env::temp_dir().join(format!("daimyoctl-schedule-{}.json", ulid::Ulid::new()));
     for (verb, body, expected) in [
         ("put", spec, document),
-        ("patch", json!({"cron": "0 8 * * *", "input": null}), patched),
+        (
+            "patch",
+            json!({"cron": "0 8 * * *", "input": null}),
+            patched,
+        ),
     ] {
         std::fs::write(&file, serde_json::to_vec(&body).unwrap()).unwrap();
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_daimyoctl"))
-            .args(["--server", &server, "--token", "token", "-o", "json", "schedules", verb,
-                "hourly", "--org", "personal", "--project", "core", "--file"])
+            .args([
+                "--server",
+                &server,
+                "--token",
+                "token",
+                "-o",
+                "json",
+                "schedules",
+                verb,
+                "hourly",
+                "--org",
+                "personal",
+                "--project",
+                "core",
+                "--file",
+            ])
             .arg(&file)
-            .output().await.unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), expected);
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected
+        );
     }
     std::fs::remove_file(&file).unwrap();
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_daimyoctl"))
-        .args(["--server", &server, "--token", "token", "-o", "json", "schedules", "delete",
-            "hourly", "--org", "personal", "--project", "core"])
-        .output().await.unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), json!({"deleted": "hourly"}));
+        .args([
+            "--server",
+            &server,
+            "--token",
+            "token",
+            "-o",
+            "json",
+            "schedules",
+            "delete",
+            "hourly",
+            "--org",
+            "personal",
+            "--project",
+            "core",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"deleted": "hourly"})
+    );
 }

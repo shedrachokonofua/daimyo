@@ -18,8 +18,8 @@ mod forms;
 mod harness;
 mod platform;
 mod resolve;
-mod schedules;
 mod schedule_resource;
+mod schedules;
 mod watched;
 pub use cel::{CEL_INVALID, cel_invalid, validate_agent_cel, validate_policy, validate_workflow};
 pub use compile::{
@@ -30,19 +30,19 @@ pub use compile::{
 };
 pub use controller::{
     Controller, ControllerConfig, ControllerError, DEFAULT_INSTANCE, DEPENDENCY_REASONS,
-    INSTANCE_LABEL, Mirrored, ObjectKey, ReconcileOutcome, Settled, apply_org, ensure_dreamer,
-    ensure_runner, image_digest, instance_selector, recheck_all_attestations, recheck_attestations,
-    reconcile_agent, apply_schedule, remove_deleted, remove_deleted_with_uid, resync_deleted,
+    INSTANCE_LABEL, Mirrored, ObjectKey, ReconcileOutcome, Settled, apply_org, apply_schedule,
+    ensure_dreamer, ensure_runner, image_digest, instance_selector, recheck_all_attestations,
+    recheck_attestations, reconcile_agent, remove_deleted, remove_deleted_with_uid, resync_deleted,
     waits_on_dependency, watcher_config,
 };
 pub use forms::resolve_workflow_forms;
 pub use harness::{BUNDLE_FILES_KEY, HarnessImages, render_harness_offline};
 pub use platform::{DREAMER_AGENT, DREAMER_OPERATION, RUNNER_AGENT, is_platform_agent};
 pub use resolve::{NotReadyReason, ResolveError, resolve_endpoint};
-pub use schedules::{SCHEDULE_INVALID, conditions as validate_agent_schedules};
-pub use schedules::validate_schedule_resource;
 pub use schedule_resource::{
     SCHEDULE_CONFLICT, SCHEDULE_READY, TARGET_NOT_FOUND, TARGET_NOT_READY, reconcile_schedule,
 };
+pub use schedules::validate_schedule_resource;
+pub use schedules::{SCHEDULE_INVALID, conditions as validate_agent_schedules};
 
 pub use daimyo_types::crd::{ConfigRef, GrantSpec, Resources};

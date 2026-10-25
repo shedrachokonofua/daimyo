@@ -80,7 +80,9 @@ impl Admission {
         if decision.allowed {
             Ok(())
         } else {
-            Err(denied_invocation(principal, &caller, agent, operation, decision))
+            Err(denied_invocation(
+                principal, &caller, agent, operation, decision,
+            ))
         }
     }
 

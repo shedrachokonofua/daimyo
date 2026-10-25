@@ -9,12 +9,10 @@ use chrono::{DateTime, Utc};
 use daimyo_cron::Schedule as Cron;
 use daimyo_store::schedules::{NewSchedule, ResourceSchedule};
 use daimyo_store::{Store, StoreError};
-use daimyo_types::crd::{
-    Condition, Schedule, ScheduleOverlap, ScheduleResourceSpec,
-};
+use daimyo_types::crd::{Condition, Schedule, ScheduleOverlap, ScheduleResourceSpec};
 use daimyo_types::ids::OrgName;
-use rand::rngs::StdRng;
 use rand::SeedableRng;
+use rand::rngs::StdRng;
 
 use crate::controller::ControllerError;
 use crate::resolve::{ResolveError, resolve_endpoint};
@@ -53,11 +51,7 @@ pub(crate) async fn reconcile_current_schedule(
     current_uid: bool,
 ) -> Result<Vec<Condition>, ControllerError> {
     let name = schedule.metadata.name.clone().unwrap_or_default();
-    let uid = schedule
-        .metadata
-        .uid
-        .clone()
-        .unwrap_or_default();
+    let uid = schedule.metadata.uid.clone().unwrap_or_default();
     if name.is_empty() {
         return Ok(vec![Condition::new(
             "Ready",
@@ -78,7 +72,8 @@ pub(crate) async fn reconcile_current_schedule(
         .await
         .map_err(StoreError::from)?;
         if let Some(previous) = previous.filter(|previous| previous != &uid) {
-            daimyo_store::schedules::delete_resource(&mut tx, org.as_str(), &name, Some(&previous)).await?;
+            daimyo_store::schedules::delete_resource(&mut tx, org.as_str(), &name, Some(&previous))
+                .await?;
         }
     }
     let problems = validate_schedule_resource(&name, &schedule.spec);
@@ -183,7 +178,10 @@ async fn resolve_target(
     if !row.ready || row.retired_at.is_some() {
         return Ok(Target::Unavailable {
             reason: TARGET_NOT_READY.into(),
-            message: format!("revision {} of {agent_name} is not ready", revision.as_str()),
+            message: format!(
+                "revision {} of {agent_name} is not ready",
+                revision.as_str()
+            ),
         });
     }
     let operation = spec.target.operation.as_str();
@@ -192,14 +190,17 @@ async fn resolve_target(
         .get("operations")
         .and_then(|value| value.as_array())
         .is_some_and(|operations| {
-            operations.iter().any(|entry| {
-                entry.get("name").and_then(|name| name.as_str()) == Some(operation)
-            })
+            operations
+                .iter()
+                .any(|entry| entry.get("name").and_then(|name| name.as_str()) == Some(operation))
         });
     if !served {
         return Ok(Target::Unavailable {
             reason: TARGET_NOT_FOUND.into(),
-            message: format!("operation {operation} is not on revision {}", revision.as_str()),
+            message: format!(
+                "operation {operation} is not on revision {}",
+                revision.as_str()
+            ),
         });
     }
     Ok(Target::Ready)
@@ -246,11 +247,15 @@ async fn mirror(
 }
 
 /// Stops an already mirrored definition from firing after a bad update.
-async fn disable(tx: &mut sqlx::PgConnection, org: &OrgName, name: &str, uid: &str) -> Result<(), ControllerError> {
+async fn disable(
+    tx: &mut sqlx::PgConnection,
+    org: &OrgName,
+    name: &str,
+    uid: &str,
+) -> Result<(), ControllerError> {
     if uid.is_empty() {
         return Ok(());
     }
     daimyo_store::schedules::set_target_ready(tx, org.as_str(), name, uid, false).await?;
     Ok(())
 }
-

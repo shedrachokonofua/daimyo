@@ -2630,8 +2630,16 @@ pub async fn apply_schedule(
     };
     // Delayed target refreshes and retries may refer to a deleted incarnation.
     if live.metadata.uid != schedule.metadata.uid
-        || live.metadata.labels.as_ref().and_then(|labels| labels.get(INSTANCE_LABEL))
-            != schedule.metadata.labels.as_ref().and_then(|labels| labels.get(INSTANCE_LABEL))
+        || live
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(INSTANCE_LABEL))
+            != schedule
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(INSTANCE_LABEL))
     {
         return Ok(Settled::Done);
     }
@@ -2664,7 +2672,12 @@ pub async fn apply_schedule(
             },
             status: &status,
         };
-        api.patch_status(&name, &PatchParams::apply("daimyo-config").force(), &Patch::Apply(&patch)).await?;
+        api.patch_status(
+            &name,
+            &PatchParams::apply("daimyo-config").force(),
+            &Patch::Apply(&patch),
+        )
+        .await?;
     }
     Ok(if waiting {
         Settled::Waiting

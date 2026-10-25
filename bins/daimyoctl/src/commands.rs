@@ -1762,12 +1762,11 @@ pub async fn schedules(
             file,
         } => {
             let org = crate::resolve_org(action, org)?;
-            let body: Value = serde_json::from_str(
-                &std::fs::read_to_string(&file).with_context(|| {
+            let body: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).with_context(|| {
                     format!("the schedule file {} could not be read", file.display())
-                })?,
-            )
-            .context("the schedule file is not valid JSON")?;
+                })?)
+                .context("the schedule file is not valid JSON")?;
             if !body.is_object() {
                 bail!("the schedule file must contain a JSON object");
             }

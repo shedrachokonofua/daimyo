@@ -277,9 +277,9 @@ async fn upsert_resource_inner(
     )
     .fetch_optional(&mut *conn)
     .await?;
-    let same_identity = existing.as_ref().is_some_and(|row| {
-        row.resource_uid.as_deref() == Some(resource.uid.as_str())
-    });
+    let same_identity = existing
+        .as_ref()
+        .is_some_and(|row| row.resource_uid.as_deref() == Some(resource.uid.as_str()));
     if let Some(existing) = &existing {
         if (same_identity && existing.project != resource.project)
             || (!same_identity && !allow_uid_change)

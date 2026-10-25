@@ -462,7 +462,13 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
             let id = schedule_id(org.as_str(), kind, owner, name);
             vec![
                 org_entity(org.as_str()),
-                child("Project", project.as_str(), org.as_str(), "Org", org.as_str()),
+                child(
+                    "Project",
+                    project.as_str(),
+                    org.as_str(),
+                    "Org",
+                    org.as_str(),
+                ),
                 Entity::new(
                     uid("Schedule", &id),
                     named(
@@ -500,10 +506,12 @@ fn resource_uid(resource: &Resource) -> EntityUid {
         Resource::MemoryStore { name, .. } => uid("MemoryStore", name),
         Resource::Session { session, .. } => uid("Session", session.as_str()),
         Resource::Schedule {
-            org, kind, owner, name, ..
-        } => {
-            uid("Schedule", &schedule_id(org.as_str(), kind, owner, name))
-        }
+            org,
+            kind,
+            owner,
+            name,
+            ..
+        } => uid("Schedule", &schedule_id(org.as_str(), kind, owner, name)),
     }
 }
 
@@ -511,7 +519,10 @@ fn resource_uid(resource: &Resource) -> EntityUid {
 fn schedule_id(org: &str, kind: &str, owner: &str, name: &str) -> String {
     format!(
         "{}:{org}{}:{kind}{}:{owner}{}:{name}",
-        org.len(), kind.len(), owner.len(), name.len()
+        org.len(),
+        kind.len(),
+        owner.len(),
+        name.len()
     )
 }
 
