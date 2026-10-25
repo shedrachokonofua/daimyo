@@ -63,6 +63,8 @@ impl Admission {
     ) -> Result<(), Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = caller_context(&mut tx, principal).await;
+        // Authorization/audit uses its own connection; context loading is done.
+        drop(tx);
         let decision = authorize(
             &self.deps,
             principal,
