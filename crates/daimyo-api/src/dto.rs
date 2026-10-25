@@ -223,6 +223,32 @@ pub struct OperationView {
     pub output_schema: Value,
 }
 
+/// Session opt-in and configured bounds from the Agent spec.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionsView {
+    /// Whether this agent accepts sessions.
+    pub enabled: bool,
+    /// Configured idle TTL; absent uses the platform default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub idle_ttl: Option<daimyo_types::crd::Duration>,
+    /// Configured maximum lifetime; absent uses the platform default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub max_lifetime: Option<daimyo_types::crd::Duration>,
+}
+
+impl From<daimyo_types::crd::SessionsSpec> for AgentSessionsView {
+    fn from(spec: daimyo_types::crd::SessionsSpec) -> Self {
+        Self {
+            enabled: spec.enabled,
+            idle_ttl: spec.idle_ttl,
+            max_lifetime: spec.max_lifetime,
+        }
+    }
+}
+
 /// An agent with its revisions and endpoints.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -236,6 +262,12 @@ pub struct AgentView {
     /// What the agent does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Labels from the Agent CR's metadata; an empty object when unlabeled.
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// Session opt-in and bounds; absent when the agent has no sessions block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<AgentSessionsView>,
     /// Revisions, newest first.
     pub revisions: Vec<RevisionView>,
     /// Named endpoints, ordered by name.

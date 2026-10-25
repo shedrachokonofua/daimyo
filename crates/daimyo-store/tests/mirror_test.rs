@@ -32,6 +32,64 @@ async fn fresh_conn() -> PgConnection {
 }
 
 #[tokio::test]
+async fn agent_labels_default_empty_and_follow_metadata_without_a_new_generation() {
+    let mut conn = fresh_conn().await;
+    let spec = json!({"project": "marrow"});
+    agents::upsert(
+        &mut conn,
+        "seven30",
+        "marrow",
+        "echo",
+        &spec,
+        3,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .expect("agent");
+    let row = agents::get(&mut conn, "seven30", "echo")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.labels.is_empty(),
+        "existing and unlabeled agents default empty"
+    );
+    let labels = json!({"orion.shdr.ch/thread": "chat"});
+    agents::set_labels(&mut conn, "seven30", "echo", &labels, 3)
+        .await
+        .unwrap();
+    let listed = agents::list(&mut conn, "seven30").await.unwrap();
+    assert_eq!(listed[0].labels["orion.shdr.ch/thread"], "chat");
+    assert_eq!(
+        listed[0].spec, spec,
+        "metadata stays out of the revisioned spec"
+    );
+    agents::set_labels(&mut conn, "seven30", "echo", &json!({}), 2)
+        .await
+        .unwrap();
+    let row = agents::get(&mut conn, "seven30", "echo")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.labels["orion.shdr.ch/thread"], "chat",
+        "stale generation is ignored"
+    );
+    agents::set_labels(&mut conn, "seven30", "echo", &json!({}), 3)
+        .await
+        .unwrap();
+    let row = agents::get(&mut conn, "seven30", "echo")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.labels.is_empty(),
+        "metadata-only label removal persists"
+    );
+    assert_eq!(row.generation, 3);
+}
+
+#[tokio::test]
 async fn older_generation_agent_upsert_does_not_overwrite_newer_row() {
     let mut conn = fresh_conn().await;
     let newer = json!({"image": "new"});

@@ -548,8 +548,8 @@ pub async fn set_grants_expires_at(
     Ok(())
 }
 
-/// Moves the session to another revision (`:upgrade`, effective at the next
-/// cold start, §11a.1).
+/// Moves the session to another revision (`:upgrade`, effective before the next
+/// turn after any running turn finishes, §11a.1).
 pub async fn set_revision(
     conn: &mut PgConnection,
     id: &SessionId,
