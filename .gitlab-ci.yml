@@ -266,6 +266,7 @@ helm-test:
     entrypoint: [""]
   script:
     - sh deploy/helm/storage-secret-test.sh
+    - sh deploy/helm/git-identity-test.sh
     - sh deploy/helm/rbac-test.sh
     - sh deploy/helm/operations-test.sh
     - sh deploy/helm/prepull-test.sh

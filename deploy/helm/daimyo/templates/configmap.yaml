@@ -120,6 +120,11 @@ data:
 
     [git]
     defaultBaseUrl = {{ .Values.config.git.defaultBaseUrl | quote }}
+    {{- with .Values.config.git.adminTokenSecret }}
+    [git.adminTokenSecret]
+    path = {{ required "config.git.adminTokenSecret.path is required when adminTokenSecret is set" .path | quote }}
+    key = {{ required "config.git.adminTokenSecret.key is required when adminTokenSecret is set" .key | quote }}
+    {{- end }}
 
     [storage]
     endpoint = {{ .Values.config.storage.endpoint | quote }}

@@ -230,6 +230,13 @@ config:
   git:
     # -- Git host git grants point at when the org sets no `spec.git.baseUrl` (spec §9.1).
     defaultBaseUrl: https://gitlab.home.shdr.ch
+    # -- Server-scoped OpenBao reference to the GitLab administrator token
+    # (`[git.adminTokenSecret]`), required by orgs whose `spec.git.identity`
+    # is `perAgent` (spec §9.1). `path` is relative to `secrets.mount`, e.g.
+    # `daimyo/gitlab-admin`. Empty leaves per-agent identities unavailable.
+    adminTokenSecret: {}
+    # -- Email domain for per-agent identities; absent uses `daimyo.invalid`.
+    # identityEmailDomain: daimyo.invalid
   # -- Socket address of the cluster-internal metrics listener (`GET /metrics`, Q7).
   metricsListen: 0.0.0.0:9090
   # -- S3-compatible object storage for archives, artifacts and audit exports (Q5).
