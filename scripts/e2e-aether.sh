@@ -1551,10 +1551,13 @@ EOF
   PAUSED_COUNT=$(resource_tasks)
   sleep 75
   [ "$(resource_tasks)" = "$PAUSED_COUNT" ] || fail 'paused resource fired across a future cron slot'
+  # Paused clocks still consume nominal slots; isolate manual admission from that advance.
+  schedule_poll 'manual cadence comparison window' early_minute
+  MANUAL_NEXT=$(psql_q "SELECT next_fire_at FROM schedules WHERE ${RESOURCE_WHERE}")
   schedule_request POST "${SCHEDULE_ACTIONS}:run-now" "$SCHEDULE_TARGET" 200 "$WORK/standalone-manual.json"
+  [ "$(psql_q "SELECT next_fire_at FROM schedules WHERE ${RESOURCE_WHERE}")" = "$MANUAL_NEXT" ] || fail 'manual resource run moved cadence'
   RESOURCE_MANUAL_ID=$(jq -er .runId "$WORK/standalone-manual.json")
   check_resource_task "$RESOURCE_MANUAL_ID" manual
-  [ "$(psql_q "SELECT next_fire_at FROM schedules WHERE ${RESOURCE_WHERE}")" = "$(printf '%s' "$PRESERVED" | cut -d'|' -f3)" ] || fail 'manual resource run moved cadence'
   schedule_request POST "${SCHEDULE_ACTIONS}:resume" "$SCHEDULE_TARGET" 200 "$WORK/standalone-resumed.json"
   RESUME_DONE=$(date +%s)
   python3 - "$WORK/standalone-resumed.json" <<'EOF'
