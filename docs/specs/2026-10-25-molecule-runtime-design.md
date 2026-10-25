@@ -121,7 +121,7 @@ The engine resolves the configured runner Service name (a headless Service, so D
 
 ### 4.3 Runner API
 
-All routes but `/healthz` and `/a2a/…` require `Authorization: Bearer <runner token>`.
+All routes but `/healthz` and `/a2a/…` require `Authorization: Bearer <runner token>`. `GET /healthz` answers the runner's boot id and the agent component digests it holds.
 
 | Route | Purpose |
 |---|---|
@@ -225,7 +225,7 @@ Why not keep workspaces in S3 only, or on a shared volume: S3-only would put a d
 
 - One wasm instance per run, per command and per subagent, each in a fresh store (molecule §5, §6).
 - Epoch interruption every 10 ms; the store's deadline is the task deadline, and the host races every pending host call against it, so a stalled provider cannot outlive the run.
-- Linear memory capped at the agent's `resources.memory` (default 1 GiB) across the agent and its commands.
+- Linear memory capped at the agent's `resources.memory` (default 2 GiB) across the agent and its commands.
 - No `wasi:sockets`, no `wasi:http`: the agent and its commands reach models, tools and git only through the runner's hooks, which hold the credentials and enforce the grants.
 - Commands are components from a registry precompiled at runner start (`git`, coreutils, `rg`, `jq`, `python3`, `sqlite3`).
 - Per runner, at most `maxRuns` held runs (a hot session counts while it holds its directory).
@@ -239,6 +239,7 @@ Compile refuses these on a molecule harness with `HarnessUnsupported`, naming th
 - `harness.tools.web` (molecule has no web tools; use an MCP grant), and `harness.tools.bash` off (bash is molecule's base tool; policy `deny` still works per call);
 - `kubernetes`, `http`, `s3` and `tunnel` grants (no network path exists from a wasm instance; MCP grants are the tool path);
 - memory mounts;
+- `calls` and `sandboxes` (both go through the Daimyo API grant a sidecar serves on localhost);
 - `durability.onLost: resume` (molecule serializes state at the end of a run, so a lost run cannot continue mid-turn; a session keeps every committed turn regardless, §7).
 
 ## 11. Failure and restart
@@ -251,10 +252,59 @@ Compile refuses these on a molecule harness with `HarnessUnsupported`, naming th
 | Interrupted start (engine died before persisting the handle) | `discard_unrecorded` deletes the workload on every runner, then the engine mints anew and revokes the superseded set, as for pods. |
 | Orphaned run (no engine ever finishes it) | The runner reaps runs past their deadline + 5 min. |
 | Journal sync fails at a turn's end | The turn fails (`failed`, the error as message) rather than reporting a result whose state is not durable. |
+| Runner process restarts in place (container restart, emptyDir kept) | At start the runner empties its runs directory: those runs belonged to the previous boot, which the engine already reads as gone. |
 
 ## 12. Proof and measurements
 
-Measured on the local dev stack (cluster-mode Postgres, NATS and S3 in `daimyo-dev`; daimyo-server and one runner as local processes; LiteLLM at `litellm.litellm.svc`). See §12.1–12.3, filled by the proof run.
+Run on 2026-10-25 against the local dev stack: Postgres, NATS and S3 from `deploy/dev/k8s` in `daimyo-dev` (cluster mode of `scripts/dev-native.sh`), with daimyo-server (debug build, `launcher.kind = "fake"` for pods, `[molecule]` pointing at `127.0.0.1:8090`) and one runner (release build) as local processes on an AMD Ryzen 9 9950X. The model is the real LiteLLM at `litellm.litellm.svc`, model `aether/qwen3.8-flash-next`: the broker minted a per-task virtual key for every task and session, as in production. The git remote is a local `git http-backend` that accepts a request only with the grant's token. Everything was driven through daimyo's public REST API with a token from a local OIDC issuer. The controller was not running (no CRDs on this stack); the org, project and agent were written into the store by `daimyo_config::reconcile_agent`, the function the controller calls on an `Agent` CR, so the revision is the real compiler's output.
+
+### 12.1 What was proven
+
+| Scenario | Evidence |
+|---|---|
+| One-shot task | Task `succeeded`; the task's event log holds the agent's `tool_call write_file`, `tool_result ok`, `tool_call read_file`, `tool_result "molecule one-shot"`, the final `text`, and the state transitions `admitted → starting → running → succeeded`. Result `{"text": "Created /work/notes.txt and read it back …"}`. |
+| Two-turn session | Turn 1 ("remember the code word 'heron', write plan.md") and turn 2 ("what was the code word, what does plan.md say") both `succeeded`; turn 2 answered `heron` and quoted plan.md. The run kept `.daimyo/molecule/turns/1.bin` and `2.bin`; the session journal in S3 held 4 event segments, a base and 3 increments after turn 2. |
+| Cold resume after a runner restart | Twice. (1) The runner process was restarted mid-session: the session went `cold` at the next heartbeat (new boot id → `locate` none); turn 3 relaunched the run from the S3 journal (run prepared in 74 ms, restore included), loaded turn 2's state and answered `heron`. (2) On the final build the runner went away entirely and turn 3 was sent while no runner existed: the turn waited in `starting` through the engine's capacity retry; once a runner came back, the run was rebuilt from the journal in 56 ms and turn 3 answered `heron` 0.5 s later. |
+| Tool policy: allow and deny | Agent policy `bash: {policy: auto, when: "args.command.contains('secret') ? 'deny' : 'allow'"}`. `ls -la` ran (`tool_result ok`); `cat secret.txt` was refused (`tool_result ok=false`, `denied by policy (agent:bash=auto)`) and the run continued. The audit chain holds both decisions as `tool::call` rows by `task:proof/proof/helper/<task>` with decision `allow` and `deny`. |
+| Git through a git grant | `git clone`, `checkout -b`, `commit`, `push` of a fresh branch (`refs/heads/molecule-proof-1792902307`) to the grant's repository `so/scratch` succeeded; the remote holds commit `cf90730` authored `daimyo-proof-helper <helper.proof@daimyo.invalid>` (the agent identity, through molecule's `agent_env`). Every request the git component made reached the remote with the grant's token. `git clone …/so/other.git` was refused by the runner (`not covered by any git grant`) before any request left it. Pushing over an existing branch with a diverged commit was refused by the remote as non-fast-forward, as it should be. |
+| Concurrency | 8 tasks at once on one runner: all `succeeded`, each with its own answer; 8.8 s for all, dominated by the model. |
+
+### 12.2 Cold start
+
+Ten one-shot tasks ("reply with just the word ok"), back to back, on the final build with the runner warm and the host otherwise idle. Two earlier runs agree on every runner-side and `starting → running` figure:
+
+| Stage | What it covers | p50 | max |
+|---|---|---|---|
+| Runner: run prepared | `POST /v1/runs`: directories, grants, A2A agent registered | 1 ms | 2 ms |
+| Runner: agent ready | `message/stream` received → the agent's first model request: a fresh wasm instance from the precompiled component, plus the agent's own setup | 2 ms | 3 ms |
+| Engine: `starting → running` | DNS lookup of the pool, `POST /v1/runs`, A2A stream opened (debug build of daimyo-server) | 34 ms | 47 ms |
+| Engine: `admitted → starting` | grant minting, dominated by LiteLLM's key creation (the same cost a pod pays; 137 ms to 785 ms) | 666 ms | 785 ms |
+| `running` → first durable agent event | the model's first answer | 164 ms | 3.1 s |
+
+For comparison, a Kata pod takes ~4.5 s to start before the agent runs (molecule design §1); the molecule run is ready ~35 ms after `starting`. With the test suite running on the same host and Postgres, `starting → running` rose to a p50 of 137 ms (max 689 ms) while the runner-side figures stayed at 2 ms, so the added time is on the engine's side, whose state transitions write to that Postgres (not profiled further). The first task after restarting both the server and the runner paid 771 ms for `starting → running` (first use of both processes; not broken down further). A hot session turn's agent was ready in 6 ms; the first turn of a session in 30 ms (it starts the journal's turn, an S3 write). The runner precompiles its components at boot in 0.8–4.3 s, and its resident memory was 425 MiB after ~20 runs and 460 MiB with 8 concurrent runs (all command components, `python3` included, held compiled).
+
+### 12.3 Found and fixed along the way
+
+- molecule's SDK streamed only deltas and the plan: no final text, tool-call or tool-result events, so nothing durable reached daimyo's task log. Fixed in molecule (`b5e6dbd`, branch `daimyo-embedder`): `EventSink` gains `text`, `tool_call` and `tool_result`, and each model message gets its own id so its final text replaces its deltas.
+- molecule's model provider read its key only from a process environment variable, and agents could not be given environment at all: fixed in molecule (`2bbb0e7`, `34d1b04`) with `provider_with_key` and `HostConfig::agent_env`.
+- A restarted runner left the dead boot's run directories behind: the runner now clears them at start.
+- Code review before the MR found, and this branch fixes:
+  - host-side workspace access (session file routes, input fetches, the session state files) followed guest-made symlinks out of `/work`, into other runs on the same runner. Every such access now resolves beneath the workspace with `cap-primitives`, the crate molecule-host scopes `/work` with; a regression test plants relative and absolute links;
+  - deleting a run (finish, close, reaper, retried start) did not wait for a running turn, whose last journal sync could then commit an empty workspace. Teardown now cancels the turn and waits for it (the hard kill bounds the wait), and a torn-down run stops journaling;
+  - the git hook matched the grant pattern on the parsed URL; it now applies the sidecar's repository-path rules (`%`, `//`, `..`, segment charset) to the path as written first;
+  - journal packing ran on the async workers all runs share; it now runs on a blocking thread;
+  - an MCP server that failed once hid every MCP tool for the rest of the run; a failing client is now dropped and reconnected, and the other servers' tools stay listed;
+  - a runner missing the pinned agent component failed the launch (409 now, and the engine tries the next runner); a missing run on a file route read as a missing file (410 now, mapped to unavailable so reads fall back to the journal);
+  - compile now also refuses `calls` and `sandboxes` on a molecule agent; the runner handles SIGTERM.
+- Not fixed (molecule's `git` component, outside daimyo): `git push origin <branch>` needs the full refspec `refs/heads/<b>:refs/heads/<b>`, `rev-parse`, `ls-remote` and `show <rev>:<path>` are unsupported, and remote-tracking refs resolve wrongly in `log`. An agent that reaches for them retries until molecule's stuck detection ends the task `needs_review`.
+
+
+### 12.4 Checks
+
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` clean after the rebase on `origin/main`; the seven chart test scripts pass.
+- The MR pipeline (fmt, clippy, build, helm-test, rust-test, rust-test-engine, python-test, ts-test, scripts-test) passed.
+- The full workspace suite run locally passed 94 of 95 test binaries after the rebase (93 of 94 before). The failing binary was `engine_test` each time, with a different single test each run (`a_severed_stream_with_the_instance_gone_ends_lost`; earlier two adoption tests). Those runs shared the dev Postgres with the proof traffic, one advisory lock waited 62 s, every one of those tests passes alone, and CI's `rust-test-engine` passed.
+- Not run: the runner image build (`build:daimyo-molecule`) does not run in MR pipelines; its first build is after merge.
 
 ## 13. Configuration
 
@@ -276,7 +326,7 @@ Runner (`daimyo-molecule.toml`):
 ```toml
 listen = "0.0.0.0:8090"
 tokenFile = "/var/run/daimyo/molecule/token"
-components = "/opt/molecule/components"   # molecule-agent.wasm plus command components
+components = "/opt/molecule/components"   # command components; agents/*.wasm are the agent components, by sha256
 runs = "/var/lib/daimyo-molecule/runs"
 maxRuns = 32
 contextWindow = 131072
@@ -288,3 +338,8 @@ Helm: `molecule.enabled` renders the StatefulSet, the headless Service, the Netw
 
 - Per-org runner pools (D-M8): recommended only if an org's threat model rules out sharing a process with another org's grants; a chart value, no customer-visible change.
 - A first-class mid-turn steer in daimyo's session API would map directly to molecule's `steer` control.
+- molecule's `git` component gaps (§12.3) belong in molecule: short refspecs in `push`, `rev-parse`, `ls-remote`, `show <rev>:<path>`, remote-tracking refs in `log`.
+- A session keeps every turn's state file (`turns/<n>.bin`), so forks and rewinds to any turn are exact; with long sessions this grows the journal. Pruning to the turns a fork can still target is a follow-up.
+- The workspace archive and file PUT routes buffer in memory (up to the 1 GiB PUT cap) in a process shared by all runs; spooling them to disk is a follow-up.
+- Per-run disk quota (`resources.workspace`) is not enforced; the pool's emptyDir size bounds all runs together (§9).
+- The proof ran the controller-free path (`reconcile_agent` into the store); an Agent CR through the controller on a cluster, and the runner image built by CI, are the first things to check on aether.

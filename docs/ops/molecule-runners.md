@@ -1,0 +1,125 @@
+# Molecule runners
+
+The molecule runner pool runs agents whose harness is `kind: molecule` as wasm
+component instances (molecule's stock `molecule-agent`) inside `daimyo-molecule`
+wasmtime runners — no pod, no Kata VM, no Kubernetes API call per run. The pool
+is a StatefulSet in the release namespace, shared by all orgs (design spec
+`docs/specs/2026-10-25-molecule-runtime-design.md`, decisions D-M1/D-M8). One
+Helm switch renders and wires everything; nothing about the pool is visible in
+any customer-facing resource — customers set `harness.kind: molecule` on their
+Agent and nothing else.
+
+## Enabling
+
+```yaml
+molecule:
+  enabled: true
+  agentComponent: molecule-agent@sha256:<hex>   # see "Pinning the agent"
+```
+
+That renders, alongside the server:
+
+- StatefulSet `<release>-daimyo-molecule` (`molecule.replicas`, default 2)
+  with each pod's run workspaces on an emptyDir sized by
+  `molecule.runs.volumeSize` (default 20Gi);
+- headless Service `<release>-daimyo-molecule` (clusterIP None, port 8090).
+  The engine resolves it on every call and gets one A record per ready runner
+  pod — the DNS answer is the live runner set;
+- Secret `<release>-daimyo-molecule-token`, generated once (`randAlphaNum 48`)
+  and preserved across upgrades via `lookup`. It mounts at
+  `/var/run/daimyo/molecule/token` into both the runners and daimyo-server;
+  engine → runner calls carry it as a bearer token;
+- NetworkPolicy admitting ingress on 8090 from daimyo-server pods only
+  (rendered when `networkPolicy.create` is on). Egress is unrestricted:
+  runners call LiteLLM, GitLab, MCP servers, the Daimyo API and S3, like task
+  pods' sidecars;
+- the runner ConfigMap and the server's `[molecule]` section
+  (`runners`/`port`/`tokenFile`), plus the `molecule` key in
+  `[harness.images]`.
+
+With `molecule.enabled: false` (the default) none of this renders and no
+`[molecule]` section exists: a molecule launch then fails with "no molecule
+runner pool configured".
+
+`molecule.enabled: true` without `agentComponent` runs the pool but leaves
+every molecule agent `Ready=False` (`HarnessImageMissing`) until the pin is
+set — the same gate as a missing harness image.
+
+## Pinning the agent
+
+`molecule.agentComponent` pins the wasm agent component by digest, exactly
+like a harness image pin (D-M4): revisions record and fingerprint it. A runner
+that does not hold the pinned digest answers 409 and the engine tries the next
+runner (so a rolling upgrade keeps placing runs); when no runner holds it the
+task fails `start`, naming the component.
+It is a wasm component digest, not an OCI image: the pre-pull DaemonSet skips
+the `molecule` key.
+
+The runner image carries the pin it was built with:
+
+```sh
+crane export "$CI_REGISTRY_IMAGE/daimyo-molecule:<sha>" - \
+  | tar -xO opt/molecule/components/agents/molecule-agent.sha256
+# molecule-agent@sha256:<hex>
+```
+
+Copy that string into `molecule.agentComponent` and upgrade. The component
+comes from so/molecule at the rev the workspace pins (`MOLECULE_REV` in the
+Dockerfile's `components` stage); bumping the runner image without updating
+`agentComponent` strands the pool unable to serve new revisions, so treat both
+as one deploy.
+
+## Sizing
+
+Per runner, `molecule.maxRuns` (default 32) bounds the runs it holds at once
+(a hot session counts while it holds its workspace). Past that the runner
+answers 503 and the engine retries another runner, then retries with backoff
+until the task deadline — a full pool delays starts, it does not fail them.
+Each run's wasm memory caps at the agent's `resources.memory` (default 2 GiB)
+but is committed lazily, so the default pod resources (500m/2Gi requests, 4
+CPU/8Gi limits) are a starting point: watch real usage and set
+`molecule.resources` from it. Run disk (workspaces, journals, snapshots) is
+bounded only by the emptyDir's `molecule.runs.volumeSize`, shared by all runs
+on one runner — raise it before raising `maxRuns`. `molecule.contextWindow`,
+`molecule.spawnMaxDepth` and `molecule.spawnMaxConcurrency` tune what every
+run is handed.
+
+## Health
+
+```sh
+kubectl -n daimyo-system get pods -l app.kubernetes.io/component=molecule
+kubectl -n daimyo-system get pod <release>-daimyo-molecule-0 \
+  -o jsonpath='{.status.conditions}'   # Ready via GET /healthz
+```
+
+`/healthz` answers `{"bootId": "<ulid>", "agents": ["sha256:<hex>", …]}`:
+each runner boot mints a new boot id, and `agents` lists the agent components
+the runner holds, which must include `molecule.agentComponent`.
+The headless Service publishes only ready pods
+(`publishNotReadyAddresses: false`), so
+`kubectl -n daimyo-system get endpoints <release>-daimyo-molecule` is the live
+set the engine sees.
+
+## Restarts
+
+Liveness is pinned to a runner instance: handles carry the runner's address
+and boot id. When a runner pod dies or restarts, its address leaves the
+Service or answers with a new boot id, so every run it held reads as lost:
+
+- one-shot tasks end `lost`;
+- a session's in-flight turn ends `lost` and the session goes `cold`; the next
+  message relaunches from the last committed journal chain. Session state and
+  workspace are journaled to the org's S3 bucket at every turn, so a restart
+  loses nothing a session has committed — it resumes from the last finished
+  turn.
+
+The emptyDir is gone with the pod; that is by design, the journal is the
+durable copy. A container restart keeps the emptyDir, so a runner clears its
+runs directory at start: those runs belonged to the previous boot. Runs no
+engine ever finishes are reaped by the runner past their deadline + 5 min.
+
+## What customers see
+
+Only `harness.kind: molecule` (and the usual harness fields). No runner
+detail, pool name or token appears in any Agent, Task or Session resource, and
+the pool needs no per-org setup.
