@@ -20,9 +20,9 @@
  * each turn; each prompt record also includes `pid` to distinguish reuse.
  */
 
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 const record = process.env["FAKE_CLI_RECORD"];
 const termMs = Number(process.env["FAKE_CLI_TERM_MS"] ?? "0");
@@ -53,7 +53,15 @@ if (persistentKind !== undefined) {
   const initial = transcriptLines();
   const session = initial.find((line) => line.session_id || line.thread_id || line.type === "session");
   let nativeId = session?.session_id ?? session?.thread_id ?? session?.id ?? "fake-session";
-  const sessionFile = join(process.cwd(), "native-session.jsonl");
+  const resume = argv[argv.indexOf("--resume") + 1];
+  const sessionDir = argv[argv.indexOf("--session-dir") + 1] ?? process.cwd();
+  const sessionFile = persistentKind === "omp" && argv.includes("--resume") && resume !== undefined
+    ? resolve(sessionDir, resume)
+    : join(process.cwd(), "native-session.jsonl");
+  if (persistentKind === "omp" && argv.includes("--resume") && !existsSync(sessionFile)) {
+    console.error(`Session "${sessionFile}" not found`);
+    process.exit(1);
+  }
   let turnId = "";
   let active = false;
   let generation = 0;

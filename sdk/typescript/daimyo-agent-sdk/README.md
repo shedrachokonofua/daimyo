@@ -81,6 +81,11 @@ reports the budget spent, and ending a structured operation with the answer
 Claude Code's schema check rejected (the engine then fails it with `schema`).
 CLI state lives under `<workspace>/.daimyo/harness`, so it survives a session
 going cold. `src/harness/main.ts` is the image entrypoint.
+Before launching an omp resume, the runner checks its transcript path (relative
+paths resolve under omp's session directory). If the file is missing, it drops
+the saved mapping, logs once, and starts fresh. This covers a prewarmed session
+that went cold before any message wrote its transcript. A live prewarmed process
+still serves its first turn normally; Claude Code continues to resume by id.
 
 ```sh
 bun test            # contract, adapter, and harness runner tests
