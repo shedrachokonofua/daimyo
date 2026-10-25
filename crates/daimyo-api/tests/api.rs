@@ -3591,13 +3591,18 @@ struct SchedulePageReader;
 
 #[async_trait::async_trait]
 impl daimyo_engine::AuthzSource for SchedulePageReader {
-    async fn authorizer(&self, _org: &OrgName) -> Result<Arc<daimyo_authz::Authorizer>, daimyo_types::problem::Problem> {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<daimyo_authz::Authorizer>, daimyo_types::problem::Problem> {
         let policies = [(
             "schedule-page-reader".to_owned(),
-            format!(r#"permit (principal is User, action == Action::"schedule::read", resource is Schedule)
+            format!(
+                r#"permit (principal is User, action == Action::"schedule::read", resource is Schedule)
                 when {{ principal.sub == "user:alice" && resource.org == "{ORG}"
                     && resource.project == "{PROJECT}" && resource.kind == "agent"
-                    && resource.owner == "{AGENT}" && ["h2-a", "h2-b", "h2-c"].contains(resource.name) }};"#),
+                    && resource.owner == "{AGENT}" && ["h2-a", "h2-b", "h2-c"].contains(resource.name) }};"#
+            ),
         )];
         Ok(Arc::new(daimyo_authz::Authorizer::new(&policies).unwrap()))
     }
@@ -5960,7 +5965,9 @@ async fn standalone_schedule_validates_all_selectable_endpoint_revisions() {
     let mut tx = fixture.store.org_tx(&org).await.unwrap();
     let mut compiled = compiled_revision();
     compiled["operations"] = json!([{"name": "other"}]);
-    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-2", "missing-operation", &compiled).await.unwrap();
+    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-2", "missing-operation", &compiled)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     for (index, weight, canary_ready, stable, canary, expected) in [
         (0, 50, true, "r-1", "r-2", StatusCode::UNPROCESSABLE_ENTITY),
@@ -5971,10 +5978,29 @@ async fn standalone_schedule_validates_all_selectable_endpoint_revisions() {
         (5, 50, false, "r-2", "r-1", StatusCode::UNPROCESSABLE_ENTITY),
     ] {
         let mut tx = fixture.store.org_tx(&org).await.unwrap();
-        daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-2", canary_ready, &json!([])).await.unwrap();
-        daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", stable, Some(canary), Some(weight)).await.unwrap();
+        daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-2", canary_ready, &json!([]))
+            .await
+            .unwrap();
+        daimyo_store::endpoints::upsert(
+            &mut tx,
+            ORG,
+            AGENT,
+            "stable",
+            stable,
+            Some(canary),
+            Some(weight),
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
-        let response = fixture.call(request("PUT", &standalone_schedule_path(&format!("canary-{index}")), Some(&token), Some(standalone_schedule_spec()))).await;
+        let response = fixture
+            .call(request(
+                "PUT",
+                &standalone_schedule_path(&format!("canary-{index}")),
+                Some(&token),
+                Some(standalone_schedule_spec()),
+            ))
+            .await;
         assert_eq!(response.status(), expected, "case {index}");
     }
 }
@@ -5986,7 +6012,14 @@ async fn standalone_schedule_recreates_deleted_cr_without_waiting_for_controller
     let fixture = Fixture::with_managed(managed.clone()).await;
     let token = fixture.issuer.token("alice", &["admin"]);
     let path = standalone_schedule_path("hourly");
-    let created = fixture.call(request("PUT", &path, Some(&token), Some(standalone_schedule_spec()))).await;
+    let created = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
     assert_eq!(created.status(), StatusCode::ACCEPTED);
     mirror_standalone_schedule(&fixture, &managed, "hourly").await;
     let old_uid = managed.object("Schedule", "hourly").unwrap()["metadata"]["uid"].clone();
@@ -5995,18 +6028,33 @@ async fn standalone_schedule_recreates_deleted_cr_without_waiting_for_controller
     sqlx::query("UPDATE schedules SET paused = true, last_slot = '20261024T000000Z', last_run_id = 'old-run' WHERE org_id = $1 AND name = 'hourly'")
         .bind(ORG).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
-    let deleted = fixture.call(request("DELETE", &path, Some(&token), None)).await;
+    let deleted = fixture
+        .call(request("DELETE", &path, Some(&token), None))
+        .await;
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
     // Kubernetes has deleted the definition, but its former runtime row remains.
-    let recreated = fixture.call(request("PUT", &path, Some(&token), Some(standalone_schedule_spec()))).await;
+    let recreated = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
     assert_eq!(recreated.status(), StatusCode::ACCEPTED);
     let doc = json_body(recreated).await;
     assert_eq!(doc["paused"], false);
     assert!(doc["lastSlot"].is_null());
     assert!(doc["lastRunId"].is_null());
-    assert_ne!(managed.object("Schedule", "hourly").unwrap()["metadata"]["uid"], old_uid);
+    assert_ne!(
+        managed.object("Schedule", "hourly").unwrap()["metadata"]["uid"],
+        old_uid
+    );
     let mut tx = fixture.store.org_tx(&org).await.unwrap();
-    let row = daimyo_store::schedules::get(&mut tx, ORG, "agent", AGENT, "hourly").await.unwrap().unwrap();
+    let row = daimyo_store::schedules::get(&mut tx, ORG, "agent", AGENT, "hourly")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.resource_uid.as_deref(), old_uid.as_str());
     assert!(row.paused, "API must not mutate stale runtime rows");
 }
@@ -6017,23 +6065,53 @@ async fn standalone_schedule_missing_patch_names_the_requested_resource() {
     seed_schedule_targets(&managed);
     let fixture = Fixture::with_managed(managed).await;
     let token = fixture.issuer.token("alice", &["admin"]);
-    let response = fixture.call(request("PATCH", &standalone_schedule_path("missing-hourly"), Some(&token), Some(json!({"cron": "0 * * * *"})))).await;
+    let response = fixture
+        .call(request(
+            "PATCH",
+            &standalone_schedule_path("missing-hourly"),
+            Some(&token),
+            Some(json!({"cron": "0 * * * *"})),
+        ))
+        .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert!(json_body(response).await["detail"].as_str().unwrap().contains("missing-hourly"));
+    assert!(
+        json_body(response).await["detail"]
+            .as_str()
+            .unwrap()
+            .contains("missing-hourly")
+    );
 }
 
 #[tokio::test]
 async fn standalone_schedule_checks_invocation_before_waiting_for_the_project_lock() {
     let managed = Arc::new(ManagedFixture::default());
     seed_schedule_targets(&managed);
-    let fixture = Fixture::build_with_managed(Arc::new(ScheduleAuthorAuthz), default_signer(), Some(managed.clone())).await;
+    let fixture = Fixture::build_with_managed(
+        Arc::new(ScheduleAuthorAuthz),
+        default_signer(),
+        Some(managed.clone()),
+    )
+    .await;
     let token = fixture.issuer.token("writer", &["writers"]);
     let org = OrgName::new(ORG).unwrap();
     let mut lock = fixture.store.org_tx(&org).await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
-        .bind(format!("daimyo-api-managed:{ORG}")).bind(PROJECT).execute(&mut *lock).await.unwrap();
-    let denied = tokio::time::timeout(std::time::Duration::from_secs(2), fixture.call(request("PUT", &standalone_schedule_path("hourly"), Some(&token), Some(standalone_schedule_spec())))).await
-        .expect("invocation denial must not wait for an unrelated project write");
+        .bind(format!("daimyo-api-managed:{ORG}"))
+        .bind(PROJECT)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let denied = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fixture.call(request(
+            "PUT",
+            &standalone_schedule_path("hourly"),
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        )),
+    )
+    .await
+    .expect("invocation denial must not wait for an unrelated project write");
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     assert!(managed.object("Schedule", "hourly").is_none());
 }
@@ -6042,7 +6120,8 @@ async fn standalone_schedule_checks_invocation_before_waiting_for_the_project_lo
 fn standalone_schedule_openapi_overlap_is_optional() {
     let schema = serde_json::to_value(
         <daimyo_api::routes::managed::ScheduleSpecDoc as utoipa::PartialSchema>::schema(),
-    ).unwrap();
+    )
+    .unwrap();
     let required = schema["required"].as_array().unwrap();
     assert!(required.contains(&json!("target")));
     assert!(required.contains(&json!("cron")));

@@ -124,14 +124,18 @@ pub async fn resolve_endpoint_candidates(
         let revision = revisions::get(conn, org, agent, &row.revision).await?;
         match revision {
             Some(revision) if runnable(&revision) => Some(parse_revision(&revision.id)?),
-            other => return Err(ResolveError::NotReady {
-                agent: agent.to_owned(),
-                endpoint: endpoint.to_owned(),
-                condition: other.as_ref().and_then(not_ready_reason),
-            }),
+            other => {
+                return Err(ResolveError::NotReady {
+                    agent: agent.to_owned(),
+                    endpoint: endpoint.to_owned(),
+                    condition: other.as_ref().and_then(not_ready_reason),
+                });
+            }
         }
     };
-    let canary = canary.map(|revision| parse_revision(&revision.id)).transpose()?;
+    let canary = canary
+        .map(|revision| parse_revision(&revision.id))
+        .transpose()?;
     Ok([stable, canary])
 }
 
@@ -145,15 +149,21 @@ async fn endpoint_row(
         return Ok(row);
     }
     if agents::get(conn, org, agent).await?.is_none() {
-        return Err(ResolveError::AgentNotFound { agent: agent.to_owned() });
+        return Err(ResolveError::AgentNotFound {
+            agent: agent.to_owned(),
+        });
     }
     if revisions::latest_ready(conn, org, agent).await?.is_none() {
         return Err(ResolveError::NotReady {
-            agent: agent.to_owned(), endpoint: endpoint.to_owned(),
+            agent: agent.to_owned(),
+            endpoint: endpoint.to_owned(),
             condition: current_not_ready(conn, org, agent).await?,
         });
     }
-    Err(ResolveError::NotFound { agent: agent.to_owned(), endpoint: endpoint.to_owned() })
+    Err(ResolveError::NotFound {
+        agent: agent.to_owned(),
+        endpoint: endpoint.to_owned(),
+    })
 }
 
 /// Whether new work may pin `revision`: ready, and not retired by a delete

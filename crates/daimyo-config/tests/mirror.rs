@@ -964,28 +964,54 @@ async fn schedule_resource_checks_all_and_only_selectable_endpoint_revisions() {
         (50, true, true, false, true, daimyo_config::TARGET_NOT_FOUND),
         (50, false, true, true, true, daimyo_config::TARGET_NOT_FOUND),
         (0, true, true, false, true, daimyo_config::SCHEDULE_READY),
-        (100, true, true, false, true, daimyo_config::TARGET_NOT_FOUND),
+        (
+            100,
+            true,
+            true,
+            false,
+            true,
+            daimyo_config::TARGET_NOT_FOUND,
+        ),
         (50, true, true, false, false, daimyo_config::SCHEDULE_READY),
         (100, false, false, true, true, daimyo_config::SCHEDULE_READY),
         (50, true, false, true, true, daimyo_config::TARGET_NOT_READY),
         (100, false, true, true, true, daimyo_config::SCHEDULE_READY),
     ] {
         let mut tx = store.engine_tx().await.unwrap();
-        for (revision, serves, ready) in [("r-1", stable_op, stable_ready), ("r-2", canary_op, canary_ready)] {
+        for (revision, serves, ready) in [
+            ("r-1", stable_op, stable_ready),
+            ("r-2", canary_op, canary_ready),
+        ] {
             sqlx::query("UPDATE revisions SET compiled = $1 WHERE org_id = $2 AND agent = 'echo' AND id = $3")
                 .bind(json!({"operations": [{"name": if serves {"ask"} else {"other"}}]}))
                 .bind(ORG).bind(revision).execute(&mut *tx).await.unwrap();
             daimyo_store::revisions::set_ready(&mut tx, ORG, "echo", revision, ready, &json!([]))
-                .await.unwrap();
+                .await
+                .unwrap();
         }
-        daimyo_store::endpoints::upsert(&mut tx, ORG, "echo", "stable", "r-1", Some("r-2"), Some(weight))
-            .await.unwrap();
+        daimyo_store::endpoints::upsert(
+            &mut tx,
+            ORG,
+            "echo",
+            "stable",
+            "r-1",
+            Some("r-2"),
+            Some(weight),
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
-        let conditions = daimyo_config::reconcile_schedule(&store, &org, &resource, Utc::now()).await.unwrap();
-        assert_eq!(conditions[0].reason, expected,
-            "weight={weight} stable=({stable_op},{stable_ready}) canary=({canary_op},{canary_ready}): {conditions:?}");
-        assert_eq!(schedule_row(&store, "echo", "hourly").await.target_ready,
-            expected == daimyo_config::SCHEDULE_READY);
+        let conditions = daimyo_config::reconcile_schedule(&store, &org, &resource, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            conditions[0].reason, expected,
+            "weight={weight} stable=({stable_op},{stable_ready}) canary=({canary_op},{canary_ready}): {conditions:?}"
+        );
+        assert_eq!(
+            schedule_row(&store, "echo", "hourly").await.target_ready,
+            expected == daimyo_config::SCHEDULE_READY
+        );
         if expected != daimyo_config::SCHEDULE_READY {
             assert_no_schedule_fire(&store).await;
         }

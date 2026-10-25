@@ -1980,7 +1980,9 @@ where
                     for (org, name) in removed {
                         if K::KIND == MirroredKind::Agent
                             && let Ok(org_name) = OrgName::new(org.clone())
-                            && let Err(err) = refresh_agent_schedules(&store, &client, &config, &org_name, &name).await
+                            && let Err(err) =
+                                refresh_agent_schedules(&store, &client, &config, &org_name, &name)
+                                    .await
                         {
                             tracing::warn!(error = %err, "relisted agent schedule refresh failed");
                         }

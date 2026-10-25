@@ -74,8 +74,13 @@ pub(crate) async fn reconcile_current_schedule(
         .await
         .map_err(StoreError::from)?;
         if let Some(previous) = previous.filter(|previous| previous != &uid) {
-            daimyo_store::schedules::delete_resource(&mut *tx, org.as_str(), &name, Some(&previous))
-                .await?;
+            daimyo_store::schedules::delete_resource(
+                &mut *tx,
+                org.as_str(),
+                &name,
+                Some(&previous),
+            )
+            .await?;
         }
     }
     let problems = validate_schedule_resource(&name, &schedule.spec);
@@ -139,29 +144,31 @@ async fn resolve_target(
         });
     }
     let endpoint = spec.target.endpoint.as_deref().unwrap_or("stable");
-    let revisions = match resolve_endpoint_candidates(&mut *tx, org.as_str(), agent_name, endpoint)
-    .await
-    {
-        Ok(revisions) => revisions,
-        Err(ResolveError::Store(error)) => return Err(error.into()),
-        Err(ResolveError::AgentNotFound { .. } | ResolveError::NotFound { .. }) => {
-            return Ok(Target::Unavailable {
-                reason: TARGET_NOT_FOUND.into(),
-                message: format!("endpoint {endpoint} of {agent_name} not found"),
-            });
-        }
-        Err(ResolveError::NotReady { condition, .. }) => {
-            let message = condition
-                .map(|reason| reason.message)
-                .unwrap_or_else(|| format!("endpoint {endpoint} of {agent_name} is not ready"));
-            return Ok(Target::Unavailable {
-                reason: TARGET_NOT_READY.into(),
-                message,
-            });
-        }
-    };
+    let revisions =
+        match resolve_endpoint_candidates(&mut *tx, org.as_str(), agent_name, endpoint).await {
+            Ok(revisions) => revisions,
+            Err(ResolveError::Store(error)) => return Err(error.into()),
+            Err(ResolveError::AgentNotFound { .. } | ResolveError::NotFound { .. }) => {
+                return Ok(Target::Unavailable {
+                    reason: TARGET_NOT_FOUND.into(),
+                    message: format!("endpoint {endpoint} of {agent_name} not found"),
+                });
+            }
+            Err(ResolveError::NotReady { condition, .. }) => {
+                let message = condition
+                    .map(|reason| reason.message)
+                    .unwrap_or_else(|| format!("endpoint {endpoint} of {agent_name} is not ready"));
+                return Ok(Target::Unavailable {
+                    reason: TARGET_NOT_READY.into(),
+                    message,
+                });
+            }
+        };
     for revision in revisions.into_iter().flatten() {
-        let Some(row) = daimyo_store::revisions::get(&mut *tx, org.as_str(), agent_name, revision.as_str()).await? else {
+        let Some(row) =
+            daimyo_store::revisions::get(&mut *tx, org.as_str(), agent_name, revision.as_str())
+                .await?
+        else {
             return Ok(Target::Unavailable {
                 reason: TARGET_NOT_FOUND.into(),
                 message: format!("revision {revision} of {agent_name} not found"),
@@ -174,10 +181,15 @@ async fn resolve_target(
             });
         }
         let operation = spec.target.operation.as_str();
-        let served = row.compiled.get("operations").and_then(|value| value.as_array())
-            .is_some_and(|operations| operations.iter().any(|entry| {
-                entry.get("name").and_then(|name| name.as_str()) == Some(operation)
-            }));
+        let served = row
+            .compiled
+            .get("operations")
+            .and_then(|value| value.as_array())
+            .is_some_and(|operations| {
+                operations.iter().any(|entry| {
+                    entry.get("name").and_then(|name| name.as_str()) == Some(operation)
+                })
+            });
         if !served {
             return Ok(Target::Unavailable {
                 reason: TARGET_NOT_FOUND.into(),
