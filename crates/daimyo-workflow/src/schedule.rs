@@ -390,8 +390,7 @@ async fn fire_one(
             || row.timezone != schedule.timezone
             || row.jitter_secs != schedule.jitter_secs
             || row.overlap != schedule.overlap
-    })
-    {
+    }) {
         return Ok(PENDING);
     }
     let paused = current.map(|row| row.paused);

@@ -1194,7 +1194,10 @@ async fn schedules_managed_writes_print_documents_and_delete_without_json() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    let file = std::env::temp_dir().join(format!("daimyoctl-schedule-{}.json", ulid::Ulid::generate()));
+    let file = std::env::temp_dir().join(format!(
+        "daimyoctl-schedule-{}.json",
+        ulid::Ulid::generate()
+    ));
     for (verb, body, expected) in [
         ("put", spec, document),
         (

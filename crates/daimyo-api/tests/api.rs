@@ -5885,7 +5885,14 @@ async fn standalone_schedule_recovery_document_recomputes_next_fire_and_keeps_ru
     let fixture = Fixture::with_managed(managed.clone()).await;
     let token = fixture.issuer.token("alice", &["admin"]);
     let path = standalone_schedule_path("hourly");
-    let created = fixture.call(request("PUT", &path, Some(&token), Some(standalone_schedule_spec()))).await;
+    let created = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(standalone_schedule_spec()),
+        ))
+        .await;
     assert_eq!(created.status(), StatusCode::ACCEPTED);
     mirror_standalone_schedule(&fixture, &managed, "hourly").await;
     let org = OrgName::new(ORG).unwrap();
@@ -5894,17 +5901,29 @@ async fn standalone_schedule_recovery_document_recomputes_next_fire_and_keeps_ru
         .bind(ORG).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let before = chrono::Utc::now();
-    let updated = fixture.call(request("PATCH", &path, Some(&token), Some(json!({"input": {"text": "recovered"}})))).await;
+    let updated = fixture
+        .call(request(
+            "PATCH",
+            &path,
+            Some(&token),
+            Some(json!({"input": {"text": "recovered"}})),
+        ))
+        .await;
     assert_eq!(updated.status(), StatusCode::ACCEPTED);
     let doc = json_body(updated).await;
-    let next = chrono::DateTime::parse_from_rfc3339(doc["nextFireAt"].as_str().unwrap()).unwrap().with_timezone(&chrono::Utc);
+    let next = chrono::DateTime::parse_from_rfc3339(doc["nextFireAt"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&chrono::Utc);
     assert!(next > before);
     assert_eq!(doc["paused"], true);
     assert_eq!(doc["lastSlot"], "20261024T000000Z");
     assert_eq!(doc["lastRunId"], "previous-run");
     // A response does not publish the recovered definition into firing state.
     let mut tx = fixture.store.org_tx(&org).await.unwrap();
-    let row = daimyo_store::schedules::get(&mut tx, ORG, "agent", AGENT, "hourly").await.unwrap().unwrap();
+    let row = daimyo_store::schedules::get(&mut tx, ORG, "agent", AGENT, "hourly")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!row.target_ready);
     assert!(row.next_fire_at < before);
 }

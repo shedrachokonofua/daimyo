@@ -1440,7 +1440,9 @@ async fn claimed_definitions_wait_for_config_updates_and_revalidate() {
             seed(&fixture.store, "hourly", "0 * * * *", false, slot).await;
         } else {
             let mut tx = fixture.store.engine_tx().await.unwrap();
-            schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+            schedules::upsert_resource(&mut tx, ORG, &definition)
+                .await
+                .unwrap();
             tx.commit().await.unwrap();
         }
 
@@ -1470,17 +1472,31 @@ async fn claimed_definitions_wait_for_config_updates_and_revalidate() {
             "unavailable" => definition.target_ready = false,
             "overlap" => definition.entry.overlap = "allow".into(),
             "source" => {
-                schedules::delete_owner(&mut update, ORG, KIND_AGENT, "echo").await.unwrap();
+                schedules::delete_owner(&mut update, ORG, KIND_AGENT, "echo")
+                    .await
+                    .unwrap();
                 definition.project = "marrow".into();
             }
             _ => unreachable!(),
         }
-        schedules::upsert_resource(&mut update, ORG, &definition).await.unwrap();
+        schedules::upsert_resource(&mut update, ORG, &definition)
+            .await
+            .unwrap();
         update.commit().await.unwrap();
-        assert_eq!(fire.await.unwrap().unwrap(), 0, "stale {change} claim must not fire");
+        assert_eq!(
+            fire.await.unwrap().unwrap(),
+            0,
+            "stale {change} claim must not fire"
+        );
         assert!(launcher.starts().is_empty());
         let mut tx = fixture.store.engine_tx().await.unwrap();
-        let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "hourly").await.unwrap().unwrap();
-        assert!(row.last_slot.is_none(), "stale {change} claim must not consume a slot");
+        let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "hourly")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            row.last_slot.is_none(),
+            "stale {change} claim must not consume a slot"
+        );
     }
 }
