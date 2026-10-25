@@ -233,3 +233,180 @@ async fn disable(store: &Store, org: &OrgName, name: &str, uid: &str) -> Result<
         .map_err(daimyo_store::StoreError::from)?;
     Ok(())
 }
+
+/// A lifecycle request cannot produce a valid managed CR write.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ScheduleLifecycleError {
+    /// The requested definition is invalid.
+    #[error("{0}")]
+    Invalid(String),
+    /// The live object changed or is not owned by this installation.
+    #[error("{0}")]
+    Conflict(String),
+}
+
+/// A requested standalone schedule definition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateSchedule {
+    /// CR name.
+    pub name: String,
+    /// Target project.
+    pub project: String,
+    /// Target agent.
+    pub agent: String,
+    /// Target operation.
+    pub operation: String,
+    /// Five-field cron.
+    pub cron: String,
+    /// IANA timezone; UTC when absent.
+    pub timezone: Option<String>,
+    /// Static JSON input.
+    pub input: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Overlap behavior.
+    pub overlap: ScheduleOverlap,
+    /// Maximum fire jitter.
+    pub jitter: Option<daimyo_types::crd::Duration>,
+}
+
+/// A partial replacement of a managed schedule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdateSchedule {
+    /// Expected live resource version.
+    pub resource_version: String,
+    /// Fields present in the patch.
+    pub change: ScheduleChange,
+}
+
+/// Mutable schedule fields.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScheduleChange {
+    /// Replacement cron.
+    pub cron: Option<String>,
+    /// Replacement timezone.
+    pub timezone: Option<String>,
+    /// Replacement input; `Some(None)` removes it.
+    pub input: Option<Option<serde_json::Map<String, serde_json::Value>>>,
+    /// Replacement overlap.
+    pub overlap: Option<ScheduleOverlap>,
+    /// Replacement jitter.
+    pub jitter: Option<Option<daimyo_types::crd::Duration>>,
+}
+
+/// Builds and changes standalone schedule CRs. Kubernetes apply remains outside
+/// this type so tests can prove the document and concurrency contract directly.
+#[derive(Clone, Debug)]
+pub struct ScheduleLifecycle {
+    instance: String,
+}
+
+impl ScheduleLifecycle {
+    /// A lifecycle bound to one installation.
+    pub fn new(instance: impl Into<String>) -> Self {
+        Self { instance: instance.into() }
+    }
+
+    /// The create document, rejected before any write when invalid.
+    pub fn create(&self, org: &OrgName, request: &CreateSchedule) -> Result<serde_json::Value, ScheduleLifecycleError> {
+        let spec = spec_from_create(request)?;
+        reject_invalid(&request.name, &spec)?;
+        Ok(document(org, &self.instance, &request.name, &spec))
+    }
+
+    /// Applies a patch to the live CR. A mismatched version is a conflict and
+    /// a GitOps-owned CR cannot be changed.
+    pub fn update(
+        &self,
+        live: &serde_json::Value,
+        request: &UpdateSchedule,
+    ) -> Result<serde_json::Value, ScheduleLifecycleError> {
+        ensure_managed(live, &self.instance)?;
+        if live["metadata"]["resourceVersion"].as_str() != Some(request.resource_version.as_str()) {
+            return Err(ScheduleLifecycleError::Conflict("resource version changed".into()));
+        }
+        let mut spec: ScheduleResourceSpec = serde_json::from_value(live["spec"].clone())
+            .map_err(|error| ScheduleLifecycleError::Invalid(error.to_string()))?;
+        request.change.apply(&mut spec);
+        reject_invalid(&live["metadata"]["name"].as_str().unwrap_or_default(), &spec)?;
+        let mut document = live.clone();
+        document["spec"] = serde_json::to_value(spec).expect("validated spec serializes");
+        Ok(document)
+    }
+
+    /// Checks that a delete addresses the exact live managed object.
+    pub fn delete(
+        &self,
+        live: &serde_json::Value,
+        uid: &str,
+        resource_version: &str,
+    ) -> Result<(), ScheduleLifecycleError> {
+        ensure_managed(live, &self.instance)?;
+        if live["metadata"]["uid"].as_str() != Some(uid)
+            || live["metadata"]["resourceVersion"].as_str() != Some(resource_version)
+        {
+            return Err(ScheduleLifecycleError::Conflict("live object changed".into()));
+        }
+        Ok(())
+    }
+}
+
+impl ScheduleChange {
+    fn apply(&self, spec: &mut ScheduleResourceSpec) {
+        if let Some(cron) = &self.cron { spec.cron.clone_from(cron); }
+        if let Some(timezone) = &self.timezone { spec.timezone = Some(timezone.clone()); }
+        if let Some(input) = &self.input { spec.input.clone_from(input); }
+        if let Some(overlap) = self.overlap { spec.overlap = overlap; }
+        if let Some(jitter) = &self.jitter { spec.jitter.clone_from(jitter); }
+    }
+}
+
+fn spec_from_create(request: &CreateSchedule) -> Result<ScheduleResourceSpec, ScheduleLifecycleError> {
+    Ok(ScheduleResourceSpec {
+        project: request.project.parse().map_err(|error: daimyo_types::ids::IdError| ScheduleLifecycleError::Invalid(error.to_string()))?,
+        target: daimyo_types::crd::ScheduleTargetSpec {
+            agent: request.agent.parse().map_err(|error: daimyo_types::ids::IdError| ScheduleLifecycleError::Invalid(error.to_string()))?,
+            operation: request.operation.parse().map_err(|error: daimyo_types::ids::IdError| ScheduleLifecycleError::Invalid(error.to_string()))?,
+            endpoint: None,
+        },
+        cron: request.cron.clone(),
+        timezone: request.timezone.clone(),
+        input: request.input.clone(),
+        overlap: request.overlap,
+        jitter: request.jitter,
+    })
+}
+
+fn document(org: &OrgName, instance: &str, name: &str, spec: &ScheduleResourceSpec) -> serde_json::Value {
+    serde_json::json!({
+        "apiVersion": "daimyo.shdr.ch/v1alpha1",
+        "kind": "Schedule",
+        "metadata": {
+            "name": name,
+            "namespace": daimyo_types::crd::config_namespace(org),
+            "labels": {
+                "daimyo.shdr.ch/org": org.as_str(),
+                "daimyo.shdr.ch/project": spec.project.as_str(),
+                "daimyo.shdr.ch/managed-by": "api",
+                "daimyo.shdr.ch/instance": instance
+            }
+        },
+        "spec": spec
+    })
+}
+
+fn ensure_managed(live: &serde_json::Value, instance: &str) -> Result<(), ScheduleLifecycleError> {
+    let labels = &live["metadata"]["labels"];
+    if labels["daimyo.shdr.ch/managed-by"].as_str() != Some("api")
+        || labels["daimyo.shdr.ch/instance"].as_str() != Some(instance)
+    {
+        return Err(ScheduleLifecycleError::Conflict("schedule is not managed by this installation".into()));
+    }
+    Ok(())
+}
+
+fn reject_invalid(name: &str, spec: &ScheduleResourceSpec) -> Result<(), ScheduleLifecycleError> {
+    let conditions = validate_schedule_resource(name, spec);
+    if conditions.iter().any(|condition| condition.status == "False") {
+        return Err(ScheduleLifecycleError::Invalid(conditions[0].message.clone()));
+    }
+    Ok(())
+}

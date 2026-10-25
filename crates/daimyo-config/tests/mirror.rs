@@ -630,3 +630,43 @@ async fn schedule_resource_rejects_a_target_in_another_project() {
     .unwrap();
     assert_eq!(conditions[0].reason, daimyo_config::TARGET_NOT_FOUND);
 }
+
+fn lifecycle_request() -> daimyo_config::CreateSchedule {
+    daimyo_config::CreateSchedule {
+        name: "hourly".into(),
+        project: "marrow".into(),
+        agent: "echo".into(),
+        operation: "ask".into(),
+        cron: "0 * * * *".into(),
+        timezone: Some("UTC".into()),
+        input: None,
+        overlap: daimyo_types::crd::ScheduleOverlap::Skip,
+        jitter: None,
+    }
+}
+
+#[test]
+fn schedule_lifecycle_creates_an_installation_owned_document() {
+    let lifecycle = daimyo_config::ScheduleLifecycle::new("test-install");
+    let document = lifecycle
+        .create(&OrgName::new(ORG).unwrap(), &lifecycle_request())
+        .unwrap();
+    assert_eq!(document["metadata"]["labels"]["daimyo.shdr.ch/instance"], "test-install");
+    assert_eq!(document["spec"]["target"]["operation"], "ask");
+}
+
+#[test]
+fn schedule_lifecycle_rejects_a_stale_or_gitops_update() {
+    let lifecycle = daimyo_config::ScheduleLifecycle::new("test-install");
+    let mut live = lifecycle.create(&OrgName::new(ORG).unwrap(), &lifecycle_request()).unwrap();
+    live["metadata"]["resourceVersion"] = json!("1");
+    live["metadata"]["uid"] = json!("uid-1");
+    let stale = lifecycle.update(&live, &daimyo_config::UpdateSchedule {
+        resource_version: "2".into(),
+        change: daimyo_config::ScheduleChange { cron: Some("15 * * * *".into()), ..Default::default() },
+    });
+    assert!(matches!(stale, Err(daimyo_config::ScheduleLifecycleError::Conflict(_))));
+    live["metadata"]["labels"]["daimyo.shdr.ch/managed-by"] = json!("gitops");
+    let foreign = lifecycle.delete(&live, "uid-1", "1");
+    assert!(matches!(foreign, Err(daimyo_config::ScheduleLifecycleError::Conflict(_))));
+}
