@@ -287,6 +287,30 @@ async fn task_say(mut say: Say) {
         false,
     ))
     .await;
+    // A `toolResult` input carries the content blocks a preserved MCP tool
+    // result would (§13.4): the call and its result are progress events
+    // before the turn settles.
+    if let Some(blocks) = say.input.get("toolResult") {
+        emit(status_event(
+            &say.task_id,
+            &say.context_id,
+            TaskState::Working,
+            Some(json!({"type": "tool_call", "id": "call-1", "name": "write",
+                "args": {"path": "xd://mcp__agents_trip_planner_ask"}})),
+            false,
+        ))
+        .await;
+        emit(status_event(
+            &say.task_id,
+            &say.context_id,
+            TaskState::Working,
+            Some(json!({"type": "tool_result", "id": "call-1", "ok": true,
+                "summary": "the delegated agent answered",
+                "result": blocks.clone()})),
+            false,
+        ))
+        .await;
+    }
 
     let mut left = Duration::from_millis(say.sleep_ms);
     loop {
