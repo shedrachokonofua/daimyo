@@ -5877,3 +5877,34 @@ async fn standalone_schedule_retarget_returns_new_definition_with_existing_pause
             .paused
     );
 }
+
+#[tokio::test]
+async fn standalone_schedule_recovery_document_recomputes_next_fire_and_keeps_runtime_history() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let path = standalone_schedule_path("hourly");
+    let created = fixture.call(request("PUT", &path, Some(&token), Some(standalone_schedule_spec()))).await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    mirror_standalone_schedule(&fixture, &managed, "hourly").await;
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    sqlx::query("UPDATE schedules SET target_ready = false, paused = true, next_fire_at = now() - interval '1 day', last_slot = '20261024T000000Z', last_run_id = 'previous-run' WHERE org_id = $1 AND name = 'hourly'")
+        .bind(ORG).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let before = chrono::Utc::now();
+    let updated = fixture.call(request("PATCH", &path, Some(&token), Some(json!({"input": {"text": "recovered"}})))).await;
+    assert_eq!(updated.status(), StatusCode::ACCEPTED);
+    let doc = json_body(updated).await;
+    let next = chrono::DateTime::parse_from_rfc3339(doc["nextFireAt"].as_str().unwrap()).unwrap().with_timezone(&chrono::Utc);
+    assert!(next > before);
+    assert_eq!(doc["paused"], true);
+    assert_eq!(doc["lastSlot"], "20261024T000000Z");
+    assert_eq!(doc["lastRunId"], "previous-run");
+    // A response does not publish the recovered definition into firing state.
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    let row = daimyo_store::schedules::get(&mut tx, ORG, "agent", AGENT, "hourly").await.unwrap().unwrap();
+    assert!(!row.target_ready);
+    assert!(row.next_fire_at < before);
+}
