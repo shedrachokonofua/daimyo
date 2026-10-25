@@ -410,11 +410,14 @@ describe("prewarmed session startup", () => {
     expect(() => process.kill(boot!.pid, 0)).toThrow(); // the idle prewarm is not leaked
   });
 
-  test.each([false, true])("a missing omp transcript starts fresh (prewarm: %s)", async (prewarm) => {
+  test.each([
+    [false, "absolute"], [true, "absolute"],
+    [false, "relative"], [true, "relative"],
+  ] as const)("a missing omp transcript starts fresh (prewarm: %s, path: %s)", async (prewarm, pathKind) => {
     const session = { id: "missing-native", turn: 1, resumed: true };
     const stateDir = join(dir, "workspace", ".daimyo", "harness");
     mkdirSync(stateDir, { recursive: true });
-    const missing = join(stateDir, "omp", "sessions", "never-written.jsonl");
+    const missing = pathKind === "absolute" ? join(stateDir, "omp", "sessions", "never-written.jsonl") : "never-written.jsonl";
     // A fork can inherit the parent's only mapping, rather than its own key.
     writeFileSync(join(stateDir, "sessions.json"), JSON.stringify({ parent: missing }));
     const agent = agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp", prewarmSession: prewarm ? session.id : undefined });

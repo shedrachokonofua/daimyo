@@ -522,10 +522,12 @@ impl Guard {
                 .await
                 .map_err(|err| err.to_string())?;
         let mut pod_row = row.clone();
-        if row.pod_handle.is_some()
-            && let Some(revision) = pod_revision
+        // Resume intent clears the handle before relaunch. A hot session
+        // must still recover the old bundle if that launch is retried.
+        if (row.pod_handle.is_some() || row.state == SessionState::Hot)
+            && let Some(revision) = &pod_revision
         {
-            pod_row.revision = revision;
+            pod_row.revision = revision.clone();
         }
         let compiled = load_compiled(&mut tx, &pod_row).await?;
         drop(tx);
@@ -533,7 +535,12 @@ impl Guard {
             deps: deps.clone(),
             row,
             compiled,
-            pod_revision: pod_row.revision,
+            // Unknown legacy pod revisions must cycle at the next fresh turn.
+            pod_revision: if pod_row.pod_handle.is_some() && pod_revision.is_none() {
+                String::new()
+            } else {
+                pod_row.revision
+            },
             resumed: false,
             failed: 0,
             lost: CancellationToken::new(),
@@ -812,6 +819,11 @@ impl Guard {
         }
         // A missing handle with pending intent is not another pod loss.
         self.recover_resume().await?;
+        // Legacy pods have no recorded revision. Their compiled fallback is
+        // the pointer revision; never persist the fresh-turn cycle sentinel.
+        if self.pod_revision.is_empty() {
+            self.pod_revision = self.row.revision.clone();
+        }
         // A vanished pod needs no upgrade cycle. Durable in-flight work still
         // resumes on its original revision; an idle replacement starts current.
         if self.resume_turn.is_none() && self.row.revision != self.pod_revision {
@@ -3458,8 +3470,14 @@ impl Guard {
             .map_err(|e: daimyo_types::ids::IdError| e.to_string())
     }
     fn revision(&self) -> Result<RevisionId, String> {
-        self.row
-            .revision
+        // The pointer can advance while a turn still runs (or resumes) on
+        // the old bundle. Unknown legacy pods retain the pointer fallback.
+        let revision = if self.pod_revision.is_empty() {
+            &self.row.revision
+        } else {
+            &self.pod_revision
+        };
+        revision
             .parse()
             .map_err(|e: daimyo_types::ids::IdError| e.to_string())
     }

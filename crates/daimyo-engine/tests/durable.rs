@@ -526,10 +526,28 @@ impl Backend for DurableBackend {
 
     async fn exec_in_sidecar(
         &self,
-        _handle: &Handle,
-        _args: &[String],
+        handle: &Handle,
+        args: &[String],
         _timeout: Duration,
     ) -> Result<std::process::Output, LaunchError> {
+        if args.first().map(String::as_str) == Some("snapshot") {
+            let task = task_of(handle)?;
+            if !self
+                .agents
+                .lock()
+                .expect("backend lock")
+                .contains_key(&task)
+            {
+                return Err(LaunchError::Handle("snapshot pod is gone".to_owned()));
+            }
+            // Match FakeBackend's snapshot response. Revision-cycle tests
+            // restore the planted journal, not an uploaded workspace archive.
+            return Ok(std::process::Output {
+                status: std::process::ExitStatus::default(),
+                stdout: br#"{"bytes":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#.to_vec(),
+                stderr: Vec::new(),
+            });
+        }
         Err(LaunchError::Handle(
             "the durable backend has no sidecar".to_owned(),
         ))
@@ -1730,6 +1748,151 @@ async fn a_session_pod_deleted_mid_turn_resumes_same_task_and_serializes_next_tu
 #[tokio::test]
 async fn a_session_relaunch_failure_retries_the_persisted_resume_intent_once() {
     session_resume_completes(true).await;
+}
+
+#[tokio::test]
+async fn an_upgraded_session_resumes_on_its_pod_revision_then_cycles_the_queued_turn() {
+    upgraded_session_resume_revision(false, false).await;
+}
+
+#[tokio::test]
+async fn an_upgraded_session_adopted_after_pod_loss_keeps_its_resume_revision() {
+    upgraded_session_resume_revision(true, false).await;
+}
+
+#[tokio::test]
+async fn an_upgraded_session_relaunch_retry_keeps_its_resume_revision() {
+    upgraded_session_resume_revision(false, true).await;
+}
+
+async fn upgraded_session_resume_revision(restart: bool, fail_relaunch_once: bool) {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let mut tx = rig.store.engine_tx().await.expect("tx");
+    seed_grader(&mut tx, &rig.org, &rig.project).await;
+    tx.commit().await.expect("grader seeded");
+    let deps = rig.deps(Duration::from_secs(2));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let interrupted = rig
+        .send_turn(&service, &created.id, json!({"turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps.clone());
+    rig.wait_delivery(&interrupted, 1).await;
+    plant_session_journal(&created.id, 1).await;
+    let (engine, shutdown) = if restart {
+        shutdown.cancel();
+        engine.await.expect("session engine stops");
+        (None, None)
+    } else {
+        (Some(engine), Some(shutdown))
+    };
+    let mut tx = rig.store.engine_tx().await.expect("tx");
+    sqlx::query("INSERT INTO revisions (org_id, agent, id, content_hash, compiled, ready) SELECT org_id, agent, 'r-2', 'new-hash', jsonb_set(jsonb_set(compiled, '{image}', '\"registry.example/marrow@sha256:new\"'), '{calls}', '[]'), ready FROM revisions WHERE org_id = $1 AND agent = $2 AND id = 'r-1'")
+        .bind(ORG).bind(AGENT).execute(&mut *tx).await.expect("new revision");
+    daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", "r-2", None, None)
+        .await
+        .expect("endpoint upgraded");
+    tx.commit().await.expect("revision seeded");
+    service
+        .upgrade(&rig.principal(), &created.id)
+        .await
+        .expect("upgraded");
+    let next = rig
+        .send_turn(&service, &created.id, json!({"mode": "echo", "turn": 2}))
+        .await;
+    assert_eq!(rig.row(&next).await.state, TaskState::Pending);
+    if fail_relaunch_once {
+        rig.backend.fail_starts.store(1, Ordering::SeqCst);
+    }
+    rig.backend.kill(created.id.as_str());
+    let (engine, shutdown) = match (engine, shutdown) {
+        (Some(engine), Some(shutdown)) => (engine, shutdown),
+        _ => start_session_engine(deps),
+    };
+    assert_eq!(rig.terminal(&interrupted).await.state, TaskState::Succeeded);
+    assert_eq!(rig.terminal(&next).await.state, TaskState::Succeeded);
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+
+    let seen = rig.seen();
+    assert_eq!(seen.len(), 3, "original, resumed, queued deliveries only");
+    assert_eq!(seen[0].task.revision.as_str(), "r-1");
+    assert_eq!(seen[1].task.id, interrupted);
+    assert!(seen[1].task.resume.is_some());
+    assert_eq!(
+        seen[1].task.revision.as_str(),
+        "r-1",
+        "resume context names its compiled revision"
+    );
+    assert_eq!(seen[2].task.id, next);
+    assert_eq!(seen[2].task.revision.as_str(), "r-2");
+    assert!(seen[2].task.resume.is_none());
+    let specs = rig.backend.specs(created.id.as_str());
+    assert_eq!(
+        specs.len(),
+        3,
+        "resume old bundle, then cycle for fresh work"
+    );
+    assert_eq!(specs[1].image, specs[0].image);
+    assert_eq!(specs[2].image, "registry.example/marrow@sha256:new");
+    assert!(
+        !specs[0].grants.calls.is_empty(),
+        "old revision resolves grader.grade"
+    );
+    assert_eq!(
+        specs[1].grants.calls, specs[0].grants.calls,
+        "MintContext resolves the resumed revision's calls"
+    );
+    assert!(
+        specs[2].grants.calls.is_empty(),
+        "fresh turn uses new revision's grants"
+    );
+}
+
+#[tokio::test]
+async fn a_legacy_session_with_unknown_pod_revision_can_resume_a_durable_turn() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(2));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let turn = rig
+        .send_turn(&service, &created.id, json!({"turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps.clone());
+    rig.wait_delivery(&turn, 1).await;
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+    let mut tx = rig.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE sessions SET pod_revision = NULL WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut *tx)
+        .await
+        .expect("legacy pod");
+    tx.commit().await.expect("legacy revision cleared");
+    rig.backend.kill(created.id.as_str());
+    let (engine, shutdown) = start_session_engine(deps);
+    assert_eq!(rig.terminal(&turn).await.state, TaskState::Succeeded);
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+    assert_eq!(rig.seen()[1].task.revision.as_str(), "r-1");
+    let mut tx = rig.store.engine_tx().await.expect("tx");
+    let revision: Option<String> =
+        sqlx::query_scalar("SELECT pod_revision FROM sessions WHERE id = $1")
+            .bind(created.id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .expect("replacement revision");
+    assert_eq!(
+        revision.as_deref(),
+        Some("r-1"),
+        "replacement records a valid revision, not the cycle sentinel"
+    );
 }
 
 /// A delivered turn whose pod goes while the adopting replica is reattaching

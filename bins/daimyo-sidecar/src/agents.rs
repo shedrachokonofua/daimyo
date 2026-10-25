@@ -204,12 +204,28 @@ impl Body for CallBody {
 }
 
 async fn api_json(request: reqwest::RequestBuilder) -> Result<Value, String> {
-    request
-        .send()
-        .await
-        .map_err(|err| err.to_string())?
-        .error_for_status()
-        .map_err(|err| err.to_string())?
+    let response = request.send().await.map_err(|err| err.to_string())?;
+    response_json(response).await
+}
+
+async fn checked_response(response: reqwest::Response) -> Result<reqwest::Response, String> {
+    if let Err(err) = response.error_for_status_ref() {
+        let message = err.to_string();
+        // Only expose the API's Problem detail, never response headers or raw bodies.
+        let problem = response.json::<Value>().await.ok();
+        return Err(
+            match problem.as_ref().and_then(|value| value["detail"].as_str()) {
+                Some(detail) => format!("{message}: {detail}"),
+                None => message,
+            },
+        );
+    }
+    Ok(response)
+}
+
+async fn response_json(response: reqwest::Response) -> Result<Value, String> {
+    checked_response(response)
+        .await?
         .json()
         .await
         .map_err(|err| err.to_string())
@@ -231,7 +247,7 @@ async fn run_call(
     ));
     // Do not abandon creation on disconnect: once its id is known we can
     // cancel even a child admitted while the client was going away.
-    let task = api_json(
+    let mut task = api_json(
         client()
             .post(format!(
                 "{base}/v1/orgs/{org}/projects/{project}/agents/{}/operations/{}/tasks",
@@ -241,17 +257,28 @@ async fn run_call(
             .json(&json!({"input":input})),
     )
     .await?;
-    let child = task["id"].as_str().ok_or("task creation returned no id")?;
-    tokio::select! {
+    let child = task["id"]
+        .as_str()
+        .ok_or("task creation returned no id")?
+        .to_owned();
+    let result = tokio::select! {
         biased;
-        _ = cancel.cancelled() => {
-            if let Err(err) = client().post(format!("{base}/v1/tasks/{child}:cancel")).send().await.and_then(reqwest::Response::error_for_status) {
-                tracing::warn!(task = child, error = %err, "could not cancel disconnected agent tool child");
-            }
-            Err("agent tool client disconnected".to_owned())
-        }
-        result = wait_child(&base, child, task.clone()) => result,
+        _ = cancel.cancelled() => Err("agent tool client disconnected".to_owned()),
+        result = wait_child(&base, &child, &mut task) => result,
+    };
+    // A final following error relinquishes ownership just like a disconnect.
+    // Terminal child failures are outcomes, not a reason to cancel finished work.
+    if result.is_err()
+        && !terminal(&task)
+        && let Err(err) = client()
+            .post(format!("{base}/v1/tasks/{child}:cancel"))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+    {
+        tracing::warn!(task = child, error = %err, "could not cancel abandoned agent tool child");
     }
+    result
 }
 
 fn terminal(task: &Value) -> bool {
@@ -262,22 +289,41 @@ fn terminal(task: &Value) -> bool {
     })
 }
 
-async fn wait_child(base: &str, child: &str, mut task: Value) -> Result<String, String> {
+async fn follow_get(url: &str, after: Option<&str>) -> Result<reqwest::Response, String> {
+    loop {
+        let mut request = client().get(url);
+        if let Some(after) = after {
+            request = request.header("Last-Event-ID", after);
+        }
+        match request.send().await {
+            Ok(response) if response.status().is_server_error() => {}
+            Ok(response) => return checked_response(response).await,
+            Err(err) if !err.is_builder() => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+async fn wait_child(base: &str, child: &str, task: &mut Value) -> Result<String, String> {
     let mut after = String::new();
-    while !terminal(&task) {
-        let mut events = client()
-            .get(format!("{base}/v1/tasks/{child}/events"))
-            .header("Last-Event-ID", &after)
-            .send()
-            .await
-            .map_err(|err| err.to_string())?
-            .error_for_status()
-            .map_err(|err| err.to_string())?;
+    'follow: while !terminal(task) {
+        let mut events =
+            follow_get(&format!("{base}/v1/tasks/{child}/events"), Some(&after)).await?;
         let mut pending = Vec::new();
         let mut event = String::new();
         let mut data = String::new();
+        let mut sequence = after.clone();
         let mut ended = false;
-        while let Some(chunk) = events.chunk().await.map_err(|err| err.to_string())? {
+        loop {
+            let chunk = match events.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue 'follow;
+                }
+            };
             pending.extend_from_slice(&chunk);
             while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
                 let line = String::from_utf8_lossy(&pending[..end])
@@ -286,16 +332,19 @@ async fn wait_child(base: &str, child: &str, mut task: Value) -> Result<String, 
                 pending.drain(..=end);
                 if let Some(kind) = line.strip_prefix("event:") {
                     event = kind.trim().to_owned();
-                } else if let Some(sequence) = line.strip_prefix("id:") {
-                    after = sequence.trim().to_owned();
+                } else if let Some(value) = line.strip_prefix("id:") {
+                    sequence = value.trim().to_owned();
                 } else if let Some(part) = line.strip_prefix("data:") {
                     data.push_str(part.strip_prefix(' ').unwrap_or(part));
                     data.push('\n');
                 } else if line.is_empty() {
+                    // Resume only after complete frames, not a partially received event.
+                    after.clone_from(&sequence);
                     if event == "daimyo.task.state.v1"
-                        && serde_json::from_str::<Value>(&data)
-                            .is_ok_and(|event| terminal(&event["data"]))
+                        && let Ok(event) = serde_json::from_str::<Value>(&data)
+                        && terminal(&event["data"])
                     {
+                        *task = event["data"].clone();
                         ended = true;
                         break;
                     }
@@ -307,8 +356,8 @@ async fn wait_child(base: &str, child: &str, mut task: Value) -> Result<String, 
                 break;
             }
         }
-        task = api_json(client().get(format!("{base}/v1/tasks/{child}"))).await?;
-        if !terminal(&task) {
+        *task = response_json(follow_get(&format!("{base}/v1/tasks/{child}"), None).await?).await?;
+        if !terminal(task) {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }

@@ -22,7 +22,7 @@ An agent's `calls` (e.g. `["trip-planner.ask", "dev.chat"]`) become tools in its
   - on success, `result.text` when present, else the result JSON;
   - otherwise an error result naming the state, reason and message.
 
-  There is no timeout beyond the parent's deadline. If the client disconnects, the child is cancelled; parent cancellation already cascades (§7.3).
+  There is no timeout beyond the parent's deadline. Event-stream and task-read transport/5xx failures retry after a short delay, reconnecting SSE with `Last-Event-ID` from the last complete frame. Permanent failures (including 401/403) return an error without retrying. If following fails permanently or the client disconnects before a terminal child state is known, the child is cancelled; known terminal outcomes are never cancelled. Parent cancellation already cascades (§7.3). API Problem details are included in tool errors, without forwarding raw response bodies or headers.
   Workload tokens may cancel only child tasks whose owner equals their own principal sub, including session tokens; org boundaries and forbids remain effective. Child event reads require the org's task-read policy.
 - **Policy is unchanged.** Cedar `baseline-task-calls` still decides; the tool only exists for calls the revision declares.
 - **Spec.** §9.1 gains the `agents` server row; §11a documents the tools.
@@ -43,6 +43,8 @@ Orion's hardcoded `THREAD_AGENTS` goes away.
 ## 3. A hot session picks up a new revision at its next turn (Daimyo)
 
 When the session supervisor dequeues a turn while no turn is running and the session's `revision_id` differs from the running pod's revision, it runs `go_cold` (sync memory, save workspace, release pod) and then `ensure_hot` on the new revision before running the turn. The conversation, workspace and journal survive as on any cold resume. The cost is one cold start, about 2–4 s, on the first turn after an upgrade. Orion already calls `:upgrade` on send when the session's revision is stale (`upgradeIfStale`), so a config change reaches a live conversation on its next message.
+
+Pods created before launched-revision tracking have an unknown pod revision and cycle once before their next fresh turn. The migration must not infer a pod's revision from the upgrade pointer, which may already have moved while that pod stayed hot.
 
 ## 4. Fix: a never-used session survives a cold start
 

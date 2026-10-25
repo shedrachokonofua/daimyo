@@ -200,7 +200,8 @@ class SessionMap {
   /** Drops unwritten transcripts before a cold native resume, including inherited fork mappings. */
   resume(session: string, driver: HarnessDriver): string | undefined {
     const native = this.get(session);
-    if (native === undefined || driver.resumePath === undefined || existsSync(driver.resumePath(native))) return native;
+    const path = native === undefined ? undefined : driver.resumePath?.(native);
+    if (path === undefined || existsSync(path)) return native;
     for (const [key, value] of Object.entries(this.ids)) {
       if (value === native) delete this.ids[key];
     }

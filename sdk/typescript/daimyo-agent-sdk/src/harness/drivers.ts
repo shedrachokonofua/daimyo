@@ -11,7 +11,7 @@
  */
 
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, type Dirent } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   claudeModelError,
@@ -126,8 +126,8 @@ export type HarnessDriver = {
   /** Writes skills, MCP config, and instructions. Idempotent. */
   prepare(): void;
   invocation(turn: Turn): Invocation;
-  /** Resolves a path-based native resume token; absent for drivers that resume by id. */
-  resumePath?(native: string): string;
+  /** Resolves a path-based native resume token; returns undefined for session ids. */
+  resumePath?(native: string): string | undefined;
   /** A bidirectional session protocol; absent drivers retain one process per turn. */
   sessionProtocol?(turn: Turn): SessionProtocol;
   /** Maps raw JSON lines to vocabulary events and the final text. */
@@ -441,7 +441,8 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
     kind: "omp",
     schemaInPrompt: true,
     nativeMaxTurns: false,
-    resumePath: (native) => resolve(sessionDir, native),
+    // RPC reports transcript paths; one-shot JSON mode reports opaque session ids.
+    resumePath: (native) => isAbsolute(native) || native.endsWith(".jsonl") ? resolve(sessionDir, native) : undefined,
     prepare() {
       mkdirSync(sessionDir, { recursive: true });
       const model = ctx.config.model;

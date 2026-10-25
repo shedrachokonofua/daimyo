@@ -1,5 +1,6 @@
 //! Built-in agents MCP against an ephemeral fake API, through the real API proxy.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,12 +37,21 @@ struct Seen {
     body: Value,
 }
 
+enum EventReply {
+    Status(StatusCode),
+    Interrupted,
+    End,
+}
+
 struct Api {
     requests: parking_lot::Mutex<Vec<Seen>>,
     parent_path: String,
     state: &'static str,
     result: Value,
     terminal: CancellationToken,
+    events: parking_lot::Mutex<VecDeque<EventReply>>,
+    snapshot_status: parking_lot::Mutex<Option<StatusCode>>,
+    create_problem: parking_lot::Mutex<Option<Value>>,
 }
 
 impl Api {
@@ -101,10 +111,51 @@ async fn api_route(
             .unwrap();
     }
     if method == http::Method::POST && path == CREATE {
+        if let Some(problem) = api.create_problem.lock().clone() {
+            let mut response = json_reply(problem);
+            *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+            response
+                .headers_mut()
+                .insert("x-secret", "response-header-secret".parse().unwrap());
+            return response;
+        }
         // The create response deliberately does not carry the final result.
         return json_reply(json!({"id": CHILD, "state": "pending", "result": null}));
     }
     if method == http::Method::GET && path == format!("/v1/tasks/{CHILD}/events") {
+        let reply = api.events.lock().pop_front();
+        match reply {
+            Some(EventReply::End) => {
+                return axum::response::Response::builder()
+                    .header(http::header::CONTENT_TYPE, "text/event-stream")
+                    .body(axum::body::Body::from("id: 1\nevent: daimyo.task.state.v1\ndata: {\"data\":{\"state\":\"running\"}}\n\n"))
+                    .unwrap();
+            }
+            Some(EventReply::Status(status)) => {
+                return axum::response::Response::builder()
+                    .status(status)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+            }
+            Some(EventReply::Interrupted) => {
+                let stream = futures_util::stream::unfold(0, |step| async move {
+                    match step {
+                        0 => Some((Ok(Bytes::from_static(b"id: 1\nevent: daimyo.task.state.v1\ndata: {\"data\":{\"state\":\"running\"}}\n\nid: 2\nevent: daimyo.task.state.v1\ndata: {")), 1)),
+                        1 => {
+                            // Let the first frame reach the follower before resetting the body.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Some((Err(std::io::Error::other("upstream reset")), 2))
+                        }
+                        _ => None,
+                    }
+                });
+                return axum::response::Response::builder()
+                    .header(http::header::CONTENT_TYPE, "text/event-stream")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap();
+            }
+            None => {}
+        }
         // Split the terminal frame across chunks to exercise real SSE framing.
         let stream = futures_util::stream::unfold((0, api), |(step, api)| async move {
             let frame = match step {
@@ -126,6 +177,12 @@ async fn api_route(
             .unwrap();
     }
     if method == http::Method::GET && path == format!("/v1/tasks/{CHILD}") {
+        if let Some(status) = *api.snapshot_status.lock() {
+            return axum::response::Response::builder()
+                .status(status)
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
         if api.state == "needs_review" {
             return json_reply(json!({
                 "id": CHILD, "state": api.state, "result": null,
@@ -204,6 +261,9 @@ impl Rig {
             state,
             result,
             terminal: CancellationToken::new(),
+            events: parking_lot::Mutex::new(VecDeque::new()),
+            snapshot_status: parking_lot::Mutex::new(None),
+            create_problem: parking_lot::Mutex::new(None),
         });
         if !held {
             api.terminal.cancel();
@@ -460,6 +520,12 @@ async fn every_unsuccessful_terminal_state_is_an_error_result_with_failure_detai
             assert!(message.contains("agent_error"), "{message}");
             assert!(message.contains("specialist could not finish"), "{message}");
         }
+        assert!(
+            !rig.api
+                .all()
+                .iter()
+                .any(|seen| seen.path.ends_with(":cancel"))
+        );
     }
 }
 
@@ -623,4 +689,150 @@ async fn tool_calls_require_a_known_initialized_mcp_session() {
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     let _ = unknown.into_body().collect().await.unwrap();
     assert!(rig.api.all().is_empty());
+}
+
+#[tokio::test]
+async fn permanent_event_following_errors_cancel_child_without_retrying() {
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+    ] {
+        let rig = Rig::new(task(PARENT), "running", Value::Null, true).await;
+        rig.api.events.lock().push_back(EventReply::Status(status));
+        let reply = rig.rpc(call(json!(30))).await;
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(text(&reply).contains(status.as_str()), "{reply}");
+        let requests = rig.api.all();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|seen| seen.path.ends_with("/events"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|seen| seen.path.ends_with(":cancel"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn transient_event_failures_reconnect_from_last_complete_event() {
+    for fault in [
+        EventReply::Status(StatusCode::SERVICE_UNAVAILABLE),
+        EventReply::Interrupted,
+    ] {
+        let rig = Rig::new(
+            task(PARENT),
+            "succeeded",
+            json!({"text": "recovered"}),
+            false,
+        )
+        .await;
+        let interrupted = matches!(&fault, EventReply::Interrupted);
+        rig.api.events.lock().push_back(fault);
+        let reply = rig.rpc(call(json!(31))).await;
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(text(&reply), "recovered");
+        let requests = rig.api.all();
+        let events: Vec<_> = requests
+            .iter()
+            .filter(|seen| seen.path.ends_with("/events"))
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1].headers["last-event-id"],
+            if interrupted { "1" } else { "" }
+        );
+        assert!(!requests.iter().any(|seen| seen.path.ends_with(":cancel")));
+        assert_eq!(rig.creates().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn snapshot_failure_after_terminal_event_does_not_cancel_finished_child() {
+    let rig = Rig::new(task(PARENT), "failed", Value::Null, false).await;
+    *rig.api.snapshot_status.lock() = Some(StatusCode::FORBIDDEN);
+    let reply = rig.rpc(call(json!(32))).await;
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(
+        !rig.api
+            .all()
+            .iter()
+            .any(|seen| seen.path.ends_with(":cancel"))
+    );
+}
+
+#[tokio::test]
+async fn final_snapshot_error_cancels_child_still_running() {
+    let rig = Rig::new(task(PARENT), "running", Value::Null, true).await;
+    rig.api.events.lock().push_back(EventReply::End);
+    *rig.api.snapshot_status.lock() = Some(StatusCode::FORBIDDEN);
+    let reply = rig.rpc(call(json!(33))).await;
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(
+        rig.api
+            .all()
+            .iter()
+            .filter(|seen| seen.path.ends_with(":cancel"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn api_problem_details_reach_tool_errors_without_headers_or_extra_fields() {
+    let rig = Rig::new(task(PARENT), "running", Value::Null, true).await;
+    *rig.api.create_problem.lock() = Some(json!({
+        "detail": "input.prompt is required",
+        "internal": "response-body-secret"
+    }));
+    let reply = rig.rpc(call(json!(34))).await;
+    assert_eq!(reply["result"]["isError"], true);
+    let message = text(&reply);
+    assert!(message.contains("422"), "{message}");
+    assert!(message.contains("input.prompt is required"), "{message}");
+    for secret in [
+        "response-header-secret",
+        "response-body-secret",
+        "agents-test-task-token",
+    ] {
+        assert!(!message.contains(secret), "{message}");
+    }
+    assert!(
+        !rig.api
+            .all()
+            .iter()
+            .any(|seen| seen.path.ends_with(":cancel"))
+    );
+}
+
+#[tokio::test]
+async fn disconnect_during_event_retry_still_cancels_child() {
+    let rig = Rig::new(task(PARENT), "running", Value::Null, true).await;
+    rig.api
+        .events
+        .lock()
+        .extend((0..20).map(|_| EventReply::Status(StatusCode::SERVICE_UNAVAILABLE)));
+    let response = rig.post(call(json!(35))).await;
+    rig.api
+        .wait_for(http::Method::GET, &format!("/v1/tasks/{CHILD}/events"))
+        .await;
+    drop(response.into_body());
+    rig.api
+        .wait_for(http::Method::POST, &format!("/v1/tasks/{CHILD}:cancel"))
+        .await;
+    assert_eq!(
+        rig.api
+            .all()
+            .iter()
+            .filter(|seen| seen.path.ends_with(":cancel"))
+            .count(),
+        1
+    );
 }

@@ -1640,20 +1640,25 @@ async fn closing_a_hot_session_saves_its_workspace() {
 
 #[tokio::test]
 async fn a_hot_session_revision_change_cycles_before_the_next_turn() {
-    hot_revision_boundary(true, false).await;
+    hot_revision_boundary(true, false, false).await;
 }
 
 #[tokio::test]
 async fn an_unchanged_hot_session_revision_keeps_its_pod() {
-    hot_revision_boundary(false, false).await;
+    hot_revision_boundary(false, false, false).await;
 }
 
 #[tokio::test]
 async fn a_hot_session_revision_change_survives_supervisor_restart() {
-    hot_revision_boundary(true, true).await;
+    hot_revision_boundary(true, true, false).await;
 }
 
-async fn hot_revision_boundary(upgrade: bool, restart: bool) {
+#[tokio::test]
+async fn a_legacy_hot_session_with_unknown_pod_revision_cycles_before_the_next_turn() {
+    hot_revision_boundary(true, true, true).await;
+}
+
+async fn hot_revision_boundary(upgrade: bool, restart: bool, unknown_pod_revision: bool) {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let backend = RecordingBackend::new();
     let deps = deps_with(&harness, backend.clone(), true).await;
@@ -1687,6 +1692,14 @@ async fn hot_revision_boundary(upgrade: bool, restart: bool) {
             .upgrade(&harness.principal(), &created.id)
             .await
             .expect("upgraded");
+    }
+    if unknown_pod_revision {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        sqlx::query("UPDATE sessions SET pod_revision = NULL WHERE id = $1")
+            .bind(created.id.as_str())
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
     send(&sessions, &harness, &created.id, 2).await;
     let (engine, shutdown) = match (engine, shutdown) {
