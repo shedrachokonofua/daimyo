@@ -536,7 +536,21 @@ build:harness-omp:
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/typescript/**/*, harness/omp/**/*] }
+      changes: { paths: [sdk/typescript/**/*, harness/omp/**/*, harness/omp-dev/**/*] }
+
+# Rebuild the base too when only the dev layer changes: FROM always uses
+# this pipeline's SHA, never a mutable tag from another pipeline.
+build:harness-omp-dev:
+  extends: .harness-image
+  needs:
+    - build:harness-omp
+  variables:
+    HARNESS: omp-dev
+    BUILD_ARGS: --build-arg OMP_IMAGE=$CI_REGISTRY_IMAGE/daimyo-harness-omp:$CI_COMMIT_SHA
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/typescript/**/*, harness/omp/**/*, harness/omp-dev/**/*] }
 
 
 build:workflow-runner:
@@ -588,7 +602,7 @@ tag-unchanged:
   script:
     - crane auth login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
     - |
-      for n in daimyo-server daimyo-sidecar daimyoctl echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-omp daimyo-harness-workflow-runner; do
+      for n in daimyo-server daimyo-sidecar daimyoctl echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-omp daimyo-harness-omp-dev daimyo-harness-workflow-runner; do
         ref="$CI_REGISTRY_IMAGE/$n"
         if crane digest "$ref:$CI_COMMIT_SHA" >/dev/null 2>&1; then
           echo "$n: built in this pipeline"

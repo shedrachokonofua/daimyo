@@ -219,6 +219,46 @@ Active task/session heartbeats, pod readiness and health checks, and memory-moun
 syncs likewise retain their own lifecycle clocks. `polling.backstopMs` is not a
 global replacement for supervision, maintenance, or SSE timing.
 
+## Per-agent coding toolchains
+
+`build:harness-omp-dev` publishes `so/daimyo/daimyo-harness-omp-dev` in the
+project registry with the same commit SHA, `main`, and release tags as the
+other harnesses. It layers on the omp image built by that same pipeline and
+adds Node 24 with npm/npx, Python 3, build-essential, pkg-config, OpenSSL
+headers, and minimal Rust stable plus 1.97 (both with rustfmt and clippy).
+The omp command, workspace, and uid/gid 65534 are unchanged. Rust toolchains
+are readable under `/opt/rustup`; writable Cargo caches live at
+`/workspace/.cargo`, so read-only task root filesystems remain supported.
+The image build smoke-checks tool versions as the harness user.
+
+Use the existing Agent CR `spec.harness.image` override, not a new harness
+kind or a replacement of the server's default omp image. In aether the dev
+Agent's manifest must set:
+
+```hcl
+harness = {
+  kind  = "omp"
+  image = local.daimyo_harness_omp_dev_image
+  # Keep the dev model, prompt, tools, and maxTurns here too.
+}
+```
+
+Set `local.daimyo_harness_omp_dev_image` to the published
+`<registry>/so/daimyo/daimyo-harness-omp-dev@sha256:<digest>` reference. Keep
+`config.harness.images.omp = local.daimyo_harness_omp_image` unchanged so
+other omp agents retain the smaller image. Only digest-pinned references
+are accepted; tags fail compilation with `ImageNotDigest`.
+
+A custom `harness.image` requires a passing, unrevoked attestation for its
+digest and contract (`v1`) in the target org (`personal` for dev). Until
+that exists the revision is `Ready=False` with `AttestationMissing`; the
+built-in server-image exemption does not apply. Run the
+[conformance kit](conformance-kit.md) for this digest with the dev Agent
+manifest and `--attest --org personal` before expecting tasks to run.
+No new server image allowlist is required: the existing custom-image
+attestation gate applies. The pre-pull DaemonSet below only covers server
+defaults, not per-agent overrides, so dev's first pod may pull its layers.
+
 ## Image pre-pull
 
 The first agent pod on a node otherwise pays the whole image pull during a
