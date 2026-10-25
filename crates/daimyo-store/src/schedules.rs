@@ -280,12 +280,11 @@ async fn upsert_resource_inner(
     let same_identity = existing
         .as_ref()
         .is_some_and(|row| row.resource_uid.as_deref() == Some(resource.uid.as_str()));
-    if let Some(existing) = &existing {
-        if (same_identity && existing.project != resource.project)
-            || (!same_identity && !allow_uid_change)
-        {
-            return Err(StoreError::ScheduleConflict { name: name.clone() });
-        }
+    if let Some(existing) = &existing
+        && ((same_identity && existing.project != resource.project)
+            || (!same_identity && !allow_uid_change))
+    {
+        return Err(StoreError::ScheduleConflict { name: name.clone() });
     }
     let destination = sqlx::query_scalar!(
         r#"
