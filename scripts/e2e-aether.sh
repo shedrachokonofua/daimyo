@@ -1439,7 +1439,7 @@ print(response.read().decode())
   }
   resource_absent() { resource_count 0 && ! resource_listed; }
   resource_condition() { # <status> [reason]
-    "${KUBECTL[@]}" -n "$CFG_NS" get schedule "$NAME" -o json > "$WORK/standalone-cr.json" || return 1
+    "${KUBECTL[@]}" -n "$CFG_NS" get schedule.daimyo.shdr.ch "$NAME" -o json > "$WORK/standalone-cr.json" || return 1
     jq -e --arg status "$1" --arg reason "${2:-}" '
       any(.status.conditions[]; .type == "Ready" and .status == $status and ($reason == "" or .reason == $reason))
     ' "$WORK/standalone-cr.json" >/dev/null
@@ -1461,7 +1461,7 @@ print(response.read().decode())
     api_get "/v1/tasks/$1" > "$WORK/standalone-task-$1.json" || return 1
     case "$(jq -r .state "$WORK/standalone-task-$1.json")" in
       succeeded) return 0 ;;
-      failed|rejected|cancelled) cat "$WORK/standalone-task-$1.json" >&2; fail "standalone task $1 failed" ;;
+      failed|rejected|canceled|timed_out|lost|needs_review) cat "$WORK/standalone-task-$1.json" >&2; fail "standalone task $1 failed" ;;
     esac
     return 1
   }
@@ -1469,8 +1469,12 @@ print(response.read().decode())
     schedule_poll "task $1 succeeds" task_succeeded "$1"
     resource_fires
     python3 - "$WORK/standalone-task-$1.json" "$WORK/standalone-fires.json" "$1" "$2" "$RESOURCE_PRINCIPAL" <<'EOF'
-import json, sys
+import json, re, sys
 from datetime import datetime, timezone
+def rfc3339(text):
+    # Python 3.9 accepts only millisecond/microsecond fractional precision.
+    normalized = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), text)
+    return datetime.fromisoformat(normalized.replace("Z", "+00:00"))
 task = json.load(open(sys.argv[1]))
 rows = [r for r in json.load(open(sys.argv[2])) if r["id"] == sys.argv[3]]
 assert len(rows) == 1, rows
@@ -1479,14 +1483,14 @@ assert row["principal"] == sys.argv[5], row
 assert row["trigger"] == {"kind": "schedule", "by": sys.argv[5]}, row
 data = row["input"]
 assert data["text"] == "standalone-patched" and data["nested"] == {"keep": True, "added": 2}, data
-at = datetime.fromisoformat(data["scheduledAt"].replace("Z", "+00:00"))
+at = rfc3339(data["scheduledAt"])
 assert at.tzinfo is not None
 if sys.argv[4] == "automatic":
     slot = datetime.strptime(row["key"].rsplit("/", 1)[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
     assert at == slot, (at, slot)
 else:
     assert "/manual/" in row["key"], row
-    created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+    created = rfc3339(row["created_at"])
     assert abs((created - at).total_seconds()) < 30, (at, created)
 assert task["result"]["echo"] == data, task
 print("standalone task", row["id"], sys.argv[4], "input/output", json.dumps(data), "trigger", row["trigger"])
@@ -1507,21 +1511,32 @@ EOF
     202 "$WORK/standalone-created.json"
   jq -e '.source == "resource" and .kind == "agent" and .owner == "echo" and .project == "marrow" and .target.operation == "say"' "$WORK/standalone-created.json" >/dev/null
   schedule_poll 'standalone list convergence' resource_listed
+  # Enable the minute cadence early enough to stop and replace the server
+  # before its first due slot, rather than accepting a pre-restart fire.
+  early_minute() { local second=$((10#$(date -u +%S))); [ "$second" -ge 5 ] && [ "$second" -le 15 ]; }
+  schedule_poll 'early-minute restart window' early_minute
   schedule_request PATCH "$SCHEDULE_URL" '{"cron":"* * * * *","input":{"text":"standalone-patched","nested":{"added":2}}}' 202 "$WORK/standalone-patched.json"
   schedule_poll 'standalone ready' resource_condition True
   resource_patch_mirrored() { [ "$(psql_q "SELECT count(*) FROM schedules WHERE ${RESOURCE_WHERE} AND target_ready AND cron = '* * * * *' AND input_json ->> 'text' = 'standalone-patched'")" = '1' ]; }
   schedule_poll 'PATCH input and cadence mirrored before restart' resource_patch_mirrored
+  RESTART_SLOT=$(psql_q "SELECT to_char(next_fire_at AT TIME ZONE 'UTC', 'YYYYMMDD\"T\"HH24MISS\"Z\"') FROM schedules WHERE ${RESOURCE_WHERE}")
+  RESTART_DUE=$(psql_q "SELECT extract(epoch FROM next_fire_at)::bigint FROM schedules WHERE ${RESOURCE_WHERE}")
+  [ "$RESTART_DUE" -gt "$(( $(date +%s) + 20 ))" ] || fail 'reconcile left insufficient time before restart slot'
+  RESTART_ISSUED=$(date +%s)
   # Restart after mirroring and before the next due slot; compare all task IDs
   # and nominal-slot keys after the lifecycle, not merely request counts.
   "${KUBECTL[@]}" -n "$SYS_NS" delete pod -l "app.kubernetes.io/instance=${RELEASE},app.kubernetes.io/component=server" >/dev/null
   "${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
+  [ "$(date +%s)" -lt "$RESTART_DUE" ] || fail 'server restart did not finish before the recorded due slot'
   schedule_poll 'first automatic resource fire after restart' resource_new_auto ''
   FIRST_AUTO_ID="$AUTO_ID"
+  [ "$(psql_q "SELECT count(*) FROM tasks t JOIN idempotency_keys k ON k.resource_id = t.id AND k.org_id = t.org_id AND k.scope = 'tasks' WHERE t.id = '${FIRST_AUTO_ID}' AND k.key = 'schedule/agent/echo/${NAME}/${RESTART_SLOT}' AND t.created_at >= to_timestamp(${RESTART_ISSUED})")" = '1' ] || fail 'restart accepted an old task or the wrong nominal slot'
   check_resource_task "$FIRST_AUTO_ID" automatic
   schedule_request POST "${SCHEDULE_ACTIONS}:pause" "$SCHEDULE_TARGET" 200 "$WORK/standalone-paused.json"
   jq -e '.paused == true' "$WORK/standalone-paused.json" >/dev/null
   # Reapplying the target must preserve resource UID, pause and cadence state.
   PRESERVED=$(psql_q "SELECT resource_uid || '|' || paused || '|' || next_fire_at || '|' || coalesce(last_slot, '') || '|' || coalesce(last_run_id, '') FROM schedules WHERE ${RESOURCE_WHERE}")
+  PAUSED_LAST_ID=$(printf '%s' "$PRESERVED" | cut -d'|' -f5)
   "${KUBECTL[@]}" apply -f "$WORK/org-agent.yaml" >/dev/null
   "${KUBECTL[@]}" -n "$CFG_NS" patch agent echo --type merge -p '{"spec":{"schedules":[{"name":"reapply-proof","cron":"0 0 1 1 *","operation":"say"}]}}' >/dev/null
   reapply_mirrored() { [ "$(psql_q "SELECT count(*) FROM schedules WHERE org_id = '${ORG}' AND owner = 'echo' AND name = 'reapply-proof' AND source = 'spec'")" = '1' ]; }
@@ -1536,16 +1551,19 @@ EOF
   check_resource_task "$RESOURCE_MANUAL_ID" manual
   [ "$(psql_q "SELECT next_fire_at FROM schedules WHERE ${RESOURCE_WHERE}")" = "$(printf '%s' "$PRESERVED" | cut -d'|' -f3)" ] || fail 'manual resource run moved cadence'
   schedule_request POST "${SCHEDULE_ACTIONS}:resume" "$SCHEDULE_TARGET" 200 "$WORK/standalone-resumed.json"
+  RESUME_DONE=$(date +%s)
   python3 - "$WORK/standalone-resumed.json" <<'EOF'
-import json, sys
+import json, re, sys
 from datetime import datetime, timezone
 doc = json.load(open(sys.argv[1]))
 assert doc["paused"] is False
-assert datetime.fromisoformat(doc["nextFireAt"].replace("Z", "+00:00")) > datetime.now(timezone.utc)
+normalized = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), doc["nextFireAt"])
+assert datetime.fromisoformat(normalized.replace("Z", "+00:00")) > datetime.now(timezone.utc)
 EOF
-  schedule_poll 'resumed resource fires a future slot' resource_new_auto "$FIRST_AUTO_ID"
+  schedule_poll 'resumed resource fires a future slot' resource_new_auto "$PAUSED_LAST_ID"
   RESUMED_AUTO_ID="$AUTO_ID"
-  [ "$RESUMED_AUTO_ID" != "$FIRST_AUTO_ID" ] || fail 'resume reused the old automatic task'
+  [ "$RESUMED_AUTO_ID" != "$PAUSED_LAST_ID" ] || fail 'resume reused a pre-pause task'
+  [ "$(psql_q "SELECT count(*) FROM tasks WHERE id = '${RESUMED_AUTO_ID}' AND (input ->> 'scheduledAt')::timestamptz > to_timestamp(${RESUME_DONE})")" = '1' ] || fail 'resumed resource did not use a slot after resume'
   check_resource_task "$RESUMED_AUTO_ID" automatic
 
   # Nested collision: API rejects synchronously; GitOps preserves the nested
@@ -1553,6 +1571,8 @@ EOF
   "${KUBECTL[@]}" -n "$CFG_NS" patch agent echo --type merge -p '{"spec":{"schedules":[{"name":"nested-collision","cron":"0 0 1 1 *","operation":"say"}]}}' >/dev/null
   wait_ready agent echo
   schedule_request PUT "/v1/orgs/${ORG}/projects/marrow/schedules/nested-collision" '{"target":{"agent":"echo","operation":"say"},"cron":"* * * * *"}' 409 "$WORK/standalone-collision.json"
+  nested_collision_mirrored() { [ "$(psql_q "SELECT count(*) FROM schedules WHERE org_id = '${ORG}' AND kind = 'agent' AND owner = 'echo' AND name = 'nested-collision' AND source = 'spec'")" = '1' ]; }
+  schedule_poll 'nested collision definition mirrored before GitOps attempt' nested_collision_mirrored
   gitops_schedule() { # <name> <operation>
     jq -n --arg name "$1" --arg namespace "$CFG_NS" --arg instance "$FULLNAME" --arg operation "$2" \
       '{apiVersion:"daimyo.shdr.ch/v1alpha1",kind:"Schedule",metadata:{name:$name,namespace:$namespace,labels:{"daimyo.shdr.ch/instance":$instance}},spec:{project:"marrow",target:{agent:"echo",operation:$operation},cron:"0 0 1 1 *"}}' \
@@ -1563,7 +1583,7 @@ EOF
   schedule_poll 'GitOps collision reports Ready=False' resource_condition False ScheduleConflict
   NAME="$SAVED_NAME"
   [ "$(psql_q "SELECT count(*) FROM schedules WHERE org_id = '${ORG}' AND owner = 'echo' AND name = 'nested-collision' AND source = 'spec'")" = "1" ] || fail 'GitOps collision overwrote nested schedule'
-  "${KUBECTL[@]}" -n "$CFG_NS" delete schedule nested-collision >/dev/null
+  "${KUBECTL[@]}" -n "$CFG_NS" delete schedule.daimyo.shdr.ch nested-collision >/dev/null
   "${KUBECTL[@]}" -n "$CFG_NS" patch agent echo --type merge -p '{"spec":{"schedules":[]}}' >/dev/null
   wait_ready agent echo
 
@@ -1585,9 +1605,11 @@ import json, urllib.request
 req = urllib.request.Request("http://127.0.0.1:8080/token", data=b"{\"sub\":\"schedule-author\"}", headers={"content-type":"application/json"})
 print(json.load(urllib.request.urlopen(req, timeout=10))["token"])
 ')
-  schedule_request PUT "/v1/orgs/${ORG}/projects/marrow/schedules/unauthorized-target" '{"target":{"agent":"echo","operation":"say"},"cron":"* * * * *"}' 403 "$WORK/standalone-denied.json" "$AUTHOR_TOKEN"
-  [ -z "$("${KUBECTL[@]}" -n "$CFG_NS" get schedule unauthorized-target --ignore-not-found -o name)" ] || fail 'denied author created a CR'
-  [ "$(psql_q "SELECT count(*) FROM tasks WHERE org_id = '${ORG}' AND principal = 'user:schedule-author'")" = "0" ] || fail 'authoring denial created a task'
+  schedule_request PUT "/v1/orgs/${ORG}/projects/marrow/schedules/unauthorized-target" '{"target":{"agent":"echo","operation":"say"},"cron":"* * * * *","input":{"text":"denied-authoring-marker"}}' 403 "$WORK/standalone-denied.json" "$AUTHOR_TOKEN"
+  jq -e '.detail == "the request is not permitted" and any(.policies[]?; contains("schedule-author-forbid"))' "$WORK/standalone-denied.json" >/dev/null || fail '403 did not come from the explicit agent::invoke forbid'
+  [ -z "$("${KUBECTL[@]}" -n "$CFG_NS" get schedule.daimyo.shdr.ch unauthorized-target --ignore-not-found -o name)" ] || fail 'denied author created a CR'
+  [ "$(psql_q "SELECT count(*) FROM schedules WHERE org_id = '${ORG}' AND name = 'unauthorized-target'")" = '0' ] || fail 'authoring denial created a mirrored resource'
+  [ "$(psql_q "SELECT count(*) FROM tasks WHERE org_id = '${ORG}' AND (principal IN ('user:schedule-author', 'schedule:${ORG}/agent/echo/unauthorized-target') OR input ->> 'text' = 'denied-authoring-marker')")" = '0' ] || fail 'authoring denial created a task'
 
   # Removing only the operation retains the schedule and does not pause it.
   "${KUBECTL[@]}" -n "$CFG_NS" patch agent echo --type json -p '[{"op":"replace","path":"/spec/operations/0/name","value":"other"}]' >/dev/null
@@ -1613,7 +1635,7 @@ print(json.load(urllib.request.urlopen(req, timeout=10))["token"])
     schedule_request "$method" "/v1/orgs/${ORG}/projects/marrow/schedules/readonly-schedule" \
       '{"target":{"agent":"echo","operation":"say"},"cron":"* * * * *"}' 409 "$WORK/standalone-readonly-$method.json"
   done
-  "${KUBECTL[@]}" -n "$CFG_NS" delete schedule readonly-schedule >/dev/null
+  "${KUBECTL[@]}" -n "$CFG_NS" delete schedule.daimyo.shdr.ch readonly-schedule >/dev/null
 
   # Normal API delete must converge in both the list and durable mirror.
   schedule_request DELETE "$SCHEDULE_URL" '' 204 "$WORK/standalone-deleted.json"
@@ -1621,7 +1643,7 @@ print(json.load(urllib.request.urlopen(req, timeout=10))["token"])
   DELETED_COUNT=$(resource_tasks)
   sleep 75
   [ "$(resource_tasks)" = "$DELETED_COUNT" ] || fail 'deleted resource fired'
-  [ -z "$("${KUBECTL[@]}" -n "$CFG_NS" get schedule "$NAME" --ignore-not-found -o name)" ] || fail 'API deletion left CR'
+  [ -z "$("${KUBECTL[@]}" -n "$CFG_NS" get schedule.daimyo.shdr.ch "$NAME" --ignore-not-found -o name)" ] || fail 'API deletion left CR'
 
   # A completed initial relist must remove a deletion missed while stopped.
   schedule_request PUT "$SCHEDULE_URL" '{"target":{"agent":"echo","operation":"say"},"cron":"0 0 1 1 *"}' 202 "$WORK/standalone-relist-created.json"
@@ -1629,7 +1651,7 @@ print(json.load(urllib.request.urlopen(req, timeout=10))["token"])
   SERVER_REPLICAS=$("${KUBECTL[@]}" -n "$SYS_NS" get "deploy/${FULLNAME}-server" -o jsonpath='{.spec.replicas}')
   "${KUBECTL[@]}" -n "$SYS_NS" scale "deploy/${FULLNAME}-server" --replicas=0 >/dev/null
   "${KUBECTL[@]}" -n "$SYS_NS" wait --for=delete pod -l "app.kubernetes.io/instance=${RELEASE},app.kubernetes.io/component=server" --timeout=180s >/dev/null
-  "${KUBECTL[@]}" -n "$CFG_NS" delete schedule "$NAME" >/dev/null
+  "${KUBECTL[@]}" -n "$CFG_NS" delete schedule.daimyo.shdr.ch "$NAME" >/dev/null
   resource_count 1 || fail 'relist fixture row disappeared before restart'
   "${KUBECTL[@]}" -n "$SYS_NS" scale "deploy/${FULLNAME}-server" --replicas="$SERVER_REPLICAS" >/dev/null
   "${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
