@@ -1,10 +1,11 @@
 # Daimyo images (spec §18, plan M1 Task 13).
 #
-# Three binaries, three distroless runtimes:
+# Four binaries, four distroless runtimes, plus one components stage:
 #
-#   docker build --target server  -t daimyo-server:latest .
-#   docker build --target sidecar -t daimyo-sidecar:latest .
-#   docker build --target ctl     -t daimyoctl:latest .
+#   docker build --target server   -t daimyo-server:latest .
+#   docker build --target sidecar  -t daimyo-sidecar:latest .
+#   docker build --target ctl      -t daimyoctl:latest .
+#   docker build --target molecule -t daimyo-molecule:latest .
 #
 # The build needs the network once for third-party crates (cached in the
 # `cacher` layer until Cargo.toml/Cargo.lock change) but no database:
@@ -79,6 +80,49 @@ RUN cargo build --release --bin daimyoctl \
     && ls -la target/release/daimyoctl
 
 # ---------------------------------------------------------------------------
+# Molecule components (spec 2026-10-25-molecule-runtime-design.md, D-M2): the
+# wasm registry the runner serves — molecule-agent plus the command
+# components — built from so/molecule at MOLECULE_REV, the rev the workspace
+# Cargo.toml pins for the molecule crates.
+# Its toolchain (wasi-sdk, cmake, componentize-py's glibc 2.39) is newer than
+# the bookworm builder's, so this stage is separate from `cacher`/`builder`.
+# ---------------------------------------------------------------------------
+FROM docker.io/library/rust:1.99.0-trixie AS components
+# Keep in sync with the molecule rev pinned in Cargo.toml.
+ARG MOLECULE_REV=b5e6dbdffd8e3ad850df92551638c510693d2d41
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates curl perl pkg-config unzip \
+    && rm -rf /var/lib/apt/lists/*
+RUN rustup target add wasm32-wasip1 wasm32-wasip2
+RUN git clone https://gitlab.home.shdr.ch/so/molecule.git /molecule \
+    && git -C /molecule checkout "$MOLECULE_REV" \
+    && cd /molecule \
+    && bash tools/fetch-tool.sh wasi-sdk \
+    && bash tools/fetch-tool.sh cmake \
+    && scripts/build-components.sh
+# The agent is not a command: molecule's Registry loads every top-level
+# .wasm as a command, so the agent moves to agents/, which the runner indexes
+# by sha256. The pin file next to it is what operators copy into the chart's
+# molecule.agentComponent. `.cwasm` precompiles happen in memory at runner
+# start (the runtime root fs is read-only), so only .wasm/.names ship.
+RUN cd /molecule/target/components \
+    && mkdir -p agents \
+    && mv molecule-agent.wasm agents/molecule-agent.wasm \
+    && printf 'molecule-agent@sha256:%s\n' \
+       "$(sha256sum agents/molecule-agent.wasm | cut -d' ' -f1)" \
+       > agents/molecule-agent.sha256 \
+    && ls -la . agents
+
+FROM cacher AS builder-molecule
+COPY crates/ crates/
+COPY bins/ bins/
+COPY .sqlx/ .sqlx/
+RUN cargo build --release --bin daimyo-molecule \
+    && strip target/release/daimyo-molecule \
+    && ls -la target/release/daimyo-molecule
+
+# ---------------------------------------------------------------------------
 # Runtimes: one distroless target per binary.
 # ---------------------------------------------------------------------------
 FROM gcr.io/distroless/cc-debian12:nonroot AS server
@@ -96,3 +140,10 @@ FROM gcr.io/distroless/cc-debian12:nonroot AS ctl
 COPY --from=builder-ctl /src/target/release/daimyoctl /daimyoctl
 USER nonroot
 ENTRYPOINT ["/daimyoctl"]
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS molecule
+COPY --from=builder-molecule /src/target/release/daimyo-molecule /usr/local/bin/daimyo-molecule
+COPY --from=components /molecule/target/components/ /opt/molecule/components/
+USER nonroot
+EXPOSE 8090
+ENTRYPOINT ["/usr/local/bin/daimyo-molecule"]

@@ -102,6 +102,13 @@ spec:
               mountPath: /var/run/secrets/openbao
               readOnly: true
             {{- end }}
+            {{- if .Values.molecule.enabled }}
+            # Engine → runner bearer token (D-M11), the chart-generated
+            # `<fullname>-molecule-token` Secret mounted whole-directory.
+            - name: molecule-token
+              mountPath: /var/run/daimyo/molecule
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -136,6 +143,14 @@ spec:
         {{- include "daimyo.configVolumes" . | nindent 8 }}
         {{- if include "daimyo.openbaoUsed" . }}
         {{- include "daimyo.openbaoVolume" . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.molecule.enabled }}
+        - name: molecule-token
+          secret:
+            secretName: {{ include "daimyo.fullname" . }}-molecule-token
+            items:
+              - key: token
+                path: token
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
