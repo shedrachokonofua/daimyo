@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use daimyo_sandbox::{CreateSandbox, ExecEvent, ExecRequest, SandboxError, SandboxView};
 use daimyo_types::ids::OrgName;
 use daimyo_types::problem::{Problem, ProblemKind};
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use serde_json::json;
 
 /// Path parameters of the org-scoped sandbox creation route.
@@ -712,18 +712,38 @@ fn request_stream(body: Body) -> daimyo_sandbox::BoxStream<Result<bytes::Bytes, 
 /// An SSE stream of [`ExecEvent`] frames.
 ///
 /// Framing mirrors the tasks routes: `event: <type>\ndata: <json>\n\n`, with
-/// `stdout`, `stderr` and `exit` event types.
+/// `stdout`, `stderr` and `exit` event types. A `ping` comment goes out
+/// every [`EXEC_PING`] while the command is silent: the gateway resets a
+/// stream idle for 300 s, and a quiet link step or test ran past it.
 fn exec_response(stream: daimyo_sandbox::BoxStream<Result<ExecEvent, SandboxError>>) -> Response {
-    let frames = stream.map(|item| {
-        Ok::<_, std::convert::Infallible>(match item {
-            Ok(event) => sse_frame(&event),
-            Err(err) => {
-                tracing::warn!(error = %err, "sandbox exec stream failed");
-                sse_comment("stream error")
+    crate::sse_response(Body::from_stream(exec_frames(stream, EXEC_PING)))
+}
+
+/// How often a silent exec stream carries a `ping` comment.
+const EXEC_PING: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn exec_frames(
+    mut stream: daimyo_sandbox::BoxStream<Result<ExecEvent, SandboxError>>,
+    ping_period: std::time::Duration,
+) -> impl futures::Stream<Item = Result<String, std::convert::Infallible>> {
+    async_stream::stream! {
+        use futures::StreamExt;
+        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                item = stream.next() => match item {
+                    Some(Ok(event)) => yield Ok(sse_frame(&event)),
+                    Some(Err(err)) => {
+                        tracing::warn!(error = %err, "sandbox exec stream failed");
+                        yield Ok(sse_comment("stream error"));
+                    }
+                    None => break,
+                },
+                _ = ping.tick() => yield Ok(sse_comment("ping")),
             }
-        })
-    });
-    crate::sse_response(Body::from_stream(frames))
+        }
+    }
 }
 
 /// One SSE frame for an exec event.
@@ -751,6 +771,27 @@ fn sse_comment(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command silent for longer than the gateway's 300 s idle cut keeps
+    /// its stream alive with `ping` comments, then delivers its events.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_exec_stream_carries_pings_until_its_events() {
+        use futures::StreamExt;
+        let events = futures::stream::once(async {
+            tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+            Ok(ExecEvent::Exit {
+                exit_code: Some(0),
+                timed_out: false,
+            })
+        });
+        let frames: Vec<String> = exec_frames(Box::pin(events), std::time::Duration::from_secs(15))
+            .map(|f| f.expect("infallible"))
+            .collect()
+            .await;
+        assert_eq!(frames[..2], [": ping\n\n", ": ping\n\n"]);
+        assert!(frames[2].starts_with("event: exit\n"), "{frames:?}");
+        assert_eq!(frames.len(), 3, "the stream ends with the command");
+    }
 
     #[test]
     fn ttl_parsing_accepts_k8s_durations() {
