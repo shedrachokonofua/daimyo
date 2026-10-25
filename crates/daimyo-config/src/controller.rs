@@ -3075,7 +3075,15 @@ mod tests {
         let store = daimyo_store::Store::connect(&owner, &owner).await.unwrap();
         let mut object = agent(Some("daimyo"), "uid-1", 1);
         let response = serde_json::to_value(&object).unwrap();
-        let (client, _requests) = scripted(vec![response.clone(), response.clone(), response]);
+        let schedules = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []});
+        let (client, _requests) = scripted(vec![
+            response.clone(),
+            schedules.clone(),
+            response.clone(),
+            schedules.clone(),
+            response,
+            schedules,
+        ]);
         let config = super::ControllerConfig::default();
         let mut initial_revision = None;
         for thread_operation in [None, Some("chat"), None] {
@@ -3123,7 +3131,13 @@ mod tests {
             .unwrap()
             .insert("orion.shdr.ch/thread".to_owned(), "chat".to_owned());
         let response = serde_json::to_value(&current).unwrap();
-        let (client, _requests) = scripted(vec![response.clone(), response]);
+        let schedules = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []});
+        let (client, _requests) = scripted(vec![
+            response.clone(),
+            schedules.clone(),
+            response,
+            schedules,
+        ]);
         let config = super::ControllerConfig::default();
         super::apply_agent(&store, client.clone(), &current, &config)
             .await
@@ -3171,7 +3185,10 @@ mod tests {
             .await
             .unwrap();
             tx.commit().await.unwrap();
-            let (client, _requests) = scripted(vec![serde_json::to_value(&object).unwrap()]);
+            let (client, _requests) = scripted(vec![
+                serde_json::to_value(&object).unwrap(),
+                json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []}),
+            ]);
             super::apply_agent(&store, client, &object, &super::ControllerConfig::default())
                 .await
                 .unwrap();
