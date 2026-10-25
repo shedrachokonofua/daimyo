@@ -1476,7 +1476,7 @@ rows = [r for r in json.load(open(sys.argv[2])) if r["id"] == sys.argv[3]]
 assert len(rows) == 1, rows
 row = rows[0]
 assert row["principal"] == sys.argv[5], row
-assert row["trigger"] == {"kind": "schedule", "by": "service:" + sys.argv[5]}, row
+assert row["trigger"] == {"kind": "schedule", "by": sys.argv[5]}, row
 data = row["input"]
 assert data["text"] == "standalone-patched" and data["nested"] == {"keep": True, "added": 2}, data
 at = datetime.fromisoformat(data["scheduledAt"].replace("Z", "+00:00"))
