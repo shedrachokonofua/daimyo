@@ -773,7 +773,7 @@ Session fields: `id` (ULID), org, project, agent, `revision` (pinned at creation
 
 Agents opt in with `Agent.spec.sessions: {enabled: true, idleTtl, maxLifetime}`; operations stay one-shot tasks. A session is created against one operation (its *turn operation*), and every turn invokes that operation.
 
-A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade` moves it to the endpoint's current revision, effective at its next cold start.
+A session stays on the revision it started with until `POST /v1/sessions/{id}:upgrade` moves its pointer to the endpoint's current revision. A hot session finishes its running turn on the existing pod; before its next queued turn, the supervisor syncs memory, snapshots the workspace, retires that pod, and launches the selected revision with the saved workspace and conversation history. An unchanged revision never cycles the pod. The launched pod's revision is persisted separately from the session pointer so supervisor adoption preserves this boundary.
 
 ### 11a.2 Lifecycle
 
@@ -1181,6 +1181,8 @@ The kit runs in-cluster as a Job in the org's `<org>-tasks` namespace. Its pod c
 | `POST` | `/v1/sessions/{id}:close`, `/v1/sessions/{id}:upgrade`, `/v1/sessions/{id}:fork` (body `{atTurn?, message?}`, §8.7, §11a.7), `/v1/sessions/{id}:warm` (no body; wakes a `cold` session without a message, §11a.2; `202` when it admits a cold session, `200` when already `hot`, `409` when `closed`), `/v1/sessions/{id}:rewind` (body `{toTurn, message?, restore?}`, §11a.7; `409` while a turn is running or queued, or the session is closed) |
 
 An OpenAPI 3.1 document is generated from the Rust types and served at `/v1/openapi.json`; every operation documents its 4xx problem responses.
+
+Agent views (REST list/get, MCP `agents_list`/`agent_get`, and `daimyoctl` JSON output) include `labels`, the Agent CR's complete `metadata.labels` string map; unlabeled agents return `{}`. Labels are mirrored separately from the revisioned spec, and a label-only edit or removal becomes visible without a new spec generation or compiled revision. Views also expose `sessions` from `spec.sessions` when configured: `{enabled, idleTtl?, maxLifetime?}` with duration strings. An absent block means sessions are disabled. Clients can discover thread agents by requiring both `labels["orion.shdr.ch/thread"]` (the operation to invoke) and `sessions.enabled == true`.
 
 A request that names no org (no `/v1/orgs/{org}` segment, no `?org=`, no task or resource id that names one) takes the one org that trusts the token's issuer and accepts its claims, as `/mcp` does (§14.3). No such org is `401`; several are `422` with reason `org-required`, and the caller names one with `?org=`. `GET /v1/approvals?assignee=me&state=open` and the memory-store routes work this way.
 

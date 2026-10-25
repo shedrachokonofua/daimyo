@@ -23,12 +23,45 @@ pub struct AgentDoc {
     /// What the agent does.
     #[serde(default)]
     pub description: Option<String>,
+    /// Labels from the Agent CR's metadata; empty when unlabeled.
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// Session opt-in and bounds from the Agent spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<daimyo_types::crd::SessionsSpec>,
     /// The agent's revisions.
     #[serde(default)]
     pub revisions: Vec<RevisionDoc>,
     /// The agent's endpoints.
     #[serde(default)]
     pub endpoints: Vec<EndpointDoc>,
+}
+
+#[cfg(test)]
+mod agent_doc_tests {
+    use super::AgentDoc;
+    use serde_json::json;
+
+    #[test]
+    fn agent_json_preserves_labels_and_session_opt_in() {
+        let doc: AgentDoc = serde_json::from_value(json!({
+            "name": "orion", "project": "personal",
+            "labels": {"orion.shdr.ch/thread": "chat"},
+            "sessions": {"enabled": true, "idleTtl": "1h", "maxLifetime": "7d"},
+        }))
+        .unwrap();
+        let output = serde_json::to_value(doc).unwrap();
+        assert_eq!(output["labels"], json!({"orion.shdr.ch/thread": "chat"}));
+        assert_eq!(
+            output["sessions"],
+            json!({"enabled": true, "idleTtl": "1h", "maxLifetime": "7d"})
+        );
+        let empty: AgentDoc =
+            serde_json::from_value(json!({"name": "worker", "project": "personal"})).unwrap();
+        let output = serde_json::to_value(empty).unwrap();
+        assert_eq!(output["labels"], json!({}));
+        assert!(output.get("sessions").is_none());
+    }
 }
 
 /// A revision as the API returns it.

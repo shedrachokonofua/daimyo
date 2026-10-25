@@ -178,6 +178,9 @@ pub(crate) async fn agents_page(
         items.push(AgentView {
             name,
             project,
+            labels: row.labels,
+            sessions: serde_json::from_value(row.spec.get("sessions").cloned().unwrap_or_default())
+                .map_err(|err| unavailable(format!("invalid stored sessions: {err}")))?,
             description: row
                 .spec
                 .get("description")

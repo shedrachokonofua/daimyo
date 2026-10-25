@@ -681,8 +681,8 @@ impl Sessions {
 
     /// Pins the session to the endpoint's current revision (§11a.1).
     ///
-    /// The new revision takes effect at the next cold start: a hot pod keeps
-    /// running the revision it launched with.
+    /// The new revision takes effect before the next turn. A running turn
+    /// finishes on its existing pod before the supervisor cycles revisions.
     pub async fn upgrade(
         &self,
         principal: &Principal,

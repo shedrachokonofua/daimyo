@@ -7,7 +7,7 @@ use crate::error::Result;
 use crate::mirror::Origin;
 
 /// A mirrored `Agent` row.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
 pub struct AgentRow {
     /// The project the agent belongs to.
     pub project: String,
@@ -15,6 +15,9 @@ pub struct AgentRow {
     pub name: String,
     /// The `Agent` spec as applied.
     pub spec: Value,
+    /// Kubernetes metadata labels, independent of the revisioned spec.
+    #[sqlx(json)]
+    pub labels: std::collections::BTreeMap<String, String>,
     /// Generation of the spec this row reflects.
     pub generation: i64,
     /// Next revision number to hand out (already incremented past the last).
@@ -77,51 +80,49 @@ pub async fn upsert(
 
 /// Reads one agent row.
 pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Option<AgentRow>> {
-    let row = sqlx::query!(
-        r#"
-        SELECT project, name, spec, generation, next_revision, current_revision
-        FROM agents
-        WHERE org_id = $1 AND name = $2
-        "#,
-        org_id,
-        name
+    let row = sqlx::query_as::<_, AgentRow>(
+        "SELECT project, name, spec, labels, generation, next_revision, current_revision
+         FROM agents WHERE org_id = $1 AND name = $2",
     )
+    .bind(org_id)
+    .bind(name)
     .fetch_optional(conn)
     .await?;
-    Ok(row.map(|row| AgentRow {
-        project: row.project,
-        name: row.name,
-        spec: row.spec,
-        generation: row.generation,
-        next_revision: row.next_revision,
-        current_revision: row.current_revision,
-    }))
+    Ok(row)
 }
 
 /// Lists every agent of the org, ordered by name.
 pub async fn list(conn: &mut PgConnection, org_id: &str) -> Result<Vec<AgentRow>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT project, name, spec, generation, next_revision, current_revision
-        FROM agents
-        WHERE org_id = $1
-        ORDER BY name
-        "#,
-        org_id
+    let rows = sqlx::query_as::<_, AgentRow>(
+        "SELECT project, name, spec, labels, generation, next_revision, current_revision
+         FROM agents WHERE org_id = $1 ORDER BY name",
     )
+    .bind(org_id)
     .fetch_all(conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| AgentRow {
-            project: row.project,
-            name: row.name,
-            spec: row.spec,
-            generation: row.generation,
-            next_revision: row.next_revision,
-            current_revision: row.current_revision,
-        })
-        .collect())
+    Ok(rows)
+}
+
+/// Mirrors metadata even when the spec generation has not changed. Kubernetes
+/// label-only edits do not increment generation; the controller serializes
+/// reconciles for each object. A stale spec reconcile must not change labels.
+pub async fn set_labels(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+    labels: &Value,
+    generation: i64,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE agents SET labels = $3 WHERE org_id = $1 AND name = $2 AND generation = $4",
+    )
+    .bind(org_id)
+    .bind(name)
+    .bind(labels)
+    .bind(generation)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Records `revision` as the one compiled from the agent's stored spec.

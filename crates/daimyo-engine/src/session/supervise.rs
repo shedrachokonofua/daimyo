@@ -454,6 +454,8 @@ struct Guard {
     deps: Arc<EngineDeps>,
     row: sessions::SessionRow,
     compiled: CompiledRevision,
+    /// Revision loaded into `compiled` and used by the live pod.
+    pod_revision: String,
     /// The next turn resumes a workspace this supervisor just restored.
     resumed: bool,
     /// Supervisions of this session that failed in a row before this one.
@@ -513,12 +515,25 @@ impl Guard {
         let retiring_pod = sessions::retiring_pod(&mut tx, session)
             .await
             .map_err(|err| err.to_string())?;
-        let compiled = load_compiled(&mut tx, &row).await?;
+        let pod_revision: Option<String> =
+            sqlx::query_scalar("SELECT pod_revision FROM sessions WHERE id = $1")
+                .bind(session.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|err| err.to_string())?;
+        let mut pod_row = row.clone();
+        if row.pod_handle.is_some()
+            && let Some(revision) = pod_revision
+        {
+            pod_row.revision = revision;
+        }
+        let compiled = load_compiled(&mut tx, &pod_row).await?;
         drop(tx);
         Ok(Self {
             deps: deps.clone(),
             row,
             compiled,
+            pod_revision: pod_row.revision,
             resumed: false,
             failed: 0,
             lost: CancellationToken::new(),
@@ -603,6 +618,15 @@ impl Guard {
             };
             match next {
                 Some((turn, delivery)) => {
+                    if delivery == Delivery::Fresh && self.row.revision != self.pod_revision {
+                        if !self.cycle_revision().await? {
+                            continue;
+                        }
+                        let Some(relaunched) = self.ensure_pod().await? else {
+                            return Ok(());
+                        };
+                        url = relaunched;
+                    }
                     if delivery == Delivery::Fresh && self.inputs_stale(&turn) {
                         match self.load_live_inputs(&turn, shutdown).await? {
                             LiveInputs::Loaded => {}
@@ -788,6 +812,18 @@ impl Guard {
         }
         // A missing handle with pending intent is not another pod loss.
         self.recover_resume().await?;
+        // A vanished pod needs no upgrade cycle. Durable in-flight work still
+        // resumes on its original revision; an idle replacement starts current.
+        if self.resume_turn.is_none() && self.row.revision != self.pod_revision {
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| e.to_string())?;
+            self.compiled = load_compiled(&mut tx, &self.row).await?;
+            self.pod_revision = self.row.revision.clone();
+        }
         let journal_manifest = self.journal_manifest().await;
         let journal_restore = match &journal_manifest {
             Some(manifest) => {
@@ -982,6 +1018,12 @@ impl Guard {
             return Err("session lost its hot lease during pod launch".to_owned());
         }
         sessions::set_pod_handle(&mut tx, &session, Some(&handle.0))
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE sessions SET pod_revision = $2 WHERE id = $1")
+            .bind(session.as_str())
+            .bind(&self.pod_revision)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
         sessions::set_grants_expires_at(&mut tx, &session, Some(grants_expire))
@@ -2127,6 +2169,58 @@ impl Guard {
             .await
             .map(Some)
             .map_err(|err| err.to_string())
+    }
+
+    /// A queued turn forces a cold/hot cycle rather than vetoing idle cooling.
+    /// Retain the lease across both edges and persist retirement before cleanup,
+    /// so a replacement supervisor cannot adopt the old revision after a crash.
+    async fn cycle_revision(&mut self) -> Result<bool, String> {
+        self.sync_memory().await;
+        let decided_activity = self.row.last_activity_at;
+        self.snapshot().await?;
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let current = sessions::get(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("session {session} is gone"))?;
+        if current.state != SessionState::Hot
+            || current.lease_owner.as_deref() != Some(self.deps.cfg.replica_id.as_str())
+        {
+            return Err(format!("session {session} is no longer held hot"));
+        }
+        // Workspace PUTs touch activity before writing and validate the handle
+        // afterward. A successful write since the snapshot must be saved again.
+        if current.last_activity_at > decided_activity {
+            return Ok(false);
+        }
+        sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold)
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::retire_pod(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit(&mut tx, SessionState::Cold).await?;
+        sessions::transition(&mut tx, &session, SessionState::Cold, SessionState::Hot)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit(&mut tx, SessionState::Hot).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        if !self.tear_down().await {
+            return Err("retiring upgraded session pod cleanup failed".to_owned());
+        }
+        self.clear_retiring_pod().await?;
+        self.inputs_loaded = None;
+        self.reload().await?;
+        Ok(true)
     }
 
     /// Takes the session cold (§11a.2). Idle expiry and eviction share this
@@ -3287,8 +3381,9 @@ impl Guard {
         if row.lease_owner.as_deref() != Some(self.deps.cfg.replica_id.as_str()) {
             return Err(format!("session {session} lost its lease"));
         }
-        if row.revision != self.row.revision && self.row.pod_handle.is_none() {
+        if row.revision != self.pod_revision && self.row.pod_handle.is_none() {
             self.compiled = load_compiled(&mut tx, &row).await?;
+            self.pod_revision = row.revision.clone();
         }
         self.row = row;
         Ok(())
