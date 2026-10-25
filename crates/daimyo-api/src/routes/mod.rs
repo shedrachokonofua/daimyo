@@ -189,6 +189,12 @@ fn authenticated_routes(
                 .patch(managed::patch_agent)
                 .delete(managed::remove_agent),
         )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/schedules/{name}",
+            axum::routing::put(managed::put_schedule)
+                .patch(managed::patch_schedule)
+                .delete(managed::remove_schedule),
+        )
         .route("/v1/orgs/{org}/datasets", get(datasets::list_datasets))
         .route(
             "/v1/orgs/{org}/datasets/{name}",

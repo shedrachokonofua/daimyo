@@ -338,6 +338,146 @@ fn store(state: &ApiState) -> Result<&dyn ManagedCrStore, Problem> {
         .ok_or_else(|| unavailable("managed CR writes are not configured"))
 }
 
+fn schedule_entity(org: &OrgName, project: &ProjectName, name: &str, spec: &daimyo_types::crd::ScheduleResourceSpec) -> Resource {
+    Resource::Schedule {
+        org: org.clone(), project: project.clone(), kind: "agent".into(),
+        owner: spec.target.agent.to_string(), name: name.to_owned(),
+    }
+}
+
+fn schedule_spec(mut spec: Value, previous: Option<&Value>, project: &ProjectName, patch: bool) -> Result<daimyo_types::crd::ScheduleResourceSpec, Problem> {
+    if patch {
+        let mut live = previous.ok_or_else(|| not_found("schedule", "resource"))?["spec"].clone();
+        merge(&mut live, spec);
+        spec = live;
+    }
+    if !spec.is_object() {
+        return Err(invalid("schedule spec must be an object"));
+    }
+    if spec.get("project").is_none() {
+        spec["project"] = json!(project);
+    }
+    if spec["project"].as_str() != Some(project.as_str()) {
+        return Err(invalid("spec.project must match the route project"));
+    }
+    let crd = serde_json::to_value(daimyo_types::crd::Schedule::crd()).map_err(|error| invalid(error.to_string()))?;
+    reject_unknown(&spec, &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"], "spec")?;
+    serde_json::from_value(spec).map_err(|error| invalid(error.to_string()))
+}
+
+pub(crate) async fn write_schedule(
+    state: &ApiState, principal: &Principal, org: OrgName, project: ProjectName,
+    name: String, spec: Value, patch: bool,
+) -> Result<super::schedules::ScheduleDoc, Problem> {
+    let namespace = state.org_spec(&org).await?.namespaces.config;
+    validate_namespace(&namespace, &org)?;
+    let store = store(state)?;
+    let observed = store.get(&namespace, "Schedule", &name).await?;
+    if observed.as_ref().is_some_and(|value| value["spec"]["project"].as_str() != Some(project.as_str())) {
+        return Err(conflict("schedule belongs to a different project"));
+    }
+    let typed = schedule_spec(spec.clone(), observed.as_ref(), &project, patch)?;
+    let action = if observed.is_some() { Action::ScheduleUpdate } else { Action::ScheduleCreate };
+    let old: Option<daimyo_types::crd::ScheduleResourceSpec> = observed.as_ref()
+        .map(|value| serde_json::from_value(value["spec"].clone()).map_err(|error| invalid(error.to_string())))
+        .transpose()?;
+    if let Some(old) = &old {
+        admit(state, principal, &org, action, schedule_entity(&org, &project, &name, old)).await?;
+    }
+    if old.as_ref().is_none_or(|old| old.target.agent != typed.target.agent) {
+        admit(state, principal, &org, action, schedule_entity(&org, &project, &name, &typed)).await?;
+    }
+    let mut lock = write_lock(state, &org, &project, None).await?;
+    let previous = store.get(&namespace, "Schedule", &name).await?;
+    if observed.as_ref().map(|v| (&v["metadata"]["uid"], &v["metadata"]["resourceVersion"]))
+        != previous.as_ref().map(|v| (&v["metadata"]["uid"], &v["metadata"]["resourceVersion"])) {
+        return Err(conflict("schedule changed during admission; retry the request"));
+    }
+    if let Some(previous) = &previous {
+        owned(store, previous)?;
+        if previous["spec"]["project"].as_str() != Some(project.as_str()) {
+            return Err(conflict("schedule belongs to a different project"));
+        }
+        if !previous["metadata"]["deletionTimestamp"].is_null() {
+            return Err(conflict("schedule is being deleted"));
+        }
+    }
+    let typed = schedule_spec(spec, previous.as_ref(), &project, patch)?;
+    let conditions = daimyo_config::validate_schedule_resource(&name, &typed);
+    if !conditions.is_empty() {
+        return Err(invalid("schedule spec failed validation").with_extra("errors", json!(conditions)));
+    }
+    let project_cr = store.get(&namespace, "Project", project.as_str()).await?
+        .ok_or_else(|| not_found("project", &project))?;
+    if !project_cr["metadata"]["deletionTimestamp"].is_null() {
+        return Err(conflict("project is being deleted"));
+    }
+    let agent = store.get(&namespace, "Agent", typed.target.agent.as_str()).await?
+        .ok_or_else(|| not_found("agent", &typed.target.agent))?;
+    if agent["spec"]["project"].as_str() != Some(project.as_str()) {
+        return Err(invalid("target agent belongs to a different project"));
+    }
+    if !agent["metadata"]["deletionTimestamp"].is_null() {
+        return Err(conflict("target agent is being deleted"));
+    }
+    if agent["spec"]["schedules"].as_array().is_some_and(|entries| entries.iter().any(|entry| entry["name"].as_str() == Some(&name))) {
+        return Err(conflict("name is already a nested schedule of the target agent"));
+    }
+    let collision: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schedules WHERE org_id = $1 AND name = $2 AND ((source = 'spec' AND kind = 'agent' AND owner = $3) OR (source = 'resource' AND (project <> $4 OR resource_uid IS DISTINCT FROM $5))))")
+        .bind(org.as_str()).bind(&name).bind(typed.target.agent.as_str()).bind(project.as_str())
+        .bind(previous.as_ref().and_then(|v| v["metadata"]["uid"].as_str()))
+        .fetch_one(&mut *lock).await.map_err(|error| unavailable_store(error.into()))?;
+    if collision { return Err(conflict("schedule name is already in use")); }
+    let agent_row = daimyo_store::agents::get(&mut lock, org.as_str(), typed.target.agent.as_str()).await.map_err(unavailable_store)?
+        .ok_or_else(|| not_found("agent", &typed.target.agent))?;
+    if agent_row.project != project.as_str() {
+        return Err(invalid("target agent belongs to a different project"));
+    }
+    use rand::SeedableRng;
+    let revision = daimyo_config::resolve_endpoint(&mut lock, org.as_str(), typed.target.agent.as_str(),
+        typed.target.endpoint.as_deref().unwrap_or("stable"), &mut rand::rngs::StdRng::seed_from_u64(0)).await
+        .map_err(|error| invalid(error.to_string()))?;
+    let revision = daimyo_store::revisions::get(&mut lock, org.as_str(), typed.target.agent.as_str(), revision.as_str()).await.map_err(unavailable_store)?
+        .ok_or_else(|| invalid("target revision is missing"))?;
+    if !revision.ready || revision.retired_at.is_some() || !revision.compiled["operations"].as_array().is_some_and(|operations|
+        operations.iter().any(|operation| operation["name"].as_str() == Some(typed.target.operation.as_str()))) {
+        return Err(invalid("target operation is not ready on the selected endpoint"));
+    }
+    let target_changed = old.as_ref().is_none_or(|old| old.target.agent != typed.target.agent
+        || old.target.operation != typed.target.operation
+        || old.target.endpoint.as_deref().unwrap_or("stable") != typed.target.endpoint.as_deref().unwrap_or("stable"));
+    if target_changed {
+        state.admission().authorize_operation(principal, &org, &project, &typed.target.agent, &typed.target.operation).await?;
+    }
+    let mut doc = document(store, &namespace, "Schedule", &name, serde_json::to_value(&typed).map_err(|error| invalid(error.to_string()))?);
+    doc["metadata"]["labels"]["daimyo.shdr.ch/org"] = json!(org);
+    doc["metadata"]["labels"]["daimyo.shdr.ch/project"] = json!(project);
+    let applied = store.apply(&namespace, "Schedule", &name, doc, previous.as_ref()).await?;
+    let typed = serde_json::from_value(applied["spec"].clone()).map_err(|error| unavailable(format!("persisted schedule spec is invalid: {error}")))?;
+    // Runtime state is read after persistence and is never written by API authoring.
+    let runtime = sqlx::query_as::<_, daimyo_store::schedules::ScheduleRow>("SELECT * FROM schedules WHERE org_id = $1 AND name = $2 AND source = 'resource' AND resource_uid = $3")
+        .bind(org.as_str()).bind(&name).bind(applied["metadata"]["uid"].as_str())
+        .fetch_optional(&mut *lock).await.map_err(|error| unavailable_store(error.into()))?;
+    super::schedules::ScheduleDoc::from_resource(org.as_str(), &name, &typed, runtime.as_ref())
+}
+
+pub(crate) async fn delete_schedule(state: &ApiState, principal: &Principal, org: OrgName, project: ProjectName, name: String) -> Result<(), Problem> {
+    let namespace = state.org_spec(&org).await?.namespaces.config;
+    validate_namespace(&namespace, &org)?;
+    let store = store(state)?;
+    let previous = store.get(&namespace, "Schedule", &name).await?.ok_or_else(|| not_found("schedule", &name))?;
+    let typed: daimyo_types::crd::ScheduleResourceSpec = serde_json::from_value(previous["spec"].clone()).map_err(|error| invalid(error.to_string()))?;
+    admit(state, principal, &org, Action::ScheduleDelete, schedule_entity(&org, &project, &name, &typed)).await?;
+    let _lock = write_lock(state, &org, &project, None).await?;
+    let current = store.get(&namespace, "Schedule", &name).await?.ok_or_else(|| conflict("schedule disappeared during admission"))?;
+    if previous["metadata"]["uid"] != current["metadata"]["uid"] || previous["metadata"]["resourceVersion"] != current["metadata"]["resourceVersion"] {
+        return Err(conflict("schedule changed during admission; retry the request"));
+    }
+    owned(store, &current)?;
+    if typed.project != project { return Err(conflict("schedule belongs to a different project")); }
+    store.delete(&namespace, "Schedule", &name, &current).await
+}
+
 pub(crate) async fn create_project(
     state: &ApiState,
     principal: &Principal,
@@ -544,7 +684,7 @@ pub(crate) async fn write_agent(
         },
     )
     .await?;
-    let lock = write_lock(state, &org, &project, None).await?;
+    let mut lock = write_lock(state, &org, &project, None).await?;
     let current = store.get(namespace, "Agent", agent.as_str()).await?;
     if previous.is_some() != current.is_some() {
         return Err(conflict(
@@ -699,6 +839,17 @@ pub(crate) async fn write_agent(
         return Err(invalid("agent spec failed compiler validation")
             .with_extra("errors", json!(conditions)));
     }
+    if !typed.schedules.is_empty() {
+        let names: Vec<&str> = typed.schedules.iter().map(|schedule| schedule.name.as_str()).collect();
+        let collision: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schedules WHERE org_id = $1 AND kind = 'agent' AND owner = $2 AND source = 'resource' AND name = ANY($3))")
+            .bind(org.as_str()).bind(agent.as_str()).bind(&names).fetch_one(&mut *lock).await
+            .map_err(|error| unavailable_store(error.into()))?;
+        if collision || store.list(namespace, "Schedule").await?.iter().any(|schedule|
+            schedule["spec"]["target"]["agent"].as_str() == Some(agent.as_str())
+                && schedule["metadata"]["name"].as_str().is_some_and(|name| names.contains(&name))) {
+            return Err(conflict("nested schedule name is already used by a standalone Schedule"));
+        }
+    }
     let mut doc = document(store, namespace, "Agent", agent.as_str(), spec);
     doc["metadata"]["labels"]["daimyo.shdr.ch/org"] = json!(org);
     doc["metadata"]["labels"]["daimyo.shdr.ch/project"] = json!(project);
@@ -822,7 +973,66 @@ pub struct ManagedPath {
     /// Agent addressed by an agent route.
     #[param(value_type = Option<String>)]
     pub agent: Option<AgentName>,
+    /// Schedule addressed by a schedule route.
+    pub name: Option<String>,
 }
+/// Complete standalone schedule definition. PATCH applies an RFC 7396 merge patch.
+#[derive(utoipa::ToSchema)]
+pub struct ScheduleSpecDoc {
+    /// Existing agent operation to invoke.
+    pub target: ScheduleWriteTargetDoc,
+    /// Five-field cron expression.
+    pub cron: String,
+    /// IANA timezone, default UTC.
+    pub timezone: Option<String>,
+    /// Plain JSON object; scheduledAt is supplied by the engine.
+    pub input: Option<serde_json::Map<String, Value>>,
+    /// Overlap policy, default skip.
+    #[schema(value_type = String, enum_values("skip", "allow"))]
+    pub overlap: Option<String>,
+    /// Jitter duration, at most one hour.
+    pub jitter: Option<String>,
+}
+
+/// Target of a standalone agent schedule.
+#[derive(utoipa::ToSchema)]
+pub struct ScheduleWriteTargetDoc {
+    /// Target agent name.
+    pub agent: String,
+    /// Target operation name.
+    pub operation: String,
+    /// Endpoint, default stable.
+    pub endpoint: Option<String>,
+}
+
+fn schedule_response(result: Result<super::schedules::ScheduleDoc, Problem>) -> Response {
+    match result {
+        Ok(doc) => (StatusCode::ACCEPTED, Json(doc)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Creates or replaces an API-managed standalone schedule.
+#[utoipa::path(put, path="/v1/orgs/{org}/projects/{project}/schedules/{name}", params(("org" = String, Path), ("project" = String, Path), ("name" = String, Path)), request_body=ScheduleSpecDoc, responses((status=202, body=super::schedules::ScheduleDoc), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn put_schedule(State(state): State<Arc<ApiState>>, axum::Extension(principal): axum::Extension<Principal>, Path(path): Path<ManagedPath>, crate::extract::Json(spec): crate::extract::Json<Value>) -> Response {
+    schedule_response(write_schedule(&state, &principal, path.org, path.project.expect("route project"), path.name.expect("route schedule"), spec, false).await)
+}
+
+/// Applies an RFC 7396 merge patch to the live schedule definition.
+#[utoipa::path(patch, path="/v1/orgs/{org}/projects/{project}/schedules/{name}", params(("org" = String, Path), ("project" = String, Path), ("name" = String, Path)), request_body=Value, responses((status=202, body=super::schedules::ScheduleDoc), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn patch_schedule(State(state): State<Arc<ApiState>>, axum::Extension(principal): axum::Extension<Principal>, Path(path): Path<ManagedPath>, crate::extract::Json(spec): crate::extract::Json<Value>) -> Response {
+    schedule_response(write_schedule(&state, &principal, path.org, path.project.expect("route project"), path.name.expect("route schedule"), spec, true).await)
+}
+
+/// Deletes an API-managed schedule; controller reconciliation removes its runtime row.
+#[utoipa::path(delete, path="/v1/orgs/{org}/projects/{project}/schedules/{name}", params(("org" = String, Path), ("project" = String, Path), ("name" = String, Path)), responses((status=204), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn remove_schedule(State(state): State<Arc<ApiState>>, axum::Extension(principal): axum::Extension<Principal>, Path(path): Path<ManagedPath>) -> Response {
+    match delete_schedule(&state, &principal, path.org, path.project.expect("route project"), path.name.expect("route schedule")).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
 /// Request to create an API-managed project.
 #[derive(serde::Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
