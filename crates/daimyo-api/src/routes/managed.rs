@@ -1,5 +1,5 @@
 //! Managed CR writes. The controller remains the only compiler/publisher of revisions.
-//! Apply retries stale resource versions, never field ownership conflicts or replacement CRs.
+//! Writes retry stale resource versions, never field ownership conflicts or replacement CRs.
 use crate::{
     dto::AgentView,
     extract::Path,
@@ -103,7 +103,9 @@ fn resource_version_conflict(error: &kube::Error) -> bool {
     matches!(error, kube::Error::Api(status)
         if status.code == 409
             && status.reason == "Conflict"
-            && status.message.contains("the object has been modified")
+            && (status.message.contains("the object has been modified")
+                || status.message.contains("ResourceVersion in the precondition")
+                || status.message.contains("ResourceVersion in precondition"))
             && !status.message.contains("conflict with"))
 }
 
@@ -226,17 +228,52 @@ impl ManagedCrStore for KubeManagedCrStore {
         name: &str,
         previous: &Value,
     ) -> Result<(), Problem> {
-        let params = DeleteParams {
-            preconditions: Some(Preconditions {
-                uid: previous["metadata"]["uid"].as_str().map(str::to_owned),
-                resource_version: previous["metadata"]["resourceVersion"]
-                    .as_str()
-                    .map(str::to_owned),
-            }),
-            ..Default::default()
-        };
-        kube_request(self.api(namespace, kind).delete(name, &params)).await?;
-        Ok(())
+        let api = self.api(namespace, kind);
+        let uid = previous["metadata"]["uid"]
+            .as_str()
+            .ok_or_else(|| conflict("managed resource has no UID"))?;
+        let mut version = previous["metadata"]["resourceVersion"]
+            .as_str()
+            .map(str::to_owned);
+        for attempt in 0..5 {
+            let params = DeleteParams {
+                preconditions: Some(Preconditions {
+                    uid: Some(uid.to_owned()),
+                    resource_version: version.clone(),
+                }),
+                ..Default::default()
+            };
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                api.delete(name, &params),
+            )
+            .await
+            .map_err(|_| unavailable("Kubernetes configuration request timed out"))?;
+            match result {
+                Ok(_) => return Ok(()),
+                // A retry may race with another successful delete after its re-GET.
+                Err(kube::Error::Api(status)) if attempt > 0 && status.code == 404 => {
+                    return Ok(());
+                }
+                Err(error) if attempt < 4 && resource_version_conflict(&error) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10 * (attempt + 1))).await;
+                    let Some(fresh) = kube_request(api.get_opt(name)).await? else {
+                        return Ok(());
+                    };
+                    if fresh.metadata.uid.as_deref() != Some(uid) {
+                        return Err(kube_problem(error));
+                    }
+                    let fresh =
+                        serde_json::to_value(fresh).map_err(|e| unavailable(e.to_string()))?;
+                    owned(self, &fresh)?;
+                    version = fresh["metadata"]["resourceVersion"]
+                        .as_str()
+                        .map(str::to_owned);
+                }
+                Err(error) => return Err(kube_problem(error)),
+            }
+        }
+        unreachable!("the final delete attempt always returns")
     }
     fn schemas(&self, namespace: &str) -> Arc<dyn SchemaResolver> {
         Arc::new(daimyo_config::KubeConfigMapSchemas::new(
@@ -1749,6 +1786,145 @@ mod precondition_tests {
             .unwrap_err();
         assert_eq!(error.kind, ProblemKind::Conflict);
         assert_eq!(*methods.lock(), vec![http::Method::POST]);
+    }
+
+    async fn scripted_delete(
+        steps: Vec<(&'static str, Option<&'static str>, u16, Value)>,
+    ) -> Result<(), Problem> {
+        let steps = Arc::new(Mutex::new(std::collections::VecDeque::from(steps)));
+        let captured = steps.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let captured = captured.clone();
+            async move {
+                let (method, version, code, response) =
+                    captured.lock().pop_front().expect("unexpected request");
+                assert_eq!(request.method().as_str(), method);
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                if let Some(version) = version {
+                    let params: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(
+                        params["preconditions"],
+                        json!({"uid":"original","resourceVersion":version})
+                    );
+                }
+                Ok::<_, std::io::Error>(
+                    http::Response::builder()
+                        .status(code)
+                        .header("content-type", "application/json")
+                        .body(Full::new(bytes::Bytes::from(response.to_string())))
+                        .unwrap(),
+                )
+            }
+        });
+        let store = KubeManagedCrStore::new(kube::Client::new(service, "default"), "test");
+        let result = store
+            .delete("org-acme", "Schedule", "daily", &live("1", false))
+            .await;
+        assert!(steps.lock().is_empty(), "script was not completed");
+        result
+    }
+
+    fn deleted() -> Value {
+        json!({"apiVersion":"v1","kind":"Status","status":"Success"})
+    }
+
+    fn missing() -> Value {
+        json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404,"message":"not found"})
+    }
+
+    fn stale_delete_version() -> Value {
+        let mut error = stale_version();
+        error["message"] = json!(
+            "Operation cannot be fulfilled on Schedule.daimyo.shdr.ch daily: the ResourceVersion in the precondition (1) does not match the ResourceVersion in record (2). The object might have been modified"
+        );
+        error
+    }
+
+    #[tokio::test]
+    async fn delete_retries_with_fresh_resource_version_and_same_uid() {
+        let mut storage_conflict = stale_version();
+        storage_conflict["message"] = json!(
+            "Operation cannot be fulfilled on schedules.daimyo.shdr.ch daily: StorageError: invalid object, Code: 4, AdditionalErrorMsg: Precondition failed: ResourceVersion in precondition: 1, ResourceVersion in object meta: 2"
+        );
+        for error in [stale_delete_version(), storage_conflict, stale_version()] {
+            scripted_delete(vec![
+                ("DELETE", Some("1"), 409, error),
+                ("GET", None, 200, live("2", false)),
+                ("DELETE", Some("2"), 200, deleted()),
+            ])
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_retry_succeeds_if_resource_disappears() {
+        scripted_delete(vec![
+            ("DELETE", Some("1"), 409, stale_delete_version()),
+            ("GET", None, 404, missing()),
+        ])
+        .await
+        .unwrap();
+        scripted_delete(vec![
+            ("DELETE", Some("1"), 409, stale_delete_version()),
+            ("GET", None, 200, live("2", false)),
+            ("DELETE", Some("2"), 404, missing()),
+        ])
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_retry_rejects_changed_uid_or_ownership() {
+        for changed in ["uid", "manager", "instance"] {
+            let mut fresh = live("2", false);
+            match changed {
+                "uid" => fresh["metadata"]["uid"] = json!("replacement"),
+                "manager" => fresh["metadata"]["labels"][MANAGED] = json!("gitops"),
+                _ => fresh["metadata"]["labels"][INSTANCE] = json!("other-install"),
+            }
+            let error = scripted_delete(vec![
+                ("DELETE", Some("1"), 409, stale_delete_version()),
+                ("GET", None, 200, fresh),
+            ])
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind, ProblemKind::Conflict);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_does_not_retry_unrelated_conflicts_or_initial_not_found() {
+        let conflict = json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","code":409,"message":"UID precondition failed"});
+        assert_eq!(
+            scripted_delete(vec![("DELETE", Some("1"), 409, conflict)])
+                .await
+                .unwrap_err()
+                .kind,
+            ProblemKind::Conflict
+        );
+        assert_eq!(
+            scripted_delete(vec![("DELETE", Some("1"), 404, missing())])
+                .await
+                .unwrap_err()
+                .kind,
+            ProblemKind::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_resource_version_retries_are_bounded() {
+        let mut steps = Vec::new();
+        for attempt in 0..5 {
+            steps.push(("DELETE", Some("1"), 409, stale_delete_version()));
+            if attempt < 4 {
+                steps.push(("GET", None, 200, live("1", false)));
+            }
+        }
+        assert_eq!(
+            scripted_delete(steps).await.unwrap_err().kind,
+            ProblemKind::Conflict
+        );
     }
 
     #[tokio::test]
