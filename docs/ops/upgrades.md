@@ -130,6 +130,41 @@ same answer where skopeo is installed. Set the chart values to
 can move; a digest cannot. Not every SHA has every image tagged: deploy a SHA
 that CI tagged for all the images you need.
 
+### Opt-in branch images for the isolated gate
+
+A normal feature-branch push does not start an image pipeline. For pre-merge
+validation, manually start a web/API pipeline with `DAIMYO_BRANCH_IMAGES=1`.
+This generic opt-in publishes only the server and CLI images under immutable
+full-commit-SHA tags; it does not publish `main`/`latest` tags or deploy anything.
+For the standalone-schedules branch, use a normal push (never force-push):
+
+```sh
+git push origin HEAD:standalone-schedules
+GITLAB_HOST=gitlab.home.shdr.ch glab ci run -b standalone-schedules --variables DAIMYO_BRANCH_IMAGES:1
+GITLAB_HOST=gitlab.home.shdr.ch glab ci status --branch standalone-schedules
+GATE_SHA=$(git rev-parse HEAD)
+```
+
+Before running the gate, wait for that pipeline's server and CLI image jobs to
+succeed and verify the pipeline SHA equals `GATE_SHA`. Resolve both
+`daimyo-server` and `daimyoctl` registry tags for that exact full SHA using the
+registry API pattern above. Do not substitute a prior successful pipeline,
+short SHA, mutable branch tag, or fallback server/CLI image.
+
+From the matching checkout, with the isolated gate's normal cluster/tooling
+prerequisites satisfied, run:
+
+```sh
+scripts/e2e-aether.sh --tag "$GATE_SHA" --m3 --m8
+```
+
+The gate's image-specific fallback to older sidecar/echo images is acceptable
+when those components are unchanged: branch-image pipelines intentionally do
+not rebuild them. Record the resolved digests alongside the exact server/CLI
+SHA and gate output. This disposable-install validation does not authorize a
+production deployment or satisfy the pending Task 9 release procedure.
+
+
 ### Deskplane terminal cleanup
 
 Deploy a Deskplane API version supporting authenticated `POST /api/sessions/release`
