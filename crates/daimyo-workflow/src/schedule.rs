@@ -363,7 +363,7 @@ async fn fire_one(
         .engine_tx()
         .await
         .map_err(|err| err.to_string())?;
-    let paused = schedules::paused(
+    let current = schedules::get(
         &mut tx,
         &schedule.org_id,
         &schedule.kind,
@@ -372,6 +372,23 @@ async fn fire_one(
     )
     .await
     .map_err(|err| err.to_string())?;
+    if schedule.source == "resource"
+        && current.as_ref().is_some_and(|row| {
+            !row.target_ready
+                || row.source != schedule.source
+                || row.resource_uid != schedule.resource_uid
+                || row.project != schedule.project
+                || row.operation != schedule.operation
+                || row.endpoint != schedule.endpoint
+                || row.input_json != schedule.input_json
+                || row.cron != schedule.cron
+                || row.timezone != schedule.timezone
+                || row.jitter_secs != schedule.jitter_secs
+        })
+    {
+        return Ok(PENDING);
+    }
+    let paused = current.map(|row| row.paused);
     match paused {
         // The owner was re-applied without this schedule; there is nothing to
         // fire.
@@ -510,7 +527,7 @@ async fn start_run(
     let org = OrgName::new(schedule.org_id.clone()).map_err(|err| err.to_string())?;
     let project = ProjectName::new(schedule.project.clone()).map_err(|err| err.to_string())?;
     let principal = schedule_principal(&org, &schedule.kind, &schedule.owner, &schedule.name)?;
-    let input = evaluate_input(schedule.input.as_deref(), slot)?;
+    let input = schedule_input(schedule, slot)?;
     let key = format!(
         "schedule/{}/{}/{}/{}",
         schedule.kind, schedule.owner, schedule.name, slot_text
@@ -580,6 +597,25 @@ pub fn schedule_principal(
         id: format!("schedule:{org}/{kind}/{owner}/{name}"),
     })
 }
+/// Builds firing input, preserving nested CEL and merging resource JSON data.
+/// Resource timestamps always come from the engine, not caller-supplied data.
+pub fn schedule_input(row: &ScheduleRow, at: DateTime<Utc>) -> Result<Value, String> {
+    match row.source.as_str() {
+        "spec" => evaluate_input(row.input.as_deref(), at),
+        "resource" => {
+            let mut object = row
+                .input_json
+                .as_ref()
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or_else(|| "resource schedule input is not an object".to_owned())?;
+            object.insert("scheduledAt".to_owned(), json!(at.to_rfc3339()));
+            Ok(Value::Object(object))
+        }
+        source => Err(format!("unknown schedule source {source}")),
+    }
+}
+
 /// Evaluates a schedule's CEL input over `{scheduledAt}`.
 fn evaluate_input(input: Option<&str>, slot: DateTime<Utc>) -> Result<Value, String> {
     let Some(input) = input else {

@@ -53,12 +53,14 @@ async fn fresh_store() -> TestStore {
 /// Records every start and returns the same task for a repeated key.
 struct RecordingLauncher {
     starts: std::sync::Mutex<Vec<String>>,
+    accepted: tokio::sync::Mutex<Vec<(Principal, serde_json::Value, TriggerInfo)>>,
 }
 
 impl RecordingLauncher {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             starts: std::sync::Mutex::new(Vec::new()),
+            accepted: tokio::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -71,9 +73,14 @@ impl RecordingLauncher {
 impl TaskLauncher for RecordingLauncher {
     async fn start_task(
         &self,
-        _principal: &Principal,
+        principal: &Principal,
         req: CreateTaskRequest,
     ) -> Result<TaskRef, Problem> {
+        self.accepted.lock().await.push((
+            principal.clone(),
+            req.input.clone(),
+            req.trigger.clone(),
+        ));
         self.starts.lock().expect("lock").push(req.idempotency_key);
         Ok(TaskRef {
             id: daimyo_types::ids::TaskId::generate(),
@@ -383,6 +390,15 @@ async fn an_outage_fires_only_the_newest_missed_slot() {
 
 #[tokio::test]
 async fn overlap_skip_holds_the_slot_without_a_second_run() {
+    overlap_skip_case(false).await;
+}
+
+#[tokio::test]
+async fn resource_overlap_skip_holds_the_slot_without_a_second_run() {
+    overlap_skip_case(true).await;
+}
+
+async fn overlap_skip_case(standalone: bool) {
     let fresh = fresh_store().await;
     seed(
         &fresh.store,
@@ -392,6 +408,14 @@ async fn overlap_skip_holds_the_slot_without_a_second_run() {
         at("2026-01-01T01:00:00Z"),
     )
     .await;
+    if standalone {
+        let mut tx = fresh.store.engine_tx().await.unwrap();
+        schedules::delete_owner(&mut tx, ORG, KIND_AGENT, "echo").await.unwrap();
+        let mut definition = resource("hourly", "echo", "uid-overlap", at("2026-01-01T01:00:00Z"));
+        definition.project = "marrow".into();
+        schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+        tx.commit().await.unwrap();
+    }
     let launcher = RecordingLauncher::new();
     daimyo_workflow::fire_due(
         &deps(&fresh.store, launcher.clone()),
@@ -1175,4 +1199,135 @@ async fn resource_rows_backfill_existing_spec_rows() {
     assert!(row.resource_uid.is_none());
     assert!(row.target_ready);
     tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn resource_input_preserves_static_json_and_nested_cel() {
+    let fixture = fresh_store().await;
+    let slot = at("2026-10-25T07:00:00Z");
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let mut definition = resource("static", "echo", "uid-static", slot);
+    definition.input = serde_json::json!({"message": "hello", "scheduledAt": "spoof"});
+    schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+    let mut row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "static")
+        .await.unwrap().unwrap();
+    let input = daimyo_workflow::schedule_input(&row, slot).unwrap();
+    assert_eq!(input["message"], "hello");
+    assert_eq!(at(input["scheduledAt"].as_str().unwrap()), slot);
+    row.input_json = Some(serde_json::json!({}));
+    assert_eq!(daimyo_workflow::schedule_input(&row, slot).unwrap(),
+        serde_json::json!({"scheduledAt": slot.to_rfc3339()}));
+    row.input_json = Some(serde_json::json!([]));
+    assert!(daimyo_workflow::schedule_input(&row, slot).is_err());
+    row.source = "spec".into();
+    row.input = Some("{\"message\": \"legacy\", \"at\": scheduledAt}".into());
+    assert_eq!(daimyo_workflow::schedule_input(&row, slot).unwrap(),
+        serde_json::json!({"message": "legacy", "at": slot.to_rfc3339()}));
+    row.input = None;
+    assert_eq!(daimyo_workflow::schedule_input(&row, slot).unwrap(), serde_json::json!({}));
+    row.source = "unknown".into();
+    assert!(daimyo_workflow::schedule_input(&row, slot).is_err());
+}
+
+#[tokio::test]
+async fn resource_input_two_replicas_pause_resume_and_delete() {
+    let fixture = fresh_store().await;
+    let slot = at("2026-10-25T07:00:00Z");
+    let mut definition = resource("hourly", "echo", "uid-static", slot);
+    definition.input = serde_json::json!({"message": "hello", "scheduledAt": "spoof"});
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+    tx.commit().await.unwrap();
+    let launcher = RecordingLauncher::new();
+    let one = deps(&fixture.store, launcher.clone());
+    let two = deps(&fixture.store, launcher.clone());
+    let now = slot + chrono::Duration::seconds(30);
+    let (first, second) = tokio::join!(
+        daimyo_workflow::fire_due(&one, now),
+        daimyo_workflow::fire_due(&two, now),
+    );
+    assert_eq!(first.unwrap() + second.unwrap(), 1);
+    let accepted = launcher.accepted.lock().await.clone();
+    assert_eq!(accepted.len(), 1);
+    let subject = "schedule:seven30/agent/echo/hourly";
+    assert_eq!(accepted[0].0.sub(), subject);
+    assert_eq!(accepted[0].1["message"], "hello");
+    assert_eq!(at(accepted[0].1["scheduledAt"].as_str().unwrap()), slot);
+    assert_eq!(serde_json::to_value(&accepted[0].2).unwrap(),
+        serde_json::json!({"kind": "schedule", "by": subject}));
+    assert!(launcher.starts()[0].ends_with("20261025T070000Z"));
+    assert_eq!(daimyo_workflow::fire_due(&one, now).await.unwrap(), 0);
+
+    set_pause(&fixture.store, true, slot + chrono::Duration::hours(1)).await;
+    assert_eq!(daimyo_workflow::fire_due(&one, slot + chrono::Duration::hours(2)).await.unwrap(), 0);
+    let resumed_at = slot + chrono::Duration::hours(2) + chrono::Duration::minutes(15);
+    let next = daimyo_cron::Schedule::parse("0 * * * *", "UTC").unwrap().next_after(resumed_at);
+    set_pause(&fixture.store, false, next).await;
+    assert_eq!(daimyo_workflow::fire_due(&one, resumed_at).await.unwrap(), 0);
+    assert_eq!(daimyo_workflow::fire_due(&one, next).await.unwrap(), 1);
+    assert_eq!(launcher.starts().len(), 2);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    schedules::delete_resource(&mut tx, ORG, "hourly", Some("uid-static")).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(daimyo_workflow::fire_due(&one, next + chrono::Duration::hours(1)).await.unwrap(), 0);
+    assert_eq!(launcher.starts().len(), 2);
+}
+
+#[tokio::test]
+async fn resource_uid_recreation_resets_runtime_and_rejects_stale_deletes() {
+    let fixture = fresh_store().await;
+    let slot = at("2026-10-25T07:00:00Z");
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let mut definition = resource("recreated", "echo", "uid-old", slot);
+    schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+    schedules::record_fire(&mut tx, ORG, KIND_AGENT, "echo", "recreated",
+        "20261025T070000Z", Some("old-run"), slot + chrono::Duration::hours(1)).await.unwrap();
+    schedules::set_paused(&mut tx, ORG, KIND_AGENT, "echo", "recreated", true,
+        slot + chrono::Duration::hours(1)).await.unwrap();
+    tx.commit().await.unwrap();
+    definition.uid = "uid-new".into();
+    definition.project = "other".into();
+    definition.entry.next_fire_at = slot + chrono::Duration::hours(4);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    assert!(matches!(schedules::upsert_resource(&mut tx, ORG, &definition).await,
+        Err(daimyo_store::StoreError::ScheduleConflict { .. })));
+    tx.rollback().await.unwrap();
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    schedules::upsert_resource_replacing_uid(&mut tx, ORG, &definition).await.unwrap();
+    schedules::delete_resource(&mut tx, ORG, "recreated", Some("uid-old")).await.unwrap();
+    let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "recreated").await.unwrap().unwrap();
+    assert_eq!(row.resource_uid.as_deref(), Some("uid-new"));
+    assert_eq!(row.project, "other");
+    assert!(!row.paused);
+    assert!(row.last_slot.is_none());
+    assert!(row.last_run_id.is_none());
+    assert_eq!(row.next_fire_at, definition.entry.next_fire_at);
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn resource_unavailable_target_does_not_fire_or_pause_and_recovers() {
+    let fixture = fresh_store().await;
+    let slot = at("2026-10-25T07:00:00Z");
+    let mut definition = resource("waiting", "echo", "uid-waiting", slot);
+    definition.target_ready = false;
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+    tx.commit().await.unwrap();
+    let launcher = RecordingLauncher::new();
+    let services = deps(&fixture.store, launcher.clone());
+    assert_eq!(daimyo_workflow::fire_due(&services, slot).await.unwrap(), 0);
+    assert!(launcher.starts().is_empty());
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "waiting").await.unwrap().unwrap();
+    assert!(!row.paused);
+    assert!(!row.target_ready);
+    assert!(row.last_slot.is_none());
+    definition.target_ready = true;
+    definition.entry.next_fire_at = slot + chrono::Duration::hours(1);
+    schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(daimyo_workflow::fire_due(&services, slot).await.unwrap(), 0);
+    assert_eq!(daimyo_workflow::fire_due(&services, definition.entry.next_fire_at).await.unwrap(), 1);
+    assert_eq!(launcher.starts().len(), 1);
 }
