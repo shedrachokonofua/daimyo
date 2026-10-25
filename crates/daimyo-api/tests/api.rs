@@ -5927,3 +5927,32 @@ async fn standalone_schedule_recovery_document_recomputes_next_fire_and_keeps_ru
     assert!(!row.target_ready);
     assert!(row.next_fire_at < before);
 }
+
+#[tokio::test]
+async fn standalone_schedule_validates_all_selectable_endpoint_revisions() {
+    let managed = Arc::new(ManagedFixture::default());
+    seed_schedule_targets(&managed);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    let mut compiled = compiled_revision();
+    compiled["operations"] = json!([{"name": "other"}]);
+    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-2", "missing-operation", &compiled).await.unwrap();
+    tx.commit().await.unwrap();
+    for (index, weight, canary_ready, stable, canary, expected) in [
+        (0, 50, true, "r-1", "r-2", StatusCode::UNPROCESSABLE_ENTITY),
+        (1, 0, true, "r-1", "r-2", StatusCode::ACCEPTED),
+        (2, 100, true, "r-1", "r-2", StatusCode::UNPROCESSABLE_ENTITY),
+        (3, 50, false, "r-1", "r-2", StatusCode::ACCEPTED),
+        (4, 100, false, "r-2", "r-1", StatusCode::ACCEPTED),
+        (5, 50, false, "r-2", "r-1", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let mut tx = fixture.store.org_tx(&org).await.unwrap();
+        daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-2", canary_ready, &json!([])).await.unwrap();
+        daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", stable, Some(canary), Some(weight)).await.unwrap();
+        tx.commit().await.unwrap();
+        let response = fixture.call(request("PUT", &standalone_schedule_path(&format!("canary-{index}")), Some(&token), Some(standalone_schedule_spec()))).await;
+        assert_eq!(response.status(), expected, "case {index}");
+    }
+}

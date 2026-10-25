@@ -510,38 +510,38 @@ pub(crate) async fn write_schedule(
     if agent_row.project != project.as_str() {
         return Err(invalid("target agent belongs to a different project"));
     }
-    use rand::SeedableRng;
-    let revision = daimyo_config::resolve_endpoint(
+    let revisions = daimyo_config::resolve_endpoint_candidates(
         &mut lock,
         org.as_str(),
         typed.target.agent.as_str(),
         typed.target.endpoint.as_deref().unwrap_or("stable"),
-        &mut rand::rngs::StdRng::seed_from_u64(0),
     )
     .await
     .map_err(|error| invalid(error.to_string()))?;
-    let revision = daimyo_store::revisions::get(
-        &mut lock,
-        org.as_str(),
-        typed.target.agent.as_str(),
-        revision.as_str(),
-    )
-    .await
-    .map_err(unavailable_store)?
-    .ok_or_else(|| invalid("target revision is missing"))?;
-    if !revision.ready
-        || revision.retired_at.is_some()
-        || !revision.compiled["operations"]
-            .as_array()
-            .is_some_and(|operations| {
-                operations.iter().any(|operation| {
-                    operation["name"].as_str() == Some(typed.target.operation.as_str())
+    for revision in revisions.into_iter().flatten() {
+        let revision = daimyo_store::revisions::get(
+            &mut lock,
+            org.as_str(),
+            typed.target.agent.as_str(),
+            revision.as_str(),
+        )
+        .await
+        .map_err(unavailable_store)?
+        .ok_or_else(|| invalid("target revision is missing"))?;
+        if !revision.ready
+            || revision.retired_at.is_some()
+            || !revision.compiled["operations"]
+                .as_array()
+                .is_some_and(|operations| {
+                    operations.iter().any(|operation| {
+                        operation["name"].as_str() == Some(typed.target.operation.as_str())
+                    })
                 })
-            })
-    {
-        return Err(invalid(
-            "target operation is not ready on the selected endpoint",
-        ));
+        {
+            return Err(invalid(
+                "target operation is not ready on every selectable endpoint revision",
+            ));
+        }
     }
     let target_changed = old.as_ref().is_none_or(|old| {
         old.target.agent != typed.target.agent

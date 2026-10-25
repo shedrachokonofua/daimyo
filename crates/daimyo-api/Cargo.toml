@@ -55,13 +55,13 @@ opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 tracing-opentelemetry.workspace = true
 kube.workspace = true
-rand.workspace = true
 
 [dev-dependencies]
 daimyo-broker.workspace = true
 daimyo-launcher.workspace = true
 daimyo-sandbox.workspace = true
 futures.workspace = true
+rand.workspace = true
 parking_lot.workspace = true
 rmcp.workspace = true
 http-body-util.workspace = true
