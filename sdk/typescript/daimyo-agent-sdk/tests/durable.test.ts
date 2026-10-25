@@ -58,10 +58,10 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function harnessConfig(): HarnessConfig {
+function harnessConfig(kind: "claude-code" | "omp" = "claude-code"): HarnessConfig {
   return parseHarnessConfig({
     harness: {
-      kind: "claude-code",
+      kind,
       model: "moira/strong",
       tools: { bash: true, files: true, web: true },
       maxTurns: 10,
@@ -71,9 +71,9 @@ function harnessConfig(): HarnessConfig {
 }
 
 /** A runner over the fake CLI replaying `transcript` in a shared workspace. */
-function agentFor(transcript: string, workspace: string): Agent {
+function agentFor(transcript: string, workspace: string, kind: "claude-code" | "omp" = "claude-code"): Agent {
   return createHarnessAgent({
-    config: harnessConfig(),
+    config: harnessConfig(kind),
     workspace,
     modelBaseUrl: MODEL_BASE_URL,
     binary,
@@ -220,23 +220,25 @@ describe("durable harness tasks", () => {
     return transcript;
   }
 
-  test("a journalling one-shot task persists its CLI session and resumes it natively", async () => {
+  test.each(["claude-code", "omp"] as const)("a journalling %s one-shot task persists its CLI session and resumes it natively", async (kind) => {
     process.env["DAIMYO_JOURNAL"] = "1";
-    const transcript = writeTranscript();
+    const transcript = kind === "omp" ? join(import.meta.dir, "../fixtures/pi-omp.jsonl") : writeTranscript();
+    const native = kind === "omp" ? "pi-sess-1" : "cli-native-1";
     const workspace = join(dir, "workspace");
 
     // The first instance records the CLI's native session under the task id.
-    const frames = await stream(agentFor(transcript, workspace), TASK, { prompt: "work" });
+    const frames = await stream(agentFor(transcript, workspace, kind), TASK, { prompt: "work" });
     expect(finalState(frames)).toBe("completed");
     const sessions = JSON.parse(
       readFileSync(join(workspace, ".daimyo/harness/sessions.json"), "utf-8"),
     ) as Record<string, string>;
-    expect(sessions[`task:${TASK.id}`]).toBe("cli-native-1");
+    expect(sessions[`task:${TASK.id}`]).toBe(native);
+    expect(existsSync(join(workspace, ".daimyo/harness/omp/sessions", native))).toBe(false);
 
     // The relaunched instance resumes that CLI session and sees the notice.
     rmSync(record, { force: true });
     const resumed = await stream(
-      agentFor(transcript, workspace),
+      agentFor(transcript, workspace, kind),
       {
         ...TASK,
         resume: {
@@ -254,7 +256,7 @@ describe("durable harness tasks", () => {
     if (run === undefined) throw new Error("no recorded run");
     const resumeFlag = run.argv.indexOf("--resume");
     expect(resumeFlag).toBeGreaterThan(-1);
-    expect(run.argv[resumeFlag + 1]).toBe("cli-native-1");
+    expect(run.argv[resumeFlag + 1]).toBe(native);
     expect(run.stdin).toContain("NOT repeated");
     expect(run.stdin).toContain("deploy");
   });

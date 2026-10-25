@@ -156,14 +156,14 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     // Binding runs alongside the local set: a bind that blocks or fails must
     // not freeze the readiness listener that is already serving.
     let mut planned: Vec<Listener> = config.listeners();
-    // The built-in `daimyo` MCP endpoint (§11c.3) answers on the `mcp` port
-    // whenever the pod mounts at least one memory store, even when the task
-    // holds no `mcp` grant of its own; its listener serves just that endpoint.
-    if config
-        .grants
-        .memory
-        .as_ref()
-        .is_some_and(|memory| !memory.mounts.is_empty())
+    // Built-in memory and agent tools share the MCP listener even without
+    // any user MCP grants.
+    if (!config.grants.calls.is_empty()
+        || config
+            .grants
+            .memory
+            .as_ref()
+            .is_some_and(|memory| !memory.mounts.is_empty()))
         && !planned
             .iter()
             .any(|listener| listener.bind.port() == ports::MCP)
@@ -391,16 +391,11 @@ async fn proxy_request(
     let current = grants.current();
     let listener = refreshed(&listener, &grants, &current);
     let state = policy.current(&grants);
-    Ok(proxy::dispatch(
-        &listener,
-        current.memory.as_ref(),
-        &client,
-        state,
-        journal,
-        request,
+    Ok(
+        proxy::dispatch(&listener, &current, &client, state, journal, request)
+            .instrument(span)
+            .await,
     )
-    .instrument(span)
-    .await)
 }
 
 /// A listener whose routes match the `current` grants from disk.

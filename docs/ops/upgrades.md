@@ -5,9 +5,9 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
-## Standalone schedules (0047)
+## Standalone schedules (0049)
 
-Migration `0047_standalone_schedules.sql` is additive: it preserves nested CEL
+Migration `0049_standalone_schedules.sql` is additive: it preserves nested CEL
 input and adds source, static JSON input, resource UID and target readiness to
 the existing schedule table. Existing rows remain `source=spec`. Keep these
 columns on recovery; do not reverse the migration or drop JSON/source data.
@@ -44,7 +44,7 @@ Release order:
 3. Run the isolated released-image gate, preserving pre-existing shared CRDs.
    Then inspect and apply the saved IaC plan for the intended server digest,
    Schedule RBAC and CRD dependency only. Keep sidecar/harness pins unchanged
-   unless independently required. The pre-upgrade hook applies migration 0047.
+   unless independently required. The pre-upgrade hook applies migration 0049.
 4. Wait for rollout completion and verify every serving replica uses the
    released digest. Do not create standalone Schedule CRs (API or GitOps)
    while any old server remains: its owner replacement/deletion is not
@@ -81,7 +81,7 @@ resource "kubectl_manifest" "daimyo_schedule_crd" {
 
 Add `kubectl_manifest.daimyo_schedule_crd` to `helm_release.daimyo.depends_on`
 and pin `local.daimyo_server_tag` to the CI-published digest, recording the
-release SHA and migration 0047 in the release comment. Keep the separately
+release SHA and migration 0049 in the release comment. Keep the separately
 managed Agent CRD resource. Deployment must go through
 `module.home.module.kubernetes.helm_release.daimyo`, not a direct Helm upgrade
 or imperative production CRD apply. Target-plan/apply the CRD first, then the

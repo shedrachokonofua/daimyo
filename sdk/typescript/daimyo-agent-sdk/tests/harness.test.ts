@@ -88,7 +88,7 @@ let control: string;
 const agents: Agent[] = [];
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "daimyo-harness-"));
+  dir = realpathSync(mkdtempSync(join(tmpdir(), "daimyo-harness-")));
   record = join(dir, "record.jsonl");
   binary = join(dir, "fake-cli");
   control = join(dir, "control.json");
@@ -408,6 +408,37 @@ describe("prewarmed session startup", () => {
     expect(second?.pid).toBe(boot?.pid);
     await agent.shutdown();
     expect(() => process.kill(boot!.pid, 0)).toThrow(); // the idle prewarm is not leaked
+  });
+
+  test.each([
+    [false, "absolute"], [true, "absolute"],
+    [false, "relative"], [true, "relative"],
+  ] as const)("a missing omp transcript starts fresh (prewarm: %s, path: %s)", async (prewarm, pathKind) => {
+    const session = { id: "missing-native", turn: 1, resumed: true };
+    const stateDir = join(dir, "workspace", ".daimyo", "harness");
+    mkdirSync(stateDir, { recursive: true });
+    const missing = pathKind === "absolute" ? join(stateDir, "omp", "sessions", "never-written.jsonl") : "never-written.jsonl";
+    // A fork can inherit the parent's only mapping, rather than its own key.
+    writeFileSync(join(stateDir, "sessions.json"), JSON.stringify({ parent: missing }));
+    const agent = agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp", prewarmSession: prewarm ? session.id : undefined });
+    const outcome = await run(agent, { prompt: "first" }, { session });
+    expect(outcome.state).toBe("completed");
+    expect(boots()[0]?.argv).not.toContain("--resume");
+    const map = JSON.parse(readFileSync(join(stateDir, "sessions.json"), "utf-8"));
+    expect(map).toEqual({ [session.id]: join(dir, "workspace", "native-session.jsonl") });
+  });
+
+  test.each([false, true])("an existing relative omp transcript resumes (prewarm: %s)", async (prewarm) => {
+    const session = { id: "existing-native", turn: 2, resumed: true };
+    const stateDir = join(dir, "workspace", ".daimyo", "harness");
+    const sessionDir = join(stateDir, "omp", "sessions");
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(join(sessionDir, "previous.jsonl"), "");
+    writeFileSync(join(stateDir, "sessions.json"), JSON.stringify({ [session.id]: "previous.jsonl" }));
+    const agent = agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp", prewarmSession: prewarm ? session.id : undefined });
+    const outcome = await run(agent, { prompt: "continue" }, { session });
+    expect(outcome.state).toBe("completed");
+    expect(flag(boots()[0]?.argv ?? [], "--resume")).toBe("previous.jsonl");
   });
 
   test("a prewarmed pod resumes the persisted native session", async () => {

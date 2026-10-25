@@ -178,7 +178,87 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
         }
     }
 
+    if harness.kind.is_molecule() {
+        conditions.extend(
+            molecule_unsupported(agent, harness)
+                .into_iter()
+                .map(|message| {
+                    not_ready(
+                        ConditionReason::HarnessUnsupported,
+                        format!("the molecule harness {message}"),
+                    )
+                }),
+        );
+    }
+
     conditions
+}
+
+/// What a molecule agent declares that a wasm run cannot serve (SPEC-0003
+/// §10), one message per refusal.
+///
+/// A molecule run has no network of its own: models, MCP tools and git
+/// remotes are host imports the runner serves from the grants, and nothing
+/// else is reachable, so the other grant kinds would be dead weight that
+/// looks like access. Its state is serialized only at the end of a run, so
+/// a lost run cannot continue mid-turn.
+fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String> {
+    let mut refused = Vec::new();
+    if harness.image.is_some() {
+        refused.push(
+            "takes its component from the server's pinned map; harness.image is not supported"
+                .to_owned(),
+        );
+    }
+    if harness.tools.web.enabled() {
+        refused.push("has no web tools; grant an MCP server instead of tools.web".to_owned());
+    }
+    if !harness.tools.bash.enabled() {
+        refused.push(
+            "needs tools.bash: bash is its base tool (a deny policy still refuses calls)"
+                .to_owned(),
+        );
+    }
+    for grant in &agent.grants {
+        let kind = if grant.kubernetes.is_some() {
+            Some("kubernetes")
+        } else if grant.http.is_some() {
+            Some("http")
+        } else if grant.s3.is_some() {
+            Some("s3")
+        } else if grant.tunnel.is_some() {
+            Some("tunnel")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            refused.push(format!(
+                "cannot use {kind} grant {:?}: only model, git and mcp grants reach a wasm run",
+                grant.name
+            ));
+        }
+    }
+    if !agent.memory.is_empty() {
+        refused.push("does not support memory mounts".to_owned());
+    }
+    // Calls and sandboxes go through the Daimyo API grant a sidecar serves
+    // at a localhost port; a wasm run has neither.
+    if !agent.calls.is_empty() {
+        refused.push("cannot call other agents (calls)".to_owned());
+    }
+    if !agent.sandboxes.is_empty() {
+        refused.push("cannot create sandboxes".to_owned());
+    }
+    if agent
+        .durability
+        .is_some_and(|durability| durability.on_lost == daimyo_types::crd::OnLost::Resume)
+    {
+        refused.push(
+            "does not support durability.onLost: resume (a run's state is saved when it ends)"
+                .to_owned(),
+        );
+    }
+    refused
 }
 
 /// The rendered document from its resolved parts.

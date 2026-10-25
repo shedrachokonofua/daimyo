@@ -10,8 +10,8 @@ use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
 use crate::dto::{
-    AgentView, ApprovalDoc, CreateTaskRequest, DatasetDoc, DatasetSummaryDoc, EndpointView,
-    JsonDoc, ListApprovalsQuery, ListTasksQuery, OperationView, Page, ProblemDoc,
+    AgentSessionsView, AgentView, ApprovalDoc, CreateTaskRequest, DatasetDoc, DatasetSummaryDoc,
+    EndpointView, JsonDoc, ListApprovalsQuery, ListTasksQuery, OperationView, Page, ProblemDoc,
     ResolveApprovalRequest, RevisionView, StartWorkflowRunRequest, StepTaskDoc, TaskView,
     WebhookAccepted, WorkflowRunDoc,
 };
@@ -151,6 +151,7 @@ use crate::state::ApiState;
         crate::routes::managed::ScheduleSpecDoc,
         crate::routes::managed::ScheduleWriteTargetDoc,
         crate::routes::schedules::ScheduleTargetDoc,
+        AgentSessionsView,
         Page<AgentView>,
         RevisionView,
         EndpointView,

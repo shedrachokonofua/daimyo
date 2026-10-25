@@ -23,12 +23,45 @@ pub struct AgentDoc {
     /// What the agent does.
     #[serde(default)]
     pub description: Option<String>,
+    /// Labels from the Agent CR's metadata; empty when unlabeled.
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// Session opt-in and bounds from the Agent spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<daimyo_types::crd::SessionsSpec>,
     /// The agent's revisions.
     #[serde(default)]
     pub revisions: Vec<RevisionDoc>,
     /// The agent's endpoints.
     #[serde(default)]
     pub endpoints: Vec<EndpointDoc>,
+}
+
+#[cfg(test)]
+mod agent_doc_tests {
+    use super::AgentDoc;
+    use serde_json::json;
+
+    #[test]
+    fn agent_json_preserves_labels_and_session_opt_in() {
+        let doc: AgentDoc = serde_json::from_value(json!({
+            "name": "orion", "project": "personal",
+            "labels": {"orion.shdr.ch/thread": "chat"},
+            "sessions": {"enabled": true, "idleTtl": "1h", "maxLifetime": "7d"},
+        }))
+        .unwrap();
+        let output = serde_json::to_value(doc).unwrap();
+        assert_eq!(output["labels"], json!({"orion.shdr.ch/thread": "chat"}));
+        assert_eq!(
+            output["sessions"],
+            json!({"enabled": true, "idleTtl": "1h", "maxLifetime": "7d"})
+        );
+        let empty: AgentDoc =
+            serde_json::from_value(json!({"name": "worker", "project": "personal"})).unwrap();
+        let output = serde_json::to_value(empty).unwrap();
+        assert_eq!(output["labels"], json!({}));
+        assert!(output.get("sessions").is_none());
+    }
 }
 
 /// A revision as the API returns it.
@@ -94,7 +127,7 @@ struct TaskDoc {
     blocked: Option<serde_json::Value>,
 }
 
-/// Runs the OIDC device flow and caches the resulting token.
+/// Runs the OIDC device flow and caches the access and refresh tokens.
 pub async fn login(issuer: &str, client_id: &str) -> Result<()> {
     let http = reqwest::Client::new();
     let base = issuer.trim_end_matches('/');
@@ -120,17 +153,7 @@ pub async fn login(issuer: &str, client_id: &str) -> Result<()> {
         .context("the issuer publishes no token_endpoint")?
         .to_owned();
 
-    let device: Value = http
-        .post(&device_endpoint)
-        .form(&[("client_id", client_id), ("scope", "openid profile")])
-        .send()
-        .await
-        .context("the device authorization request failed")?
-        .error_for_status()
-        .context("the issuer rejected the device authorization")?
-        .json()
-        .await
-        .context("the device authorization response was not JSON")?;
+    let device = client::request_device_code(&http, &device_endpoint, client_id).await?;
     let device_code = device
         .get("device_code")
         .and_then(Value::as_str)
@@ -150,7 +173,7 @@ pub async fn login(issuer: &str, client_id: &str) -> Result<()> {
     let interval = device.get("interval").and_then(Value::as_u64).unwrap_or(5);
 
     println!("Visit {verification_uri} and enter code {user_code}");
-    let token = loop {
+    let body = loop {
         tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         let response = http
             .post(&token_endpoint)
@@ -164,7 +187,7 @@ pub async fn login(issuer: &str, client_id: &str) -> Result<()> {
             .context("the token request failed")?;
         let body: Value = response.json().await.unwrap_or(Value::Null);
         match body.get("access_token").and_then(Value::as_str) {
-            Some(token) => break token.to_owned(),
+            Some(_) => break body,
             None => match body.get("error").and_then(Value::as_str) {
                 Some("authorization_pending") | Some("slow_down") => continue,
                 Some(other) => bail!("the issuer refused the device flow: {other}"),
@@ -173,8 +196,9 @@ pub async fn login(issuer: &str, client_id: &str) -> Result<()> {
         }
     };
 
-    client::store_token(&token)?;
-    println!("logged in; the token is cached in ~/.config/daimyoctl/token");
+    let credentials = client::credentials_from_token(&body, base, client_id, &token_endpoint)?;
+    client::store_credentials(&credentials)?;
+    println!("logged in; credentials are cached in ~/.config/daimyoctl/credentials.json");
     Ok(())
 }
 

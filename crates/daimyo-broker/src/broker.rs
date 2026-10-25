@@ -9,7 +9,9 @@ use daimyo_store::Store;
 use daimyo_store::grants::{self, GrantRow};
 use daimyo_types::contract::InterruptedToolCall;
 use daimyo_types::crd::{GrantAuth, GrantSpec, SecretRef};
-use daimyo_types::grants::{GrantCredential, GrantsFile, IssuedGrant, JournalSink, SecretString};
+use daimyo_types::grants::{
+    GrantCredential, GrantedCall, GrantsFile, IssuedGrant, JournalSink, SecretString,
+};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId};
 use daimyo_types::principal::Actor;
 use daimyo_types::task::TriggerInfo;
@@ -17,6 +19,7 @@ use daimyo_types::tool_policy::{
     DEFAULT_APPROVAL_TIMEOUT_SECS, ToolPolicies, ToolPolicyContext, ToolPolicyEntry,
 };
 use daimyo_types::workload::Workload;
+use rand::SeedableRng;
 use sqlx::postgres::PgConnection;
 use url::Url;
 
@@ -88,6 +91,8 @@ pub struct BrokerConfig {
     /// Seconds an `ask` tool approval stays open before it denies (§9.4),
     /// written into every grants file that carries a policy block.
     pub tool_approval_timeout_secs: u32,
+    /// Deadline advertised for a call whose operation declares none.
+    pub call_deadline_default: std::time::Duration,
     /// Canonical authenticated Deskplane release endpoint; required for its
     /// task grants. Set it before [`Broker::new`], which builds the reusable
     /// HTTP client once. `None` disables cleanup without creating that client
@@ -107,6 +112,7 @@ impl BrokerConfig {
             git_identity_email_domain: None,
             storage: None,
             tool_approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
+            call_deadline_default: std::time::Duration::from_secs(60 * 60),
             deskplane_release_url: None,
         }
     }
@@ -330,7 +336,9 @@ impl Broker {
         {
             Ok(issued) => {
                 let policies = self.tool_policies(&mut conn, context, &issued).await?;
-                let file = GrantsFile::new(context.workload.clone(), issued);
+                let mut file = GrantsFile::new(context.workload.clone(), issued);
+                file.calls =
+                    resolve_calls(&mut conn, context, self.cfg.call_deadline_default).await;
                 // The policy block is what makes the sidecar enforce tool
                 // permissions at all: without it, only the bare allowlists
                 // apply and no `ask` or `deny` is honoured (§9.4).
@@ -857,6 +865,104 @@ async fn org_tool_policies(conn: &mut PgConnection, org: &OrgName) -> Result<Vec
     };
     serde_json::from_value(value.clone()).map_err(|err| {
         BrokerError::Grant(format!("org {org} spec.toolPolicies does not parse: {err}"))
+    })
+}
+
+/// Call discovery is best effort: unavailable callees never prevent launch.
+async fn resolve_calls(
+    conn: &mut PgConnection,
+    context: &MintContext,
+    deadline_default: std::time::Duration,
+) -> Vec<GrantedCall> {
+    let calls = async {
+        let row = daimyo_store::revisions::get(
+            conn,
+            context.org.as_str(),
+            context.agent.as_str(),
+            context.revision.as_str(),
+        )
+        .await?;
+        let calls: Vec<String> = row
+            .and_then(|row| row.compiled.get("calls").cloned())
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|err| BrokerError::Grant(format!("revision calls do not parse: {err}")))?
+            .unwrap_or_default();
+        Ok::<_, BrokerError>(calls)
+    }
+    .await;
+    let calls = match calls {
+        Ok(calls) => calls,
+        Err(error) => {
+            tracing::warn!(%error, revision = %context.revision, "skipping unresolved agent calls");
+            return Vec::new();
+        }
+    };
+    let mut resolved = Vec::with_capacity(calls.len());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(rand::random());
+    for call in calls {
+        match resolve_call(conn, context, &call, &mut rng, deadline_default).await {
+            Ok(target) => resolved.push(target),
+            Err(error) => {
+                tracing::warn!(%error, %call, org = %context.org, "skipping unresolved agent call")
+            }
+        }
+    }
+    resolved
+}
+
+async fn resolve_call(
+    conn: &mut PgConnection,
+    context: &MintContext,
+    call: &str,
+    rng: &mut rand::rngs::StdRng,
+    deadline_default: std::time::Duration,
+) -> Result<GrantedCall> {
+    let (agent, operation) = call
+        .split_once('.')
+        .ok_or_else(|| BrokerError::Grant(format!("invalid call {call:?}")))?;
+    let revision =
+        daimyo_config::resolve_endpoint(conn, context.org.as_str(), agent, "stable", rng)
+            .await
+            .map_err(|error| BrokerError::Grant(error.to_string()))?;
+    let row = daimyo_store::revisions::get(conn, context.org.as_str(), agent, revision.as_str())
+        .await?
+        .ok_or_else(|| BrokerError::Grant(format!("target revision {revision} not found")))?;
+    let target = row
+        .compiled
+        .get("operations")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|operations| {
+            operations
+                .iter()
+                .find(|item| item["name"].as_str() == Some(operation))
+        })
+        .ok_or_else(|| BrokerError::Grant(format!("operation {call} not found")))?;
+    let input_schema = target.get("inputSchema").cloned().ok_or_else(|| {
+        BrokerError::Grant(format!("operation {call} has no compiled input schema"))
+    })?;
+    let target_agent = daimyo_store::agents::get(conn, context.org.as_str(), agent)
+        .await?
+        .ok_or_else(|| BrokerError::Grant(format!("target agent {agent} not found")))?;
+    let description = target_agent
+        .spec
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Ok(GrantedCall {
+        call: call.to_owned(),
+        org: context.org.to_string(),
+        project: target_agent.project,
+        agent: agent.to_owned(),
+        operation: operation.to_owned(),
+        description,
+        input_schema,
+        deadline: target
+            .get("deadline")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}s", deadline_default.as_secs())),
     })
 }
 

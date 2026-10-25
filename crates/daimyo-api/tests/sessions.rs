@@ -315,6 +315,7 @@ impl Fixture {
                 authz: Arc::new(BaselineAuthz),
                 secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
             },
+            None,
         )
         .await
         .expect("the api state builds");

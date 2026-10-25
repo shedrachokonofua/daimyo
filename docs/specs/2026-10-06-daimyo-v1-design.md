@@ -119,7 +119,7 @@ flowchart TB
 | **Workflow engine** | Owns workflow runs, steps, approvals, durable timers, and event waits (§11). |
 | **Trigger consumer** | Consumes trigger streams, evaluates `Agent` and `Workflow` triggers, starts tasks idempotently (§12). |
 | **Outbox publisher** | Moves committed events from the `outbox` table to JetStream with deduplication. |
-| **Launcher** | Backend trait `start / stream / cancel / finish`; v1 implementation `KataPodBackend` (§8.3). |
+| **Launcher** | Backend trait `start / stream / cancel / finish`; v1 implementation `KataPodBackend` (§8.3). `RoutedBackend` sends `harness.kind: molecule` launches to the molecule runner pool instead (`MoleculeBackend`, SPEC-0003). |
 | **Broker** | Mints, delivers, and revokes per-task grants (§9). |
 | **Sandbox service** | Creates, executes in, transfers files to, and deletes sandbox pods (§10). |
 | **Identity** | Validates inbound tokens, issues task tokens, serves per-org OIDC discovery and JWKS (§7). |
@@ -241,7 +241,7 @@ metadata: { name: researcher, namespace: org-personal }
 spec:
   project: personal
   harness:
-    kind: claude-code          # claude-code | omp
+    kind: claude-code          # claude-code | omp | molecule (SPEC-0003)
     model: opus                # model alias resolved by the model grant (LiteLLM)
     systemPrompt: |            # or { configMap: name, key: prompt.md }
       You research topics and write cited reports.
@@ -267,7 +267,7 @@ spec:
 - **Pinned session protocols.** Claude 2.1.123 `--help` defines realtime stream-json input, partial output, and `--resume`; the matching [agent SDK 0.2.123](https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-0.2.123.tgz) defines newline-delimited user messages and `control_request` interrupt, with `jsonSchema` only at initialization. omp 18.8.7 [RPC mode source](https://unpkg.com/@oh-my-pi/pi-coding-agent@18.8.7/src/modes/rpc/rpc-mode.ts) defines `ready`, `get_state` (including `sessionFile`), `prompt`, and `abort`; [prompt-result handling](https://unpkg.com/@oh-my-pi/pi-coding-agent@18.8.7/src/modes/rpc/rpc-prompt-results.ts) distinguishes nonterminal retry/follow-up `agent_end`, which does not end a Daimyo turn. These protocols are covered by fake-CLI two-turn, interrupt, crash/resume, and delta tests; Claude additionally runs offline against the test Anthropic endpoint.
 - **Harness text and results.** All built-in harnesses retain every assistant text block as a durable final `text` event, preserving the `msg`/`block` of its live deltas. The transcript is the complete conversation output; the operation's `{text}` result is the last assistant answer, not concatenated progress narration (Claude Code's native result, omp's last assistant text).
 - **Model slots.** Optional `harness.models: {small?, subagent?, compaction?}` pins secondary model aliases. Each alias must occur in a model grant (`HarnessModelSlotNotGranted` otherwise), and unsupported slots refuse compilation (`HarnessModelSlotUnsupported`). Unset slots fall back to `harness.model`. Claude Code 2.1.123 maps `small` to `ANTHROPIC_SMALL_FAST_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL`, and `subagent` to `CLAUDE_CODE_SUBAGENT_MODEL`; it exposes no compaction model dial. omp 18.8.7 maps `small` and `subagent` to `modelRoles.smol` and `modelRoles.task` in `config.yml`, registers their aliases in `models.yml`, and sets the main entry's `compactionModel`. The broker sends the complete grant models list to LiteLLM when minting the key; neither proxy narrows it to the main model.
-- **Not a built-in harness.** Codex is not a built-in harness; an image agent or a `harness.image` may run it. The built-in kinds are `claude-code` and `omp`. An Agent whose `harness.kind` is `codex` is refused at admission: the CRD enum rejects it, and a value that still reaches the compiler is not a known kind.
+- **Not a built-in harness.** Codex is not a built-in harness; an image agent or a `harness.image` may run it. The built-in CLI kinds are `claude-code` and `omp`; `molecule` runs as wasm instances in the molecule runner pool instead of a pod (`docs/specs/2026-10-25-molecule-runtime-design.md`). An Agent whose `harness.kind` is `codex` is refused at admission: the CRD enum rejects it, and a value that still reaches the compiler is not a known kind.
 - **Image agents are unchanged**; `image` and `harness` are mutually exclusive (condition `HarnessAndImage`; neither is `ImageMissing`).
 
 ### 6.4 Outcomes (M7)
@@ -540,6 +540,14 @@ The grants file names the workload it serves: `workload: {kind: "task", id: "<ta
 | `kubernetes` | A Secret-bound TokenRequest for `serviceAccount` in `<org>-tasks`, expiring at the task deadline + 5 min (minimum 600 s); the pre-created grant Secret supplies the name and UID bound before pod creation, and deleting it at teardown invalidates the token. The operator provisions RBAC, and `Org.spec.kubernetes.serviceAccounts` explicitly allowlists names (absent or empty permits none). Invalid DNS subdomains or names outside that list fail compile/admission with `KubernetesGrantInvalid`. | Reverse proxy `http://127.0.0.1:15009/` to server config `kubernetes.apiServer` (default `https://kubernetes.default.svc`), verified using `kubernetes.caFile` (default `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`), stripping client credentials and injecting the token. RBAC controls paths; watches/logs stream; upgrades return 501. The agent receives only a credential-free kubeconfig, never the token. Pods carry `daimyo.shdr.ch/kubernetes: "true"` for the scoped network policy exception. |
 | `tunnel` | A task token with `aud: <audience>` (`auth: {taskToken: {audience}}`), expiring at task deadline + 5 min | Outbound WebSocket client dialing the tunnel server; no agent-facing endpoint or env var. Reserved loopback ports (15000–15009, 8080) are always refused; optional `ports` allowlist enforced. On stream open, connects `127.0.0.1:<port>` over TCP and pumps data |
 | Daimyo API (implicit) | The task token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <task token>` |
+| `agents` (implicit) | Resolved `calls` from the caller's pinned revision, with the target endpoint's current operation schema and deadline | Built-in MCP server `http://localhost:15006/agents/mcp`, exposed only when at least one call resolves; creates child tasks through the loopback Daimyo API and returns their answers (§11a.8) |
+
+An `mcp` grant may not be named `daimyo` or `agents` (`GrantNameReserved`):
+the sidecar serves its built-in memory MCP server (`memory_search`, §11c.3)
+at `POST /daimyo/mcp` and its child-task tools at `POST /agents/mcp` before
+every grant route. A grant of either name would never reach its upstream.
+Compile and API admission both refuse it. The same name on another grant
+kind is fine: only `mcp` grants take a `/<grant-name>/mcp` path.
 
 `Org.spec.git.identity` defaults to `orgToken`; `perAgent` uses the GitLab user `daimyo_<org>_<agent>` and reconciles only Daimyo-managed group/project memberships from the revision's git grants (read = Reporter, write = Developer). Its per-task PAT is named `daimyo:<task>`, expires at 00:00 UTC on the UTC date after the grant expiry (deadline + 5 min, never earlier than tomorrow), and is revoked at task end. Configure the server's `git.adminTokenSecret = { path, key }` with a server-scoped OpenBao admin credential; it never enters the task. The existing required `git.defaultBaseUrl` remains the default host, with an optional org `git.baseUrl` override.
 
@@ -769,7 +777,7 @@ Session fields: `id` (ULID), org, project, agent, `revision` (pinned at creation
 
 Agents opt in with `Agent.spec.sessions: {enabled: true, idleTtl, maxLifetime}`; operations stay one-shot tasks. A session is created against one operation (its *turn operation*), and every turn invokes that operation.
 
-A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade` moves it to the endpoint's current revision, effective at its next cold start.
+A session stays on the revision it started with until `POST /v1/sessions/{id}:upgrade` moves its pointer to the endpoint's current revision. A hot session finishes its running turn on the existing pod; before its next queued turn, the supervisor syncs memory, snapshots the workspace, retires that pod, and launches the selected revision with the saved workspace and conversation history. An unchanged revision never cycles the pod. The launched pod's revision is persisted separately from the session pointer so supervisor adoption preserves this boundary.
 
 ### 11a.2 Lifecycle
 
@@ -899,6 +907,16 @@ Branching is forking (§8.7). `POST /v1/sessions/{id}:fork` gains an optional `m
 A fork at a superseded turn is allowed. `atTurn` addresses a stored turn number, not a position among active turns, and a superseded turn is a valid point: it is how a client switches back to an old version without losing the current chain. The fork's history is that turn's chain — the active lineage up to and including it — and its manifest is filtered at that turn.
 
 The `:fork` response is the new session's view and carries `forkedFrom` and `forkedAtTurn`. `GET /v1/sessions` accepts `forkedFrom=<session id>` and returns only the sessions forked from it, ordered by creation time ascending with the session id as a tie-break, so a client can list the versions of one conversation in a stable order. A session view carries `forkedFrom` and `forkedAtTurn` for any session (both null when it was not forked).
+
+### 11a.8 Agents as tools
+
+Tasks and sessions discover delegated agents through tools, not prompt prose. At each grants mint the broker resolves the caller's pinned revision's `calls` (`<agent>.<operation>`) against each target's current `stable` endpoint, including its canary routing. It writes a `calls` list into the grants file: `{call, org, project, agent, operation, description, inputSchema, deadline}`. `org` and `project` identify the target agent's scope, so task creation does not require reading the parent task or session. `description` is the target Agent's `spec.description` (empty when absent); `inputSchema` is the endpoint revision's compiled operation schema, including the harness default `{prompt, files?}`. `deadline` is the operation's duration, or the server's default task deadline when none is declared. Missing targets, endpoints, revisions or operations are skipped and logged without failing the mint. Older grants files without `calls` read as an empty list.
+
+When the list is nonempty, the engine adds `agents` to `DAIMYO_MCP_SERVERS`. Its built-in MCP server exposes one tool per resolved call, named `<agent>_<operation>` with hyphens replaced by underscores (for example `trip_planner_ask`). The description is the callee's description plus: "Runs the <agent> agent's <operation> operation as a child task and returns its answer; may take up to <deadline>." The tool uses the resolved input schema.
+
+A tool call creates a child task through the loopback API (`127.0.0.1:15003`) with the workload's task token. On MCP initialization the server issues a random `Mcp-Session-Id`. The child's idempotency key derives from the workload id, MCP client session id and JSON-RPC request id, so retries in the same client session reuse the child without colliding with another client's request ids. The server follows `GET /v1/tasks/{id}/events` until terminal: success returns `result.text` when present, otherwise the result JSON; other terminal states return an error result naming the state, reason and message. There is no additional timeout beyond the parent's deadline. Disconnecting the client cancels the child; parent cancellation already cascades (§7.3). Cedar `baseline-task-calls` remains the authorization boundary: discovery grants no new permission, and undeclared calls are never exposed.
+
+The baseline permits a workload token (task or session) to cancel a child task only when the child's `owner` equals the workload principal's `sub`. The org boundary and any org forbid still apply. This permits disconnect cancellation without granting reads of the parent workload or cancellation of unrelated tasks; child event reads still require the org's task-read policy.
 
 ## 11b. No machines
 
@@ -1215,6 +1233,8 @@ The kit runs in-cluster as a Job in the org's `<org>-tasks` namespace. Its pod c
 | `POST` | `/v1/sessions/{id}:close`, `/v1/sessions/{id}:upgrade`, `/v1/sessions/{id}:fork` (body `{atTurn?, message?}`, §8.7, §11a.7), `/v1/sessions/{id}:warm` (no body; wakes a `cold` session without a message, §11a.2; `202` when it admits a cold session, `200` when already `hot`, `409` when `closed`), `/v1/sessions/{id}:rewind` (body `{toTurn, message?, restore?}`, §11a.7; `409` while a turn is running or queued, or the session is closed) |
 
 An OpenAPI 3.1 document is generated from the Rust types and served at `/v1/openapi.json`; every operation documents its 4xx problem responses.
+
+Agent views (REST list/get, MCP `agents_list`/`agent_get`, and `daimyoctl` JSON output) include `labels`, the Agent CR's complete `metadata.labels` string map; unlabeled agents return `{}`. Labels are mirrored separately from the revisioned spec, and a label-only edit or removal becomes visible without a new spec generation or compiled revision. Views also expose `sessions` from `spec.sessions` when configured: `{enabled, idleTtl?, maxLifetime?}` with duration strings. An absent block means sessions are disabled. Clients can discover thread agents by requiring both `labels["orion.shdr.ch/thread"]` (the operation to invoke) and `sessions.enabled == true`.
 
 A request that names no org (no `/v1/orgs/{org}` segment, no `?org=`, no task or resource id that names one) takes the one org that trusts the token's issuer and accepts its claims, as `/mcp` does (§14.3). No such org is `401`; several are `422` with reason `org-required`, and the caller names one with `?org=`. `GET /v1/approvals?assignee=me&state=open` and the memory-store routes work this way.
 

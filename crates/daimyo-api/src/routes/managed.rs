@@ -28,7 +28,7 @@ use kube::{
     core::{ApiResource, DynamicObject, GroupVersionKind},
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 const MANAGED: &str = "daimyo.shdr.ch/managed-by";
 const INSTANCE: &str = "daimyo.shdr.ch/instance";
@@ -953,6 +953,14 @@ pub(crate) async fn write_agent(
             message,
         ));
     }
+    if let Err(message) = daimyo_config::validate_grant_names(&typed.grants) {
+        conditions.push(daimyo_types::crd::Condition::new(
+            "Ready",
+            "False",
+            daimyo_config::ConditionReason::GrantNameReserved.as_str(),
+            message,
+        ));
+    }
     conditions.extend(validate_tunnel_grants(&typed));
     conditions.extend(daimyo_config::validate_agent_cel(&typed));
     conditions.extend(daimyo_config::validate_agent_schedules(
@@ -1023,11 +1031,28 @@ pub(crate) async fn write_agent(
     doc["metadata"]["labels"]["daimyo.shdr.ch/org"] = json!(org);
     doc["metadata"]["labels"]["daimyo.shdr.ch/project"] = json!(project);
     doc["metadata"]["labels"]["daimyo.shdr.ch/agent"] = json!(agent);
-    store
+    let applied = store
         .apply(namespace, "Agent", agent.as_str(), doc, previous.as_ref())
         .await?;
+    let labels = metadata_labels(&applied)?;
     drop(lock);
-    agent_view(state, &org, project, agent, typed.description).await
+    agent_view(
+        state,
+        &org,
+        project,
+        agent,
+        typed.description,
+        labels,
+        typed.sessions,
+    )
+    .await
+}
+
+fn metadata_labels(object: &Value) -> Result<BTreeMap<String, String>, Problem> {
+    object["metadata"].get("labels").map_or_else(
+        || Ok(BTreeMap::new()),
+        |labels| serde_json::from_value(labels.clone()).map_err(|e| unavailable(e.to_string())),
+    )
 }
 
 async fn agent_view(
@@ -1036,6 +1061,8 @@ async fn agent_view(
     project: ProjectName,
     agent: AgentName,
     description: Option<String>,
+    labels: BTreeMap<String, String>,
+    sessions: Option<daimyo_types::crd::SessionsSpec>,
 ) -> Result<Value, Problem> {
     let revisions = crate::state::agent_revisions(state.store(), org, agent.as_str()).await?;
     let endpoints = crate::state::agent_endpoints(state.store(), org, agent.as_str()).await?;
@@ -1045,6 +1072,8 @@ async fn agent_view(
         name: agent,
         project,
         description,
+        labels,
+        sessions: sessions.map(Into::into),
         revisions,
         endpoints,
         operations,
@@ -1084,7 +1113,29 @@ pub(crate) async fn delete_agent(
         .as_ref()
         .and_then(|previous| previous["spec"]["description"].as_str())
         .map(str::to_owned);
-    let snapshot = agent_view(state, &org, project, agent.clone(), description).await?;
+    let labels = previous
+        .as_ref()
+        .map(metadata_labels)
+        .transpose()?
+        .unwrap_or_default();
+    let sessions = serde_json::from_value(
+        previous
+            .as_ref()
+            .and_then(|doc| doc["spec"].get("sessions"))
+            .cloned()
+            .unwrap_or_default(),
+    )
+    .map_err(|e| unavailable(format!("invalid agent sessions: {e}")))?;
+    let snapshot = agent_view(
+        state,
+        &org,
+        project,
+        agent.clone(),
+        description,
+        labels,
+        sessions,
+    )
+    .await?;
     if let Some(previous) = &previous {
         store
             .delete(&namespace, "Agent", agent.as_str(), previous)

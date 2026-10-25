@@ -26,6 +26,9 @@ pub struct GrantsFile {
     pub workload: Workload,
     /// The issued grants.
     pub grants: Vec<IssuedGrant>,
+    /// Resolved child-task tools declared by the pinned revision (§11a).
+    #[serde(default)]
+    pub calls: Vec<GrantedCall>,
     /// The journal sink the sidecar streams progress to (§8.7); absent for
     /// tasks and sessions that do not journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +49,7 @@ impl GrantsFile {
         Self {
             workload,
             grants,
+            calls: Vec::new(),
             journal: None,
             tool_policies: None,
             memory: None,
@@ -69,6 +73,28 @@ impl GrantsFile {
         self.tool_policies = Some(policies);
         self
     }
+}
+
+/// A declared call resolved to the target endpoint's operation at mint time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantedCall {
+    /// Declared `<agent>.<operation>` call.
+    pub call: String,
+    /// Organization the target belongs to.
+    pub org: String,
+    /// Target agent's project for scoped task creation.
+    pub project: String,
+    /// Target agent name.
+    pub agent: String,
+    /// Target operation name.
+    pub operation: String,
+    /// Target agent's description.
+    pub description: String,
+    /// Resolved input schema, including harness defaults.
+    pub input_schema: serde_json::Value,
+    /// Target operation's deadline, formatted as a duration.
+    pub deadline: String,
 }
 
 /// Where and how the sidecar journals a running task's or session's progress
@@ -329,7 +355,7 @@ mod tests {
         );
         assert_eq!(
             json,
-            r#"{"workload":{"kind":"task","id":"01J9Z8GYB2M3N4P5Q6R7S8T9V0"},"grants":[{"kind":"daimyo_api","name":"daimyo","upstream":"http://127.0.0.1:15003/","token":"task-token"}]}"#
+            r#"{"workload":{"kind":"task","id":"01J9Z8GYB2M3N4P5Q6R7S8T9V0"},"grants":[{"kind":"daimyo_api","name":"daimyo","upstream":"http://127.0.0.1:15003/","token":"task-token"}],"calls":[]}"#
         );
         let back: GrantsFile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, file);
@@ -516,5 +542,34 @@ mod tests {
             panic!("expected an mcp grant");
         };
         assert_eq!(credential.as_ref().unwrap().token.expose(), "Bearer t");
+    }
+
+    #[test]
+    fn resolved_calls_round_trip_with_camel_case_schema_and_default_empty() {
+        let mut file = GrantsFile::new(task_workload(), vec![]);
+        let mut legacy = serde_json::to_value(&file).unwrap();
+        legacy.as_object_mut().unwrap().remove("calls");
+        assert!(
+            serde_json::from_value::<GrantsFile>(legacy)
+                .unwrap()
+                .calls
+                .is_empty()
+        );
+        file.calls.push(GrantedCall {
+            call: "trip-planner.ask".into(),
+            org: "seven30".into(),
+            project: "marrow".into(),
+            agent: "trip-planner".into(),
+            operation: "ask".into(),
+            description: "Plan a trip".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            deadline: "2h".into(),
+        });
+        let json = serde_json::to_value(&file).unwrap();
+        assert_eq!(
+            json["calls"][0]["inputSchema"],
+            serde_json::json!({"type": "object"})
+        );
+        assert_eq!(serde_json::from_value::<GrantsFile>(json).unwrap(), file);
     }
 }

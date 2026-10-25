@@ -1,6 +1,6 @@
 //! The config controller: mirror CRDs, compile revisions, publish status (§6.1–6.2).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 use std::time::Duration as StdDuration;
 
@@ -288,6 +288,12 @@ async fn mirror_agent(
     if let Err(message) = kubernetes_validation {
         spec_failures.push(compile::not_ready(
             compile::ConditionReason::KubernetesGrantInvalid,
+            message,
+        ));
+    }
+    if let Err(message) = compile::validate_grant_names(&agent.grants) {
+        spec_failures.push(compile::not_ready(
+            compile::ConditionReason::GrantNameReserved,
             message,
         ));
     }
@@ -1190,7 +1196,7 @@ async fn refresh_unattested_agents(
         if !waiting || !in_org_namespace(&agent) {
             continue;
         }
-        if let Err(err) = apply_agent(store, client.clone(), &agent, config).await {
+        if let Err(err) = reconcile_live_agent(store, client.clone(), &agent, None, config).await {
             tracing::warn!(agent = %agent.name_any(), error = %err, "attestation status refresh failed");
         }
     }
@@ -1219,7 +1225,7 @@ async fn refresh_gated_agent(
         if !in_org_namespace(&agent) || !gate_moved(&agent, gate) {
             continue;
         }
-        if let Err(err) = apply_agent(store, client.clone(), &agent, config).await {
+        if let Err(err) = reconcile_live_agent(store, client.clone(), &agent, None, config).await {
             tracing::warn!(agent = %agent.name_any(), error = %err, "gated agent status refresh failed");
         }
     }
@@ -1648,10 +1654,9 @@ fn retry_delay(attempt: u32) -> StdDuration {
         .min(RETRY_MAX)
 }
 
-/// The `(uid, generation, being deleted)` a reconcile is about. Deletion is
-/// part of the revision: a delete request that leaves the generation alone
-/// (a finalizer holds it) still reconciles the object.
-type Revision = (Option<String>, Option<i64>, bool);
+/// The identity, spec generation, deletion state and labels a reconcile is
+/// about. Label-only changes must mirror metadata without creating a revision.
+type Revision = (Option<String>, Option<i64>, bool, BTreeMap<String, String>);
 
 fn revision_of<K: Resource>(object: &K) -> Revision {
     let meta = object.meta();
@@ -1659,6 +1664,7 @@ fn revision_of<K: Resource>(object: &K) -> Revision {
         meta.uid.clone(),
         meta.generation,
         meta.deletion_timestamp.is_some(),
+        meta.labels.clone().unwrap_or_default(),
     )
 }
 
@@ -1673,10 +1679,9 @@ struct Retry<K> {
 
 /// Decides which watch events need a reconcile, and when to retry.
 ///
-/// An object is reconciled once per `(uid, metadata.generation)`: status and
-/// metadata-only updates (the controller's own status patches among them)
-/// leave the generation alone and are skipped, while a spec change or a
-/// recreated object (new uid) is reconciled at once. A reconcile that failed
+/// An object is reconciled once per identity, generation and labels: status
+/// patches are skipped, while label changes, spec changes and recreated
+/// objects reconcile at once. A reconcile that failed
 /// or [`Settled::Waiting`] is retried with exponential backoff
 /// ([`RETRY_INITIAL`] doubling up to [`RETRY_MAX`]) until it settles
 /// [`Settled::Done`] or a newer generation replaces it. Objects outside this
@@ -2378,7 +2383,7 @@ async fn recompile_agents(
         _ => None,
     }) {
         match reconcile_live_agent(store, client.clone(), &agent, bundle, config).await {
-            Ok((outcome, patched)) => tracing::info!(
+            Ok((outcome, patched, _)) => tracing::info!(
                 agent = %agent.name_any(),
                 trigger,
                 ?outcome,
@@ -2412,26 +2417,46 @@ fn pins_bundle(agent: &AgentSpec, name: &str) -> bool {
 /// Settles [`Settled::Waiting`] when the result names a missing dependency
 /// (see [`DEPENDENCY_REASONS`]), so the watch retries it until the bundle
 /// version, ConfigMap or harness image appears.
+/// Metadata is mirrored only here, on the serialized object watch. Dependency
+/// and attestation refreshes can carry older labels at the same generation.
 pub async fn apply_agent(
     store: &Store,
     client: kube::Client,
     agent: &Agent,
     config: &ControllerConfig,
 ) -> Result<Settled, ControllerError> {
-    let (outcome, _patched) = reconcile_live_agent(store, client, agent, None, config).await?;
-    Ok(outcome)
+    let (settled, _patched, outcome) =
+        reconcile_live_agent(store, client, agent, None, config).await?;
+    if !matches!(
+        outcome,
+        ReconcileOutcome::Reserved | ReconcileOutcome::Superseded
+    ) {
+        let org = org_from_namespace(&agent.namespace().unwrap_or_default())?;
+        let mut tx = store.engine_tx().await?;
+        daimyo_store::agents::set_labels(
+            &mut tx,
+            org.as_str(),
+            &agent.name_any(),
+            &serde_json::to_value(agent.labels()).expect("metadata labels are JSON"),
+            agent.metadata.generation.unwrap_or(1),
+        )
+        .await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    }
+    Ok(settled)
 }
 
 /// Compiles `agent` at its live generation (with `bundle` when the caller
 /// has it) and patches its status over the live status if it changed.
-/// Returns how the reconcile settled and whether a patch was sent.
+/// Returns how the reconcile settled, whether status was patched, and the
+/// compilation outcome. Does not mirror metadata from a refresh's stale list.
 async fn reconcile_live_agent(
     store: &Store,
     client: kube::Client,
     agent: &Agent,
     bundle: Option<&ConfigBundleSpec>,
     config: &ControllerConfig,
-) -> Result<(Settled, bool), ControllerError> {
+) -> Result<(Settled, bool, ReconcileOutcome), ControllerError> {
     let namespace = agent.namespace().unwrap_or_default();
     let org = org_from_namespace(&namespace)?;
     let name = agent.name_any();
@@ -2463,7 +2488,7 @@ async fn reconcile_live_agent(
             generation,
             "stored agent row has a newer generation than the Agent; not reconciled"
         );
-        return Ok((Settled::Done, false));
+        return Ok((Settled::Done, false, outcome));
     }
     let api: Api<Agent> = Api::namespaced(client.clone(), &namespace);
     let patched =
@@ -2474,7 +2499,7 @@ async fn reconcile_live_agent(
         Settled::Done
     };
     refresh_agent_schedules(store, &client, config, &org, &name).await?;
-    Ok((settled, patched))
+    Ok((settled, patched, outcome))
 }
 
 /// Mirrors one sandbox class into the store (S1).
@@ -3040,6 +3065,154 @@ mod tests {
         queue.settle(due[0].clone(), Some(Settled::Done), t2);
         assert_eq!(queue.next_due(), None);
         assert!(queue.observe(patched).is_none());
+    }
+
+    #[tokio::test]
+    async fn live_agent_labels_mirror_without_changing_the_spec_generation_or_revision() {
+        let base = std::env::var("DAIMYO_TEST_DATABASE_URL").expect("DAIMYO_TEST_DATABASE_URL");
+        let owner = daimyo_store::create_test_database(&base).await.unwrap();
+        daimyo_store::Store::migrate(&owner).await.unwrap();
+        let store = daimyo_store::Store::connect(&owner, &owner).await.unwrap();
+        let mut object = agent(Some("daimyo"), "uid-1", 1);
+        let response = serde_json::to_value(&object).unwrap();
+        let (client, _requests) = scripted(vec![response.clone(), response.clone(), response]);
+        let config = super::ControllerConfig::default();
+        let mut initial_revision = None;
+        for thread_operation in [None, Some("chat"), None] {
+            let labels = object.metadata.labels.as_mut().unwrap();
+            if let Some(operation) = thread_operation {
+                labels.insert("orion.shdr.ch/thread".to_owned(), operation.to_owned());
+            } else {
+                labels.remove("orion.shdr.ch/thread");
+            }
+            super::apply_agent(&store, client.clone(), &object, &config)
+                .await
+                .unwrap();
+            let mut tx = store.engine_tx().await.unwrap();
+            let row = daimyo_store::agents::get(&mut tx, "seven30", "echo")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.labels, *object.metadata.labels.as_ref().unwrap());
+            assert_eq!(row.generation, 1);
+            assert_eq!(row.spec, serde_json::to_value(&object.spec).unwrap());
+            if let Some(revision) = &initial_revision {
+                assert_eq!(
+                    &row.next_revision, revision,
+                    "labels do not compile a new revision"
+                );
+            } else {
+                initial_revision = Some(row.next_revision);
+            }
+            tx.commit().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn dependency_refresh_does_not_overwrite_newer_same_generation_labels() {
+        let base = std::env::var("DAIMYO_TEST_DATABASE_URL").expect("DAIMYO_TEST_DATABASE_URL");
+        let owner = daimyo_store::create_test_database(&base).await.unwrap();
+        daimyo_store::Store::migrate(&owner).await.unwrap();
+        let store = daimyo_store::Store::connect(&owner, &owner).await.unwrap();
+        let stale = agent(Some("daimyo"), "uid-1", 1);
+        let mut current = stale.clone();
+        current
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert("orion.shdr.ch/thread".to_owned(), "chat".to_owned());
+        let response = serde_json::to_value(&current).unwrap();
+        let (client, _requests) = scripted(vec![response.clone(), response]);
+        let config = super::ControllerConfig::default();
+        super::apply_agent(&store, client.clone(), &current, &config)
+            .await
+            .unwrap();
+        super::reconcile_live_agent(&store, client, &stale, None, &config)
+            .await
+            .unwrap();
+        let mut tx = store.engine_tx().await.unwrap();
+        let row = daimyo_store::agents::get(&mut tx, "seven30", "echo")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.labels, *current.metadata.labels.as_ref().unwrap());
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserved_agent_cr_cannot_replace_platform_labels() {
+        let base = std::env::var("DAIMYO_TEST_DATABASE_URL").expect("DAIMYO_TEST_DATABASE_URL");
+        let owner = daimyo_store::create_test_database(&base).await.unwrap();
+        daimyo_store::Store::migrate(&owner).await.unwrap();
+        let store = daimyo_store::Store::connect(&owner, &owner).await.unwrap();
+        for name in [
+            crate::platform::RUNNER_AGENT,
+            crate::platform::DREAMER_AGENT,
+        ] {
+            let mut object = agent(Some("daimyo"), "uid-1", 1);
+            object.metadata.name = Some(name.to_owned());
+            object
+                .metadata
+                .labels
+                .as_mut()
+                .unwrap()
+                .insert("orion.shdr.ch/thread".to_owned(), "chat".to_owned());
+            let mut tx = store.engine_tx().await.unwrap();
+            daimyo_store::agents::upsert(
+                &mut tx,
+                "seven30",
+                "platform",
+                name,
+                &json!({}),
+                1,
+                daimyo_store::mirror::Origin::Platform,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let (client, _requests) = scripted(vec![serde_json::to_value(&object).unwrap()]);
+            super::apply_agent(&store, client, &object, &super::ControllerConfig::default())
+                .await
+                .unwrap();
+            let mut tx = store.engine_tx().await.unwrap();
+            let row = daimyo_store::agents::get(&mut tx, "seven30", name)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(row.labels.is_empty(), "reserved CR cannot label {name}");
+            assert_eq!(row.project, "platform");
+            tx.commit().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn label_only_changes_reconcile_without_a_new_generation() {
+        let mut queue = WatchQueue::new("daimyo");
+        let mut object = agent(Some("daimyo"), "uid-1", 1);
+        let first = queue.observe(object.clone()).expect("initial reconcile");
+        queue.settle(first, Some(Settled::Done), Instant::now());
+        object
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert("orion.shdr.ch/thread".to_owned(), "chat".to_owned());
+        let changed = queue
+            .observe(object.clone())
+            .expect("label-only edit reconciles");
+        queue.settle(changed, Some(Settled::Done), Instant::now());
+        assert!(
+            queue.observe(object.clone()).is_none(),
+            "unchanged labels skip"
+        );
+        object
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .remove("orion.shdr.ch/thread");
+        assert!(queue.observe(object).is_some(), "label removal reconciles");
     }
 
     #[test]

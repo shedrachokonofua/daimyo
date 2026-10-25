@@ -1,0 +1,20 @@
+//! The molecule runner (SPEC-0003): hosts molecule agents for daimyo, one
+//! wasm component instance per task or session turn, in a pool separate
+//! from the control plane.
+//!
+//! The engine reaches it through `daimyo_launcher::MoleculeBackend`: a run
+//! is created with the task's `LaunchSpec`, serves the agent contract (§13)
+//! at a capability URL, and is deleted at the task's end. Grants are
+//! enforced here with the sidecar's own policy engine, approval client,
+//! journal and snapshot code, so a molecule run is decided, audited and
+//! persisted exactly as a pod would be.
+#![warn(missing_docs)]
+
+pub mod api;
+pub mod bindings;
+pub mod config;
+pub mod files;
+pub mod grants;
+pub mod harness;
+pub mod pool;
+pub mod run;

@@ -1,7 +1,8 @@
 //! Daimyo command line client (M1 subset, M5 full §14.4 + eval).
 //!
 //! `daimyoctl` talks to the Daimyo API over HTTP: it authenticates with an
-//! OIDC device flow, lists agents, starts tasks and follows their events.
+//! OIDC device flow (refreshing the cached access token when it nears expiry),
+//! lists agents, starts tasks and follows their events.
 #![warn(missing_docs)]
 
 use clap::Parser;
@@ -49,6 +50,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
     let client = Client::new(ClientConfig {
         server: cli.server.clone(),
         token,
+        config_dir: None,
     })?;
     let org = cli.org.as_deref();
 

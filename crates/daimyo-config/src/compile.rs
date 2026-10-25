@@ -103,6 +103,11 @@ pub mod reason {
     pub const GIT_GRANT_INVALID: &str = "GitGrantInvalid";
     /// A Kubernetes ServiceAccount is malformed or outside the org allowlist.
     pub const KUBERNETES_GRANT_INVALID: &str = "KubernetesGrantInvalid";
+    /// An `mcp` grant takes a name the sidecar reserves for a built-in MCP server.
+    pub const GRANT_NAME_RESERVED: &str = "GrantNameReserved";
+    /// A harness agent declares something its kind cannot run, e.g. a
+    /// `kubernetes` grant on a molecule agent (SPEC-0003 §10).
+    pub const HARNESS_UNSUPPORTED: &str = "HarnessUnsupported";
     /// Validation passed.
     pub const VALID: &str = "Valid";
 }
@@ -168,6 +173,10 @@ pub enum ConditionReason {
     GitGrantInvalid,
     /// A Kubernetes ServiceAccount is malformed or outside the org allowlist.
     KubernetesGrantInvalid,
+    /// An `mcp` grant takes the name of a built-in sidecar MCP server.
+    GrantNameReserved,
+    /// A harness agent declares something its kind cannot run (SPEC-0003 §10).
+    HarnessUnsupported,
 }
 
 impl ConditionReason {
@@ -202,6 +211,8 @@ impl ConditionReason {
             Self::TunnelInvalid => reason::TUNNEL_INVALID,
             Self::GitGrantInvalid => reason::GIT_GRANT_INVALID,
             Self::KubernetesGrantInvalid => reason::KUBERNETES_GRANT_INVALID,
+            Self::GrantNameReserved => reason::GRANT_NAME_RESERVED,
+            Self::HarnessUnsupported => reason::HARNESS_UNSUPPORTED,
         }
     }
 }
@@ -587,6 +598,9 @@ pub async fn compile_revision(
     if let Err(message) = validate_git_grants(&agent.grants, &[]) {
         conditions.push(not_ready(ConditionReason::GitGrantInvalid, message));
     }
+    if let Err(message) = validate_grant_names(&agent.grants) {
+        conditions.push(not_ready(ConditionReason::GrantNameReserved, message));
+    }
     for grant in &agent.grants {
         if let Some(kubernetes) = &grant.kubernetes
             && !valid_service_account(&kubernetes.service_account)
@@ -884,6 +898,26 @@ pub fn validate_kubernetes_grants(grants: &[GrantSpec], allowed: &[String]) -> R
     Ok(())
 }
 
+/// Refuses `mcp` grants named after the sidecar's built-in MCP servers.
+///
+/// Built-in routes take precedence over upstream grants, so the names in
+/// [`daimyo_types::contract::BUILTIN_MCP_SERVER_NAMES`] would shadow a grant's
+/// tools. Only `mcp` grants take an MCP-port path; other grant kinds may use
+/// these names.
+pub fn validate_grant_names(grants: &[GrantSpec]) -> Result<(), String> {
+    for grant in grants {
+        if grant.mcp.is_some()
+            && daimyo_types::contract::BUILTIN_MCP_SERVER_NAMES.contains(&grant.name.as_str())
+        {
+            return Err(format!(
+                "mcp grant {:?} is reserved for a sidecar built-in MCP server; rename the grant",
+                grant.name,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn valid_service_account(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
@@ -1159,6 +1193,33 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_git_grants(&[git], &allowed).is_err());
+    }
+
+    #[test]
+    fn reserved_mcp_grant_names_are_refused() {
+        assert!(validate_grant_names(&[]).is_ok());
+        let mcp = |name: &str| -> GrantSpec {
+            serde_json::from_value(json!({
+                "name": name,
+                "mcp": {"url": "http://control.daimyo-system.svc.cluster.local/mcp"}
+            }))
+            .unwrap()
+        };
+        let message = validate_grant_names(&[mcp(daimyo_types::contract::BUILTIN_MCP_SERVER)])
+            .expect_err("the built-in server's name is reserved");
+        assert!(message.contains("reserved"), "{message}");
+        let message = validate_grant_names(&[mcp("agents")])
+            .expect_err("the agents server's name is reserved");
+        assert!(message.contains("reserved"), "{message}");
+        assert!(validate_grant_names(&[mcp("control")]).is_ok());
+        // Only the `mcp` port takes `/<name>/mcp`: the same name on another
+        // grant kind is not shadowed and stays valid.
+        let api: GrantSpec = serde_json::from_value(json!({
+            "name": daimyo_types::contract::BUILTIN_MCP_SERVER,
+            "daimyo_api": {"url": "http://127.0.0.1:15003/"}
+        }))
+        .unwrap();
+        assert!(validate_grant_names(&[api]).is_ok());
     }
 
     fn no_harness_images() -> HarnessImages {
@@ -1921,5 +1982,92 @@ mod tests {
         spec.grants[0].tunnel.as_mut().unwrap().ports = Some(vec![8080]);
         let failure = compile(&spec).await.expect_err("reserved 8080 refused");
         assert!(has_reason(&failure, reason::TUNNEL_INVALID));
+    }
+
+    /// The researcher on the molecule harness, with only grants a wasm run serves.
+    fn molecule_agent() -> AgentSpec {
+        let mut spec = harness_agent();
+        let harness = spec.harness.as_mut().unwrap();
+        harness.kind = HarnessKind::Molecule;
+        harness.tools.web = daimyo_types::tool_policy::HarnessTool::Toggle(false);
+        spec
+    }
+
+    async fn compile_molecule(agent: &AgentSpec) -> Result<CompiledRevision, Vec<Condition>> {
+        let images =
+            HarnessImages::from([(HarnessKind::Molecule, format!("molecule-agent@{DIGEST}"))]);
+        compile_revision(agent, Some(&json!({})), &InMemorySchemas::new(), &images).await
+    }
+
+    #[tokio::test]
+    async fn molecule_agent_compiles_onto_the_pinned_component() {
+        let compiled = compile_molecule(&molecule_agent())
+            .await
+            .expect("a molecule agent with model grants compiles");
+        assert_eq!(compiled.harness, Some(HarnessKind::Molecule));
+        assert_eq!(compiled.image, format!("molecule-agent@{DIGEST}"));
+        assert_eq!(compiled.config_contents["harness"]["kind"], "molecule");
+    }
+
+    #[tokio::test]
+    async fn molecule_agent_refuses_what_a_wasm_run_cannot_serve() {
+        let refused = |mutate: fn(&mut AgentSpec)| async move {
+            let mut spec = molecule_agent();
+            mutate(&mut spec);
+            let failure = compile_molecule(&spec).await.expect_err("refused");
+            assert!(
+                has_reason(&failure, reason::HARNESS_UNSUPPORTED),
+                "{failure:?}"
+            );
+        };
+        refused(|spec| {
+            spec.harness.as_mut().unwrap().tools.web =
+                daimyo_types::tool_policy::HarnessTool::Toggle(true);
+        })
+        .await;
+        refused(|spec| {
+            spec.harness.as_mut().unwrap().tools.bash =
+                daimyo_types::tool_policy::HarnessTool::Toggle(false);
+        })
+        .await;
+        refused(|spec| {
+            spec.harness.as_mut().unwrap().image = Some(format!("custom@{DIGEST}"));
+        })
+        .await;
+        refused(|spec| {
+            spec.grants.push(
+                serde_json::from_value(json!({
+                    "name": "api",
+                    "http": {"baseUrl": "https://api.example", "pathPrefixes": ["/"]}
+                }))
+                .unwrap(),
+            );
+        })
+        .await;
+        refused(|spec| {
+            spec.durability = Some(DurabilitySpec {
+                on_lost: daimyo_types::crd::OnLost::Resume,
+                max_resumes: None,
+            });
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn molecule_agent_keeps_git_and_mcp_grants() {
+        let mut spec = molecule_agent();
+        spec.grants.push(
+            serde_json::from_value(
+                json!({"name": "repo", "git": {"repo": "so/*", "access": "write"}}),
+            )
+            .unwrap(),
+        );
+        spec.grants.push(
+            serde_json::from_value(json!({"name": "web", "mcp": {"url": "http://mcp.example/mcp", "tools": ["search"]}}))
+                .unwrap(),
+        );
+        compile_molecule(&spec)
+            .await
+            .expect("git and mcp grants reach a molecule run");
     }
 }

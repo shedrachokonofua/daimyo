@@ -279,6 +279,7 @@ helm-test:
     - sh deploy/helm/operations-test.sh
     - sh deploy/helm/prepull-test.sh
     - sh deploy/helm/networkpolicy-test.sh
+    - sh deploy/helm/molecule-test.sh
 
 # Operations script tests, no cluster: the NATS restart gate against a fake
 # kubectl (campaign 2 S3-01), and e2e-aether.sh's helpers (short-SHA tag
@@ -418,6 +419,18 @@ build:daimyo-sidecar:
     DOCKERFILE: Dockerfile
     CONTEXT: .
     BUILD_ARGS: --target sidecar
+
+# The molecule runner (spec 2026-10-25-molecule-runtime-design.md, D-M1): the
+# `molecule` Dockerfile target also builds the wasm components stage from
+# so/molecule at MOLECULE_REV, so this job rebuilds when that rev (Cargo.toml)
+# changes, not only when the runner's Rust changes.
+build:daimyo-molecule:
+  extends: [.buildah-image, .rust-image-rules]
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/daimyo-molecule
+    DOCKERFILE: Dockerfile
+    CONTEXT: .
+    BUILD_ARGS: --target molecule
 
 build:daimyoctl:
   extends: [.buildah-image, .isolated-rust-image-rules]
@@ -610,7 +623,7 @@ tag-unchanged:
   script:
     - crane auth login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
     - |
-      for n in daimyo-server daimyo-sidecar daimyoctl echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-omp daimyo-harness-omp-dev daimyo-harness-workflow-runner; do
+      for n in daimyo-server daimyo-sidecar daimyoctl daimyo-molecule echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-omp daimyo-harness-omp-dev daimyo-harness-workflow-runner; do
         ref="$CI_REGISTRY_IMAGE/$n"
         if crane digest "$ref:$CI_COMMIT_SHA" >/dev/null 2>&1; then
           echo "$n: built in this pipeline"

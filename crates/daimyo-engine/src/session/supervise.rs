@@ -454,6 +454,8 @@ struct Guard {
     deps: Arc<EngineDeps>,
     row: sessions::SessionRow,
     compiled: CompiledRevision,
+    /// Revision loaded into `compiled` and used by the live pod.
+    pod_revision: String,
     /// The next turn resumes a workspace this supervisor just restored.
     resumed: bool,
     /// Supervisions of this session that failed in a row before this one.
@@ -513,12 +515,32 @@ impl Guard {
         let retiring_pod = sessions::retiring_pod(&mut tx, session)
             .await
             .map_err(|err| err.to_string())?;
-        let compiled = load_compiled(&mut tx, &row).await?;
+        let pod_revision: Option<String> =
+            sqlx::query_scalar("SELECT pod_revision FROM sessions WHERE id = $1")
+                .bind(session.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|err| err.to_string())?;
+        let mut pod_row = row.clone();
+        // Resume intent clears the handle before relaunch. A hot session
+        // must still recover the old bundle if that launch is retried.
+        if (row.pod_handle.is_some() || row.state == SessionState::Hot)
+            && let Some(revision) = &pod_revision
+        {
+            pod_row.revision = revision.clone();
+        }
+        let compiled = load_compiled(&mut tx, &pod_row).await?;
         drop(tx);
         Ok(Self {
             deps: deps.clone(),
             row,
             compiled,
+            // Unknown legacy pod revisions must cycle at the next fresh turn.
+            pod_revision: if pod_row.pod_handle.is_some() && pod_revision.is_none() {
+                String::new()
+            } else {
+                pod_row.revision
+            },
             resumed: false,
             failed: 0,
             lost: CancellationToken::new(),
@@ -603,6 +625,15 @@ impl Guard {
             };
             match next {
                 Some((turn, delivery)) => {
+                    if delivery == Delivery::Fresh && self.row.revision != self.pod_revision {
+                        if !self.cycle_revision().await? {
+                            continue;
+                        }
+                        let Some(relaunched) = self.ensure_pod().await? else {
+                            return Ok(());
+                        };
+                        url = relaunched;
+                    }
                     if delivery == Delivery::Fresh && self.inputs_stale(&turn) {
                         match self.load_live_inputs(&turn, shutdown).await? {
                             LiveInputs::Loaded => {}
@@ -788,6 +819,23 @@ impl Guard {
         }
         // A missing handle with pending intent is not another pod loss.
         self.recover_resume().await?;
+        // Legacy pods have no recorded revision. Their compiled fallback is
+        // the pointer revision; never persist the fresh-turn cycle sentinel.
+        if self.pod_revision.is_empty() {
+            self.pod_revision = self.row.revision.clone();
+        }
+        // A vanished pod needs no upgrade cycle. Durable in-flight work still
+        // resumes on its original revision; an idle replacement starts current.
+        if self.resume_turn.is_none() && self.row.revision != self.pod_revision {
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| e.to_string())?;
+            self.compiled = load_compiled(&mut tx, &self.row).await?;
+            self.pod_revision = self.row.revision.clone();
+        }
         let journal_manifest = self.journal_manifest().await;
         let journal_restore = match &journal_manifest {
             Some(manifest) => {
@@ -982,6 +1030,12 @@ impl Guard {
             return Err("session lost its hot lease during pod launch".to_owned());
         }
         sessions::set_pod_handle(&mut tx, &session, Some(&handle.0))
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE sessions SET pod_revision = $2 WHERE id = $1")
+            .bind(session.as_str())
+            .bind(&self.pod_revision)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
         sessions::set_grants_expires_at(&mut tx, &session, Some(grants_expire))
@@ -2129,6 +2183,58 @@ impl Guard {
             .map_err(|err| err.to_string())
     }
 
+    /// A queued turn forces a cold/hot cycle rather than vetoing idle cooling.
+    /// Retain the lease across both edges and persist retirement before cleanup,
+    /// so a replacement supervisor cannot adopt the old revision after a crash.
+    async fn cycle_revision(&mut self) -> Result<bool, String> {
+        self.sync_memory().await;
+        let decided_activity = self.row.last_activity_at;
+        self.snapshot().await?;
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let current = sessions::get(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("session {session} is gone"))?;
+        if current.state != SessionState::Hot
+            || current.lease_owner.as_deref() != Some(self.deps.cfg.replica_id.as_str())
+        {
+            return Err(format!("session {session} is no longer held hot"));
+        }
+        // Workspace PUTs touch activity before writing and validate the handle
+        // afterward. A successful write since the snapshot must be saved again.
+        if current.last_activity_at > decided_activity {
+            return Ok(false);
+        }
+        sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold)
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::retire_pod(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit(&mut tx, SessionState::Cold).await?;
+        sessions::transition(&mut tx, &session, SessionState::Cold, SessionState::Hot)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit(&mut tx, SessionState::Hot).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        if !self.tear_down().await {
+            return Err("retiring upgraded session pod cleanup failed".to_owned());
+        }
+        self.clear_retiring_pod().await?;
+        self.inputs_loaded = None;
+        self.reload().await?;
+        Ok(true)
+    }
+
     /// Takes the session cold (§11a.2). Idle expiry and eviction share this
     /// path: snapshot, then re-check pending turns and activity under the
     /// session lock before committing cold and clearing the eviction stamp.
@@ -3211,6 +3317,7 @@ impl Guard {
             None => grants,
         };
         Ok(daimyo_launcher::LaunchSpec {
+            runtime: crate::supervisor::launch_runtime(&self.compiled),
             target: self.launch_target()?,
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),
@@ -3287,8 +3394,9 @@ impl Guard {
         if row.lease_owner.as_deref() != Some(self.deps.cfg.replica_id.as_str()) {
             return Err(format!("session {session} lost its lease"));
         }
-        if row.revision != self.row.revision && self.row.pod_handle.is_none() {
+        if row.revision != self.pod_revision && self.row.pod_handle.is_none() {
             self.compiled = load_compiled(&mut tx, &row).await?;
+            self.pod_revision = row.revision.clone();
         }
         self.row = row;
         Ok(())
@@ -3363,8 +3471,14 @@ impl Guard {
             .map_err(|e: daimyo_types::ids::IdError| e.to_string())
     }
     fn revision(&self) -> Result<RevisionId, String> {
-        self.row
-            .revision
+        // The pointer can advance while a turn still runs (or resumes) on
+        // the old bundle. Unknown legacy pods retain the pointer fallback.
+        let revision = if self.pod_revision.is_empty() {
+            &self.row.revision
+        } else {
+            &self.pod_revision
+        };
+        revision
             .parse()
             .map_err(|e: daimyo_types::ids::IdError| e.to_string())
     }
@@ -3427,11 +3541,12 @@ fn agent_env(
             daimyo_types::grants::IssuedGrant::Mcp { name, .. } => Some(name.as_str()),
             _ => None,
         })
+        .chain((!grants.calls.is_empty()).then_some("agents"))
         .collect();
     // A session pod with memory mounts also gets the sidecar's own MCP
     // endpoint, which serves `memory_search` over them (§11c.3).
     if !memory.is_empty() {
-        names.push("daimyo");
+        names.push(daimyo_types::contract::BUILTIN_MCP_SERVER);
     }
     if let Some(servers) = env::mcp_servers_json(&names) {
         vars.insert(env::MCP_SERVERS.to_owned(), servers);

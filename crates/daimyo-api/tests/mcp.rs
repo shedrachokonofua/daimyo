@@ -251,6 +251,8 @@ struct Fixture {
     replica: Url,
     /// The test issuer the fixture's user tokens come from.
     issuer: TestIssuer,
+    /// The same database store used by both API replicas.
+    store: Store,
 }
 
 impl Fixture {
@@ -363,6 +365,7 @@ impl Fixture {
                     authz: Arc::new(StoreAuthz::new(store.share())),
                     secrets: Arc::new(StaticSecrets::new()),
                 },
+                None,
             )
             .await
             .expect("the api state builds");
@@ -379,6 +382,7 @@ impl Fixture {
             base,
             replica: replicas.pop().expect("the second replica"),
             issuer,
+            store,
         }
     }
 
@@ -969,6 +973,41 @@ async fn list_tools_answer_items_and_a_next_cursor() {
         agents["items"].is_array(),
         "agents_list answers items: {agents}"
     );
+    client.cancel().await.expect("the client closes");
+}
+
+#[tokio::test]
+async fn agent_views_expose_metadata_labels_including_empty_labels() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let client = mcp_client(&fixture, &token).await;
+    for (labels, sessions) in [
+        (json!({}), Value::Null),
+        (
+            json!({"orion.shdr.ch/thread": "chat"}),
+            json!({"enabled": true, "idleTtl": "1h", "maxLifetime": "7d"}),
+        ),
+        (json!({}), json!({"enabled": false})),
+    ] {
+        let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+        sqlx::query("UPDATE agents SET spec = jsonb_set(spec, '{sessions}', $3) WHERE org_id = $1 AND name = $2")
+            .bind(ORG).bind(AGENT).bind(&sessions).execute(&mut *tx).await.expect("sessions persist");
+        daimyo_store::agents::set_labels(&mut tx, ORG, AGENT, &labels, 1)
+            .await
+            .expect("labels persist");
+        tx.commit().await.expect("labels commit");
+        let agent = call_tool(
+            &client,
+            "agent_get",
+            json!({"org": ORG, "project": PROJECT, "agent": AGENT}),
+        )
+        .await;
+        assert_eq!(agent["labels"], labels);
+        assert_eq!(agent["sessions"], sessions);
+        let agents = call_tool(&client, "agents_list", json!({"org": ORG})).await;
+        assert_eq!(agents["items"][0]["labels"], labels);
+        assert_eq!(agents["items"][0]["sessions"], sessions);
+    }
     client.cancel().await.expect("the client closes");
 }
 

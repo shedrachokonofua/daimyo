@@ -129,13 +129,20 @@ pub async fn inputs_command(args: &[String]) -> std::result::Result<(), Error> {
     let (list, dir) = parse(args)?;
     let files: Vec<InputFile> =
         serde_json::from_str(&list).map_err(|error| Error::SnapshotRequest(error.to_string()))?;
+    fetch_all(&files, &dir).await?;
+    tracing::info!(count = files.len(), dir = %dir.display(), "fetched file inputs");
+    Ok(())
+}
+
+/// Fetches every file into `dir` under the per-delivery byte and time
+/// budget, each path checked to stay inside `dir` (§11c.2).
+pub async fn fetch_all(files: &[InputFile], dir: &Path) -> std::result::Result<(), Error> {
     let client = reqwest::Client::new();
     let mut remaining = MAX_BYTES;
     let deadline = Instant::now() + TIMEOUT;
-    for file in &files {
-        fetch(&client, file, &dir, &mut remaining, deadline).await?;
+    for file in files {
+        fetch(&client, file, dir, &mut remaining, deadline).await?;
     }
-    tracing::info!(count = files.len(), dir = %dir.display(), "fetched file inputs");
     Ok(())
 }
 

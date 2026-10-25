@@ -16,7 +16,6 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use daimyo_types::contract::ports;
-use daimyo_types::memory::MemorySync;
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -224,12 +223,19 @@ pub fn tls_config(extra_ca: Option<&Path>) -> Result<rustls::ClientConfig, Error
 /// bare 403; the body carries no grant material (§9.2).
 pub async fn dispatch(
     listener: &Listener,
-    memory: Option<&MemorySync>,
+    grants: &daimyo_types::grants::GrantsFile,
     clients: &Clients,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     journal: Option<crate::journal::JournalHandle>,
     request: Request<Incoming>,
 ) -> Response<ProxyBody> {
+    let memory = grants.memory.as_ref();
+    if listener.bind.port() == ports::MCP
+        && *request.method() == http::Method::POST
+        && request.uri().path() == crate::agents::MCP_PATH
+    {
+        return crate::agents::serve_mcp(grants, request).await;
+    }
     // The built-in `daimyo` endpoint precedes every grant route (§11c.3).
     if listener.bind.port() == ports::MCP
         && *request.method() == http::Method::POST
@@ -395,6 +401,7 @@ enum ProxyBodyInner {
     Once(Option<Frame<Bytes>>),
     /// An SSE stream whose frames the MCP allowlist filters (§9.1).
     Filtered(crate::mcp::FilteredSseBody),
+    Agents(crate::agents::CallBody),
 }
 
 impl ProxyBody {
@@ -416,6 +423,13 @@ impl ProxyBody {
     pub(crate) fn filtered(body: crate::mcp::FilteredSseBody) -> Self {
         Self {
             inner: ProxyBodyInner::Filtered(body),
+        }
+    }
+
+    /// A pending built-in agent tool reply, canceled on client disconnect.
+    pub(crate) fn agents(body: crate::agents::CallBody) -> Self {
+        Self {
+            inner: ProxyBodyInner::Agents(body),
         }
     }
 
@@ -441,6 +455,7 @@ impl Body for ProxyBody {
                 .map_err(|error| error.into()),
             ProxyBodyInner::Once(frame) => std::task::Poll::Ready(frame.take().map(Ok)),
             ProxyBodyInner::Filtered(body) => std::pin::Pin::new(body).poll_frame(cx),
+            ProxyBodyInner::Agents(body) => std::pin::Pin::new(body).poll_frame(cx),
         }
     }
 
@@ -452,6 +467,7 @@ impl Body for ProxyBody {
             }
             ProxyBodyInner::Once(None) => SizeHint::with_exact(0),
             ProxyBodyInner::Filtered(body) => body.size_hint(),
+            ProxyBodyInner::Agents(body) => body.size_hint(),
         }
     }
 }

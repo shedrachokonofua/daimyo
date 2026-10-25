@@ -1626,7 +1626,10 @@ async fn agent_failure_becomes_failed_with_reason_agent_error() {
 #[tokio::test]
 async fn deadline_ends_the_task_in_timed_out() {
     let harness = Harness::new(None).await;
-    let admission = harness.admission(Duration::from_secs(30));
+    // Build keys and policy state before the one-second deadline starts.
+    let deps = harness.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
+    let (engine, shutdown) = start_engine(deps);
     let mut request = harness.request(AGENT, json!({"sleepMs": 60_000}));
     request.deadline = Some(Duration::from_secs(1));
     let created = admission
@@ -1634,7 +1637,6 @@ async fn deadline_ends_the_task_in_timed_out() {
         .await
         .expect("admitted");
 
-    let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
     let row = harness.terminal(&created.id).await;
     assert_eq!(row.state, TaskState::TimedOut);
     assert_eq!(row.failure_reason, Some(FailureReason::Timeout));

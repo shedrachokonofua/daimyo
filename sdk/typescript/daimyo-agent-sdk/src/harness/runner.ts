@@ -27,6 +27,8 @@
  * goes cold and restored with it; a cold-resumed turn with no stored id
  * (e.g. a session started before the runner kept state) replays the
  * transcript `history` in the prompt instead.
+ * A path-based native session whose transcript was never written starts fresh;
+ * warming omp discovers its path before its first message creates the file.
  *
  * Native ids are stored as soon as reported. Session turns are serialized
  * until the protocol completion signal, including canceled turns. A crashed
@@ -36,7 +38,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import Ajv from "ajv";
@@ -195,6 +197,19 @@ class SessionMap {
     return entries.length === 1 ? entries[0] : undefined;
   }
 
+  /** Drops unwritten transcripts before a cold native resume, including inherited fork mappings. */
+  resume(session: string, driver: HarnessDriver): string | undefined {
+    const native = this.get(session);
+    const path = native === undefined ? undefined : driver.resumePath?.(native);
+    if (path === undefined || existsSync(path)) return native;
+    for (const [key, value] of Object.entries(this.ids)) {
+      if (value === native) delete this.ids[key];
+    }
+    writeFileSync(this.path, JSON.stringify(this.ids, null, 2));
+    console.warn(`harness: transcript ${JSON.stringify(native)} is missing; starting session ${JSON.stringify(session)} fresh`);
+    return undefined;
+  }
+
   set(session: string, native: string): void {
     if (this.ids[session] === native) return;
     this.ids[session] = native;
@@ -322,7 +337,7 @@ async function prewarmSessionProcess(
 ): Promise<void> {
   const permissionUrl = await awaitPermissionEndpoint(permission.url, permission.required ? permission.waitMs : 0);
   if (hot.has(session)) return; // a turn beat the prewarm to it
-  const turn: Turn = { prompt: "", resume: sessions.get(session), persist: true, permissionUrl };
+  const turn: Turn = { prompt: "", resume: sessions.resume(session, driver), persist: true, permissionUrl };
   const protocol = driver.sessionProtocol?.(turn);
   if (protocol === undefined) return;
   const prewarmed: SessionProtocol = {
@@ -414,12 +429,21 @@ async function runCli(
   const permissionUrl = await awaitPermissionEndpoint(permission.url, permission.required ? permission.waitMs : 0);
   if (permissionUrl === undefined && permission.required) throw new Error("the permission endpoint is unavailable");
   const session = ctx.session;
+  // Validate native state only when spawning: a live prewarm may not have
+  // written its transcript yet, and must keep serving its first turn.
+  const compatibility = JSON.stringify([driver.kind === "claude-code" && operation.structured ? operation.outputSchema : null, permissionUrl]);
+  let entry = session === undefined ? undefined : hot.get(session.id);
+  if (session !== undefined && entry !== undefined && (!entry.process.alive || entry.compatibility !== compatibility)) {
+    await entry.process.kill();
+    hot.delete(session.id);
+    entry = undefined;
+  }
   const journalling = journalEnabled();
   // A durable one-shot task resumes its CLI natively too: its pod journaled
   // the state dir, and the relaunch restored it (§8.7).
   const resumeKey =
     session !== undefined ? session.id : journalling ? `task:${ctx.task.id}` : undefined;
-  const resume = resumeKey === undefined ? undefined : sessions.get(resumeKey);
+  const resume = resumeKey === undefined ? undefined : entry === undefined ? sessions.resume(resumeKey, driver) : sessions.get(resumeKey);
   const interrupted = ctx.resume?.interrupted ?? [];
   const sessionInterrupted = session !== undefined ? sessions.takeInterrupted(session.id) : [];
   const notice =
@@ -486,14 +510,6 @@ async function runCli(
     }
   };
   if (session !== undefined && driver.sessionProtocol !== undefined) {
-    // Claude's schema and the permission extension are launch-time settings.
-    const compatibility = JSON.stringify([driver.kind === "claude-code" ? turn.outputSchema : null, permissionUrl]);
-    let entry = hot.get(session.id);
-    if (entry !== undefined && (!entry.process.alive || entry.compatibility !== compatibility)) {
-      await entry.process.kill();
-      hot.delete(session.id);
-      entry = undefined;
-    }
     if (entry === undefined) {
       entry = { process: new SessionProcess(driver.sessionProtocol(turn)), compatibility };
       hot.set(session.id, entry);

@@ -1,0 +1,57 @@
+[package]
+name = "daimyo-molecule"
+description = "The molecule runner: hosts molecule agents as wasm instances for daimyo (SPEC-0003)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "daimyo-molecule"
+path = "src/main.rs"
+
+[dependencies]
+daimyo-types.workspace = true
+daimyo-launcher.workspace = true
+daimyo-sidecar.workspace = true
+daimyo-a2a.workspace = true
+daimyo-expr.workspace = true
+daimyo-archive.workspace = true
+daimyo-telemetry.workspace = true
+molecule-host.workspace = true
+molecule-cli.workspace = true
+# molecule-cli's model provider and git transport take reqwest 0.12 clients;
+# this names that same crate (no features of its own) so the runner can hold them.
+molecule-reqwest = { package = "reqwest", version = "0.12", default-features = false }
+anyhow.workspace = true
+# Openat-based path resolution beneath a directory, the same crate and pin
+# molecule-host's workspace scoping uses: host-side workspace access must not
+# follow a guest's symlink out of the run.
+cap-primitives = "=4.0.3"
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rmcp.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
+toml.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }

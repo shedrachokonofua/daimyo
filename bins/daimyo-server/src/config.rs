@@ -55,6 +55,10 @@ pub struct Config {
     pub mcp_allowed_hosts: Vec<String>,
     /// Where task pods come from.
     pub launcher: LauncherSection,
+    /// The molecule runner pool (SPEC-0003 §4); absent means this server has
+    /// no pool and molecule launches are refused.
+    #[serde(default)]
+    pub molecule: Option<MoleculeSection>,
     /// How sandbox pods are placed; absent means the launcher defaults.
     #[serde(default)]
     pub sandbox: SandboxSection,
@@ -477,11 +481,13 @@ pub struct SandboxSection {
 
 /// Built-in images (§6.3, M7 Y5; §11.5).
 ///
-/// `[harness.images]` maps each harness kind (`claude-code`, `omp`)
-/// to its image pinned to a digest; a harness agent whose kind has no entry
-/// compiles only when it pins its own `harness.image` (`HarnessImageMissing`
-/// when neither exists). The key `workflow-runner` pins
-/// the built-in runner that executes script workflows (§11.5).
+/// `[harness.images]` maps each harness kind (`claude-code`, `omp`,
+/// `molecule`) to its image pinned to a digest; for `molecule` the entry is
+/// the `molecule-agent` component's digest (SPEC-0003 D-M4). A harness agent
+/// whose kind has no entry compiles only when it pins its own
+/// `harness.image` (`HarnessImageMissing` when neither exists). The key
+/// `workflow-runner` pins the built-in runner that executes script
+/// workflows (§11.5).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HarnessSection {
@@ -520,6 +526,61 @@ where
         }
     }
     Ok(images)
+}
+
+/// The molecule runner pool (SPEC-0003 §13).
+///
+/// Absent `[molecule]` means no pool: a launch whose runtime is `molecule`
+/// is refused. The token file is read at startup; a missing or empty file
+/// is a usage error.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MoleculeSection {
+    /// Host name resolving to every runner pod (a headless Service, so DNS
+    /// answers one address per ready runner); `127.0.0.1` in dev.
+    pub runners: String,
+    /// The runner API port.
+    #[serde(default = "default_molecule_port")]
+    pub port: u16,
+    /// File holding the bearer token the runners require (contents trimmed).
+    pub token_file: PathBuf,
+}
+
+impl MoleculeSection {
+    /// The pool client this section describes, reading the bearer token
+    /// from `token_file`.
+    ///
+    /// # Errors
+    ///
+    /// A missing, unreadable or empty token file is a usage error naming
+    /// `molecule.tokenFile`.
+    pub fn client(&self) -> Result<daimyo_launcher::MoleculeRunners, String> {
+        let token = std::fs::read_to_string(&self.token_file)
+            .map_err(|source| {
+                format!(
+                    "molecule.tokenFile {} could not be read: {source}",
+                    self.token_file.display()
+                )
+            })?
+            .trim()
+            .to_owned();
+        if token.is_empty() {
+            return Err(format!(
+                "molecule.tokenFile {} is empty",
+                self.token_file.display()
+            ));
+        }
+        Ok(daimyo_launcher::MoleculeRunners::new(
+            self.runners.clone(),
+            self.port,
+            token,
+        ))
+    }
+}
+
+/// The runner API's default port (SPEC-0003 §13).
+fn default_molecule_port() -> u16 {
+    8090
 }
 
 /// Tool permission policies (§9.4).
@@ -875,6 +936,63 @@ mod tests {
             dev("[harness.images]\ncursor = \"x\"\n").is_err(),
             "unknown kinds are rejected"
         );
+    }
+
+    #[test]
+    fn the_molecule_section_is_optional_and_defaults_its_port() {
+        assert!(dev("").unwrap().molecule.is_none());
+        let config = dev(
+            "[molecule]\nrunners = \"daimyo-molecule.daimyo-system.svc.cluster.local\"\ntokenFile = \"/var/run/daimyo/molecule/token\"\n",
+        )
+        .unwrap();
+        let molecule = config.molecule.unwrap();
+        assert_eq!(
+            molecule.runners,
+            "daimyo-molecule.daimyo-system.svc.cluster.local"
+        );
+        assert_eq!(molecule.port, 8090, "the port defaults");
+        assert_eq!(
+            molecule.token_file,
+            PathBuf::from("/var/run/daimyo/molecule/token")
+        );
+    }
+
+    #[test]
+    fn the_molecule_section_refuses_unknown_keys() {
+        assert!(dev("[molecule]\nrunners = \"x\"\ntokenFile = \"/t\"\nreplicas = 3\n").is_err());
+    }
+
+    #[test]
+    fn the_molecule_token_file_must_exist_and_not_be_empty() {
+        let dir = std::env::temp_dir().join(format!("daimyo-molecule-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing: MoleculeSection = toml::from_str(&format!(
+            "runners = \"127.0.0.1\"\ntokenFile = {:?}\n",
+            dir.join("absent")
+        ))
+        .unwrap();
+        let error = missing.client().err().unwrap();
+        assert!(error.contains("molecule.tokenFile"), "{error}");
+
+        let empty = dir.join("empty");
+        std::fs::write(&empty, "  \n").unwrap();
+        let section: MoleculeSection = toml::from_str(&format!(
+            "runners = \"127.0.0.1\"\ntokenFile = {:?}\n",
+            empty
+        ))
+        .unwrap();
+        let error = section.client().err().unwrap();
+        assert!(error.contains("empty"), "{error}");
+
+        let token = dir.join("token");
+        std::fs::write(&token, "runner-token\n").unwrap();
+        let section: MoleculeSection = toml::from_str(&format!(
+            "runners = \"127.0.0.1\"\ntokenFile = {:?}\n",
+            token
+        ))
+        .unwrap();
+        assert!(section.client().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

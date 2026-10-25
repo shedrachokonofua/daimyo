@@ -1656,6 +1656,8 @@ async fn agent_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Pr
         "name": row.name,
         "project": row.project,
         "description": row.spec.get("description"),
+        "labels": row.labels,
+        "sessions": row.spec.get("sessions"),
         "revisions": revisions,
         "endpoints": endpoints,
         "operations": operations,

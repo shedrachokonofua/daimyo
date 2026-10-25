@@ -43,7 +43,7 @@ These references were checked in this worktree; earlier fact maps are not author
 - `ScheduleDoc` already has `project` (`crates/daimyo-api/src/routes/schedules.rs:40`); add `source` and `target`, preserve project.
 - Controller extension points are `Mirrored`, `watch_kind`, `remove_deleted`, and `resync_deleted` (`crates/daimyo-config/src/controller.rs:1418`, `:1786`). The watcher filters the installation label; API-managed and GitOps schedules must both participate.
 - Canonical lightweight CRD generator **prints** YAML: `crates/daimyo-types/examples/crds.rs:17`. It does not write chart files. Keep its kind list and `bins/daimyo-server/src/wiring.rs::crds_yaml` synchronized.
-- Latest migration is `0046_git_identities.sql`; this plan adds `0047_standalone_schedules.sql`.
+- After merging main, migrations `0047_session_pod_revision.sql` and `0048_agent_labels.sql` precede this feature's `0049_standalone_schedules.sql`.
 - Aether reads the chart from the ordinary sibling `~/projects/daimyo`, not this worktree (`tofu/home/kubernetes/daimyo.tf:26`). Agent CRDs are separately applied by `kubectl_manifest.daimyo_agent_crd` (`:467`); add the Schedule equivalent and Helm dependency. The image pin is `local.daimyo_server_tag` (`:113`), a digest, not a mutable tag.
 
 ## File Structure
@@ -54,7 +54,7 @@ These references were checked in this worktree; earlier fact maps are not author
 | `crates/daimyo-types/examples/crds.rs`, `bins/daimyo-server/src/wiring.rs` | Enumerate the new CRD |
 | `crates/daimyo-types/tests/crd_pruning.rs`, `deploy/helm/daimyo/crds/daimyo-schedules.yaml` | Structural schema and generated manifest |
 | `crates/daimyo-config/src/schedules.rs`, `src/lib.rs` | Shared resource validation/conversion, re-export |
-| `crates/daimyo-store/migrations/0047_standalone_schedules.sql`, `src/schedules.rs`, `src/error.rs`, `src/mirror.rs`, `.sqlx/` | Source-safe definition storage, target JSON, resource identity, readiness, cleanup, query metadata |
+| `crates/daimyo-store/migrations/0049_standalone_schedules.sql`, `src/schedules.rs`, `src/error.rs`, `src/mirror.rs`, `.sqlx/` | Source-safe definition storage, target JSON, resource identity, readiness, cleanup, query metadata |
 | `crates/daimyo-config/src/controller.rs`, new `src/schedule_resource.rs`, `tests/mirror.rs`, `tests/compile.rs` | Focused resource reconciliation, watchers, status and dependency refresh |
 | `crates/daimyo-authz/src/{action,resource,entities,tests}.rs`, `schema.cedarschema`, `baseline.cedar` | Schedule entity/actions and scoped policy tests |
 | `crates/daimyo-engine/src/admission.rs` | Side-effect-free reuse of task invocation authorization |
@@ -178,7 +178,7 @@ Expected: structural-schema/pruning and validation tests pass. Do not commit a c
 ## Task 2: Make Schedule Storage Source-Safe and Retargetable
 
 **Files:**
-- Create: `crates/daimyo-store/migrations/0047_standalone_schedules.sql`.
+- Create: `crates/daimyo-store/migrations/0049_standalone_schedules.sql`.
 - Modify: `crates/daimyo-store/src/{schedules,error,mirror}.rs`, `.sqlx/`.
 - Test: add store-behavior cases to `crates/daimyo-workflow/tests/schedules.rs`, reusing its `fresh_store()` database helper.
 
@@ -542,7 +542,7 @@ Do not make CLI tests merely assert a mocked HTTP forwarding body. Exercise inva
 - [ ] **Step 4: Replace the relevant section 12.6 paragraphs with the complete public resource contract.** Keep existing nested scheduling semantics, then add the actual CR example, JSON vs CEL distinction, UTC/stable/skip defaults, scheduledAt precedence, source identity, conflict key, source-safe Agent deletion, missing target/recovery and pause behavior, managed ownership labels, PUT/PATCH/DELETE responses and asynchronous list convergence, exact `agent::invoke` authoring check, named Schedule Cedar entity and all seven action names. Update section 7.4 references where existing schedule actions are described as Agent/Workflow decisions. State that GitOps CR authors use Kubernetes RBAC, while API callers additionally pass Cedar checks.
 
 Add this policy-migration note: existing org policies that explicitly scope `schedule::*` to Agent/Workflow entity IDs must migrate to Schedule entities; project-parent/org-based permissions are preserved through ancestry. Policies must never use a guessed `task::create` action.
-- [ ] **Step 5: Add the upgrade runbook entry.** Explain 0047 is additive, CRD must precede server startup, do not enable resources during mixed-version rollout, and after resources exist an old server is not a valid rollback because its owner deletion can remove them. Roll forward or disable/delete standalone CRs under an approved recovery procedure before considering downgrade; do not drop the JSON/source columns. Record the exact aether Schedule CRD address and dependency from Task 9.
+- [ ] **Step 5: Add the upgrade runbook entry.** Explain 0049 is additive, CRD must precede server startup, do not enable resources during mixed-version rollout, and after resources exist an old server is not a valid rollback because its owner deletion can remove them. Roll forward or disable/delete standalone CRs under an approved recovery procedure before considering downgrade; do not drop the JSON/source columns. Record the exact aether Schedule CRD address and dependency from Task 9.
 - [ ] **Step 6: Run green and commit.**
 
 ```bash
@@ -635,7 +635,7 @@ resource "kubectl_manifest" "daimyo_schedule_crd" {
 }
 ```
 
-Add `kubectl_manifest.daimyo_schedule_crd` to `helm_release.daimyo.depends_on`. Set `daimyo_server_tag` to the actual SERVER_DIGEST and annotate the release SHA/migration 0047 in the existing release comment. The Agent CRD resource stays managed; do not assume Helm upgrades install/update CRDs from `crds/`.
+Add `kubectl_manifest.daimyo_schedule_crd` to `helm_release.daimyo.depends_on`. Set `daimyo_server_tag` to the actual SERVER_DIGEST and annotate the release SHA/migration 0049 in the existing release comment. The Agent CRD resource stays managed; do not assume Helm upgrades install/update CRDs from `crds/`.
 
 - [ ] **Step 4: Preflight credentials/context, back up PostgreSQL, and apply only the new CRD first.**
 
@@ -696,7 +696,7 @@ nix develop --command kubectl -n daimyo-system rollout status deployment/daimyo-
 curl -fsS https://daimyo.home.shdr.ch/readyz
 ```
 
-The pre-upgrade hook runs migration 0047. Verify every serving pod image is the released digest and no old replica remains before smoke-creating resources. Read migration job logs on failure; do not rerun blindly. Schema is additive, but an older binary must not coexist with newly enabled standalone resources. After migration/resources exist use roll-forward recovery, not blind Helm rollback.
+The pre-upgrade hook runs migration 0049. Verify every serving pod image is the released digest and no old replica remains before smoke-creating resources. Read migration job logs on failure; do not rerun blindly. Schema is additive, but an older binary must not coexist with newly enabled standalone resources. After migration/resources exist use roll-forward recovery, not blind Helm rollback.
 
 - [ ] **Step 7: Run production smoke against a verified existing cheap operation.** Use live read-only Agent/list/operation data to select an existing `echo.say`-style operation in `personal` whose object input allows an extra `scheduledAt` field and whose successful output is recognizable. Do not use a notes/feed writer or create/edit a production agent. Obtain a fresh operator Daimyo token by the established login flow and put it in `DAIMYO_TOKEN` without logging it. Bind `SMOKE_AGENT`, `SMOKE_OPERATION`, `SMOKE_INPUT` from the verified operation's schema, then execute the following in the Nix dev shell (SMOKE_INPUT is a JSON object with a recognizable echo marker):
 

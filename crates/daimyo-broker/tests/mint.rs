@@ -298,6 +298,78 @@ async fn kubernetes_api(expect: u64) -> (MockServer, KubernetesTokens) {
 }
 
 #[tokio::test]
+async fn mint_resolves_calls_at_the_endpoint_revision_and_skips_unresolved_calls() {
+    let fix = fixture().await;
+    let task = context();
+    let (_db, store, mut conn) = fresh_db().await;
+    let caller = json!({"calls": ["worker.run", "worker.ask", "worker.default", "missing.ask", "worker.missing", "invalid"]});
+    daimyo_store::revisions::insert(&mut conn, "seven30", "marrow", "r-1", "caller", &caller)
+        .await
+        .unwrap();
+    for (revision, schema) in [
+        ("r-1", json!({"type": "string"})),
+        (
+            "r-2",
+            json!({"type": "object", "required": ["destination"]}),
+        ),
+    ] {
+        let compiled = json!({"operations": [{"name": "run", "inputSchema": schema, "deadline": "45m"},
+            {"name": "ask", "inputSchema": daimyo_types::crd::HarnessSpec::ask_input_schema(), "deadline": "2h"},
+            {"name": "default", "inputSchema": {"type": "object"}}]});
+        daimyo_store::revisions::insert(
+            &mut conn, "seven30", "worker", revision, revision, &compiled,
+        )
+        .await
+        .unwrap();
+        daimyo_store::revisions::set_ready(
+            &mut conn,
+            "seven30",
+            "worker",
+            revision,
+            true,
+            &json!([]),
+        )
+        .await
+        .unwrap();
+    }
+    daimyo_store::agents::upsert(
+        &mut conn,
+        "seven30",
+        "travel",
+        "worker",
+        &json!({"description": "Worker description"}),
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    // The endpoint deliberately pins the older revision, not latest-ready.
+    daimyo_store::endpoints::upsert(&mut conn, "seven30", "worker", "stable", "r-1", None, None)
+        .await
+        .unwrap();
+    let file = fix
+        .broker
+        .mint(&store, &task, None, &[], &operation(), None)
+        .await
+        .unwrap();
+    assert_eq!(file.calls.len(), 3);
+    assert_eq!(file.calls[0].call, "worker.run");
+    assert_eq!(file.calls[0].org, "seven30");
+    assert_eq!(file.calls[0].project, "travel");
+    assert_eq!(file.calls[0].agent, "worker");
+    assert_eq!(file.calls[0].operation, "run");
+    assert_eq!(file.calls[0].description, "Worker description");
+    assert_eq!(file.calls[0].input_schema, json!({"type": "string"}));
+    assert_eq!(file.calls[0].deadline, "45m");
+    assert_eq!(
+        file.calls[1].input_schema,
+        daimyo_types::crd::HarnessSpec::ask_input_schema()
+    );
+    assert_eq!(file.calls[1].deadline, "2h");
+    assert_eq!(file.calls[2].deadline, "3600s");
+}
+
+#[tokio::test]
 async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_grant() {
     let fix = fixture().await;
     let task = context();

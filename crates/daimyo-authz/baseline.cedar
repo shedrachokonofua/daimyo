@@ -306,6 +306,18 @@ permit (
   resource is Task
 );
 
+// Workload tokens may cancel only the child tasks they created. Their sub
+// identifies the task or session, while the child's owner is that same sub.
+@id("baseline-task-child-cancel")
+permit (
+  principal is Task,
+  action == Action::"task::cancel",
+  resource is Task
+)
+when {
+  resource.owner == principal.sub
+};
+
 // Workflows (§11.5, §7.4): org users may read and start the workflows of their
 // org, as they invoke agents. A run belongs to the principal that started it
 // (`WorkflowRun.owner`), so its starter reads and cancels it. Rule 1 confines

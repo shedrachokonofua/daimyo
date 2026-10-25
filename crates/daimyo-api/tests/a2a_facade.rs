@@ -304,6 +304,7 @@ impl Fixture {
                 authz: Arc::new(BaselineAuthz),
                 secrets: Arc::new(StaticSecrets::new()),
             },
+            None,
         )
         .await
         .expect("the api state builds");

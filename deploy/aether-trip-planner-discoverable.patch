@@ -1,0 +1,17 @@
+diff --git a/tofu/home/kubernetes/trip_planner.tf b/tofu/home/kubernetes/trip_planner.tf
+--- a/tofu/home/kubernetes/trip_planner.tf
++++ b/tofu/home/kubernetes/trip_planner.tf
+@@ -191,11 +191,11 @@
+     metadata = {
+       name      = "trip-planner"
+       namespace = "org-personal"
+-      labels    = local.daimyo_cr_labels
++      labels    = merge(local.daimyo_cr_labels, { "orion.shdr.ch/thread" = "ask" })
+     }
+     spec = {
+       project     = "personal"
+-      description = "Plans and prices trips: flights, lodging, ground transport, entry rules, and a booking plan."
++      description = "Plans trips and prices them with live, date-specific quotes for flights, hotels and ferries; never books."
+       config      = { bundle = "trip-planner", version = local.trip_planner_bundle_version }
+       harness = {
+         kind         = "claude-code"

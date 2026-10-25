@@ -1,0 +1,194 @@
+{{- /* Molecule runner pool (spec 2026-10-25-molecule-runtime-design.md,
+       D-M1/D-M8/D-M11): a StatefulSet of `daimyo-molecule` wasmtime runners
+       the engine reaches through the headless Service's DNS (one A record per
+       ready runner pod). Runs hold bearer-token auth (the chart-generated
+       Secret below) and a NetworkPolicy that admits only daimyo-server.
+       Nothing customer-visible: customers set `harness.kind: molecule`. */ -}}
+{{- if .Values.molecule.enabled }}
+{{- $fullname := include "daimyo.fullname" . -}}
+{{- /* The engine → runner bearer token (D-M11): generated once and reused
+       from the live Secret on upgrade (`lookup`; `helm template` has no
+       cluster, so it always generates a fresh one). The same Secret mounts
+       into the runner pods below and into daimyo-server (deployment.yaml) at
+       /var/run/daimyo/molecule. */ -}}
+{{- $tokenSecret := printf "%s-molecule-token" $fullname }}
+{{- $existing := dict }}
+{{- with (lookup "v1" "Secret" $.Release.Namespace $tokenSecret) }}
+{{- $existing = .data | default dict }}
+{{- end }}
+{{- $token := randAlphaNum 48 }}
+{{- if hasKey $existing "token" }}
+{{- $token = index $existing "token" | b64dec }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $tokenSecret }}
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+    app.kubernetes.io/component: molecule
+type: Opaque
+data:
+  token: {{ $token | b64enc }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-molecule-config
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+    app.kubernetes.io/component: molecule
+data:
+  config.toml: |
+    {{- include "daimyo.moleculeConfigToml" . | nindent 4 }}
+---
+# Headless Service (D-M8): the engine resolves the configured host on
+# every call and gets one A record per ready runner pod — the DNS answer
+# is the live runner set. `publishNotReadyAddresses: false` (the
+# default, kept explicit) keeps an unready runner out of the answer.
+# (A YAML comment, not a template one: a right-trimmed template comment
+# would glue apiVersion onto the --- separator line.)
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-molecule
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+    app.kubernetes.io/component: molecule
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    {{- include "daimyo.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: molecule
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}-molecule
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+    app.kubernetes.io/component: molecule
+spec:
+  replicas: {{ .Values.molecule.replicas }}
+  serviceName: {{ $fullname }}-molecule
+  selector:
+    matchLabels:
+      {{- include "daimyo.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: molecule
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include "daimyo.moleculeConfigToml" . | sha256sum }}
+      labels:
+        {{- include "daimyo.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: molecule
+    spec:
+      # The runner calls no Kubernetes API: runs reach models, git, MCP
+      # servers, the Daimyo API and S3 over the runner's hooks only.
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: molecule
+          image: {{ include "daimyo.moleculeImage" . }}
+          imagePullPolicy: {{ .Values.molecule.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/daimyo-molecule/config.toml
+          ports:
+            - name: http
+              containerPort: 8090
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.molecule.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: config
+              mountPath: /etc/daimyo-molecule
+              readOnly: true
+            - name: token
+              mountPath: /var/run/daimyo/molecule
+              readOnly: true
+            - name: runs
+              mountPath: /var/lib/daimyo-molecule/runs
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-molecule-config
+        - name: token
+          secret:
+            secretName: {{ $tokenSecret }}
+            items:
+              - key: token
+                path: token
+        - name: runs
+          # Run workspaces (spec §7): hot session state lives here between
+          # turns, journaled to S3 at every turn, so a restart loses nothing
+          # a session committed. The sizeLimit is the one disk bound (§9).
+          emptyDir:
+            sizeLimit: {{ .Values.molecule.runs.volumeSize }}
+---
+{{- end }}
+{{- /* Ingress to the pool on 8090 from daimyo-server pods only (D-M11).
+       Egress is intentionally unrestricted: runners call LiteLLM, GitLab,
+       MCP servers, the Daimyo API and S3, like task pods' sidecars. */ -}}
+{{- if and .Values.molecule.enabled .Values.networkPolicy.create }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "daimyo.fullname" . }}-molecule
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+    app.kubernetes.io/component: molecule
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "daimyo.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: molecule
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "daimyo.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      ports:
+        - port: 8090
+          protocol: TCP
+{{- end }}

@@ -353,6 +353,7 @@ mod tests {
             tool_policies: None,
             journal: None,
             memory: None,
+            calls: vec![],
         }
     }
 

@@ -1639,7 +1639,99 @@ async fn closing_a_hot_session_saves_its_workspace() {
 }
 
 #[tokio::test]
-async fn upgrade_pins_the_current_revision_for_the_next_cold_start() {
+async fn a_hot_session_revision_change_cycles_before_the_next_turn() {
+    hot_revision_boundary(true, false, false).await;
+}
+
+#[tokio::test]
+async fn an_unchanged_hot_session_revision_keeps_its_pod() {
+    hot_revision_boundary(false, false, false).await;
+}
+
+#[tokio::test]
+async fn a_hot_session_revision_change_survives_supervisor_restart() {
+    hot_revision_boundary(true, true, false).await;
+}
+
+#[tokio::test]
+async fn a_legacy_hot_session_with_unknown_pod_revision_cycles_before_the_next_turn() {
+    hot_revision_boundary(true, true, true).await;
+}
+
+async fn hot_revision_boundary(upgrade: bool, restart: bool, unknown_pod_revision: bool) {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let deps = deps_with(&harness, backend.clone(), true).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Succeeded
+    })
+    .await;
+    let original = harness.row(&created.id).await.pod_handle.unwrap();
+    let (engine, shutdown) = if restart {
+        shutdown.cancel();
+        engine.await.expect("stops");
+        (None, None)
+    } else {
+        (Some(engine), Some(shutdown))
+    };
+    if upgrade {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        sqlx::query("INSERT INTO revisions (org_id, agent, id, content_hash, compiled, ready) SELECT org_id, agent, 'r-2', 'new-hash', jsonb_set(compiled, '{image}', '\"registry.example/marrow@sha256:new\"'), ready FROM revisions WHERE org_id = $1 AND agent = $2 AND id = 'r-1'")
+            .bind(ORG).bind(AGENT).execute(&mut conn).await.unwrap();
+        daimyo_store::endpoints::upsert(&mut conn, ORG, AGENT, "stable", "r-2", None, None)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        sessions
+            .upgrade(&harness.principal(), &created.id)
+            .await
+            .expect("upgraded");
+    }
+    if unknown_pod_revision {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        sqlx::query("UPDATE sessions SET pod_revision = NULL WHERE id = $1")
+            .bind(created.id.as_str())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    send(&sessions, &harness, &created.id, 2).await;
+    let (engine, shutdown) = match (engine, shutdown) {
+        (Some(engine), Some(shutdown)) => (engine, shutdown),
+        _ => start(deps),
+    };
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state == TaskState::Succeeded
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let row = harness.row(&created.id).await;
+    let launches = launches_of(&backend, &created.id);
+    assert_eq!(launches.len(), if upgrade { 2 } else { 1 });
+    assert_eq!(turns.len(), 2, "conversation history survives");
+    assert!(turns.iter().all(|turn| turn.state == TaskState::Succeeded));
+    if upgrade {
+        assert_ne!(row.pod_handle.as_ref(), Some(&original));
+        assert!(row.workspace_ref.is_some(), "old workspace was saved");
+        let launch = launches.last().unwrap();
+        assert_eq!(launch.image, "registry.example/marrow@sha256:new");
+        assert!(launch.restore.is_some() || launch.journal_restore.is_some());
+        assert_eq!(launched_history(&backend, &created.id), vec![1]);
+    } else {
+        assert_eq!(row.pod_handle.as_ref(), Some(&original));
+        assert!(row.workspace_ref.is_none(), "no unnecessary snapshot");
+    }
+}
+
+#[tokio::test]
+async fn upgrade_without_a_new_revision_keeps_the_pin() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let sessions = harness.sessions();
     let principal = harness.principal();
@@ -4629,6 +4721,54 @@ async fn activity_during_decided_cooling_keeps_the_pod(window: Window) {
 }
 
 #[tokio::test]
+async fn a_hot_revision_cycle_resnapshots_concurrent_workspace_activity() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let racing = Arc::new(SendDuring {
+        inner: backend,
+        deps: std::sync::OnceLock::new(),
+        window: Window::SnapshotPut,
+        pending_turn: parking_lot::Mutex::new(None),
+        live: Arc::new(CoolingWorkspace::default()),
+    });
+    let deps = deps_with(&harness, racing.clone(), true).await;
+    assert!(racing.deps.set(deps.clone()).is_ok());
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Succeeded
+    })
+    .await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("INSERT INTO revisions (org_id, agent, id, content_hash, compiled, ready) SELECT org_id, agent, 'r-2', 'new-hash', compiled, ready FROM revisions WHERE org_id = $1 AND agent = $2 AND id = 'r-1'")
+        .bind(ORG).bind(AGENT).execute(&mut conn).await.unwrap();
+    daimyo_store::endpoints::upsert(&mut conn, ORG, AGENT, "stable", "r-2", None, None)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    sessions
+        .upgrade(&harness.principal(), &created.id)
+        .await
+        .unwrap();
+    *racing.pending_turn.lock() = Some((harness.principal(), created.id.clone()));
+    send(&sessions, &harness, &created.id, 2).await;
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state == TaskState::Succeeded
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.unwrap();
+    assert!(
+        harness.row(&created.id).await.snapshot_seq >= 2,
+        "workspace activity invalidates the first snapshot before retiring its pod"
+    );
+}
+
+#[tokio::test]
 async fn a_put_during_decided_cooling_keeps_the_pod_and_file() {
     activity_during_decided_cooling_keeps_the_pod(Window::SnapshotPut).await;
 }
@@ -6414,6 +6554,7 @@ fn storage_broker(harness: &Harness) -> Arc<Broker> {
             git_admin_token_secret: None,
             git_identity_email_domain: None,
             tool_approval_timeout_secs: 0,
+            call_deadline_default: daimyo_engine::EngineConfig::default().deadline_default,
             deskplane_release_url: harness.cleanup.release_url(),
             storage: Some(daimyo_broker::S3Upstream {
                 endpoint: storage.endpoint.parse().unwrap(),

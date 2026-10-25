@@ -1,0 +1,701 @@
+//! Daimyo's implementations of the molecule host hooks (SPEC-0003 §6):
+//! `molecule:policy` over the tool permission policies, `molecule:tools`
+//! over MCP grants, `molecule:git/remote` over git grants, and the event
+//! sink that turns molecule events into the agent contract's vocabulary.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use daimyo_sidecar::mcp::{Parked, audit, park};
+use daimyo_types::contract::{AgentEvent, DeltaKind as ContractDeltaKind};
+use daimyo_types::crd::GitAccess;
+use daimyo_types::git_pattern::RepoPattern;
+use daimyo_types::grants::IssuedGrant;
+use daimyo_types::tool_policy::ToolDecision;
+use molecule_host::hooks::{
+    ApprovalPayload, Control, ControlSource, DeltaKind, Event, EventSink, GitConnection, GitRemote,
+    GitService, PolicyHook, PolicyVerdict, ToolCall, ToolProvider, ToolSpec,
+};
+use serde_json::Value;
+use tokio::sync::{Mutex, mpsc};
+
+use crate::grants::GrantsCell;
+
+/// Prefix of an MCP tool's name as the model sees it: `mcp__<grant>__<tool>`,
+/// the spelling the sidecar's journal already splits (§8.7).
+const MCP_PREFIX: &str = "mcp__";
+
+/// The longest tool result summary a `tool_result` event carries.
+const SUMMARY_MAX_BYTES: usize = 4096;
+
+/// What a tool call is, for the policy engine (SPEC-0003 §6.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    /// A built-in group: `bash` or `files`.
+    Builtin(&'static str),
+    /// An MCP tool `tool` on grant `server`.
+    Mcp {
+        /// The MCP grant.
+        server: String,
+        /// The tool's name on that server.
+        tool: String,
+    },
+    /// An orchestration tool (`update_plan`, `task`), not policy-controlled.
+    Orchestration,
+}
+
+/// Classifies a molecule tool name.
+pub fn classify(name: &str) -> ToolKind {
+    match name {
+        "bash" => ToolKind::Builtin("bash"),
+        "read_file" | "write_file" | "edit_file" | "glob" | "grep" => ToolKind::Builtin("files"),
+        _ => match mcp_name(name) {
+            Some((server, tool)) => ToolKind::Mcp {
+                server: server.to_owned(),
+                tool: tool.to_owned(),
+            },
+            None => ToolKind::Orchestration,
+        },
+    }
+}
+
+/// Splits `mcp__<grant>__<tool>` into the grant and the tool.
+fn mcp_name(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix(MCP_PREFIX)?.split_once("__")
+}
+
+/// The control source of one run: approvals the policy hook resolves, and
+/// the cancel the engine asks for, delivered between the agent's steps.
+#[derive(Clone)]
+pub struct RunControl {
+    tx: mpsc::UnboundedSender<Control>,
+    rx: Arc<Mutex<mpsc::UnboundedReceiver<Control>>>,
+}
+
+impl RunControl {
+    /// An empty control queue.
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            tx,
+            rx: Arc::new(Mutex::new(rx)),
+        }
+    }
+
+    /// Queues `control` for the agent's next poll.
+    pub fn send(&self, control: Control) {
+        let _ = self.tx.send(control);
+    }
+}
+
+impl Default for RunControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl ControlSource for RunControl {
+    async fn poll(&self) -> Vec<Control> {
+        let mut rx = self.rx.lock().await;
+        let mut items = Vec::new();
+        while let Ok(control) = rx.try_recv() {
+            items.push(control);
+        }
+        items
+    }
+}
+
+/// `molecule:policy`: every tool call decided by the sidecar's policy engine
+/// (§9.4), audited, with `ask` parked on an approval.
+pub struct Policy {
+    grants: Arc<GrantsCell>,
+    control: RunControl,
+}
+
+impl Policy {
+    /// Decides calls against `grants`, resolving asks through `control`.
+    pub fn new(grants: Arc<GrantsCell>, control: RunControl) -> Self {
+        Self { grants, control }
+    }
+}
+
+#[async_trait::async_trait]
+impl PolicyHook for Policy {
+    async fn check(&self, call: &ToolCall) -> anyhow::Result<PolicyVerdict> {
+        let (server, tool) = match classify(&call.name) {
+            ToolKind::Orchestration => return Ok(PolicyVerdict::Allow),
+            ToolKind::Builtin(group) => (None, group.to_owned()),
+            ToolKind::Mcp { server, tool } => {
+                if !mcp_allowed(&self.grants, &server, &tool) {
+                    return Ok(PolicyVerdict::Deny(format!(
+                        "tool {tool} is not granted on {server}"
+                    )));
+                }
+                (Some(server), tool)
+            }
+        };
+        let current = self.grants.current();
+        // No policy block: the allowlists alone apply, as in the sidecar.
+        let Some(policy) = current.policy.clone() else {
+            return Ok(PolicyVerdict::Allow);
+        };
+        let args: Value = serde_json::from_str(&call.args_json)
+            .unwrap_or_else(|_| Value::Object(Default::default()));
+        let decision = match &server {
+            Some(server) => policy.gate.decide_mcp(server, &tool, &args),
+            None => policy.gate.decide_builtin(&tool, &args),
+        };
+        Ok(match decision.decision {
+            ToolDecision::Allow => {
+                if audit(
+                    &policy,
+                    server.as_deref(),
+                    &tool,
+                    &decision.policy,
+                    ToolDecision::Allow,
+                )
+                .await
+                {
+                    PolicyVerdict::Allow
+                } else {
+                    // No decision escapes the audit (§9.4).
+                    PolicyVerdict::Deny("the decision could not be audited".to_owned())
+                }
+            }
+            ToolDecision::Deny => {
+                audit(
+                    &policy,
+                    server.as_deref(),
+                    &tool,
+                    &decision.policy,
+                    ToolDecision::Deny,
+                )
+                .await;
+                PolicyVerdict::Deny(format!("denied by policy ({})", decision.policy))
+            }
+            ToolDecision::Ask => {
+                // The agent waits on this id through its control source, so a
+                // cancel still reaches it while a person decides (molecule §2.5).
+                let id = format!("approval-{}", call.id);
+                let control = self.control.clone();
+                let approval = id.clone();
+                tokio::spawn(async move {
+                    let approved = matches!(
+                        park(&policy, server.as_deref(), &tool, &args, &decision.policy).await,
+                        Parked::Allow
+                    );
+                    control.send(Control::Approval(ApprovalPayload {
+                        id: approval,
+                        approved,
+                    }));
+                });
+                PolicyVerdict::Ask(id)
+            }
+        })
+    }
+}
+
+/// Whether `tool` on MCP grant `server` passes the grant's allowlist and is
+/// not statically denied (§9.1, §9.4).
+fn mcp_allowed(grants: &GrantsCell, server: &str, tool: &str) -> bool {
+    let current = grants.current();
+    let listed = current.file.grants.iter().any(|grant| match grant {
+        IssuedGrant::Mcp { name, tools, .. } if name == server => tools
+            .as_ref()
+            .is_none_or(|tools| tools.iter().any(|entry| entry.name() == tool)),
+        _ => false,
+    });
+    let hidden = current
+        .policy
+        .as_ref()
+        .is_some_and(|policy| policy.gate.hides_mcp(server, tool));
+    listed && !hidden
+}
+
+type McpClient =
+    rmcp::service::RunningService<rmcp::service::RoleClient, rmcp::model::ClientConfig>;
+
+/// `molecule:tools`: the run's MCP grants, listed and called through an MCP
+/// client holding each grant's credential (§9.1).
+pub struct McpTools {
+    grants: Arc<GrantsCell>,
+    clients: Mutex<HashMap<String, Arc<McpClient>>>,
+}
+
+impl McpTools {
+    /// Serves the MCP grants in `grants`.
+    pub fn new(grants: Arc<GrantsCell>) -> Self {
+        Self {
+            grants,
+            clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether the run holds any MCP grant.
+    pub fn any(&self) -> bool {
+        self.grants
+            .current()
+            .file
+            .grants
+            .iter()
+            .any(|grant| matches!(grant, IssuedGrant::Mcp { .. }))
+    }
+
+    /// The connected client of grant `server`, connecting on first use.
+    async fn client(&self, server: &str) -> anyhow::Result<Arc<McpClient>> {
+        let mut clients = self.clients.lock().await;
+        if let Some(client) = clients.get(server) {
+            return Ok(client.clone());
+        }
+        let current = self.grants.current();
+        let (upstream, credential) = current
+            .file
+            .grants
+            .iter()
+            .find_map(|grant| match grant {
+                IssuedGrant::Mcp {
+                    name,
+                    upstream,
+                    credential,
+                    ..
+                } if name == server => Some((upstream.clone(), credential.clone())),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow::anyhow!("no MCP grant named {server}"))?;
+        let mut headers = HashMap::new();
+        if let Some(credential) = credential {
+            headers.insert(
+                http::HeaderName::try_from(credential.header.as_str())?,
+                http::HeaderValue::try_from(credential.token.expose())?,
+            );
+        }
+        use rmcp::transport::streamable_http_client::{
+            StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+        };
+        let config = StreamableHttpClientTransportConfig::with_uri(upstream.to_string())
+            .custom_headers(headers);
+        let transport = StreamableHttpClientTransport::from_config(config);
+        let client = Arc::new(
+            rmcp::service::serve_client(rmcp::model::ClientConfig::default(), transport)
+                .await
+                .map_err(|error| anyhow::anyhow!("connecting to MCP grant {server}: {error}"))?,
+        );
+        clients.insert(server.to_owned(), client.clone());
+        Ok(client)
+    }
+
+    fn servers(&self) -> Vec<String> {
+        self.grants
+            .current()
+            .file
+            .grants
+            .iter()
+            .filter_map(|grant| match grant {
+                IssuedGrant::Mcp { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Forgets `server`'s client after a transport failure.
+    async fn evict(&self, server: &str) {
+        self.clients.lock().await.remove(server);
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolProvider for McpTools {
+    async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+        let mut specs = Vec::new();
+        for server in self.servers() {
+            let client = match self.client(&server).await {
+                Ok(client) => client,
+                Err(error) => {
+                    // One unreachable server must not take the others away.
+                    tracing::warn!(%server, %error, "an MCP grant could not be listed");
+                    continue;
+                }
+            };
+            let tools = match client.list_all_tools().await {
+                Ok(tools) => tools,
+                Err(error) => {
+                    // Drop the client so the next list reconnects (a server
+                    // that restarted), and keep the other servers' tools.
+                    tracing::warn!(%server, %error, "an MCP grant could not be listed");
+                    self.evict(&server).await;
+                    continue;
+                }
+            };
+            for tool in tools {
+                if !mcp_allowed(&self.grants, &server, &tool.name) {
+                    continue;
+                }
+                specs.push(ToolSpec {
+                    name: format!("{MCP_PREFIX}{server}__{}", tool.name),
+                    description: tool.description.as_deref().unwrap_or_default().to_owned(),
+                    parameters_json: serde_json::to_string(&*tool.input_schema)?,
+                });
+            }
+        }
+        Ok(specs)
+    }
+
+    async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
+        let Some((server, tool)) = mcp_name(&name) else {
+            anyhow::bail!("{name} is not an MCP tool");
+        };
+        // The policy hook already decided the call; the allowlist is checked
+        // again here because a call can only reach a granted tool.
+        anyhow::ensure!(
+            mcp_allowed(&self.grants, server, tool),
+            "tool {tool} is not granted on {server}"
+        );
+        let arguments: rmcp::model::JsonObject = if args_json.trim().is_empty() {
+            Default::default()
+        } else {
+            serde_json::from_str(&args_json)?
+        };
+        let client = self.client(server).await?;
+        let result = match client
+            .call_tool(
+                rmcp::model::CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments),
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                self.evict(server).await;
+                return Err(error.into());
+            }
+        };
+        let text = tool_text(&result);
+        if result.is_error.unwrap_or(false) {
+            anyhow::bail!(text);
+        }
+        Ok(text)
+    }
+}
+
+/// The readable output of an MCP tool result: its text contents joined, else
+/// its structured content as JSON.
+fn tool_text(result: &rmcp::model::CallToolResult) -> String {
+    let texts: Vec<String> = result
+        .content
+        .iter()
+        .filter_map(|content| {
+            serde_json::to_value(content)
+                .ok()?
+                .get("text")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    if !texts.is_empty() {
+        return texts.join("\n");
+    }
+    result
+        .structured_content
+        .as_ref()
+        .map(Value::to_string)
+        .unwrap_or_default()
+}
+
+/// `molecule:git/remote`: smart HTTP to the repositories the git grants
+/// allow, with the grant's token (§9.1, SPEC-0003 §6.3).
+pub struct GrantGit {
+    grants: Arc<GrantsCell>,
+    client: molecule_reqwest::Client,
+}
+
+impl GrantGit {
+    /// Serves the git grants in `grants`.
+    pub fn new(grants: Arc<GrantsCell>, client: molecule_reqwest::Client) -> Self {
+        Self { grants, client }
+    }
+}
+
+/// The repository a remote URL names on a git grant's host, and the grant
+/// that allows it: `(canonical url, token)`.
+pub fn select_git_grant(
+    grants: &[IssuedGrant],
+    url: &str,
+    service: GitService,
+) -> anyhow::Result<(String, String)> {
+    let parsed = url::Url::parse(url)?;
+    anyhow::ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "git remote must not carry credentials"
+    );
+    anyhow::ensure!(
+        parsed.query().is_none() && parsed.fragment().is_none(),
+        "git remote must not carry a query or fragment"
+    );
+    // The repository path is checked on the URL as written, with the
+    // sidecar's rules (no `%`, `//` or `..`, GitLab's segment charset):
+    // URL parsing would resolve or keep escapes the pattern match must not
+    // see.
+    let raw = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map_or("", |(_, path)| path)
+        .trim_end_matches('/');
+    let raw = raw.strip_suffix(".git").unwrap_or(raw);
+    let checked = format!("/{raw}.git/info/refs");
+    let Some((repo, _)) = daimyo_types::git_pattern::split_git_path(&checked) else {
+        anyhow::bail!("git remote {url} names no valid repository path");
+    };
+    let parsed_path = parsed.path().trim_matches('/');
+    anyhow::ensure!(
+        parsed_path.strip_suffix(".git").unwrap_or(parsed_path) == repo,
+        "git remote {url} names no valid repository path"
+    );
+    let mut found_repo = false;
+    for grant in grants {
+        let IssuedGrant::Git {
+            upstream,
+            repo: pattern,
+            access,
+            token,
+            ..
+        } = grant
+        else {
+            continue;
+        };
+        if upstream.origin() != parsed.origin() {
+            continue;
+        }
+        let Ok(pattern) = RepoPattern::parse(pattern) else {
+            continue;
+        };
+        if !pattern.matches_repo(repo) {
+            continue;
+        }
+        found_repo = true;
+        if service == GitService::ReceivePack && *access != GitAccess::Write {
+            continue;
+        }
+        let base = upstream.as_str().trim_end_matches('/');
+        return Ok((format!("{base}/{repo}.git"), token.expose().to_owned()));
+    }
+    if found_repo {
+        anyhow::bail!("git remote {url} is granted read-only: push is refused")
+    }
+    anyhow::bail!("git remote {url} is not covered by any git grant")
+}
+
+#[async_trait::async_trait]
+impl GitRemote for GrantGit {
+    async fn connect(
+        &self,
+        url: &str,
+        service: GitService,
+    ) -> anyhow::Result<Box<dyn GitConnection>> {
+        let current = self.grants.current();
+        let (repo_url, token) = select_git_grant(&current.file.grants, url, service)?;
+        let remote = molecule_cli::git::HttpGitRemote::new(
+            self.client.clone(),
+            vec![molecule_cli::git::GitRemotePolicy {
+                url_prefix: repo_url.clone(),
+                token: Some(token),
+            }],
+        );
+        remote.connect(&repo_url, service).await
+    }
+}
+
+/// The molecule event sink of one turn: each event mapped to the agent
+/// contract (§13.4) and handed to the turn's A2A stream.
+pub struct Events {
+    tx: mpsc::UnboundedSender<AgentEvent>,
+}
+
+impl Events {
+    /// Forwards mapped events to `tx`.
+    pub fn new(tx: mpsc::UnboundedSender<AgentEvent>) -> Self {
+        Self { tx }
+    }
+}
+
+#[async_trait::async_trait]
+impl EventSink for Events {
+    async fn emit(&self, _path: &str, event: Event) {
+        if let Some(mapped) = map_event(event) {
+            let _ = self.tx.send(mapped);
+        }
+    }
+}
+
+/// One molecule event as an agent contract event (SPEC-0003 §6.4); `None`
+/// for what the contract does not carry (usage: spend comes from LiteLLM).
+pub fn map_event(event: Event) -> Option<AgentEvent> {
+    Some(match event {
+        Event::Text(text) => AgentEvent::Text {
+            text: text.text,
+            msg: Some(text.msg),
+            block: Some(text.block),
+        },
+        Event::Reasoning(text) => AgentEvent::Reasoning {
+            text: text.text,
+            msg: Some(text.msg),
+            block: Some(text.block),
+        },
+        Event::Delta(delta) => AgentEvent::TextDelta {
+            msg: delta.msg,
+            block: delta.block,
+            kind: match delta.kind {
+                DeltaKind::Text => ContractDeltaKind::Text,
+                DeltaKind::Reasoning => ContractDeltaKind::Reasoning,
+                DeltaKind::ToolArgs => ContractDeltaKind::ToolArgs,
+                DeltaKind::ToolOutput => ContractDeltaKind::ToolOutput,
+            },
+            offset: delta.offset,
+            text: delta.text,
+        },
+        Event::ToolCall(call) => {
+            let server = mcp_name(&call.name).map(|(server, _)| server.to_owned());
+            AgentEvent::ToolCall {
+                args: serde_json::from_str(&call.args_json)
+                    .unwrap_or(Value::String(call.args_json)),
+                id: call.id,
+                name: call.name,
+                server,
+            }
+        }
+        Event::ToolResult(result) => AgentEvent::ToolResult {
+            id: result.id,
+            ok: !result.is_error,
+            summary: truncate(&result.output, SUMMARY_MAX_BYTES),
+        },
+        Event::Plan(plan) => AgentEvent::Checkpoint {
+            label: "plan".to_owned(),
+            state: serde_json::json!({ "plan": plan }),
+        },
+        Event::Usage(_) => return None,
+    })
+}
+
+/// `text` cut to at most `max` bytes on a character boundary, marked when cut.
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daimyo_types::grants::SecretString;
+
+    fn git(repo: &str, access: GitAccess) -> IssuedGrant {
+        IssuedGrant::Git {
+            name: "repo".to_owned(),
+            upstream: "https://git.example".parse().unwrap(),
+            repo: repo.to_owned(),
+            access,
+            token: SecretString::new("t0k".to_owned()),
+        }
+    }
+
+    #[test]
+    fn tool_names_map_to_policy_groups() {
+        assert_eq!(classify("bash"), ToolKind::Builtin("bash"));
+        assert_eq!(classify("edit_file"), ToolKind::Builtin("files"));
+        assert_eq!(
+            classify("mcp__web__search"),
+            ToolKind::Mcp {
+                server: "web".to_owned(),
+                tool: "search".to_owned()
+            }
+        );
+        assert_eq!(classify("update_plan"), ToolKind::Orchestration);
+    }
+
+    #[test]
+    fn git_grants_cover_group_patterns_and_refuse_push_on_read() {
+        let grants = [
+            git("so/*", GitAccess::Read),
+            git("so/app", GitAccess::Write),
+        ];
+        let (url, token) = select_git_grant(
+            &grants,
+            "https://git.example/so/sub/lib.git",
+            GitService::UploadPack,
+        )
+        .unwrap();
+        assert_eq!(url, "https://git.example/so/sub/lib.git");
+        assert_eq!(token, "t0k");
+        // The write grant covers the push; the read-only group grant does not.
+        select_git_grant(
+            &grants,
+            "https://git.example/so/app",
+            GitService::ReceivePack,
+        )
+        .unwrap();
+        let error = select_git_grant(
+            &grants,
+            "https://git.example/so/lib",
+            GitService::ReceivePack,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("read-only"), "{error}");
+        for refused in [
+            "https://other.example/so/app.git",
+            "https://git.example/so2/app.git",
+            "https://user:pw@git.example/so/app.git",
+            "https://git.example/so/../x.git",
+            "https://git.example/so/x%2F..%2F..%2Fother%2Frepo.git",
+            "https://git.example/so//app.git",
+            "https://git.example/so/./app.git",
+        ] {
+            assert!(
+                select_git_grant(&grants, refused, GitService::UploadPack).is_err(),
+                "{refused} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn events_map_onto_the_contract() {
+        let mapped = map_event(Event::ToolCall(ToolCall {
+            id: "c1".to_owned(),
+            name: "mcp__web__search".to_owned(),
+            args_json: "{\"q\":\"wasm\"}".to_owned(),
+        }))
+        .unwrap();
+        assert_eq!(
+            mapped,
+            AgentEvent::ToolCall {
+                id: "c1".to_owned(),
+                name: "mcp__web__search".to_owned(),
+                args: serde_json::json!({"q": "wasm"}),
+                server: Some("web".to_owned()),
+            }
+        );
+        let long = "é".repeat(4000);
+        let AgentEvent::ToolResult { summary, ok, .. } =
+            map_event(Event::ToolResult(molecule_host::hooks::ToolResult {
+                id: "c1".to_owned(),
+                output: long,
+                is_error: true,
+            }))
+            .unwrap()
+        else {
+            panic!("a tool result");
+        };
+        assert!(!ok);
+        assert!(summary.len() <= SUMMARY_MAX_BYTES + '…'.len_utf8());
+        assert!(
+            map_event(Event::Usage(molecule_host::hooks::Usage {
+                input_tokens: 1,
+                output_tokens: 1
+            }))
+            .is_none()
+        );
+    }
+}

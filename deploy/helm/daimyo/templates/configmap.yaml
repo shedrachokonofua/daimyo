@@ -148,11 +148,34 @@ data:
     {{- with .Values.config.launcher.snapshotTimeoutSecs }}
     snapshotTimeoutSecs = {{ . }}
     {{- end }}
-    {{- with (.Values.config.harness).images }}
+    {{- /* `molecule.agentComponent` pins the molecule agent's wasm component
+           (D-M4) as the `molecule` key. It is a component digest, not an OCI
+           image, so it wins over (and must not duplicate) a
+           `config.harness.images.molecule` entry, which the pre-pull
+           DaemonSet skips either way. */ -}}
+    {{- $agentComponent := "" }}
+    {{- if and .Values.molecule.enabled .Values.molecule.agentComponent }}
+    {{- $agentComponent = .Values.molecule.agentComponent }}
+    {{- end }}
+    {{- $harnessImages := (.Values.config.harness).images | default dict }}
+    {{- if or $harnessImages $agentComponent }}
     [harness.images]
-    {{- range $kind, $image := . }}
+    {{- range $kind, $image := $harnessImages }}
+    {{- if or (ne $kind "molecule") (not $agentComponent) }}
     {{ $kind | quote }} = {{ $image | quote }}
     {{- end }}
+    {{- end }}
+    {{- if $agentComponent }}
+    "molecule" = {{ $agentComponent | quote }}
+    {{- end }}
+    {{- end }}
+    {{- if .Values.molecule.enabled }}
+
+    [molecule]
+    # The pool's headless Service: DNS answers one A record per ready runner.
+    runners = {{ printf "%s-molecule.%s.svc.cluster.local" (include "daimyo.fullname" .) .Release.Namespace | quote }}
+    port = 8090
+    tokenFile = "/var/run/daimyo/molecule/token"
     {{- end }}
     {{- with .Values.config.toolPolicies }}
     [toolPolicies]

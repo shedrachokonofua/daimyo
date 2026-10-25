@@ -389,6 +389,7 @@ impl Fixture {
                 Url::parse(BASE_URL).unwrap(),
                 sandbox.clone(),
                 workflow,
+                None,
             )
         };
         let state = api_state(daimyo_api::WorkflowSetup {
@@ -4310,6 +4311,58 @@ async fn walk_pages(
     }
 }
 
+#[tokio::test]
+async fn agent_discovery_openapi_describes_labels_and_sessions() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .call(request("GET", "/v1/openapi.json", None, None))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let doc = json_body(response).await;
+    let schemas = &doc["components"]["schemas"];
+    let agent = &schemas["AgentView"]["properties"];
+    assert_eq!(agent["labels"]["additionalProperties"]["type"], "string");
+    assert!(agent.get("sessions").is_some());
+    let sessions = &schemas["AgentSessionsView"]["properties"];
+    assert_eq!(sessions["enabled"]["type"], "boolean");
+    assert!(sessions.get("idleTtl").is_some());
+    assert!(sessions.get("maxLifetime").is_some());
+}
+
+#[tokio::test]
+async fn agent_views_expose_metadata_labels_including_empty_labels() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    for (labels, sessions) in [
+        (json!({}), Value::Null),
+        (
+            json!({"orion.shdr.ch/thread": "chat"}),
+            json!({"enabled": true, "idleTtl": "1h", "maxLifetime": "7d"}),
+        ),
+        (json!({}), json!({"enabled": false})),
+    ] {
+        let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+        sqlx::query("UPDATE agents SET spec = jsonb_set(spec, '{sessions}', $3) WHERE org_id = $1 AND name = $2")
+            .bind(ORG).bind(AGENT).bind(&sessions).execute(&mut *tx).await.expect("sessions persist");
+        daimyo_store::agents::set_labels(&mut tx, ORG, AGENT, &labels, 1)
+            .await
+            .expect("labels persist");
+        tx.commit().await.expect("labels commit");
+        for path in [
+            format!("/v1/orgs/{ORG}/agents"),
+            format!("/v1/orgs/{ORG}/agents/{AGENT}"),
+        ] {
+            let response = fixture
+                .call(request("GET", &path, Some(&token), None))
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = json_body(response).await;
+            assert_eq!(body["items"][0]["labels"], labels, "{path}: {body}");
+            assert_eq!(body["items"][0]["sessions"], sessions, "{path}: {body}");
+        }
+    }
+}
+
 /// The agent and attestation lists page on an opaque cursor like every other
 /// list: pages are disjoint, cover the whole list in order, end with no
 /// cursor, and a cursor no page returned is refused.
@@ -4948,6 +5001,40 @@ async fn managed_agent_writes_reject_more_than_one_kubernetes_grant() {
             .unwrap()
             .iter()
             .any(|condition| condition["reason"] == "KubernetesGrantInvalid"),
+        "{problem}"
+    );
+    assert!(managed.applied.lock().is_empty());
+}
+
+#[tokio::test]
+async fn managed_agent_writes_reject_reserved_mcp_grant_names() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let mut spec = managed_agent_spec();
+    // The sidecar's built-in memory MCP server takes this name on the mcp
+    // port, so a grant of the same name would forward nothing.
+    spec["grants"] = json!([{
+        "name": "daimyo",
+        "mcp": {"url": "http://control.daimyo-system.svc.cluster.local/mcp"}
+    }]);
+    let response = fixture
+        .call(request(
+            "PUT",
+            &managed_agent_path("new-agent"),
+            Some(&token),
+            Some(spec),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let problem = json_body(response).await;
+    assert!(
+        problem["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|condition| condition["reason"] == "GrantNameReserved"),
         "{problem}"
     );
     assert!(managed.applied.lock().is_empty());

@@ -43,6 +43,11 @@ pub enum LaunchError {
     /// The agent could not be reached for a readiness probe.
     #[error("agent readiness probe: {0}")]
     Probe(#[source] reqwest::Error),
+    /// A molecule runner pool call failed in a way that says nothing about
+    /// the run's liveness: DNS, transport, or the runner's own error answer
+    /// (SPEC-0003 D-M10). The engine retries rather than losing the run.
+    #[error("molecule runner: {0}")]
+    Molecule(String),
     /// The in-process fake agent could not be started.
     #[error("fake agent: {0}")]
     Fake(#[source] Box<dyn std::error::Error + Send + Sync>),

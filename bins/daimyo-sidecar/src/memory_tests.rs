@@ -988,6 +988,17 @@ async fn the_built_in_mcp_endpoint_searches_the_mounted_store() {
     assert!(rig.s3.requests.all().is_empty());
 }
 
+/// The path a grant route would take for this server must be the built-in
+/// endpoint's path: the compiler's reserved-name check and the dispatch
+/// interception both key off `daimyo_types::contract::BUILTIN_MCP_SERVER`.
+#[test]
+fn the_built_in_endpoint_path_names_the_built_in_server() {
+    assert_eq!(
+        crate::memory::MCP_PATH,
+        format!("/{}/mcp", daimyo_types::contract::BUILTIN_MCP_SERVER)
+    );
+}
+
 #[tokio::test]
 async fn tools_list_advertises_exactly_memory_search() {
     let rig = rig(Some(MemorySync {

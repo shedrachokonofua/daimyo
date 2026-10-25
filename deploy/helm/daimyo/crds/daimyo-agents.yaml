@@ -392,6 +392,7 @@ spec:
                     enum:
                     - claude-code
                     - omp
+                    - molecule
                     type: string
                   maxTurns:
                     description: Maximum agent turns per task.

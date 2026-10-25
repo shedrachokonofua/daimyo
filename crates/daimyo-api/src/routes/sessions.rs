@@ -592,8 +592,8 @@ pub async fn close_session(
 
 /// `POST /v1/sessions/{id}:upgrade`.
 ///
-/// Moves the session to its endpoint's current revision, effective at the
-/// next cold start (§11a.1).
+/// Moves the session to its endpoint's current revision, effective before its
+/// next turn; a running turn finishes on the existing pod (§11a.1).
 #[utoipa::path(
     post,
     path = "/v1/sessions/{id}:upgrade",

@@ -18,6 +18,7 @@ daimyo-cron.workspace = true
 daimyo-broker.workspace = true
 daimyo-events.workspace = true
 daimyo-identity.workspace = true
+daimyo-launcher.workspace = true
 daimyo-sandbox.workspace = true
 daimyo-store.workspace = true
 daimyo-supervise.workspace = true
@@ -58,7 +59,6 @@ kube.workspace = true
 
 [dev-dependencies]
 daimyo-broker.workspace = true
-daimyo-launcher.workspace = true
 daimyo-sandbox.workspace = true
 futures.workspace = true
 rand.workspace = true

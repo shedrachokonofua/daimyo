@@ -12,7 +12,11 @@
 {{- if .Values.prepull.enabled }}
 {{- $images := list (dict "name" "sidecar" "image" (default (include "daimyo.sidecarImage" .) .Values.config.launcher.sidecarImage)) }}
 {{- range $kind, $image := (.Values.config.harness).images }}
+{{- /* `molecule` pins a wasm component digest (`molecule-agent@sha256:…`,
+       D-M4), not an OCI image: there is nothing to pull. */ -}}
+{{- if ne $kind "molecule" }}
 {{- $images = append $images (dict "name" (printf "harness-%s" $kind) "image" $image) }}
+{{- end }}
 {{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
