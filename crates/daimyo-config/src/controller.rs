@@ -1123,13 +1123,13 @@ async fn attestation_recheck_loop(
         {
             tracing::warn!(error = %err, "attestation status refresh failed");
         }
-        if let Err(err) = refresh_schedule_targets(&store, &client, &config).await {
-            tracing::warn!(error = %err, "schedule target refresh failed");
-        }
         if let Some(gate) = &moved
             && let Err(err) = refresh_gated_agent(&store, &client, &config, gate).await
         {
             tracing::warn!(error = %err, "attestation gate status refresh failed");
+        }
+        if let Err(err) = refresh_schedule_targets(&store, &client, &config, None).await {
+            tracing::warn!(error = %err, "schedule target refresh failed");
         }
     }
 }
@@ -1242,8 +1242,12 @@ async fn refresh_schedule_targets(
     store: &Store,
     client: &kube::Client,
     config: &ControllerConfig,
+    target: Option<(&str, &str)>,
 ) -> Result<(), ControllerError> {
-    let api: Api<Watched<daimyo_types::crd::Schedule>> = Api::all(client.clone());
+    let api: Api<Watched<daimyo_types::crd::Schedule>> = match target {
+        Some((namespace, _)) => Api::namespaced_with(client.clone(), namespace, &()),
+        None => Api::all(client.clone()),
+    };
     let schedules = api
         .list(&ListParams::default().labels(&instance_selector(&config.instance)?))
         .await?;
@@ -1251,7 +1255,10 @@ async fn refresh_schedule_targets(
         let Watched::Valid(schedule) = schedule else {
             continue;
         };
-        if !in_org_namespace(&schedule) {
+        if !in_org_namespace(&schedule)
+            || !has_instance(&schedule.metadata, &config.instance)
+            || target.is_some_and(|(_, agent)| schedule.spec.target.agent.as_str() != agent)
+        {
             continue;
         }
         if let Err(err) = apply_schedule(store, client.clone(), &schedule).await {
@@ -1263,6 +1270,17 @@ async fn refresh_schedule_targets(
         }
     }
     Ok(())
+}
+
+/// Refreshes this installation's schedules affected by an Agent change.
+pub async fn refresh_agent_schedules(
+    store: &Store,
+    client: &kube::Client,
+    config: &ControllerConfig,
+    org: &OrgName,
+    agent: &str,
+) -> Result<(), ControllerError> {
+    refresh_schedule_targets(store, client, config, Some((&config_namespace(org), agent))).await
 }
 
 type WatchFut = Pin<Box<dyn Future<Output = Result<Settled, ControllerError>> + Send>>;
@@ -1915,6 +1933,13 @@ where
                             );
                             resync.get_or_insert((1, Instant::now() + retry_delay(1)));
                         }
+                        if K::KIND == MirroredKind::Agent
+                            && let Some((org, name)) = store_key(&key)
+                            && let Ok(org) = OrgName::new(org)
+                            && let Err(err) = refresh_agent_schedules(&store, &client, &config, &org, &name).await
+                        {
+                            tracing::warn!(error = %err, "deleted agent schedule refresh failed");
+                        }
                         Vec::new()
                     }
                     Ok(Event::Init) => {
@@ -1953,6 +1978,12 @@ where
                         );
                     }
                     for (org, name) in removed {
+                        if K::KIND == MirroredKind::Agent
+                            && let Ok(org_name) = OrgName::new(org.clone())
+                            && let Err(err) = refresh_agent_schedules(&store, &client, &config, &org_name, &name).await
+                        {
+                            tracing::warn!(error = %err, "relisted agent schedule refresh failed");
+                        }
                         tracing::info!(
                             kind = %K::kind(&()),
                             %org,
@@ -2432,7 +2463,7 @@ async fn reconcile_live_agent(
         );
         return Ok((Settled::Done, false));
     }
-    let api: Api<Agent> = Api::namespaced(client, &namespace);
+    let api: Api<Agent> = Api::namespaced(client.clone(), &namespace);
     let patched =
         patch_status(&api, &name, agent.status.as_ref(), status_from(&conditions)).await?;
     let settled = if waits_on_dependency(&conditions) {
@@ -2440,6 +2471,7 @@ async fn reconcile_live_agent(
     } else {
         Settled::Done
     };
+    refresh_agent_schedules(store, &client, config, &org, &name).await?;
     Ok((settled, patched))
 }
 
@@ -2625,6 +2657,8 @@ pub async fn apply_schedule(
     let org = org_from_namespace(&namespace)?;
     let name = schedule.name_any();
     let api: Api<daimyo_types::crd::Schedule> = Api::namespaced(client, &namespace);
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::schedules::lock_config(&mut tx, org.as_str()).await?;
     let Some(live) = api.get_opt(&name).await? else {
         return Ok(Settled::Done);
     };
@@ -2644,7 +2678,7 @@ pub async fn apply_schedule(
         return Ok(Settled::Done);
     }
     let conditions = crate::schedule_resource::reconcile_current_schedule(
-        store,
+        &mut tx,
         &org,
         &live,
         chrono::Utc::now(),
@@ -2679,6 +2713,7 @@ pub async fn apply_schedule(
         )
         .await?;
     }
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     Ok(if waiting {
         Settled::Waiting
     } else {

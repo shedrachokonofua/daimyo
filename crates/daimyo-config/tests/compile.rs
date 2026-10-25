@@ -1645,6 +1645,7 @@ async fn an_org_change_recompiles_its_agents() {
         let (client, mut requests) = scripted_kube(vec![
             agents,
             serde_json::to_value(&live).unwrap(),
+            json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []}),
             serde_json::to_value(&changed).unwrap(),
         ]);
         apply_org(&store, client, &changed, &config)
@@ -1678,6 +1679,8 @@ async fn an_org_change_recompiles_its_agents() {
             },
             "{body}"
         );
+        let (schedule_list, _) = requests.recv().await.unwrap();
+        assert!(schedule_list.starts_with("GET /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/schedules?"), "{schedule_list}");
         let (org_patch, _) = requests.recv().await.unwrap();
         assert!(
             org_patch.starts_with("PATCH /apis/daimyo.shdr.ch/v1alpha1/orgs/seven30/status?"),
@@ -2116,4 +2119,127 @@ async fn schedule_invalid_recreation_cannot_leave_the_previous_uid_firing() {
         .unwrap()
         .is_empty()
     );
+}
+
+#[tokio::test]
+async fn schedule_apply_waits_for_definition_lock_before_reading_live_identity() {
+    let store = fresh_store().await;
+    let current = live_schedule("uid-current", "daimyo");
+    daimyo_config::reconcile_schedule(&store, &org(), &current, chrono::Utc::now()).await.unwrap();
+    let mut deleting = store.engine_tx().await.unwrap();
+    daimyo_store::schedules::lock_config(&mut deleting, org().as_str()).await.unwrap();
+    let (client, mut requests) = scripted_kube(vec![serde_json::to_value(&current).unwrap()]);
+    let applying_store = store.share();
+    let application = tokio::spawn(async move {
+        daimyo_config::apply_schedule(&applying_store, client, &live_schedule("uid-stale", "daimyo"))
+            .await.unwrap()
+    });
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100), requests.recv()).await.is_err(),
+        "the authoritative live GET must wait behind definition deletion/recreation");
+    deleting.commit().await.unwrap();
+    assert_eq!(application.await.unwrap(), daimyo_config::Settled::Done);
+    let (get, _) = requests.recv().await.unwrap();
+    assert!(get.starts_with("GET "));
+    assert!(requests.try_recv().is_err(), "a stale incarnation cannot patch current status");
+    let mut tx = store.engine_tx().await.unwrap();
+    assert_eq!(daimyo_store::schedules::get(&mut tx, org().as_str(), "agent", "echo", "hourly")
+        .await.unwrap().unwrap().resource_uid.as_deref(), Some("uid-current"));
+}
+
+#[tokio::test]
+async fn agent_target_refresh_updates_only_affected_installation_schedules() {
+    let store = fresh_store().await;
+    let current = live_schedule("uid-current", "daimyo");
+    daimyo_config::reconcile_schedule(&store, &org(), &current, chrono::Utc::now()).await.unwrap();
+    let mut tx = store.engine_tx().await.unwrap();
+    daimyo_store::schedules::set_target_ready(&mut tx, org().as_str(), "hourly", "uid-current", true)
+        .await.unwrap();
+    tx.commit().await.unwrap();
+    let mut unrelated = live_schedule("uid-other", "daimyo");
+    unrelated.metadata.name = Some("unrelated".into());
+    unrelated.spec.target.agent = AgentName::new("other-agent").unwrap();
+    let foreign = live_schedule("uid-foreign", "other-install");
+    let listed = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList",
+        "metadata": {"resourceVersion": "2"}, "items": [&current, &unrelated, &foreign]});
+    let (client, mut requests) = scripted_kube(vec![listed,
+        serde_json::to_value(&current).unwrap(), serde_json::to_value(&current).unwrap()]);
+    daimyo_config::refresh_agent_schedules(&store, &client, &open_config(), &org(), "echo")
+        .await.unwrap();
+    let (list, _) = requests.recv().await.unwrap();
+    assert!(list.starts_with("GET /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/schedules?"), "{list}");
+    assert!(list.contains("labelSelector="), "{list}");
+    let (get, _) = requests.recv().await.unwrap();
+    assert!(get.contains("/schedules/hourly"), "{get}");
+    let (patch, body) = requests.recv().await.unwrap();
+    assert!(patch.contains("/schedules/hourly/status"), "{patch}");
+    assert!(body["status"]["conditions"].as_array().unwrap().iter().any(|condition|
+        condition["status"] == "False" && condition["reason"] == daimyo_config::TARGET_NOT_FOUND));
+    assert!(requests.try_recv().is_err(), "unrelated targets/installations must not reconcile");
+    let mut tx = store.engine_tx().await.unwrap();
+    assert!(!daimyo_store::schedules::get(&mut tx, org().as_str(), "agent", "echo", "hourly")
+        .await.unwrap().unwrap().target_ready);
+}
+
+#[tokio::test]
+async fn an_agent_apply_immediately_recovers_its_waiting_schedule() {
+    let store = fresh_store().await;
+    let current = live_schedule("uid-current", "daimyo");
+    daimyo_config::reconcile_schedule(&store, &org(), &current, chrono::Utc::now()).await.unwrap();
+    let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    spec.config = None;
+    spec.operations[0].name = OperationName::new("ask").unwrap();
+    let mut live_agent = Agent::new("echo", spec);
+    live_agent.metadata.namespace = Some("org-seven30".into());
+    live_agent.metadata.uid = Some("agent-uid".into());
+    live_agent.metadata.generation = Some(1);
+    let list = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList",
+        "metadata": {"resourceVersion": "2"}, "items": [&current]});
+    let (client, mut requests) = scripted_kube(vec![
+        serde_json::to_value(&live_agent).unwrap(), list,
+        serde_json::to_value(&current).unwrap(), serde_json::to_value(&current).unwrap(),
+    ]);
+    assert_eq!(daimyo_config::apply_agent(&store, client, &live_agent, &open_config()).await.unwrap(),
+        daimyo_config::Settled::Done);
+    let (agent_patch, _) = requests.recv().await.unwrap();
+    assert!(agent_patch.contains("/agents/echo/status"), "{agent_patch}");
+    let (list, _) = requests.recv().await.unwrap();
+    assert!(list.contains("/schedules?"), "{list}");
+    requests.recv().await.unwrap();
+    let (schedule_patch, body) = requests.recv().await.unwrap();
+    assert!(schedule_patch.contains("/schedules/hourly/status"), "{schedule_patch}");
+    assert!(body["status"]["conditions"].as_array().unwrap().iter().any(|condition|
+        condition["status"] == "True" && condition["reason"] == daimyo_config::SCHEDULE_READY));
+    let mut tx = store.engine_tx().await.unwrap();
+    assert!(daimyo_store::schedules::get(&mut tx, org().as_str(), "agent", "echo", "hourly")
+        .await.unwrap().unwrap().target_ready);
+}
+
+#[tokio::test]
+async fn schedule_recreated_during_status_write_cannot_commit_an_orphan() {
+    type Body = kube::client::Body;
+    let store = fresh_store().await;
+    let current = live_schedule("uid-deleted", "daimyo");
+    let response = serde_json::to_value(&current).unwrap();
+    let (service, mut handle) = tower_test::mock::pair::<http::Request<Body>, http::Response<Body>>();
+    handle.allow(2);
+    let server = tokio::spawn(async move {
+        let (get, send) = handle.next_request().await.unwrap();
+        assert_eq!(get.method(), http::Method::GET);
+        send.send_response(http::Response::builder().status(200)
+            .body(Body::from(serde_json::to_vec(&response).unwrap())).unwrap());
+        let (patch, send) = handle.next_request().await.unwrap();
+        assert_eq!(patch.method(), http::Method::PATCH);
+        let body: Value = serde_json::from_slice(&patch.into_body().collect_bytes().await.unwrap()).unwrap();
+        assert_eq!(body["metadata"]["uid"], "uid-deleted");
+        send.send_response(http::Response::builder().status(409).body(Body::from(
+            serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
+                "reason": "Conflict", "message": "the schedule was recreated", "code": 409})).unwrap()
+        )).unwrap());
+    });
+    let result = daimyo_config::apply_schedule(&store, kube::Client::new(service, "default"), &current).await;
+    assert!(result.is_err(), "a stale status precondition is retryable");
+    server.await.unwrap();
+    let mut tx = store.engine_tx().await.unwrap();
+    assert!(daimyo_store::schedules::list_resource_keys(&mut tx).await.unwrap().is_empty(),
+        "a snapshot invalidated before status write must not commit a firing definition");
 }

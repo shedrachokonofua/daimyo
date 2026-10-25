@@ -11,11 +11,9 @@ use daimyo_store::schedules::{NewSchedule, ResourceSchedule};
 use daimyo_store::{Store, StoreError};
 use daimyo_types::crd::{Condition, Schedule, ScheduleOverlap, ScheduleResourceSpec};
 use daimyo_types::ids::OrgName;
-use rand::SeedableRng;
-use rand::rngs::StdRng;
 
 use crate::controller::ControllerError;
-use crate::resolve::{ResolveError, resolve_endpoint};
+use crate::resolve::{ResolveError, resolve_endpoint_candidates};
 use crate::schedules::{SCHEDULE_INVALID, validate_schedule_resource};
 
 /// A name is already a nested schedule of the target agent.
@@ -39,12 +37,18 @@ pub async fn reconcile_schedule(
     schedule: &Schedule,
     now: DateTime<Utc>,
 ) -> Result<Vec<Condition>, ControllerError> {
-    reconcile_current_schedule(store, org, schedule, now, false).await
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::schedules::lock_config(&mut tx, org.as_str()).await?;
+    let conditions = reconcile_current_schedule(&mut tx, org, schedule, now, false).await?;
+    tx.commit().await.map_err(StoreError::from)?;
+    Ok(conditions)
 }
 
 /// A live Kubernetes read authorizes replacing a previous CR's UID.
+/// For `current_uid`, the caller holds `schedules::lock_config` before reading
+/// the live CR and commits only after its UID/resourceVersion status patch.
 pub(crate) async fn reconcile_current_schedule(
-    store: &Store,
+    tx: &mut sqlx::PgConnection,
     org: &OrgName,
     schedule: &Schedule,
     now: DateTime<Utc>,
@@ -60,8 +64,6 @@ pub(crate) async fn reconcile_current_schedule(
             "schedule has no name",
         )]);
     }
-    let mut tx = store.engine_tx().await?;
-    daimyo_store::schedules::lock_config(&mut tx, org.as_str()).await?;
     if current_uid {
         let previous: Option<String> = sqlx::query_scalar(
             "SELECT resource_uid FROM schedules WHERE org_id = $1 AND name = $2 AND source = 'resource'",
@@ -72,17 +74,16 @@ pub(crate) async fn reconcile_current_schedule(
         .await
         .map_err(StoreError::from)?;
         if let Some(previous) = previous.filter(|previous| previous != &uid) {
-            daimyo_store::schedules::delete_resource(&mut tx, org.as_str(), &name, Some(&previous))
+            daimyo_store::schedules::delete_resource(&mut *tx, org.as_str(), &name, Some(&previous))
                 .await?;
         }
     }
     let problems = validate_schedule_resource(&name, &schedule.spec);
     if !problems.is_empty() {
-        disable(&mut tx, org, &name, &uid).await?;
-        tx.commit().await.map_err(StoreError::from)?;
+        disable(&mut *tx, org, &name, &uid).await?;
         return Ok(problems);
     }
-    let resolved = resolve_target(&mut tx, org, &schedule.spec).await?;
+    let resolved = resolve_target(&mut *tx, org, &schedule.spec).await?;
     let ready = matches!(resolved, Target::Ready);
     let condition = match &resolved {
         Target::Ready => Condition::new(
@@ -95,10 +96,9 @@ pub(crate) async fn reconcile_current_schedule(
             Condition::new("Ready", "False", reason.clone(), message.clone())
         }
     };
-    if let Err(error) = mirror(&mut tx, org, &name, &uid, schedule, now, ready).await {
+    if let Err(error) = mirror(&mut *tx, org, &name, &uid, schedule, now, ready).await {
         if let ControllerError::Store(StoreError::ScheduleConflict { name: collided }) = &error {
-            disable(&mut tx, org, &name, &uid).await?;
-            tx.commit().await.map_err(StoreError::from)?;
+            disable(&mut *tx, org, &name, &uid).await?;
             return Ok(vec![Condition::new(
                 "Ready",
                 "False",
@@ -108,7 +108,6 @@ pub(crate) async fn reconcile_current_schedule(
         }
         return Err(error);
     }
-    tx.commit().await.map_err(StoreError::from)?;
     Ok(vec![condition])
 }
 
@@ -140,16 +139,10 @@ async fn resolve_target(
         });
     }
     let endpoint = spec.target.endpoint.as_deref().unwrap_or("stable");
-    let revision = match resolve_endpoint(
-        &mut *tx,
-        org.as_str(),
-        agent_name,
-        endpoint,
-        &mut StdRng::seed_from_u64(0),
-    )
+    let revisions = match resolve_endpoint_candidates(&mut *tx, org.as_str(), agent_name, endpoint)
     .await
     {
-        Ok(revision) => revision,
+        Ok(revisions) => revisions,
         Err(ResolveError::Store(error)) => return Err(error.into()),
         Err(ResolveError::AgentNotFound { .. } | ResolveError::NotFound { .. }) => {
             return Ok(Target::Unavailable {
@@ -167,41 +160,30 @@ async fn resolve_target(
             });
         }
     };
-    let Some(row) =
-        daimyo_store::revisions::get(&mut *tx, org.as_str(), agent_name, revision.as_str()).await?
-    else {
-        return Ok(Target::Unavailable {
-            reason: TARGET_NOT_FOUND.into(),
-            message: format!("revision {} of {agent_name} not found", revision.as_str()),
-        });
-    };
-    if !row.ready || row.retired_at.is_some() {
-        return Ok(Target::Unavailable {
-            reason: TARGET_NOT_READY.into(),
-            message: format!(
-                "revision {} of {agent_name} is not ready",
-                revision.as_str()
-            ),
-        });
-    }
-    let operation = spec.target.operation.as_str();
-    let served = row
-        .compiled
-        .get("operations")
-        .and_then(|value| value.as_array())
-        .is_some_and(|operations| {
-            operations
-                .iter()
-                .any(|entry| entry.get("name").and_then(|name| name.as_str()) == Some(operation))
-        });
-    if !served {
-        return Ok(Target::Unavailable {
-            reason: TARGET_NOT_FOUND.into(),
-            message: format!(
-                "operation {operation} is not on revision {}",
-                revision.as_str()
-            ),
-        });
+    for revision in revisions.into_iter().flatten() {
+        let Some(row) = daimyo_store::revisions::get(&mut *tx, org.as_str(), agent_name, revision.as_str()).await? else {
+            return Ok(Target::Unavailable {
+                reason: TARGET_NOT_FOUND.into(),
+                message: format!("revision {revision} of {agent_name} not found"),
+            });
+        };
+        if !row.ready || row.retired_at.is_some() {
+            return Ok(Target::Unavailable {
+                reason: TARGET_NOT_READY.into(),
+                message: format!("revision {revision} of {agent_name} is not ready"),
+            });
+        }
+        let operation = spec.target.operation.as_str();
+        let served = row.compiled.get("operations").and_then(|value| value.as_array())
+            .is_some_and(|operations| operations.iter().any(|entry| {
+                entry.get("name").and_then(|name| name.as_str()) == Some(operation)
+            }));
+        if !served {
+            return Ok(Target::Unavailable {
+                reason: TARGET_NOT_FOUND.into(),
+                message: format!("operation {operation} is not on revision {revision}"),
+            });
+        }
     }
     Ok(Target::Ready)
 }
