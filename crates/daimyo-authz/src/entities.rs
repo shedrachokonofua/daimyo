@@ -463,18 +463,20 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
             vec![
                 org_entity(org.as_str()),
                 child("Project", project.as_str(), org.as_str(), "Org", org.as_str()),
-                with_attrs(
-                    "Schedule",
-                    &id,
-                    &[
-                        ("name", str_expr(name)),
-                        ("org", str_expr(org.as_str())),
-                        ("project", str_expr(project.as_str())),
-                        ("kind", str_expr(kind)),
-                        ("owner", str_expr(owner)),
-                    ],
-                    &[("Project", project.as_str())],
-                ),
+                Entity::new(
+                    uid("Schedule", &id),
+                    named(
+                        name,
+                        org.as_str(),
+                        &[
+                            ("project", str_expr(project.as_str())),
+                            ("kind", str_expr(kind)),
+                            ("owner", str_expr(owner)),
+                        ],
+                    ),
+                    parents_of(&[("Project", project.as_str())]),
+                )
+                .expect("schedule attributes are restricted expressions"),
             ]
         }
     }
