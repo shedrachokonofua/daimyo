@@ -1429,3 +1429,58 @@ async fn resource_unavailable_target_does_not_fire_or_pause_and_recovers() {
     );
     assert_eq!(launcher.starts().len(), 1);
 }
+
+#[tokio::test]
+async fn claimed_definitions_wait_for_config_updates_and_revalidate() {
+    for change in ["unavailable", "overlap", "source"] {
+        let fixture = fresh_store().await;
+        let slot = at("2026-10-25T07:00:00Z");
+        let mut definition = resource("hourly", "echo", "uid-race", slot);
+        if change == "source" {
+            seed(&fixture.store, "hourly", "0 * * * *", false, slot).await;
+        } else {
+            let mut tx = fixture.store.engine_tx().await.unwrap();
+            schedules::upsert_resource(&mut tx, ORG, &definition).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let mut update = fixture.store.engine_tx().await.unwrap();
+        schedules::lock_config(&mut update, ORG).await.unwrap();
+        let launcher = RecordingLauncher::new();
+        let services = deps(&fixture.store, launcher.clone());
+        let fire = tokio::spawn(async move { daimyo_workflow::fire_due(&services, slot).await });
+        // Wait for the claim transaction to finish and the last-point check to
+        // block on our config lock, rather than relying on task scheduling sleeps.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND classid = hashtext($1)::oid AND objid = hashtext('schedule-config')::oid)",
+                )
+                .bind(ORG)
+                .fetch_one(&mut *update)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("fire waits on the org config lock after claiming");
+        match change {
+            "unavailable" => definition.target_ready = false,
+            "overlap" => definition.entry.overlap = "allow".into(),
+            "source" => {
+                schedules::delete_owner(&mut update, ORG, KIND_AGENT, "echo").await.unwrap();
+                definition.project = "marrow".into();
+            }
+            _ => unreachable!(),
+        }
+        schedules::upsert_resource(&mut update, ORG, &definition).await.unwrap();
+        update.commit().await.unwrap();
+        assert_eq!(fire.await.unwrap().unwrap(), 0, "stale {change} claim must not fire");
+        assert!(launcher.starts().is_empty());
+        let mut tx = fixture.store.engine_tx().await.unwrap();
+        let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "hourly").await.unwrap().unwrap();
+        assert!(row.last_slot.is_none(), "stale {change} claim must not consume a slot");
+    }
+}

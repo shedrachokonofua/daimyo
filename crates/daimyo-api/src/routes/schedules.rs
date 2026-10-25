@@ -634,7 +634,8 @@ impl ScheduleDoc {
         let cron = daimyo_cron::Schedule::parse(&spec.cron, timezone)
             .map_err(|error| bad(error.to_string()))?;
         let unchanged_cadence = runtime.filter(|row| {
-            row.cron == spec.cron
+            row.target_ready
+                && row.cron == spec.cron
                 && row.timezone == timezone
                 && i64::from(row.jitter_secs)
                     == spec.jitter.map_or(0, |jitter| jitter.as_secs() as i64)

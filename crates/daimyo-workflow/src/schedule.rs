@@ -363,6 +363,11 @@ async fn fire_one(
         .engine_tx()
         .await
         .map_err(|err| err.to_string())?;
+    // Match controller lock order: org config lock, then definition/runtime row.
+    // Keep the definition stable through recording the claimed slot.
+    schedules::lock_config(&mut tx, &schedule.org_id)
+        .await
+        .map_err(|err| err.to_string())?;
     let current = schedules::get(
         &mut tx,
         &schedule.org_id,
@@ -372,19 +377,20 @@ async fn fire_one(
     )
     .await
     .map_err(|err| err.to_string())?;
-    if schedule.source == "resource"
-        && current.as_ref().is_some_and(|row| {
-            !row.target_ready
-                || row.source != schedule.source
-                || row.resource_uid != schedule.resource_uid
-                || row.project != schedule.project
-                || row.operation != schedule.operation
-                || row.endpoint != schedule.endpoint
-                || row.input_json != schedule.input_json
-                || row.cron != schedule.cron
-                || row.timezone != schedule.timezone
-                || row.jitter_secs != schedule.jitter_secs
-        })
+    if current.as_ref().is_some_and(|row| {
+        !row.target_ready
+            || row.source != schedule.source
+            || row.resource_uid != schedule.resource_uid
+            || row.project != schedule.project
+            || row.operation != schedule.operation
+            || row.endpoint != schedule.endpoint
+            || row.input != schedule.input
+            || row.input_json != schedule.input_json
+            || row.cron != schedule.cron
+            || row.timezone != schedule.timezone
+            || row.jitter_secs != schedule.jitter_secs
+            || row.overlap != schedule.overlap
+    })
     {
         return Ok(PENDING);
     }
