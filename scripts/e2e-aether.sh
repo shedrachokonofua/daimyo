@@ -1434,9 +1434,20 @@ print(response.read().decode())
       path="/v1/orgs/${ORG}/schedules?limit=100"
       [ -z "$cursor" ] || path="${path}&cursor=${cursor}"
       api_get "$path" > "$WORK/standalone-list.json" || return 1
-      if jq -e --arg name "$NAME" '.items[] | select(.name == $name and .source == "resource" and .project == "marrow" and .target.agent == "echo")' \
-        "$WORK/standalone-list.json" > "$WORK/standalone-row.json"; then return 0; fi
-      cursor=$(jq -r '.nextCursor // empty' "$WORK/standalone-list.json")
+      cursor=$(python3 - "$WORK/standalone-list.json" "$WORK/standalone-row.json" "$NAME" <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    page = json.load(source)
+with open(sys.argv[2], "w") as output:
+    for item in page["items"]:
+        if (item.get("name") == sys.argv[3] and item.get("source") == "resource"
+                and item.get("project") == "marrow" and (item.get("target") or {}).get("agent") == "echo"):
+            json.dump(item, output)
+            break
+print(page.get("nextCursor") or "")
+PY
+      ) || return 1
+      [ ! -s "$WORK/standalone-row.json" ] || return 0
       [ -n "$cursor" ] || return 1
     done
     return 1
