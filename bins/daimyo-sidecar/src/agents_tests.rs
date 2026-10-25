@@ -998,6 +998,108 @@ async fn configured_limits_apply_and_idempotent_replays_do_not_spend_total_budge
 }
 
 #[tokio::test]
+async fn failed_creation_releases_budget_for_a_valid_call_in_the_same_turn() {
+    let rig = Rig::with_limits(
+        task(PARENT),
+        "succeeded",
+        json!({"text": "done"}),
+        false,
+        daimyo_types::grants::AgentCallLimits {
+            concurrent: 1,
+            total: 1,
+        },
+    )
+    .await;
+    *rig.api.create_problem.lock() = Some(json!({"detail": "invalid input"}));
+    let failed = rig.rpc(call(json!(60))).await;
+    assert_eq!(failed["result"]["isError"], true);
+    assert!(text(&failed).contains("invalid input"));
+    *rig.api.create_problem.lock() = None;
+    let valid = rig.rpc(call(json!(61))).await;
+    assert_eq!(valid["result"]["isError"], false, "{valid}");
+    assert_eq!(text(&valid), wrapped("succeeded", "done"));
+    assert_eq!(rig.creates().len(), 2);
+    assert_eq!(
+        text(&rig.rpc(call(json!(62))).await),
+        "Too many agent calls in this turn"
+    );
+}
+
+#[tokio::test]
+async fn sixteen_failed_creations_do_not_exhaust_the_turn_budget() {
+    let rig = Rig::new(task(PARENT), "succeeded", json!({"text": "done"}), false).await;
+    *rig.api.create_problem.lock() = Some(json!({"detail": "invalid input"}));
+    for id in 0..16 {
+        let failed = rig.rpc(call(json!(id))).await;
+        assert_eq!(failed["result"]["isError"], true);
+        assert!(text(&failed).contains("invalid input"), "{failed}");
+    }
+    *rig.api.create_problem.lock() = None;
+    let valid = rig.rpc(call(json!(16))).await;
+    assert_eq!(valid["result"]["isError"], false, "{valid}");
+    assert_eq!(rig.creates().len(), 17);
+}
+
+#[tokio::test]
+async fn failed_creation_request_id_is_not_a_budget_bypassing_replay() {
+    let rig = Rig::with_limits(
+        task(PARENT),
+        "succeeded",
+        json!({"text": "done"}),
+        false,
+        daimyo_types::grants::AgentCallLimits {
+            concurrent: 1,
+            total: 1,
+        },
+    )
+    .await;
+    *rig.api.create_problem.lock() = Some(json!({"detail": "invalid input"}));
+    assert_eq!(rig.rpc(call(json!(70))).await["result"]["isError"], true);
+    *rig.api.create_problem.lock() = None;
+    // Existing children consume the total even if this sidecar did not create them.
+    *rig.api.child_calls.lock() = (1, 0);
+    let retry = rig.rpc(call(json!(70))).await;
+    assert_eq!(retry["result"]["isError"], true, "{retry}");
+    assert_eq!(text(&retry), "Too many agent calls in this turn");
+    assert_eq!(rig.creates().len(), 1);
+}
+
+#[tokio::test]
+async fn retry_after_failed_creation_reserves_and_retains_actual_child_budget() {
+    let rig = Rig::with_limits(
+        task(PARENT),
+        "succeeded",
+        json!({"text": "done"}),
+        false,
+        daimyo_types::grants::AgentCallLimits {
+            concurrent: 1,
+            total: 1,
+        },
+    )
+    .await;
+    *rig.api.create_problem.lock() = Some(json!({"detail": "invalid input"}));
+    assert_eq!(rig.rpc(call(json!(80))).await["result"]["isError"], true);
+    *rig.api.create_problem.lock() = None;
+    assert_eq!(rig.rpc(call(json!(80))).await["result"]["isError"], false);
+    // Replays of the successfully created child remain free, unlike failed requests.
+    assert_eq!(rig.rpc(call(json!(80))).await["result"]["isError"], false);
+    assert_eq!(
+        text(&rig.rpc(call(json!(81))).await),
+        "Too many agent calls in this turn"
+    );
+    let creates = rig.creates();
+    assert_eq!(creates.len(), 3);
+    assert_eq!(
+        creates[0].headers["idempotency-key"],
+        creates[1].headers["idempotency-key"]
+    );
+    assert_eq!(
+        creates[1].headers["idempotency-key"],
+        creates[2].headers["idempotency-key"]
+    );
+}
+
+#[tokio::test]
 async fn persisted_children_restore_total_and_concurrent_limits_after_restart() {
     let rig = Rig::new(task(PARENT), "succeeded", json!({"text": "done"}), false).await;
     *rig.api.child_calls.lock() = (16, 0);

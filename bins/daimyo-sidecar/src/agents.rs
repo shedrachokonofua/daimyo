@@ -42,7 +42,8 @@ struct TurnBudget {
 struct CallPermit {
     state: Arc<AgentState>,
     key: (Workload, String),
-    counted: bool,
+    request: Option<String>,
+    created: bool,
 }
 
 impl AgentState {
@@ -66,7 +67,8 @@ impl AgentState {
             return Ok(CallPermit {
                 state: Arc::clone(self),
                 key,
-                counted: false,
+                request: None,
+                created: false,
             });
         }
         budget.total = budget.total.max(persisted.0);
@@ -75,20 +77,21 @@ impl AgentState {
         }
         budget.concurrent += 1;
         budget.total += 1;
-        budget.requests.insert(request);
+        budget.requests.insert(request.clone());
         Ok(CallPermit {
             state: Arc::clone(self),
             key,
-            counted: true,
+            request: Some(request),
+            created: false,
         })
     }
 }
 
 impl Drop for CallPermit {
     fn drop(&mut self) {
-        if !self.counted {
+        let Some(request) = &self.request else {
             return;
-        }
+        };
         let mut turns = self
             .state
             .turns
@@ -96,6 +99,11 @@ impl Drop for CallPermit {
             .expect("agent turn budgets poisoned");
         if let Some(budget) = turns.get_mut(&self.key) {
             budget.concurrent -= 1;
+            // Only actual children spend the turn's total and retain replay identity.
+            if !self.created {
+                budget.total -= 1;
+                budget.requests.remove(request);
+            }
         }
     }
 }
@@ -243,9 +251,7 @@ pub(crate) async fn serve_mcp(
                     let parent = parent["task"].as_str().ok_or("workload has no active parent turn")?;
                     let key = hex::encode(Sha256::digest(format!("{workload}\n{parent}\n{session}\n{id}").as_bytes()));
                     let permit = state.admit(&workload, parent, key.clone(), (total, concurrent), limits)?;
-                    let result = run_call(&call, key, arguments, disconnected, creation).await;
-                    drop(permit);
-                    result
+                    run_call(&call, key, arguments, disconnected, creation, permit).await
                 }.await;
                 let result = reply(
                     id,
@@ -342,6 +348,7 @@ async fn run_call(
     input: Value,
     cancel: CancellationToken,
     creation: tokio::sync::OwnedMutexGuard<()>,
+    mut permit: CallPermit,
 ) -> Result<Value, String> {
     let base = format!("http://127.0.0.1:{}", ports::API);
     let org = &call.org;
@@ -362,6 +369,7 @@ async fn run_call(
         .as_str()
         .ok_or("task creation returned no id")?
         .to_owned();
+    permit.created = true;
     drop(creation);
     let result = tokio::select! {
         biased;

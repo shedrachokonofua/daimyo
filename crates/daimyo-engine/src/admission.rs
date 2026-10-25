@@ -268,20 +268,7 @@ impl Admission {
             }
         }
 
-        let parent = workload_parent(&mut tx, principal).await?;
-        if let Some(parent) = &parent
-            && agent_call
-        {
-            check_parent_chain(&mut tx, parent).await?;
-            let (total, concurrent) = tasks::call_counts(&mut tx, parent)
-                .await
-                .map_err(unavailable)?;
-            let limits = self.deps.cfg.agent_call_limits;
-            if total >= i64::from(limits.total) || concurrent >= i64::from(limits.concurrent) {
-                return Err(Problem::new(ProblemKind::PolicyDenied)
-                    .with_detail("Too many agent calls in this turn"));
-            }
-        }
+        let parent = admit_workload_call(&mut tx, principal, &self.deps.cfg, agent_call).await?;
 
         // 5. Quotas: org, then project, then agent; the first exceeded scope
         // is reported (Q4). Count-and-insert is serialized per org, so
@@ -864,6 +851,32 @@ pub(crate) async fn caller_context(conn: &mut PgConnection, principal: &Principa
         }
     }
     context
+}
+
+/// Locks the authenticated parent through insertion, serializing limits with
+/// other admissions and parent termination. Existing session turns take their
+/// target session lock first, matching interrupt/close; take org locks afterward.
+pub(crate) async fn admit_workload_call(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    cfg: &crate::EngineConfig,
+    agent_call: bool,
+) -> Result<Option<TaskId>, Problem> {
+    let parent = workload_parent(conn, principal).await?;
+    if let Some(parent) = &parent
+        && agent_call
+    {
+        check_parent_chain(conn, parent).await?;
+        let (total, concurrent) = tasks::call_counts(conn, parent)
+            .await
+            .map_err(unavailable)?;
+        let limits = cfg.agent_call_limits;
+        if total >= i64::from(limits.total) || concurrent >= i64::from(limits.concurrent) {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("Too many agent calls in this turn"));
+        }
+    }
+    Ok(parent)
 }
 
 /// Resolves only authenticated identity, never a task id supplied in input.

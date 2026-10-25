@@ -738,6 +738,434 @@ async fn session_grant_deadlines_do_not_wait_for_a_sixty_second_backstop() {
     shutdown.cancel();
     engine.await.expect("stops");
 }
+// Permit workload access explicitly; call allowlists remain non-overridable.
+async fn delegation_fixture() -> (Harness, Arc<EngineDeps>, daimyo_engine::session::TurnView) {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 10).await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE revisions SET compiled = jsonb_set(compiled, '{calls}', '[\"marrow.say\"]'::jsonb)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let mut deps = with_cfg(&harness.deps, |_| {});
+    Arc::get_mut(&mut deps).unwrap().authz = Arc::new(Permitting(Arc::new(
+        Authorizer::new(&[("delegation-sessions".to_owned(),
+            "permit(principal, action in [Action::\"session::create\", Action::\"session::use\"], resource);".to_owned())]).unwrap(),
+    )));
+    let root = Sessions::new(deps.clone())
+        .bind(
+            &harness.principal(),
+            &SessionId::generate(),
+            &harness.create(Some(json!({}))),
+        )
+        .await
+        .unwrap();
+    (harness, deps, root)
+}
+
+fn turn_sender(turn: &daimyo_engine::session::TurnView) -> Principal {
+    Principal::Workload {
+        trust: Default::default(),
+        org: turn.session.org.clone(),
+        project: turn.session.project.clone(),
+        agent: turn.session.agent.clone(),
+        workload: Workload::Task(turn.task.id.clone()),
+        revision: turn.session.revision.clone(),
+        act: None,
+    }
+}
+
+fn delegation_message() -> SendMessage {
+    SendMessage {
+        input: json!({}),
+        interrupt: false,
+        idempotency_key: ulid::Ulid::generate().to_string(),
+        trigger: daimyo_types::task::TriggerKind::Api,
+        files: Vec::new(),
+        outcome: None,
+    }
+}
+
+#[tokio::test]
+async fn workload_session_create_and_send_link_actual_sender_and_cancel_with_parent() {
+    let (harness, deps, root) = delegation_fixture().await;
+    let sessions = Sessions::new(deps.clone());
+    let sender = turn_sender(&root);
+    let created = sessions
+        .bind(
+            &sender,
+            &SessionId::generate(),
+            &harness.create(Some(json!({}))),
+        )
+        .await
+        .unwrap();
+    // Send to a human-owned session: ownership must not determine the parent.
+    let message = delegation_message();
+    let sent = sessions
+        .send(&sender, &root.session.id, &message)
+        .await
+        .unwrap();
+    let repeat = sessions
+        .send(&sender, &root.session.id, &message)
+        .await
+        .unwrap();
+    assert_eq!(repeat.task.id, sent.task.id);
+    let human = sessions
+        .send(
+            &harness.principal(),
+            &root.session.id,
+            &delegation_message(),
+        )
+        .await
+        .unwrap();
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    for child in [&created.task.id, &sent.task.id] {
+        assert_eq!(
+            daimyo_store::tasks::parent_link(&mut tx, child)
+                .await
+                .unwrap(),
+            Some((root.task.id.clone(), true))
+        );
+    }
+    assert_eq!(
+        daimyo_store::tasks::parent_link(&mut tx, &human.task.id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        daimyo_store::tasks::call_counts(&mut tx, &root.task.id)
+            .await
+            .unwrap(),
+        (2, 2)
+    );
+    tx.commit().await.unwrap();
+    daimyo_engine::Admission::new(deps.clone())
+        .cancel(&harness.principal(), &root.task.id, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions
+            .send(&sender, &root.session.id, &message)
+            .await
+            .unwrap()
+            .task
+            .id,
+        sent.task.id,
+        "a replay returns its original turn even after the parent ends"
+    );
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    for child in [&created.task.id, &sent.task.id] {
+        assert!(
+            daimyo_store::tasks::cancel_message(&mut tx, child)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let row = daimyo_store::tasks::get(&mut tx, child)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.state,
+            TaskState::Canceled,
+            "queued child must end before delivery"
+        );
+    }
+    assert!(
+        daimyo_store::tasks::cancel_message(&mut tx, &human.task.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn fresh_session_turn_with_a_cascade_flag_is_never_delivered() {
+    let (harness, mut deps, root) = delegation_fixture().await;
+    let backend = RecordingBackend::new();
+    Arc::get_mut(&mut deps).unwrap().backend = backend.clone();
+    let sessions = Sessions::new(deps.clone());
+    let child = sessions
+        .bind(
+            &turn_sender(&root),
+            &SessionId::generate(),
+            &harness.create(Some(json!({"neverDeliver": true}))),
+        )
+        .await
+        .unwrap();
+    // Simulate a crash after the cascade flag commits but before settlement.
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    daimyo_store::tasks::request_cancel(&mut tx, &child.task.id)
+        .await
+        .unwrap();
+    let parent = daimyo_store::tasks::get(&mut tx, &root.task.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        daimyo_store::tasks::flagged_admitted_calls(&mut tx, &parent)
+            .await
+            .unwrap(),
+        vec![child.task.id.clone()],
+        "crash recovery must include pending session turns"
+    );
+    tx.commit().await.unwrap();
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &child.session.id, |turn| turn.state.is_terminal()).await;
+    shutdown.cancel();
+    engine.await.unwrap();
+    assert_eq!(turns[0].state, TaskState::Canceled);
+    assert!(
+        backend
+            .messages()
+            .iter()
+            .all(|message| message.input.get("neverDeliver").is_none()),
+        "a flagged fresh turn must not reach the agent"
+    );
+}
+
+#[tokio::test]
+async fn self_session_send_waits_for_session_without_locking_its_parent_turn() {
+    let (harness, deps, root) = delegation_fixture().await;
+    let mut held = deps.store.engine_tx().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    daimyo_store::sessions::lock_state(&mut held, &root.session.id)
+        .await
+        .unwrap();
+    let sender = turn_sender(&root);
+    let session = root.session.id.clone();
+    let send_deps = deps.clone();
+    let send = tokio::spawn(async move {
+        Sessions::new(send_deps)
+            .send(&sender, &session, &delegation_message())
+            .await
+    });
+    let mut observer = PgConnection::connect(&harness.owner_url).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))")
+                .bind(pid).fetch_one(&mut observer).await.unwrap();
+            if waiting { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("send blocks on the held session row");
+    // Interrupt and close take S then T. NOWAIT deterministically detects the
+    // inverse ordering, without waiting for Postgres's deadlock detector.
+    sqlx::query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(root.task.id.as_str())
+        .execute(&mut *held)
+        .await
+        .expect("self-send must not hold T while waiting for S");
+    daimyo_store::tasks::request_cancel(&mut held, &root.task.id)
+        .await
+        .unwrap();
+    held.commit().await.unwrap();
+    send.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn supervisor_terminal_edge_waits_for_session_before_locking_its_turn() {
+    let (harness, mut deps, root) = delegation_fixture().await;
+    let (agent, release) = agent::ScriptedAgent::spawn_gated().await;
+    Arc::get_mut(&mut deps).unwrap().backend = Arc::new(BlockingBackend {
+        url: agent.url().clone(),
+    });
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &root.session.id, |turn| {
+        turn.state == TaskState::Running
+    })
+    .await;
+    // Model a self-send holding S: release the agent's real final event while
+    // S is locked, then observe the supervisor blocked on its activity stamp.
+    let mut held = deps.store.engine_tx().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    daimyo_store::sessions::lock_state(&mut held, &root.session.id)
+        .await
+        .unwrap();
+    release.notify_one();
+    let mut observer = PgConnection::connect(&harness.owner_url).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                 AND query LIKE '%UPDATE sessions SET last_activity_at%')",
+            )
+            .bind(pid)
+            .fetch_one(&mut observer)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("actual terminal supervisor blocks on the session activity stamp");
+    sqlx::query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(root.task.id.as_str())
+        .execute(&mut *held)
+        .await
+        .expect("terminal supervisor must not hold T while waiting for S");
+    held.commit().await.unwrap();
+    let turns = until_turn(&harness, &root.session.id, |turn| turn.state.is_terminal()).await;
+    shutdown.cancel();
+    engine.await.unwrap();
+    assert_eq!(turns[0].state, TaskState::Succeeded);
+}
+
+#[tokio::test]
+async fn session_turns_enforce_depth_cycles_and_configured_call_limits() {
+    let (harness, deps, root) = delegation_fixture().await;
+    let sessions = Sessions::new(deps.clone());
+    let child = sessions
+        .bind(
+            &turn_sender(&root),
+            &SessionId::generate(),
+            &harness.create(Some(json!({}))),
+        )
+        .await
+        .unwrap();
+    let grandchild = sessions
+        .bind(
+            &turn_sender(&child),
+            &SessionId::generate(),
+            &harness.create(Some(json!({}))),
+        )
+        .await
+        .unwrap();
+    let denied = sessions
+        .send(
+            &turn_sender(&grandchild),
+            &root.session.id,
+            &delegation_message(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.kind, ProblemKind::PolicyDenied);
+    assert!(denied.detail.unwrap().contains("depth limit"));
+    assert_eq!(
+        sessions
+            .bind(
+                &turn_sender(&grandchild),
+                &SessionId::generate(),
+                &harness.create(Some(json!({})))
+            )
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::PolicyDenied
+    );
+    for concurrent in [false, true] {
+        let limited = with_cfg(&deps, |cfg| {
+            if concurrent {
+                cfg.agent_call_limits.concurrent = 1;
+            } else {
+                cfg.agent_call_limits.total = 1;
+            }
+        });
+        let limited_sessions = Sessions::new(limited);
+        let denied = limited_sessions
+            .send(&turn_sender(&root), &root.session.id, &delegation_message())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.kind, ProblemKind::PolicyDenied);
+        assert_eq!(
+            denied.detail.as_deref(),
+            Some("Too many agent calls in this turn")
+        );
+        assert_eq!(
+            limited_sessions
+                .bind(
+                    &turn_sender(&root),
+                    &SessionId::generate(),
+                    &harness.create(Some(json!({})))
+                )
+                .await
+                .unwrap_err()
+                .kind,
+            ProblemKind::PolicyDenied
+        );
+    }
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    assert_eq!(
+        daimyo_store::tasks::call_counts(&mut tx, &root.task.id)
+            .await
+            .unwrap(),
+        (1, 1)
+    );
+    assert_eq!(
+        daimyo_store::tasks::call_counts(&mut tx, &grandchild.task.id)
+            .await
+            .unwrap(),
+        (0, 0)
+    );
+    daimyo_store::tasks::set_parent(&mut tx, &root.task.id, &child.task.id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        sessions
+            .send(&turn_sender(&root), &root.session.id, &delegation_message())
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::PolicyDenied
+    );
+}
+
+#[tokio::test]
+async fn session_workload_uses_authenticated_running_turn_as_parent() {
+    let (_harness, deps, root) = delegation_fixture().await;
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE tasks SET state = 'running' WHERE id = $1")
+        .bind(root.task.id.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut sender = turn_sender(&root);
+    if let Principal::Workload { workload, .. } = &mut sender {
+        *workload = Workload::Session(root.session.id.clone());
+    }
+    let sessions = Sessions::new(deps.clone());
+    let sent = sessions
+        .send(&sender, &root.session.id, &delegation_message())
+        .await
+        .unwrap();
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    assert_eq!(
+        daimyo_store::tasks::parent_link(&mut tx, &sent.task.id)
+            .await
+            .unwrap(),
+        Some((root.task.id.clone(), true))
+    );
+    sqlx::query("UPDATE tasks SET state = 'succeeded' WHERE id = $1")
+        .bind(root.task.id.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        sessions
+            .send(&sender, &root.session.id, &delegation_message())
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::PolicyDenied
+    );
+}
 
 #[tokio::test]
 async fn create_makes_a_hot_session_and_three_turns_share_its_context() {

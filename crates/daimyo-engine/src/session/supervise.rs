@@ -1791,6 +1791,11 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
+        if ends {
+            sessions::touch(&mut tx, &self.session()?)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         let transitioned = tasks::transition(
             &mut tx,
             task,
@@ -1803,11 +1808,6 @@ impl Guard {
         )
         .await
         .map_err(|e| e.to_string())?;
-        if ends {
-            sessions::touch(&mut tx, &self.session()?)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
         tx.commit().await.map_err(|e| e.to_string())?;
         crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls).await;
         turn.state = to;
@@ -2691,6 +2691,10 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
+        // Existing-session writes take S before T, as queue/interrupt/close do.
+        sessions::lock_state(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
         let mut lost = Vec::new();
         let mut calls = Vec::new();
         for turn in turns {
@@ -3158,7 +3162,7 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|error| error.to_string())?;
-        let Some(current) = tasks::get(&mut tx, &task)
+        let Some(current) = tasks::get_for_update(&mut tx, &task)
             .await
             .map_err(|error| error.to_string())?
         else {
@@ -3168,16 +3172,42 @@ impl Guard {
             return Ok(false);
         }
         self.check_lease()?;
+        // A parent's cascade can commit before its post-commit settlement.
+        // Decide cancellation under the turn lock before admitting/delivering it.
+        let canceled = tasks::cancel_requested(&mut tx, &task)
+            .await
+            .map_err(|error| error.to_string())?;
+        let input = if canceled {
+            TaskInput::Cancel { deadline: false }
+        } else {
+            TaskInput::Admit
+        };
+        let message = if canceled {
+            tasks::cancel_message(&mut tx, &task)
+                .await
+                .map_err(|error| error.to_string())?
+        } else {
+            None
+        };
         let (to, reason) =
-            next_state(TaskState::Pending, TaskInput::Admit).map_err(|error| error.to_string())?;
+            next_state(TaskState::Pending, input).map_err(|error| error.to_string())?;
+        let mut event = events.state(to, reason);
+        if let Some(message) = &message {
+            event.data["message"] = json!(message);
+        }
         let transitioned = match tasks::transition(
             &mut tx,
             &task,
             TaskState::Pending,
             to,
             reason,
-            TaskPatch::default(),
-            events.state(to, reason),
+            TaskPatch {
+                ended: canceled,
+                failure_reason: reason,
+                failure_message: message,
+                ..TaskPatch::default()
+            },
+            event,
             &events.state_subject(),
         )
         .await
@@ -3190,7 +3220,10 @@ impl Guard {
         tx.commit().await.map_err(|error| error.to_string())?;
         crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls).await;
         turn.state = to;
-        Ok(true)
+        if canceled {
+            self.settle_terminal(&task).await;
+        }
+        Ok(!canceled)
     }
 
     /// All failure edges commit together: adoption must never see a half-failed turn.
@@ -3205,6 +3238,9 @@ impl Guard {
             .deps
             .store
             .engine_tx()
+            .await
+            .map_err(|error| error.to_string())?;
+        sessions::lock_state(&mut tx, &self.session()?)
             .await
             .map_err(|error| error.to_string())?;
         let current = tasks::get(&mut tx, &task)

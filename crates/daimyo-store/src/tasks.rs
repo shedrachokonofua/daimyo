@@ -636,9 +636,9 @@ fn terminal_message(
 /// Only direct calls are flagged: each cancels its own calls when its cancel
 /// lands. A task already asked to cancel keeps its original message.
 ///
-/// Returns the flagged calls that are still `admitted`. They have no instance,
-/// so the caller settles each to `canceled` at once instead of letting it
-/// launch (§8.5).
+/// Returns flagged calls that are still `pending` or `admitted`. They have no
+/// instance, so the caller settles each to `canceled` at once instead of letting
+/// it launch (§8.5).
 pub async fn cancel_calls(
     conn: &mut PgConnection,
     parent: &TaskRow,
@@ -650,22 +650,23 @@ pub async fn cancel_calls(
     let flagged: Vec<(String, String)> = sqlx::query_as(
         "UPDATE tasks SET cancel_requested = true, \
          cancel_message = CASE WHEN cancel_requested THEN cancel_message ELSE $2 END, updated_at = now() \
-         WHERE (parent_task_id = $4 OR (parent_task_id IS NULL AND principal = $1)) \
-         AND ended_at IS NULL AND state = ANY($3::text[]) AND session_id IS NULL \
+         WHERE (parent_task_id = $4 OR (parent_task_id IS NULL AND principal = $1 AND session_id IS NULL)) \
+         AND ended_at IS NULL AND state = ANY($3::text[]) \
          AND trigger->>'kind' IN ('api', 'a2a', 'mcp') RETURNING id, state")
         .bind(principal).bind(message).bind(&active).bind(&parent.id)
         .fetch_all(conn).await?;
     let admitted = TaskState::Admitted.to_string();
+    let pending = TaskState::Pending.to_string();
     flagged
         .into_iter()
-        .filter(|(_, state)| *state == admitted)
+        .filter(|(_, state)| *state == admitted || *state == pending)
         .map(|(id, _)| parse_id::<TaskId>("task", id))
         .collect()
 }
 
-/// The calls of `parent` the cascade flagged that are still `admitted` (§8.5).
-/// A supervisor settles them when the parent ends; this finds the ones no
-/// supervisor reached.
+/// The unlaunched calls of `parent` the cascade flagged (§8.5).
+/// Includes pending session turns as well as admitted tasks; this finds calls
+/// whose parent committed its end but crashed before settling its children.
 pub async fn flagged_admitted_calls(
     conn: &mut PgConnection,
     parent: &TaskRow,
@@ -673,9 +674,9 @@ pub async fn flagged_admitted_calls(
     let principal = task_sub(&parent.org_id, &parent.project, &parent.agent, &parent.id);
     let calls: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM tasks \
-         WHERE (parent_task_id = $2 OR (parent_task_id IS NULL AND principal = $1)) \
-         AND state = 'admitted' AND cancel_requested AND ended_at IS NULL \
-         AND session_id IS NULL AND trigger->>'kind' IN ('api', 'a2a', 'mcp')",
+         WHERE (parent_task_id = $2 OR (parent_task_id IS NULL AND principal = $1 AND session_id IS NULL)) \
+         AND state IN ('pending', 'admitted') AND cancel_requested AND ended_at IS NULL \
+         AND trigger->>'kind' IN ('api', 'a2a', 'mcp')",
     )
     .bind(principal)
     .bind(&parent.id)

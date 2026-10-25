@@ -392,6 +392,11 @@ impl Sessions {
             Duration::from_secs(30 * 24 * 60 * 60),
         );
         let id = id.clone();
+        // Parent-before-org lock order matches task admission. queue_turn
+        // validates/counts under this same lock before inserting the turn.
+        if first.is_some() {
+            admission::workload_parent(&mut tx, principal).await?;
+        }
         admit_hot(&mut tx, &self.deps, &req.org, None).await?;
         let expires_at = Utc::now() + chrono_duration(lifetime);
         sessions::insert(
@@ -942,6 +947,9 @@ async fn queue_turn(
     if row.state.is_terminal() {
         return Err(closed(&session));
     }
+    // Interrupt/close lock the session before its turn. Match that order even
+    // when the sender is this session's running turn; retain both through commit.
+    let workload_parent = admission::admit_workload_call(conn, principal, &deps.cfg, true).await?;
     if row.state == SessionState::Cold {
         warm(deps, conn, &mut row, WARMED_BY_MESSAGE).await?;
     } else if stamped {
@@ -1013,6 +1021,11 @@ async fn queue_turn(
     )
     .await
     .map_err(unavailable)?;
+    if let Some(parent) = workload_parent {
+        tasks::set_parent(conn, &task, &parent)
+            .await
+            .map_err(unavailable)?;
+    }
     idempotency::insert(conn, org.as_str(), TASK_SCOPE, key, task.as_str())
         .await
         .map_err(unavailable)?;

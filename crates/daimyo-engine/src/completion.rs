@@ -135,24 +135,24 @@ pub(crate) async fn finish_task(deps: &Arc<EngineDeps>, row: &TaskRow) {
     }
 }
 
-/// Settles the admitted calls a transition's cascade flagged (§8.5).
+/// Settles the unlaunched calls a transition's cascade flagged (§8.5).
 ///
-/// A call still `admitted` has no instance: it ends `canceled` at once with the
-/// cascade's message, and nothing launches for it. A call that moved on is left
-/// to its supervisor, which reads the flag.
+/// Pending session turns and admitted tasks have no instance: they end `canceled`
+/// at once with the cascade's message. A call that moved on is left to its
+/// supervisor, which reads the flag before delivery.
 pub(crate) async fn settle_admitted_calls(deps: &Arc<EngineDeps>, calls: &[TaskId]) {
     for call in calls {
         match settle_admitted_call(deps, call).await {
             Ok(Some(row)) => finish_task(deps, &row).await,
             Ok(None) => {}
             Err(err) => {
-                warn!(%call, error = %err, "settling an admitted call failed; its supervisor will cancel it");
+                warn!(%call, error = %err, "settling an unlaunched call failed; its supervisor will cancel it");
             }
         }
     }
 }
 
-/// Moves one admitted call to `canceled`; `None` when it is no longer admitted.
+/// Cancels one pending/admitted call; `None` when it has moved on.
 async fn settle_admitted_call(
     deps: &Arc<EngineDeps>,
     call: &TaskId,
@@ -168,7 +168,7 @@ async fn settle_admitted_call(
     else {
         return Ok(None);
     };
-    if row.state != TaskState::Admitted {
+    if !matches!(row.state, TaskState::Pending | TaskState::Admitted) {
         return Ok(None);
     }
     let message = tasks::cancel_message(&mut tx, call)
@@ -193,7 +193,7 @@ async fn settle_admitted_call(
     let transitioned = match tasks::transition(
         &mut tx,
         call,
-        TaskState::Admitted,
+        row.state,
         TaskState::Canceled,
         Some(FailureReason::Canceled),
         patch,
@@ -216,7 +216,7 @@ async fn settle_admitted_call(
     Ok(Some(transitioned.task))
 }
 
-/// Settles the admitted calls a parent left flagged, once its own transition
+/// Settles the unlaunched calls a parent left flagged, once its own transition
 /// has committed (§8.5). Used where the parent's end is written without a
 /// settle of its calls.
 pub(crate) async fn settle_flagged_calls(deps: &Arc<EngineDeps>, parent: &TaskId) {
