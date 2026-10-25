@@ -105,6 +105,9 @@ pub mod reason {
     pub const KUBERNETES_GRANT_INVALID: &str = "KubernetesGrantInvalid";
     /// An `mcp` grant takes a name the sidecar reserves for a built-in MCP server.
     pub const GRANT_NAME_RESERVED: &str = "GrantNameReserved";
+    /// A harness agent declares something its kind cannot run, e.g. a
+    /// `kubernetes` grant on a molecule agent (SPEC-0003 §10).
+    pub const HARNESS_UNSUPPORTED: &str = "HarnessUnsupported";
     /// Validation passed.
     pub const VALID: &str = "Valid";
 }
@@ -172,6 +175,8 @@ pub enum ConditionReason {
     KubernetesGrantInvalid,
     /// An `mcp` grant takes the name of a built-in sidecar MCP server.
     GrantNameReserved,
+    /// A harness agent declares something its kind cannot run (SPEC-0003 §10).
+    HarnessUnsupported,
 }
 
 impl ConditionReason {
@@ -207,6 +212,7 @@ impl ConditionReason {
             Self::GitGrantInvalid => reason::GIT_GRANT_INVALID,
             Self::KubernetesGrantInvalid => reason::KUBERNETES_GRANT_INVALID,
             Self::GrantNameReserved => reason::GRANT_NAME_RESERVED,
+            Self::HarnessUnsupported => reason::HARNESS_UNSUPPORTED,
         }
     }
 }
@@ -1973,5 +1979,92 @@ mod tests {
         spec.grants[0].tunnel.as_mut().unwrap().ports = Some(vec![8080]);
         let failure = compile(&spec).await.expect_err("reserved 8080 refused");
         assert!(has_reason(&failure, reason::TUNNEL_INVALID));
+    }
+
+    /// The researcher on the molecule harness, with only grants a wasm run serves.
+    fn molecule_agent() -> AgentSpec {
+        let mut spec = harness_agent();
+        let harness = spec.harness.as_mut().unwrap();
+        harness.kind = HarnessKind::Molecule;
+        harness.tools.web = daimyo_types::tool_policy::HarnessTool::Toggle(false);
+        spec
+    }
+
+    async fn compile_molecule(agent: &AgentSpec) -> Result<CompiledRevision, Vec<Condition>> {
+        let images =
+            HarnessImages::from([(HarnessKind::Molecule, format!("molecule-agent@{DIGEST}"))]);
+        compile_revision(agent, Some(&json!({})), &InMemorySchemas::new(), &images).await
+    }
+
+    #[tokio::test]
+    async fn molecule_agent_compiles_onto_the_pinned_component() {
+        let compiled = compile_molecule(&molecule_agent())
+            .await
+            .expect("a molecule agent with model grants compiles");
+        assert_eq!(compiled.harness, Some(HarnessKind::Molecule));
+        assert_eq!(compiled.image, format!("molecule-agent@{DIGEST}"));
+        assert_eq!(compiled.config_contents["harness"]["kind"], "molecule");
+    }
+
+    #[tokio::test]
+    async fn molecule_agent_refuses_what_a_wasm_run_cannot_serve() {
+        let refused = |mutate: fn(&mut AgentSpec)| async move {
+            let mut spec = molecule_agent();
+            mutate(&mut spec);
+            let failure = compile_molecule(&spec).await.expect_err("refused");
+            assert!(
+                has_reason(&failure, reason::HARNESS_UNSUPPORTED),
+                "{failure:?}"
+            );
+        };
+        refused(|spec| {
+            spec.harness.as_mut().unwrap().tools.web =
+                daimyo_types::tool_policy::HarnessTool::Toggle(true);
+        })
+        .await;
+        refused(|spec| {
+            spec.harness.as_mut().unwrap().tools.bash =
+                daimyo_types::tool_policy::HarnessTool::Toggle(false);
+        })
+        .await;
+        refused(|spec| {
+            spec.harness.as_mut().unwrap().image = Some(format!("custom@{DIGEST}"));
+        })
+        .await;
+        refused(|spec| {
+            spec.grants.push(
+                serde_json::from_value(json!({
+                    "name": "api",
+                    "http": {"baseUrl": "https://api.example", "pathPrefixes": ["/"]}
+                }))
+                .unwrap(),
+            );
+        })
+        .await;
+        refused(|spec| {
+            spec.durability = Some(DurabilitySpec {
+                on_lost: daimyo_types::crd::OnLost::Resume,
+                max_resumes: None,
+            });
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn molecule_agent_keeps_git_and_mcp_grants() {
+        let mut spec = molecule_agent();
+        spec.grants.push(
+            serde_json::from_value(
+                json!({"name": "repo", "git": {"repo": "so/*", "access": "write"}}),
+            )
+            .unwrap(),
+        );
+        spec.grants.push(
+            serde_json::from_value(json!({"name": "web", "mcp": {"url": "http://mcp.example/mcp", "tools": ["search"]}}))
+                .unwrap(),
+        );
+        compile_molecule(&spec)
+            .await
+            .expect("git and mcp grants reach a molecule run");
     }
 }
