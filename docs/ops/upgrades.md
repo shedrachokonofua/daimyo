@@ -22,6 +22,17 @@ also require `agent::invoke` on the target Operation with caller context, not
 a guessed `task::create` permission. GitOps definition authors need Kubernetes
 RBAC; scheduled execution still uses ordinary task admission.
 
+All seven are admin-only in the baseline. Non-admin users and services must
+receive explicit Schedule policies; old broad Agent/Workflow-parent grants
+do not carry forward as implicit schedule grants. Project-group policies can
+still use Project ancestry to scope their explicit Schedule permissions.
+
+Review Schedule RBAC with least privilege: cluster-wide CR access remains
+read/watch, with Schedule definition/status writes only in the existing
+per-org config Role. An earlier Task 3 implementation accidentally widened
+write verbs for all CR kinds globally; the integrated release restores that
+boundary rather than carrying the broad grant into deployment.
+
 Release order:
 
 1. Land the reviewed Daimyo release and pass the required CI image pipeline;
