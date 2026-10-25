@@ -1041,6 +1041,7 @@ async fn schedules_reject_invalid_files_before_request() {
     let client = Client::new(ClientConfig {
         server: "http://127.0.0.1:1".into(),
         token: None,
+        config_dir: None,
     })
     .unwrap();
     let dir = std::env::temp_dir().join(format!("daimyoctl-schedules-{}", ulid::Ulid::generate()));
