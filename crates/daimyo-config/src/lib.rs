@@ -19,6 +19,7 @@ mod harness;
 mod platform;
 mod resolve;
 mod schedules;
+mod schedule_resource;
 mod watched;
 pub use cel::{CEL_INVALID, cel_invalid, validate_agent_cel, validate_policy, validate_workflow};
 pub use compile::{
@@ -37,7 +38,10 @@ pub use forms::resolve_workflow_forms;
 pub use harness::{BUNDLE_FILES_KEY, HarnessImages, render_harness_offline};
 pub use platform::{DREAMER_AGENT, DREAMER_OPERATION, RUNNER_AGENT, is_platform_agent};
 pub use resolve::{NotReadyReason, ResolveError, resolve_endpoint};
-pub use schedules::conditions as validate_agent_schedules;
+pub use schedules::{SCHEDULE_INVALID, conditions as validate_agent_schedules};
 pub use schedules::validate_schedule_resource;
+pub use schedule_resource::{
+    SCHEDULE_CONFLICT, SCHEDULE_READY, TARGET_NOT_FOUND, TARGET_NOT_READY, reconcile_schedule,
+};
 
 pub use daimyo_types::crd::{ConfigRef, GrantSpec, Resources};

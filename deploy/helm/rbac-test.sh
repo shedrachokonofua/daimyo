@@ -83,6 +83,18 @@ if printf '%s\n' "$rendered" | grep -q '^Role|org-qa|'; then
   failures=$((failures + 1))
 fi
 
+# The server ClusterRole watches and writes Schedule CRs and their status.
+rendered="$(render)"
+server="$(printf '%s\n' "$rendered" | grep -F -- 'ClusterRole||rel-daimyo-server|' || true)"
+case "$server" in
+  *'resources: ["orgs", "projects", "agents", "configbundles", "sandboxclasses", "workflows", "policies", "schedules"] verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]'*) ;;
+  *) printf 'server ClusterRole lacks schedule verbs: %s\n' "$server" >&2; failures=$((failures + 1)) ;;
+esac
+case "$server" in
+  *'resources: ["orgs/status", "projects/status", "agents/status", "configbundles/status", "sandboxclasses/status", "workflows/status", "policies/status", "schedules/status"] verbs: ["get", "patch", "update"]'*) ;;
+  *) printf 'server ClusterRole lacks schedule status: %s\n' "$server" >&2; failures=$((failures + 1)) ;;
+esac
+
 if [ "$failures" -ne 0 ]; then
   printf '%s assertion(s) failed; rendered:\n%s\n' "$failures" "$rendered" >&2
   exit 1

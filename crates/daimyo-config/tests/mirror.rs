@@ -425,3 +425,208 @@ async fn resync_keeps_the_rows_no_cr_owns() {
     );
     tx.commit().await.unwrap();
 }
+
+fn schedule(name: &str, uid: &str, operation: &str) -> daimyo_types::crd::Schedule {
+    let spec: daimyo_types::crd::ScheduleResourceSpec = serde_json::from_value(json!({
+        "project": "marrow",
+        "target": {"agent": "echo", "operation": operation},
+        "cron": "0 * * * *",
+        "input": {"topic": "notes"}
+    }))
+    .unwrap();
+    let mut schedule = daimyo_types::crd::Schedule::new(name, spec);
+    schedule.metadata.namespace = Some(NAMESPACE.into());
+    schedule.metadata.uid = Some(uid.into());
+    schedule
+}
+
+async fn seed_operation(store: &Store, agent: &str, operations: serde_json::Value) {
+    put_agent(store, agent, 1).await;
+    let mut tx = store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE revisions SET compiled = $1 WHERE org_id = $2 AND agent = $3 AND id = 'r-1'")
+        .bind(json!({"operations": operations}))
+        .bind(ORG)
+        .bind(agent)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn schedule_resource_mirrors_the_resolved_operation() {
+    let store = fresh_store().await;
+    seed_operation(&store, "echo", json!([{"name": "ask"}])).await;
+    let conditions = daimyo_config::reconcile_schedule(
+        &store,
+        &OrgName::new(ORG).unwrap(),
+        &schedule("hourly", "uid-1", "ask"),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(conditions[0].status, "True", "{conditions:?}");
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::schedules::get(
+        &mut tx,
+        ORG,
+        daimyo_store::schedules::KIND_AGENT,
+        "echo",
+        "hourly",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(row.source, "resource");
+    assert_eq!(row.operation.as_deref(), Some("ask"));
+    assert_eq!(row.input_json.unwrap()["topic"], "notes");
+    assert!(row.target_ready);
+}
+
+#[tokio::test]
+async fn schedule_resource_keeps_a_missing_target_unready() {
+    let store = fresh_store().await;
+    let conditions = daimyo_config::reconcile_schedule(
+        &store,
+        &OrgName::new(ORG).unwrap(),
+        &schedule("hourly", "uid-1", "ask"),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(conditions[0].reason, daimyo_config::TARGET_NOT_FOUND);
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::schedules::get(
+        &mut tx,
+        ORG,
+        daimyo_store::schedules::KIND_AGENT,
+        "echo",
+        "hourly",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!row.target_ready);
+}
+
+#[tokio::test]
+async fn schedule_resource_disables_an_invalid_update() {
+    let store = fresh_store().await;
+    seed_operation(&store, "echo", json!([{"name": "ask"}])).await;
+    let org = OrgName::new(ORG).unwrap();
+    daimyo_config::reconcile_schedule(&store, &org, &schedule("hourly", "uid-1", "ask"), Utc::now())
+        .await
+        .unwrap();
+    let mut invalid = schedule("hourly", "uid-1", "ask");
+    invalid.spec.cron = "not a cron".into();
+    let conditions = daimyo_config::reconcile_schedule(&store, &org, &invalid, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(conditions[0].reason, daimyo_config::SCHEDULE_INVALID);
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::schedules::get(
+        &mut tx,
+        ORG,
+        daimyo_store::schedules::KIND_AGENT,
+        "echo",
+        "hourly",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!row.target_ready, "an invalid update stops the previous fire");
+}
+
+#[tokio::test]
+async fn schedule_resource_refuses_a_nested_name_collision() {
+    let store = fresh_store().await;
+    seed_operation(&store, "echo", json!([{"name": "ask"}])).await;
+    let mut tx = store.engine_tx().await.unwrap();
+    daimyo_store::schedules::replace_owner(
+        &mut tx,
+        ORG,
+        daimyo_store::schedules::KIND_AGENT,
+        "echo",
+        "marrow",
+        &[daimyo_store::schedules::NewSchedule {
+            name: "hourly".into(),
+            cron: "0 * * * *".into(),
+            timezone: "UTC".into(),
+            input: None,
+            operation: Some("ask".into()),
+            endpoint: None,
+            overlap: "skip".into(),
+            jitter_secs: 0,
+            next_fire_at: Utc::now(),
+        }],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let conditions = daimyo_config::reconcile_schedule(
+        &store,
+        &OrgName::new(ORG).unwrap(),
+        &schedule("hourly", "uid-1", "ask"),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(conditions[0].reason, daimyo_config::SCHEDULE_CONFLICT);
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::schedules::get(
+        &mut tx,
+        ORG,
+        daimyo_store::schedules::KIND_AGENT,
+        "echo",
+        "hourly",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(row.source, "spec", "the nested definition is left in place");
+}
+
+#[tokio::test]
+async fn schedule_resource_marks_a_removed_operation_not_ready() {
+    let store = fresh_store().await;
+    seed_operation(&store, "echo", json!([{"name": "ask"}])).await;
+    let org = OrgName::new(ORG).unwrap();
+    daimyo_config::reconcile_schedule(&store, &org, &schedule("hourly", "uid-1", "ask"), Utc::now())
+        .await
+        .unwrap();
+    seed_operation(&store, "echo", json!([{"name": "other"}])).await;
+    let conditions =
+        daimyo_config::reconcile_schedule(&store, &org, &schedule("hourly", "uid-1", "ask"), Utc::now())
+            .await
+            .unwrap();
+    assert_eq!(conditions[0].reason, daimyo_config::TARGET_NOT_FOUND);
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::schedules::get(
+        &mut tx,
+        ORG,
+        daimyo_store::schedules::KIND_AGENT,
+        "echo",
+        "hourly",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!row.target_ready);
+}
+
+#[tokio::test]
+async fn schedule_resource_rejects_a_target_in_another_project() {
+    let store = fresh_store().await;
+    seed_operation(&store, "echo", json!([{"name": "ask"}])).await;
+    let mut other = schedule("hourly", "uid-1", "ask");
+    other.spec.project = daimyo_types::ids::ProjectName::new("other").unwrap();
+    let conditions = daimyo_config::reconcile_schedule(
+        &store,
+        &OrgName::new(ORG).unwrap(),
+        &other,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(conditions[0].reason, daimyo_config::TARGET_NOT_FOUND);
+}

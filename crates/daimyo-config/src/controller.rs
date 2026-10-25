@@ -1025,6 +1025,7 @@ impl Controller {
         self.spawn_watch(&mut tasks, shutdown, apply_sandbox_class_owned);
         self.spawn_watch(&mut tasks, shutdown, apply_workflow_owned);
         self.spawn_watch(&mut tasks, shutdown, apply_policy_owned);
+        self.spawn_watch(&mut tasks, shutdown, apply_schedule_owned);
         // The attestation recheck (M5, F3): revisions compiled before their
         // attestation arrived become `Ready` without a spec change.
         let (client, store, config, recheck_shutdown) = (
@@ -1121,6 +1122,9 @@ async fn attestation_recheck_loop(
             && let Err(err) = refresh_unattested_agents(&store, &client, &config).await
         {
             tracing::warn!(error = %err, "attestation status refresh failed");
+        }
+        if let Err(err) = refresh_schedule_targets(&store, &client, &config).await {
+            tracing::warn!(error = %err, "schedule target refresh failed");
         }
         if let Some(gate) = &moved
             && let Err(err) = refresh_gated_agent(&store, &client, &config, gate).await
@@ -1229,6 +1233,38 @@ fn gate_moved(agent: &Agent, gate: &str) -> bool {
         .is_ok_and(|org| gate == format!("{}/{}", org.as_str(), agent.name_any()))
 }
 
+/// Re-reads this install's Schedule CRs so a target that became ready, or
+/// lost its operation, updates status without a Schedule spec change.
+///
+/// The live object is reconciled, never a cached copy: a deleted or recreated
+/// CR cannot be resurrected by an older target event.
+async fn refresh_schedule_targets(
+    store: &Store,
+    client: &kube::Client,
+    config: &ControllerConfig,
+) -> Result<(), ControllerError> {
+    let api: Api<Watched<daimyo_types::crd::Schedule>> = Api::all(client.clone());
+    let schedules = api
+        .list(&ListParams::default().labels(&instance_selector(&config.instance)?))
+        .await?;
+    for schedule in schedules {
+        let Watched::Valid(schedule) = schedule else {
+            continue;
+        };
+        if !in_org_namespace(&schedule) {
+            continue;
+        }
+        if let Err(err) = apply_schedule(store, client.clone(), &schedule).await {
+            tracing::warn!(
+                schedule = %schedule.name_any(),
+                error = %err,
+                "schedule target refresh failed"
+            );
+        }
+    }
+    Ok(())
+}
+
 type WatchFut = Pin<Box<dyn Future<Output = Result<Settled, ControllerError>> + Send>>;
 
 fn apply_org_owned(
@@ -1310,6 +1346,14 @@ fn apply_policy_owned(
         apply_policy(&store, client, &policy, &config.instance).await?;
         Ok(Settled::Done)
     })
+}
+fn apply_schedule_owned(
+    store: Store,
+    client: kube::Client,
+    schedule: daimyo_types::crd::Schedule,
+    _config: ControllerConfig,
+) -> WatchFut {
+    Box::pin(async move { apply_schedule(&store, client, &schedule).await })
 }
 
 /// The label selector scoping every watch to `instance` (§18).
@@ -1467,6 +1511,12 @@ impl Mirrored for Policy {
     const KIND: MirroredKind = MirroredKind::Policy;
     /// A policy id conflict depends on the org's other policies (§7.4).
     const SIBLINGS_DEPEND: bool = true;
+    fn current_status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
+}
+impl Mirrored for daimyo_types::crd::Schedule {
+    const KIND: MirroredKind = MirroredKind::Schedule;
     fn current_status(&self) -> Option<&Status> {
         self.status.as_ref()
     }
@@ -2530,6 +2580,44 @@ pub async fn apply_policy(
     };
     patch_status(&api, &name, policy.status.as_ref(), status).await?;
     Ok(())
+}
+/// Mirrors one standalone `Schedule` and reports target readiness on its status.
+///
+/// The CR stays the definition. A missing or not-ready target keeps the row
+/// and returns [`Settled::Waiting`] so the watch retries until the target can
+/// fire. Validation and name collisions settle: retrying the same spec cannot
+/// succeed until the CR changes.
+pub async fn apply_schedule(
+    store: &Store,
+    client: kube::Client,
+    schedule: &daimyo_types::crd::Schedule,
+) -> Result<Settled, ControllerError> {
+    let namespace = schedule.namespace().unwrap_or_default();
+    let org = org_from_namespace(&namespace)?;
+    let name = schedule.name_any();
+    let conditions = crate::schedule_resource::reconcile_schedule(
+        store,
+        &org,
+        schedule,
+        chrono::Utc::now(),
+    )
+    .await?;
+    let waiting = conditions.iter().any(|condition| {
+        condition.r#type == "Ready"
+            && condition.status != "True"
+            && matches!(
+                condition.reason.as_str(),
+                crate::schedule_resource::TARGET_NOT_FOUND
+                    | crate::schedule_resource::TARGET_NOT_READY
+            )
+    });
+    let api: Api<daimyo_types::crd::Schedule> = Api::namespaced(client, &namespace);
+    patch_status(&api, &name, schedule.status.as_ref(), status_from(&conditions)).await?;
+    Ok(if waiting {
+        Settled::Waiting
+    } else {
+        Settled::Done
+    })
 }
 
 /// When a CR was created: the order its org's policies load in.
