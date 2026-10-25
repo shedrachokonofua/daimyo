@@ -42,7 +42,6 @@ pub use schedules::{SCHEDULE_INVALID, conditions as validate_agent_schedules};
 pub use schedules::validate_schedule_resource;
 pub use schedule_resource::{
     SCHEDULE_CONFLICT, SCHEDULE_READY, TARGET_NOT_FOUND, TARGET_NOT_READY, reconcile_schedule,
-    CreateSchedule, ScheduleChange, ScheduleLifecycle, ScheduleLifecycleError, UpdateSchedule,
 };
 
 pub use daimyo_types::crd::{ConfigRef, GrantSpec, Resources};
