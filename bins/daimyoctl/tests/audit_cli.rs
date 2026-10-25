@@ -85,6 +85,7 @@ async fn audit_verify_exits_non_zero_on_a_broken_chain() {
     let client = Client::new(ClientConfig {
         server: mock_api().await,
         token: Some("token".to_owned()),
+        config_dir: None,
     })
     .expect("client builds");
 
@@ -118,6 +119,7 @@ async fn audit_verify_preserves_problem_status_title_and_detail() {
     let client = Client::new(ClientConfig {
         server: mock_api().await,
         token: Some("token".to_owned()),
+        config_dir: None,
     })
     .expect("client builds");
 

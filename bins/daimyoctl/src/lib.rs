@@ -47,7 +47,7 @@ pub struct Cli {
 /// What the CLI was asked to do.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Log in through the OIDC device flow and cache the token.
+    /// Log in through the OIDC device flow and cache access and refresh tokens.
     Login {
         /// The OIDC issuer to authenticate against.
         #[arg(long)]

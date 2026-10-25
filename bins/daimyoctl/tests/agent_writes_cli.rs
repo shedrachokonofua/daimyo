@@ -68,6 +68,7 @@ async fn mock_api(status: StatusCode) -> (Client, Arc<Mock>) {
     let client = Client::new(ClientConfig {
         server,
         token: Some("token".to_owned()),
+        config_dir: None,
     })
     .unwrap();
     (client, mock)

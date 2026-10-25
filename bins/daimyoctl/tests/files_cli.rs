@@ -100,6 +100,7 @@ async fn put_completes_the_key_without_an_empty_segment() {
     let client = Client::new(ClientConfig {
         server,
         token: Some("token".to_owned()),
+        config_dir: None,
     })
     .expect("client builds");
     files(
@@ -130,6 +131,7 @@ async fn a_failed_upload_removes_the_row_it_registered() {
     let client = Client::new(ClientConfig {
         server,
         token: Some("token".to_owned()),
+        config_dir: None,
     })
     .expect("client builds");
     let error = files(

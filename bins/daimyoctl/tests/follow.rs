@@ -57,6 +57,7 @@ fn client(server: String) -> Client {
     Client::new(ClientConfig {
         server,
         token: Some("token".to_owned()),
+        config_dir: None,
     })
     .unwrap()
 }

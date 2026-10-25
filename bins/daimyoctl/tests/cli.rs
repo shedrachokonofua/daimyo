@@ -55,6 +55,7 @@ async fn file_and_memory_lists_forward_opaque_cursors() {
     let client = Client::new(ClientConfig {
         server: format!("http://{address}"),
         token: None,
+        config_dir: None,
     })
     .unwrap();
 
@@ -615,6 +616,7 @@ async fn chat_script(
     let client = Client::new(ClientConfig {
         server,
         token: Some("token".to_owned()),
+        config_dir: None,
     })
     .expect("client builds");
     daimyoctl::commands::chat_from(
@@ -771,6 +773,7 @@ async fn compare_reports_the_runs_revisions_after_the_endpoints_moved() {
     let client = Client::new(ClientConfig {
         server,
         token: Some("token".to_owned()),
+        config_dir: None,
     })
     .expect("client builds");
     let summaries = daimyoctl::eval::compare_run(&client, "eval-run-1")
@@ -832,6 +835,7 @@ async fn workflows_start_posts_to_the_workflow_runs_route() {
     let client = Client::new(ClientConfig {
         server: format!("http://{address}"),
         token: Some("token".to_owned()),
+        config_dir: None,
     })
     .expect("client builds");
     let file = std::env::temp_dir().join(format!(
