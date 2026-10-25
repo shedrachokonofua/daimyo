@@ -925,3 +925,254 @@ async fn schedule_errors_retry_before_sixty_second_backstop() {
     shutdown.cancel();
     handle.await.unwrap();
 }
+
+fn resource(name: &str, agent: &str, uid: &str, next: DateTime<Utc>) -> schedules::ResourceSchedule {
+    schedules::ResourceSchedule {
+        uid: uid.into(),
+        project: "core".into(),
+        agent: agent.into(),
+        entry: NewSchedule {
+            name: name.into(),
+            cron: "0 * * * *".into(),
+            timezone: "UTC".into(),
+            input: None,
+            operation: Some("say".into()),
+            endpoint: None,
+            overlap: "skip".into(),
+            jitter_secs: 0,
+            next_fire_at: next,
+        },
+        input: serde_json::json!({"message": "persist"}),
+        target_ready: true,
+    }
+}
+
+#[tokio::test]
+async fn resource_rows_survive_spec_replace_and_owner_delete() {
+    let fixture = fresh_store().await;
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let next = Utc::now() + chrono::Duration::hours(1);
+    let resource = resource("external", "echo", "uid-one", next);
+    schedules::upsert_resource(&mut tx, ORG, &resource)
+        .await
+        .unwrap();
+    schedules::replace_owner(&mut tx, ORG, KIND_AGENT, "echo", "core", &[])
+        .await
+        .unwrap();
+    let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "external")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.source, "resource");
+    assert_eq!(row.input_json, Some(serde_json::json!({"message": "persist"})));
+    assert_eq!(row.input, None);
+    assert!(row.target_ready);
+    schedules::delete_owner(&mut tx, ORG, KIND_AGENT, "echo")
+        .await
+        .unwrap();
+    assert!(
+        schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "external")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn resource_rows_reject_collisions_in_both_directions() {
+    let fixture = fresh_store().await;
+    let next = Utc::now() + chrono::Duration::hours(1);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    schedules::replace_owner(
+        &mut tx,
+        ORG,
+        KIND_AGENT,
+        "echo",
+        "core",
+        &[NewSchedule {
+            name: "shared".into(),
+            cron: "0 * * * *".into(),
+            timezone: "UTC".into(),
+            input: Some("{}".into()),
+            operation: Some("say".into()),
+            endpoint: None,
+            overlap: "skip".into(),
+            jitter_secs: 0,
+            next_fire_at: next,
+        }],
+    )
+    .await
+    .unwrap();
+    let err = schedules::upsert_resource(&mut tx, ORG, &resource("shared", "echo", "uid", next))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, daimyo_store::StoreError::ScheduleConflict { .. }));
+    tx.rollback().await.unwrap();
+
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    schedules::upsert_resource(&mut tx, ORG, &resource("shared", "echo", "uid", next))
+        .await
+        .unwrap();
+    let err = schedules::replace_owner(
+        &mut tx,
+        ORG,
+        KIND_AGENT,
+        "echo",
+        "core",
+        &[NewSchedule {
+            name: "shared".into(),
+            cron: "0 * * * *".into(),
+            timezone: "UTC".into(),
+            input: None,
+            operation: Some("say".into()),
+            endpoint: None,
+            overlap: "skip".into(),
+            jitter_secs: 0,
+            next_fire_at: next,
+        }],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, daimyo_store::StoreError::ScheduleConflict { .. }));
+    let still = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "shared")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.source, "resource");
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn resource_rows_preserve_cadence_retarget_and_ignore_stale_uid() {
+    let fixture = fresh_store().await;
+    let next = Utc::now() + chrono::Duration::hours(1);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let mut written = resource("moving", "echo", "uid-one", next);
+    schedules::upsert_resource(&mut tx, ORG, &written)
+        .await
+        .unwrap();
+    schedules::set_paused(&mut tx, ORG, KIND_AGENT, "echo", "moving", true, next)
+        .await
+        .unwrap();
+    let later = next + chrono::Duration::hours(3);
+    written.entry.next_fire_at = later;
+    schedules::upsert_resource(&mut tx, ORG, &written)
+        .await
+        .unwrap();
+    let kept = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "moving")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(kept.paused);
+    assert_eq!(kept.next_fire_at.timestamp_micros(), next.timestamp_micros());
+
+    written.entry.cron = "15 * * * *".into();
+    written.entry.next_fire_at = later;
+    schedules::upsert_resource(&mut tx, ORG, &written)
+        .await
+        .unwrap();
+    let updated = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "moving")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.cron, "15 * * * *");
+    assert_eq!(updated.next_fire_at.timestamp_micros(), later.timestamp_micros());
+    assert!(updated.paused);
+
+    written.agent = "other".into();
+    written.entry.operation = Some("ask".into());
+    written.entry.endpoint = Some("canary".into());
+    schedules::upsert_resource(&mut tx, ORG, &written)
+        .await
+        .unwrap();
+    assert!(
+        schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "moving")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let moved = schedules::get(&mut tx, ORG, KIND_AGENT, "other", "moving")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.operation.as_deref(), Some("ask"));
+    assert_eq!(moved.endpoint.as_deref(), Some("canary"));
+    assert_eq!(moved.resource_uid.as_deref(), Some("uid-one"));
+    assert!(moved.paused);
+
+    schedules::delete_resource(&mut tx, ORG, "moving", Some("stale"))
+        .await
+        .unwrap();
+    assert!(
+        schedules::get(&mut tx, ORG, KIND_AGENT, "other", "moving")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    schedules::delete_resource(&mut tx, ORG, "moving", Some("uid-one"))
+        .await
+        .unwrap();
+    assert!(
+        schedules::get(&mut tx, ORG, KIND_AGENT, "other", "moving")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn resource_rows_not_ready_are_listed_but_not_due() {
+    let fixture = fresh_store().await;
+    let next = Utc::now() - chrono::Duration::minutes(1);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    let mut written = resource("waiting", "echo", "uid-one", next);
+    written.target_ready = false;
+    schedules::upsert_resource(&mut tx, ORG, &written)
+        .await
+        .unwrap();
+    let listed = schedules::list_page(&mut tx, ORG, None, 10).await.unwrap();
+    assert!(listed.iter().any(|row| row.name == "waiting"));
+    let due = schedules::claim_due(&mut tx, Utc::now(), 10).await.unwrap();
+    assert!(due.iter().all(|row| row.name != "waiting"));
+    let earliest = schedules::next_due_excluding(&mut tx, &[]).await.unwrap();
+    assert!(earliest.is_none());
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn resource_rows_backfill_existing_spec_rows() {
+    let fixture = fresh_store().await;
+    let next = Utc::now() + chrono::Duration::hours(1);
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    schedules::replace_owner(
+        &mut tx,
+        ORG,
+        KIND_AGENT,
+        "echo",
+        "core",
+        &[NewSchedule {
+            name: "legacy".into(),
+            cron: "0 * * * *".into(),
+            timezone: "UTC".into(),
+            input: Some("{}".into()),
+            operation: Some("say".into()),
+            endpoint: None,
+            overlap: "skip".into(),
+            jitter_secs: 0,
+            next_fire_at: next,
+        }],
+    )
+    .await
+    .unwrap();
+    let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "legacy")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.source, "spec");
+    assert!(row.input_json.is_none());
+    assert!(row.resource_uid.is_none());
+    assert!(row.target_ready);
+    tx.commit().await.unwrap();
+}

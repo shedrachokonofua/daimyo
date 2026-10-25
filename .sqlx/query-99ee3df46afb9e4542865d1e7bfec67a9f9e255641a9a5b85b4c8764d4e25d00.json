@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE schedules\n        SET target_ready = $4, updated_at = now()\n        WHERE org_id = $1 AND source = 'resource' AND name = $2 AND resource_uid = $3\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "99ee3df46afb9e4542865d1e7bfec67a9f9e255641a9a5b85b4c8764d4e25d00"
+}
