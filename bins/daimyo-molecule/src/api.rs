@@ -438,6 +438,10 @@ async fn rpc(
                 .map_err(task_error),
             Err(message) => Err(rpc_error(message)),
         },
+        "daimyo/jobs" => match decode::<JobControl>(params) {
+            Ok(control) => job_control(&run, control).await.map(Reply::Json).map_err(rpc_error),
+            Err(message) => Err(rpc_error(message)),
+        },
         _ => Err(JsonRpcError::new(CODE_METHOD_NOT_FOUND, "method not found")),
     };
     match reply {
@@ -446,6 +450,57 @@ async fn rpc(
         Err(error) => json_rpc(JsonRpcResponse::<Value>::failure(id, error)),
     }
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobControl {
+    action: String,
+    generation: String,
+    #[serde(default)]
+    job_id: Option<String>,
+    #[serde(default)]
+    cursor: Option<u64>,
+    #[serde(default)]
+    limit: Option<u64>,
+    /// Stable control id. Stop is idempotent under it.
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+async fn job_control(run: &crate::run::Run, control: JobControl) -> Result<Value, String> {
+    tracing::debug!(
+        action = %control.action,
+        request_id = ?control.request_id,
+        "job control"
+    );
+    let expected = run
+        .generation()
+        .ok_or_else(|| "this run has no job generation".to_string())?;
+    if control.generation != expected {
+        return Err("stale job generation".to_string());
+    }
+    match control.action.as_str() {
+        "list" => Ok(json!({ "backgroundJobs": run.job_capability(), "jobs": run.list_jobs().await })),
+        "output" => {
+            let id = control.job_id.ok_or_else(|| "jobId is required".to_string())?;
+            let output = run
+                .job_output(&id, control.cursor.unwrap_or(0), control.limit.unwrap_or(65_536))
+                .await
+                .ok_or_else(|| "job not found".to_string())?;
+            serde_json::to_value(output).map_err(|error| error.to_string())
+        }
+        "stop" => {
+            let id = control.job_id.ok_or_else(|| "jobId is required".to_string())?;
+            let job = run
+                .stop_job(&id)
+                .await
+                .ok_or_else(|| "job not found".to_string())?;
+            serde_json::to_value(job).map_err(|error| error.to_string())
+        }
+        other => Err(format!("unknown job action {other}")),
+    }
+}
+
 
 fn task_json(task: daimyo_a2a::Task) -> Reply {
     Reply::Json(serde_json::to_value(task).expect("a task is JSON"))
@@ -513,3 +568,24 @@ fn json_rpc<T: serde::Serialize>(response: JsonRpcResponse<T>) -> Response {
     )
         .into_response()
 }
+#[cfg(test)]
+mod tests {
+    use super::JobControl;
+
+    #[test]
+    fn stop_control_decodes_for_the_live_generation() {
+        // Services are plain command jobs with mode=service; control needs
+        // no service verb, only the generation-fenced stop.
+        let control: JobControl = serde_json::from_value(serde_json::json!({
+            "action": "stop",
+            "generation": "gen-1",
+            "jobId": "job-1",
+            "requestId": "req-1"
+        }))
+        .expect("control");
+        assert_eq!(control.action, "stop");
+        assert_eq!(control.generation, "gen-1");
+        assert_eq!(control.job_id.as_deref(), Some("job-1"));
+    }
+}
+

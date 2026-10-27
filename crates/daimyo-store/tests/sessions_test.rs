@@ -825,3 +825,38 @@ async fn closed_retiring_pod_claim_waits_for_snapshot_protection() {
         Some(handle)
     );
 }
+
+#[tokio::test]
+async fn session_spend_counts_once_with_task_spend_and_stays_org_scoped() {
+    use chrono::NaiveDate;
+    use daimyo_store::ledger::{self, LedgerRow};
+    use rust_decimal::Decimal;
+
+    let (_url, mut conn) = fresh_conn().await;
+    let id: daimyo_types::ids::SessionId = "01JA0EXK2CHVARG90P8QW3S7D5".parse().unwrap();
+    sessions::insert(&mut conn, &new_session(id.as_str(), "seven30"))
+        .await.expect("insert session");
+    let row = sessions::get(&mut conn, &id).await.unwrap().unwrap();
+    let october = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+    let november = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+    ledger::add_session_spend(&mut conn, &row, october, Decimal::new(125, 2), false).await.unwrap();
+    ledger::add_session_spend(&mut conn, &row, october, Decimal::new(75, 2), false).await.unwrap();
+    ledger::add_session_spend(&mut conn, &row, november, Decimal::new(50, 2), true).await.unwrap();
+    ledger::record(&mut conn, &LedgerRow {
+        org: row.org().unwrap(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: row.agent.clone(),
+        task_id: "standalone-task".into(),
+        month: october,
+        usd: Decimal::new(3, 0),
+        provisional: false,
+    }).await.unwrap();
+
+    assert_eq!(ledger::session_total(&mut conn, &id).await.unwrap(), Decimal::new(250, 2));
+    assert_eq!(ledger::month_total(&mut conn, &row.org().unwrap(), None, october).await.unwrap(), Decimal::new(5, 0));
+    assert_eq!(ledger::month_total(&mut conn, &row.org().unwrap(), Some(&ProjectName::new("other").unwrap()), october).await.unwrap(), Decimal::ZERO);
+    assert_eq!(ledger::month_total(&mut conn, &OrgName::new("other").unwrap(), None, october).await.unwrap(), Decimal::ZERO);
+    let provisional: i64 = sqlx::query_scalar("SELECT count(*) FROM session_ledger WHERE session_id = $1 AND provisional")
+        .bind(id.as_str()).fetch_one(&mut conn).await.unwrap();
+    assert_eq!(provisional, 0, "finalizing November also finalizes October");
+}

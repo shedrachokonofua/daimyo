@@ -66,19 +66,59 @@ export type FakeAnthropicOptions = {
   commands?: string[];
   /** The first tool call instead of Bash, for real CLI policy and skill checks. */
   toolCall?: { name: string; input: Record<string, unknown> };
+  /** A background Agent: the first parent prompt launches it; its child request answers with `result`. */
+  backgroundAgent?: { prompt: string; result: string };
 };
 
-function reply(body: Record<string, unknown>, opts: FakeAnthropicOptions, commands: string[]): { blocks: Block[]; stop: string } {
+type FakeState = { backgroundStarted: boolean };
+
+function lastUserText(body: Record<string, unknown>): string {
+  const messages = Array.isArray(body["messages"]) ? (body["messages"] as Array<Record<string, unknown>>) : [];
+  const last = messages[messages.length - 1];
+  if (!Array.isArray(last?.["content"])) return "";
+  return (last["content"] as Array<Record<string, unknown>>)
+    .map((block) => (typeof block["text"] === "string" ? block["text"] : ""))
+    .join("");
+}
+
+function reply(body: Record<string, unknown>, opts: FakeAnthropicOptions, commands: string[], state: FakeState): { blocks: Block[]; stop: string } {
   const tools = Array.isArray(body["tools"]) ? (body["tools"] as Array<Record<string, unknown>>) : [];
-  if (!tools.some((tool) => tool["name"] === "Bash")) return { blocks: [{ type: "text", text: "ok" }], stop: "end_turn" };
   const messages = Array.isArray(body["messages"]) ? (body["messages"] as Array<Record<string, unknown>>) : [];
   const last = messages[messages.length - 1];
   const answersTool =
     Array.isArray(last?.["content"]) &&
     (last["content"] as Array<Record<string, unknown>>).some((block) => block["type"] === "tool_result");
   const results = toolResults(body);
+  if (opts.backgroundAgent !== undefined && !tools.some((tool) => tool["name"] === "Agent") &&
+      lastUserText(body).includes(opts.backgroundAgent.prompt)) {
+    return { blocks: [{ type: "text", text: opts.backgroundAgent.result }], stop: "end_turn" };
+  }
+  if (opts.backgroundAgent !== undefined && tools.some((tool) => tool["name"] === "Agent")) {
+    if (!state.backgroundStarted && !answersTool) {
+      state.backgroundStarted = true;
+      return {
+        blocks: [{
+          type: "tool_use",
+          id: `toolu_agent_${messages.length}`,
+          name: "Agent",
+          input: {
+            description: "background child",
+            prompt: opts.backgroundAgent.prompt,
+            subagent_type: "general-purpose",
+            run_in_background: true,
+          },
+        }],
+        stop: "tool_use",
+      };
+    }
+    if (answersTool && results.some(([id]) => id.startsWith("toolu_agent_"))) {
+      return { blocks: [{ type: "text", text: "Background agent started." }], stop: "end_turn" };
+    }
+    return { blocks: [{ type: "text", text: "Admitted answer." }], stop: "end_turn" };
+  }
+  if (!tools.some((tool) => tool["name"] === "Bash")) return { blocks: [{ type: "text", text: "ok" }], stop: "end_turn" };
+  // A new user message: the first turn, or a resumed session's next one.
   if (!answersTool) {
-    // A new user message: the first turn, or a resumed session's next one.
     const command = commands.shift() ?? TOOL_COMMAND;
     return {
       blocks: [
@@ -105,6 +145,7 @@ function reply(body: Record<string, unknown>, opts: FakeAnthropicOptions, comman
 export function startFakeAnthropic(opts: FakeAnthropicOptions = {}): FakeAnthropic {
   const requests: RecordedRequest[] = [];
   const commands = [...(opts.commands ?? [])];
+  const state: FakeState = { backgroundStarted: false };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -115,7 +156,7 @@ export function startFakeAnthropic(opts: FakeAnthropicOptions = {}): FakeAnthrop
       if (url.pathname === "/v1/messages/count_tokens") return Response.json({ input_tokens: 42 });
       if (url.pathname !== "/v1/messages") return new Response("not found", { status: 404 });
       const model = typeof body["model"] === "string" ? body["model"] : "unknown";
-      const { blocks, stop } = reply(body, opts, commands);
+      const { blocks, stop } = reply(body, opts, commands, state);
       const usage = { input_tokens: 25, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
       const id = `msg_fake_${requests.length}`;
       if (body["stream"] !== true) {

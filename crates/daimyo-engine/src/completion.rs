@@ -19,6 +19,9 @@
 //! [`TerminalArchive`] the supervisor writes ([`TerminalArchive::write`])
 //! off the turn's path, so a slow archive store never blocks a turn.
 
+mod background;
+pub(crate) use background::{background_session_budget, refresh_background_session_spend};
+
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -466,7 +469,22 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded>
     };
     if let Some(session) = row.session_id.as_deref() {
         return match session.parse::<SessionId>() {
-            Ok(session) => record_turn_spend(deps, row, &task, &session).await,
+            Ok(session) => {
+                match background_session_budget(deps, &session).await {
+                    Ok(Some(_)) => {
+                        if let Err(err) = refresh_background_session_spend(deps, &session).await {
+                            warn!(%session, error = %err, "background session spend read failed");
+                        }
+                        // A turn estimate must not become a second bill or exact archive cost.
+                        None
+                    }
+                    Ok(None) => record_turn_spend(deps, row, &task, &session).await,
+                    Err(err) => {
+                        warn!(%session, error = %err, "session billing mode is unavailable");
+                        None
+                    }
+                }
+            }
             Err(err) => {
                 warn!(task_id = %task, error = %err, "ledger record skipped: bad session id");
                 None
@@ -646,6 +664,9 @@ pub async fn reconcile_provisional(deps: &Arc<EngineDeps>, older_than_minutes: i
     for stale in rows {
         settle_provisional(deps, stale, now).await;
     }
+    if let Err(err) = background::reconcile_closed_session_spend(deps).await {
+        warn!(error = %err, "background session reconciliation skipped");
+    }
 }
 
 /// Settles one provisional row; see [`reconcile_provisional`].
@@ -824,6 +845,19 @@ async fn finalize_turn(deps: &EngineDeps, task: &TaskId) {
 /// whose turns took no reading yet keeps its reading, so the spend waits for
 /// the first whole reading.
 pub(crate) async fn settle_session_spend(deps: &EngineDeps, session: &SessionId, close: bool) {
+    match background_session_budget(deps, session).await {
+        Ok(Some(_)) => {
+            if let Err(err) = background::settle_background_session_spend(deps, session, close).await {
+                warn!(%session, error = %err, "background session spend settlement failed");
+            }
+            return;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(%session, error = %err, "session billing mode is unavailable");
+            return;
+        }
+    }
     let grants = Workload::Session(session.clone());
     let (prior, keys) = match session_state(deps, session).await {
         Ok(state) => state,
@@ -879,6 +913,14 @@ pub(crate) async fn settle_session_spend(deps: &EngineDeps, session: &SessionId,
 /// remaining keys' spend, zero when they have no figure yet: a key minted
 /// after the revocation starts from nothing.
 pub(crate) async fn rebase_session_spend(deps: &EngineDeps, session: &SessionId) {
+    match background_session_budget(deps, session).await {
+        Ok(Some(_)) => return, // The provider user total survives key renewal.
+        Ok(None) => {}
+        Err(err) => {
+            warn!(%session, error = %err, "session billing mode is unavailable");
+            return;
+        }
+    }
     let grants = Workload::Session(session.clone());
     let (prior, keys) = match session_state(deps, session).await {
         Ok(state) => state,

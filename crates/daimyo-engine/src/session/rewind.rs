@@ -138,6 +138,25 @@ impl Sessions {
             return Ok(Rewind { session, turn });
         }
 
+        // Background jobs outlive a reply: stopping the pod would lose them
+        // mid-flight, and a claimed delivery belongs to its turn. An opted-in
+        // session with live jobs or claimed deliveries refuses the rewind
+        // before anything stops (§11a.9).
+        let compiled = super::load_revision(
+            &mut tx,
+            &row.org().map_err(row_unreadable)?,
+            &super::parse::<AgentName>("agent", &row.agent)?,
+            &super::parse::<daimyo_types::ids::RevisionId>("revision", &row.revision)?,
+        )
+        .await?;
+        if crate::session::jobs::opted_in(&compiled.config_contents)
+            && crate::session::jobs::rewind_blocked(&mut tx, id).await?
+        {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                "session {id} has live background jobs or claimed completions; stop them before rewinding"
+            )));
+        }
+
         // The live pod is stopped before the rewind opens its transaction:
         // the wait never holds the row lock, which the supervisor needs to
         // record a replacement pod or go cold while it runs — the same rule
@@ -164,6 +183,13 @@ impl Sessions {
         if sessions::busy(&mut tx, id).await.map_err(unavailable)? {
             return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
                 "session {id} has a turn running or queued; interrupt it before rewinding"
+            )));
+        }
+        // Re-checked under the row lock: a job registered or a delivery
+        // claimed while the pod stopped still refuses the rewind.
+        if crate::session::jobs::rewind_blocked(&mut tx, id).await? {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                "session {id} has live background jobs or claimed completions; stop them before rewinding"
             )));
         }
 
@@ -217,6 +243,7 @@ impl Sessions {
                     && i64::from(turn.turn.unwrap_or(0)) > i64::from(req.to_turn)
             })
             .collect();
+        let dropped_turns: Vec<i32> = dropped.iter().filter_map(|turn| turn.turn).collect();
         let rewind_id = TaskId::generate();
         for turn in &dropped {
             let task = turn.task_id().map_err(row_unreadable)?;
@@ -224,6 +251,9 @@ impl Sessions {
                 .await
                 .map_err(unavailable)?;
         }
+        crate::session::jobs::suppress_dropped_turns(&mut tx, id, &dropped_turns)
+            .await
+            .map_err(unavailable)?;
         let superseded: Vec<Value> = dropped
             .iter()
             .map(|turn| json!({ "turn": turn.turn.unwrap_or(0), "task": turn.id }))

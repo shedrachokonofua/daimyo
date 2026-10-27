@@ -11,6 +11,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Agent } from "../src/agent.ts";
+import { JOB_EVENTS_PORT, JOB_GENERATION } from "../src/background-jobs.ts";
 import { parseHarnessConfig } from "../src/harness/config.ts";
 import { PLACEHOLDER_KEY } from "../src/harness/drivers.ts";
 import { createHarnessAgent } from "../src/harness/runner.ts";
@@ -49,7 +50,7 @@ afterAll(() => {
   rmSync(workspace, { recursive: true, force: true });
 });
 
-function researcher(modelBaseUrl: string = fake.url, binary?: string): Agent {
+function researcher(modelBaseUrl: string = fake.url, binary?: string, extraEnv: Record<string, string> = {}): Agent {
   const agent = createHarnessAgent({
     config: parseHarnessConfig({
       harness: {
@@ -58,6 +59,7 @@ function researcher(modelBaseUrl: string = fake.url, binary?: string): Agent {
         systemPrompt: "You research topics and write cited reports.",
         tools: { bash: true, files: true, web: true },
         maxTurns: 20,
+        ...(extraEnv[JOB_GENERATION] === undefined ? {} : { backgroundJobs: { enabled: true, budgetUsd: 1 } }),
         operations: [
           { name: "ask", inputSchema: { type: "object" }, outputSchema: { type: "object" }, structured: false },
           {
@@ -77,7 +79,7 @@ function researcher(modelBaseUrl: string = fake.url, binary?: string): Agent {
     modelBaseUrl,
     binary,
     mcpServers: [],
-    env: { PATH: process.env["PATH"], HOME: workspace },
+    env: { PATH: process.env["PATH"], HOME: workspace, ...extraEnv },
   });
   agents.push(agent);
   return agent;
@@ -206,6 +208,164 @@ async function begin(
   };
 }
 
+
+async function waitFor(condition: () => boolean, what: string, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await Bun.sleep(50);
+  }
+}
+
+function taskFrames(log: string, subtype: string): Record<string, unknown>[] {
+  if (!existsSync(log)) return [];
+  const frames: Record<string, unknown>[] = [];
+  for (const line of readFileSync(log, "utf8").split("\n")) {
+    if (!line.startsWith("{")) continue;
+    try {
+      const frame = JSON.parse(line) as Record<string, unknown>;
+      if (frame["type"] === "system" && frame["subtype"] === subtype) frames.push(frame);
+    } catch {
+      // The wrapper also carries non-JSON diagnostics.
+    }
+  }
+  return frames;
+}
+
+async function callJobs(agent: Agent, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const response = await agent.fetch(new Request("http://agent/", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "daimyo/jobs", params }),
+  }));
+  const body = await response.json() as { result?: unknown; error?: { message?: unknown } };
+  if (body.error !== undefined) throw new Error(String(body.error.message ?? "daimyo/jobs failed"));
+  return body.result as Record<string, unknown>;
+}
+
+/** Accepts the CLI's durable reports; the test only needs the control path. */
+function startJobEvents(): { reports: string[]; stop: () => void } {
+  const reports: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: JOB_EVENTS_PORT,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (req.method !== "POST" || !url.pathname.endsWith("/job-events")) return new Response(null, { status: 404 });
+      const report = await req.json().catch(() => undefined) as { eventId?: unknown } | undefined;
+      if (typeof report?.eventId === "string") reports.push(report.eventId);
+      return new Response(null, { status: 202 });
+    },
+  });
+  return { reports, stop: () => void server.stop(true) };
+}
+
+type ModelBlock =
+  | { type: "text"; text: string }
+  | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> };
+
+function streamEvent(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+/** A model that starts one Agent and one Bash job, then blocks a foreground turn. */
+function startTwoJobModel(): { url: string; requests: Array<{ path: string; body: Record<string, unknown> }>; stop: () => void } {
+  const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
+  let phase = 0;
+  let sequence = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const body = await req.json().catch(() => ({})) as Record<string, unknown>;
+      requests.push({ path: url.pathname, body });
+      if (url.pathname === "/v1/messages/count_tokens") return Response.json({ input_tokens: 42 });
+      if (url.pathname !== "/v1/messages") return new Response("not found", { status: 404 });
+      const tools = Array.isArray(body["tools"]) ? body["tools"] as Array<Record<string, unknown>> : [];
+      const messages = Array.isArray(body["messages"]) ? body["messages"] as Array<Record<string, unknown>> : [];
+      const last = messages[messages.length - 1];
+      const content = Array.isArray(last?.["content"]) ? last["content"] as Array<Record<string, unknown>> : [];
+      const answersTool = content.some((block) => block["type"] === "tool_result");
+      const lastUser = content
+        .filter((block) => block["type"] === "text")
+        .map((block) => typeof block["text"] === "string" ? block["text"] : "")
+        .join("");
+      let blocks: ModelBlock[];
+      let stop = "end_turn";
+      if (lastUser.includes("child marker")) {
+        await Bun.sleep(750);
+        blocks = [{ type: "text", text: "child answer" }];
+      } else if (!answersTool && phase === 0) {
+        phase = 1;
+        blocks = [{
+          type: "tool_use",
+          id: "toolu_two_agent",
+          name: "Agent",
+          input: { description: "child", prompt: "child marker", subagent_type: "general-purpose", run_in_background: true },
+        }];
+        stop = "tool_use";
+      } else if (answersTool && phase === 1 && content.some((block) => String(block["tool_use_id"] ?? "").includes("toolu_two_agent"))) {
+        phase = 2;
+        blocks = [{
+          type: "tool_use",
+          id: "toolu_two_bash",
+          name: "Bash",
+          input: { command: "printf 'command-output\\n'; sleep 60", description: "background command", run_in_background: true },
+        }];
+        stop = "tool_use";
+      } else if (answersTool && phase === 2 && content.some((block) => String(block["tool_use_id"] ?? "").includes("toolu_two_bash"))) {
+        phase = 3;
+        blocks = [{ type: "text", text: "Both background jobs started." }];
+      } else if (!answersTool && phase === 3 && lastUser.includes("BLOCK_FOREGROUND")) {
+        phase = 4;
+        blocks = [{
+          type: "tool_use",
+          id: "toolu_foreground",
+          name: "Bash",
+          input: { command: "sleep 60", description: "foreground command" },
+        }];
+        stop = "tool_use";
+      } else if (answersTool && phase === 4 && content.some((block) => String(block["tool_use_id"] ?? "").includes("toolu_foreground"))) {
+        phase = 5;
+        blocks = [{ type: "text", text: "Foreground aborted." }];
+      } else {
+        blocks = [{ type: "text", text: "Admitted answer." }];
+      }
+      // A child request carries no Agent tool; all other frames are parent turns.
+      void tools;
+      const id = `msg_two_${++sequence}`;
+      const usage = { input_tokens: 25, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+      let out = streamEvent("message_start", {
+        type: "message_start",
+        message: { id, type: "message", role: "assistant", model: "moira/strong", content: [], stop_reason: null, stop_sequence: null, usage: { ...usage, output_tokens: 1 } },
+      });
+      blocks.forEach((block, index) => {
+        if (block.type === "text") {
+          out += streamEvent("content_block_start", { type: "content_block_start", index, content_block: { type: "text", text: "" } });
+          out += streamEvent("content_block_delta", { type: "content_block_delta", index, delta: { type: "text_delta", text: block.text } });
+        } else {
+          out += streamEvent("content_block_start", {
+            type: "content_block_start",
+            index,
+            content_block: { type: "tool_use", id: block.id, name: block.name, input: {} },
+          });
+          out += streamEvent("content_block_delta", {
+            type: "content_block_delta",
+            index,
+            delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) },
+          });
+        }
+        out += streamEvent("content_block_stop", { type: "content_block_stop", index });
+      });
+      out += streamEvent("message_delta", { type: "message_delta", delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 10 } });
+      out += streamEvent("message_stop", { type: "message_stop" });
+      return new Response(out, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  return { url: `http://127.0.0.1:${server.port}/v1`, requests, stop: () => void server.stop(true) };
+}
+
 describe.skipIf(claude === null)("claude-code harness with the real CLI", () => {
   test("answers a prompt through the model grant, running its tools", async () => {
     const outcome = await ask(researcher(), "ask", "Run the greeting command and tell me what it printed.");
@@ -238,6 +398,57 @@ describe.skipIf(claude === null)("claude-code harness with the real CLI", () => 
     const map = JSON.parse(readFileSync(join(workspace, ".daimyo", "harness", "sessions.json"), "utf-8"));
     expect(Object.keys(map)).toEqual([session.id]);
   }, 60_000);
+
+  test("a completed background agent cannot open an unadmitted Claude turn", async () => {
+    const endpoint = startFakeAnthropic({
+      backgroundAgent: { prompt: "background child marker", result: "background child answer" },
+    });
+    const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const log = join(workspace, `claude-background-${suffix}.jsonl`);
+    const binary = join(workspace, `claude-background-${suffix}.sh`);
+    writeFileSync(binary, `#!/bin/sh\nclaude "$@" | tee -a '${log}'\n`);
+    chmodSync(binary, 0o755);
+    try {
+      const agent = researcher(endpoint.url, binary);
+      const session = { id: "01JA0BACKGROUND00000000000", turn: 1 };
+      const first = await ask(agent, "ask", "Start a background agent.", session);
+      expect(first.state).toBe("completed");
+      expect(first.terminal).toEqual({ result: { text: "Background agent started." } });
+
+      // The child's completion wakes Claude Code's idle auto-turn. No model
+      // call carrying that notification is admitted; only the next session
+      // turn may call the model. The pinned notification names an output file
+      // that holds the child's result.
+      const deadline = Date.now() + 30_000;
+      let notification: Record<string, unknown> | undefined;
+      while (notification === undefined) {
+        if (Date.now() > deadline) throw new Error("the background child never completed");
+        if (existsSync(log)) {
+          const line = readFileSync(log, "utf8").split("\n").find((entry) => entry.includes('"subtype":"task_notification"'));
+          if (line !== undefined) notification = JSON.parse(line) as Record<string, unknown>;
+        }
+        await Bun.sleep(50);
+      }
+      const outputFile = String(notification["output_file"]);
+      while (!existsSync(outputFile)) {
+        if (Date.now() > deadline) throw new Error("Claude named a background output file that was never written");
+        await Bun.sleep(50);
+      }
+      expect(readFileSync(outputFile, "utf8")).toContain("background child answer");
+
+      await Bun.sleep(1_000);
+      const idle = endpoint.requests.filter((request) => JSON.stringify(request.body["messages"] ?? []).includes("<task-notification>"));
+      expect(idle).toEqual([]);
+
+      const second = await ask(agent, "ask", "Second question.", { ...session, turn: 2 });
+      expect(second.state).toBe("completed");
+      expect(second.terminal).toEqual({ result: { text: "Admitted answer." } });
+      expect(endpoint.requests.some((request) =>
+        request.path.startsWith("/v1/messages") && JSON.stringify(request.body["messages"] ?? []).includes("Second question."))).toBe(true);
+    } finally {
+      endpoint.stop();
+    }
+  }, 90_000);
 
   test("a steer after an interrupt resumes the interrupted turn's conversation", async () => {
     // The first turn's command blocks, as a `sleep 240` did in the E2E
@@ -395,4 +606,84 @@ describe.skipIf(claude === null)("claude-code harness with the real CLI", () => 
       endpoint.stop();
     }
   }, 60_000);
+  test("two background jobs survive a foreground interrupt and one stops with retained output", async () => {
+    const model = startTwoJobModel();
+    const events = startJobEvents();
+    const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const log = join(workspace, `claude-two-jobs-${suffix}.jsonl`);
+    const binary = join(workspace, `claude-two-jobs-${suffix}.sh`);
+    writeFileSync(binary, `#!/bin/sh\nclaude "$@" | tee -a '${log}'\n`);
+    chmodSync(binary, 0o755);
+    const generation = `gen-two-jobs-${suffix}`;
+    try {
+      const agent = researcher(model.url, binary, { [JOB_GENERATION]: generation });
+      const session = { id: `01JA0TWOLIFE${Date.now()}`, turn: 1 };
+      const first = await ask(agent, "ask", "START_TWO", session);
+      expect(first.state).toBe("completed");
+
+      await waitFor(() => taskFrames(log, "task_started").length >= 2, "two native background jobs");
+      const initial = await callJobs(agent, { action: "list", generation });
+      const initialJobs = initial["jobs"] as Array<Record<string, unknown>>;
+      expect(initialJobs).toHaveLength(2);
+      const command = initialJobs.find((job) => job["kind"] === "command");
+      const child = initialJobs.find((job) => job["kind"] === "agent");
+      if (command === undefined || child === undefined) throw new Error(`missing job kind: ${JSON.stringify(initialJobs)}`);
+      const commandId = String(command["id"]);
+      const commandNative = String(command["nativeId"]);
+      const nativeCommandId = taskFrames(log, "task_started").find((frame) => frame["tool_use_id"] === command["parentToolCallId"])?.["task_id"];
+      if (typeof nativeCommandId !== "string") throw new Error("the command has no native task-start frame");
+
+      const foreground = await begin(agent, "BLOCK_FOREGROUND", { ...session, turn: 2 });
+      await waitFor(
+        () => model.requests.some((request) => JSON.stringify(request.body["messages"] ?? []).includes("BLOCK_FOREGROUND")),
+        "the foreground model call",
+      );
+      await Bun.sleep(1_000);
+      const cancelled = await agent.fetch(new Request("http://agent/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tasks/cancel", params: { id: foreground.taskId } }),
+      }));
+      expect(cancelled.status).toBe(200);
+      expect((await foreground.finish()).state).toBe("canceled");
+
+      // The interrupted foreground task is not a session job; both native jobs
+      // remain registered and inspectable, including the one still running.
+      const afterInterrupt = (await callJobs(agent, { action: "list", generation }))["jobs"] as Array<Record<string, unknown>>;
+      expect(afterInterrupt.map((job) => job["nativeId"]).sort()).toEqual([commandNative, String(child["nativeId"])].sort());
+      expect(afterInterrupt.find((job) => job["nativeId"] === commandNative)?.["state"]).toBe("running");
+
+      const stopped = await callJobs(agent, {
+        action: "stop",
+        generation,
+        jobId: commandId,
+        requestId: "stop-two-jobs-command",
+      });
+      expect(["stopping", "canceled"]).toContain(String(stopped["state"]));
+
+      await waitFor(
+        () => taskFrames(log, "task_notification").some((frame) => frame["task_id"] === nativeCommandId),
+        "the stopped command's terminal notification",
+      );
+      let terminal: Record<string, unknown> | undefined;
+      const stopDeadline = Date.now() + 30_000;
+      for (;;) {
+        const jobs = (await callJobs(agent, { action: "list", generation }))["jobs"] as Array<Record<string, unknown>>;
+        terminal = jobs.find((job) => job["nativeId"] === commandNative);
+        if (terminal !== undefined && terminal["state"] !== "running" && terminal["state"] !== "stopping") break;
+        if (Date.now() > stopDeadline) throw new Error("the stopped command never became terminal");
+        await Bun.sleep(50);
+      }
+      const output = await callJobs(agent, { action: "output", generation, jobId: commandId, cursor: 0 });
+      expect(output["eof"]).toBe(true);
+      expect(String(output["text"])).toContain("command-output");
+
+      const third = await ask(agent, "ask", "REPORT", { ...session, turn: 3 });
+      expect(third.state).toBe("completed");
+    } finally {
+      model.stop();
+      events.stop();
+    }
+  }, 90_000);
+
 });

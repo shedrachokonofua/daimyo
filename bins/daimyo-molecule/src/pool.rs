@@ -142,7 +142,8 @@ impl Pool {
             }
         };
         let secret = hex::encode(rand::random::<[u8; 24]>());
-        let run = Arc::new(Run::new(
+        let root = dirs.root.clone();
+        let run = match Run::new(
             spec,
             doc,
             agent,
@@ -150,7 +151,13 @@ impl Pool {
             dirs,
             journal,
             secret,
-        ));
+        ) {
+            Ok(run) => Arc::new(run),
+            Err(error) => {
+                let _ = tokio::fs::remove_dir_all(&root).await;
+                return Err(error);
+            }
+        };
         let mut runs = self.runs.write().await;
         if !runs.contains_key(&workload) && runs.len() >= self.max_runs {
             drop(runs);

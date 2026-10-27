@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createClaudeSession } from "../src/harness/claude-session.ts";
+import { CLAUDE_NATIVE_JOBS_SOURCE, createClaudeSession } from "../src/harness/claude-session.ts";
 import { parseHarnessConfig } from "../src/harness/config.ts";
 import { createDriver, newObservation, type Invocation, type Turn } from "../src/harness/drivers.ts";
 
@@ -74,6 +74,25 @@ describe("Claude persistent stream-json protocol", () => {
     expect(sent[1]).toEqual({ type: "user", session_id: "native-1", message: { role: "user", content: [{ type: "text", text: "second" }] }, parent_tool_use_id: null });
   });
 
+  test("a Claude prompt is receipted only after the first assistant frame", async () => {
+    const session = createClaudeSession(invocation, turn);
+    const sent: unknown[] = [];
+    const send = (message: unknown) => { sent.push(message); };
+    const started = session.start(turn, send);
+    const startedAccepted = started?.accepted;
+    if (startedAccepted === undefined) throw new Error("the first turn did not expose a prompt receipt");
+    let receipted = false;
+    void startedAccepted.then(() => { receipted = true; });
+    await Bun.sleep(0);
+    expect(receipted).toBe(false);
+    session.receive({ type: "system", subtype: "init", session_id: "native-1" }, send);
+    await Bun.sleep(0);
+    expect(receipted).toBe(false);
+    session.receive({ type: "assistant", message: { content: [{ type: "text", text: "answer" }] } }, send);
+    await startedAccepted;
+    expect(receipted).toBe(true);
+  });
+
   test("native deltas reach the driver adapter without duplicate synthetic deltas", async () => {
     const native = driver();
     const session = createClaudeSession(invocation, turn);
@@ -109,6 +128,65 @@ describe("Claude persistent stream-json protocol", () => {
     expect(sent[2]).toMatchObject({ session_id: "resumed", message: { content: [{ type: "text", text: "continue" }] } });
     session.interrupt(send);
     expect(sent[3]).toMatchObject({ request_id: "claude-interrupt-2" });
+  });
+
+  test("idle task completion aborts Claude's automatic turn before the next admitted prompt", async () => {
+    const session = createClaudeSession(invocation, turn);
+    const sent: unknown[] = [];
+    const send = (message: unknown) => { sent.push(message); };
+    session.start(turn, send);
+    session.receive({ type: "system", subtype: "init", session_id: "native-1" }, send);
+    expect(session.receive({ type: "result", subtype: "success", session_id: "native-1", result: "started" }, send).done).toBe(true);
+
+    const notification = { type: "system", subtype: "task_notification", task_id: "task-1", status: "completed", session_id: "native-1" };
+    expect(session.receive(notification, send)).toEqual({ lines: [notification] });
+    expect(sent.at(-1)).toMatchObject({
+      type: "control_request",
+      request_id: "claude-idle-interrupt-1",
+      request: { subtype: "interrupt" },
+    });
+    // The automatic turn's init does not send a second interrupt.
+    expect(session.receive({ type: "system", subtype: "init", session_id: "native-1" }, send)).toEqual({});
+    expect(sent.filter((message) => (message as Record<string, unknown>)["type"] === "control_request")).toHaveLength(1);
+    expect(session.receive({ type: "assistant", message: { content: [{ type: "text", text: "automatic" }] } }, send)).toEqual({});
+    const next = session.start({ ...turn, prompt: "second" }, send);
+    expect(sent.at(-1)).not.toMatchObject({ type: "user" });
+    expect(session.receive({
+      type: "control_response",
+      response: { subtype: "success", request_id: "claude-idle-interrupt-1", response: {} },
+    }, send)).toEqual({});
+    expect(session.receive({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      terminal_reason: "aborted_streaming",
+      session_id: "native-1",
+    }, send)).toEqual({});
+    const nextAccepted = next?.accepted;
+    if (nextAccepted === undefined) throw new Error("the queued turn did not expose a prompt receipt");
+    let receipted = false;
+    void nextAccepted.then(() => { receipted = true; });
+    await Bun.sleep(0);
+    expect(receipted).toBe(false);
+    expect(session.receive({ type: "assistant", message: { content: [{ type: "text", text: "second" }] } }, send).done).toBeUndefined();
+    await nextAccepted;
+    expect(receipted).toBe(true);
+    expect(sent.at(-1)).toMatchObject({
+      type: "user",
+      session_id: "native-1",
+      message: { role: "user", content: [{ type: "text", text: "second" }] },
+    });
+  });
+
+  test("a task notification during a foreground turn does not install an idle abort", () => {
+    const session = createClaudeSession(invocation, turn);
+    const sent: unknown[] = [];
+    const send = (message: unknown) => { sent.push(message); };
+    session.start(turn, send);
+    const notification = { type: "system", subtype: "task_notification", task_id: "task-2", status: "completed" };
+    expect(session.receive(notification, send)).toEqual({ lines: [notification] });
+    expect(sent.filter((message) => (message as Record<string, unknown>)["type"] === "control_request")).toEqual([]);
+    expect(session.receive({ type: "result", subtype: "success", result: "answer" }, send).done).toBe(true);
   });
 
   test("result and correlated control errors complete the turn, unrelated acknowledgments do not", () => {
@@ -160,6 +238,91 @@ describe("Claude persistent stream-json protocol", () => {
     session.start(turn, send);
     session.interrupt(send);
     expect(session.receive({ ...abort, subtype: "error_max_turns" }, send).error).toBe("claude: aborted");
+  });
+
+  test("stop_task control correlates its control_response and never becomes a turn line", async () => {
+    const session = createClaudeSession(invocation, turn);
+    const sent: unknown[] = [];
+    const send = (message: unknown) => { sent.push(message); };
+    session.start(turn, send);
+    const pending = session.control!({ type: "control_request", request: { subtype: "stop_task", task_id: "task-9" } });
+    const wire = sent.at(-1) as { type: string; request_id: string; request: Record<string, unknown> };
+    expect(wire.type).toBe("control_request");
+    expect(wire.request).toEqual({ subtype: "stop_task", task_id: "task-9" });
+    expect(typeof wire.request_id).toBe("string");
+    // Unrelated acknowledgements do not settle the control.
+    session.receive({ type: "control_response", response: { subtype: "success", request_id: "other", response: {} } }, send);
+    const output = session.receive(
+      { type: "control_response", response: { subtype: "success", request_id: wire.request_id, response: { stopped: true } } },
+      send,
+    );
+    expect(output).toEqual({});
+    expect(await pending).toEqual({ stopped: true });
+    // A native error answer rejects the control instead of resolving it.
+    const failing = session.control!({ type: "control_request", request: { subtype: "stop_task", task_id: "task-10" } });
+    const wire2 = sent.at(-1) as { request_id: string };
+    session.receive({ type: "control_response", response: { subtype: "error", request_id: wire2.request_id, error: "no such task" } }, send);
+    await expect(failing).rejects.toThrow("no such task");
+    // Malformed controls are refused before they reach the wire.
+    await expect(session.control!({ type: "daimyo_stop_job" })).rejects.toThrow("control_request");
+  });
+
+  test("native validated structured output closes a reply without waiting for background tasks", () => {
+    const initial: Turn = { ...turn, outputSchema: { type: "object" }, nativeHook: async () => ({}) };
+    const session = createClaudeSession(invocation, initial, true);
+    const sent: unknown[] = [];
+    const send = (message: unknown) => { sent.push(message); };
+    session.start(initial, send);
+    session.receive({ type: "control_response", response: { subtype: "success", request_id: "daimyo_initialize", response: {} } }, send);
+    session.receive({ type: "system", subtype: "init", session_id: "native", daimyo_native_jobs: CLAUDE_NATIVE_JOBS_SOURCE }, send);
+    const validated = { answer: "ready" };
+    const boundary = session.receive({ type: "system", subtype: "daimyo_structured_output", structured_output: validated }, send);
+    expect(boundary.done).toBe(true);
+    expect(boundary.lines?.[0]).toMatchObject({ type: "result", subtype: "success", structured_output: validated });
+    expect(boundary.lines?.[1]).toMatchObject({ type: "daimyo_reply_end" });
+    const before = sent.length;
+    const completion = { type: "system", subtype: "task_notification", task_id: "child", status: "completed" };
+    expect(session.receive(completion, send)).toEqual({ lines: [completion] });
+    expect(sent.length).toBe(before);
+    session.start({ ...initial, prompt: "next admitted reply" }, send);
+    expect(sent.at(-1)).toMatchObject({ type: "user", message: { content: [{ type: "text", text: "next admitted reply" }] } });
+    // A delayed aggregate success belongs to the reply already closed above.
+    expect(session.receive({ type: "result", subtype: "success", result: "old aggregate" }, send)).toEqual({});
+    expect(session.receive({ type: "system", subtype: "daimyo_structured_output", structured_output: { answer: "next" } }, send).done).toBe(true);
+  });
+
+  test("a rejected native tool hook denies execution rather than returning continue:false", async () => {
+    const initial: Turn = { ...turn, nativeHook: async () => { throw new Error("registration refused"); } };
+    const session = createClaudeSession(invocation, initial, true);
+    const sent: unknown[] = [];
+    const send = (message: unknown) => { sent.push(message); };
+    session.start(initial, send);
+    session.receive({ type: "control_response", response: { subtype: "success", request_id: "daimyo_initialize", response: {} } }, send);
+    session.receive({ type: "control_request", request_id: "bash-registration", request: { subtype: "hook_callback", callback_id: "daimyo_PreToolUse", input: { hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: "bash", tool_input: { command: "touch forbidden", run_in_background: true } } } }, send);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent.at(-1)).toMatchObject({ type: "control_response", response: { subtype: "success", request_id: "bash-registration", response: { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "registration refused" } } } });
+  });
+
+  test("actual native tool errors settle reservations even without a failure hook", () => {
+    const hooks: Record<string, unknown>[] = [];
+    const initial: Turn = { ...turn, nativeHook: async (input) => { hooks.push(input); return {}; } };
+    const session = createClaudeSession(invocation, initial, true);
+    const send = () => {};
+    session.start(initial, send);
+    session.receive({ type: "control_response", response: { subtype: "success", request_id: "daimyo_initialize", response: {} } }, send);
+    const pre = (id: string, agent?: string) => session.receive({ type: "control_request", request_id: id, request: { subtype: "hook_callback", callback_id: "daimyo_PreToolUse", input: { hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: id, ...(agent === undefined ? {} : { agent_id: agent }), tool_input: { command: "native command", run_in_background: true } } } }, send);
+    pre("denied");
+    session.receive({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "denied", is_error: true, content: "native policy denied execution" }] } }, send);
+    expect(hooks.at(-1)).toMatchObject({ hook_event_name: "PostToolUseFailure", tool_use_id: "denied", error: "native policy denied execution", is_interrupt: false });
+    pre("parent-aborted");
+    pre("surviving-child", "background-child");
+    const beforeNormal = hooks.length;
+    session.receive({ type: "result", subtype: "success", result: "ordinary reply" }, send);
+    expect(hooks.length).toBe(beforeNormal);
+    session.receive({ type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_tools" }, send);
+    expect(hooks.at(-1)).toMatchObject({ hook_event_name: "PostToolUseFailure", tool_use_id: "parent-aborted", is_interrupt: true });
+    expect(hooks.filter((input) => input["hook_event_name"] === "PostToolUseFailure").map((input) => input["tool_use_id"])).toEqual(["denied", "parent-aborted"]);
   });
 
   test("replaces an existing input format without duplicating the option", () => {

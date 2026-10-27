@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions SET job_generation = $2, updated_at = now() WHERE id = $1 AND job_generation IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6a35166ccfda9127f4dd8f48b12581870afd338d4e1e094bb0d10580c21586a0"
+}

@@ -3830,7 +3830,6 @@ dependencies = [
 [[package]]
 name = "molecule-cli"
 version = "0.1.0"
-source = "git+https://gitlab.home.shdr.ch/so/molecule.git?rev=b5e6dbdffd8e3ad850df92551638c510693d2d41#b5e6dbdffd8e3ad850df92551638c510693d2d41"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3849,11 +3848,11 @@ dependencies = [
 [[package]]
 name = "molecule-host"
 version = "0.1.0"
-source = "git+https://gitlab.home.shdr.ch/so/molecule.git?rev=b5e6dbdffd8e3ad850df92551638c510693d2d41#b5e6dbdffd8e3ad850df92551638c510693d2d41"
 dependencies = [
  "anyhow",
  "async-trait",
  "cap-primitives",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

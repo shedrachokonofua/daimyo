@@ -30,6 +30,7 @@ pub mod revisions;
 pub mod sandboxes;
 pub mod schedules;
 pub mod sessions;
+pub mod session_jobs;
 pub mod task_events;
 pub mod tasks;
 pub mod timers;

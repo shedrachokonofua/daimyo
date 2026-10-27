@@ -18,6 +18,8 @@ use crate::spec::LaunchSpec;
 /// `locate` returns the agent's URL until [`Backend::finish`]; nothing is
 /// shared with other processes, so it stands in for the pod in engine tests.
 pub struct FakeBackend {
+    /// Whether spawned echo agents answer the `daimyo/jobs` handshake.
+    jobs: bool,
     agents: Mutex<HashMap<String, Url>>,
     /// Full argvs [`Backend::exec_in_sidecar`] would have run, newest last.
     execs: Mutex<Vec<(String, Vec<String>)>>,
@@ -31,12 +33,19 @@ impl FakeBackend {
     /// An empty backend.
     pub fn new() -> Self {
         Self {
+            jobs: false,
             agents: Mutex::new(HashMap::new()),
             execs: Mutex::new(Vec::new()),
             grants: Mutex::new(HashMap::new()),
             bindings: Mutex::new(HashMap::new()),
             next_binding: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    /// Spawns agents that prove the background-job contract on `daimyo/jobs`.
+    pub fn with_jobs(mut self) -> Self {
+        self.jobs = true;
+        self
     }
 
     /// The `(task, argv)` pairs [`Backend::exec_in_sidecar`] ran, oldest
@@ -117,7 +126,12 @@ impl Backend for FakeBackend {
     }
 
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        let url = EchoAgent::spawn().await.map_err(LaunchError::Fake)?;
+        let url = if self.jobs {
+            EchoAgent::spawn_with_jobs().await
+        } else {
+            EchoAgent::spawn().await
+        }
+        .map_err(LaunchError::Fake)?;
         let task = spec.target.workload.to_string();
         self.agents
             .lock()

@@ -35,7 +35,163 @@ pub enum TriggerKindDoc {
     Workflow,
     /// An automatic or manual schedule fire.
     Schedule,
+    /// Pending background-job completions coalesced by the engine.
+    Job,
 }
+
+/// One background job as the session routes return it (§11a.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundJobDoc {
+    /// Stable job id.
+    pub id: String,
+    /// Session the job belongs to.
+    #[schema(value_type = String)]
+    pub session: daimyo_types::ids::SessionId,
+    /// Runtime generation that owns the native process.
+    pub generation: String,
+    /// Identifier the runtime uses inside `generation`.
+    pub native_id: String,
+    /// Monotone snapshot revision.
+    pub revision: u64,
+    /// `agent` or `command`.
+    pub kind: String,
+    /// `service` when readiness is distinct from exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Task that launched the job.
+    pub origin_task: String,
+    /// Turn number of `originTask`.
+    pub origin_turn: u32,
+    /// Tool call that launched the job.
+    pub parent_tool_call_id: String,
+    /// Parent job when another job launched this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_job_id: Option<String>,
+    /// Short display name.
+    pub label: String,
+    /// Current lifecycle state.
+    pub state: String,
+    /// When the job was first registered.
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: DateTime<Utc>,
+    /// When native execution started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub started_at: Option<DateTime<Utc>>,
+    /// When the job reached a terminal state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// Command text after redaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Working directory after redaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Process exit status, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Bounded terminal or progress summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Bounded terminal result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub result: Option<Value>,
+    /// Latest retained output cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cursor: Option<u64>,
+    /// Latest bounded output window retained independently of the runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_snapshot: Option<JobOutputSnapshotDoc>,
+    /// Why a completion could not be delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_error: Option<String>,
+}
+
+/// The `GET /v1/sessions/{id}/jobs` response body (§11a.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobListDoc {
+    /// Every job of the session, oldest first.
+    pub jobs: Vec<BackgroundJobDoc>,
+}
+
+/// A runtime lifecycle report (§11a.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobReportDoc {
+    /// Runtime generation the report claims to come from.
+    pub generation: String,
+    /// Stable native event id.
+    pub event_id: String,
+    /// The snapshot the runtime observed.
+    pub job: BackgroundJobDoc,
+    /// Admitted task that consumed this completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_by: Option<String>,
+}
+
+/// A retained UTF-8 output window (§11a.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobOutputSnapshotDoc {
+    /// Absolute byte cursor at the beginning of `text`.
+    pub base_cursor: u64,
+    /// Retained output, at most 65,536 UTF-8 bytes.
+    pub text: String,
+    /// Whether native execution has closed the stream.
+    pub eof: bool,
+}
+
+/// A range no longer present in retained output (§11a.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobOutputGapDoc {
+    /// First missing byte cursor.
+    pub from: u64,
+    /// First retained byte cursor after the gap.
+    pub to: u64,
+}
+
+/// A bounded output read (§11a.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobOutputDoc {
+    /// Retained bytes from `cursor`.
+    pub text: String,
+    /// Cursor the caller asked to read from.
+    pub cursor: u64,
+    /// Cursor after `text`.
+    pub next_cursor: u64,
+    /// Whether the retained stream has ended.
+    pub eof: bool,
+    /// Bytes discarded before this retained window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<JobOutputGapDoc>,
+}
+
+/// Whether the pinned revision can run background jobs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundJobCapabilityDoc {
+    /// Whether the runtime implements the job contract.
+    pub supported: bool,
+    /// Kinds the runtime implements.
+    pub kinds: Vec<String>,
+}
+
+/// Live jobs by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobCountsDoc {
+    /// Live agent jobs.
+    pub agent: u32,
+    /// Live command jobs, including services.
+    pub command: u32,
+}
+
 
 /// A task as the API returns it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]

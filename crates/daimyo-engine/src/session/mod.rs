@@ -24,6 +24,8 @@ pub use fork::ForkSession;
 pub use rewind::{Restore, Rewind, RewindMessage, RewindSession};
 mod supervise;
 mod transcript;
+pub mod jobs;
+mod job_approvals;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -171,6 +173,10 @@ pub struct SessionView {
     pub forked_from: Option<SessionId>,
     /// The parent turn the fork's context ends at (§11a.7).
     pub forked_at_turn: Option<u32>,
+    /// Background-job capability of the pinned revision (§11a.9).
+    pub background_jobs: daimyo_types::jobs::BackgroundJobCapability,
+    /// Live agent and command jobs, independent of the foreground turn.
+    pub job_counts: daimyo_types::jobs::JobCounts,
 }
 
 impl SessionView {
@@ -201,6 +207,11 @@ impl SessionView {
             forked_at_turn: row
                 .forked_at_turn
                 .map(|turn| u32::try_from(turn).unwrap_or(0)),
+            background_jobs: daimyo_types::jobs::BackgroundJobCapability {
+                supported: false,
+                kinds: Vec::new(),
+            },
+            job_counts: daimyo_types::jobs::JobCounts::default(),
         })
     }
 }
@@ -554,7 +565,8 @@ impl Sessions {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let row = load_row(&mut tx, id).await?;
         let caller = admission::caller_context(&mut tx, principal).await;
-        authorize_session(&self.deps, principal, Action::SessionRead, &row, &caller).await
+        authorize_session(&self.deps, principal, Action::SessionRead, &row, &caller).await?;
+        load_view(&mut tx, id).await
     }
 
     /// Lists the sessions the principal may read, newest first.
@@ -700,6 +712,21 @@ impl Sessions {
         if row.state.is_terminal() {
             return Err(closed(id));
         }
+        sessions::lock_state(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(id))?;
+        let compiled = load_revision(
+            &mut tx,
+            &row.org().map_err(row_unreadable)?,
+            &parse::<AgentName>("agent", &row.agent)?,
+            &parse::<RevisionId>("revision", &row.revision)?,
+        )
+        .await?;
+        if jobs::opted_in(&compiled.config_contents) && jobs::pins_hot(&mut tx, id).await.map_err(unavailable)?
+        {
+            return Err(jobs::rotation_conflict(id));
+        }
         let org = row.org().map_err(row_unreadable)?;
         let agent = parse::<AgentName>("agent", &row.agent)?;
         let revision = resolve_endpoint(
@@ -711,6 +738,17 @@ impl Sessions {
         )
         .await
         .map_err(|err| resolve_problem(err, agent.as_str(), "stable"))?;
+        let next = load_revision(&mut tx, &org, &agent, &revision).await?;
+        let shared_budget = |contents: &serde_json::Value| {
+            jobs::opted_in(contents).then(|| {
+                contents.pointer("/harness/backgroundJobs/budgetUsd").and_then(serde_json::Value::as_f64)
+            })
+        };
+        // A session's provider user and spend baseline share one immutable cap.
+        if shared_budget(&compiled.config_contents) != shared_budget(&next.config_contents) {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail("background job accounting mode and budget cannot change within a session; create a new session"));
+        }
         sessions::set_revision(&mut tx, id, &revision)
             .await
             .map_err(unavailable)?;
@@ -718,7 +756,6 @@ impl Sessions {
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
     }
-
     /// Warms a session without queuing a turn (§11a.2, `:warm`).
     ///
     /// A `cold` session moves to `hot` through [`warm`], so hot-limit
@@ -982,19 +1019,33 @@ async fn queue_turn(
     let revision = parse::<RevisionId>("revision", &row.revision)?;
     let compiled = load_revision(conn, &org, &agent, &revision).await?;
     let operation_spec = require_operation(&compiled, &operation, &revision)?;
-    let validator = jsonschema::validator_for(&operation_spec.input_schema).map_err(|err| {
-        Problem::new(ProblemKind::Unavailable).with_detail(format!(
-            "input schema of {operation} failed to compile: {err}"
-        ))
-    })?;
-    let errors: Vec<Value> = validator
-        .iter_errors(input)
-        .map(|err| json!({"path": err.instance_path().to_string(), "message": err.to_string()}))
-        .collect();
-    if !errors.is_empty() {
-        return Err(Problem::new(ProblemKind::InvalidInput)
-            .with_detail(format!("input does not match the schema of {operation}"))
-            .with_extra("errors", Value::Array(errors)));
+    if matches!(trigger, TriggerKind::Job) {
+        // A completion turn carries the engine's fixed envelope, not a user
+        // prompt: validating it against the operation's prompt schema would
+        // reject every batch. Its own typed validation is the whole check.
+        let batch: crate::session::jobs::CompletionBatch =
+            serde_json::from_value(input.clone()).map_err(|err| {
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(format!("completion envelope is malformed: {err}"))
+            })?;
+        batch.validate().map_err(|detail| {
+            Problem::new(ProblemKind::InvalidInput).with_detail(detail)
+        })?;
+    } else {
+        let validator = jsonschema::validator_for(&operation_spec.input_schema).map_err(|err| {
+            Problem::new(ProblemKind::Unavailable).with_detail(format!(
+                "input schema of {operation} failed to compile: {err}"
+            ))
+        })?;
+        let errors: Vec<Value> = validator
+            .iter_errors(input)
+            .map(|err| json!({"path": err.instance_path().to_string(), "message": err.to_string()}))
+            .collect();
+        if !errors.is_empty() {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail(format!("input does not match the schema of {operation}"))
+                .with_extra("errors", Value::Array(errors)));
+        }
     }
 
     // The turn's inputs are checked here, exactly as a task's are at
@@ -1345,6 +1396,16 @@ async fn close_in(
     let ended = supervise::end_open_turns(conn, id)
         .await
         .map_err(unavailable)?;
+    for job in jobs::end_live(conn, id, daimyo_types::jobs::JobState::Canceled)
+        .await
+        .map_err(unavailable)?
+    {
+        job_approvals::cancel(conn, &job.id, "session:close")
+            .await
+            .map_err(unavailable)?;
+        jobs::emit_job(conn, row, &job).await?;
+    }
+    jobs::suppress_wakes(conn, id).await.map_err(unavailable)?;
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
     let agent = parse::<AgentName>("agent", &row.agent)?;
@@ -1484,7 +1545,7 @@ fn require_operation<'a>(
         })
 }
 
-async fn load_revision(
+pub(super) async fn load_revision(
     conn: &mut PgConnection,
     org: &OrgName,
     agent: &AgentName,
@@ -1514,7 +1575,18 @@ async fn load_row(
 }
 
 async fn load_view(conn: &mut PgConnection, id: &SessionId) -> Result<SessionView, Problem> {
-    SessionView::from_row(&load_row(conn, id).await?)
+    let row = load_row(conn, id).await?;
+    let mut view = SessionView::from_row(&row)?;
+    let compiled = load_revision(
+        conn,
+        &view.org,
+        &view.agent,
+        &view.revision,
+    )
+    .await?;
+    view.background_jobs = jobs::capability(&compiled);
+    view.job_counts = jobs::counts(conn, id).await;
+    Ok(view)
 }
 
 /// Authorizes `action` on the session a turn task belongs to (§11a.5).
@@ -1626,7 +1698,7 @@ fn chrono_duration(duration: Duration) -> chrono::Duration {
     chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX)
 }
 
-fn parse<T>(what: &str, value: &str) -> Result<T, Problem>
+pub(super) fn parse<T>(what: &str, value: &str) -> Result<T, Problem>
 where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,

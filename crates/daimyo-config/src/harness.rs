@@ -134,6 +134,20 @@ pub fn render_harness_offline(
 /// The model and model-slot checks every rendering needs (§6.3).
 fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
     let mut conditions = Vec::new();
+    if let Some(sessions) = agent.sessions.as_ref().filter(|sessions| sessions.background_jobs) {
+        if !sessions.enabled {
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                "background jobs require sessions.enabled: true".to_owned(),
+            ));
+        }
+        if !sessions.budget_usd.is_some_and(|budget| budget.is_finite() && budget > 0.0) {
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                "background jobs require a positive finite sessions.budgetUsd".to_owned(),
+            ));
+        }
+    }
 
     let granted = agent
         .grants
@@ -301,6 +315,12 @@ fn document(
         "tools": serde_json::to_value(&harness.tools).expect("harness tools serialize"),
         "operations": rendered_operations,
     });
+    if let Some(sessions) = agent.sessions.as_ref().filter(|sessions| sessions.background_jobs) {
+        document["backgroundJobs"] = json!({
+            "enabled": true,
+            "budgetUsd": sessions.budget_usd,
+        });
+    }
     // A harness CLI reads no Daimyo contract, so its prompt names the mounts:
     // which directories are memory, what each is for, and which are read-only
     // (§11c.3).

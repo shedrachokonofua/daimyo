@@ -13,7 +13,7 @@ export const TASK = {
   agent: "researcher",
   revision: "r-1",
   configVersion: 0,
-  deadline: "2026-10-06T21:15:00Z",
+  deadline: new Date(Date.now() + 120_000).toISOString(),
   trigger: { kind: "api", by: "user:shdrch" },
 };
 
@@ -30,7 +30,7 @@ export async function runTask(agent: Agent, operation: string, input: unknown): 
         id: 1,
         method: "message/stream",
         params: {
-          message: { kind: "message", role: "user", messageId: "m", parts: [{ kind: "data", data: { operation, input, task: TASK } }] },
+          message: { kind: "message", role: "user", messageId: "m", parts: [{ kind: "data", data: { operation, input, task: { ...TASK, deadline: new Date(Date.now() + 120_000).toISOString() } } }] },
         },
       }),
     }),

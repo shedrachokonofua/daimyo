@@ -1099,19 +1099,24 @@ describe("tool permission policies (§9.4)", () => {
       { prompt: "Review this repository" },
     );
     const [call] = recorded();
-    expect(flag(call?.argv ?? [], "--tools")).toBe("bash,read,write,edit,glob,grep");
+    expect(flag(call?.argv ?? [], "--tools")).toBe("task,wait,bash,read,write,edit,glob,grep");
     expect(call?.argv).toContain("--extension");
     expect(call?.env["DAIMYO_PERMISSION_URL"]).toBe(url);
     expect(call?.argv).not.toContain("--auto-approve");
   });
 
-  test("omp without a decision endpoint auto-approves as before", async () => {
+  test("omp retains its inherited deny guard without a decision endpoint", async () => {
     await run(agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp", permission: { url: silentEndpoint() } }), {
       prompt: "Review this repository",
     });
     const [call] = recorded();
-    expect(call?.argv).toContain("--auto-approve");
-    expect(call?.argv).not.toContain("--extension");
+    expect(call?.argv).not.toContain("--auto-approve");
+    expect(call?.argv).toContain("--extension");
+    expect(JSON.parse(call!.env["DAIMYO_TOOL_POLICY"]!)).toEqual({
+      bash: { enabled: true, policy: "allow" },
+      files: { enabled: true, policy: "allow" },
+      web: { enabled: true, policy: "allow" },
+    });
     expect(call?.env["DAIMYO_PERMISSION_URL"]).toBeUndefined();
   });
 });

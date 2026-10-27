@@ -42,6 +42,9 @@ COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 RUN npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force \
     && claude --version
+COPY harness/claude-code/install-native-jobs.ts /opt/daimyo/install-claude-native-jobs.ts
+RUN bun /opt/daimyo/install-claude-native-jobs.ts "$(npm root -g)/@anthropic-ai/claude-code/bin/claude.exe" /opt/daimyo/claude /usr/local/bin/claude \
+    && claude --version
 WORKDIR /opt/daimyo/sdk
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
 RUN bun install --frozen-lockfile --production

@@ -10,6 +10,7 @@ import { parseTaskScope, TaskContext, type TaskScope } from "./context.ts";
 import type { SessionCheckpoint, SessionHistoryEntry } from "./context.ts";
 import { CONFIG, journalEnabled, journalUrl } from "./env.ts";
 import { Blocked, TaskCanceled, TaskFailure } from "./events.ts";
+import { parseJobControlParams } from "./background-jobs.ts";
 
 /** An operation handler receives `(ctx, input)` and returns the result. */
 export type Handler = (ctx: TaskContext, input: unknown) => Promise<unknown>;
@@ -122,6 +123,7 @@ export class Agent {
   private readonly keepaliveMs: number;
   private onResumeHook: ResumeHook | undefined;
   private readonly shutdownHooks: ShutdownHook[] = [];
+  private jobControl: ((params: Record<string, unknown>) => Promise<unknown>) | undefined;
   private readonly executions = new Map<Task, { promise: Promise<void>; deadline: number }>();
   private stopping = false;
   private shutdownPromise: Promise<void> | undefined;
@@ -158,6 +160,13 @@ export class Agent {
   onShutdown(handler: ShutdownHook): ShutdownHook {
     this.shutdownHooks.push(handler);
     return handler;
+  }
+  /**
+   * Register `daimyo/jobs`. The handler answers list, output, and stop.
+   * It must not start a model turn.
+   */
+  onJobs(handler: (params: Record<string, unknown>) => Promise<unknown>): void {
+    this.jobControl = handler;
   }
 
   /** Stop accepting turns, drain task terminals, then run registered cleanup once. */
@@ -380,7 +389,23 @@ export class Agent {
     if (method === a2a.METHOD_TASKS_GET) return this.tasksGet(requestId, p);
     if (method === a2a.METHOD_TASKS_CANCEL) return this.tasksCancel(requestId, p);
     if (method === a2a.METHOD_TASKS_RESUBSCRIBE) return this.tasksResubscribe(requestId, p);
+    if (method === a2a.METHOD_JOBS) return this.jobs(requestId, p);
     return Response.json(a2a.failure(requestId, a2a.CODE_METHOD_NOT_FOUND, "Method not found"));
+  }
+  /** Job control returns one JSON-RPC result. It never opens `message/stream`. */
+  private async jobs(requestId: unknown, params: Record<string, unknown>): Promise<Response> {
+    if (this.jobControl === undefined) {
+      return Response.json(a2a.failure(requestId, a2a.CODE_METHOD_NOT_FOUND, "Method not found"));
+    }
+    try {
+      parseJobControlParams(params);
+      const result = await this.jobControl(params);
+      return Response.json(a2a.success(requestId, result));
+    } catch (err) {
+      const messageText = err instanceof Error ? err.message : "Invalid method parameters";
+      const code = messageText.startsWith("background job ") ? a2a.CODE_TASK_NOT_FOUND : a2a.CODE_INVALID_PARAMS;
+      return Response.json(a2a.failure(requestId, code, messageText));
+    }
   }
 
   private messageStream(requestId: unknown, params: Record<string, unknown>): Response {

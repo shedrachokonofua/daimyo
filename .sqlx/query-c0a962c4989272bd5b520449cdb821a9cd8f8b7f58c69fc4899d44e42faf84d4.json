@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT origin_task FROM session_jobs\n           WHERE session_id = $1 AND generation = $2 AND native_id = $3\n             AND state IN ('running', 'stopping')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "origin_task",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "session_jobs",
+            "name": "origin_task"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c0a962c4989272bd5b520449cdb821a9cd8f8b7f58c69fc4899d44e42faf84d4"
+}

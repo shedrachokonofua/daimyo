@@ -42,6 +42,516 @@ pub const STATE_DIR: &str = ".daimyo/molecule/turns";
 /// dropped (molecule §2.3).
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
 
+/// The job registry a session run holds across turns, or none.
+///
+/// Jobs exist only when the revision's compiled `sessions.backgroundJobs` is
+/// on: a session with jobs off must not advertise or accept
+/// `run_in_background`. A task workload never holds a registry.
+fn session_jobs(
+    spec: &LaunchSpec,
+    doc: &HarnessDoc,
+) -> Option<molecule_host::jobs::SessionJobs> {
+    (doc.jobs_enabled() && spec.target.workload.session().is_some())
+        .then(molecule_host::jobs::SessionJobs::new)
+}
+
+/// Posts native snapshots to the engine through the run's own API grant.
+struct JobReporter {
+    session: daimyo_types::ids::SessionId,
+    generation: String,
+    upstream: url::Url,
+    token: daimyo_types::grants::SecretString,
+    client: reqwest::Client,
+    seen: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+    pending: Arc<Mutex<std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>>>,
+    registration: Arc<Mutex<()>>,
+    reserved: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    spool: PathBuf,
+    journal: Option<Arc<Mutex<Journal>>>,
+    turn: Arc<Mutex<()>>,
+    dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// Engine job id for each native id, recorded from an accepted report.
+    ids: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+}
+
+impl Clone for JobReporter {
+    fn clone(&self) -> Self {
+        Self {
+            session: self.session.clone(),
+            generation: self.generation.clone(),
+            upstream: self.upstream.clone(),
+            token: self.token.clone(),
+            client: self.client.clone(),
+            seen: Arc::clone(&self.seen),
+            pending: Arc::clone(&self.pending),
+            registration: Arc::clone(&self.registration),
+            reserved: Arc::clone(&self.reserved),
+            spool: self.spool.clone(),
+            journal: self.journal.clone(),
+            turn: self.turn.clone(),
+            dirty: self.dirty.clone(),
+            ids: Arc::clone(&self.ids),
+        }
+    }
+}
+
+impl JobReporter {
+    fn from_spec(spec: &LaunchSpec, work: &Path, journal: Option<Arc<Mutex<Journal>>>, turn: Arc<Mutex<()>>) -> Option<Self> {
+        let session = spec.target.workload.session()?.clone();
+        let generation = spec.env.get("DAIMYO_JOB_GENERATION")?.clone();
+        let (upstream, token) = spec.grants.grants.iter().find_map(|grant| match grant {
+            IssuedGrant::DaimyoApi { upstream, token, .. } => Some((upstream.clone(), token.clone())),
+            _ => None,
+        })?;
+        let spool = work.join(".daimyo/molecule/job-reports.json");
+        let pending: std::collections::BTreeMap<String, daimyo_types::jobs::JobReport> = match std::fs::read(&spool) {
+            Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(_) => return None,
+        };
+        if pending.len() > 512 {
+            return None;
+        }
+        let pending = pending.into_iter().filter(|(_, report)| report.generation == generation).collect();
+        Some(Self {
+            pending: Arc::new(Mutex::new(pending)),
+            registration: Arc::new(Mutex::new(())),
+            reserved: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            spool,
+            journal,
+            turn,
+            dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            session,
+            generation,
+            upstream,
+            token,
+            client: reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("job report HTTP client"),
+            seen: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            ids: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        })
+    }
+
+    async fn persist(&self, reports: &std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>) -> Result<(), String> {
+        self.persist_at(&self.spool, reports).await
+    }
+
+    async fn persist_at(&self, path: &Path, reports: &std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>) -> Result<(), String> {
+        let bytes = serde_json::to_vec(reports).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(path.parent().expect("spool parent")).map_err(|error| error.to_string())?;
+        let temporary = path.with_extension("tmp");
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temporary).map_err(|error| error.to_string())?;
+        file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|error| error.to_string())?;
+        std::fs::rename(temporary, path).map_err(|error| error.to_string())?;
+        std::fs::File::open(path.parent().expect("spool parent"))
+            .and_then(|directory| directory.sync_all()).map_err(|error| error.to_string())?;
+        self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn enqueue(&self, key: String, report: daimyo_types::jobs::JobReport) -> Result<(), String> {
+        let mut pending = self.pending.lock().await;
+        if pending.len() >= 512 && !pending.contains_key(&key) {
+            return Err("background job report spool is full".to_owned());
+        }
+        if pending.get(&key).is_some_and(|prior| {
+            prior.consumed_by.is_none()
+                && (prior.job.state.is_terminal() && !report.job.state.is_terminal()
+                    || prior.job.output_cursor > report.job.output_cursor)
+        }) {
+            return Ok(());
+        }
+        pending.insert(key, report);
+        self.persist(&pending).await
+    }
+
+    fn retry(&self, period: Duration) -> tokio::task::JoinHandle<()> {
+        let reporter = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                reporter.flush().await;
+                // Foreground turns own journal segmentation. Archive only
+                // changed idle spool state, not every timer tick or POST.
+                if let Ok(_idle) = reporter.turn.try_lock() {
+                    if reporter.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        if let Some(journal) = &reporter.journal {
+                            if let Err(error) = journal.lock().await.sync().await {
+                                reporter.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+                                tracing::warn!(%error, "could not journal background reports");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    async fn flush(&self) {
+        self.flush_for_task(None).await;
+    }
+
+    async fn flush_for_task(&self, task: Option<&str>) {
+        let reports: Vec<_> = self.pending.lock().await.iter()
+            .filter(|(_, report)| task.is_none_or(|task| report.consumed_by.as_deref() == Some(task)))
+            .map(|(key, report)| (key.clone(), report.clone())).collect();
+        for (key, report) in reports {
+            let sent = match (report.consumed_by.as_ref(), report.job.delivery_error.as_ref()) {
+                (Some(_), Some(error)) => Err(error.clone()),
+                _ => self.send_report(&report).await,
+            };
+            if let Err(error) = sent {
+                if report.consumed_by.is_some() && error.starts_with("job report refused: 409") {
+                    // A released/reassigned claim must not be stolen by a
+                    // stale receipt. Retain the refusal for inspection, but
+                    // do not keep retrying a definitive engine decision.
+                    let mut pending = self.pending.lock().await;
+                    if let Some(current) = pending.get_mut(&key) {
+                        current.job.delivery_error = Some(error.clone());
+                    }
+                    let path = self.spool.with_extension("rejected.json");
+                    let rejected = match std::fs::read(&path) {
+                        Ok(bytes) => serde_json::from_slice::<std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>>(&bytes)
+                            .map_err(|error| error.to_string()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    let archived = match rejected {
+                        Ok(mut rejected) => {
+                            if let Some(current) = pending.get(&key) {
+                                rejected.insert(key.clone(), current.clone());
+                            }
+                            while rejected.len() > 256 { rejected.pop_first(); }
+                            self.persist_at(&path, &rejected).await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match archived {
+                        Ok(()) => {
+                            pending.remove(&key);
+                            if let Err(error) = self.persist(&pending).await {
+                                tracing::error!(%error, "could not journal archived receipt removal");
+                            }
+                        }
+                        Err(error) => tracing::error!(%error, "could not journal refused completion receipt"),
+                    }
+                }
+                tracing::warn!(%error, event_id = %report.event_id, "retaining background job report");
+                continue;
+            }
+            let mut pending = self.pending.lock().await;
+            if pending.get(&key).is_some_and(|current| current.event_id == report.event_id) {
+                pending.remove(&key);
+                if let Err(error) = self.persist(&pending).await {
+                    tracing::warn!(%error, "could not journal acknowledged background reports");
+                }
+            }
+        }
+    }
+
+    fn generation(&self) -> &str {
+        &self.generation
+    }
+}
+
+impl JobReporter {
+    async fn publish(
+        &self,
+        snapshot: molecule_host::bindings::molecule::agent::types::JobSnapshot,
+        task: &str,
+        turn: u32,
+    ) -> Result<Option<String>, String> {
+        let Some(report) = self.report(snapshot, task, turn).await? else {
+            return Ok(None);
+        };
+        self.send_report(&report).await.map(Some)
+    }
+
+    async fn report(
+        &self,
+        snapshot: molecule_host::bindings::molecule::agent::types::JobSnapshot,
+        task: &str,
+        turn: u32,
+    ) -> Result<Option<daimyo_types::jobs::JobReport>, String> {
+        let signature = format!("{}:{:?}:{}", job_state(snapshot.state).as_str(), snapshot.exit_code, snapshot.output_cursor);
+        {
+            let seen = self.seen.lock().await;
+            if seen.get(&snapshot.native_id).is_some_and(|prior| prior == &signature) {
+                return Ok(None);
+            }
+        }
+        let now = Utc::now();
+        let terminal = !matches!(
+            snapshot.state,
+            molecule_host::bindings::molecule::agent::types::JobState::Running
+                | molecule_host::bindings::molecule::agent::types::JobState::Stopping
+        );
+        let job = daimyo_types::jobs::BackgroundJob {
+            id: format!("native:{}:{}", self.generation, snapshot.native_id),
+            session: self.session.clone(),
+            generation: self.generation.clone(),
+            native_id: snapshot.native_id.clone(),
+            revision: 1,
+            kind: match snapshot.kind {
+                molecule_host::bindings::molecule::agent::types::JobKind::Agent => {
+                    daimyo_types::jobs::JobKind::Agent
+                }
+                molecule_host::bindings::molecule::agent::types::JobKind::Command => {
+                    daimyo_types::jobs::JobKind::Command
+                }
+            },
+            mode: job_mode(snapshot.mode),
+            origin_task: task.to_string(),
+            origin_turn: turn,
+            parent_tool_call_id: snapshot.parent_tool_call_id,
+            parent_job_id: match snapshot.parent_native_id {
+                Some(native) => Some(
+                    self.ids
+                        .lock()
+                        .await
+                        .get(&native)
+                        .cloned()
+                        .ok_or_else(|| format!("parent job {native} is not registered"))?,
+                ),
+                None => None,
+            },
+            label: snapshot.label,
+            state: match snapshot.state {
+                molecule_host::bindings::molecule::agent::types::JobState::Running => {
+                    daimyo_types::jobs::JobState::Running
+                }
+                molecule_host::bindings::molecule::agent::types::JobState::Stopping => {
+                    daimyo_types::jobs::JobState::Stopping
+                }
+                molecule_host::bindings::molecule::agent::types::JobState::Succeeded => {
+                    daimyo_types::jobs::JobState::Succeeded
+                }
+                molecule_host::bindings::molecule::agent::types::JobState::Failed => {
+                    daimyo_types::jobs::JobState::Failed
+                }
+                molecule_host::bindings::molecule::agent::types::JobState::Canceled => {
+                    daimyo_types::jobs::JobState::Canceled
+                }
+                molecule_host::bindings::molecule::agent::types::JobState::Lost => {
+                    daimyo_types::jobs::JobState::Lost
+                }
+            },
+            created_at: now,
+            started_at: Some(now),
+            ended_at: terminal.then_some(now),
+            command: snapshot.command,
+            cwd: snapshot.cwd,
+            exit_code: snapshot.exit_code,
+            summary: snapshot.summary,
+            result: snapshot.result_json.as_deref().and_then(|text| serde_json::from_str(text).ok()),
+            output_cursor: Some(snapshot.output_cursor),
+            output_snapshot: snapshot.output_snapshot.map(job_output_snapshot),
+            delivery_error: None,
+        };
+        let report = daimyo_types::jobs::JobReport {
+            generation: self.generation.clone(),
+            event_id: format!("{}:{}:{signature}", self.generation, job.native_id),
+            job,
+            consumed_by: None,
+        };
+        Ok(Some(report))
+    }
+
+    async fn send_report(&self, report: &daimyo_types::jobs::JobReport) -> Result<String, String> {
+        let url = self
+            .upstream
+            .join(&format!("v1/sessions/{}/job-events", self.session))
+            .expect("session job URL");
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(self.token.expose())
+            .json(&report)
+            .send()
+            .await;
+        let response = response.map_err(|error| format!("job report failed: {error}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("job report refused: {status} {body}"));
+        }
+        let stored = response
+            .json::<daimyo_types::jobs::BackgroundJob>()
+            .await
+            .map_err(|error| format!("job report response: {error}"))?;
+        if report.consumed_by.is_none() {
+            let signature = format!("{}:{:?}:{}", report.job.state.as_str(), report.job.exit_code, report.job.output_cursor.unwrap_or(0));
+            self.seen.lock().await.insert(report.job.native_id.clone(), signature);
+            self.ids.lock().await.insert(report.job.native_id.clone(), stored.id.clone());
+            if report.job.state.is_terminal() {
+                self.reserved.lock().await.remove(&report.job.native_id);
+            }
+        }
+        Ok(stored.id)
+    }
+
+    /// Acknowledges deliveries the admitted turn placed in model context.
+    /// The report names the admitted task as `consumedBy`; the engine resolves
+    /// the stored job id and refuses a delivery that task did not claim. The
+    /// event id is stable per task and delivery, so a retried turn is
+    /// idempotent rather than a second receipt.
+    async fn receipts(
+        &self,
+        deliveries: &[daimyo_types::jobs::JobDelivery],
+        task: &str,
+    ) -> Result<(), String> {
+        if deliveries.is_empty() { return Ok(()); }
+        let mut pending = self.pending.lock().await;
+        let additional = deliveries.iter().filter(|delivery| !pending.contains_key(&format!("receipt:{}", delivery.id))).count();
+        if pending.len() + additional > 512 {
+            return Err("background job report spool is full".to_owned());
+        }
+        for delivery in deliveries {
+            pending.insert(format!("receipt:{}", delivery.id), daimyo_types::jobs::JobReport {
+                generation: self.generation.clone(),
+                event_id: format!("{}:receipt:{task}:{}", self.generation, delivery.id),
+                job: delivery.job.clone(),
+                consumed_by: Some(task.to_string()),
+            });
+        }
+        self.persist(&pending).await
+
+    }
+
+    async fn snapshot(
+        &self,
+        native: molecule_host::bindings::molecule::agent::types::JobSnapshot,
+        origin: molecule_host::jobs::JobOrigin,
+    ) -> daimyo_types::jobs::BackgroundJob {
+        let now = Utc::now();
+        let terminal = !matches!(
+            native.state,
+            molecule_host::bindings::molecule::agent::types::JobState::Running
+                | molecule_host::bindings::molecule::agent::types::JobState::Stopping
+        );
+        daimyo_types::jobs::BackgroundJob {
+            id: format!("native:{}:{}", self.generation, native.native_id),
+            session: self.session.clone(),
+            generation: self.generation.clone(),
+            native_id: native.native_id,
+            revision: 1,
+            kind: match native.kind {
+                molecule_host::bindings::molecule::agent::types::JobKind::Agent => {
+                    daimyo_types::jobs::JobKind::Agent
+                }
+                molecule_host::bindings::molecule::agent::types::JobKind::Command => {
+                    daimyo_types::jobs::JobKind::Command
+                }
+            },
+            mode: job_mode(native.mode),
+            origin_task: origin.task,
+            origin_turn: origin.turn,
+            parent_tool_call_id: native.parent_tool_call_id,
+            // The registered engine id of the parent, never its native id:
+            // an unregistered parent means this job was never reported either.
+            parent_job_id: match native.parent_native_id {
+                Some(parent) => self.ids.lock().await.get(&parent).cloned(),
+                None => None,
+            },
+            label: native.label,
+            state: job_state(native.state),
+            created_at: now,
+            started_at: Some(now),
+            ended_at: terminal.then_some(now),
+            command: native.command,
+            cwd: native.cwd,
+            exit_code: native.exit_code,
+            summary: native.summary,
+            result: native
+                .result_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok()),
+            output_cursor: Some(native.output_cursor),
+            output_snapshot: native.output_snapshot.map(job_output_snapshot),
+            delivery_error: None,
+        }
+    }
+}
+struct ReportingObserver {
+    reporter: JobReporter,
+}
+
+#[async_trait::async_trait]
+impl molecule_host::jobs::JobObserver for ReportingObserver {
+    async fn registered(
+        &self,
+        origin: molecule_host::jobs::JobOrigin,
+        snapshot: molecule_host::bindings::molecule::agent::types::JobSnapshot,
+    ) -> Result<(), String> {
+        let _registration = self.reporter.registration.lock().await;
+        if self.reporter.reserved.lock().await.len() + self.reporter.pending.lock().await.len() >= 256 {
+            return Err("background job report retention limit reached".to_owned());
+        }
+        let native_id = snapshot.native_id.clone();
+        self.reporter.publish(snapshot, &origin.task, origin.turn).await?;
+        self.reporter.reserved.lock().await.insert(native_id);
+        Ok(())
+    }
+
+    /// A terminal snapshot reported here is what lets the engine claim and
+    /// deliver the completion after the reply that started the job has ended.
+    /// The origin is the one the registry captured at registration; the
+    /// engine keeps that task and turn unchanged for the job's lifetime.
+    async fn changed(
+        &self,
+        origin: molecule_host::jobs::JobOrigin,
+        snapshot: molecule_host::bindings::molecule::agent::types::JobSnapshot,
+    ) -> Result<(), String> {
+        if let Some(report) = self.reporter.report(snapshot, &origin.task, origin.turn).await? {
+            self.reporter.enqueue(format!("job:{}", report.job.native_id), report).await?;
+        }
+        Ok(())
+    }
+}
+
+
+fn job_state(
+    state: molecule_host::bindings::molecule::agent::types::JobState,
+) -> daimyo_types::jobs::JobState {
+    use daimyo_types::jobs::JobState;
+    use molecule_host::bindings::molecule::agent::types::JobState as Native;
+    match state {
+        Native::Running => JobState::Running,
+        Native::Stopping => JobState::Stopping,
+        Native::Succeeded => JobState::Succeeded,
+        Native::Failed => JobState::Failed,
+        Native::Canceled => JobState::Canceled,
+        Native::Lost => JobState::Lost,
+    }
+}
+
+/// A named service keeps `mode: service`; finite commands and agents omit it.
+fn job_mode(
+    mode: molecule_host::bindings::molecule::agent::types::JobMode,
+) -> Option<daimyo_types::jobs::JobMode> {
+    match mode {
+        molecule_host::bindings::molecule::agent::types::JobMode::Service => {
+            Some(daimyo_types::jobs::JobMode::Service)
+        }
+        molecule_host::bindings::molecule::agent::types::JobMode::Finite => None,
+    }
+}
+
+/// A snapshot travels with its retained tail: `baseCursor` is the absolute
+/// offset of the tail's first byte and `eof` is monotone, so a reader can tell
+/// a partial tail from the whole output without paging the log.
+fn job_output_snapshot(
+    tail: molecule_host::bindings::molecule::agent::types::JobOutputSnapshot,
+) -> daimyo_types::jobs::JobOutputSnapshot {
+    daimyo_types::jobs::JobOutputSnapshot {
+        base_cursor: tail.base_cursor,
+        text: tail.text,
+        eof: tail.eof,
+    }
+}
+
 /// Default model turns per run when the harness sets no `maxTurns`.
 const DEFAULT_MAX_TURNS: u32 = 100;
 
@@ -126,7 +636,12 @@ pub struct Run {
     state: Mutex<SessionState>,
     tasks: RwLock<Vec<TaskRecord>>,
     /// One turn at a time: a session's turns are sequential (§11a.3).
-    turn: Mutex<()>,
+    turn: Arc<Mutex<()>>,
+    /// Jobs that survive a turn's Wasmtime store. Absent on a task run.
+    jobs: Option<molecule_host::jobs::SessionJobs>,
+    /// Posts job snapshots through the run's Daimyo API grant.
+    reporter: Option<JobReporter>,
+    report_retry: Option<tokio::task::JoinHandle<()>>,
     /// Set once the run is being torn down: a turn still finishing must not
     /// journal the workspace its teardown is about to delete.
     removed: std::sync::atomic::AtomicBool,
@@ -146,6 +661,14 @@ pub enum RunError {
     NotCancelable,
 }
 
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Some(retry) = &self.report_retry {
+            retry.abort();
+        }
+    }
+}
+
 impl Run {
     /// A run over prepared `dirs`.
     #[allow(clippy::too_many_arguments)]
@@ -157,9 +680,33 @@ impl Run {
         dirs: RunDirs,
         journal: Option<Journal>,
         secret: String,
-    ) -> Self {
+    ) -> Result<Self, crate::pool::CreateError> {
         let grants = Arc::new(GrantsCell::new(spec.grants.clone()));
-        Self {
+        let jobs = session_jobs(&spec, &doc);
+        let journal = journal.map(|journal| Arc::new(Mutex::new(journal)));
+        let turn = Arc::new(Mutex::new(()));
+        let reporter = JobReporter::from_spec(&spec, &dirs.work, journal.clone(), turn.clone());
+        match (&jobs, &reporter) {
+            (Some(jobs), Some(reporter)) => {
+                // The observer is installed once, before any turn. Each job's
+                // origin is captured at insertion from the reply that started
+                // it and carried on every later report unchanged.
+                jobs.set_observer(Arc::new(ReportingObserver {
+                    reporter: reporter.clone(),
+                }));
+            }
+            (Some(_), None) => {
+                return Err(crate::pool::CreateError::Invalid(
+                    "session background jobs need the engine job report grant".to_owned(),
+                ));
+            }
+            (None, _) => {}
+        }
+        let report_retry = reporter.as_ref().filter(|_| jobs.is_some())
+            .map(|reporter| reporter.retry(Duration::from_secs(2)));
+
+        Ok(Self {
+            report_retry,
             workload: spec.target.workload.to_string(),
             secret,
             deadline: spec.deadline,
@@ -169,13 +716,15 @@ impl Run {
             agent,
             shared,
             dirs,
-            journal: journal.map(|journal| Arc::new(Mutex::new(journal))),
+            journal,
             state: Mutex::new(SessionState { latest: None }),
             tasks: RwLock::new(Vec::new()),
-            turn: Mutex::new(()),
+            turn,
+            jobs,
+            reporter,
             removed: std::sync::atomic::AtomicBool::new(false),
             spec,
-        }
+        })
     }
 
     /// The run's journal, when its grants carry a sink.
@@ -220,6 +769,12 @@ impl Run {
     pub async fn retire(&self) {
         self.removed
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(jobs) = &self.jobs {
+            jobs.stop_session().await;
+        }
+        if let Some(retry) = &self.report_retry {
+            retry.abort();
+        }
         self.cancel_all().await;
         let bound = CANCEL_GRACE + Duration::from_secs(10);
         if tokio::time::timeout(bound, self.turn.lock()).await.is_err() {
@@ -230,6 +785,85 @@ impl Run {
     /// Whether the run is being torn down.
     fn retired(&self) -> bool {
         self.removed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Launch generation for this run's jobs, when the engine set one.
+    pub fn generation(&self) -> Option<&str> {
+        self.reporter.as_ref().map(|reporter| reporter.generation())
+    }
+
+
+    /// What this runtime can actually do with session jobs, for the engine's
+    /// fail-closed handshake. Agent and command kinds. A command launched
+    /// with a name and a stdout readiness pattern is a service: readiness is
+    /// reported on its snapshot, distinct from exit.
+    pub fn job_capability(&self) -> daimyo_types::jobs::BackgroundJobCapability {
+        match &self.jobs {
+            Some(_) => daimyo_types::jobs::BackgroundJobCapability {
+                supported: true,
+                kinds: vec![
+                    daimyo_types::jobs::JobKind::Agent,
+                    daimyo_types::jobs::JobKind::Command,
+                ],
+            },
+            None => daimyo_types::jobs::BackgroundJobCapability {
+                supported: false,
+                kinds: Vec::new(),
+            },
+        }
+    }
+
+    /// Native jobs of this generation. Control uses this instead of a model turn.
+    pub async fn list_jobs(&self) -> Vec<daimyo_types::jobs::BackgroundJob> {
+        let Some(jobs) = &self.jobs else {
+            return Vec::new();
+        };
+        let Some(reporter) = &self.reporter else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for snapshot in jobs.list().await {
+            let origin = jobs
+                .origin(&snapshot.native_id)
+                .await
+                .unwrap_or_default();
+            out.push(reporter.snapshot(snapshot, origin).await);
+        }
+        out
+    }
+
+    /// Output retained for one native job.
+    pub async fn job_output(
+        &self,
+        native_id: &str,
+        cursor: u64,
+        limit: u64,
+    ) -> Option<daimyo_types::jobs::JobOutput> {
+        let jobs = self.jobs.as_ref()?;
+        let output = jobs.output(native_id, cursor, limit).await?;
+        Some(daimyo_types::jobs::JobOutput {
+            text: output.text,
+            cursor: output.cursor,
+            next_cursor: output.next_cursor,
+            eof: output.eof,
+            gap: match (output.gap_from, output.gap_to) {
+                (Some(from), Some(to)) => Some(daimyo_types::jobs::JobOutputGap { from, to }),
+                _ => None,
+            },
+        })
+    }
+
+    /// Stop one native job. A foreground reply cancel does not call this.
+    pub async fn stop_job(&self, native_id: &str) -> Option<daimyo_types::jobs::BackgroundJob> {
+        let jobs = self.jobs.as_ref()?;
+        let reporter = self.reporter.as_ref()?;
+        let origin = jobs.origin(native_id).await.unwrap_or_default();
+        let snapshot = jobs.stop(native_id).await?;
+        reporter
+            .publish(snapshot.clone(), &origin.task, origin.turn)
+            .await
+            .ok();
+        Some(reporter.snapshot(snapshot, origin).await)
     }
 
     /// `message/stream`: starts the turn and returns its live stream.
@@ -487,10 +1121,36 @@ impl Run {
 /// The run's model provider, noting when the agent first calls it: the
 /// instance has started and the agent loop is up by then. The time is set
 /// at runtime, once, so a `OnceLock` holds it.
+struct DeliveryAdmission {
+    reporter: Option<JobReporter>,
+    deliveries: Vec<daimyo_types::jobs::JobDelivery>,
+    task: daimyo_types::ids::TaskId,
+    admitted: tokio::sync::OnceCell<()>,
+    seen: std::sync::atomic::AtomicBool,
+}
+
+impl DeliveryAdmission {
+    async fn accept(&self) {
+        self.seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.admitted.get_or_init(|| async {
+            let task = self.task.to_string();
+            if let Some(reporter) = &self.reporter {
+                if let Err(error) = reporter.receipts(&self.deliveries, &task).await {
+                    tracing::error!(%error, "completions were admitted; retaining their receipts for retry");
+                }
+                // Only this batch gets an immediate attempt. Slow reports
+                // cannot hold the admitted model stream indefinitely.
+                let _ = tokio::time::timeout(Duration::from_secs(2), reporter.flush_for_task(Some(&task))).await;
+            }
+        }).await;
+    }
+}
+
 struct TimedModel {
     inner: Arc<dyn molecule_host::hooks::ModelProvider>,
     started: Instant,
     first_call: Arc<std::sync::OnceLock<Duration>>,
+    admission: Arc<DeliveryAdmission>,
 }
 
 #[async_trait::async_trait]
@@ -500,7 +1160,11 @@ impl molecule_host::hooks::ModelProvider for TimedModel {
         request: molecule_host::hooks::ChatRequest,
     ) -> anyhow::Result<Box<dyn molecule_host::hooks::ModelCompletionStream>> {
         let _ = self.first_call.set(self.started.elapsed());
-        self.inner.complete(request).await
+        let stream = self.inner.complete(request).await?;
+        // No receipt may precede actual provider context admission. Every
+        // completion in this prompt is seen before any individual receipt.
+        self.admission.accept().await;
+        Ok(stream)
     }
 }
 
@@ -548,6 +1212,59 @@ struct Turn {
 }
 
 impl Turn {
+    async fn publish_jobs(&self, jobs: &molecule_host::jobs::SessionJobs) {
+        let Some(reporter) = &self.run.reporter else {
+            return;
+        };
+        for snapshot in jobs.list().await {
+            let origin = jobs
+                .origin(&snapshot.native_id)
+                .await
+                .unwrap_or_default();
+            if let Err(error) = reporter
+                .publish(snapshot, &origin.task, origin.turn)
+                .await
+            {
+                tracing::warn!(%error, "job snapshot was not accepted; it remains registered");
+            }
+        }
+    }
+
+    /// Records that this admitted turn placed these completions in model
+    /// context. The engine claims a completion for one task; the registry
+    /// refuses a second placement, so one completion never enters two model
+    /// contexts. A refusal is a contract fault, not something to paper over.
+    async fn place_deliveries(
+        &self,
+        deliveries: &[daimyo_types::jobs::JobDelivery],
+        engine_task: &daimyo_types::ids::TaskId,
+    ) -> Result<(), String> {
+        if deliveries.is_empty() {
+            return Ok(());
+        }
+        let Some(jobs) = &self.run.jobs else {
+            return Err(
+                "background job deliveries arrived on a run without session jobs".to_string(),
+            );
+        };
+        // The runtime acknowledges by its own `{id, native-id}` pair; an
+        // engine receipt carries the whole snapshot.
+        let acknowledged: Vec<_> = deliveries
+            .iter()
+            .map(|delivery| {
+                molecule_host::bindings::molecule::agent::types::JobDelivery {
+                    id: delivery.id.clone(),
+                    native_id: delivery.job.native_id.clone(),
+                }
+            })
+            .collect();
+        jobs.deliver(&acknowledged, &engine_task.to_string())
+            .await
+            .map(|_| ())
+    }
+
+
+
     /// Runs the agent once and returns how the turn ended.
     async fn execute(
         &self,
@@ -560,7 +1277,22 @@ impl Turn {
         let started = Instant::now();
         let session = message.task.session.as_ref();
         let turn_number = session.map(|session| session.turn);
-
+        let deliveries: &[daimyo_types::jobs::JobDelivery] = session
+            .and_then(|session| session.background_jobs.as_ref())
+            .map(|context| context.deliveries.as_slice())
+            .unwrap_or(&[]);
+        // A delivery batch is bound to the generation the engine admitted it
+        // under. Refuse one from another generation before it reaches the
+        // registry or a prompt, even if the engine's own check is bypassed.
+        if let Some(context) = session.and_then(|session| session.background_jobs.as_ref()) {
+            let expected = run.reporter.as_ref().map(JobReporter::generation);
+            if expected != Some(context.generation.as_str()) {
+                return failed(
+                    "background job deliveries belong to another generation".to_string(),
+                );
+            }
+        }
+        let job_origin = message.task.trigger.kind == daimyo_types::task::TriggerKind::Job;
         if let (Some(journal), Some(turn)) = (&run.journal, turn_number)
             && let Err(error) = offload(async { journal.lock().await.begin_turn(turn).await })
         {
@@ -568,7 +1300,7 @@ impl Turn {
         }
 
         let (state, history) = run.session_start(session).await;
-        let input = match render_prompt(&operation, &message.input, &history) {
+        let input = match render_prompt(&operation, &message.input, &history, deliveries, job_origin) {
             Ok(prompt) => prompt,
             Err(error) => return failed(error),
         };
@@ -607,6 +1339,16 @@ impl Turn {
             session: state,
         };
 
+        if let Err(error) = self.place_deliveries(deliveries, &message.task.id).await {
+            return failed(error);
+        }
+        let admission = Arc::new(DeliveryAdmission {
+            reporter: run.reporter.clone(),
+            deliveries: deliveries.to_vec(),
+            task: message.task.id.clone(),
+            admitted: tokio::sync::OnceCell::new(),
+            seen: std::sync::atomic::AtomicBool::new(false),
+        });
         let control = RunControl::new();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let first_call = Arc::new(std::sync::OnceLock::new());
@@ -628,20 +1370,47 @@ impl Turn {
                 ),
                 started,
                 first_call: first_call.clone(),
+                admission: admission.clone(),
             }))
             .policy_hook(Arc::new(Policy::new(run.grants.clone(), control.clone())))
-            .event_sink(Arc::new(Events::new(events_tx)))
+            .event_sink(Arc::new(Events::new(events_tx, run.jobs.clone())))
             .git_remote(Arc::new(GrantGit::new(
                 run.grants.clone(),
                 run.shared.git_client.clone(),
             )))
             .spawn_policy(run.shared.spawn)
             .agent_env(run.agent_env());
+        let foreground = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        config = config.foreground_cancel(foreground.clone());
+        // A job started in this turn is bounded by the run, not by the reply:
+        // the run's deadline is the session's, so the job outlives the turn.
+        let job_deadline = (run.deadline - Utc::now())
+            .to_std()
+            .map(|left| Instant::now() + left)
+            .unwrap_or_else(|_| Instant::now());
+        config = config.job_deadline(job_deadline);
+        if let Some(generation) = run.generation() {
+            config = config.job_generation(generation);
+        }
+        if let Some(jobs) = &run.jobs {
+            config = config.jobs(jobs.clone());
+        }
         if run.mcp.any() {
             config = config.tool_provider(run.mcp.clone());
         }
         if let Some(skills) = &run.dirs.skills {
             config = config.skills_dir(skills.clone());
+        }
+        // Bind the reply before the host starts: a job registered by the very
+        // first tool call must already see this turn's origin and cancel flag.
+        if let Some(jobs) = &run.jobs {
+            jobs.begin_reply(
+                foreground.clone(),
+                molecule_host::jobs::JobOrigin {
+                    task: message.task.id.to_string(),
+                    turn: turn_number.unwrap_or(0),
+                },
+            );
         }
         let workspace = Workspace::new(run.dirs.work.clone(), WorkspaceMode::ReadWrite);
         let mut handle = Host::new(config).run_agent_with_control(
@@ -655,26 +1424,50 @@ impl Turn {
         tracing::info!(workload = %run.workload, task = %self.task_id, turn = ?turn_number,
             start_ms = started.elapsed().as_millis() as u64, "turn started");
 
-        // The handle's own event queue closes when the run's store is gone,
-        // which is the completion signal; events themselves arrive through
-        // the run's sink, which never drops one.
+        // Detached children retain the event sink, so queue closure does
+        // not identify the root reply's completion. Drain its duplicate
+        // events, but finish on the root execution signal instead.
         let mut done = handle.events();
         let mut first_event = None;
+        if let Some(jobs) = &run.jobs {
+            self.publish_jobs(jobs).await;
+        }
         loop {
             tokio::select! {
-                tagged = done.recv() => if tagged.is_none() { break },
+                _ = handle.finished() => break,
+                Some(_) = done.recv() => {},
                 Some(event) = events_rx.recv() => {
                     first_event.get_or_insert_with(|| started.elapsed());
                     self.forward(event, turn_number).await;
+                    if let Some(jobs) = &run.jobs {
+                        self.publish_jobs(jobs).await;
+                    }
                 }
                 changed = cancel.changed() => {
                     if changed.is_ok() && *cancel.borrow() {
+                        foreground.store(true, std::sync::atomic::Ordering::SeqCst);
                         handle.cancel("canceled by daimyo");
+                        if let Some(jobs) = &run.jobs {
+                            jobs.end_reply().await;
+                        }
                     }
                 }
             }
         }
+        if let Some(jobs) = &run.jobs {
+            jobs.end_reply().await;
+            self.publish_jobs(jobs).await;
+        }
         let outcome = handle.join().await;
+        if !admission.seen.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(jobs) = &run.jobs {
+                let placed: Vec<_> = deliveries.iter().map(|delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
+                    id: delivery.id.clone(),
+                    native_id: delivery.job.native_id.clone(),
+                }).collect();
+                jobs.unplace(&placed, &message.task.id.to_string()).await;
+            }
+        }
         while let Ok(event) = events_rx.try_recv() {
             self.forward(event, turn_number).await;
         }
@@ -834,6 +1627,171 @@ fn status_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report_fixture(native: &str) -> daimyo_types::jobs::JobReport {
+        serde_json::from_value(json!({
+            "generation": "generation-1", "eventId": format!("terminal:{native}"),
+            "job": {
+                "id": format!("engine:{native}"), "session": "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+                "generation": "generation-1", "nativeId": native, "revision": 1,
+                "kind": "command", "originTask": "origin", "originTurn": 1,
+                "parentToolCallId": "tool-1", "label": native, "state": "succeeded",
+                "createdAt": "2026-10-06T21:15:00Z", "outputCursor": 5,
+                "outputSnapshot": {"baseCursor": 0, "text": "done!", "eof": true}
+            }
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn refused_receipt_is_journaled_without_retrying_or_consuming_live_capacity() {
+        let (reporter, reports, server) = reporter_fixture().await;
+        let mut report = report_fixture("one");
+        report.consumed_by = Some("old-task".to_owned());
+        report.job.delivery_error = Some("job report refused: 409 Conflict released claim".to_owned());
+        reporter.enqueue("receipt:one".to_owned(), report.clone()).await.unwrap();
+        reporter.flush().await;
+        assert!(reporter.pending.lock().await.is_empty());
+        assert!(reports.lock().await.is_empty());
+        let rejected: std::collections::BTreeMap<String, daimyo_types::jobs::JobReport> = serde_json::from_slice(
+            &std::fs::read(reporter.spool.with_extension("rejected.json")).unwrap()
+        ).unwrap();
+        assert_eq!(rejected["receipt:one"], report);
+        reporter.flush().await;
+        assert!(reports.lock().await.is_empty());
+        server.abort();
+        std::fs::remove_dir_all(reporter.spool.parent().unwrap()).unwrap();
+    }
+
+    async fn reporter_fixture() -> (JobReporter, Arc<Mutex<Vec<daimyo_types::jobs::JobReport>>>, tokio::task::JoinHandle<()>) {
+        let reports = Arc::new(Mutex::new(Vec::<daimyo_types::jobs::JobReport>::new()));
+        let captured = reports.clone();
+        let app = axum::Router::new().route("/v1/sessions/{session}/job-events", axum::routing::post(
+            move |axum::Json(report): axum::Json<daimyo_types::jobs::JobReport>| {
+                let captured = captured.clone();
+                async move {
+                    let mut reports = captured.lock().await;
+                    reports.push(report.clone());
+                    // First lifecycle POST, or first receipt for delivery two,
+                    // fails. Stable retries must retain both records.
+                    let fail = (report.consumed_by.is_none() && reports.len() == 1)
+                        || (report.event_id.ends_with(":two") && reports.iter().filter(|prior| prior.event_id == report.event_id).count() == 1);
+                    if fail {
+                        (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error": "retry"})))
+                    } else {
+                        (axum::http::StatusCode::OK, axum::Json(serde_json::to_value(report.job).unwrap()))
+                    }
+                }
+            }
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let reporter = JobReporter {
+            session: daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            generation: "generation-1".to_owned(),
+            upstream: format!("http://{address}/").parse().unwrap(),
+            token: daimyo_types::grants::SecretString::new("test-token"),
+            client: reqwest::Client::new(),
+            seen: Arc::new(Mutex::new(Default::default())),
+            ids: Arc::new(Mutex::new(Default::default())),
+            pending: Arc::new(Mutex::new(Default::default())),
+            registration: Arc::new(Mutex::new(())),
+            reserved: Arc::new(Mutex::new(Default::default())),
+            spool: std::env::temp_dir().join(format!("molecule-reports-{}", ulid::Ulid::generate())).join("reports.json"),
+            journal: None,
+            turn: Arc::new(Mutex::new(())),
+            dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        (reporter, reports, server)
+    }
+
+    #[tokio::test]
+    async fn idle_terminal_report_retries_after_503_without_a_turn() {
+        let (reporter, reports, server) = reporter_fixture().await;
+        let report = report_fixture("one");
+        reporter.enqueue("job:one".to_owned(), report.clone()).await.unwrap();
+        reporter.flush().await;
+        assert_eq!(reports.lock().await.len(), 1);
+        let durable: std::collections::BTreeMap<String, daimyo_types::jobs::JobReport> =
+            serde_json::from_slice(&std::fs::read(&reporter.spool).unwrap()).unwrap();
+        assert_eq!(durable["job:one"], report);
+        let worker = reporter.retry(Duration::from_millis(1));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !reporter.pending.lock().await.is_empty() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let received = reports.lock().await;
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0], received[1]);
+        assert_eq!(received[1].job.output_snapshot.as_ref().unwrap().text, "done!");
+        drop(received);
+        worker.abort(); server.abort();
+        std::fs::remove_dir_all(reporter.spool.parent().unwrap()).unwrap();
+    }
+
+    struct AdmissionProvider { accept: bool }
+    struct EmptyModelStream;
+
+    #[async_trait::async_trait]
+    impl molecule_host::hooks::ModelCompletionStream for EmptyModelStream {
+        async fn next_delta(&mut self) -> anyhow::Result<Option<molecule_host::hooks::ModelDelta>> { Ok(None) }
+        async fn finish(&mut self) -> anyhow::Result<molecule_host::hooks::Completion> { anyhow::bail!("empty test stream has no completion") }
+    }
+
+    #[async_trait::async_trait]
+    impl molecule_host::hooks::ModelProvider for AdmissionProvider {
+        async fn complete(&self, request: molecule_host::hooks::ChatRequest) -> anyhow::Result<Box<dyn molecule_host::hooks::ModelCompletionStream>> {
+            assert_eq!(request.messages[0].content, "completion one; completion two");
+            if !self.accept { anyhow::bail!("provider refused context"); }
+            Ok(Box::new(EmptyModelStream))
+        }
+    }
+
+    #[tokio::test]
+    async fn receipts_follow_context_admission_and_partial_failure_retries_only_unaccepted() {
+        use molecule_host::hooks::ModelProvider;
+        let (reporter, reports, server) = reporter_fixture().await;
+        // The engine admission and A2A transport task are deliberately
+        // distinct: only the engine identity may claim a delivery.
+        let engine_task = daimyo_types::ids::TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V1").unwrap();
+        let transport_task = "01J9Z8GYB2M3N4P5Q6R7S8T9V2";
+        let admission = Arc::new(DeliveryAdmission {
+            reporter: Some(reporter.clone()), task: engine_task.clone(),
+            deliveries: ["one", "two"].into_iter().map(|id| daimyo_types::jobs::JobDelivery {
+                id: id.to_owned(), job: report_fixture(id).job,
+            }).collect(),
+            admitted: tokio::sync::OnceCell::new(), seen: std::sync::atomic::AtomicBool::new(false),
+        });
+        let request = || molecule_host::hooks::ChatRequest {
+            messages: vec![molecule_host::hooks::Message {
+                role: molecule_host::hooks::Role::User, content: "completion one; completion two".to_owned(),
+                reasoning: None, tool_calls: Vec::new(), tool_call_id: None,
+            }], tools: Vec::new(), max_tokens: None, tool_choice: molecule_host::hooks::ToolChoice::Auto,
+        };
+        let mut model = TimedModel {
+            inner: Arc::new(AdmissionProvider { accept: false }), started: Instant::now(),
+            first_call: Arc::new(std::sync::OnceLock::new()), admission: admission.clone(),
+        };
+        assert!(model.complete(request()).await.is_err());
+        assert!(reports.lock().await.is_empty());
+        assert!(reporter.pending.lock().await.is_empty());
+        assert!(!admission.seen.load(std::sync::atomic::Ordering::SeqCst));
+        model.inner = Arc::new(AdmissionProvider { accept: true });
+        assert!(model.complete(request()).await.is_ok());
+        assert!(admission.seen.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(reporter.pending.lock().await.len(), 1);
+        reporter.flush().await;
+        assert!(reporter.pending.lock().await.is_empty());
+        let received = reports.lock().await;
+        assert_eq!(received.len(), 3);
+        assert!(received.iter().all(|report| report.consumed_by.as_deref() == Some(engine_task.as_str())));
+        assert!(received.iter().all(|report| report.consumed_by.as_deref() != Some(transport_task)));
+        assert!(received.iter().all(|report| report.event_id.contains(engine_task.as_str()) && !report.event_id.contains(transport_task)));
+        assert_eq!(received[1], received[2]);
+        assert_ne!(received[0].event_id, received[1].event_id);
+        drop(received);
+        server.abort();
+        std::fs::remove_dir_all(reporter.spool.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn budget_refusals_fail_with_reason_budget() {

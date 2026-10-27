@@ -100,6 +100,23 @@ that went cold before any message wrote its transcript. A live prewarmed process
 still serves its first turn normally. Omp one-shot tasks and Claude Code resume
 by native session id without a transcript-path check.
 
+Enabled session `backgroundJobs` keep native commands, subagents and named
+services alive between replies. The engine owns completion admission; native
+lifecycle reports do not start model turns. Job origins and delivery receipts
+use the engine task id (`ctx.task.id`), not the A2A transport id (`ctx.taskId`).
+The runtime receives completions only in an admitted prompt and reports its
+receipt after prompt acceptance. Idle lifecycle frames update the session job
+registry and persist bounded output tails for reads after runtime loss.
+
+The omp image installs frozen dependencies, verifies source and patch checksums,
+and applies its pinned 18.13.0 patch without fuzz before executing the source
+entrypoint. Only opted-in root sessions defer native results; standalone tasks
+and default sessions keep native completion delivery. A native launch waits for
+durable registration before work starts. Immutable per-job context attributes
+tool permission checks and MCP requests to that origin across later replies.
+The registry keeps monotone retained-output offsets and places every attached
+completion in bounded model context before recording its receipt.
+
 ```sh
 bun test            # contract, adapter, and harness runner tests
                     # (tests/harness-{claude,omp}.test.ts drive the real

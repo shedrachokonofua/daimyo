@@ -1290,6 +1290,8 @@ async fn tool_approval_sweep_expiry_and_owner_cancel_are_audited_once() {
                 assignees: vec!["user:shdrch".to_owned()],
                 decisions: vec!["allow_once".to_owned(), "deny".to_owned()],
                 expires_at: deadline,
+                job_id: None,
+                job_generation: None,
             },
         )
         .await
@@ -2495,4 +2497,116 @@ async fn flagged_locked_workflow_retries_before_sixty_second_backstop() {
         .await;
     shutdown.cancel();
     handle.await.unwrap();
+}
+
+
+#[tokio::test]
+async fn a_background_approval_keeps_its_origin_after_a_later_turn_starts() {
+    use daimyo_store::{session_jobs, sessions, tasks};
+    use daimyo_types::ids::SessionId;
+    use daimyo_types::jobs::{BackgroundJob, JobKind, JobReport, JobState};
+    use daimyo_types::session::SessionState;
+    use daimyo_types::tool_policy::ToolDecision;
+    use daimyo_types::workload::Workload;
+    use daimyo_workflow::{ToolCall, ToolCallOutcome};
+
+    let world = World::new(&[]).await;
+    let session = SessionId::generate();
+    let origin = TaskId::generate();
+    let later = TaskId::generate();
+    let now = chrono::Utc::now();
+    let mut tx = world.store.engine_tx().await.unwrap();
+    sessions::insert(&mut tx, &sessions::NewSession {
+        id: session.clone(), org: ORG.parse().unwrap(), project: PROJECT.parse().unwrap(),
+        agent: "siege".parse().unwrap(), revision: "r-1".parse().unwrap(),
+        turn_operation: "review".parse().unwrap(), owner: "user:shdrch".into(),
+        state: SessionState::Hot, idle_ttl_s: 600, max_lifetime_s: 3600,
+        expires_at: now + chrono::Duration::hours(1),
+    }).await.unwrap();
+    sessions::assign_job_generation(&mut tx, &session, "gen-approval").await.unwrap();
+    for (task, turn, state) in [(&origin, 1, TaskState::Succeeded), (&later, 2, TaskState::Running)] {
+        tasks::insert(&mut tx, &tasks::NewTask {
+            id: task.clone(), org: ORG.parse().unwrap(), project: PROJECT.parse().unwrap(),
+            agent: "siege".parse().unwrap(), operation: "review".parse().unwrap(),
+            revision: "r-1".parse().unwrap(), state, input: json!({}),
+            trigger: json!({"kind":"api", "by":"user:shdrch"}), principal: "user:shdrch".into(),
+            act: None, deadline: now + chrono::Duration::minutes(5),
+            session_id: Some(session.to_string()), files: json!([]), outcome: None,
+            endpoint: None, config_version: 0, fingerprint: None, turn: Some(turn), parent_turn: None,
+        }).await.unwrap();
+    }
+    let job = BackgroundJob {
+        id: "ignored-native-id".into(), session: session.clone(), generation: "gen-approval".into(),
+        native_id: "native-approval".into(), revision: 1, kind: JobKind::Agent, mode: None,
+        origin_task: origin.to_string(), origin_turn: 1, parent_tool_call_id: "spawn-call".into(),
+        parent_job_id: None, label: "review child".into(), state: JobState::Running,
+        created_at: now, started_at: Some(now), ended_at: None, command: None, cwd: None,
+        exit_code: None, summary: None, result: None, output_cursor: None, delivery_error: None,
+        output_snapshot: None,
+    };
+    session_jobs::report(&mut tx, &session, &JobReport {
+        generation: job.generation.clone(), event_id: "start-approval-job".into(),
+        job: job.clone(), consumed_by: None,
+    }).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let workload = Workload::Session(session.clone());
+    let principal = Principal::Workload {
+        trust: Default::default(), org: ORG.parse().unwrap(), project: PROJECT.parse().unwrap(),
+        agent: "siege".parse().unwrap(), workload: workload.clone(),
+        revision: "r-1".parse().unwrap(), act: None,
+    };
+    let call = ToolCall {
+        server: None, tool: "Bash".into(), args: json!({"command":"echo reviewed"}),
+        policy: "Bash=ask".into(), background_native_id: Some(job.native_id.clone()),
+        background_generation: Some(job.generation.clone()),
+    };
+    let approvals = world.approvals();
+    let ToolCallOutcome::Parked { approval, .. } = approvals.park_tool_call_for_job(
+        &principal, &workload, call.clone(), Some(Duration::from_secs(600)),
+        &job.generation, &job.native_id,
+    ).await.unwrap() else { panic!("expected a parked child call"); };
+    let swept = approvals.sweep_tool_approvals().await.unwrap();
+    assert_eq!(swept.canceled, 0, "ending the origin turn must not cancel its child's call");
+    assert_eq!(approvals.tool_approval(&principal, &workload, &approval).await.unwrap().state, "open");
+    let mut conn = world.store.engine_conn().await.unwrap();
+    let stored = daimyo_store::approvals::get(&mut conn, &approval).await.unwrap().unwrap();
+    assert_eq!(stored.task_id.as_deref(), Some(origin.as_str()));
+    assert_ne!(stored.task_id.as_deref(), Some(later.as_str()));
+    assert!(stored.expires_at.unwrap() > now + chrono::Duration::minutes(5),
+        "the ended parent's deadline must not shorten the child approval");
+    drop(conn);
+
+    for (generation, native) in [("stale-generation", job.native_id.as_str()), (job.generation.as_str(), "unknown-child")] {
+        assert!(approvals.park_tool_call_for_job(&principal, &workload, call.clone(), None, generation, native)
+            .await.is_err(), "invalid job identity must not borrow the later turn");
+    }
+    approvals.report_tool_call(&principal, &workload, call.clone(), ToolDecision::Allow).await.unwrap();
+    let mut conn = world.store.engine_conn().await.unwrap();
+    let resources: Vec<String> = sqlx::query_scalar(
+        "SELECT resource FROM audit WHERE action = 'tool::call' AND detail->>'decision' = 'allow'",
+    ).fetch_all(&mut *conn).await.unwrap();
+    assert_eq!(resources, vec![format!(
+        "orgs/{ORG}/projects/{PROJECT}/agents/siege/tasks/{origin}/tools/Bash",
+    )]);
+    let mut ended = job;
+    ended.state = JobState::Succeeded;
+    ended.ended_at = Some(chrono::Utc::now());
+    session_jobs::report(&mut conn, &session, &JobReport {
+        generation: ended.generation.clone(), event_id: "finish-approval-job".into(),
+        job: ended.clone(), consumed_by: None,
+    }).await.unwrap();
+    sqlx::query("UPDATE sessions SET state = 'closed', ended_at = now() WHERE id = $1")
+        .bind(session.as_str()).execute(&mut *conn).await.unwrap();
+    drop(conn);
+    let foreground = ToolCall {
+        background_generation: None, background_native_id: None, ..call.clone()
+    };
+    assert!(approvals.park_tool_call(&principal, &workload, foreground, None).await.is_err(),
+        "a closed session must not borrow a still-running turn row");
+    assert!(approvals.tool_approval(&principal, &workload, &approval).await.is_err(),
+        "a terminal job cannot continue polling its approval");
+    assert!(approvals.park_tool_call_for_job(&principal, &workload, call.clone(), None,
+        &ended.generation, &ended.native_id).await.is_err());
+    assert!(approvals.report_tool_call(&principal, &workload, call, ToolDecision::Allow).await.is_err());
 }

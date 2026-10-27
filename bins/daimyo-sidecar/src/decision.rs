@@ -108,6 +108,12 @@ async fn permission(
         .get("args")
         .cloned()
         .unwrap_or_else(|| Value::Object(Default::default()));
+    let background = match background_job(&request) {
+        Ok(job) => job,
+        Err(reason) => {
+            return json_response(StatusCode::BAD_REQUEST, &json!({"error": reason}));
+        }
+    };
     let Some(policy) = policy else {
         // No policy block: the runner has no hook to point here, so this is
         // a stray call. Allow it, as an agent without policies does.
@@ -116,7 +122,7 @@ async fn permission(
     let decision = policy.gate.decide_builtin(tool, &args);
     match decision.decision {
         ToolDecision::Allow => {
-            if !audit(&policy, None, tool, &decision.policy, ToolDecision::Allow).await {
+            if !audit(&policy, None, tool, &decision.policy, ToolDecision::Allow, background.as_ref()).await {
                 // An allow the audit did not record is refused: no decision escapes the audit (§9.4).
                 return json_response(
                     StatusCode::OK,
@@ -126,7 +132,7 @@ async fn permission(
             json_response(StatusCode::OK, &json!({"decision": "allow"}))
         }
         ToolDecision::Deny => {
-            audit(&policy, None, tool, &decision.policy, ToolDecision::Deny).await;
+            audit(&policy, None, tool, &decision.policy, ToolDecision::Deny, background.as_ref()).await;
             json_response(
                 StatusCode::OK,
                 &json!({
@@ -135,7 +141,7 @@ async fn permission(
                 }),
             )
         }
-        ToolDecision::Ask => match park(&policy, None, tool, &args, &decision.policy).await {
+        ToolDecision::Ask => match park(&policy, None, tool, &args, &decision.policy, background.as_ref()).await {
             Parked::Allow => json_response(StatusCode::OK, &json!({"decision": "allow"})),
             Parked::Deny(note) | Parked::Expired(note) => {
                 json_response(StatusCode::OK, &json!({"decision": "deny", "reason": note}))
@@ -146,6 +152,22 @@ async fn permission(
             ),
         },
     }
+}
+
+/// `{id, generation}` from `backgroundJob`. `id` is the native child id.
+/// A foreground call omits the object. A partial object is refused.
+fn background_job(request: &Value) -> Result<Option<(String, String)>, &'static str> {
+    let Some(job) = request.get("backgroundJob") else {
+        return Ok(None);
+    };
+    let id = job.get("id").and_then(Value::as_str).unwrap_or("");
+    let generation = job.get("generation").and_then(Value::as_str).unwrap_or("");
+    if [id, generation].into_iter().any(|part| {
+        part.is_empty() || part.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    }) {
+        return Err("backgroundJob requires id and generation without whitespace or control characters");
+    }
+    Ok(Some((generation.to_owned(), id.to_owned())))
 }
 
 /// `POST /mcp`: the minimal MCP server Claude Code's permission prompt tool
@@ -244,19 +266,19 @@ async fn decide_claude(
     let decision = policy.gate.decide_builtin(group, input);
     match decision.decision {
         ToolDecision::Allow => {
-            if !audit(&policy, None, group, &decision.policy, ToolDecision::Allow).await {
+            if !audit(&policy, None, group, &decision.policy, ToolDecision::Allow, None).await {
                 return deny(format!("{tool_name} could not be audited"));
             }
             allow()
         }
         ToolDecision::Deny => {
-            audit(&policy, None, group, &decision.policy, ToolDecision::Deny).await;
+            audit(&policy, None, group, &decision.policy, ToolDecision::Deny, None).await;
             deny(format!(
                 "{tool_name} is denied by policy ({})",
                 decision.policy
             ))
         }
-        ToolDecision::Ask => match park(&policy, None, group, input, &decision.policy).await {
+        ToolDecision::Ask => match park(&policy, None, group, input, &decision.policy, None).await {
             Parked::Allow => allow(),
             Parked::Deny(note) | Parked::Expired(note) => {
                 deny(format!("{tool_name} was denied: {note}"))
@@ -319,6 +341,25 @@ fn text(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn malformed_background_permission_identity_is_not_foreground() {
+        for identity in [
+            Value::Null,
+            json!({}),
+            json!([]),
+            json!({"id":"child", "generation":""}),
+            json!({"id":"child\tid", "generation":"generation"}),
+            json!({"id":"child", "generation":" generation"}),
+        ] {
+            let request = serde_json::to_vec(&json!({
+                "tool":"bash", "args":{}, "backgroundJob":identity,
+            }))
+            .unwrap();
+            let response = permission(None, &request).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "identity {identity:?}");
+        }
+    }
 
     #[tokio::test]
     async fn request_cap_accepts_exact_limit_and_rejects_overflow() {

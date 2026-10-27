@@ -4,7 +4,7 @@
  * CLI natively with the interrupted-call notice.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,7 +37,7 @@ const TASK = {
   agent: "researcher",
   revision: "r-1",
   configVersion: 0,
-  deadline: "2026-10-06T21:15:00Z",
+  deadline: new Date(Date.now() + 60_000).toISOString(),
   trigger: { kind: "api", by: "user:shdrch" },
 };
 
@@ -94,7 +94,8 @@ function recorded(): Recorded[] {
     return readFileSync(record, "utf-8")
       .split("\n")
       .filter((line) => line.trim() !== "")
-      .map((line) => JSON.parse(line) as Recorded);
+      .map((line) => JSON.parse(line) as Recorded & { boot?: boolean })
+      .filter((entry) => entry.boot !== true);
   } catch {
     return [];
   }
@@ -115,7 +116,7 @@ async function stream(agent: Agent, task: Record<string, unknown>, input: unknow
             kind: "message",
             role: "user",
             messageId: "msg-1",
-            parts: [{ kind: "data", data: { operation: "ask", input, task } }],
+            parts: [{ kind: "data", data: { operation: "ask", input, task: { ...task, deadline: new Date(Date.now() + 60_000).toISOString() } } }],
           },
         },
       }),
@@ -223,8 +224,10 @@ describe("durable harness tasks", () => {
   test.each(["claude-code", "omp"] as const)("a journalling %s one-shot task persists its CLI session and resumes it natively", async (kind) => {
     process.env["DAIMYO_JOURNAL"] = "1";
     const transcript = kind === "omp" ? join(import.meta.dir, "../fixtures/pi-omp.jsonl") : writeTranscript();
-    const native = kind === "omp" ? "pi-sess-1" : "cli-native-1";
     const workspace = join(dir, "workspace");
+    // RPC discovers and resumes the exact transcript path, not a JSON-mode
+    // opaque session id. The fixture persists this file in its working dir.
+    const native = kind === "omp" ? join(workspace, "native-session.jsonl") : "cli-native-1";
 
     // The first instance records the CLI's native session under the task id.
     const frames = await stream(agentFor(transcript, workspace, kind), TASK, { prompt: "work" });
@@ -232,8 +235,9 @@ describe("durable harness tasks", () => {
     const sessions = JSON.parse(
       readFileSync(join(workspace, ".daimyo/harness/sessions.json"), "utf-8"),
     ) as Record<string, string>;
-    expect(sessions[`task:${TASK.id}`]).toBe(native);
-    expect(existsSync(join(workspace, ".daimyo/harness/omp/sessions", native))).toBe(false);
+    const persisted = sessions[`task:${TASK.id}`]!;
+    expect(kind === "omp" ? realpathSync(persisted) : persisted).toBe(kind === "omp" ? realpathSync(native) : native);
+    if (kind === "omp") expect(existsSync(persisted)).toBe(true);
 
     // The relaunched instance resumes that CLI session and sees the notice.
     rmSync(record, { force: true });
@@ -256,7 +260,7 @@ describe("durable harness tasks", () => {
     if (run === undefined) throw new Error("no recorded run");
     const resumeFlag = run.argv.indexOf("--resume");
     expect(resumeFlag).toBeGreaterThan(-1);
-    expect(run.argv[resumeFlag + 1]).toBe(native);
+    expect(run.argv[resumeFlag + 1]).toBe(persisted);
     expect(run.stdin).toContain("NOT repeated");
     expect(run.stdin).toContain("deploy");
   });

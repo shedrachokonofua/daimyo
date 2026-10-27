@@ -102,6 +102,9 @@ impl ModelKeys for Keys {
     async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
         Ok(Some(0.0))
     }
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
 }
 
 struct Baseline(Arc<Authorizer>);
@@ -294,6 +297,17 @@ impl Harness {
         row
     }
 
+    async fn turns(&self, id: &SessionId) -> Vec<daimyo_store::tasks::TaskRow> {
+        let mut conn = PgConnection::connect(&self.owner_url)
+            .await
+            .expect("connect");
+        let turns = daimyo_store::sessions::turns(&mut conn, id)
+            .await
+            .expect("turns");
+        conn.close().await.expect("close");
+        turns
+    }
+
     async fn until(
         &self,
         id: &SessionId,
@@ -325,7 +339,7 @@ async fn seed(
     let compiled = daimyo_config::CompiledRevision {
         trust: Default::default(),
         image: "registry.example/marrow@sha256:4f".to_owned(),
-        harness: None,
+        harness: Some(daimyo_types::crd::HarnessKind::Omp),
         harness_image_custom: false,
         tool_policies: None,
         contract: "v1".to_owned(),
@@ -402,6 +416,8 @@ async fn seed(
                     daimyo_types::crd::Duration::parse(&format!("{}s", lifetime.as_secs()))
                         .unwrap(),
                 ),
+                background_jobs: false,
+                budget_usd: None,
             }),
             memory: Vec::new(),
         })
@@ -2249,6 +2265,85 @@ async fn upgrade_without_a_new_revision_keeps_the_pin() {
 }
 
 #[tokio::test]
+async fn upgrade_preserves_session_accounting_mode_and_budget() {
+    for (before, after, allowed) in [
+        (None, Some(2.5), false),
+        (Some(2.5), None, false),
+        (Some(2.5), Some(4.0), false),
+        (Some(2.5), Some(2.5), true),
+    ] {
+        let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+        let sessions = harness.sessions();
+        let contents = |budget: Option<f64>| match budget {
+            Some(budget) => {
+                json!({"harness": {"backgroundJobs": {"enabled": true, "budgetUsd": budget}}})
+            }
+            None => json!({}),
+        };
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        sqlx::query("UPDATE revisions SET compiled = jsonb_set(compiled, '{configContents}', $1) WHERE org_id = $2 AND agent = $3 AND id = 'r-1'")
+            .bind(contents(before)).bind(ORG).bind(AGENT).execute(&mut conn).await.unwrap();
+        let created = sessions
+            .create(&harness.principal(), &harness.create(None))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO revisions (org_id, agent, id, content_hash, compiled, ready) SELECT org_id, agent, 'r-2', 'accounting-upgrade', jsonb_set(compiled, '{configContents}', $1), ready FROM revisions WHERE org_id = $2 AND agent = $3 AND id = 'r-1'")
+            .bind(contents(after)).bind(ORG).bind(AGENT).execute(&mut conn).await.unwrap();
+        daimyo_store::endpoints::upsert(&mut conn, ORG, AGENT, "stable", "r-2", None, None)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        let result = sessions.upgrade(&harness.principal(), &created.id).await;
+        if allowed {
+            assert_eq!(result.unwrap().revision.as_str(), "r-2");
+        } else {
+            assert_eq!(result.unwrap_err().kind, ProblemKind::Conflict);
+            assert_eq!(harness.row(&created.id).await.revision, "r-1");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_closed_background_session_without_model_grants_settles_at_zero() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE revisions SET compiled = jsonb_set(compiled, '{configContents}', $1) WHERE org_id = $2 AND agent = $3 AND id = 'r-1'")
+        .bind(json!({"harness": {"backgroundJobs": {"enabled": true, "budgetUsd": 2.5}}}))
+        .bind(ORG).bind(AGENT).execute(&mut conn).await.unwrap();
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .unwrap();
+    sessions
+        .close(&harness.principal(), &created.id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET ended_at = now() - interval '31 minutes' WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    daimyo_engine::reconcile_provisional(&harness.deps, 0).await;
+    let settled = sqlx::query_as::<_, (rust_decimal::Decimal, bool)>(
+        "SELECT usd, provisional FROM session_ledger WHERE session_id = $1",
+    )
+    .bind(created.id.as_str())
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(settled, vec![(rust_decimal::Decimal::ZERO, false)]);
+    daimyo_engine::reconcile_provisional(&harness.deps, 0).await;
+    assert_eq!(
+        daimyo_store::ledger::session_total(&mut conn, &created.id)
+            .await
+            .unwrap(),
+        rust_decimal::Decimal::ZERO
+    );
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_idle_session_goes_cold() {
     let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
     let sessions = harness.sessions();
@@ -3946,6 +4041,29 @@ impl ModelKeys for Spendthrift {
     }
     async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
         Ok(Some(100.0))
+    }
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
+}
+
+/// A gateway that reports an explicit zero shared spend, so an enabled
+/// session's budget gate admits turns instead of failing closed on `None`.
+struct ZeroSpend;
+
+#[async_trait]
+impl ModelKeys for ZeroSpend {
+    async fn create(&self, _req: ModelKeyRequest) -> daimyo_broker::Result<(String, SecretString)> {
+        Ok(("key-0".to_owned(), SecretString::new("sk-test")))
+    }
+    async fn delete(&self, _key_id: &str) -> daimyo_broker::Result<()> {
+        Ok(())
+    }
+    async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(Some(0.0))
+    }
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(Some(0.0))
     }
 }
 
@@ -7694,6 +7812,9 @@ impl ModelKeys for Gateway {
         }
         Ok(Some(*self.spend.lock().expect("lock")))
     }
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
 }
 
 /// The harness's engine, with `gateway` as its model gateway.
@@ -9649,4 +9770,2265 @@ async fn a_forks_first_message_delivers_its_files() {
         .expect("the fork's launch carried the file");
     let parsed: Value = serde_json::from_str(&files).expect("a JSON list");
     assert_eq!(parsed[0]["path"], json!("notes/fork.txt"));
+}
+
+/// Seeds an opted-in session with one live job, then proves the API surface
+/// reports and stops only that job.
+#[tokio::test]
+async fn background_job_routes_report_list_and_stop() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new().with_jobs());
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE revisions SET compiled = jsonb_set(compiled, '{configContents}', $1) WHERE org_id = $2 AND agent = $3 AND id = 'r-1'")
+        .bind(json!({"harness": {"backgroundJobs": {"enabled": true, "budgetUsd": 5.0}}}))
+        .bind(ORG)
+        .bind(AGENT)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    // Enabled turns read the shared session spend through the broker; the
+    // harness gateway reports none and would fail the gate closed.
+    let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
+    let issuer = Arc::new(TaskTokenIssuer::new(
+        Url::parse("https://daimyo.test").unwrap(),
+        signer,
+    ));
+    let broker = Arc::new(Broker::new(
+        Arc::new(ZeroSpend),
+        issuer,
+        harness.cleanup.configure(BrokerConfig::new(
+            Url::parse("http://litellm.test").unwrap(),
+            Url::parse("http://daimyo.test").unwrap(),
+            Url::parse("http://git.test").unwrap(),
+        )),
+        Arc::new(StaticSecrets::new()),
+    ));
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
+        backend,
+        broker,
+        archive: None,
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg: harness.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let (engine, shutdown) = start(deps);
+    // Turn 1 completes against the fake backend; the registration it would
+    // have reported is seeded with its real task id and turn number, then
+    // the live snapshot is reported through the engine route surface.
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let origin = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    let workload = Principal::Workload {
+        trust: Default::default(),
+        org: harness.org.clone(),
+        project: ProjectName::new(PROJECT).unwrap(),
+        agent: AgentName::new(AGENT).unwrap(),
+        workload: Workload::Session(created.id.clone()),
+        revision: daimyo_types::ids::RevisionId::new("r-1").unwrap(),
+        act: None,
+    };
+    let generation = daimyo_store::sessions::job_generation(
+        &mut PgConnection::connect(&harness.owner_url).await.unwrap(),
+        &created.id,
+    )
+    .await
+    .unwrap()
+    .expect("launch generation");
+    let now = chrono::Utc::now();
+    let job = daimyo_types::jobs::BackgroundJob {
+        id: String::new(),
+        session: created.id.clone(),
+        generation: generation.clone(),
+        native_id: "native-1".into(),
+        revision: 1,
+        kind: daimyo_types::jobs::JobKind::Command,
+        mode: None,
+        origin_task: String::new(),
+        origin_turn: 0,
+        parent_tool_call_id: "call-1".into(),
+        parent_job_id: None,
+        label: "sleep".into(),
+        state: daimyo_types::jobs::JobState::Running,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        command: Some("sleep 30".into()),
+        cwd: Some("/workspace".into()),
+        exit_code: None,
+        summary: None,
+        result: None,
+        output_cursor: Some(0),
+        delivery_error: None,
+        output_snapshot: None,
+    };
+    let mut seeded = job.clone();
+    seeded.origin_task = origin.id.clone();
+    seeded.origin_turn = 1;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::session_jobs::report(
+        &mut conn,
+        &created.id,
+        &daimyo_types::jobs::JobReport {
+            generation: generation.clone(),
+            event_id: "evt-seed".into(),
+            job: seeded,
+            consumed_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let reported = daimyo_engine::session::jobs::report(
+        &harness.deps,
+        &workload,
+        &created.id,
+        &daimyo_types::jobs::JobReport {
+            generation: generation.clone(),
+            event_id: "evt-1".into(),
+            job,
+            consumed_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    // The stored origin wins; the reporter-supplied blank origin is ignored.
+    assert_eq!(reported.origin_task, origin.id);
+    assert_eq!(reported.origin_turn, 1);
+    let listed =
+        daimyo_engine::session::jobs::list(&harness.deps, &harness.principal(), &created.id)
+            .await
+            .unwrap();
+    assert_eq!(listed, vec![reported.clone()]);
+    let view = sessions
+        .get(&harness.principal(), &created.id)
+        .await
+        .unwrap();
+    assert!(view.background_jobs.supported);
+    assert_eq!(view.job_counts.command, 1);
+    let (stopped, status) = daimyo_engine::session::jobs::stop(
+        &harness.deps,
+        &harness.principal(),
+        &created.id,
+        &reported.id,
+        Some("stop-1".into()),
+    )
+    .await
+    .unwrap();
+    // The echo runtime answers `daimyo/jobs` list for every action, so the
+    // stop intent is durable but unacknowledged: Pending, not Stopping.
+    assert_eq!(status, daimyo_engine::session::jobs::StopStatus::Pending);
+    assert_eq!(stopped.state, daimyo_types::jobs::JobState::Stopping);
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// Seeds one opted-in session revision and reports one terminal job as
+/// registered by `origin_task`/`origin_turn`; returns (generation, job id).
+async fn seed_terminal_job(
+    harness: &Harness,
+    session: &SessionId,
+    origin_task: &str,
+    origin_turn: u32,
+    native_id: &str,
+) -> (String, String) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let generation = daimyo_store::sessions::job_generation(&mut conn, session)
+        .await
+        .unwrap()
+        .expect("launch generation");
+    let now = chrono::Utc::now();
+    let job = daimyo_types::jobs::BackgroundJob {
+        id: String::new(),
+        session: session.clone(),
+        generation: generation.clone(),
+        native_id: native_id.into(),
+        revision: 1,
+        kind: daimyo_types::jobs::JobKind::Command,
+        mode: None,
+        origin_task: origin_task.to_owned(),
+        origin_turn,
+        parent_tool_call_id: "call-1".into(),
+        parent_job_id: None,
+        label: "build".into(),
+        state: daimyo_types::jobs::JobState::Succeeded,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: Some(now),
+        command: Some("make".into()),
+        cwd: None,
+        exit_code: Some(0),
+        summary: None,
+        result: None,
+        output_cursor: Some(0),
+        delivery_error: None,
+        output_snapshot: None,
+    };
+    let outcome = daimyo_store::session_jobs::report(
+        &mut conn,
+        session,
+        &daimyo_types::jobs::JobReport {
+            generation: generation.clone(),
+            event_id: format!("seed-{native_id}"),
+            job,
+            consumed_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    let id = match outcome {
+        daimyo_store::session_jobs::JobReportOutcome::Applied(job) => job.id,
+        other => panic!("seed report applied: {other:?}"),
+    };
+    conn.close().await.unwrap();
+    (generation, id)
+}
+
+/// Enables background jobs on the harness revision.
+async fn enable_background_jobs(harness: &Harness) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE revisions SET compiled = jsonb_set(compiled, '{configContents}', $1) WHERE org_id = $2 AND agent = $3 AND id = 'r-1'")
+        .bind(json!({"harness": {"backgroundJobs": {"enabled": true, "budgetUsd": 5.0}}}))
+        .bind(ORG)
+        .bind(AGENT)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+}
+
+/// Engine deps over `backend` and `keys`' model gateway.
+async fn deps_with_model_keys(
+    harness: &Harness,
+    backend: Arc<dyn Backend>,
+    keys: Arc<dyn ModelKeys>,
+) -> Arc<EngineDeps> {
+    let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
+    let issuer = Arc::new(TaskTokenIssuer::new(
+        Url::parse("https://daimyo.test").unwrap(),
+        signer,
+    ));
+    let broker = Arc::new(Broker::new(
+        keys,
+        issuer,
+        harness.cleanup.configure(BrokerConfig::new(
+            Url::parse("http://litellm.test").unwrap(),
+            Url::parse("http://daimyo.test").unwrap(),
+            Url::parse("http://git.test").unwrap(),
+        )),
+        Arc::new(StaticSecrets::new()),
+    ));
+    Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
+        backend,
+        broker,
+        archive: None,
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg: harness.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    })
+}
+
+/// Engine deps over `backend` whose model gateway reports zero shared spend.
+async fn zero_spend_deps(harness: &Harness, backend: Arc<dyn Backend>) -> Arc<EngineDeps> {
+    deps_with_model_keys(harness, backend, Arc::new(ZeroSpend)).await
+}
+
+/// A model gateway whose shared session spend flips from zero to over budget.
+#[derive(Default)]
+struct SwitchSpend {
+    spent: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl ModelKeys for SwitchSpend {
+    async fn create(&self, _req: ModelKeyRequest) -> daimyo_broker::Result<(String, SecretString)> {
+        Ok(("key-0".to_owned(), SecretString::new("sk-test")))
+    }
+    async fn delete(&self, _key_id: &str) -> daimyo_broker::Result<()> {
+        Ok(())
+    }
+    async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(Some(0.0))
+    }
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(Some(
+            if self.spent.load(std::sync::atomic::Ordering::SeqCst) {
+                100.0
+            } else {
+                0.0
+            },
+        ))
+    }
+}
+
+/// A completion whose admitted turn cannot start inside the session budget
+/// fails once and refuses its batch; the poll must not clear that refusal and
+/// queue the same completion again (review finding #3).
+#[tokio::test]
+async fn background_exhausted_budget_refuses_completion_once() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    enable_background_jobs(&harness).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let spend = Arc::new(SwitchSpend::default());
+    let deps = deps_with_model_keys(
+        &harness,
+        Arc::new(FakeBackend::new().with_jobs()),
+        spend.clone(),
+    )
+    .await;
+    let (engine, shutdown) = start(deps.clone());
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let origin = turns
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .expect("turn 1 ran")
+        .id
+        .clone();
+    // The job turn is admitted, then its model work is refused before the
+    // backend starts. Spend must already be over budget when the delivery
+    // appears, so the first poll cannot run it for real.
+    spend.spent.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_, job) = seed_terminal_job(&harness, &created.id, &origin, 1, "native-budget").await;
+    let failed = until_turn(&harness, &created.id, |turn| {
+        serde_json::from_value::<daimyo_types::task::TriggerInfo>(turn.trigger.clone())
+            .is_ok_and(|trigger| trigger.kind == daimyo_types::task::TriggerKind::Job)
+            && turn.state == TaskState::Failed
+    })
+    .await;
+    let job_turn = failed
+        .iter()
+        .find(|turn| {
+            serde_json::from_value::<daimyo_types::task::TriggerInfo>(turn.trigger.clone())
+                .is_ok_and(|trigger| trigger.kind == daimyo_types::task::TriggerKind::Job)
+        })
+        .expect("the completion was admitted and failed");
+    assert_eq!(job_turn.failure_reason, Some(FailureReason::Budget));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let job_turns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tasks WHERE session_id = $1 AND trigger->>'kind' = 'job'",
+    )
+    .bind(created.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        job_turns, 1,
+        "a budget-refused completion must not be queued again by the poll"
+    );
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM session_job_deliveries WHERE job_id = $1")
+            .bind(&job)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(state, "refused", "the refusal must survive the poll");
+    conn.close().await.unwrap();
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// A completion reported while no turn runs wakes exactly one job-origin
+/// turn, and acknowledging it leaves no second wake.
+#[tokio::test]
+async fn background_completion_wakes_one_job_turn_once() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new().with_jobs());
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE revisions SET compiled = jsonb_set(compiled, '{configContents}', $1) WHERE org_id = $2 AND agent = $3 AND id = 'r-1'")
+        .bind(json!({"harness": {"backgroundJobs": {"enabled": true, "budgetUsd": 5.0}}}))
+        .bind(ORG)
+        .bind(AGENT)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    // The enabled-turn budget gate reads the shared session user spend; the
+    // harness gateway reports none, which fails closed. Give these tests a
+    // gateway that reports an explicit zero spend instead.
+    let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
+    let issuer = Arc::new(TaskTokenIssuer::new(
+        Url::parse("https://daimyo.test").unwrap(),
+        signer,
+    ));
+    let broker = Arc::new(Broker::new(
+        Arc::new(ZeroSpend),
+        issuer,
+        harness.cleanup.configure(BrokerConfig::new(
+            Url::parse("http://litellm.test").unwrap(),
+            Url::parse("http://daimyo.test").unwrap(),
+            Url::parse("http://git.test").unwrap(),
+        )),
+        Arc::new(StaticSecrets::new()),
+    ));
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
+        backend,
+        broker,
+        archive: None,
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg: harness.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let _sessions = Sessions::new(deps.clone());
+    let (engine, shutdown) = start(deps);
+    let first = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let workload = Principal::Workload {
+        trust: Default::default(),
+        org: harness.org.clone(),
+        project: ProjectName::new(PROJECT).unwrap(),
+        agent: AgentName::new(AGENT).unwrap(),
+        workload: Workload::Session(created.id.clone()),
+        revision: daimyo_types::ids::RevisionId::new("r-1").unwrap(),
+        act: None,
+    };
+    // The registration turn 1 would have reported carries turn 1's real task
+    // id and turn number; the terminal snapshot then arrives while idle.
+    let origin_task = first
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .expect("turn 1 ran")
+        .id
+        .clone();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let generation = daimyo_store::sessions::job_generation(&mut conn, &created.id)
+        .await
+        .unwrap()
+        .expect("launch generation");
+    let now = chrono::Utc::now();
+    let base = daimyo_types::jobs::BackgroundJob {
+        id: String::new(),
+        session: created.id.clone(),
+        generation: generation.clone(),
+        native_id: "native-done".into(),
+        revision: 1,
+        kind: daimyo_types::jobs::JobKind::Command,
+        mode: None,
+        origin_task: origin_task.clone(),
+        origin_turn: 1,
+        parent_tool_call_id: "call-1".into(),
+        parent_job_id: None,
+        label: "build".into(),
+        state: daimyo_types::jobs::JobState::Running,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        command: Some("make".into()),
+        cwd: None,
+        exit_code: None,
+        summary: None,
+        result: None,
+        output_cursor: Some(0),
+        delivery_error: None,
+        output_snapshot: None,
+    };
+    daimyo_store::session_jobs::report(
+        &mut conn,
+        &created.id,
+        &daimyo_types::jobs::JobReport {
+            generation: generation.clone(),
+            event_id: "evt-start".into(),
+            job: base.clone(),
+            consumed_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let mut done = base;
+    done.state = daimyo_types::jobs::JobState::Succeeded;
+    done.exit_code = Some(0);
+    done.ended_at = Some(chrono::Utc::now());
+    daimyo_engine::session::jobs::report(
+        &harness.deps,
+        &workload,
+        &created.id,
+        &daimyo_types::jobs::JobReport {
+            generation,
+            event_id: "evt-done".into(),
+            job: done,
+            consumed_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    let turns = until_turn(&harness, &created.id, |turn| {
+        serde_json::from_value::<daimyo_types::task::TriggerInfo>(turn.trigger.clone())
+            .is_ok_and(|trigger| trigger.kind == daimyo_types::task::TriggerKind::Job)
+            && turn.state.is_terminal()
+    })
+    .await;
+    let job_turns: Vec<_> = turns
+        .iter()
+        .filter(|turn| {
+            serde_json::from_value::<daimyo_types::task::TriggerInfo>(turn.trigger.clone())
+                .is_ok_and(|trigger| trigger.kind == daimyo_types::task::TriggerKind::Job)
+        })
+        .collect();
+    assert_eq!(job_turns.len(), 1, "one completion batch wakes one turn");
+    assert_eq!(job_turns[0].state, TaskState::Succeeded);
+    let delivered_ids: Vec<String> = job_turns[0]
+        .input
+        .get("deliveries")
+        .and_then(|deliveries| deliveries.as_array())
+        .map(|deliveries| {
+            deliveries
+                .iter()
+                .filter_map(|delivery| {
+                    delivery
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        delivered_ids.len(),
+        1,
+        "the wake carries one stable receipt"
+    );
+    let named_jobs: Vec<String> = job_turns[0]
+        .input
+        .get("jobIds")
+        .and_then(|jobs| jobs.as_array())
+        .map(|jobs| {
+            jobs.iter()
+                .filter_map(|job| job.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(named_jobs.len(), 1, "the wake names the job it delivered");
+    assert_eq!(
+        delivered_ids[0],
+        format!("del-{}", named_jobs[0]),
+        "the receipt id is derived from the delivered job id"
+    );
+    // The acknowledging turn consumed the receipt: the delivery row is
+    // delivered under that turn's task id, nothing is claimable again, and
+    // no second job-origin turn exists.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let claimed =
+        daimyo_store::session_jobs::claim_completions(&mut conn, &created.id, "another-task", 32)
+            .await
+            .unwrap();
+    assert!(
+        claimed.is_empty(),
+        "a delivered receipt cannot be claimed again"
+    );
+    let deliveries = sqlx::query_as::<_, (String, String, Option<String>)>(
+        "SELECT id, state, claimed_by FROM session_job_deliveries WHERE session_id = $1",
+    )
+    .bind(created.id.as_str())
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].0, delivered_ids[0]);
+    assert_eq!(deliveries[0].1, "delivered");
+    assert_eq!(deliveries[0].2.as_deref(), Some(job_turns[0].id.as_str()));
+    conn.close().await.unwrap();
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// More than one batch of completions still drains: each admitted job turn
+/// carries at most 32 deliveries and the remainder wakes a continuation turn.
+#[tokio::test]
+async fn background_completion_batches_continue_past_32() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new().with_jobs());
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    enable_background_jobs(&harness).await;
+    let deps = zero_spend_deps(&harness, backend).await;
+    let (engine, shutdown) = start(deps.clone());
+    let first = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let origin_task = first
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .expect("turn 1 ran")
+        .id
+        .clone();
+    // Seed the whole burst with the supervisor stopped: the batch boundary
+    // is about completions pending when selection runs, not about reports
+    // dribbling in while earlier job turns are already being admitted.
+    shutdown.cancel();
+    engine.await.expect("stops");
+    for n in 0..33 {
+        seed_terminal_job(
+            &harness,
+            &created.id,
+            &origin_task,
+            1,
+            &format!("native-{n}"),
+        )
+        .await;
+    }
+    let (engine, shutdown) = start(deps);
+    // Wait until every delivery is delivered: two job turns (32 + 1).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        let (pending, delivered): (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE state = 'pending'), count(*) FILTER (WHERE state = 'delivered') FROM session_job_deliveries WHERE session_id = $1",
+        )
+        .bind(created.id.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        if pending == 0 && delivered == 33 {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+            let states: Vec<(String, String, Option<String>)> = sqlx::query_as(
+                "SELECT state, claimed_by, id FROM session_job_deliveries WHERE session_id = $1 ORDER BY state, id LIMIT 8",
+            )
+            .bind(created.id.as_str())
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+            let claimed_by: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT claimed_by, count(*) FROM session_job_deliveries WHERE session_id = $1 AND state = 'claimed' GROUP BY claimed_by",
+            )
+            .bind(created.id.as_str())
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+            let turns: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT id, state, trigger->>'kind' FROM tasks WHERE session_id = $1 ORDER BY created_at",
+            )
+            .bind(created.id.as_str())
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+            conn.close().await.unwrap();
+            panic!(
+                "deliveries drained: pending={pending} delivered={delivered}; sample={states:?} claimed_by={claimed_by:?} turns={turns:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let turns = harness.turns(&created.id).await;
+    let job_turns: Vec<_> = turns
+        .iter()
+        .filter(|turn| {
+            serde_json::from_value::<daimyo_types::task::TriggerInfo>(turn.trigger.clone())
+                .is_ok_and(|trigger| trigger.kind == daimyo_types::task::TriggerKind::Job)
+        })
+        .collect();
+    assert_eq!(
+        job_turns.len(),
+        2,
+        "33 completions wake a full batch and one continuation"
+    );
+    let sizes: Vec<usize> = job_turns
+        .iter()
+        .map(|turn| {
+            turn.input
+                .get("deliveries")
+                .and_then(|rows| rows.as_array())
+                .map(|rows| rows.len())
+                .unwrap_or(0)
+        })
+        .collect();
+    assert!(
+        sizes.contains(&32) && sizes.contains(&1),
+        "batch sizes were {sizes:?}"
+    );
+}
+
+/// A job turn that fails releases its claimed deliveries; a later admitted
+/// turn claims the same stable receipts instead of losing them.
+#[tokio::test]
+async fn background_failed_turn_releases_claims_for_redelivery() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new().with_jobs());
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    enable_background_jobs(&harness).await;
+    let deps = zero_spend_deps(&harness, backend).await;
+    let (engine, shutdown) = start(deps.clone());
+    let first = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let origin_task = first
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .expect("turn 1 ran")
+        .id
+        .clone();
+    // Stop the supervisor first: this test exercises the store-level
+    // claim/release/attach cycle, and a live scheduler would race it.
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let (_generation, job_id) =
+        seed_terminal_job(&harness, &created.id, &origin_task, 1, "native-flaky").await;
+    let delivery_id = format!("del-{job_id}");
+    // The first job turn claims the receipt, then fails without consuming it.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let claimed =
+        daimyo_store::session_jobs::claim_completions(&mut conn, &created.id, "failed-task", 32)
+            .await
+            .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, delivery_id);
+    daimyo_engine::session::jobs::release_turn(&mut conn, &created.id, "failed-task")
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    // A later turn that claims the released receipt sees it in its context.
+    let turns = harness.turns(&created.id).await;
+    let human = turns
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .expect("turn 1")
+        .clone();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let reclaimed =
+        daimyo_store::session_jobs::claim_completions(&mut conn, &created.id, &human.id, 32)
+            .await
+            .unwrap();
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(reclaimed[0].id, delivery_id);
+    conn.close().await.unwrap();
+    let mut context = daimyo_types::contract::SessionContext {
+        id: created.id.clone(),
+        turn: 1,
+        resumed: false,
+        checkpoint: None,
+        history: None,
+        background_jobs: None,
+    };
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_engine::session::jobs::attach_context(
+        &deps,
+        &mut conn,
+        &created.id,
+        &human,
+        &mut context,
+        true,
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let background = context.background_jobs.expect("pending deliveries attach");
+    assert_eq!(background.deliveries.len(), 1);
+    assert_eq!(background.deliveries[0].id, delivery_id);
+}
+
+/// A human turn selected while a completion is pending carries that
+/// completion in its context: no extra job-origin reply is queued (spec
+/// §11a.9 dispatch attachment).
+#[tokio::test]
+async fn background_pending_completion_attaches_to_human_turn() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new().with_jobs());
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    enable_background_jobs(&harness).await;
+    let deps = zero_spend_deps(&harness, backend).await;
+    let (engine, shutdown) = start(deps.clone());
+    let first = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let origin_task = first
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .expect("turn 1 ran")
+        .id
+        .clone();
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let (_generation, job_id) =
+        seed_terminal_job(&harness, &created.id, &origin_task, 1, "native-attach").await;
+    let delivery_id = format!("del-{job_id}");
+    // Queue a human turn behind the pending completion, then ask what its
+    // dispatched context carries.
+    send(&sessions, &harness, &created.id, 2).await;
+    let turns = harness.turns(&created.id).await;
+    let human = turns
+        .iter()
+        .find(|turn| numbered(turn, 2))
+        .expect("turn 2 queued")
+        .clone();
+    let mut context = daimyo_types::contract::SessionContext {
+        id: created.id.clone(),
+        turn: 2,
+        resumed: false,
+        checkpoint: None,
+        history: None,
+        background_jobs: None,
+    };
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_engine::session::jobs::attach_context(
+        &deps,
+        &mut conn,
+        &created.id,
+        &human,
+        &mut context,
+        true,
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let background = context
+        .background_jobs
+        .expect("human turn carries the completion");
+    assert_eq!(background.deliveries.len(), 1);
+    assert_eq!(background.deliveries[0].id, delivery_id);
+    // The claim belongs to the human turn, so its acknowledgement consumes it.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let claimed = daimyo_store::session_jobs::load_claimed(&mut conn, &created.id, &human.id)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(claimed.len(), 1);
+}
+
+/// A failed job turn's released completions wake a NEW job turn: the retry
+/// attempt is not swallowed by the first attempt's idempotency key.
+#[tokio::test]
+async fn background_released_batch_retries_as_new_turn() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new().with_jobs());
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    enable_background_jobs(&harness).await;
+    let deps = zero_spend_deps(&harness, backend).await;
+    let (engine, shutdown) = start(deps.clone());
+    let first = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let origin_task = first
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .expect("turn 1 ran")
+        .id
+        .clone();
+    shutdown.cancel();
+    engine.await.expect("stops");
+    seed_terminal_job(&harness, &created.id, &origin_task, 1, "native-retry").await;
+    // First attempt: claim a batch and fail it without consuming.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    let attempt = daimyo_engine::session::jobs::queue_completion_batch(&deps, &mut tx, &created.id)
+        .await
+        .unwrap()
+        .expect("first attempt queues a job turn");
+    tx.commit().await.unwrap();
+    daimyo_engine::session::jobs::release_turn(&mut conn, &created.id, &attempt.id)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    // Second attempt: a fresh job turn owns the same stable receipts.
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    let retry = daimyo_engine::session::jobs::queue_completion_batch(&deps, &mut tx, &created.id)
+        .await
+        .unwrap()
+        .expect("retry queues a job turn");
+    tx.commit().await.unwrap();
+    assert_ne!(
+        retry.id, attempt.id,
+        "the retry is a new attempt, not the terminal first turn"
+    );
+    let claimed = {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        let rows = daimyo_store::session_jobs::load_claimed(&mut conn, &created.id, &retry.id)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        rows
+    };
+    assert_eq!(claimed.len(), 1);
+}
+
+/// A canceled turn still settles its terminal state: the ledger row the
+/// settlement writes exists after cancellation (review finding #2).
+#[tokio::test]
+async fn background_canceled_turn_still_settles() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new().with_jobs());
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"sleepMs": 5000}))),
+        )
+        .await
+        .unwrap();
+    enable_background_jobs(&harness).await;
+    let deps = zero_spend_deps(&harness, backend).await;
+    let (engine, shutdown) = start(deps.clone());
+    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(10), |turn| {
+        turn.state == daimyo_types::task::TaskState::Running
+    })
+    .await;
+    let running = turns
+        .iter()
+        .find(|turn| turn.state == daimyo_types::task::TaskState::Running)
+        .expect("turn 1 runs")
+        .task_id()
+        .unwrap();
+    daimyo_engine::Admission::new(deps.clone())
+        .cancel(&harness.principal(), &running, None)
+        .await
+        .unwrap();
+    let canceled = until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
+    assert!(
+        canceled
+            .iter()
+            .any(|turn| turn.state == daimyo_types::task::TaskState::Canceled),
+        "the interrupt cancels the running turn: {canceled:?}"
+    );
+    // Settlement is observable: it clears the turn's backend handle. A
+    // cancel path that only releases job claims leaves it set.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let handle: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT backend_handle FROM tasks WHERE id = $1")
+            .bind(running.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    conn.close().await.unwrap();
+    assert!(
+        handle.is_none(),
+        "a canceled turn must still settle, clearing its backend handle"
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// Output reads fall back to the retained snapshot when no live runtime
+/// holds the job, with an honest gap before the retained window.
+#[tokio::test]
+async fn background_output_falls_back_to_retained_snapshot() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new().with_jobs());
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    enable_background_jobs(&harness).await;
+    let deps = zero_spend_deps(&harness, backend).await;
+    let (engine, shutdown) = start(deps);
+    let first = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let origin_task = first
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .expect("turn 1 ran")
+        .id
+        .clone();
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let (generation, job_id) =
+        seed_terminal_job(&harness, &created.id, &origin_task, 1, "native-output").await;
+    // Retain a tail window [4, 9) of "012345678" on the stored snapshot.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE session_jobs SET output_base_cursor = 4, output_text = '45678', \
+         output_eof = true WHERE id = $1",
+    )
+    .bind(&job_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let read = daimyo_engine::session::jobs::output(
+        &harness.deps,
+        &harness.principal(),
+        &created.id,
+        &job_id,
+        0,
+        Some(64),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.text, "45678");
+    assert_eq!(read.next_cursor, 9);
+    assert!(read.eof);
+    let gap = read.gap.expect("bytes before the window are a gap");
+    assert_eq!((gap.from, gap.to), (0, 4));
+    let _ = generation;
+}
+
+/// A report stamped with a turn that is not the running turn is refused:
+/// a spooled registration never adopts another turn's context.
+#[tokio::test]
+async fn background_report_from_stale_turn_is_refused() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new().with_jobs());
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"sleepMs": 5000}))),
+        )
+        .await
+        .unwrap();
+    enable_background_jobs(&harness).await;
+    let deps = zero_spend_deps(&harness, backend).await;
+    let (engine, shutdown) = start(deps.clone());
+    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(10), |turn| {
+        turn.state == daimyo_types::task::TaskState::Running
+    })
+    .await;
+    let turn1 = turns
+        .iter()
+        .find(|turn| turn.state == daimyo_types::task::TaskState::Running)
+        .expect("turn 1 runs")
+        .clone();
+    // Turn 2 is queued but not running: a registration stamped with it is a
+    // spooled report that outlived its turn, not a launch by turn 1.
+    send(&sessions, &harness, &created.id, 2).await;
+    let queued = harness
+        .turns(&created.id)
+        .await
+        .into_iter()
+        .find(|turn| numbered(turn, 2))
+        .expect("turn 2 queued");
+    let workload = Principal::Workload {
+        trust: Default::default(),
+        org: harness.org.clone(),
+        project: ProjectName::new(PROJECT).unwrap(),
+        agent: AgentName::new(AGENT).unwrap(),
+        workload: Workload::Session(created.id.clone()),
+        revision: daimyo_types::ids::RevisionId::new("r-1").unwrap(),
+        act: None,
+    };
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let generation = daimyo_store::sessions::job_generation(&mut conn, &created.id)
+        .await
+        .unwrap()
+        .expect("launch generation");
+    conn.close().await.unwrap();
+    let now = chrono::Utc::now();
+    let job = daimyo_types::jobs::BackgroundJob {
+        id: String::new(),
+        session: created.id.clone(),
+        generation: generation.clone(),
+        native_id: "native-stale".into(),
+        revision: 1,
+        kind: daimyo_types::jobs::JobKind::Command,
+        mode: None,
+        origin_task: queued.id.clone(),
+        origin_turn: 2,
+        parent_tool_call_id: "call-1".into(),
+        parent_job_id: None,
+        label: "stale".into(),
+        state: daimyo_types::jobs::JobState::Running,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        command: Some("sleep 1".into()),
+        cwd: None,
+        exit_code: None,
+        summary: None,
+        result: None,
+        output_cursor: Some(0),
+        delivery_error: None,
+        output_snapshot: None,
+    };
+    let refused = daimyo_engine::session::jobs::report(
+        &harness.deps,
+        &workload,
+        &created.id,
+        &daimyo_types::jobs::JobReport {
+            generation,
+            event_id: "evt-stale".into(),
+            job,
+            consumed_by: None,
+        },
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "a stale-turn registration must refuse, got {refused:?}"
+    );
+    let _ = turn1;
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// A completion claimed under an older generation is acknowledged under the
+/// current envelope by its canonical id, without re-reporting its lifecycle.
+#[tokio::test]
+async fn background_old_generation_delivery_acknowledges_once() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({}))))
+        .await
+        .unwrap();
+    enable_background_jobs(&harness).await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::sessions::replace_job_generation(&mut conn, &created.id, "gen-old")
+        .await
+        .unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
+    let turn = turns.first().expect("turn 1 queued").id.clone();
+    let now = chrono::Utc::now();
+    let seeded = daimyo_store::session_jobs::report(
+        &mut conn,
+        &created.id,
+        &daimyo_types::jobs::JobReport {
+            generation: "gen-old".into(),
+            event_id: "seed-old".into(),
+            job: daimyo_types::jobs::BackgroundJob {
+                id: String::new(),
+                session: created.id.clone(),
+                generation: "gen-old".into(),
+                native_id: "native-old".into(),
+                revision: 1,
+                kind: daimyo_types::jobs::JobKind::Command,
+                mode: None,
+                origin_task: turn.clone(),
+                origin_turn: 1,
+                parent_tool_call_id: "call-1".into(),
+                parent_job_id: None,
+                label: "old".into(),
+                state: daimyo_types::jobs::JobState::Succeeded,
+                created_at: now,
+                started_at: Some(now),
+                ended_at: Some(now),
+                command: Some("true".into()),
+                cwd: None,
+                exit_code: Some(0),
+                summary: Some("done".into()),
+                result: None,
+                output_cursor: Some(0),
+                delivery_error: None,
+                output_snapshot: None,
+            },
+            consumed_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    let daimyo_store::session_jobs::JobReportOutcome::Applied(old) = seeded else {
+        panic!("the seed report must apply");
+    };
+    let claimed = daimyo_store::session_jobs::claim_completions(&mut conn, &created.id, &turn, 5)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1, "the terminal job yields one delivery");
+    daimyo_store::sessions::replace_job_generation(&mut conn, &created.id, "gen-new")
+        .await
+        .unwrap();
+    let workload = Principal::Workload {
+        trust: Default::default(),
+        org: harness.org.clone(),
+        project: ProjectName::new(PROJECT).unwrap(),
+        agent: AgentName::new(AGENT).unwrap(),
+        workload: Workload::Session(created.id.clone()),
+        revision: daimyo_types::ids::RevisionId::new("r-1").unwrap(),
+        act: None,
+    };
+    // The snapshot must match the stored generation and native id.
+    assert!(
+        daimyo_engine::session::jobs::report(
+            &harness.deps,
+            &workload,
+            &created.id,
+            &daimyo_types::jobs::JobReport {
+                generation: "gen-new".into(),
+                event_id: "ack-wrong-native".into(),
+                job: daimyo_types::jobs::BackgroundJob {
+                    native_id: "native-other".into(),
+                    ..old.clone()
+                },
+                consumed_by: Some(turn.clone()),
+            },
+        )
+        .await
+        .is_err()
+    );
+    // A task that does not hold the claim cannot consume the delivery.
+    assert!(
+        daimyo_engine::session::jobs::report(
+            &harness.deps,
+            &workload,
+            &created.id,
+            &daimyo_types::jobs::JobReport {
+                generation: "gen-new".into(),
+                event_id: "ack-other-task".into(),
+                job: old.clone(),
+                consumed_by: Some(TaskId::generate().to_string()),
+            },
+        )
+        .await
+        .is_err()
+    );
+    let acked = daimyo_engine::session::jobs::report(
+        &harness.deps,
+        &workload,
+        &created.id,
+        &daimyo_types::jobs::JobReport {
+            generation: "gen-new".into(),
+            event_id: "ack-old".into(),
+            job: old.clone(),
+            consumed_by: Some(turn.clone()),
+        },
+    )
+    .await
+    .expect("the admitted claim acknowledges the old delivery");
+    assert_eq!(acked.id, old.id);
+    assert_eq!(acked.generation, "gen-old");
+    assert_eq!(acked.revision, old.revision);
+    assert_eq!(acked.state, daimyo_types::jobs::JobState::Succeeded);
+    // A replay of the same acknowledgement is a duplicate, not a second event.
+    let replay = daimyo_engine::session::jobs::report(
+        &harness.deps,
+        &workload,
+        &created.id,
+        &daimyo_types::jobs::JobReport {
+            generation: "gen-new".into(),
+            event_id: "ack-old-replay".into(),
+            job: old.clone(),
+            consumed_by: Some(turn.clone()),
+        },
+    )
+    .await
+    .expect("a repeat acknowledgement is a duplicate");
+    assert_eq!(replay.id, old.id);
+    let delivery: (String, Option<String>) =
+        sqlx::query_as("SELECT state, claimed_by FROM session_job_deliveries WHERE job_id = $1")
+            .bind(&old.id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(delivery, ("delivered".to_owned(), Some(turn.clone())));
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM session_job_events WHERE job_id = $1")
+            .bind(&old.id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        events, 1,
+        "acknowledgement must not re-report the lifecycle"
+    );
+    let job: (String, i64) =
+        sqlx::query_as("SELECT generation, revision FROM session_jobs WHERE id = $1")
+            .bind(&old.id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(job, ("gen-old".to_owned(), old.revision as i64));
+    conn.close().await.unwrap();
+}
+
+/// A terminal command job snapshot for seeding.
+fn seeded_background_job(
+    session: &SessionId,
+    generation: &str,
+    native: &str,
+    origin_task: &str,
+    state: daimyo_types::jobs::JobState,
+) -> daimyo_types::jobs::BackgroundJob {
+    let now = chrono::Utc::now();
+    daimyo_types::jobs::BackgroundJob {
+        id: String::new(),
+        session: session.clone(),
+        generation: generation.into(),
+        native_id: native.into(),
+        revision: 1,
+        kind: daimyo_types::jobs::JobKind::Command,
+        mode: None,
+        origin_task: origin_task.into(),
+        origin_turn: 1,
+        parent_tool_call_id: "call-1".into(),
+        parent_job_id: None,
+        label: native.into(),
+        state,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: state.is_terminal().then_some(now),
+        command: Some("true".into()),
+        cwd: None,
+        exit_code: Some(0),
+        summary: Some("done".into()),
+        result: None,
+        output_cursor: Some(0),
+        delivery_error: None,
+        output_snapshot: None,
+    }
+}
+
+/// Reports `job` directly and returns the stored snapshot.
+async fn seed_background_job(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    job: daimyo_types::jobs::BackgroundJob,
+) -> daimyo_types::jobs::BackgroundJob {
+    let generation = job.generation.clone();
+    let event_id = format!("seed:{}", job.native_id);
+    match daimyo_store::session_jobs::report(
+        conn,
+        session,
+        &daimyo_types::jobs::JobReport {
+            generation,
+            event_id,
+            job,
+            consumed_by: None,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        daimyo_store::session_jobs::JobReportOutcome::Applied(job) => job,
+        _ => panic!("the seed report must apply"),
+    }
+}
+
+/// A completion turn carries the engine envelope, not a user prompt, so the
+/// default ask schema must not reject it.
+#[tokio::test]
+async fn background_completion_turn_bypasses_the_prompt_schema() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({}))))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    // The default harness operation requires `prompt`; a job envelope has none.
+    sqlx::query("UPDATE revisions SET compiled = jsonb_set(compiled, '{operations,0,inputSchema}', $1) WHERE org_id = $2 AND agent = $3 AND id = 'r-1'")
+        .bind(daimyo_types::crd::HarnessSpec::ask_input_schema())
+        .bind(ORG)
+        .bind(AGENT)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    daimyo_store::sessions::replace_job_generation(&mut conn, &created.id, "gen-1")
+        .await
+        .unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
+    let origin = turns.first().expect("turn 1 queued").id.clone();
+    let job = seed_background_job(
+        &mut conn,
+        &created.id,
+        seeded_background_job(
+            &created.id,
+            "gen-1",
+            "native-schema",
+            &origin,
+            daimyo_types::jobs::JobState::Succeeded,
+        ),
+    )
+    .await;
+    let turn =
+        daimyo_engine::session::jobs::queue_completion_batch(&harness.deps, &mut conn, &created.id)
+            .await
+            .expect("the engine envelope is admitted")
+            .expect("one batch is queued");
+    let row = daimyo_store::tasks::get(&mut conn, &turn.task_id().unwrap())
+        .await
+        .unwrap()
+        .expect("queued turn row");
+    let trigger: daimyo_types::task::TriggerInfo =
+        serde_json::from_value(row.trigger.clone()).expect("job trigger");
+    assert_eq!(trigger.kind, daimyo_types::task::TriggerKind::Job);
+    let deliveries = row
+        .input
+        .get("deliveries")
+        .and_then(serde_json::Value::as_array)
+        .expect("deliveries");
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0]["job"]["id"], json!(job.id));
+    assert_eq!(row.input["jobIds"], json!([job.id]));
+    conn.close().await.unwrap();
+}
+
+/// An admission failure after claiming releases the placeholder claim by
+/// refusing the batch, so it never pins the session.
+#[tokio::test]
+async fn background_admission_failure_refuses_placeholder_claims() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({}))))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::sessions::replace_job_generation(&mut conn, &created.id, "gen-1")
+        .await
+        .unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
+    let origin = turns.first().expect("turn 1 queued").id.clone();
+    let job = seed_background_job(
+        &mut conn,
+        &created.id,
+        seeded_background_job(
+            &created.id,
+            "gen-1",
+            "native-admission",
+            &origin,
+            daimyo_types::jobs::JobState::Succeeded,
+        ),
+    )
+    .await;
+    // Force the queued turn's number to collide with turn 1: the admission
+    // fails after the batch claimed its rows.
+    sqlx::query("UPDATE sessions SET next_turn = 1 WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    daimyo_engine::session::jobs::queue_completion_batch(&harness.deps, &mut conn, &created.id)
+        .await
+        .expect_err("the turn cannot be admitted");
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM session_job_deliveries WHERE job_id = $1")
+            .bind(&job.id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        state, "refused",
+        "the failed admission must refuse its claims"
+    );
+    assert!(
+        !daimyo_store::session_jobs::busy(&mut conn, &created.id)
+            .await
+            .unwrap(),
+        "a refused batch no longer pins the session"
+    );
+    // Refusals are not retried by the ordinary poll.
+    assert!(
+        daimyo_engine::session::jobs::queue_completion_batch(&harness.deps, &mut conn, &created.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    conn.close().await.unwrap();
+}
+
+/// A refused completion waits for an explicit authorized admission instead of
+/// being cleared and re-queued on every supervisor poll.
+#[tokio::test]
+async fn background_refused_completion_waits_for_authorized_retry() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({}))))
+        .await
+        .unwrap();
+    enable_background_jobs(&harness).await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::sessions::replace_job_generation(&mut conn, &created.id, "gen-1")
+        .await
+        .unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
+    let origin = turns.first().expect("turn 1 queued").id.clone();
+    let job = seed_background_job(
+        &mut conn,
+        &created.id,
+        seeded_background_job(
+            &created.id,
+            "gen-1",
+            "native-refused",
+            &origin,
+            daimyo_types::jobs::JobState::Succeeded,
+        ),
+    )
+    .await;
+    let claimed =
+        daimyo_store::session_jobs::claim_completions(&mut conn, &created.id, "claim:x", 5)
+            .await
+            .unwrap();
+    let claimed: Vec<&str> = claimed
+        .iter()
+        .map(|delivery| delivery.id.as_str())
+        .collect();
+    daimyo_store::session_jobs::mark_delivery_refused(
+        &mut conn,
+        &created.id,
+        &claimed,
+        "the session background budget is spent",
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET state = 'canceled', ended_at = now() WHERE id = $1")
+        .bind(&origin)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        daimyo_engine::session::jobs::select_next(&harness.deps, &mut conn, &created.id, true,)
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused completion must not be re-queued by the poll"
+    );
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM session_job_deliveries WHERE job_id = $1")
+            .bind(&job.id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(state, "refused", "the refusal must survive the poll");
+    let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE session_id = $1")
+        .bind(created.id.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(tasks, 1, "no completion turn was queued");
+    conn.close().await.unwrap();
+}
+
+/// Rewind suppresses a refused delivery from a dropped turn, not only pending
+/// ones, so it can never be revived into the shortened conversation.
+#[tokio::test]
+async fn background_rewind_suppresses_refused_deliveries() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({}))))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::sessions::replace_job_generation(&mut conn, &created.id, "gen-1")
+        .await
+        .unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
+    let origin = turns.first().expect("turn 1 queued").id.clone();
+    let job = seed_background_job(
+        &mut conn,
+        &created.id,
+        seeded_background_job(
+            &created.id,
+            "gen-1",
+            "native-rewind-refused",
+            &origin,
+            daimyo_types::jobs::JobState::Succeeded,
+        ),
+    )
+    .await;
+    let claimed =
+        daimyo_store::session_jobs::claim_completions(&mut conn, &created.id, "claim:x", 5)
+            .await
+            .unwrap();
+    let claimed: Vec<&str> = claimed
+        .iter()
+        .map(|delivery| delivery.id.as_str())
+        .collect();
+    daimyo_store::session_jobs::mark_delivery_refused(
+        &mut conn,
+        &created.id,
+        &claimed,
+        "the session owner may not start a completion turn",
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET state = 'canceled', ended_at = now() WHERE id = $1")
+        .bind(&origin)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    sessions
+        .rewind(
+            &harness.principal(),
+            &created.id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 0,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: None,
+                idempotency_key: "rewind-refused".into(),
+            },
+        )
+        .await
+        .expect("a refused row does not block rewind");
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM session_job_deliveries WHERE job_id = $1")
+            .bind(&job.id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(state, "suppressed");
+    conn.close().await.unwrap();
+}
+
+/// A turn that already delivered one completion settles the rest of its batch
+/// instead of leaving the remaining rows claimed by a finished turn.
+#[tokio::test]
+async fn background_mixed_ack_settles_remaining_claims() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({}))))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::sessions::replace_job_generation(&mut conn, &created.id, "gen-1")
+        .await
+        .unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
+    let turn = turns.first().expect("turn 1 queued").id.clone();
+    let mut jobs = Vec::new();
+    for native in ["native-ack-1", "native-ack-2"] {
+        jobs.push(
+            seed_background_job(
+                &mut conn,
+                &created.id,
+                seeded_background_job(
+                    &created.id,
+                    "gen-1",
+                    native,
+                    &turn,
+                    daimyo_types::jobs::JobState::Succeeded,
+                ),
+            )
+            .await,
+        );
+    }
+    let claimed = daimyo_store::session_jobs::claim_completions(&mut conn, &created.id, &turn, 5)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 2);
+    let first = claimed[0].id.clone();
+    let second = claimed[1].id.clone();
+    // The runtime acknowledged one completion inside the turn.
+    match daimyo_store::session_jobs::acknowledge(&mut conn, &created.id, &turn, &[&first])
+        .await
+        .unwrap()
+    {
+        daimyo_store::session_jobs::AckOutcome::Delivered => {}
+        _ => panic!("the first acknowledgement must deliver"),
+    }
+    let input = json!({
+        "deliveries": [{"id": first}, {"id": second}],
+        "jobIds": [jobs[0].id, jobs[1].id],
+    });
+    sqlx::query("UPDATE tasks SET input = $2 WHERE id = $1")
+        .bind(&turn)
+        .bind(&input)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let task = turn.parse::<TaskId>().unwrap();
+    let row = daimyo_store::tasks::get(&mut conn, &task)
+        .await
+        .unwrap()
+        .expect("turn row");
+    daimyo_engine::session::jobs::acknowledge_turn(&harness.deps, &row)
+        .await
+        .expect("the remaining claim settles");
+    let states: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM session_job_deliveries WHERE job_id = ANY($1::text[]) ORDER BY job_id",
+    )
+    .bind(vec![jobs[0].id.clone(), jobs[1].id.clone()])
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(states, vec!["delivered".to_owned(), "delivered".to_owned()]);
+    conn.close().await.unwrap();
+}
+
+/// A rewind refuses while a background job is live on the session.
+#[tokio::test]
+async fn background_rewind_refuses_while_job_live() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new().with_jobs());
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    enable_background_jobs(&harness).await;
+    let deps = zero_spend_deps(&harness, backend).await;
+    let (engine, shutdown) = start(deps);
+    let first = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let origin_task = first
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .expect("turn 1 ran")
+        .id
+        .clone();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let generation = daimyo_store::sessions::job_generation(&mut conn, &created.id)
+        .await
+        .unwrap()
+        .expect("launch generation");
+    let now = chrono::Utc::now();
+    daimyo_store::session_jobs::report(
+        &mut conn,
+        &created.id,
+        &daimyo_types::jobs::JobReport {
+            generation: generation.clone(),
+            event_id: "evt-live".into(),
+            job: daimyo_types::jobs::BackgroundJob {
+                id: String::new(),
+                session: created.id.clone(),
+                generation: generation.clone(),
+                native_id: "native-live".into(),
+                revision: 1,
+                kind: daimyo_types::jobs::JobKind::Command,
+                mode: None,
+                origin_task,
+                origin_turn: 1,
+                parent_tool_call_id: "call-1".into(),
+                parent_job_id: None,
+                label: "live".into(),
+                state: daimyo_types::jobs::JobState::Running,
+                created_at: now,
+                started_at: Some(now),
+                ended_at: None,
+                command: Some("sleep 30".into()),
+                cwd: None,
+                exit_code: None,
+                summary: None,
+                result: None,
+                output_cursor: Some(0),
+                delivery_error: None,
+                output_snapshot: None,
+            },
+            consumed_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let rewound = sessions
+        .rewind(
+            &harness.principal(),
+            &created.id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 0,
+                restore: daimyo_engine::session::Restore::Conversation,
+                message: None,
+                idempotency_key: "rewind-live-job".into(),
+            },
+        )
+        .await;
+    assert!(rewound.is_err(), "rewind must refuse while a job is live");
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+struct ConcurrentSessionSpend(
+    std::sync::atomic::AtomicU64,
+    std::sync::Mutex<Option<(String, SessionId)>>,
+);
+impl ConcurrentSessionSpend {
+    fn set(&self, amount: f64) {
+        self.0
+            .store(amount.to_bits(), std::sync::atomic::Ordering::SeqCst);
+    }
+    fn amount(&self) -> f64 {
+        f64::from_bits(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+#[async_trait]
+impl ModelKeys for ConcurrentSessionSpend {
+    async fn create(&self, _req: ModelKeyRequest) -> daimyo_broker::Result<(String, SecretString)> {
+        Ok((
+            "billing-smoke-key".into(),
+            SecretString::new("billing-smoke-secret"),
+        ))
+    }
+    async fn delete(&self, _key_id: &str) -> daimyo_broker::Result<()> {
+        Ok(())
+    }
+    async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(Some(self.amount()))
+    }
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        let raced = self.1.lock().unwrap().clone();
+        if let Some((url, session)) = raced {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            let row = daimyo_store::sessions::get(&mut tx, &session)
+                .await
+                .unwrap()
+                .unwrap();
+            let prior = daimyo_store::sessions::spend_reading(&mut tx, &session)
+                .await
+                .unwrap();
+            let next = (prior.usd + rust_decimal::Decimal::new(1, 6))
+                .min(rust_decimal::Decimal::new(125, 2));
+            let moved = daimyo_store::sessions::set_spend_reading(
+                &mut tx,
+                &session,
+                prior.usd,
+                &daimyo_store::sessions::SpendReading {
+                    usd: next,
+                    turn: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(moved);
+            daimyo_store::ledger::add_session_spend(
+                &mut tx,
+                &row,
+                chrono::Datelike::with_day(&chrono::Utc::now().date_naive(), 1).unwrap(),
+                next - prior.usd,
+                false,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        Ok(Some(self.amount()))
+    }
+}
+#[tokio::test]
+async fn background_concurrent_settlement_preserves_admission_and_exact_total() {
+    use chrono::Datelike;
+    use rust_decimal::Decimal;
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(3600), 5).await;
+    enable_background_jobs(&harness).await;
+    let gateway = Arc::new(ConcurrentSessionSpend(
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::Mutex::new(None),
+    ));
+    let issuer = Arc::new(TaskTokenIssuer::new(
+        Url::parse("https://daimyo.test").unwrap(),
+        Arc::new(LocalSigner::generate([harness.org.clone()])),
+    ));
+    let broker = Arc::new(Broker::new(
+        gateway.clone(),
+        issuer,
+        harness.cleanup.configure(BrokerConfig::new(
+            Url::parse("http://litellm.test").unwrap(),
+            Url::parse("http://daimyo.test").unwrap(),
+            Url::parse("http://git.test").unwrap(),
+        )),
+        Arc::new(StaticSecrets::new()),
+    ));
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
+        backend: Arc::new(FakeBackend::new().with_jobs()),
+        broker,
+        archive: None,
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg: harness.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n":1}))))
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Succeeded
+    })
+    .await;
+    let mut initial_conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    for _ in 0..200 {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM session_ledger WHERE session_id = $1)",
+        )
+        .bind(created.id.as_str())
+        .fetch_one(&mut initial_conn)
+        .await
+        .unwrap();
+        if exists {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    gateway.set(1.25);
+    *gateway.1.lock().unwrap() = Some((harness.owner_url.clone(), created.id.clone()));
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"n":2}),
+                interrupt: false,
+                idempotency_key: "billing-second".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+            },
+        )
+        .await
+        .unwrap();
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state == TaskState::Succeeded
+    })
+    .await;
+    *gateway.1.lock().unwrap() = None;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    for _ in 0..200 {
+        let spent = daimyo_store::ledger::session_total(&mut conn, &created.id)
+            .await
+            .unwrap();
+        if spent == Decimal::new(125, 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        daimyo_store::ledger::session_total(&mut conn, &created.id)
+            .await
+            .unwrap(),
+        Decimal::new(125, 2)
+    );
+    let task_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ledger l JOIN tasks t ON t.id = l.task_id WHERE t.session_id = $1",
+    )
+    .bind(created.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        task_rows, 0,
+        "shared spend must not also be billed to either turn"
+    );
+    gateway.set(1.75);
+    sessions
+        .close(&harness.principal(), &created.id)
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if daimyo_store::ledger::session_total(&mut conn, &created.id)
+            .await
+            .unwrap()
+            == Decimal::new(175, 2)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        daimyo_store::ledger::session_total(&mut conn, &created.id)
+            .await
+            .unwrap(),
+        Decimal::new(175, 2)
+    );
+    let month = chrono::Utc::now().date_naive().with_day(1).unwrap();
+    assert_eq!(
+        daimyo_store::ledger::month_total(&mut conn, &harness.org, None, month)
+            .await
+            .unwrap(),
+        Decimal::new(175, 2)
+    );
+    shutdown.cancel();
+    engine.await.unwrap();
+}
+
+
+/// A gateway that refuses every model key, so a session launch fails before a
+/// pod exists.
+struct RefusingKeys;
+
+#[async_trait]
+impl ModelKeys for RefusingKeys {
+    async fn create(&self, _req: ModelKeyRequest) -> daimyo_broker::Result<(String, SecretString)> {
+        Err(daimyo_broker::BrokerError::Model(
+            "the model gateway is down".to_owned(),
+        ))
+    }
+    async fn delete(&self, _key_id: &str) -> daimyo_broker::Result<()> {
+        Ok(())
+    }
+    async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(Some(0.0))
+    }
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(Some(0.0))
+    }
+}
+
+/// An agent-canceled turn did not consume its claimed completion; the claim
+/// must be released so a completion turn can deliver it instead of pinning
+/// the session hot.
+#[tokio::test]
+async fn background_agent_cancel_releases_claimed_completions() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    enable_background_jobs(&harness).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let backend: Arc<dyn Backend> = Arc::new(FakeBackend::new().with_jobs());
+    let first_deps = deps_with_model_keys(&harness, backend.clone(), Arc::new(ZeroSpend)).await;
+    let (engine, shutdown) = start(first_deps);
+    let first = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let origin = first
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .expect("turn 1 ran")
+        .id
+        .clone();
+    // A live supervisor would race the manual claim below; keep the pod but
+    // stop scheduling turns for a moment.
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let (_, job_id) =
+        seed_terminal_job(&harness, &created.id, &origin, 1, "native-cancel").await;
+    let sent = sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"sleepMs": 30_000, "n": 2}),
+                interrupt: false,
+                idempotency_key: "cancel-second".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let claimed = daimyo_store::session_jobs::claim_completions(
+        &mut conn,
+        &created.id,
+        sent.task.id.as_str(),
+        32,
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed.len(), 1, "turn 2 holds the pending completion");
+    conn.close().await.unwrap();
+    let deps = deps_with_model_keys(&harness, backend.clone(), Arc::new(ZeroSpend)).await;
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state == TaskState::Running
+    })
+    .await;
+    let second = turns
+        .iter()
+        .find(|turn| numbered(turn, 2))
+        .expect("turn 2 runs");
+    let url = backend
+        .locate(&Handle(harness.row(&created.id).await.pod_handle.unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    let client = daimyo_a2a::A2aClient::new(reqwest::Client::new(), url);
+    client
+        .cancel(second.a2a_task_id.as_deref().expect("turn 2 acknowledged"))
+        .await
+        .unwrap();
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    let second = turns
+        .iter()
+        .find(|turn| numbered(turn, 2))
+        .expect("turn 2 ran");
+    assert_eq!(
+        second.state,
+        TaskState::Failed,
+        "an unasked agent cancel fails the turn"
+    );
+    assert!(
+        second
+            .failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("canceled")),
+        "the failure names the agent's cancel: {:?}",
+        second.failure_message
+    );
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (state, claimed_by) = loop {
+        let row: (String, Option<String>) = sqlx::query_as(
+            "SELECT state, claimed_by FROM session_job_deliveries WHERE job_id = $1",
+        )
+        .bind(&job_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        if row.0 == "delivered" {
+            break row;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("an agent-canceled turn kept the delivery: {row:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(state, "delivered");
+    assert_ne!(
+        claimed_by.as_deref(),
+        Some(sent.task.id.as_str()),
+        "the canceled turn must not consume the completion"
+    );
+    assert!(
+        !daimyo_store::session_jobs::busy(&mut conn, &created.id)
+            .await
+            .unwrap(),
+        "a delivered completion must not pin the session"
+    );
+    conn.close().await.unwrap();
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+/// A start failure fails pending turns; a pending completion turn's claims
+/// must be refused before settlement so the session does not stay hot with a
+/// delivery no turn owns.
+#[tokio::test]
+async fn background_failed_start_refuses_claimed_completions() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    enable_background_jobs(&harness).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
+    let origin = turns.first().expect("turn 1 queued").id.clone();
+    daimyo_store::sessions::replace_job_generation(&mut conn, &created.id, "gen-1")
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let (_, job_id) =
+        seed_terminal_job(&harness, &created.id, &origin, 1, "native-startfail").await;
+    let mut tx = harness.deps.store.engine_tx().await.unwrap();
+    let job_turn = daimyo_engine::session::jobs::queue_completion_batch(
+        &harness.deps,
+        &mut tx,
+        &created.id,
+    )
+    .await
+    .unwrap()
+    .expect("the completion turn is queued");
+    tx.commit().await.unwrap();
+    let deps = deps_with_model_keys(
+        &harness,
+        Arc::new(FakeBackend::new().with_jobs()),
+        Arc::new(RefusingKeys),
+    )
+    .await;
+    let (engine, shutdown) = start(deps);
+    let failed = until_turn_within(
+        &harness,
+        &created.id,
+        Duration::from_secs(60),
+        |turn| turn.id == job_turn.id && turn.state == TaskState::Failed,
+    )
+    .await;
+    let job_turn = failed
+        .iter()
+        .find(|turn| turn.id == job_turn.id)
+        .expect("the completion turn failed");
+    assert_eq!(job_turn.failure_reason, Some(FailureReason::Start));
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (state, claimed_by) = loop {
+        let row: (String, Option<String>) = sqlx::query_as(
+            "SELECT state, claimed_by FROM session_job_deliveries WHERE job_id = $1",
+        )
+        .bind(&job_id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        if row.0 == "refused" {
+            break row;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("a failed start kept the delivery: {row:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(state, "refused");
+    assert_eq!(claimed_by, None, "the failed turn must not keep its claim");
+    assert!(
+        !daimyo_store::session_jobs::busy(&mut conn, &created.id)
+            .await
+            .unwrap(),
+        "a refused completion must not pin the session"
+    );
+    conn.close().await.unwrap();
+    shutdown.cancel();
+    engine.await.expect("stops");
 }

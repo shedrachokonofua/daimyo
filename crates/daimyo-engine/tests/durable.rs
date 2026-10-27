@@ -104,6 +104,9 @@ impl ModelKeys for SilentKeys {
     async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
         Ok(Some(0.0))
     }
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
 }
 
 /// The baseline authorizer, as the other engine tests run it.
@@ -860,6 +863,8 @@ async fn seed_agent(
                 enabled: true,
                 idle_ttl: Some(daimyo_types::crd::Duration::parse("600s").unwrap()),
                 max_lifetime: Some(daimyo_types::crd::Duration::parse("86400s").unwrap()),
+                background_jobs: false,
+                budget_usd: None,
             }),
             memory: Vec::new(),
         })

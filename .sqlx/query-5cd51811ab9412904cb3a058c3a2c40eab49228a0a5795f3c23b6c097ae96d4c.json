@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE session_job_deliveries AS d SET state = 'suppressed', suppressed_reason = 'rewind', refused_reason = NULL, refused_at = NULL FROM session_jobs j WHERE d.job_id = j.id AND d.session_id = $1 AND d.state IN ('pending', 'refused') AND j.origin_turn = ANY($2::int[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5cd51811ab9412904cb3a058c3a2c40eab49228a0a5795f3c23b6c097ae96d4c"
+}

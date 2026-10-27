@@ -46,6 +46,26 @@ pub const TOOL_POLICY_UNAVAILABLE: i64 = -32003;
 
 /// The JSON-RPC method whose responses carry the tool list.
 const METHOD_TOOLS_CALL: &str = "tools/call";
+/// `X-Daimyo-Background-Job: <generation> <nativeChildId>`.
+const BACKGROUND_JOB_HEADER: &str = "x-daimyo-background-job";
+
+/// One native child identity from [`BACKGROUND_JOB_HEADER`].
+///
+/// The value is `<generation> <nativeChildId>` with exactly one space.
+/// A malformed supplied identity must never fall back to the foreground turn.
+fn background_job_header(value: Option<&http::HeaderValue>) -> Result<Option<(String, String)>, ()> {
+    let Some(value) = value else { return Ok(None); };
+    let value = value.to_str().map_err(|_| ())?;
+    let (generation, native_id) = value.split_once(' ').ok_or(())?;
+    if generation.is_empty()
+        || native_id.is_empty()
+        || generation.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || native_id.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err(());
+    }
+    Ok(Some((generation.to_owned(), native_id.to_owned())))
+}
 
 /// How large a request or JSON response body may be to inspect (§9.1 tools
 /// lists are small; anything bigger is refused rather than truncated).
@@ -166,6 +186,7 @@ pub async fn decide_request(
     policy: Option<&std::sync::Arc<crate::policy::PolicyState>>,
     server: &str,
     body: &[u8],
+    background: Option<&(String, String)>,
 ) -> RequestDecision {
     use daimyo_types::tool_policy::ToolDecision;
     let Some(policy) = policy else {
@@ -205,7 +226,7 @@ pub async fn decide_request(
         {
             // The allowlist is the hard boundary: an unlisted tool never
             // reaches a policy (§9.1).
-            audit(policy, Some(server), name, "allowlist", ToolDecision::Deny).await;
+            audit(policy, Some(server), name, "allowlist", ToolDecision::Deny, background).await;
             errors.push(error_object(id, name));
             continue;
         }
@@ -223,6 +244,7 @@ pub async fn decide_request(
                     name,
                     &decision.policy,
                     ToolDecision::Deny,
+                    background,
                 )
                 .await;
                 errors.push(policy_error(id, name, &decision.policy, None));
@@ -234,6 +256,7 @@ pub async fn decide_request(
                     name,
                     &decision.policy,
                     ToolDecision::Allow,
+                    background,
                 )
                 .await
                 {
@@ -244,9 +267,14 @@ pub async fn decide_request(
                     ));
                 }
             }
-            ToolDecision::Ask => match park(policy, Some(server), name, &args, &decision.policy)
-                .await
-            {
+            ToolDecision::Ask => match park(
+                policy,
+                Some(server),
+                name,
+                &args,
+                &decision.policy,
+                background,
+            ).await {
                 Parked::Allow => {}
                 Parked::Deny(note) => {
                     errors.push(policy_error(id, name, &decision.policy, Some(&note)))
@@ -285,6 +313,7 @@ pub async fn park(
     tool: &str,
     args: &Value,
     label: &str,
+    background: Option<&(String, String)>,
 ) -> Parked {
     let Some(api) = &policy.api else {
         return Parked::Unavailable("the task has no Daimyo API grant".to_owned());
@@ -292,7 +321,7 @@ pub async fn park(
     let timeout = policy.gate.approval_timeout();
     let deadline = std::time::Instant::now() + timeout + PARK_GRACE;
     let approval = match api
-        .park(server, tool, args, label, timeout.as_secs() as u32)
+        .park(server, tool, args, label, timeout.as_secs() as u32, background)
         .await
     {
         // A prior `allow_session` resolution covers the call.
@@ -303,6 +332,7 @@ pub async fn park(
                 tool,
                 "session-allow",
                 daimyo_types::tool_policy::ToolDecision::Allow,
+                background,
             )
             .await
             {
@@ -338,7 +368,7 @@ pub async fn park(
     } else {
         daimyo_types::tool_policy::ToolDecision::Deny
     };
-    let audited = audit(policy, server, tool, &label, decision).await;
+    let audited = audit(policy, server, tool, &label, decision, background).await;
     if allows {
         return if audited {
             Parked::Allow
@@ -369,6 +399,7 @@ pub async fn audit(
     tool: &str,
     label: &str,
     decision: daimyo_types::tool_policy::ToolDecision,
+    background: Option<&(String, String)>,
 ) -> bool {
     let Some(api) = &policy.api else {
         // No API grant (the conformance kit's in-memory grants): nothing to
@@ -376,7 +407,7 @@ pub async fn audit(
         tracing::warn!(tool, "no Daimyo API grant to audit a tool decision through");
         return false;
     };
-    if let Err(err) = api.audit(server, tool, label, decision).await {
+    if let Err(err) = api.audit(server, tool, label, decision, background).await {
         tracing::warn!(tool, decision = %decision, error = %err, "a tool decision could not be audited");
         return false;
     }
@@ -634,6 +665,14 @@ pub async fn forward(
         _ => String::new(),
     };
     let (mut parts, body) = request.into_parts();
+    let background = match background_job_header(parts.headers.get(BACKGROUND_JOB_HEADER)) {
+        Ok(identity) if parts.headers.get_all(BACKGROUND_JOB_HEADER).iter().count() <= 1 => identity,
+        _ => {
+            crate::proxy::record(&method, target, StatusCode::BAD_REQUEST, 0, started);
+            return crate::proxy::problem(StatusCode::BAD_REQUEST, "invalid background job identity");
+        }
+    };
+    parts.headers.remove(BACKGROUND_JOB_HEADER);
     let Some(bytes) = read_bounded(body).await else {
         crate::proxy::record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
         return too_large();
@@ -663,7 +702,7 @@ pub async fn forward(
     }
     let filter = ToolFilter::new(tools, policy.clone(), &server);
     if let RequestDecision::Refuse(errors) =
-        decide_request(filter.tools(), policy.as_ref(), &server, &bytes).await
+        decide_request(filter.tools(), policy.as_ref(), &server, &bytes, background.as_ref()).await
     {
         // A refused call never reaches the upstream.
         crate::proxy::record(

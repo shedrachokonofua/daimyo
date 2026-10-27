@@ -74,6 +74,8 @@ export type HarnessConfig = {
   skills: Record<string, Record<string, string>>;
   tools: HarnessTools;
   maxTurns?: number;
+  /** Session background jobs the revision enables (§11a.9); absent is off. */
+  backgroundJobs?: { enabled: true; budgetUsd: number };
   operations: HarnessOperation[];
 };
 
@@ -177,12 +179,24 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     }
     models = parsed;
   }
+  const backgroundJobs = harness["backgroundJobs"];
+  let parsedBackgroundJobs: HarnessConfig["backgroundJobs"];
+  if (backgroundJobs !== undefined) {
+    const setting = object(backgroundJobs, "backgroundJobs");
+    if (setting["enabled"] !== true) throw new Error("harness config: backgroundJobs.enabled must be true when present");
+    const budgetUsd = setting["budgetUsd"];
+    if (typeof budgetUsd !== "number" || !Number.isFinite(budgetUsd) || budgetUsd <= 0) {
+      throw new Error("harness config: backgroundJobs.budgetUsd must be a positive finite number");
+    }
+    parsedBackgroundJobs = { enabled: true, budgetUsd };
+  }
   return {
     kind: kind as HarnessKind,
     model: string(harness["model"], "model"),
     models,
     systemPrompt: systemPrompt === undefined ? undefined : string(systemPrompt, "systemPrompt"),
     skills,
+    backgroundJobs: parsedBackgroundJobs,
     tools: {
       bash: toolSetting(tools["bash"], "bash"),
       files: toolSetting(tools["files"], "files"),

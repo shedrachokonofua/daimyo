@@ -21,4 +21,5 @@ pub mod session;
 pub mod task;
 pub mod tool_policy;
 pub mod workload;
+pub mod jobs;
 pub use workload::{Workload, WorkloadKind};

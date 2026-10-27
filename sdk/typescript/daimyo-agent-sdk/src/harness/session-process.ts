@@ -26,12 +26,15 @@ class TurnLines implements AsyncIterable<unknown> {
 /** One live process; a protocol boundary, rather than EOF, completes each turn. */
 export class SessionProcess {
   private readonly child: ChildProcessWithoutNullStreams;
-  private active?: { lines: TurnLines; resolve: (exit: SessionExit) => void; onLine: (line: Record<string, unknown>) => void };
+  private active?: { lines: TurnLines; resolve: (exit: SessionExit) => void; accepted: PromiseWithResolvers<void>; written: PromiseWithResolvers<void>; onLine: (line: Record<string, unknown>) => void };
+  private idle?: (line: Record<string, unknown>) => void;
   private dead = false;
   private stderr = "";
   private interruptTimer?: NodeJS.Timeout;
   private killTimer?: NodeJS.Timeout;
   private pendingError?: Error;
+  private readonly controls = new Map<string, { resolve: (data: Record<string, unknown>) => void; reject: (error: Error) => void }>();
+  private controlSequence = 0;
   private readonly closed = Promise.withResolvers<void>();
   private readonly send = (message: unknown): void => {
     if (this.dead) throw new Error("session CLI is not running");
@@ -42,6 +45,7 @@ export class SessionProcess {
     const [command, ...args] = protocol.invocation.argv;
     if (command === undefined) throw new Error("the driver produced an empty command line");
     this.child = spawn(command, args, { cwd: protocol.invocation.cwd, env: protocol.invocation.env, stdio: ["pipe", "pipe", "pipe"] });
+    protocol.onFailure?.((error) => this.fail(error));
     this.child.stdin.on("error", () => {});
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-4096); });
@@ -52,9 +56,17 @@ export class SessionProcess {
       try { record = JSON.parse(raw) as Record<string, unknown>; } catch { return; }
       try {
         const output = this.protocol.receive(record, this.send);
+        if (record["type"] === "response" && typeof record["id"] === "string" && this.controls.has(record["id"])) {
+          const data = record["success"] === true && typeof record["data"] === "object" && record["data"] !== null
+            ? record["data"] as Record<string, unknown>
+            : new Error(typeof record["error"] === "string" ? record["error"] : "native job control failed");
+          this.settleControl(record["id"], data);
+        }
         for (const line of output.lines ?? []) {
-          this.active?.lines.push(line);
-          this.active?.onLine(line);
+          if (this.active !== undefined) {
+            this.active.lines.push(line);
+            this.active.onLine(line);
+          } else this.idle?.(line);
         }
         if (output.error !== undefined) this.fail(new Error(output.error));
         else if (output.done) this.complete({ code: 0, signal: null });
@@ -64,22 +76,102 @@ export class SessionProcess {
     this.child.once("close", (code, signal) => {
       this.dead = true;
       clearTimeout(this.killTimer);
-      this.complete({ code, signal, error: this.pendingError ?? new Error(`session CLI exited mid-turn with ${signal ?? code}: ${this.stderr.trim()}`) });
+      const error = this.pendingError ?? new Error(`session CLI exited mid-turn with ${signal ?? code}: ${this.stderr.trim()}`);
+      this.protocol.close?.(error);
+      for (const pending of this.controls.values()) pending.reject(error);
+      this.controls.clear();
+      this.complete({ code, signal, error });
       this.closed.resolve();
     });
   }
 
   get alive(): boolean { return !this.dead; }
 
-  begin(turn: Turn, onLine: (line: Record<string, unknown>) => void): { lines: AsyncIterable<unknown>; finished: Promise<SessionExit> } {
+  begin(turn: Turn, onLine: (line: Record<string, unknown>) => void): {
+    lines: AsyncIterable<unknown>;
+    finished: Promise<SessionExit>;
+    accepted: Promise<void>;
+    written: Promise<void>;
+  } {
     if (this.dead) throw new Error("session CLI is not running");
     if (this.active !== undefined) throw new Error("session CLI already has an active turn");
     const lines = new TurnLines();
     const done = Promise.withResolvers<SessionExit>();
-    this.active = { lines, resolve: done.resolve, onLine };
-    try { this.protocol.start(turn, this.send); }
-    catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); }
-    return { lines, finished: done.promise };
+    // A completion may be receipted only after the runtime acknowledged this
+    // prompt on the wire. A protocol whose write is acceptance resolves
+    // immediately; a failed start leaves the gate pending, never receipting
+    // a prompt the runtime did not receive.
+    const accepted = Promise.withResolvers<void>();
+    const written = Promise.withResolvers<void>();
+    void accepted.promise.catch(() => undefined);
+    void written.promise.catch(() => undefined);
+    this.active = { lines, resolve: done.resolve, accepted, written, onLine };
+    try {
+      const started = this.protocol.start(turn, this.send);
+      if (started?.accepted === undefined) accepted.resolve();
+      else void started.accepted.then(accepted.resolve, () => undefined);
+      if (started?.written === undefined) written.resolve();
+      else void started.written.then(written.resolve, written.reject);
+    } catch (error) {
+      this.fail(error instanceof Error ? error : new Error(String(error)));
+    }
+    return { lines, finished: done.promise, accepted: accepted.promise, written: written.promise };
+  }
+
+  /** Receive protocol lines while no turn is active. Replaces any previous listener. */
+  onIdle(listener: ((line: Record<string, unknown>) => void) | undefined): void {
+    this.idle = listener;
+  }
+  /**
+   * Send one native control while a turn may or may not be active.
+   * The protocol correlates the response and must not treat it as a turn line.
+   */
+  control(command: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    if (this.dead) return Promise.reject(new Error("session CLI is not running"));
+    if (signal?.aborted) return Promise.reject(new Error("session control was aborted"));
+    // A protocol that speaks its own control wire (Claude's stream-json
+    // control requests) sends and correlates the exchange itself. Every
+    // other protocol keeps the generic JSON-lines path below: the
+    // transport stamps a `daimyo-control-*` id and the protocol's
+    // receive() passes the response through without treating it as a
+    // turn line, so the correlation here settles it.
+    if (this.protocol.control !== undefined && command["type"] === "control_request") {
+      return this.protocol.control(command, signal);
+    }
+    const id = `daimyo-control-${++this.controlSequence}`;
+    const done = Promise.withResolvers<Record<string, unknown>>();
+    const onAbort = () => {
+      this.controls.delete(id);
+      done.reject(new Error("session control was aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    this.controls.set(id, {
+      resolve: (data) => {
+        signal?.removeEventListener("abort", onAbort);
+        done.resolve(data);
+      },
+      reject: (error) => {
+        signal?.removeEventListener("abort", onAbort);
+        done.reject(error);
+      },
+    });
+    try {
+      this.send({ ...command, id });
+    } catch (error) {
+      this.controls.delete(id);
+      signal?.removeEventListener("abort", onAbort);
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    return done.promise;
+  }
+
+  /** Resolve a control the protocol recognized. Unknown ids are ignored. */
+  settleControl(id: string, data: Record<string, unknown> | Error): void {
+    const pending = this.controls.get(id);
+    if (pending === undefined) return;
+    this.controls.delete(id);
+    if (data instanceof Error) pending.reject(data);
+    else pending.resolve(data);
   }
 
   interrupt(): void {
@@ -126,6 +218,14 @@ export class SessionProcess {
     clearTimeout(this.interruptTimer);
     const active = this.active;
     this.active = undefined;
+    if (exit.error !== undefined || exit.code !== 0 || exit.signal !== null) {
+      const error = exit.error ?? new Error("session prompt was not accepted");
+      active?.accepted.reject(error);
+      active?.written.reject(error);
+    } else {
+      active?.accepted.resolve();
+      active?.written.resolve();
+    }
     active?.lines.close();
     active?.resolve(exit);
   }

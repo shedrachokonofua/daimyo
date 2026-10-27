@@ -146,6 +146,10 @@ pub struct ApprovalRow {
     pub tool: Option<String>,
     /// The parked call's arguments, secrets redacted (§9.4).
     pub arguments: Option<Value>,
+    /// Session job that opened this approval. Null for a foreground call.
+    pub job_id: Option<String>,
+    /// Runtime generation of [`Self::job_id`]. Null when `job_id` is null.
+    pub job_generation: Option<String>,
     /// When the approval expires, from the step timeout.
     pub expires_at: Option<DateTime<Utc>>,
     /// When the approval was created.
@@ -183,6 +187,8 @@ macro_rules! approval_row {
             server: row.server,
             tool: row.tool,
             arguments: row.arguments,
+            job_id: row.job_id,
+            job_generation: row.job_generation,
             expires_at: row.expires_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -252,7 +258,7 @@ pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<ApprovalRow
         SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
                values, resolved_by, note, scope, task_id, session_id, server,
-               tool, arguments, expires_at, created_at, updated_at, resolved_at
+               tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE id = $1
         "#,
@@ -289,7 +295,7 @@ pub async fn list_open_by_assignee(
         SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
                values, resolved_by, note, scope, task_id, session_id, server,
-               tool, arguments, expires_at, created_at, updated_at, resolved_at
+               tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE state = 'open' AND $1::text = ANY(assignees)
         ORDER BY id DESC
@@ -355,7 +361,7 @@ pub async fn claim_open(conn: &mut PgConnection, id: &str) -> Result<Option<Appr
         SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
                values, resolved_by, note, scope, task_id, session_id, server,
-               tool, arguments, expires_at, created_at, updated_at, resolved_at
+               tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE id = $1 AND state = 'open'
         FOR UPDATE SKIP LOCKED
@@ -381,7 +387,7 @@ pub async fn list_open(
         SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
                values, resolved_by, note, scope, task_id, session_id, server,
-               tool, arguments, expires_at, created_at, updated_at, resolved_at
+               tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE org_id = $1 AND state = 'open'
           AND ($2::text IS NULL OR $2::text = ANY(assignees))
@@ -424,7 +430,7 @@ pub async fn list_open_by_run(
         SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
                values, resolved_by, note, scope, task_id, session_id, server,
-               tool, arguments, expires_at, created_at, updated_at, resolved_at
+               tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE workflow_run_id = $1 AND state = 'open'
         ORDER BY id
@@ -481,6 +487,10 @@ pub struct NewToolApproval {
     pub decisions: Vec<String>,
     /// When the approval denies itself: `now + approvalTimeout` (§9.4).
     pub expires_at: DateTime<Utc>,
+    /// Live session job that opened the call. Null for a foreground call.
+    pub job_id: Option<String>,
+    /// Runtime generation of [`Self::job_id`].
+    pub job_generation: Option<String>,
 }
 
 /// Inserts a tool approval in the `open` state (§9.4).
@@ -489,9 +499,10 @@ pub async fn insert_tool(conn: &mut PgConnection, approval: &NewToolApproval) ->
         r#"
         INSERT INTO approvals (
             id, org_id, project, kind, task_id, session_id, server, tool,
-            arguments, title, assignees, decisions, state, expires_at
+            arguments, title, assignees, decisions, state, expires_at,
+            job_id, job_generation
         )
-        VALUES ($1, $2, $3, 'tool', $4, $5, $6, $7, $8, $9, $10, $11, 'open', $12)
+        VALUES ($1, $2, $3, 'tool', $4, $5, $6, $7, $8, $9, $10, $11, 'open', $12, $13, $14)
         "#,
         approval.id,
         approval.org,
@@ -504,7 +515,9 @@ pub async fn insert_tool(conn: &mut PgConnection, approval: &NewToolApproval) ->
         approval.title,
         &approval.assignees,
         &approval.decisions,
-        approval.expires_at
+        approval.expires_at,
+        approval.job_id,
+        approval.job_generation
     )
     .execute(conn)
     .await?;
@@ -526,7 +539,7 @@ pub async fn find_session_allow(
         SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
                values, resolved_by, note, scope, task_id, session_id, server,
-               tool, arguments, expires_at, created_at, updated_at, resolved_at
+               tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE kind = 'tool' AND state = 'resolved' AND scope = 'session'
           AND decision = 'allow_session'
@@ -596,7 +609,7 @@ pub async fn expire_open_tool(
         SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
                values, resolved_by, note, scope, task_id, session_id, server,
-               tool, arguments, expires_at, created_at, updated_at, resolved_at
+               tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE id IN (SELECT id FROM expired)
         "#,
@@ -610,6 +623,10 @@ pub async fn expire_open_tool(
 /// Cancels the open tool approvals of tasks that ended (§9.4): the parked
 /// call died with the pod, so nobody is waiting on them any more. Returns
 /// the rows the caller emits events for.
+///
+/// An approval linked to a session job is left open. The origin turn ending
+/// does not end that job; [`cancel_for_ended_jobs`] cancels it when the job
+/// stops, is lost, or its session closes.
 pub async fn cancel_for_ended_tasks(conn: &mut PgConnection) -> Result<Vec<ApprovalRow>> {
     let rows = sqlx::query!(
         r#"
@@ -617,6 +634,7 @@ pub async fn cancel_for_ended_tasks(conn: &mut PgConnection) -> Result<Vec<Appro
             UPDATE approvals
             SET state = 'canceled', resolved_at = now(), updated_at = now()
             WHERE kind = 'tool' AND state = 'open'
+              AND job_id IS NULL
               AND task_id IN (
                   SELECT id FROM tasks
                   WHERE state IN ('succeeded', 'needs_review', 'failed',
@@ -627,7 +645,94 @@ pub async fn cancel_for_ended_tasks(conn: &mut PgConnection) -> Result<Vec<Appro
         SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
                values, resolved_by, note, scope, task_id, session_id, server,
-               tool, arguments, expires_at, created_at, updated_at, resolved_at
+               tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at
+        FROM approvals
+        WHERE id IN (SELECT id FROM canceled)
+        "#
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| approval_row!(row)).collect()
+}
+/// The origin task of a live background job (§11a.9).
+///
+/// Resolves only a nonterminal job of this session whose generation and
+/// native id match. A terminal, unknown, or other-generation job is `None`.
+/// The caller must not substitute a later running turn.
+pub async fn live_job_origin(
+    conn: &mut PgConnection,
+    session: &str,
+    generation: &str,
+    native_id: &str,
+) -> Result<Option<String>> {
+    let origin = sqlx::query_scalar!(
+        r#"SELECT origin_task FROM session_jobs
+           WHERE session_id = $1 AND generation = $2 AND native_id = $3
+             AND state IN ('running', 'stopping')"#,
+        session,
+        generation,
+        native_id
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(origin)
+}
+
+/// Cancels open tool approvals owned by `job` (§11a.9).
+///
+/// Used when that job stops, is lost, or its session closes. Returns the
+/// rows the caller emits events for.
+pub async fn cancel_for_job(conn: &mut PgConnection, job_id: &str) -> Result<Vec<ApprovalRow>> {
+    let rows = sqlx::query!(
+        r#"
+        WITH canceled AS (
+            UPDATE approvals
+            SET state = 'canceled', resolved_at = now(), updated_at = now()
+            WHERE kind = 'tool' AND state = 'open' AND job_id = $1
+            RETURNING id
+        )
+        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
+               description, assignees, form, decisions, state, decision,
+               values, resolved_by, note, scope, task_id, session_id, server,
+               tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at
+        FROM approvals
+        WHERE id IN (SELECT id FROM canceled)
+        "#,
+        job_id
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| approval_row!(row)).collect()
+}
+
+/// Cancels open tool approvals whose background job is no longer live.
+///
+/// A job stays live while it is `running` or `stopping` and its session is
+/// not closed. Terminal state, a missing row, a generation mismatch, or a
+/// closed session cancels the approval. `stopping` does not.
+pub async fn cancel_for_ended_jobs(conn: &mut PgConnection) -> Result<Vec<ApprovalRow>> {
+    let rows = sqlx::query!(
+        r#"
+        WITH canceled AS (
+            UPDATE approvals AS approval
+            SET state = 'canceled', resolved_at = now(), updated_at = now()
+            WHERE approval.kind = 'tool' AND approval.state = 'open'
+              AND approval.job_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM session_jobs AS job
+                  JOIN sessions AS session ON session.id = job.session_id
+                  WHERE job.id = approval.job_id
+                    AND job.generation = approval.job_generation
+                    AND job.state IN ('running', 'stopping')
+                    AND session.state <> 'closed'
+              )
+            RETURNING approval.id
+        )
+        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
+               description, assignees, form, decisions, state, decision,
+               values, resolved_by, note, scope, task_id, session_id, server,
+               tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE id IN (SELECT id FROM canceled)
         "#

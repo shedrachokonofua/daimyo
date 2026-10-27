@@ -2535,6 +2535,43 @@ async fn exec_on_a_missing_sandbox_is_a_json_problem_not_sse() {
 }
 
 #[tokio::test]
+async fn the_openapi_document_lists_the_session_job_paths() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .call(request("GET", "/v1/openapi.json", None, None))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let paths = body.get("paths").and_then(Value::as_object).expect("paths");
+    for path in [
+        "/v1/sessions/{id}/jobs",
+        "/v1/sessions/{id}/job-events",
+        "/v1/sessions/{id}/jobs/{job_id}",
+        "/v1/sessions/{id}/jobs/{job_id}/output",
+        "/v1/sessions/{id}/jobs/{job_id}:stop",
+    ] {
+        assert!(paths.contains_key(path), "openapi lists {path}");
+    }
+    // The router constructs and answers the job list route: an unknown
+    // session is a JSON problem, not a bare 404.
+    let token = fixture.token("alice");
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{}/jobs", SessionId::generate()),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some("https://daimyo.home.shdr.ch/errors/not-found")
+    );
+}
+
+#[tokio::test]
 async fn the_openapi_document_lists_the_sandbox_paths() {
     let fixture = Fixture::new().await;
     let response = fixture
@@ -3161,6 +3198,7 @@ async fn the_openapi_document_lists_attestation_revocation_and_the_task_fields()
         TriggerKind::Trigger,
         TriggerKind::Workflow,
         TriggerKind::Schedule,
+        TriggerKind::Job,
     ];
     assert_eq!(kinds.len(), canonical.len());
     for kind in canonical {

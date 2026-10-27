@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE session_job_deliveries SET state = 'suppressed', suppressed_reason = $2 WHERE session_id = $1 AND state = 'pending'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "33d91275fadbcf3cbf76480a9ca7ec34b283d0c03cbdbaa5ace7f1840bdf394d"
+}

@@ -70,3 +70,52 @@ test("upstream messages come from OpenAI- and Anthropic-style error bodies", () 
   );
   expect(upstreamMessage("")).toBe("no response body");
 });
+
+test("native child origin bypasses the idle parent hold even with the parent's model", async () => {
+  const forwarded: Array<{ model: string; origin: string | null }> = [];
+  const endpoint = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      const body = await req.json() as { model: string };
+      forwarded.push({ model: body.model, origin: req.headers.get("x-daimyo-background-job") });
+      return Response.json({ accepted: true });
+    },
+  });
+  const guarded = startModelProxy(`http://127.0.0.1:${endpoint.port}/v1`);
+  const held = guarded.hold(new Promise<void>(() => {}), (_body, headers) => !headers.has("x-daimyo-background-job"));
+  const post = (headers?: Record<string, string>) => fetch(`${guarded.url}/messages`, {
+    method: "POST", headers, body: JSON.stringify({ model: "parent-model" }),
+  });
+  try {
+    const parent = post();
+    const child = await post({ "x-daimyo-background-job": "generation child-2" });
+    expect(child.status).toBe(200);
+    expect(forwarded).toEqual([{ model: "parent-model", origin: "generation child-2" }]);
+    guarded.discard(held);
+    expect((await parent).status).toBe(400);
+    expect(forwarded).toEqual([{ model: "parent-model", origin: "generation child-2" }]);
+    guarded.release(held);
+    expect((await post()).status).toBe(200);
+    expect(forwarded.at(-1)).toEqual({ model: "parent-model", origin: null });
+  } finally {
+    guarded.stop();
+    void endpoint.stop(true);
+  }
+});
+
+
+test("refused native registration never forwards the waiting child or its retries", async () => {
+  const gate = Promise.withResolvers<void>();
+  let calls = 0;
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { calls++; return Response.json({ ok: true }); } });
+  const guarded = startModelProxy(`http://127.0.0.1:${upstream.port}`);
+  guarded.hold(gate.promise);
+  const post = () => fetch(guarded.url, { method: "POST", body: "{}" });
+  try {
+    const child = post();
+    gate.reject(new Error("registration refused"));
+    expect((await child).status).toBe(400);
+    expect((await post()).status).toBe(400);
+    expect(calls).toBe(0);
+  } finally { guarded.stop(); upstream.stop(true); }
+});

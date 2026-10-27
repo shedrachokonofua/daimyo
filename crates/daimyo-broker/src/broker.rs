@@ -234,6 +234,21 @@ impl Broker {
     pub fn models(&self) -> &Arc<dyn ModelKeys> {
         &self.models
     }
+    /// Lifetime model spend of a background session, in USD.
+    ///
+    /// Reads the shared LiteLLM user `daimyo-session:<org>:<session>`, the
+    /// same id a model key joins. `None` means that user does not exist yet.
+    /// A present value is finite and nonnegative. This is not a sum of the
+    /// session's keys: a revoked key can omit spend that the user still holds.
+    pub async fn background_session_spend(
+        &self,
+        org: &OrgName,
+        session: &SessionId,
+    ) -> Result<Option<f64>> {
+        self.models
+            .user_spend(&session_user_id(org, session))
+            .await
+    }
 
     /// The Git host a `git` grant points at: the org's `spec.git.baseUrl`, else
     /// the configured default (Q2).
@@ -425,15 +440,15 @@ impl Broker {
                 &spec.kubernetes,
             ) {
                 (Some(model), None, None, None, None, None, None) => {
-                    let (key_id, token) = self
-                        .models
-                        .create(ModelKeyRequest::new(
-                            model.budget_usd,
-                            duration_seconds(context.deadline),
-                            model.models.clone(),
-                            workload_metadata(context),
-                        ))
-                        .await?;
+                    let shared_user = session_model_budget(conn, context).await?;
+                    let mut request = ModelKeyRequest::new(
+                        model.budget_usd,
+                        duration_seconds(context.deadline),
+                        model.models.clone(),
+                        workload_metadata(context),
+                    );
+                    request.shared_user = shared_user;
+                    let (key_id, token) = self.models.create(request).await?;
                     recorder
                         .record(conn, &spec.name, KIND_MODEL, Some(key_id))
                         .await?;
@@ -840,6 +855,59 @@ fn workload_metadata(context: &MintContext) -> BTreeMap<String, String> {
         ("agent".to_owned(), context.agent.to_string()),
         ("task".to_owned(), context.workload.to_string()),
     ])
+}
+/// Stable LiteLLM user id for one session's shared model budget.
+pub fn session_user_id(org: &OrgName, session: &SessionId) -> String {
+    format!("daimyo-session:{org}:{session}")
+}
+
+/// The pinned session budget a model key must join, when background jobs are enabled.
+///
+/// A session without the flag, or a one-shot task, keeps the per-key budget.
+/// An enabled flag without a positive finite cap fails closed.
+async fn session_model_budget(
+    conn: &mut PgConnection,
+    context: &MintContext,
+) -> Result<Option<crate::model::SharedUserBudget>> {
+    let Some(session) = &context.session else {
+        return Ok(None);
+    };
+    let Some(row) = daimyo_store::revisions::get(
+        conn,
+        context.org.as_str(),
+        context.agent.as_str(),
+        context.revision.as_str(),
+    )
+    .await?
+    else {
+        return Err(BrokerError::Grant(format!(
+            "revision {} is not stored",
+            context.revision
+        )));
+    };
+    let jobs = row
+        .compiled
+        .get("configContents")
+        .and_then(|contents| contents.get("harness"))
+        .and_then(|harness| harness.get("backgroundJobs"));
+    let Some(jobs) = jobs else {
+        return Ok(None);
+    };
+    if jobs.get("enabled").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    let budget = jobs.get("budgetUsd").and_then(serde_json::Value::as_f64);
+    match budget {
+        Some(max_budget) if max_budget.is_finite() && max_budget > 0.0 => {
+            Ok(Some(crate::model::SharedUserBudget {
+                id: session_user_id(&context.org, session),
+                max_budget,
+            }))
+        }
+        _ => Err(BrokerError::Grant(
+            "background jobs require a positive finite sessions.budgetUsd".into(),
+        )),
+    }
 }
 
 /// The org's `spec.git.baseUrl` from the mirrored org row, if it sets one.

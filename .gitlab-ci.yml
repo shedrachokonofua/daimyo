@@ -46,6 +46,7 @@ workflow:
         paths:
           - Cargo.toml
           - Cargo.lock
+          - .cargo/config.toml
           - rust-toolchain.toml
           - .sqlx/**/*
           - crates/**/*
@@ -94,6 +95,9 @@ default:
         paths:
           - Cargo.toml
           - Cargo.lock
+          - .cargo/config.toml
+          - scripts/prepare-molecule.sh
+          - harness/molecule/patches/**/*
           - rust-toolchain.toml
           - .sqlx/**/*
           - crates/**/*
@@ -161,6 +165,8 @@ build:ci:
 # Rust jobs share a cargo cache (registry + target) keyed on Cargo.lock, so a
 # pipeline whose dependencies did not change reuses the previous compile.
 .cargo-job:
+  before_script:
+    - bash scripts/prepare-molecule.sh
   variables:
     CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
     CARGO_TARGET_DIR: $CI_PROJECT_DIR/.cargo-target
@@ -221,6 +227,7 @@ build:ci:
     AWS_DEFAULT_REGION: us-east-1
     AWS_EC2_METADATA_DISABLED: "true"
   before_script:
+    - !reference [.cargo-job, before_script]
     - export PGPASSWORD="$POSTGRES_PASSWORD"
     # Postgres answers pg_isready once it accepts connections.
     - for i in $(seq 1 60); do pg_isready -h postgres -U daimyo -d daimyo && break || sleep 2; done

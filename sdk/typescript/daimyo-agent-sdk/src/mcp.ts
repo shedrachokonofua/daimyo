@@ -12,6 +12,21 @@
 import { MCP_SERVERS, type McpServer } from "./env.ts";
 
 /**
+ * Header a native child's MCP requests carry so the sidecar can resolve the
+ * registered job. Value is `<generation> <nativeChildId>`. Absent on the
+ * parent turn. The child does not choose an origin task.
+ */
+export const JOB_IDENTITY_HEADER = "X-Daimyo-Background-Job";
+
+function jobHeaders(generation: string | undefined, nativeId: string | undefined): Record<string, string> | undefined {
+  if (
+    generation === undefined || generation.length === 0 || nativeId === undefined || nativeId.length === 0 ||
+    generation.includes(" ") || nativeId.includes(" ") || generation.includes("\n") || nativeId.includes("\n")
+  ) return undefined;
+  return { [JOB_IDENTITY_HEADER]: `${generation} ${nativeId}` };
+}
+
+/**
  * The granted MCP servers from `DAIMYO_MCP_SERVERS`, or `[]` when the
  * variable is absent. Throws when the variable is present but malformed.
  */
@@ -37,13 +52,14 @@ export function mcpServersFromEnv(raw: string | undefined = process.env[MCP_SERV
  * Claude Code `--mcp-config` JSON: `{"mcpServers": {name: {type, url}}}`.
  *
  * `type: "http"` is required — an entry with a `url` but no `type` is read
- * as stdio and never loads. The sidecar proxies the localhost URL, so no
- * headers are needed.
+ * as stdio and never loads. A native child adds `X-Daimyo-Background-Job`
+ * so the sidecar can resolve its registered job; the parent turn does not.
  */
-export function claudeMcpConfig(servers: McpServer[]): string {
-  const mcpServers: Record<string, { type: "http"; url: string }> = {};
+export function claudeMcpConfig(servers: McpServer[], generation?: string, nativeId?: string): string {
+  const headers = jobHeaders(generation, nativeId);
+  const mcpServers: Record<string, { type: "http"; url: string; headers?: Record<string, string> }> = {};
   for (const server of servers) {
-    mcpServers[server.name] = { type: "http", url: server.url };
+    mcpServers[server.name] = { type: "http", url: server.url, ...(headers === undefined ? {} : { headers }) };
   }
   return JSON.stringify({ mcpServers }, null, 2);
 }
@@ -63,10 +79,11 @@ export function claudeMcpConfig(servers: McpServer[]): string {
  * default, every long call failed at 30 s and the agent fell back to
  * building in its own container.
  */
-export function piOmpMcpJson(servers: McpServer[]): string {
-  const mcpServers: Record<string, { type: "http"; url: string; timeout: number }> = {};
+export function piOmpMcpJson(servers: McpServer[], generation?: string, nativeId?: string): string {
+  const headers = jobHeaders(generation, nativeId);
+  const mcpServers: Record<string, { type: "http"; url: string; timeout: number; headers?: Record<string, string> }> = {};
   for (const server of servers) {
-    mcpServers[server.name] = { type: "http", url: server.url, timeout: 0 };
+    mcpServers[server.name] = { type: "http", url: server.url, timeout: 0, ...(headers === undefined ? {} : { headers }) };
   }
   return JSON.stringify({ mcpServers }, null, 2);
 }

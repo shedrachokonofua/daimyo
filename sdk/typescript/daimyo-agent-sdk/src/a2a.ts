@@ -11,6 +11,8 @@ export const METHOD_MESSAGE_STREAM = "message/stream";
 export const METHOD_TASKS_GET = "tasks/get";
 export const METHOD_TASKS_CANCEL = "tasks/cancel";
 export const METHOD_TASKS_RESUBSCRIBE = "tasks/resubscribe";
+/** Engine-to-runtime job control. It is not a model prompt and does not create a turn. */
+export const METHOD_JOBS = "daimyo/jobs";
 
 export const CODE_PARSE_ERROR = -32700;
 export const CODE_INVALID_REQUEST = -32600;

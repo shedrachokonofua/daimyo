@@ -76,23 +76,24 @@ pub async fn month_total(
 ) -> Result<Decimal> {
     let start = month.with_day0(0).expect("the first of a month exists");
     let end = next_month(start);
-    let total = sqlx::query_scalar!(
-        r#"
-        SELECT COALESCE(SUM(usd), 0)
-        FROM ledger
-        WHERE org_id = $1
-          AND month >= $2
-          AND month < $3
-          AND ($4::text IS NULL OR project = $4)
-        "#,
-        org.as_str(),
-        start,
-        end,
-        project.map(ProjectName::as_str)
+    let total = sqlx::query_scalar::<_, Decimal>(
+        "SELECT COALESCE(SUM(usd), 0) FROM (\
+           SELECT usd FROM ledger \
+           WHERE org_id = $1 AND month >= $2 AND month < $3 \
+             AND ($4::text IS NULL OR project = $4) \
+           UNION ALL \
+           SELECT usd FROM session_ledger \
+           WHERE org_id = $1 AND month >= $2 AND month < $3 \
+             AND ($4::text IS NULL OR project = $4)\
+         ) AS spend",
     )
+    .bind(org.as_str())
+    .bind(start)
+    .bind(end)
+    .bind(project.map(ProjectName::as_str))
     .fetch_one(conn)
     .await?;
-    Ok(total.unwrap_or_default())
+    Ok(total)
 }
 
 /// A provisional row and when it was recorded.
@@ -241,4 +242,51 @@ pub async fn recorded(conn: &mut PgConnection, task_id: &str) -> Result<bool> {
     .fetch_optional(conn)
     .await?;
     Ok(found.is_some())
+}
+
+/// Records an already-claimed shared-key delta once in the session's UTC month.
+pub async fn add_session_spend(
+    conn: &mut PgConnection,
+    session: &crate::sessions::SessionRow,
+    month: NaiveDate,
+    delta: Decimal,
+    settled: bool,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO session_ledger (org_id, project, agent, session_id, month, usd, provisional) \
+         VALUES ($1, $2, $3, $4, $5, $6, NOT $7) \
+         ON CONFLICT (session_id, month) DO UPDATE \
+         SET usd = session_ledger.usd + EXCLUDED.usd, \
+             provisional = EXCLUDED.provisional, recorded_at = now()",
+    )
+    .bind(&session.org_id)
+    .bind(&session.project)
+    .bind(&session.agent)
+    .bind(&session.id)
+    .bind(month)
+    .bind(delta.max(Decimal::ZERO))
+    .bind(settled)
+    .execute(&mut *conn)
+    .await?;
+    if settled {
+        sqlx::query("UPDATE session_ledger SET provisional = false WHERE session_id = $1")
+            .bind(&session.id)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The session's total across months; no turn estimate is included.
+pub async fn session_total(
+    conn: &mut PgConnection,
+    session: &daimyo_types::ids::SessionId,
+) -> Result<Decimal> {
+    sqlx::query_scalar::<_, Decimal>(
+        "SELECT COALESCE(SUM(usd), 0) FROM session_ledger WHERE session_id = $1",
+    )
+    .bind(session.as_str())
+    .fetch_one(conn)
+    .await
+    .map_err(Into::into)
 }

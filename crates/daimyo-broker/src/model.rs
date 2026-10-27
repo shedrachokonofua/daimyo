@@ -20,6 +20,12 @@ pub struct ModelKeyRequest {
     pub models: Vec<String>,
     /// `{org, project, agent, task}` attached to the key (`metadata`).
     pub metadata: BTreeMap<String, String>,
+    /// Shared LiteLLM user budget this key must join.
+    ///
+    /// `None` keeps the existing per-key `max_budget`. When set, the gateway
+    /// creates that user once and every key of the session attaches to it, so
+    /// a renewal cannot reset the cap. The per-key budget still applies.
+    pub shared_user: Option<SharedUserBudget>,
 }
 
 impl ModelKeyRequest {
@@ -35,8 +41,22 @@ impl ModelKeyRequest {
             duration: duration.into(),
             models,
             metadata,
+            shared_user: None,
         }
     }
+}
+/// A LiteLLM internal user whose budget is shared by every key attached to it.
+///
+/// The id is stable for one session (`daimyo-session:<org>:<session>`). The
+/// gateway creates the user without a `budget_duration`, so spend is never
+/// reset. A later key reads the existing user and refuses it when the id,
+/// cap, or reset fields differ.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedUserBudget {
+    /// LiteLLM `user_id`.
+    pub id: String,
+    /// LiteLLM user `max_budget`, in USD. Finite and positive.
+    pub max_budget: f64,
 }
 
 /// Creates and deletes virtual keys at a model gateway.
@@ -55,6 +75,12 @@ pub trait ModelKeys: Send + Sync {
     /// `None` means the gateway reports no spend yet; the caller records a
     /// provisional ledger row that the sweeper reconciles (§8.4).
     async fn spend(&self, key_id: &str) -> Result<Option<f64>>;
+    /// Reads the lifetime spend of a shared LiteLLM user (`GET /user/info`).
+    ///
+    /// `None` means that user does not exist. A present value is finite and
+    /// nonnegative. This is the session's lifetime total; callers must not
+    /// replace it with a sum of key spends.
+    async fn user_spend(&self, user_id: &str) -> Result<Option<f64>>;
 }
 
 /// Body of `POST /key/generate` (§9.1).
@@ -65,6 +91,72 @@ struct GenerateBody<'a> {
     duration: &'a str,
     models: &'a [String],
     metadata: &'a BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_id: Option<&'a str>,
+}
+/// Body of `POST /user/new` for a budget shared by a session's keys.
+///
+/// `budget_duration` is omitted, so LiteLLM never resets the user's spend.
+#[derive(Serialize)]
+struct NewUserBody<'a> {
+    user_id: &'a str,
+    max_budget: f64,
+    auto_create_key: bool,
+}
+
+/// Envelope of `GET /user/info?user_id=`.
+#[derive(Debug, Deserialize)]
+struct UserInfoResponse {
+    user_id: Option<String>,
+    user_info: Option<SharedUserRecord>,
+}
+
+/// The user-table fields that decide whether an existing budget can be reused.
+#[derive(Debug, Deserialize)]
+struct SharedUserRecord {
+    #[serde(default)]
+    user_id: Option<String>,
+    max_budget: Option<f64>,
+    #[serde(default)]
+    spend: Option<f64>,
+    #[serde(default)]
+    budget_duration: Option<String>,
+    #[serde(default)]
+    budget_reset_at: Option<String>,
+    #[serde(default)]
+    team_id: Option<String>,
+}
+
+fn validate_shared_user(expected: &SharedUserBudget, existing: &SharedUserRecord) -> Result<()> {
+    let identity_matches = existing
+        .user_id
+        .as_deref()
+        .is_none_or(|id| id == expected.id);
+    let budget_matches = existing
+        .max_budget
+        .is_some_and(|budget| budget.to_bits() == expected.max_budget.to_bits());
+    let no_reset = existing.budget_duration.as_deref().unwrap_or("").is_empty()
+        && existing.budget_reset_at.as_deref().unwrap_or("").is_empty();
+    let no_team = existing.team_id.as_deref().unwrap_or("").is_empty();
+    if identity_matches && budget_matches && no_reset && no_team {
+        return Ok(());
+    }
+    Err(BrokerError::Model(format!(
+        "shared user {} does not match the pinned session budget",
+        expected.id
+    )))
+}
+
+fn finite_nonnegative(spend: Option<f64>, user_id: &str) -> Result<f64> {
+    match spend {
+        Some(value) if value.is_finite() && value >= 0.0 => Ok(value),
+        Some(_) => Err(BrokerError::Model(format!(
+            "shared user {user_id} reported a spend that is not finite and nonnegative"
+        ))),
+        None => Err(BrokerError::Model(format!(
+            "shared user {user_id} did not report spend"
+        ))),
+    }
 }
 
 /// The fields of a `/key/generate` response the broker keeps.
@@ -103,6 +195,101 @@ impl LiteLlm {
             .join(path)
             .map_err(|err| BrokerError::Model(err.to_string()))
     }
+    /// Creates `shared` when absent. An existing user is kept, including its
+    /// spend. After a successful create, the user is read and checked the same
+    /// way, because the gateway may apply defaults the request did not ask for.
+    /// A different cap, a reset window, or a different id fails closed. A create
+    /// that loses the race is accepted only after that same check.
+    async fn ensure_shared_user(&self, shared: &SharedUserBudget) -> Result<()> {
+        if !shared.max_budget.is_finite() || shared.max_budget <= 0.0 {
+            return Err(BrokerError::Model(format!(
+                "shared user {} has a budget that is not positive and finite",
+                shared.id
+            )));
+        }
+        match self.shared_user(&shared.id).await? {
+            Some(existing) => validate_shared_user(shared, &existing),
+            None => match self.create_shared_user(shared).await {
+                Ok(()) => {
+                    let created = self.shared_user(&shared.id).await?.ok_or_else(|| {
+                        BrokerError::Model(format!(
+                            "shared user {} was created but could not be read",
+                            shared.id
+                        ))
+                    })?;
+                    validate_shared_user(shared, &created)
+                }
+                Err(BrokerError::Model(message)) if message.contains("already exists") => {
+                    let existing = self.shared_user(&shared.id).await?.ok_or_else(|| {
+                        BrokerError::Model(format!(
+                            "shared user {} was reported existing but could not be read",
+                            shared.id
+                        ))
+                    })?;
+                    validate_shared_user(shared, &existing)
+                }
+                Err(other) => Err(other),
+            },
+        }
+    }
+
+    async fn shared_user(&self, id: &str) -> Result<Option<SharedUserRecord>> {
+        let mut url = self.endpoint("user/info")?;
+        url.query_pairs_mut().append_pair("user_id", id);
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(self.admin_key.expose())
+            .send()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        let status = response.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(BrokerError::Model(format!("user/info returned {status}")));
+        }
+        let body: UserInfoResponse = response
+            .json()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        if body.user_id.as_deref() != Some(id) {
+            return Err(BrokerError::Model(format!(
+                "user/info for {id} returned a different user"
+            )));
+        }
+        Ok(body.user_info)
+    }
+
+    async fn create_shared_user(&self, shared: &SharedUserBudget) -> Result<()> {
+        let url = self.endpoint("user/new")?;
+        let body = NewUserBody {
+            user_id: &shared.id,
+            max_budget: shared.max_budget,
+            auto_create_key: false,
+        };
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(self.admin_key.expose())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        let status = response.status();
+        if status.as_u16() == 409 {
+            let detail = response.text().await.unwrap_or_default();
+            return Err(BrokerError::Model(format!(
+                "shared user {} already exists: {detail}",
+                shared.id
+            )));
+        }
+        if !status.is_success() {
+            return Err(BrokerError::Model(format!("user/new returned {status}")));
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for LiteLlm {
@@ -117,12 +304,16 @@ impl std::fmt::Debug for LiteLlm {
 #[async_trait]
 impl ModelKeys for LiteLlm {
     async fn create(&self, req: ModelKeyRequest) -> Result<(String, SecretString)> {
+        if let Some(shared) = &req.shared_user {
+            self.ensure_shared_user(shared).await?;
+        }
         let url = self.endpoint("key/generate")?;
         let body = GenerateBody {
             max_budget: req.max_budget,
             duration: &req.duration,
             models: &req.models,
             metadata: &req.metadata,
+            user_id: req.shared_user.as_ref().map(|shared| shared.id.as_str()),
         };
         let response = self
             .http
@@ -200,6 +391,13 @@ impl ModelKeys for LiteLlm {
             .await
             .map_err(|err| BrokerError::Model(err.to_string()))?;
         Ok(info.spend_usd())
+    }
+
+    async fn user_spend(&self, user_id: &str) -> Result<Option<f64>> {
+        let Some(user) = self.shared_user(user_id).await? else {
+            return Ok(None);
+        };
+        finite_nonnegative(user.spend, user_id).map(Some)
     }
 }
 
@@ -293,5 +491,161 @@ impl Embedder for LiteLlm {
             .collect();
         items.sort_by_key(|(index, _)| *index);
         Ok(items.into_iter().map(|(_, vector)| vector).collect())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    fn request(shared: Option<SharedUserBudget>) -> ModelKeyRequest {
+        let mut request = ModelKeyRequest::new(Some(1.0), "3900s", vec!["model".into()], BTreeMap::new());
+        request.shared_user = shared;
+        request
+    }
+
+    fn user(id: &str, budget: f64, spend: f64) -> Value {
+        json!({
+            "user_id": id,
+            "user_info": {
+                "user_id": id,
+                "max_budget": budget,
+                "spend": spend,
+                "budget_duration": null,
+                "budget_reset_at": null,
+                "team_id": null
+            }
+        })
+    }
+
+    /// Whether `/user/new` has run: the state the two creation tests share.
+    ///
+    /// Mounting a 404 mock before a 200 mock with the same matcher is not a
+    /// sequence: the newer mock can shadow the older one, so the test would
+    /// pass even if the gateway never created the user. These responders make
+    /// the order a fact instead: `/user/info` 404s until `/user/new` flips the
+    /// flag, then answers with the stored row.
+    #[derive(Clone)]
+    struct CreatedFlag(Arc<AtomicBool>);
+
+    impl Respond for CreatedFlag {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            self.0.store(true, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({"user_id": "created"}))
+        }
+    }
+
+    #[derive(Clone)]
+    struct UserInfo {
+        created: Arc<AtomicBool>,
+        row: Value,
+    }
+
+    impl Respond for UserInfo {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            if self.created.load(Ordering::SeqCst) {
+                ResponseTemplate::new(200).set_body_json(self.row.clone())
+            } else {
+                ResponseTemplate::new(404)
+            }
+        }
+    }
+
+    /// Mounts `/user/info` and `/user/new` so creation is what moves the
+    /// gateway from "no such user" to `row`. Returns nothing; assertions read
+    /// the mounted expectations on drop.
+    async fn mount_creation(server: &MockServer, shared: &SharedUserBudget, row: Value) {
+        let created = Arc::new(AtomicBool::new(false));
+        Mock::given(method("GET")).and(path("/user/info")).and(query_param("user_id", &shared.id))
+            .respond_with(UserInfo { created: created.clone(), row })
+            .mount(server).await;
+        Mock::given(method("POST")).and(path("/user/new")).and(body_json(json!({
+            "user_id": shared.id, "max_budget": shared.max_budget, "auto_create_key": false
+        }))).respond_with(CreatedFlag(created))
+            .expect(1).mount(server).await;
+    }
+
+    /// Two keys of one session create the user once and attach to that same cap.
+    #[tokio::test]
+    async fn two_keys_share_one_user_budget() {
+        let server = MockServer::start().await;
+        let shared = SharedUserBudget { id: "daimyo-session:seven30:ses-1".into(), max_budget: 2.5 };
+        mount_creation(&server, &shared, user(&shared.id, 2.5, 1.25)).await;
+        Mock::given(method("POST")).and(path("/key/generate")).and(body_json(json!({
+            "max_budget": 1.0, "duration": "3900s", "models": ["model"], "metadata": {}, "user_id": shared.id
+        }))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"key": "sk-a", "token_id": "tok-a"})))
+            .expect(2).mount(&server).await;
+        let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
+        gateway.create(request(Some(shared.clone()))).await.unwrap();
+        gateway.create(request(Some(shared.clone()))).await.unwrap();
+        assert_eq!(gateway.user_spend(&shared.id).await.unwrap(), Some(1.25));
+    }
+
+    /// A user whose cap or reset window differs is refused and mints no key.
+    #[tokio::test]
+    async fn an_inconsistent_shared_user_fails_closed() {
+        let server = MockServer::start().await;
+        let shared = SharedUserBudget { id: "daimyo-session:seven30:ses-1".into(), max_budget: 2.5 };
+        let mut row = user(&shared.id, 9.0, 0.0);
+        row["user_info"]["budget_duration"] = json!("30d");
+        Mock::given(method("GET")).and(path("/user/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(row)).mount(&server).await;
+        Mock::given(method("POST")).and(path("/key/generate"))
+            .respond_with(ResponseTemplate::new(500)).expect(0).mount(&server).await;
+        let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
+        let error = gateway.create(request(Some(shared))).await.unwrap_err().to_string();
+        assert!(error.contains("does not match"), "{error}");
+    }
+    /// A reset window the gateway adds while creating is refused before a key.
+    #[tokio::test]
+    async fn a_gateway_default_reset_after_create_fails_closed() {
+        let server = MockServer::start().await;
+        let shared = SharedUserBudget { id: "daimyo-session:seven30:ses-1".into(), max_budget: 2.5 };
+        let mut row = user(&shared.id, 2.5, 0.0);
+        row["user_info"]["budget_duration"] = json!("30d");
+        mount_creation(&server, &shared, row).await;
+        Mock::given(method("POST")).and(path("/key/generate"))
+            .respond_with(ResponseTemplate::new(500)).expect(0).mount(&server).await;
+        let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
+        let error = gateway.create(request(Some(shared))).await.unwrap_err().to_string();
+        assert!(error.contains("does not match"), "{error}");
+    }
+
+    /// A `/user/info` row with no `spend` field cannot be read as zero.
+    #[tokio::test]
+    async fn a_shared_user_without_spend_is_not_zero() {
+        let server = MockServer::start().await;
+        let shared = SharedUserBudget { id: "daimyo-session:seven30:ses-1".into(), max_budget: 2.5 };
+        let mut row = user(&shared.id, 2.5, 0.0);
+        row["user_info"].as_object_mut().unwrap().remove("spend");
+        Mock::given(method("GET")).and(path("/user/info")).and(query_param("user_id", &shared.id))
+            .respond_with(ResponseTemplate::new(200).set_body_json(row)).mount(&server).await;
+        let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
+        let error = gateway.user_spend(&shared.id).await.unwrap_err().to_string();
+        assert!(error.contains("did not report spend"), "{error}");
+    }
+
+    /// Creation validates the budget shape, not spend: a gateway that reports
+    /// no spend for the user it just created still mints the key, and the
+    /// missing spend fails only the lifetime read.
+    #[tokio::test]
+    async fn a_created_user_without_spend_still_mints_and_spend_fails() {
+        let server = MockServer::start().await;
+        let shared = SharedUserBudget { id: "daimyo-session:seven30:ses-1".into(), max_budget: 2.5 };
+        let mut row = user(&shared.id, 2.5, 0.0);
+        row["user_info"].as_object_mut().unwrap().remove("spend");
+        mount_creation(&server, &shared, row).await;
+        Mock::given(method("POST")).and(path("/key/generate")).and(body_json(json!({
+            "max_budget": 1.0, "duration": "3900s", "models": ["model"], "metadata": {}, "user_id": shared.id
+        }))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"key": "sk-a", "token_id": "tok-a"})))
+            .expect(1).mount(&server).await;
+        let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
+        gateway.create(request(Some(shared.clone()))).await.unwrap();
+        let error = gateway.user_spend(&shared.id).await.unwrap_err().to_string();
+        assert!(error.contains("did not report spend"), "{error}");
     }
 }

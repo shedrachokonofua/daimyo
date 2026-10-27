@@ -64,6 +64,19 @@ pub struct CreateSessionRequest {
     #[schema(value_type = Option<Object>)]
     pub outcome: Option<daimyo_types::outcome::OutcomeRequest>,
 }
+/// Query of `GET /v1/sessions/{id}/jobs/{job_id}/output`.
+#[derive(Clone, Debug, Default, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct JobOutputQuery {
+    /// Byte cursor already consumed by the caller.
+    #[serde(default)]
+    pub cursor: Option<u64>,
+    /// Maximum bytes to return, capped by the engine.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
 
 /// The body of `POST /v1/sessions/{id}/messages` (§14.1).
 #[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
@@ -155,6 +168,10 @@ pub struct SessionDoc {
     pub forked_from: Option<SessionId>,
     /// The parent turn the fork's context ends at (§11a.7).
     pub forked_at_turn: Option<u32>,
+    /// Whether this revision can run background jobs, and which kinds (§11a.9).
+    pub background_jobs: crate::dto::BackgroundJobCapabilityDoc,
+    /// Live agent and command jobs, independent of the foreground turn.
+    pub job_counts: crate::dto::JobCountsDoc,
 }
 
 /// Query parameters of `GET /v1/sessions`.
@@ -670,6 +687,198 @@ pub async fn warm_session(
         Err(problem) => crate::problem_response(problem),
     }
 }
+/// `GET /v1/sessions/{id}/jobs`.
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}/jobs",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "The session's background jobs as an object with a jobs array.", body = crate::dto::JobListDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_jobs(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<String>,
+) -> Response {
+    let Ok(session) = session.parse::<SessionId>() else {
+        return crate::problem_response(not_found("session", session));
+    };
+    match daimyo_engine::session::jobs::list(&state.engine, &principal, &session).await {
+        Ok(jobs) => Json(serde_json::json!({"jobs": jobs})).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/sessions/{id}/job-events` from the session workload token.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/job-events",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    request_body = crate::dto::JobReportDoc,
+    responses(
+        (status = 200, description = "The job after the report was applied.", body = crate::dto::BackgroundJobDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "The caller is not this session's workload.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The report's generation or origin was rejected.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn report_job(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<String>,
+    Json(report): Json<daimyo_types::jobs::JobReport>,
+) -> Response {
+    let Ok(session) = session.parse::<SessionId>() else {
+        return crate::problem_response(not_found("session", session));
+    };
+    match daimyo_engine::session::jobs::report(&state.engine, &principal, &session, &report).await {
+        Ok(job) => Json(job).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/sessions/{id}/jobs/{job_id}`.
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}/jobs/{job_id}",
+    tag = "sessions",
+    params(
+        ("id" = String, Path, description = "Session id"),
+        ("job_id" = String, Path, description = "Job id"),
+    ),
+    responses(
+        (status = 200, description = "The job.", body = crate::dto::BackgroundJobDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session or job.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_job(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((session, job_id)): Path<(String, String)>,
+) -> Response {
+    let Ok(session) = session.parse::<SessionId>() else {
+        return crate::problem_response(not_found("session", session));
+    };
+    match daimyo_engine::session::jobs::get(&state.engine, &principal, &session, &job_id).await {
+        Ok(job) => Json(job).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/sessions/{id}/jobs/{job_id}/output`.
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}/jobs/{job_id}/output",
+    tag = "sessions",
+    params(
+        ("id" = String, Path, description = "Session id"),
+        ("job_id" = String, Path, description = "Job id"),
+        JobOutputQuery,
+    ),
+    responses(
+        (status = 200, description = "The job, including retained output.", body = crate::dto::JobOutputDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session or job.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn job_output(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((session, job_id)): Path<(String, String)>,
+    Query(query): Query<JobOutputQuery>,
+) -> Response {
+    let Ok(session) = session.parse::<SessionId>() else {
+        return crate::problem_response(not_found("session", session));
+    };
+    match daimyo_engine::session::jobs::output(
+        &state.engine,
+        &principal,
+        &session,
+        &job_id,
+        query.cursor.unwrap_or(0),
+        query.limit,
+    )
+    .await
+    {
+        Ok(output) => Json(output).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/sessions/{id}/jobs/{job_id}` with `:stop` inside the segment.
+///
+/// Matchit rejects a static suffix after a parameter, so the suffix arrives
+/// inside `job_id` and is stripped by [`stop_job`].
+pub async fn job_action(
+    state: State<Arc<ApiState>>,
+    principal: axum::Extension<daimyo_types::principal::Principal>,
+    Path((session, job_id)): Path<(String, String)>,
+) -> Response {
+    if !job_id.ends_with(":stop") {
+        return crate::problem_response(not_found("job", job_id));
+    }
+    stop_job(state, principal, Path((session, job_id))).await
+}
+
+/// `POST /v1/sessions/{id}/jobs/{job_id}:stop`.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/jobs/{job_id}:stop",
+    tag = "sessions",
+    params(
+        ("id" = String, Path, description = "Session id"),
+        ("job_id" = String, Path, description = "Job id, including the :stop suffix segment"),
+    ),
+    responses(
+        (status = 200, description = "The job after stop was requested.", body = crate::dto::BackgroundJobDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 202, description = "Stop requested; native acknowledgement is pending.", body = crate::dto::BackgroundJobDoc),
+        (status = 404, description = "No such session or job.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The session is closed.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn stop_job(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((session, job_id)): Path<(String, String)>,
+) -> Response {
+    let Some(job_id) = job_id.strip_suffix(":stop") else {
+        return crate::problem_response(not_found("job", job_id));
+    };
+    let Ok(session) = session.parse::<SessionId>() else {
+        return crate::problem_response(not_found("session", session));
+    };
+    match daimyo_engine::session::jobs::stop(&state.engine, &principal, &session, &job_id, None).await {
+        Ok((job, status)) => {
+            // Recorded-but-unacknowledged stops are also 202: intent is
+            // durable, native acknowledgement is still outstanding.
+            let code = if status != daimyo_engine::session::jobs::StopStatus::Terminal {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            (code, Json(job)).into_response()
+        }
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
 
 /// The body of `POST /v1/sessions/{id}:rewind` (§11a.7).
 #[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
@@ -861,6 +1070,19 @@ fn session_doc(view: &SessionView) -> SessionDoc {
         ended_at: view.ended_at,
         forked_from: view.forked_from.clone(),
         forked_at_turn: view.forked_at_turn,
+        background_jobs: crate::dto::BackgroundJobCapabilityDoc {
+            supported: view.background_jobs.supported,
+            kinds: view
+                .background_jobs
+                .kinds
+                .iter()
+                .map(|kind| kind.as_str().to_owned())
+                .collect(),
+        },
+        job_counts: crate::dto::JobCountsDoc {
+            agent: view.job_counts.agent,
+            command: view.job_counts.command,
+        },
     }
 }
 

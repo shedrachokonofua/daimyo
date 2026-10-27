@@ -28,6 +28,8 @@ pub const WORKFLOW_STEP_V1: &str = "daimyo.workflow.step.v1";
 pub const APPROVAL_V1: &str = "daimyo.approval.v1";
 /// CloudEvent type: a session changed state (§11a, X2).
 pub const SESSION_V1: &str = "daimyo.session.v1";
+/// CloudEvent type: a session background job snapshot (§11a.9).
+pub const SESSION_JOB_V1: &str = "daimyo.session.job.v1";
 /// CloudEvent type: a sandbox changed state (§12.1).
 pub const SANDBOX_V1: &str = "daimyo.sandbox.v1";
 /// CloudEvent type: a verified webhook body, published to `daimyo.<org>.ext.<name>` (§12.4).

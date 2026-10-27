@@ -3,6 +3,7 @@
 import { mcpServers, memory, modelBaseUrl } from "./env.ts";
 import type { McpServer, MemoryMount } from "./env.ts";
 import type { AgentEvent, Trigger } from "./events.ts";
+import { parseSessionBackgroundContext, type SessionBackgroundContext } from "./background-jobs.ts";
 /** The agent's last `checkpoint` event state (spec §11a.4). */
 export type SessionCheckpoint = {
   label: string;
@@ -24,6 +25,8 @@ export type SessionScope = {
   resumed: boolean;
   checkpoint?: SessionCheckpoint;
   history: SessionHistoryEntry[];
+  /** Present when the admitted revision runs background jobs (§11a.9). */
+  backgroundJobs?: SessionBackgroundContext;
 };
 
 /** The tool call a crash interrupted, as the resumed agent receives it (spec §8.7). */
@@ -147,6 +150,7 @@ export function parseSessionScope(data: unknown): SessionScope {
     resumed: rec["resumed"] as boolean,
     checkpoint: checkpoint as SessionCheckpoint | undefined,
     history: history as SessionHistoryEntry[],
+    backgroundJobs: rec["backgroundJobs"] === undefined ? undefined : parseSessionBackgroundContext(rec["backgroundJobs"]),
   };
 }
 

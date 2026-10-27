@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId};
+use crate::jobs::{SessionBackgroundContext, SessionHistoryProvenance};
 use crate::task::TriggerInfo;
 
 /// The message Daimyo sends once per task on `message/stream` (§13.2).
@@ -70,6 +71,10 @@ pub struct SessionContext {
     /// The transcript, sent only when `resumed` is true (§11a.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<Vec<SessionHistoryEntry>>,
+    /// Completions and the runtime generation for an enabled session (§11a.9).
+    /// Absent when background jobs are off: the key is absent rather than null.
+    #[serde(default, rename = "backgroundJobs", skip_serializing_if = "Option::is_none")]
+    pub background_jobs: Option<SessionBackgroundContext>,
 }
 
 /// The agent's last `checkpoint` event state (§11a.4): the `label` it
@@ -105,6 +110,10 @@ pub struct SessionHistoryEntry {
     /// The turn's result, on agent entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
+    /// Why this entry exists when it was not a human turn (§11a.9).
+    /// Absent on a human turn: the key is absent rather than null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<SessionHistoryProvenance>,
 }
 
 /// The `resume` object of a relaunched durable task's `TaskContext` (§8.7).
@@ -320,6 +329,9 @@ pub mod env {
     /// session's CLI process at pod start (`:warm`), so the first turn
     /// reuses it instead of paying the CLI's cold start (§11a.2).
     pub const SESSION_ID: &str = "DAIMYO_SESSION_ID";
+    /// Runtime generation fencing this launch's background jobs (§11a.9).
+    /// Non-secret. Absent when the session has background jobs disabled.
+    pub const JOB_GENERATION: &str = "DAIMYO_JOB_GENERATION";
     /// OpenAI-compatible model endpoint, `http://127.0.0.1:15001/v1`.
     pub const MODEL_BASE_URL: &str = "DAIMYO_MODEL_BASE_URL";
     /// Git endpoint, `http://127.0.0.1:15002`.
@@ -668,14 +680,17 @@ mod tests {
                     role: SessionRole::User,
                     input: Some(json!({})),
                     result: None,
+                    provenance: None,
                 },
                 SessionHistoryEntry {
                     turn: 6,
                     role: SessionRole::Agent,
                     input: None,
                     result: Some(json!({})),
+                    provenance: None,
                 },
             ]),
+            background_jobs: None,
         }
     }
 

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE session_job_deliveries SET state = 'pending', claimed_by = NULL, claimed_at = NULL WHERE session_id = $1 AND state = 'claimed' AND claimed_by = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fecc5e24a7395cd034cb0ced79b2e6bc9655d4aee9436d40a9324ea6a68da03a"
+}

@@ -64,6 +64,32 @@ export {
   doneEvent,
   terminalData,
 } from "./events.ts";
+export {
+  JOB_EVENTS_PORT,
+  JOB_GENERATION,
+  JOB_OUTPUT_LIMIT,
+  isTerminalJobState,
+  parseBackgroundJob,
+  parseJobControlParams,
+  parseJobReport,
+  parseSessionBackgroundContext,
+  sliceJobOutput,
+} from "./background-jobs.ts";
+export type {
+  BackgroundJob,
+  DeliveryState,
+  JobControlAction,
+  JobControlParams,
+  JobDelivery,
+  JobKind,
+  JobListResult,
+  JobMode,
+  JobOutput,
+  JobOutputGap,
+  JobReport,
+  JobState,
+  SessionBackgroundContext,
+} from "./background-jobs.ts";
 export type {
   AgentEvent,
   ArtifactEvent,

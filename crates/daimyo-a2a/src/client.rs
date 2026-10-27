@@ -207,6 +207,18 @@ impl A2aClient {
         .await
     }
 
+    /// Calls one JSON-RPC method and decodes its result.
+    ///
+    /// Session job control uses this for `daimyo/jobs`. It is the same
+    /// transport as the task methods, not a model prompt.
+    pub async fn call<P: Serialize, T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<T, A2aError> {
+        self.rpc(method, params).await
+    }
+
     async fn rpc<P: Serialize, T: DeserializeOwned>(
         &self,
         method: &str,

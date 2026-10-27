@@ -1,4 +1,5 @@
 /target
+/.daimyo-sources/
 /.env
 **/*.rs.bk
 *.log

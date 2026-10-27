@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE session_job_deliveries          SET state = 'pending', refused_reason = NULL, refused_at = NULL          WHERE session_id = $1 AND id = ANY($2::text[]) AND state = 'refused'          RETURNING job_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "session_job_deliveries",
+            "name": "job_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "394737567d3c7dc1fb15b4e6fa7af714dac33d6392172b3c5a6d0db3e13ebbbc"
+}

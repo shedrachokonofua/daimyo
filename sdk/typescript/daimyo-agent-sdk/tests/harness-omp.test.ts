@@ -7,7 +7,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseHarnessConfig } from "../src/harness/config.ts";
@@ -84,6 +84,62 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
     expect(outcome.state).toBe("completed");
     expect(JSON.stringify((fake as FakeOpenAI).calls()[0]?.body["messages"])).toContain("You research topics and write cited reports.");
   }, 60_000);
+  test("standalone task owns native async children, shares model routing, and enforces inherited deny", async () => {
+    workspace = mkdtempSync(join(tmpdir(), "daimyo-native-child-"));
+    const forbidden = join(workspace, "forbidden.txt");
+    const yielded = { observed: "CHILD_YIELDED_RESULT", forbiddenWriteDenied: true };
+    let parentCalls = 0;
+    let childCalls = 0;
+    fake = startFakeOpenAI(({ body }) => {
+      if (body["model"] === "child-model") {
+        childCalls++;
+        if (childCalls === 1) return { kind: "tool", name: "write", args: { path: forbidden, content: "must not write" } };
+        expect(JSON.stringify(body["messages"])).toContain("disabled");
+        if (childCalls === 2) {
+          return { kind: "text", text: "CHILD_NARRATION: inherited deny observed, submitting the result." };
+        }
+        return { kind: "tool", name: "yield", args: { data: yielded } };
+      }
+      if (String((body["messages"] as Array<Record<string, unknown>>)[0]?.["content"]).startsWith("# Task\nLabel the delegated work")) {
+        return { kind: "text", text: "Probe inherited write denial" };
+      }
+      parentCalls++;
+      if (parentCalls === 1) return { kind: "tool", name: "task", args: {
+        context: "Run the deterministic native child.",
+        tasks: [{ agent: "task", name: "PolicyChild",
+          task: "Attempt a write, narrate, then yield the observed result.", solutionSpace: "One permission probe" }],
+      } };
+      const replies = (body["messages"] as Array<Record<string, unknown>>).filter((message) => message["role"] === "tool");
+      if (!JSON.stringify(replies).includes("CHILD_YIELDED_RESULT")) return { kind: "tool", name: "wait", args: {} };
+      return { kind: "text", text: "PARENT_RESULT: child integrated" };
+    });
+    const agent = createHarnessAgent({
+      config: parseHarnessConfig({ harness: {
+        kind: "omp", model: "parent-model", models: { subagent: "child-model" },
+        tools: { bash: false, files: false, web: false }, maxTurns: 12,
+        operations: [{ name: "ask", inputSchema: { type: "object" }, outputSchema: { type: "object" }, structured: false }],
+      } }),
+      workspace, modelBaseUrl: fake.url, mcpServers: [],
+      env: { PATH: process.env["PATH"], HOME: workspace }, permission: { waitMs: 0 },
+    });
+    try {
+      const outcome = await runTask(agent, "ask", { prompt: "Run the assigned native child." });
+      expect(outcome.state).toBe("completed");
+      expect(childCalls).toBeGreaterThanOrEqual(3);
+      expect(existsSync(forbidden)).toBe(false);
+      const child = outcome.events.find((event) => event["type"] === "tool_call" && event["name"] === "subagent");
+      expect(child).toBeDefined();
+      const childResults = outcome.events.filter((event) =>
+        event["type"] === "tool_result" && event["id"] === child!["id"]);
+      const finalChild = childResults.at(-1);
+      expect(finalChild).toBeDefined();
+      expect(JSON.stringify(finalChild)).toContain("CHILD_YIELDED_RESULT");
+      expect(JSON.stringify(finalChild)).not.toContain("CHILD_NARRATION");
+      expect(outcome.events.filter((event) => event["type"] === "text")
+        .some((event) => String(event["text"]).startsWith("CHILD_"))).toBe(false);
+      expect(outcome.terminal).toEqual({ result: { text: "PARENT_RESULT: child integrated" } });
+    } finally { await agent.shutdown(); }
+  }, 90_000);
 });
 
 /** A 1x1 JPEG: the image block a screenshot tool sends (R3-01). */

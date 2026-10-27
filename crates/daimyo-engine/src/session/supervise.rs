@@ -615,9 +615,14 @@ impl Guard {
                     .engine_tx()
                     .await
                     .map_err(|e| e.to_string())?;
-                let turn = sessions::next_pending_turn(&mut tx, &session)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let enabled = crate::session::jobs::opted_in(&self.compiled.config_contents);
+                let turn = crate::session::jobs::select_next(
+                    &self.deps,
+                    &mut tx,
+                    &session,
+                    enabled,
+                )
+                .await?;
                 tx.commit().await.map_err(|e| e.to_string())?;
                 turn.map(|turn| (turn, Delivery::Fresh))
             } else {
@@ -626,6 +631,13 @@ impl Guard {
             match next {
                 Some((turn, delivery)) => {
                     if delivery == Delivery::Fresh && self.row.revision != self.pod_revision {
+                        if crate::session::jobs::opted_in(&self.compiled.config_contents)
+                            && self.jobs_pin().await?
+                        {
+                            return Err(crate::session::jobs::rotation_conflict(&session)
+                                .detail
+                                .unwrap_or_else(|| "session has live background jobs".to_owned()));
+                        }
                         if !self.cycle_revision().await? {
                             continue;
                         }
@@ -664,6 +676,10 @@ impl Guard {
                                 url = relaunched;
                             }
                         }
+                    }
+                    if crate::session::jobs::opted_in(&self.compiled.config_contents) {
+                        crate::session::jobs::reconcile(&self.deps, &session, &url).await?;
+                        crate::session::jobs::flush_stops(&self.deps, &session, &url).await?;
                     }
                     match self
                         .drive_turn(&url, turn.clone(), delivery, shutdown)
@@ -708,11 +724,11 @@ impl Guard {
                         Err(err) => return Err(err),
                     }
                 }
-                None if self.evict_requested() => match self.go_cold().await? {
+                None if self.evict_requested() && !self.jobs_pin().await? => match self.go_cold().await? {
                     IdleExit::Cold => return Ok(()),
                     IdleExit::Pod => {}
                 },
-                None if self.idle() => match self.go_cold().await? {
+                None if self.idle() && !self.jobs_pin().await? => match self.go_cold().await? {
                     IdleExit::Cold => return Ok(()),
                     IdleExit::Pod => {}
                 },
@@ -754,6 +770,12 @@ impl Guard {
                         .cfg
                         .poll_interval
                         .min((deadline - now).to_std().unwrap_or(Duration::ZERO));
+                    if wait.is_zero() && self.jobs_pin().await? {
+                        // The idle deadline already passed but live jobs pin
+                        // the session hot: poll on the interval instead of
+                        // spinning on a zero-length sleep.
+                        wait = self.deps.cfg.poll_interval;
+                    }
                     let clock = Instant::now();
                     for maintenance in [
                         self.renew_after,
@@ -945,7 +967,35 @@ impl Guard {
                 return Ok(None);
             }
         };
-        let mut spec = self.launch_spec(set.file, restore, journal_restore, presigned, memory)?;
+        let generation = if crate::session::jobs::opted_in(&self.compiled.config_contents) {
+            let session = self.session()?;
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| e.to_string())?;
+            sessions::lock_state(&mut tx, &session)
+                .await
+                .map_err(|e| e.to_string())?;
+            // The previous process is already gone on this path: ensure_pod
+            // only launches when locate returned none or there was no handle.
+            let generation = crate::session::jobs::assign_launch_generation(&mut tx, &session, true, &self.row)
+                .await
+                .map_err(|err| err.detail.unwrap_or(err.title))?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+            Some(generation)
+        } else {
+            None
+        };
+        let mut spec = self.launch_spec(
+            set.file,
+            restore,
+            journal_restore,
+            presigned,
+            memory,
+            generation.as_deref(),
+        )?;
         crate::config::configure_git_identity(&self.deps, &mut spec).await?;
         let (handle, url) = match self.deps.backend.start(&spec).await {
             Ok(started) => started,
@@ -1184,6 +1234,39 @@ impl Guard {
         if delivery == Delivery::Fresh && !self.admit_pending_input_turn(&mut turn, &events).await?
         {
             return Ok(());
+        }
+        if turn.state == TaskState::Admitted && !self.background_budget_available().await? {
+            // Both a turn admitted from `pending` and one adopted in
+            // `admitted` state start new model work only inside the session
+            // budget. A missing spend reading fails closed.
+            if crate::session::jobs::opted_in(&self.compiled.config_contents) {
+                // The refusal is recorded on the deliveries themselves:
+                // refused rows stop pinning the session and stop waking
+                // turns until a later admission re-evaluates them (§11a.9).
+                if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                    let session = self.session()?;
+                    let _ = crate::session::jobs::refuse_turn_claims(
+                        &mut conn,
+                        &session,
+                        task.as_str(),
+                        "the session background budget is spent",
+                    )
+                    .await;
+                }
+            }
+            return self
+                .finish_turn(
+                    &client,
+                    &task,
+                    &mut turn,
+                    &events,
+                    Terminal::Failed {
+                        message: "the session background budget is spent".to_owned(),
+                        reason: Some(daimyo_types::task::FailureReason::Budget),
+                    },
+                )
+                .await
+                .map(|_| ());
         }
         if turn.state == TaskState::Admitted {
             self.transition_turn(
@@ -1428,6 +1511,36 @@ impl Guard {
         Ok(())
     }
 
+    /// Returns completions claimed by a turn that ended without consuming
+    /// them, so a later admitted turn can deliver the same receipts.
+    async fn release_job_claims(&self, task: &TaskId) {
+        if !crate::session::jobs::opted_in(&self.compiled.config_contents) {
+            return;
+        }
+        let Ok(mut conn) = self.deps.store.engine_conn().await else {
+            return;
+        };
+        let Ok(session) = self.session() else {
+            return;
+        };
+        let _ = crate::session::jobs::release_turn(&mut conn, &session, task.as_str()).await;
+    }
+
+    /// Refuses the batch a job turn held when it ended without a result.
+    async fn refuse_job_claims(&self, task: &TaskId, reason: &str) {
+        if !crate::session::jobs::opted_in(&self.compiled.config_contents) {
+            return;
+        }
+        let Ok(mut conn) = self.deps.store.engine_conn().await else {
+            return;
+        };
+        let Ok(session) = self.session() else {
+            return;
+        };
+        let _ = crate::session::jobs::refuse_turn_claims(&mut conn, &session, task.as_str(), reason)
+            .await;
+    }
+
     /// Relays the turn's stream until it ends, is interrupted, or the deadline hits.
     async fn consume(
         &mut self,
@@ -1577,6 +1690,9 @@ impl Guard {
                 },
             ),
             Terminal::Result(result) => {
+                if crate::session::jobs::opted_in(&self.compiled.config_contents) {
+                    let _ = crate::session::jobs::acknowledge_turn(&self.deps, turn).await;
+                }
                 let valid = self.result_valid(turn, result);
                 if valid {
                     match self.grade_turn(task, turn, result).await? {
@@ -1652,6 +1768,18 @@ impl Guard {
                 },
             ),
         };
+        if over_budget || !matches!(terminal, Terminal::Result(_)) {
+            if crate::session::jobs::is_job_turn(turn) {
+                // A completion turn that ends without a result, or whose
+                // result is over budget, must not be re-queued at once: its
+                // batch is refused and retried only by an explicit
+                // authorized admission.
+                self.refuse_job_claims(task, "the completion turn ended without a result")
+                    .await;
+            } else {
+                self.release_job_claims(task).await;
+            }
+        }
         // A blocked turn is `needs_review` with the awaiting-input reason the
         // spec fixes (§11a.3), whatever reason the agent reported.
         if matches!(terminal, Terminal::Blocked(_)) {
@@ -1754,6 +1882,7 @@ impl Guard {
             )
             .await?;
         }
+        self.release_job_claims(task).await;
         self.settle_terminal(task).await;
         Ok(())
     }
@@ -1911,6 +2040,26 @@ impl Guard {
         spent
     }
 
+    /// Whether new parent model work may start inside the session budget.
+    ///
+    /// Native children are capped by the provider identity. A missing spend
+    /// reading fails closed for enabled sessions.
+    async fn background_budget_available(&self) -> Result<bool, String> {
+        if !crate::session::jobs::opted_in(&self.compiled.config_contents) {
+            return Ok(true);
+        }
+        let session = self.session()?;
+        let Some(budget) =
+            crate::completion::background_session_budget(&self.deps, &session).await?
+        else {
+            return Ok(true);
+        };
+        match crate::completion::refresh_background_session_spend(&self.deps, &session).await {
+            Ok(spent) => Ok(spent < budget),
+            Err(_) => Ok(false),
+        }
+    }
+
     /// The model grant's `budgetUsd`, the per-turn cap (X5).
     fn turn_budget(&self) -> Option<f64> {
         self.compiled
@@ -1968,7 +2117,7 @@ impl Guard {
             None
         };
         let resumed = resumed || resume.is_some();
-        let context = TaskContext {
+        let mut context = TaskContext {
             id: turn.task_id().map_err(|e| e.to_string())?,
             org: self.org()?,
             project: self.project()?,
@@ -1983,7 +2132,7 @@ impl Guard {
                 )
             }),
             session: Some(SessionContext {
-                id: session,
+                id: session.clone(),
                 turn: self.turn_number(turn).await?,
                 resumed,
                 checkpoint: self.checkpoint(),
@@ -1992,9 +2141,23 @@ impl Guard {
                 } else {
                     None
                 },
+                background_jobs: None,
             }),
             resume,
         };
+        if crate::session::jobs::opted_in(&self.compiled.config_contents)
+            && let Some(session_context) = context.session.as_mut()
+        {
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| e.to_string())?;
+            crate::session::jobs::attach_context(&self.deps, &mut tx, &session, turn, session_context, true)
+                .await?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+        }
         Ok(TaskMessage {
             operation: turn
                 .operation
@@ -2064,7 +2227,7 @@ impl Guard {
                    FROM sessions parent
                    JOIN lineage ON parent.id = lineage.forked_from
                )
-               SELECT tasks.turn, tasks.input, tasks.result
+               SELECT tasks.id, tasks.turn, tasks.input, tasks.result, tasks.trigger
                FROM lineage
                JOIN tasks ON tasks.session_id = lineage.id
                WHERE tasks.superseded_at IS NULL
@@ -2080,11 +2243,31 @@ impl Guard {
         let mut entries = Vec::new();
         for row in &rows {
             let turn = u32::try_from(row.turn.unwrap_or(0)).unwrap_or(0);
+            let provenance = serde_json::from_value::<daimyo_types::task::TriggerInfo>(
+                row.trigger.clone(),
+            )
+            .ok()
+            .filter(|trigger| trigger.kind == daimyo_types::task::TriggerKind::Job)
+            .map(|_| daimyo_types::jobs::SessionHistoryProvenance {
+                origin: daimyo_types::jobs::SessionTurnOrigin::Job,
+                task: row.id.clone(),
+                job_ids: row
+                    .input
+                    .get("jobIds")
+                    .and_then(|ids| ids.as_array())
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(|id| id.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
             entries.push(SessionHistoryEntry {
                 turn,
                 role: SessionRole::User,
                 input: Some(row.input.clone()),
                 result: None,
+                provenance,
             });
             if let Some(result) = &row.result {
                 entries.push(SessionHistoryEntry {
@@ -2092,6 +2275,7 @@ impl Guard {
                     role: SessionRole::Agent,
                     input: None,
                     result: Some(result.clone()),
+                    provenance: None,
                 });
             }
         }
@@ -2434,6 +2618,12 @@ impl Guard {
         sessions::set_pod_handle(&mut tx, &session, None)
             .await
             .map_err(|e| e.to_string())?;
+        if let Some(generation) = daimyo_store::sessions::job_generation(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            crate::session::jobs::lose_generation(&mut tx, &self.row, &generation).await?;
+        }
         let queued = sessions::next_pending_turn(&mut tx, &session)
             .await
             .map_err(|e| e.to_string())?
@@ -2616,6 +2806,7 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?
             .is_some()
+            || crate::session::jobs::pins_hot(&mut tx, &session).await?
         {
             return Ok(false);
         }
@@ -2730,6 +2921,7 @@ impl Guard {
         crate::completion::settle_admitted_calls(&self.deps, &calls).await;
         for task in &lost {
             self.settle_terminal(task).await;
+            self.release_job_claims(task).await;
         }
         Ok(())
     }
@@ -2772,6 +2964,7 @@ impl Guard {
                 continue;
             }
             let task = turn.task_id().map_err(|e| e.to_string())?;
+            let job_turn = crate::session::jobs::is_job_turn(&turn);
             let events = turn_events(&turn)?;
             let mut state = turn.state;
             for input in [
@@ -2798,7 +2991,7 @@ impl Guard {
                 .map_err(|e| e.to_string())?;
                 state = to;
             }
-            failed.push(task);
+            failed.push((task, job_turn));
         }
         sessions::release_lease(&mut tx, &session, &self.deps.cfg.replica_id)
             .await
@@ -2806,7 +2999,13 @@ impl Guard {
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.state = SessionState::Cold;
         self.row.evict_requested_at = None;
-        for task in &failed {
+        for (task, job_turn) in &failed {
+            if *job_turn {
+                self.refuse_job_claims(task, "the session pod did not start")
+                    .await;
+            } else {
+                self.release_job_claims(task).await;
+            }
             self.settle_terminal(task).await;
         }
         Ok(())
@@ -2830,6 +3029,19 @@ impl Guard {
         let ended = if moved {
             // The closed event follows the turns it ends in the session log.
             let ended = end_open_turns(&mut tx, &session).await?;
+            for job in crate::session::jobs::end_live(
+                &mut tx,
+                &session,
+                daimyo_types::jobs::JobState::Canceled,
+            )
+            .await?
+            {
+                crate::session::job_approvals::cancel(&mut tx, &job.id, "session:expiry").await?;
+                crate::session::jobs::emit_job(&mut tx, &self.row, &job)
+                    .await
+                    .map_err(|err| err.detail.unwrap_or(err.title))?;
+            }
+            crate::session::jobs::suppress_wakes(&mut tx, &session).await?;
             self.emit(&mut tx, SessionState::Closed).await?;
             ended
         } else {
@@ -3346,8 +3558,9 @@ impl Guard {
         journal_restore: Option<daimyo_launcher::JournalRestore>,
         files: Option<String>,
         memory: crate::memory::ResolvedMounts,
+        generation: Option<&str>,
     ) -> Result<daimyo_launcher::LaunchSpec, String> {
-        let env = agent_env(&self.session()?, &grants, &memory.pod);
+        let env = agent_env(&self.session()?, &grants, &memory.pod, generation);
         let grants = match memory.sync {
             Some(sync) => grants.with_memory(sync),
             None => grants,
@@ -3456,6 +3669,22 @@ impl Guard {
         self.row.evict_requested_at.is_some()
     }
 
+    /// Live jobs or runnable deliveries pin the pod even when the parent is idle.
+    async fn jobs_pin(&self) -> Result<bool, String> {
+        if !crate::session::jobs::opted_in(&self.compiled.config_contents) {
+            return Ok(false);
+        }
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| err.to_string())?;
+        let pinned = crate::session::jobs::pins_hot(&mut tx, &self.session()?).await?;
+        tx.commit().await.map_err(|err| err.to_string())?;
+        Ok(pinned)
+    }
+
     /// Fails once a lease renewal found another replica holding the session.
     fn check_lease(&self) -> Result<(), String> {
         if self.lost.is_cancelled() {
@@ -3548,6 +3777,7 @@ fn agent_env(
     session: &SessionId,
     grants: &daimyo_types::grants::GrantsFile,
     memory: &[daimyo_types::memory::PodMount],
+    generation: Option<&str>,
 ) -> std::collections::BTreeMap<String, String> {
     let mut vars = std::collections::BTreeMap::new();
     vars.insert(env::TASK_ID.to_owned(), session.to_string());
@@ -3555,6 +3785,9 @@ fn agent_env(
     // session's CLI at pod start, so the first message after `:warm`
     // reuses a ready process instead of paying the CLI's cold start.
     vars.insert(env::SESSION_ID.to_owned(), session.to_string());
+    if let Some(generation) = generation {
+        vars.insert(crate::session::jobs::GENERATION_ENV.to_owned(), generation.to_owned());
+    }
     vars.insert(
         env::MODEL_BASE_URL.to_owned(),
         format!("http://127.0.0.1:{}/v1", ports::MODEL),

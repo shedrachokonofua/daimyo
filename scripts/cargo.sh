@@ -106,4 +106,5 @@ done
 mkdir -p "$CARGO_TARGET_DIR"
 touch -c "$CARGO_TARGET_DIR"
 
+bash "$root/scripts/prepare-molecule.sh"
 exec cargo "$@"

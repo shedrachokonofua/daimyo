@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE session_jobs          SET delivery_error = NULL, updated_at = now()          WHERE session_id = $1 AND id = ANY($2::text[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f1bb0272b0b3aa81e663138787fa03e1395e7a901e80938f35a8ec23ce35b136"
+}

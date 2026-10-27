@@ -25,12 +25,22 @@
 # defines.
 
 # ---------------------------------------------------------------------------
+# Both native dependencies and guest WIT come from this one prepared tree.
+FROM docker.io/library/rust:1.97-bookworm AS molecule-source
+WORKDIR /src
+COPY scripts/prepare-molecule.sh scripts/prepare-molecule.sh
+COPY harness/molecule/patches/ harness/molecule/patches/
+RUN bash scripts/prepare-molecule.sh
+
+# ---------------------------------------------------------------------------
 # Planner: dependency recipe for the chef layer.
 # ---------------------------------------------------------------------------
 FROM docker.io/library/rust:1.97-bookworm AS planner
 WORKDIR /src
 RUN cargo install --locked --version 0.1.71 cargo-chef
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo/config.toml .cargo/config.toml
+COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molecule/
 COPY crates/ crates/
 COPY bins/ bins/
 RUN cargo chef prepare --recipe-path /tmp/recipe.json
@@ -45,7 +55,12 @@ ENV SQLX_OFFLINE=true \
 RUN cargo install --locked --version 0.1.71 cargo-chef
 COPY --from=planner /tmp/recipe.json /tmp/recipe.json
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo/config.toml .cargo/config.toml
+COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molecule/
 RUN cargo chef cook --release --recipe-path /tmp/recipe.json
+# Chef synthesizes path-dependency stubs; restore the real patched host/WIT
+# before any binary builder inherits this stage.
+COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molecule/
 
 # ---------------------------------------------------------------------------
 # Builders: one per binary, so `docker build --target sidecar` compiles only
@@ -82,22 +97,19 @@ RUN cargo build --release --bin daimyoctl \
 # ---------------------------------------------------------------------------
 # Molecule components (spec 2026-10-25-molecule-runtime-design.md, D-M2): the
 # wasm registry the runner serves — molecule-agent plus the command
-# components — built from so/molecule at MOLECULE_REV, the rev the workspace
-# Cargo.toml pins for the molecule crates.
+# components — built from the same pinned, patched source as the native
+# Cargo dependencies above.
 # Its toolchain (wasi-sdk, cmake, componentize-py's glibc 2.39) is newer than
 # the bookworm builder's, so this stage is separate from `cacher`/`builder`.
 # ---------------------------------------------------------------------------
 FROM docker.io/library/rust:1.99.0-trixie AS components
-# Keep in sync with the molecule rev pinned in Cargo.toml.
-ARG MOLECULE_REV=b5e6dbdffd8e3ad850df92551638c510693d2d41
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        ca-certificates curl perl pkg-config unzip \
     && rm -rf /var/lib/apt/lists/*
 RUN rustup target add wasm32-wasip1 wasm32-wasip2
-RUN git clone https://gitlab.home.shdr.ch/so/molecule.git /molecule \
-    && git -C /molecule checkout "$MOLECULE_REV" \
-    && cd /molecule \
+COPY --from=molecule-source /src/.daimyo-sources/molecule/ /molecule/
+RUN cd /molecule \
     && bash tools/fetch-tool.sh wasi-sdk \
     && bash tools/fetch-tool.sh cmake \
     && scripts/build-components.sh

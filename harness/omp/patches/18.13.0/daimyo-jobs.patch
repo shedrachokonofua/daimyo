@@ -1,0 +1,855 @@
+--- /dev/null
++++ b/src/modes/rpc/daimyo-jobs.ts
+@@ -0,0 +1,459 @@
++/**
++ * Daimyo's control surface over work omp already owns (§11a.9).
++ *
++ * Background Bash commands, background tasks and named services live in omp's
++ * own managers; this module only lists them, reads retained output, stops one,
++ * and consumes a settled result into a turn Daimyo admitted. It never spawns a
++ * process or starts a model turn.
++ *
++ * Results are deferred at registration (see `YieldQueue`'s `deferred` flag), so
++ * a completion never wakes the session by itself. `daimyo_deliver_jobs` is the
++ * only path that settles one: it removes the queued follow-up, resolving its
++ * receipt without injecting a second turn, because Daimyo places the persisted
++ * result in the admitted turn's own context.
++ */
++import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
++import { replaceTabs } from "@oh-my-pi/pi-tui/render/render-utils";
++import { sanitizeText } from "@oh-my-pi/pi-utils";
++import type { AgentSession } from "../../session/agent-session";
++import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
++import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
++import type { AsyncJob } from "../../async/job-manager";
++import { daemonClientForProject } from "../../launch/client";
++import { listServicesTolerant, serviceLogs } from "../../launch/services";
++import type { ToolSession } from "../../tools/index";
++import type {
++	DaimyoJobFrame,
++	DaimyoJobOutputWire,
++	DaimyoJobWire,
++	JobOutputSnapshotWire,
++	RpcCommand,
++	RpcResponse,
++} from "./rpc-types";
++
++/** Job ids this process delivered; a redelivery returns them again. */
++const delivered = new WeakMap<AgentSession, Set<string>>();
++const registrations = new WeakMap<AgentSession, Map<string, { resolve(): void; reject(error: Error): void }>>();
++
++/**
++ * Service logs are fetched as a bounded tail. Daimyo's cursor is an opaque
++ * offset into the bytes this process has shown it, so the tail is folded into
++ * a per-incarnation buffer instead of pretending the tail's offsets are byte
++ * positions in omp's raw log (sanitizing and tail clipping break that map).
++ */
++type ServiceBuffer = { text: string; base: number; eof: boolean };
++const buffers = new WeakMap<AgentSession, Map<string, ServiceBuffer>>();
++
++/** Retain at most this much of a service's log for Daimyo after the first read. */
++const SERVICE_BUFFER_LIMIT = 256 * 1024;
++
++/**
++ * One `ToolSession` view per live session. The broker keys ownership state and
++ * completion subscriptions by this object, so rebuilding it per request would
++ * add a fresh completion listener every poll.
++ */
++const views = new WeakMap<AgentSession, ToolSession>();
++
++function consumed(session: AgentSession): Set<string> {
++	let done = delivered.get(session);
++	if (done === undefined) {
++		done = new Set<string>();
++		delivered.set(session, done);
++	}
++	return done;
++}
++
++function brokerSession(session: AgentSession): ToolSession {
++	let view = views.get(session);
++	if (view === undefined) {
++		view = {
++			cwd: session.sessionManager.getCwd(),
++			hasUI: false,
++			settings: session.settings,
++			getSessionId: () => session.sessionId,
++			getAgentId: () => session.getAgentId() ?? null,
++			isDisposed: () => session.isDisposed,
++			queueLaunchCompletion: notification => session.queueLaunchCompletion(notification),
++			// `addDisposer` is AgentSession's public disposal hook; ToolSession names
++			// it `registerDisposeCallback`, so the broker subscription is dropped with
++			// the session instead of leaking for the process lifetime.
++			registerDisposeCallback: callback => session.addDisposer(callback),
++			registerSessionChangeCallback: callback => session.registerSessionChangeCallback(callback),
++		} as ToolSession;
++		views.set(session, view);
++	}
++	return view;
++}
++
++function commandState(job: AsyncJob): DaimyoJobWire["state"] {
++	if (job.status === "completed") return "succeeded";
++	if (job.status === "failed") return "failed";
++	if (job.status === "cancelled") return "canceled";
++	return "running";
++}
++
++function commandOutput(job: AsyncJob): string {
++	return job.status === "running"
++		? (job.progressText ?? "")
++		: (job.resultText ?? job.errorText ?? job.progressText ?? "");
++}
++
++function commandJob(job: AsyncJob, session?: AgentSession): DaimyoJobWire {
++	const output = commandOutput(job);
++	return {
++		nativeId: job.id,
++		parentNativeId: job.ownerId ? session?.asyncJobManager?.getDaimyoNativeJobId(job.ownerId) : undefined,
++		kind: job.type === "bash" ? "command" : "agent",
++		state: commandState(job),
++		command: job.process?.command ?? job.label,
++		cwd: job.process?.cwd,
++		exitCode: typeof job.latestDetails?.exitCode === "number" ? job.latestDetails.exitCode : undefined,
++		result: job.structured ?? job.resultText ?? job.errorText,
++		summary: job.errorText ?? job.label,
++		label: job.label,
++		// The owner is the agent that launched the job, not a job id; Daimyo
++		// stamps the authoritative parent from its own registry.
++		outputCursor: Buffer.byteLength(output, "utf8"),
++		ready: job.type !== "bash" || job.status !== "running",
++	};
++}
++
++function serviceState(daemon: DaemonSnapshot): DaimyoJobWire["state"] {
++	if (daemon.state === "failed") return "failed";
++	// An exited service reports its actual outcome: a clean exit succeeded, a
++	// nonzero exit failed; neither is a cancellation.
++	if (daemon.state === "exited") return daemon.exitCode === 0 ? "succeeded" : "failed";
++	if (daemon.state === "stopping") return "stopping";
++	return "running";
++}
++
++function serviceNativeId(daemon: DaemonSnapshot): string {
++	// The broker's incarnation id rides the native id: a restarted service is
++	// a new job, so stop/output can never hit the wrong incarnation.
++	return `service:${daemon.name}:${daemon.id}`;
++}
++
++function serviceJob(daemon: DaemonSnapshot): DaimyoJobWire {
++	return {
++		nativeId: serviceNativeId(daemon),
++		kind: "command",
++		mode: "service",
++		state: serviceState(daemon),
++		command: daemon.name,
++		service: daemon.name,
++		exitCode: daemon.exitCode,
++		summary: daemon.exitReason ?? daemon.readyMatch,
++		label: daemon.name,
++		// Readiness is observed separately from exit.
++		ready: daemon.state === "ready" || (daemon.state === "running" && daemon.readyAt !== undefined),
++	};
++}
++
++/** Services the broker attributes to this session; another session's are private. */
++async function listedServices(session: AgentSession): Promise<DaemonSnapshot[]> {
++	const listed = await listServicesTolerant(brokerSession(session));
++	const owner = session.sessionId;
++	return listed.services.filter(daemon => daemon.owner === owner);
++}
++
++async function listWire(session: AgentSession): Promise<DaimyoJobWire[]> {
++	const manager = session.asyncJobManager;
++	const commands =
++		manager === undefined
++			? []
++			: [...manager.getRunningJobs(), ...manager.getRecentJobs(Number.POSITIVE_INFINITY)]
++					.filter(job => !job.foreground)
++					.map(job => commandJob(job, session));
++	const services = await listedServices(session);
++	// Exited services stay listed: their terminal snapshot (with the real exit
++	// outcome) is what completes the job; dropping them would lose it.
++	return [...commands, ...services.map(serviceJob)];
++}
++
++function slice(text: string, cursor = 0, limit = 64 * 1024, eof = false): DaimyoJobOutputWire {
++	const bytes = Buffer.from(text, "utf8");
++	const start = Math.max(0, cursor);
++	const end = Math.min(bytes.length, start + Math.max(0, limit));
++	const output: DaimyoJobOutputWire = {
++		text: bytes.subarray(start, end).toString("utf8"),
++		cursor: start,
++		nextCursor: end,
++		eof: eof && end >= bytes.length,
++	};
++	if (start > bytes.length) output.gap = { from: bytes.length, to: start };
++	return output;
++}
++
++function serviceParts(nativeId: string): { name: string; incarnation: string } | undefined {
++	if (!nativeId.startsWith("service:")) return undefined;
++	const rest = nativeId.slice("service:".length);
++	const cut = rest.lastIndexOf(":");
++	if (cut <= 0) return undefined;
++	return { name: rest.slice(0, cut), incarnation: rest.slice(cut + 1) };
++}
++
++function bufferFor(session: AgentSession, nativeId: string): ServiceBuffer {
++	let byId = buffers.get(session);
++	if (byId === undefined) {
++		byId = new Map<string, ServiceBuffer>();
++		buffers.set(session, byId);
++	}
++	let buffer = byId.get(nativeId);
++	if (buffer === undefined) {
++		buffer = { text: "", base: 0, eof: false };
++		byId.set(nativeId, buffer);
++	}
++	return buffer;
++}
++
++/** Fold the newest fetched tail into the buffer without dropping bytes. */
++function mergeTail(previous: string, fetched: string): string {
++	if (fetched === previous) return previous;
++	if (previous.length === 0) return fetched;
++	if (fetched.length <= previous.length && previous.endsWith(fetched)) return previous;
++	if (fetched.startsWith(previous)) return fetched;
++	// The log rotated or grew past the previous tail: keep the longest overlap
++	// so the seam is not duplicated, and append the rest.
++	let overlap = Math.min(previous.length, fetched.length);
++	while (overlap > 0 && !previous.endsWith(fetched.slice(0, overlap))) overlap -= 1;
++	return previous + fetched.slice(overlap);
++}
++
++function trim(buffer: ServiceBuffer): void {
++	let bytes = Buffer.from(buffer.text, "utf8");
++	if (bytes.length <= SERVICE_BUFFER_LIMIT) return;
++	bytes = bytes.subarray(bytes.length - SERVICE_BUFFER_LIMIT);
++	const text = bytes.toString("utf8");
++	buffer.base += Buffer.byteLength(buffer.text, "utf8") - Buffer.byteLength(text, "utf8");
++	buffer.text = text;
++}
++
++async function serviceOutput(
++	session: AgentSession,
++	daemon: DaemonSnapshot,
++	cursor: number,
++	limit: number | undefined,
++): Promise<DaimyoJobOutputWire> {
++	const nativeId = serviceNativeId(daemon);
++	const buffer = bufferFor(session, nativeId);
++	const fetched = replaceTabs(sanitizeText(await serviceLogs(brokerSession(session), daemon.name)));
++	buffer.text = mergeTail(buffer.text, fetched);
++	if (daemon.state === "exited" || daemon.state === "failed") buffer.eof = true;
++	trim(buffer);
++	const bytes = Buffer.from(buffer.text, "utf8");
++	const total = buffer.base + bytes.length;
++	const start = Math.max(0, cursor);
++	const relative = Math.min(bytes.length, Math.max(0, start - buffer.base));
++	const end = Math.min(bytes.length, relative + Math.max(0, limit));
++	const window: DaimyoJobOutputWire = {
++		text: bytes.subarray(relative, end).toString("utf8"),
++		cursor: start,
++		// A cursor past the retained end keeps its position instead of rewinding.
++		nextCursor: start > total ? start : buffer.base + end,
++		eof: buffer.eof && end >= bytes.length,
++	};
++	if (start < buffer.base) window.gap = { from: start, to: buffer.base };
++	else if (start > total) window.gap = { from: total, to: start };
++	return window;
++}
++
++/** Native ids a queued completion entry stands for: a job id or a service incarnation. */
++function entryNativeIds(value: unknown): string[] {
++	if (typeof value !== "object" || value === null) return [];
++	const ids: string[] = [];
++	const jobId = (value as { jobId?: unknown }).jobId;
++	if (typeof jobId === "string") ids.push(jobId);
++	const daemon = (value as { daemon?: unknown }).daemon;
++	if (typeof daemon === "object" && daemon !== null) {
++		const { name, id } = daemon as { name?: unknown; id?: unknown };
++		if (typeof name === "string" && typeof id === "string") ids.push(`service:${name}:${id}`);
++	}
++	return ids;
++}
++
++export async function handleDaimyoJobs(
++	session: AgentSession,
++	command: Extract<RpcCommand, { type: `daimyo_${string}` }>,
++	success: (id: string | undefined, command: RpcCommand["type"], data?: object) => RpcResponse,
++	error: (id: string | undefined, command: string, message: string) => RpcResponse,
++): Promise<RpcResponse> {
++	if (command.type === "daimyo_job_registered") {
++		const pending = registrations.get(session)?.get(command.nativeId);
++		if (!pending) return error(command.id, command.type, "job registration is not pending");
++		registrations.get(session)?.delete(command.nativeId);
++		if (command.accepted) pending.resolve();
++		else pending.reject(new Error(command.error ?? "Daimyo refused job registration"));
++		return success(command.id, command.type);
++	}
++	if (command.type === "daimyo_list_jobs") {
++		return success(command.id, command.type, { jobs: await listWire(session) });
++	}
++	if (command.type === "daimyo_deliver_jobs") {
++		const done = consumed(session);
++		const wanted = new Set(command.ids);
++		// Consume the queued follow-ups without injecting them. Their receipts
++		// resolve, so omp never retries and never starts a turn for a result
++		// Daimyo has placed itself. Command results queue as `jobId`; a service
++		// completion queues the whole broker notification.
++		const matches = (value: unknown): boolean => entryNativeIds(value).some(id => wanted.has(id));
++		session.yieldQueue.take(ASYNC_RESULT_MESSAGE_TYPE, matches);
++		session.yieldQueue.take(LAUNCH_COMPLETION_MESSAGE_TYPE, matches);
++		for (const id of wanted) done.add(id);
++		return success(command.id, command.type, { placed: command.ids.filter(id => done.has(id)) });
++	}
++
++	const nativeId = command.nativeId;
++	const service = serviceParts(nativeId);
++	if (service !== undefined) {
++		const daemon = (await listedServices(session)).find(
++			candidate => candidate.name === service.name && candidate.id === service.incarnation,
++		);
++		if (daemon === undefined) return error(command.id, command.type, `background job ${nativeId} is not registered`);
++		if (command.type === "daimyo_stop_job") {
++			if (daemon.state === "exited" || daemon.state === "failed") {
++				return success(command.id, command.type, { job: serviceJob(daemon) });
++			}
++			// `stop` accepts the incarnation id: a service restarted after the list
++			// above is left running, and this job is truthfully reported lost.
++			const client = await daemonClientForProject(brokerSession(session).cwd);
++			const result = await client.request({ op: "stop", name: daemon.name, id: daemon.id, timeoutMs: 5_000 });
++			if (result.op !== "stop") throw new Error("unexpected daemon stop response");
++			return success(command.id, command.type, {
++				job: result.daemon.id === daemon.id ? serviceJob(result.daemon) : { ...serviceJob(daemon), state: "lost" },
++			});
++		}
++		return success(command.id, command.type, await serviceOutput(session, daemon, command.cursor ?? 0, command.limit));
++	}
++
++	const job = session.asyncJobManager?.getJob(nativeId);
++	if (job === undefined || job.foreground) return error(command.id, command.type, `background job ${nativeId} is not registered`);
++	if (command.type === "daimyo_stop_job") {
++		session.cancelAsyncJob(nativeId);
++		return success(command.id, command.type, {
++			job: { ...commandJob(job, session), state: job.status === "running" ? "stopping" : commandState(job) },
++		});
++	}
++	const text = commandOutput(job);
++	return success(command.id, command.type, slice(text, command.cursor, command.limit, job.status !== "running"));
++}
++
++/** Bytes of a job's retained tail one unsolicited frame carries. */
++const JOB_FRAME_OUTPUT_LIMIT = 64 * 1024;
++
++function frameSnapshot(text: string, eof: boolean): JobOutputSnapshotWire | undefined {
++	if (text.length === 0) return eof ? { baseCursor: 0, text: "", eof: true } : undefined;
++	const bytes = Buffer.from(text, "utf8");
++	if (bytes.length <= JOB_FRAME_OUTPUT_LIMIT) return { baseCursor: 0, text, eof };
++	let start = bytes.length - JOB_FRAME_OUTPUT_LIMIT;
++	// Do not begin a snapshot with a UTF-8 continuation byte.
++	while (start < bytes.length && ((bytes[start] ?? 0) & 0xc0) === 0x80) start += 1;
++	return { baseCursor: start, text: bytes.subarray(start).toString("utf8"), eof };
++}
++
++/**
++ * Emits `daimyo_job` frames while RPC mode is alive, with no turn and no
++ * `daimyo_list_jobs` call required (§11a.9).
++ *
++ * omp owns execution. This observer only samples the managers it already has;
++ * it never starts a job, a process or a model turn. A lifecycle frame carries
++ * the current snapshot and, when the job retains output, the bounded tail, so
++ * Daimyo can persist a completion before this process is lost. The `eof`
++ * snapshot is emitted exactly once per native id because `seen` holds its
++ * signature until the job is evicted.
++ */
++export class DaimyoJobObserver {
++	#timer: NodeJS.Timeout | undefined;
++	#ticks = 0;
++	#stopped = false;
++	readonly #seen = new Map<string, string>();
++
++	constructor(
++		private readonly session: AgentSession,
++		private readonly output: (frame: DaimyoJobFrame) => void,
++	) {}
++
++	start(): void {
++		if (this.#timer !== undefined) return;
++		if (process.env.DAIMYO_JOB_GENERATION) {
++			const pending = new Map<string, { resolve(): void; reject(error: Error): void }>();
++			registrations.set(this.session, pending);
++			this.session.asyncJobManager?.setDaimyoRegistrationGate(job => new Promise<void>((resolve, reject) => {
++				pending.set(job.id, { resolve, reject });
++				const cancel = () => { pending.delete(job.id); reject(new Error("Job registration cancelled")); };
++				job.abortController.signal.addEventListener("abort", cancel, { once: true });
++				this.emit({ type: "daimyo_job", job: commandJob(job, this.session), registrationRequired: true });
++			}));
++		}
++		this.emitCommands();
++		void this.emitServices();
++		this.#timer = setInterval(() => {
++			if (this.#stopped) return;
++			this.emitCommands();
++			// The broker is a separate daemon; sampling it four times a second is
++			// wasteful. Commands are local and cheap enough to sample each tick.
++			if (++this.#ticks % 4 === 0) void this.emitServices();
++		}, 250);
++		this.#timer.unref?.();
++		this.session.addDisposer(() => this.stop());
++	}
++
++	stop(): void {
++		this.#stopped = true;
++		this.session.asyncJobManager?.setDaimyoRegistrationGate(undefined);
++		for (const pending of registrations.get(this.session)?.values() ?? []) pending.reject(new Error("RPC session closed during registration"));
++		registrations.delete(this.session);
++		if (this.#timer !== undefined) {
++			clearInterval(this.#timer);
++			this.#timer = undefined;
++		}
++	}
++
++	private emit(frame: DaimyoJobFrame): void {
++		try {
++			this.output(frame);
++		} catch {
++			// A closed stdout is not a job failure; the next tick sees the close.
++		}
++	}
++
++	private emitCommands(): void {
++		const manager = this.session.asyncJobManager;
++		if (manager === undefined) return;
++		for (const job of [...manager.getRunningJobs(), ...manager.getRecentJobs(Number.POSITIVE_INFINITY)]) {
++			if (job.foreground) continue;
++			const wire = commandJob(job, this.session);
++			const snapshot = frameSnapshot(commandOutput(job), job.status !== "running");
++			const signature = [
++				wire.state,
++				wire.exitCode ?? "",
++				wire.ready,
++				wire.outputCursor,
++				snapshot?.baseCursor ?? "",
++				snapshot?.eof ?? "",
++				job.progressText?.length ?? 0,
++				(job.progressText ?? "").slice(-48),
++				job.resultText?.length ?? 0,
++				(job.resultText ?? job.errorText ?? "").slice(-96),
++			].join("\u0000");
++			if (this.#seen.get(job.id) === signature) continue;
++			this.#seen.set(job.id, signature);
++			this.emit({ type: "daimyo_job", job: wire, ...(snapshot === undefined ? {} : { output: snapshot }) });
++		}
++	}
++
++	private async emitServices(): Promise<void> {
++		let services: DaemonSnapshot[];
++		try {
++			services = await listedServices(this.session);
++		} catch {
++			return;
++		}
++		for (const daemon of services) {
++			const wire = serviceJob(daemon);
++			const signature = [wire.state, wire.ready, wire.exitCode ?? "", wire.summary ?? ""].join("\u0000");
++			if (this.#seen.get(wire.nativeId) === signature) continue;
++			this.#seen.set(wire.nativeId, signature);
++			this.emit({ type: "daimyo_job", job: wire });
++		}
++	}
++}
+--- a/src/modes/rpc/rpc-mode.ts
++++ b/src/modes/rpc/rpc-mode.ts
+@@ -79,6 +79,7 @@
+ import { RpcGoalController } from "./rpc-goal";
+ import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
+ import { RpcOutputWriter } from "./rpc-output";
++import { DaimyoJobObserver, handleDaimyoJobs } from "./daimyo-jobs";
+ import {
+ 	RpcExtensionUserMessageTracker,
+ 	RpcPromptResults,
+@@ -1420,6 +1421,9 @@
+ 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
+ 	const liveBridge = new RpcLiveBridge(session, output, createLiveSession);
+ 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
++	// Unsolicited lifecycle frames keep Daimyo's durable copy current even when
++	// no turn is active and the pod disappears before the next control request.
++	new DaimyoJobObserver(session, output).start();
+ 
+ 	// Shutdown request flag (wrapped in object to allow mutation with const)
+ 	const shutdownState = { requested: false };
+@@ -2638,6 +2642,13 @@
+ 			case "get_btw_history":
+ 				return success(id, "get_btw_history", { records: await btw.history() });
+ 
++			case "daimyo_job_registered":
++			case "daimyo_list_jobs":
++			case "daimyo_job_output":
++			case "daimyo_stop_job":
++			case "daimyo_deliver_jobs":
++				return handleDaimyoJobs(session, command, success, error);
++
+ 			// =================================================================
+ 			// Word prediction
+ 			// =================================================================
+--- a/src/modes/rpc/rpc-types.ts
++++ b/src/modes/rpc/rpc-types.ts
+@@ -142,7 +142,15 @@
+ 	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
+ 	| { id?: string; type: "btw"; question: string; recordId?: string }
+ 	| { id?: string; type: "btw_cancel"; recordId?: string }
+-	| { id?: string; type: "get_btw_history" };
++	| { id?: string; type: "get_btw_history" }
++	// Daimyo observes and stops work omp already owns. These never start a
++	// process or a model turn: `daimyo_deliver_jobs` only consumes settled
++	// results into the turn the engine admitted.
++	| { id?: string; type: "daimyo_job_registered"; nativeId: string; accepted: boolean; error?: string }
++	| { id?: string; type: "daimyo_list_jobs" }
++	| { id?: string; type: "daimyo_job_output"; nativeId: string; cursor?: number; limit?: number }
++	| { id?: string; type: "daimyo_stop_job"; nativeId: string }
++	| { id?: string; type: "daimyo_deliver_jobs"; ids: string[] };
+ 
+ // ============================================================================
+ // RPC State
+@@ -601,6 +609,13 @@
+ 			data: { records: readonly RpcBtwHistoryRecord[] };
+ 	  }
+ 
++	// Daimyo session jobs (§11a.9)
++	| { id?: string; type: "response"; command: "daimyo_job_registered"; success: true }
++	| { id?: string; type: "response"; command: "daimyo_list_jobs"; success: true; data: { jobs: DaimyoJobWire[] } }
++	| { id?: string; type: "response"; command: "daimyo_job_output"; success: true; data: DaimyoJobOutputWire }
++	| { id?: string; type: "response"; command: "daimyo_stop_job"; success: true; data: { job: DaimyoJobWire } }
++	| { id?: string; type: "response"; command: "daimyo_deliver_jobs"; success: true; data: { placed: string[] } }
++
+ 	// Error response (any command can fail); `code` is an optional machine-readable reason.
+ 	| { id?: string; type: "response"; command: string; success: false; error: string; code?: string };
+ 
+@@ -648,6 +663,59 @@
+ 
+ export type RpcSubagentFrame = RpcSubagentLifecycleFrame | RpcSubagentProgressFrame | RpcSubagentEventFrame;
+ 
++/** One native managed job or named service, without process handles. */
++export interface DaimyoJobWire {
++	/** Id the runtime uses inside this process. */
++	nativeId: string;
++	kind: "agent" | "command";
++	/** `service` when readiness is distinct from exit. */
++	mode?: "service";
++	state: "running" | "stopping" | "succeeded" | "failed" | "canceled" | "lost";
++	command?: string;
++	cwd?: string;
++	/** Service name a `service` job belongs to. */
++	service?: string;
++	/** Native id of the job that launched this one, when a job launched it. */
++	parentNativeId?: string;
++	/**
++	 * Task id from omp's `parent_tool_use_id` marker, when the runtime's own
++	 * wire carried one. Daimyo stamps the authoritative origin itself.
++	 */
++	parentToolCallId?: string;
++	exitCode?: number;
++	result?: string;
++	summary?: string;
++	label?: string;
++	outputCursor: number;
++	/** Readiness observed for a service, distinct from its exit. */
++	ready: boolean;
++}
++
++/** The retained tail a daimyo_job frame carries with the lifecycle snapshot. */
++export interface JobOutputSnapshotWire {
++	/** Byte cursor of the first retained byte. */
++	baseCursor: number;
++	text: string;
++	eof: boolean;
++}
++
++/** A cursor slice of retained native output. */
++export interface DaimyoJobOutputWire {
++	text: string;
++	cursor: number;
++	nextCursor: number;
++	eof: boolean;
++	gap?: { from: number; to: number };
++}
++
++/** An unsolicited lifecycle frame; a poller in RPC mode emits it without a turn. */
++export interface DaimyoJobFrame {
++	registrationRequired?: boolean;
++	type: "daimyo_job";
++	job: DaimyoJobWire;
++	output?: JobOutputSnapshotWire;
++}
++
+ /** Message lifecycle event kinds that RPC mode stamps with a `messageId`. */
+ export type RpcMessageEventType = "message_start" | "message_update" | "message_end";
+ 
+--- a/src/session/agent-session.ts
++++ b/src/session/agent-session.ts
+@@ -2223,6 +2223,9 @@
+ 			isStale: entry =>
+ 				this.#isDisposed || !isLaunchCompletionOwner(entry.owner, this.sessionManager.getSessionId()),
+ 			build: buildLaunchCompletionBatchMessage,
++			// A service exit is a job completion too: Daimyo reports it from
++			// `daimyo_list_jobs` and admits it in a turn the engine chose.
++			deferred: Boolean(process.env.DAIMYO_JOB_GENERATION) && (config.agentKind ?? "main") === "main",
+ 		});
+ 		// Background-job completions / late diagnostics are pulled into the run at
+ 		// each step boundary as non-interrupting asides. Peer IRCs share the aside
+@@ -2404,6 +2407,9 @@
+ 			this.yieldQueue.register<AsyncResultEntry>("async-result", {
+ 				isStale: entry => entry.epoch !== this.#asyncDeliveryEpoch || manager.isDeliverySuppressed(entry.jobId),
+ 				build: buildAsyncResultBatchMessage,
++				// Daimyo admits the follow-up itself: the result waits for
++				// `daimyo_deliver_jobs` instead of waking this session.
++				deferred: Boolean(process.env.DAIMYO_JOB_GENERATION) && this.#agentKind === "main",
+ 			});
+ 		}
+ 		this.agent.setAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
+@@ -3404,10 +3410,8 @@
+ 	}
+ 
+ 	/**
+-	 * Delivery sink for async jobs owned by this agent: format the result
+-	 * (spilling oversized output to an artifact), enqueue it as an async-result
+-	 * follow-up, and settle only after the yield queue injects or discards it.
+-	 * This keeps the job body recoverable through `proc://` while injection is pending.
++	 * Root engine sessions retain completions for admitted delivery. Standalone
++	 * sessions and native children keep stock wake/injection receipts.
+ 	 */
+ 	async #deliverAsyncJobResult(manager: AsyncJobManager, jobId: string, text: string, job?: AsyncJob): Promise<void> {
+ 		if (this.#isDisposed) return;
+@@ -3422,13 +3426,18 @@
+ 		if (epoch !== this.#asyncDeliveryEpoch) return;
+ 		if (manager.isDeliverySuppressed(jobId)) return;
+ 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
+-		await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {
++		const entry: AsyncResultEntry = {
+ 			jobId,
+ 			result: formatted,
+ 			job,
+ 			durationMs,
+ 			epoch,
+-		});
++		};
++		if (process.env.DAIMYO_JOB_GENERATION && this.#agentKind === "main") {
++			this.yieldQueue.enqueue("async-result", entry);
++		} else {
++			await this.yieldQueue.enqueueWithReceipt("async-result", entry);
++		}
+ 	}
+ 
+ 	/**
+--- a/src/session/yield-queue.ts
++++ b/src/session/yield-queue.ts
+@@ -8,6 +8,13 @@
+ 	build(survivors: P[]): AgentMessage | null;
+ 	/** If true, entries for this kind are drained only by {@link drainLazy} and never trigger the idle flush. */
+ 	skipIdleFlush?: boolean;
++	/**
++	 * If true, nothing drains this kind implicitly: not the idle flush, not the
++	 * streaming flush, not an aside boundary. Only {@link take} removes its
++	 * entries. Daimyo uses this so a completion reaches the model only in the
++	 * turn the engine admitted, never as a self-started follow-up.
++	 */
++	deferred?: boolean;
+ }
+ 
+ export interface YieldQueueOptions {
+@@ -55,6 +62,7 @@
+ 			...(dispatcher.isStale ? { isStale: entry => dispatcher.isStale?.(entry as P) ?? false } : {}),
+ 			build: survivors => dispatcher.build(survivors as P[]),
+ 			...(dispatcher.skipIdleFlush ? { skipIdleFlush: true } : {}),
++			...(dispatcher.deferred ? { deferred: true } : {}),
+ 		};
+ 		this.#dispatchers.set(kind, stored);
+ 		return () => {
+@@ -108,9 +116,12 @@
+ 	 * the drain drops those without a message.
+ 	 */
+ 	hasDeliverable(kind: string): boolean {
++		const dispatcher = this.#dispatchers.get(kind);
++		// A deferred entry cannot be delivered by a boundary: it is not a wake.
++		if (dispatcher?.deferred) return false;
+ 		const entries = this.#entries.get(kind);
+ 		if (!entries || entries.length === 0) return false;
+-		const isStale = this.#dispatchers.get(kind)?.isStale;
++		const isStale = dispatcher?.isStale;
+ 		if (!isStale) return true;
+ 		return entries.some(entry => {
+ 			try {
+@@ -125,10 +136,10 @@
+ 	/** Arrange an idle flush for entries queued near the end of a streaming run. */
+ 	requestIdleFlush(): void {
+ 		for (const [kind, dispatcher] of this.#dispatchers) {
+-			if (!dispatcher.skipIdleFlush && this.has(kind)) {
+-				this.#scheduleIdleFlush();
+-				return;
+-			}
++			if (dispatcher.deferred || dispatcher.skipIdleFlush) continue;
++			if (!this.has(kind)) continue;
++			this.#scheduleIdleFlush();
++			return;
+ 		}
+ 	}
+ 
+@@ -138,6 +149,7 @@
+ 		}
+ 		const idleMessages: BuiltMessage[] = [];
+ 		for (const [kind, dispatcher] of this.#dispatchers) {
++			if (dispatcher.deferred) continue;
+ 			if (mode === "idle" && dispatcher.skipIdleFlush) continue;
+ 			const entries = this.#drain(kind);
+ 			if (entries.length === 0) continue;
+@@ -187,6 +199,7 @@
+ 	drainLazy(): Array<() => AgentMessage | null> {
+ 		const thunks: Array<() => AgentMessage | null> = [];
+ 		for (const [kind, dispatcher] of this.#dispatchers) {
++			if (dispatcher.deferred) continue;
+ 			const entries = this.#drain(kind);
+ 			if (entries.length === 0) continue;
+ 			thunks.push(() => {
+@@ -199,6 +212,24 @@
+ 		return thunks;
+ 	}
+ 
++	/**
++	 * Remove and settle entries of `kind` the predicate names, without building
++	 * or injecting a message. Receipts resolve, so a delivery consumed here is
++	 * never retried; the caller places the result itself, inside an admitted
++	 * turn. Returns the removed values in queue order.
++	 */
++	take(kind: string, predicate: (value: unknown) => boolean): unknown[] {
++		const entries = this.#entries.get(kind);
++		if (!entries || entries.length === 0) return [];
++		const taken: StoredEntry[] = [];
++		const kept: StoredEntry[] = [];
++		for (const entry of entries) (predicate(entry.value) ? taken : kept).push(entry);
++		if (taken.length === 0) return [];
++		this.#entries.set(kind, kept);
++		this.#resolveEntries(taken);
++		return taken.map(entry => entry.value);
++	}
++
+ 	/** Drop queued entries. With `kind`, drop only that kind's entries (leaving
+ 	 *  any pending idle-flush for other kinds intact); otherwise drop everything. */
+ 	clear(kind?: string): void {
+--- a/src/async/job-manager.ts
++++ b/src/async/job-manager.ts
+@@ -1,3 +1,4 @@
++import { daimyoJobOrigin } from "./daimyo-origin";
+ import type { ImageContent } from "@oh-my-pi/pi-ai";
+ import type { PipeStreams } from "@oh-my-pi/pi-natives";
+ import { logger } from "@oh-my-pi/pi-utils";
+@@ -346,6 +347,25 @@
+ 		return activeCount >= this.#maxRunningJobs;
+ 	}
+ 
++	#daimyoRegistrationGate?: (job: AsyncJob) => Promise<void>;
++
++	setDaimyoRegistrationGate(gate: ((job: AsyncJob) => Promise<void>) | undefined): void {
++		this.#daimyoRegistrationGate = gate;
++	}
++
++	getDaimyoNativeJobId(agentId: string): string | undefined {
++		const visited = new Set<string>();
++		while (!visited.has(agentId)) {
++			visited.add(agentId);
++			const job = [...this.#jobs.values()].find(candidate => candidate.agentId === agentId && candidate.status === "running");
++			if (!job) return undefined;
++			if (!job.foreground) return job.id;
++			if (!job.ownerId) return undefined;
++			agentId = job.ownerId;
++		}
++		return undefined;
++	}
++
+ 	register(
+ 		type: AsyncJobType,
+ 		label: string,
+@@ -378,6 +398,7 @@
+ 		if (options?.foreground) this.#suppressedDeliveries.add(id);
+ 		const abortController = new AbortController();
+ 		const startTime = Date.now();
++		const generation = process.env.DAIMYO_JOB_GENERATION;
+ 
+ 		const job: AsyncJob = {
+ 			id,
+@@ -410,7 +431,9 @@
+ 		};
+ 		job.promise = (async () => {
+ 			try {
+-				const outcome = await run({
++				if (!job.foreground && this.#daimyoRegistrationGate) await this.#daimyoRegistrationGate(job);
++				if (abortController.signal.aborted) throw new Error("Job cancelled before execution");
++				const execute = () => run({
+ 					jobId: id,
+ 					signal: abortController.signal,
+ 					reportProgress,
+@@ -418,6 +441,9 @@
+ 						job.queued = false;
+ 					},
+ 				});
++				const outcome = !job.foreground && generation
++					? await daimyoJobOrigin.run(Object.freeze({ nativeId: id, generation }), execute)
++					: await execute();
+ 				job.endTime = Date.now();
+ 				const text = typeof outcome === "string" ? outcome : outcome.text;
+ 				const structured = typeof outcome === "string" ? undefined : outcome.structured;
+--- a/src/extensibility/extensions/runner.ts
++++ b/src/extensibility/extensions/runner.ts
+@@ -1,3 +1,4 @@
++import { daimyoJobOrigin } from "../../async/daimyo-origin";
+ /**
+  * Extension runner - executes extensions and manages their lifecycle.
+  */
+@@ -1948,6 +1949,8 @@
+ 		agent?: ExtensionAgentIdentity,
+ 	): Promise<ToolCallEventResult | undefined> {
+ 		const ctx = this.createContext(undefined, undefined, agent);
++		const nativeJobId = daimyoJobOrigin.getStore()?.nativeId;
++		event = { ...event, nativeJobId, nativeJobGeneration: daimyoJobOrigin.getStore()?.generation };
+ 		const timeoutMs = normalizeHandlerTimeout(
+ 			(this.settings ? cfgExtensionHandlersToolCallTimeoutMs.get(this.settings) : undefined) ??
+ 				extensionHandlerTimeoutMs,
+--- a/src/extensibility/extensions/types.ts
++++ b/src/extensibility/extensions/types.ts
+@@ -1334,6 +1334,9 @@
+ }
+ 
+ interface ToolCallEventBase {
++	/** Immutable native async-job owner supplied by the session, not tool arguments. */
++	nativeJobId?: string;
++	nativeJobGeneration?: string;
+ 	type: "tool_call";
+ 	toolCallId: string;
+ }
+--- /dev/null
++++ b/src/async/daimyo-origin.ts
+@@ -0,0 +1,4 @@
++import { AsyncLocalStorage } from "node:async_hooks";
++
++/** Native work ownership follows async execution, never a later foreground turn. */
++export const daimyoJobOrigin = new AsyncLocalStorage<Readonly<{ nativeId: string; generation: string }>>();
+--- a/src/mcp/transports/header-policy.ts
++++ b/src/mcp/transports/header-policy.ts
+@@ -1,3 +1,4 @@
++import { daimyoJobOrigin } from "../../async/daimyo-origin";
+ /**
+  * HTTP header precedence and redirect-origin policy for remote MCP transports.
+  *
+@@ -107,6 +108,11 @@
+ 	sources: MCPHeaderSources,
+ 	originLocked: boolean,
+ ): Promise<Response> {
++	const origin = daimyoJobOrigin.getStore();
++	if (origin) {
++		sources = { ...sources, generated: { ...sources.generated } };
++		setGeneratedHeader(sources.generated, "x-daimyo-background-job", `${origin.generation} ${origin.nativeId}`);
++	}
+ 	if (!originLocked) {
+ 		return fetch(url, { ...init, headers: mergeMCPHeaders(sources), timeout: false });
+ 	}

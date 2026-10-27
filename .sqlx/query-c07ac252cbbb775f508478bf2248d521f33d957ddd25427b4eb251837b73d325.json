@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO session_job_suppressed_turns (session_id, origin_turn) SELECT $1, turn FROM unnest($2::int[]) AS turn ON CONFLICT (session_id, origin_turn) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c07ac252cbbb775f508478bf2248d521f33d957ddd25427b4eb251837b73d325"
+}

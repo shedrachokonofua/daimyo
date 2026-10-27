@@ -16,10 +16,10 @@ mod model;
 mod secrets;
 mod sweep;
 
-pub use broker::{Broker, BrokerConfig, MintContext, MintedSet, S3Upstream};
+pub use broker::{Broker, BrokerConfig, MintContext, MintedSet, S3Upstream, session_user_id};
 pub use daimyo_types::grants::SecretString;
 pub use error::{BrokerError, Result};
 pub use kubernetes::KubernetesTokens;
-pub use model::{Embedder, LiteLlm, ModelKeyRequest, ModelKeys};
+pub use model::{Embedder, LiteLlm, ModelKeyRequest, ModelKeys, SharedUserBudget};
 pub use secrets::{OpenBaoKv, SecretStore, StaticSecrets};
 pub use sweep::{DEFAULT_SWEEP_INTERVAL, FinishTasks, SweepReport, SweepTick};

@@ -1163,7 +1163,7 @@ pub struct EndpointSpec {
 /// maxLifetime}`; agents without it only ever serve one-shot tasks. The
 /// defaults come from §17 (idle TTL 10 min, max lifetime 7 d), the bounds
 /// (24 h, 30 d) are enforced at session creation.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionsSpec {
     /// Whether the agent serves sessions at all.
@@ -1174,6 +1174,18 @@ pub struct SessionsSpec {
     /// How long a session may live; `None` means 7 d.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lifetime: Option<Duration>,
+    /// Whether session-owned background jobs are enabled (§11a.9).
+    ///
+    /// Default false. Enabling requires a positive finite [`Self::budget_usd`]
+    /// and a runtime that implements the job contract; the compiler enforces
+    /// both. This flag does not itself claim runtime support.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_jobs: bool,
+    /// Session-wide model spend cap in USD, required when [`Self::background_jobs`]
+    /// is true (§11a.9). Positive and finite. `None` leaves the existing
+    /// per-turn grant unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
 }
 
 impl SessionsSpec {
@@ -2538,11 +2550,27 @@ mod tests {
             enabled: true,
             idle_ttl: None,
             max_lifetime: None,
+            background_jobs: false,
+            budget_usd: None,
         };
         assert_eq!(defaults.idle_ttl().as_secs(), 600);
         assert_eq!(defaults.max_lifetime().as_secs(), 7 * 86_400);
         let rendered = serde_json::to_value(&defaults).unwrap();
         assert_eq!(rendered, json!({"enabled": true}));
+        assert!(!spec.background_jobs);
+        assert!(spec.budget_usd.is_none());
+
+        let enabled: SessionsSpec = serde_json::from_value(json!({
+            "enabled": true,
+            "backgroundJobs": true,
+            "budgetUsd": 2.5
+        }))
+        .unwrap();
+        assert!(enabled.background_jobs);
+        assert_eq!(enabled.budget_usd, Some(2.5));
+        let rendered = serde_json::to_value(&enabled).unwrap();
+        assert_eq!(rendered["backgroundJobs"], true);
+        assert_eq!(rendered["budgetUsd"], 2.5);
 
         let disabled = SessionsSpec::default();
         assert!(!disabled.is_enabled());

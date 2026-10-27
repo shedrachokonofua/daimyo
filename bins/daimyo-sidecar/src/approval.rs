@@ -118,14 +118,18 @@ impl ApprovalApi {
         args: &Value,
         policy: &str,
         timeout_secs: u32,
+        background: Option<&(String, String)>,
     ) -> Result<Option<String>, ApprovalError> {
-        let body = json!({
+        let mut body = json!({
             "server": server,
             "tool": tool,
             "args": args,
             "policy": policy,
             "timeoutSecs": timeout_secs,
         });
+        if let Some((generation, native_id)) = background {
+            body["backgroundJob"] = json!({ "id": native_id, "generation": generation });
+        }
         let response = self
             .post(&format!("{}tool-approvals", self.root()), &body)
             .await?;
@@ -190,13 +194,17 @@ impl ApprovalApi {
         tool: &str,
         policy: &str,
         decision: ToolDecision,
+        background: Option<&(String, String)>,
     ) -> Result<(), ApprovalError> {
-        let body = json!({
+        let mut body = json!({
             "server": server,
             "tool": tool,
             "policy": policy,
             "decision": decision.as_str(),
         });
+        if let Some((generation, native_id)) = background {
+            body["backgroundJob"] = json!({ "id": native_id, "generation": generation });
+        }
         self.post(&format!("{}tool-calls", self.root()), &body)
             .await?;
         Ok(())
@@ -373,7 +381,7 @@ mod tests {
         let api = ApprovalApi::from_grants(&grants(upstream)).unwrap();
         let args = json!({"path": "/workspace/example"});
         let approval = api
-            .park(Some("mcp"), "read", &args, "ask", 60)
+            .park(Some("mcp"), "read", &args, "ask", 60, None)
             .await
             .unwrap()
             .unwrap();
@@ -385,7 +393,7 @@ mod tests {
             .await
             .unwrap();
         assert!(poll.allows());
-        api.audit(Some("mcp"), "read", "ask", ToolDecision::Allow)
+        api.audit(Some("mcp"), "read", "ask", ToolDecision::Allow, None)
             .await
             .unwrap();
 
@@ -435,6 +443,7 @@ mod tests {
                 &json!({"secret": "private argument"}),
                 "ask",
                 60,
+                None,
             )
             .await
             .unwrap_err();

@@ -489,6 +489,25 @@ pub async fn compile_revision(
             message,
         ));
     }
+    if agent.sessions.as_ref().is_some_and(|sessions| sessions.background_jobs) {
+        if agent.harness.is_none() {
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                "session background jobs require a supported harness adapter".to_owned(),
+            ));
+        } else if agent
+            .harness
+            .as_ref()
+            .is_some_and(|harness| harness.image.is_some())
+        {
+            // A custom image may be an old or unrelated runtime: the shipped
+            // adapter contract cannot be inferred from its harness kind.
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                "session background jobs require the server's built-in harness image; a custom harness image does not advertise the job contract".to_owned(),
+            ));
+        }
+    }
 
     let image = match (&agent.image, &agent.harness) {
         (Some(_), Some(_)) => {
@@ -1621,6 +1640,27 @@ mod tests {
         assert_eq!(harness["maxTurns"], 200);
         assert_eq!(harness["operations"][0]["name"], "ask");
         assert_eq!(harness["operations"][0]["structured"], false);
+    }
+
+    #[tokio::test]
+    async fn background_jobs_refuse_a_custom_harness_image() {
+        let mut spec = harness_agent();
+        spec.harness.as_mut().unwrap().image =
+            Some(format!("registry.example/ivy@{DIGEST}"));
+        spec.sessions = Some(daimyo_types::crd::SessionsSpec {
+            enabled: true,
+            idle_ttl: None,
+            max_lifetime: None,
+            background_jobs: true,
+            budget_usd: Some(5.0),
+        });
+        let failure = compile(&spec)
+            .await
+            .expect_err("a custom image cannot claim the shipped job contract");
+        assert!(has_reason(&failure, reason::HARNESS_UNSUPPORTED));
+        // The same spec on the built-in image compiles.
+        spec.harness.as_mut().unwrap().image = None;
+        compile(&spec).await.expect("built-in harness compiles");
     }
 
     #[tokio::test]

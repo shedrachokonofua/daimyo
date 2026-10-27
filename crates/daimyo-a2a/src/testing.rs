@@ -42,6 +42,8 @@ struct App {
     base: Url,
     tasks: RwLock<Vec<TaskRecord>>,
     ids: AtomicU64,
+    /// Whether `daimyo/jobs` answers with a proven-capability handshake.
+    jobs: bool,
 }
 
 struct TaskRecord {
@@ -75,8 +77,18 @@ impl EchoAgent {
         EchoAgent::start().await.map(|agent| agent.base)
     }
 
+    /// Spawns an agent whose `daimyo/jobs` list answers with a proven
+    /// background-job handshake (both kinds) and no live jobs.
+    pub async fn spawn_with_jobs() -> Result<Url, Box<dyn std::error::Error + Send + Sync>> {
+        Self::start_jobs(true).await.map(|agent| agent.base)
+    }
+
     /// Spawns the agent and returns its handle.
     pub async fn start() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::start_jobs(false).await
+    }
+
+    async fn start_jobs(jobs: bool) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let base: Url = format!("http://127.0.0.1:{port}").parse()?;
@@ -84,6 +96,7 @@ impl EchoAgent {
             base: base.clone(),
             tasks: RwLock::new(Vec::new()),
             ids: AtomicU64::new(1),
+            jobs,
         });
         let router = router(Arc::clone(&app));
         tokio::spawn(async move {
@@ -173,6 +186,10 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> R
     };
     let id = request.id.clone();
     let result = match request.method.as_str() {
+        "daimyo/jobs" if app.jobs => Ok(RpcReply::Value(Box::new(json!({
+            "backgroundJobs": {"supported": true, "kinds": ["agent", "command"]},
+            "jobs": [],
+        })))),
         METHOD_MESSAGE_STREAM => message_stream(app, &request).await,
         METHOD_TASKS_GET => tasks_get(&app, &request)
             .await
@@ -185,6 +202,7 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> R
     };
     match result {
         Ok(RpcReply::Json(task)) => json_rpc(JsonRpcResponse::success(id, *task)),
+        Ok(RpcReply::Value(value)) => json_rpc(JsonRpcResponse::success(id, *value)),
         Ok(RpcReply::Stream(events)) => sse(id, events),
         Err(error) => json_rpc(JsonRpcResponse::<Value>::failure(id, error)),
     }
@@ -192,6 +210,7 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> R
 
 enum RpcReply {
     Json(Box<Task>),
+    Value(Box<Value>),
     Stream(stream::BoxStream<'static, StreamResult>),
 }
 

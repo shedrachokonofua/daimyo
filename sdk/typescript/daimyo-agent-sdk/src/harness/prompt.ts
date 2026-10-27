@@ -19,11 +19,14 @@ import type { HarnessOperation } from "./config.ts";
  * - A structured operation asks for a JSON object matching its output
  *   schema with `schemaInstructions` (every CLI whose own enforcement is
  *   absent or depends on the model provider).
+ * - `completion` is the admitted turn's background-job completion notice
+ *   (§11a.9), placed before the request so the model sees the result as
+ *   context, never as a new user message.
  */
 export function renderPrompt(
   operation: HarnessOperation,
   input: unknown,
-  opts: { history?: SessionHistoryEntry[]; schemaInstructions?: boolean; notice?: string } = {},
+  opts: { history?: SessionHistoryEntry[]; schemaInstructions?: boolean; notice?: string; completion?: string } = {},
 ): string {
   const record = typeof input === "object" && input !== null && !Array.isArray(input)
     ? (input as Record<string, unknown>)
@@ -43,6 +46,9 @@ export function renderPrompt(
     prompt = JSON.stringify(feedback === undefined ? input : base);
   }
 
+  if (opts.completion !== undefined) {
+    prompt = `${opts.completion}\n\n${prompt}`;
+  }
   if (opts.notice !== undefined) {
     prompt = `${opts.notice}\n\n${prompt}`;
   }

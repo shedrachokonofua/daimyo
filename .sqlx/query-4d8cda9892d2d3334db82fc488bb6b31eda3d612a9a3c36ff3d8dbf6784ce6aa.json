@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM session_job_suppressed_turns\n               WHERE session_id = $1 AND origin_turn = $2\n           ) AS \"suppressed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "suppressed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4d8cda9892d2d3334db82fc488bb6b31eda3d612a9a3c36ff3d8dbf6784ce6aa"
+}

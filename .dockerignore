@@ -3,6 +3,7 @@
 # context, so a stray local build cannot poison the image layers.
 .git/
 target/
+.daimyo-sources/
 node_modules/
 .venv/
 __pycache__/

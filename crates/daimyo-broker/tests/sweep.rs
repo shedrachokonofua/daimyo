@@ -72,6 +72,9 @@ impl ModelKeys for RecordingModels {
     async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
         Ok(None)
     }
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
 }
 
 struct StubSigner;

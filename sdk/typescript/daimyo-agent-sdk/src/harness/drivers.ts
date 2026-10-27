@@ -44,6 +44,8 @@ export const PLACEHOLDER_KEY = "daimyo-sidecar";
 export const PERMISSION_SERVER = "daimyo";
 export const PERMISSION_PROMPT_TOOL = `mcp__${PERMISSION_SERVER}__permission_prompt`;
 export const PERMISSION_TOOL_TIMEOUT_MS = 30 * 60 * 1000;
+/** Reserved native child model route; rewritten by the harness proxy. */
+export const CLAUDE_SUBAGENT_MODEL_ALIAS = "daimyo-subagent";
 
 /** What the runner knows when it builds a driver. */
 export type DriverContext = {
@@ -72,6 +74,8 @@ export type Turn = {
   outputSchema?: Record<string, unknown>;
   /** The sidecar's tool-decision base URL when the turn's policies need it (§9.4); absent means no permission hook. */
   permissionUrl?: string;
+  /** Trusted native SDK hooks; never installed from workspace scripts. */
+  nativeHook?: (input: Record<string, unknown>) => Promise<Record<string, unknown>>;
 };
 
 /** A ready-to-spawn process. */
@@ -139,8 +143,9 @@ export type HarnessDriver = {
 /** Builds the driver for `ctx.config.kind`. */
 export function createDriver(ctx: DriverContext): HarnessDriver {
   const driver = ctx.config.kind === "claude-code" ? claudeDriver(ctx) : ompDriver(ctx);
-  const factory = ctx.config.kind === "claude-code" ? createClaudeSession : createOmpSession;
-  driver.sessionProtocol = (turn) => factory(driver.invocation(turn), turn);
+  driver.sessionProtocol = (turn) => ctx.config.kind === "claude-code"
+    ? createClaudeSession(driver.invocation(turn), turn, ctx.config.backgroundJobs?.enabled === true)
+    : createOmpSession(driver.invocation(turn), turn);
   return driver;
 }
 
@@ -267,6 +272,9 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
   const home = join(ctx.stateDir, "claude");
   const mcpPath = join(ctx.stateDir, "claude-mcp.json");
   const systemPromptPath = join(ctx.stateDir, "claude-system-prompt.md");
+  if (ctx.config.backgroundJobs?.enabled === true && [ctx.config.model, ...Object.values(ctx.config.models ?? {})].includes(CLAUDE_SUBAGENT_MODEL_ALIAS)) {
+    throw new Error("reserved Claude background subagent model alias cannot be configured as a model");
+  }
   const baseUrl = ctx.modelBaseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
   let skillsInstalled = false;
   return {
@@ -323,7 +331,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
         "--setting-sources",
         "",
         "--settings",
-        JSON.stringify({ disableAllHooks: true, enableAllProjectMcpServers: false, permissions: { defaultMode: "default" } }),
+        JSON.stringify({ disableAllHooks: ctx.config.backgroundJobs?.enabled !== true, enableAllProjectMcpServers: false, permissions: { defaultMode: "default" } }),
         "--tools",
         builtins.join(","),
         "--allowedTools",
@@ -354,7 +362,9 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
           ANTHROPIC_DEFAULT_SONNET_MODEL: ctx.config.model,
           ANTHROPIC_DEFAULT_HAIKU_MODEL: ctx.config.models?.small ?? ctx.config.model,
           ANTHROPIC_SMALL_FAST_MODEL: ctx.config.models?.small ?? ctx.config.model,
-          CLAUDE_CODE_SUBAGENT_MODEL: ctx.config.models?.subagent ?? ctx.config.model,
+          CLAUDE_CODE_SUBAGENT_MODEL: ctx.config.backgroundJobs?.enabled === true
+            ? CLAUDE_SUBAGENT_MODEL_ALIAS
+            : ctx.config.models?.subagent ?? ctx.config.model,
           CLAUDE_CONFIG_DIR: home,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           DISABLE_AUTOUPDATER: "1",
@@ -413,7 +423,7 @@ export const OMP_TOOL_GROUPS = {
 } as const;
 
 /**
- * omp: `omp -p --mode json`, the prompt on stdin.
+ * omp: invocation converted to subscribed RPC by the runner for every task.
  *
  * `PI_CODING_AGENT_DIR` under the state dir holds `models.yml` (a `daimyo`
  * provider on the sidecar's OpenAI-compatible chat completions API with
@@ -423,7 +433,7 @@ export const OMP_TOOL_GROUPS = {
  * (the granted servers), and `skills/`. `--tools` enables the declared
  * groups, `--append-system-prompt` names a file holding the system prompt
  * (kept off the command line, as for Claude Code), and
- * sessions live in `--session-dir`; persistent RPC discovers the transcript
+ * persisted sessions live in `--session-dir`; RPC discovers the transcript
  * file with `get_state` and resumes with `--resume <session file>`.
  *
  * omp has no turn limit: the runner counts model calls (`turn_start`; a
@@ -479,6 +489,9 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         "modelRoles:",
         `  smol: ${JSON.stringify(`daimyo/${small}`)}`,
         `  task: ${JSON.stringify(`daimyo/${subagent}`)}`,
+        "task:",
+        "  structured: true",
+        "  speculativeLaunch: false",
         "",
       ];
       writeFileSync(join(agentDir, "config.yml"), config.join("\n"));
@@ -487,7 +500,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
     },
     invocation(turn) {
       const resolved = resolveTools(ctx.config.tools);
-      const tools: string[] = [];
+      const tools: string[] = ["task", "wait"];
       for (const group of TOOL_GROUPS) {
         if (resolved[group].enabled) tools.push(...OMP_TOOL_GROUPS[group]);
       }
@@ -502,15 +515,14 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         "--cwd",
         ctx.workspace,
       ];
-      argv.push(...(tools.length > 0 ? ["--tools", tools.join(",")] : ["--no-tools"]));
+      argv.push("--tools", tools.join(","));
       if (ctx.config.systemPrompt !== undefined) {
         writeFileSync(systemPromptPath, ctx.config.systemPrompt);
         argv.push(`--append-system-prompt=${systemPromptPath}`);
       }
-      // The permission extension decides every built-in call through the
-      // sidecar's endpoint, so omp's own approval prompts never appear (§9.4).
-      if (turn.permissionUrl !== undefined && tools.length > 0) argv.push("--extension", permissionExtension);
-      else argv.push("--auto-approve");
+      // Native children choose tools from their own agent definition. Inherit
+      // this guard even without a sidecar approval endpoint (allow/deny only).
+      argv.push("--extension", permissionExtension);
       if (turn.resume !== undefined) argv.push("--session-dir", sessionDir, "--resume", turn.resume);
       else if (turn.persist) argv.push("--session-dir", sessionDir);
       else argv.push("--no-session");
@@ -523,6 +535,9 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
           PI_CODING_AGENT_DIR: agentDir,
           DAIMYO_MODEL_API_KEY: PLACEHOLDER_KEY,
           DAIMYO_PERMISSION_URL: turn.permissionUrl,
+          DAIMYO_TOOL_POLICY: JSON.stringify(resolved),
+          // Only an opted-in engine root may defer native completions.
+          DAIMYO_JOB_GENERATION: turn.persist && ctx.config.backgroundJobs?.enabled === true ? ctx.env?.["DAIMYO_JOB_GENERATION"] : undefined,
         }),
       };
     },

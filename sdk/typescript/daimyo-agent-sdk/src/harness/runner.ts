@@ -49,12 +49,89 @@ import { TaskFailure } from "../events.ts";
 import { mcpServersFromEnv } from "../mcp.ts";
 import type { McpServer } from "../env.ts";
 import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type HarnessOperation } from "./config.ts";
-import { createDriver, newObservation, type HarnessDriver, type Observation, type Turn } from "./drivers.ts";
+import type { AdapterOutput } from "../adapters.ts";
+import { CLAUDE_SUBAGENT_MODEL_ALIAS, createDriver, newObservation, type HarnessDriver, type Observation, type Turn } from "./drivers.ts";
 import { parseStructured, renderPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
 import { TextDeltaBatcher } from "./text-deltas.ts";
 import { SessionProcess, type SessionExit } from "./session-process.ts";
+import { completionNotice, JOB_GENERATION, type JobListResult } from "../background-jobs.ts";
+import { JobSpool, jobSpoolPath } from "./job-spool.ts";
+import { ompNativeJobs, claudeNativeJobs, observeClaudeTask, ompJobEvent, stampJob, readClaudeOutput, type ClaudeTask, type JobOrigin } from "./native-jobs.ts";
+import { SessionJobs, unconsumedDeliveries, type ObservedJob } from "./session-jobs.ts";
+import { createClaudeHooks } from "./claude-hooks.ts";
+function jobFromLine(line: Record<string, unknown>, session: string, generation: string, taskName: string, turn: number, claude?: { tasks: Map<string, ClaudeTask>; shells: Map<string, string> }, jobs?: SessionJobs): ObservedJob | undefined {
+  const type = line["type"];
+  if (type === "daimyo_job") {
+    return ompJobEvent(line, session, generation, { task: taskName, turn }, (nativeId) => jobs?.idForNative(nativeId));
+  }
+  if (type === "subagent_lifecycle" || type === "subagent_progress") {
+    const payload = line["payload"];
+    if (typeof payload !== "object" || payload === null) return undefined;
+    const raw = payload as Record<string, unknown>;
+    const progress = raw["progress"];
+    const nested = typeof progress === "object" && progress !== null ? progress as Record<string, unknown> : undefined;
+    const detached = raw["detached"] === true || nested?.["detached"] === true;
+    if (!detached) return undefined;
+    const nativeId = typeof raw["id"] === "string" ? raw["id"] : typeof nested?.["id"] === "string" ? nested["id"] : undefined;
+    if (nativeId === undefined) return undefined;
+    const status = typeof raw["status"] === "string" ? raw["status"] : typeof nested?.["status"] === "string" ? nested["status"] : "running";
+    const state = status === "completed" ? "succeeded" : status === "failed" ? "failed" : status === "aborted" || status === "killed" ? "canceled" : "running";
+    return {
+      eventId: `${type}:${nativeId}:${status}`,
+      job: stampJob({ nativeId, kind: "agent", state, summary: typeof raw["description"] === "string" ? raw["description"] : undefined }, session, generation, taskName, turn, typeof raw["parentToolCallId"] === "string" ? raw["parentToolCallId"] : typeof nested?.["parentToolCallId"] === "string" ? nested["parentToolCallId"] : nativeId),
+    };
+  }
+  if (type === "system" && (line["subtype"] === "task_started" || line["subtype"] === "task_progress" || line["subtype"] === "task_updated" || line["subtype"] === "task_notification") && typeof line["task_id"] === "string" && claude !== undefined) {
+    const task = observeClaudeTask(claude.tasks, line, (toolUseId) => claude.shells.has(toolUseId));
+    if (task === undefined) return undefined;
+    if (task.kind === "command" && task.command === undefined) {
+      task.command = claude.shells.get(task.parentToolCallId);
+    }
+    const status = line["status"];
+    const eventId = line["subtype"] === "task_notification"
+      ? `task_notification:${line["task_id"]}:${String(status)}`
+      : `${String(line["subtype"])}:${line["task_id"]}:${task.state}`;
+    return {
+      eventId,
+      job: stampJob({
+        nativeId: task.nativeId,
+        kind: task.kind ?? "agent",
+        mode: task.mode,
+        label: task.label,
+        state: task.state,
+        exitCode: task.exitCode,
+        command: task.command,
+        summary: task.summary,
+      }, session, generation, taskName, turn, task.parentToolCallId),
+    };
+  }
+}
+/**
+ * Remember background Bash launches from the assistant stream: the pinned
+ * `task_started` frame names only the tool call, so the runner joins it to
+ * the `Bash` input that carried `run_in_background: true`.
+ */
+function captureClaudeTask(tasks: Map<string, ClaudeTask>, shells: Map<string, string>, line: Record<string, unknown>): void {
+  if (line["type"] === "assistant") {
+    const message = line["message"];
+    const content = typeof message === "object" && message !== null ? (message as Record<string, unknown>)["content"] : undefined;
+    if (Array.isArray(content)) {
+      for (const block of content as Array<Record<string, unknown>>) {
+        if (block["type"] !== "tool_use" || block["name"] !== "Bash") continue;
+        const input = block["input"];
+        if (typeof input !== "object" || input === null) continue;
+        const raw = input as Record<string, unknown>;
+        if (raw["run_in_background"] === true && typeof block["id"] === "string" && typeof raw["command"] === "string") {
+          shells.set(block["id"], raw["command"]);
+        }
+      }
+    }
+    return;
+  }
+  observeClaudeTask(tasks, line, (toolUseId) => shells.has(toolUseId));
+}
 
 /** Seconds between SIGTERM and SIGKILL when a task is canceled (§13.5 allows 60). */
 const KILL_GRACE_MS = 10_000;
@@ -170,6 +247,71 @@ class LineQueue implements AsyncIterable<unknown> {
     }
   }
 }
+type ClaudeTasks = Map<string, ClaudeTask>;
+/** The runtime generation a turn's reports belong to. */
+function generationOf(session: { id: string; backgroundJobs?: { generation: string } }, ctx: TaskContext): string {
+  return session.backgroundJobs?.generation ?? ctx.task.id;
+}
+
+type HotSession = { process: SessionProcess; compatibility: string; permissionUrl?: string; jobs?: SessionJobs; claudeTasks?: ClaudeTasks; claudeShells?: Map<string, string>; jobOrigin?: JobOrigin; lastTurn?: { task: string; turn: number }; admissionHold?: symbol; nativeHook?: Turn["nativeHook"] };
+type NativeHookFactory = (entry: HotSession, generation: string, origin: () => JobOrigin) => Turn["nativeHook"];
+
+async function observeJob(process: SessionProcess, jobs: SessionJobs, observed: ObservedJob, line: Record<string, unknown>): Promise<void> {
+  const registrationRequired = line["registrationRequired"] === true;
+  try {
+    try { await jobs.observe(observed); }
+    catch (error) { if (!registrationRequired) throw error; }
+    if (registrationRequired) await jobs.registrationOf(observed.job.nativeId);
+  } catch (error) {
+    if (registrationRequired) {
+      await process.control({ type: "daimyo_job_registered", nativeId: observed.job.nativeId, accepted: false, error: error instanceof Error ? error.message : String(error) });
+    }
+    throw error;
+  }
+  if (registrationRequired) {
+    await process.control({ type: "daimyo_job_registered", nativeId: observed.job.nativeId, accepted: true });
+  }
+}
+
+/**
+ * Build the session's job registry over a live process, or return the entry
+ * unchanged when it already has one. Shared by prewarm (so the engine's
+ * pre-first-turn reconcile handshake answers) and the first turn (which only
+ * stamps the origin). Idle frames route to the registry from creation, so a
+ * job observed before any turn is never dropped.
+ */
+function ensureJobs(
+  entry: HotSession,
+  driver: HarnessDriver,
+  stateDir: string,
+  session: string,
+  generation: string,
+  origin: JobOrigin,
+  turnOf: () => { task: string; turn: number },
+  nativeHookFor: NativeHookFactory,
+): void {
+  if (entry.jobs !== undefined) return;
+  entry.claudeTasks ??= new Map();
+  entry.claudeShells ??= new Map();
+  const claudeTasks = entry.claudeTasks;
+  const claudeShells = entry.claudeShells;
+  const spool = new JobSpool(jobSpoolPath(stateDir, session), session, generation);
+  const native = driver.kind === "omp"
+    ? ompNativeJobs(entry.process, session, generation, origin)
+    : claudeNativeJobs(entry.process, session, generation, origin, claudeTasks, readClaudeOutput);
+  entry.jobs = new SessionJobs(session, generation, spool, native);
+  if (driver.kind === "claude-code") entry.nativeHook = nativeHookFor(entry, generation, turnOf);
+  entry.process.onIdle((line) => {
+    // No turn is active: frames route to the job registry only.
+    const claude = driver.kind === "claude-code" ? { tasks: claudeTasks, shells: claudeShells } : undefined;
+    if (claude !== undefined) captureClaudeTask(claude.tasks, claude.shells, line);
+    const current = turnOf();
+    const observed = jobFromLine(line, session, generation, current.task, current.turn, claude, entry.jobs);
+    if (observed === undefined) return;
+    const jobs = entry.jobs;
+    if (jobs !== undefined) void observeJob(entry.process, jobs, observed, line).catch(() => undefined);
+  });
+}
 
 /** Daimyo session id → the CLI's native session id, persisted as JSON. */
 class SessionMap {
@@ -270,7 +412,13 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
   mkdirSync(tmp, { recursive: true });
   // The CLI calls the model through the runner's proxy, which sees every
   // upstream failure the CLI's stream reports without its message.
-  const proxy = startModelProxy(baseUrl);
+  const claudeJobs = config.kind === "claude-code" && config.backgroundJobs?.enabled === true;
+  if (claudeJobs && [config.model, ...Object.values(config.models ?? {})].includes(CLAUDE_SUBAGENT_MODEL_ALIAS)) {
+    throw new Error("the configured model collides with the native subagent admission alias");
+  }
+  const proxy = startModelProxy(baseUrl, claudeJobs
+    ? { subagentModel: { alias: CLAUDE_SUBAGENT_MODEL_ALIAS, target: config.models?.subagent ?? config.model } }
+    : {});
   const driver = createDriver({
     config,
     stateDir,
@@ -282,7 +430,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
   });
   driver.prepare();
   const sessions = new SessionMap(join(stateDir, "sessions.json"));
-  const hot = new Map<string, { process: SessionProcess; compatibility: string }>();
+  const hot = new Map<string, HotSession>();
   const limits: Limits = {
     maxTurns: config.maxTurns,
     maxModelErrors: options.maxModelErrors ?? DEFAULT_MAX_MODEL_ERRORS,
@@ -292,10 +440,14 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     waitMs: options.permission?.waitMs ?? PERMISSION_WAIT_MS,
     required: needsPermissionEndpoint(resolveTools(config.tools)),
   };
+  const nativeHookFor: NativeHookFactory = (entry, generation, origin) => createClaudeHooks({
+    generation, origin, jobs: entry.jobs!, proxy,
+    permissionUrl: entry.permissionUrl, tools: resolveTools(config.tools), tasks: entry.claudeTasks!,
+  });
   const prewarmSession = options.prewarmSession ?? env[SESSION_ID];
   if (prewarmSession !== undefined && driver.sessionProtocol !== undefined) {
     // Any spawn failure resurfaces on the first turn, which spawns its own.
-    prewarmSessionProcess(driver, sessions, hot, permission, prewarmSession).catch(() => undefined);
+    prewarmSessionProcess(driver, sessions, hot, permission, prewarmSession, stateDir, env[JOB_GENERATION], nativeHookFor).catch(() => undefined);
   }
 
   const agent = new Agent(options.name ?? `daimyo-harness-${config.kind}`, {
@@ -307,8 +459,47 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     agent.operation(operation.name, {
       inputSchema: operation.inputSchema,
       description: `Runs ${config.kind} on the operation's prompt.`,
-    })((ctx, input) => runTurn(driver, proxy, sessions, hot, limits, permission, operation, ctx, input));
+    })((ctx, input) => runTurn(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, env[JOB_GENERATION], nativeHookFor));
   }
+  agent.onJobs(async (params) => {
+    const generation = params["generation"];
+    const launchGeneration = env[JOB_GENERATION];
+    if (launchGeneration === undefined || launchGeneration.length === 0) throw new Error("background jobs are not enabled for this agent");
+    if (typeof generation !== "string" || generation !== launchGeneration) throw new Error("background job generation is not live");
+    const entry = [...hot.values()].find((candidate) => candidate.jobs?.generation === generation);
+    const jobs = entry?.jobs;
+    if (jobs === undefined) {
+      // Pristine handshake: jobs are enabled and no process has run yet, so
+      // the inventory is honestly empty and the kinds are the driver's own.
+      // Output and stop stay fail-closed until a registry exists.
+      if (params["action"] === "list") {
+        const result: JobListResult = {
+          backgroundJobs: { supported: true, kinds: ["agent", "command"] },
+          jobs: [],
+        };
+        return result;
+      }
+      throw new Error("background job generation is not live");
+    }
+    if (params["action"] === "list") {
+      for (const adopted of await jobs.nativeList()) {
+        if (jobs.get(adopted.nativeId) === undefined) {
+          await jobs.observe({ eventId: `adopt:${adopted.nativeId}:${adopted.state}`, job: adopted });
+        }
+      }
+      const result: JobListResult = {
+        backgroundJobs: { supported: jobs.supported, kinds: [...jobs.kinds] },
+        jobs: jobs.list(),
+      };
+      return result;
+    }
+    const jobId = params["jobId"];
+    if (typeof jobId !== "string") throw new Error("background job id is required");
+    if (params["action"] === "output") {
+      return jobs.nativeOutput(jobId, typeof params["cursor"] === "number" ? params["cursor"] : 0, typeof params["limit"] === "number" ? params["limit"] : undefined);
+    }
+    return jobs.stop(jobId, typeof params["requestId"] === "string" ? params["requestId"] : `stop:${jobId}`);
+  });
   agent.onShutdown(async () => {
     await Promise.all(Array.from(hot.values(), (entry) => entry.process.kill()));
     hot.clear();
@@ -331,9 +522,12 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
 async function prewarmSessionProcess(
   driver: HarnessDriver,
   sessions: SessionMap,
-  hot: Map<string, { process: SessionProcess; compatibility: string }>,
+  hot: Map<string, HotSession>,
   permission: PermissionRequest,
   session: string,
+  stateDir: string,
+  generation: string | undefined,
+  nativeHookFor: NativeHookFactory,
 ): Promise<void> {
   const permissionUrl = await awaitPermissionEndpoint(permission.url, permission.required ? permission.waitMs : 0);
   if (hot.has(session)) return; // a turn beat the prewarm to it
@@ -353,11 +547,21 @@ async function prewarmSessionProcess(
       return output;
     },
   };
-  hot.set(session, {
+  const entry: HotSession = {
     process: new SessionProcess(prewarmed),
     // An unstructured turn's key: a structured Claude turn still respawns.
     compatibility: JSON.stringify([null, permissionUrl]),
-  });
+    permissionUrl,
+  };
+  hot.set(session, entry);
+  // The engine reconciles before the first turn: the registry must exist
+  // now, over the real process, so `list` answers the adapter's (empty)
+  // inventory instead of failing the session's first turn.
+  if (generation !== undefined && generation.length > 0) {
+    entry.jobOrigin = { task: "", turn: 0 };
+    entry.lastTurn = { task: "", turn: 0 };
+    ensureJobs(entry, driver, stateDir, session, generation, entry.jobOrigin, () => entry.lastTurn ?? { task: "", turn: 0 }, nativeHookFor);
+  }
 }
 
 type Limits = { maxTurns?: number; maxModelErrors: number };
@@ -396,16 +600,19 @@ async function runTurn(
   driver: HarnessDriver,
   proxy: ModelProxy,
   sessions: SessionMap,
-  hot: Map<string, { process: SessionProcess; compatibility: string }>,
+  hot: Map<string, HotSession>,
   limits: Limits,
   permission: PermissionRequest,
+  stateDir: string,
   operation: HarnessOperation,
   ctx: TaskContext,
   input: unknown,
+  jobGeneration: string | undefined,
+  nativeHookFor: NativeHookFactory,
 ): Promise<unknown> {
   const release = ctx.session === undefined ? undefined : await sessions.exclusive(ctx.session.id);
   try {
-    return await runCli(driver, proxy, sessions, hot, limits, permission, operation, ctx, input);
+    return await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor);
   } finally {
     release?.();
   }
@@ -416,12 +623,15 @@ async function runCli(
   driver: HarnessDriver,
   proxy: ModelProxy,
   sessions: SessionMap,
-  hot: Map<string, { process: SessionProcess; compatibility: string }>,
+  hot: Map<string, HotSession>,
   limits: Limits,
   permission: PermissionRequest,
+  stateDir: string,
   operation: HarnessOperation,
   ctx: TaskContext,
   input: unknown,
+  jobGeneration: string | undefined,
+  nativeHookFor: NativeHookFactory,
 ): Promise<unknown> {
   // A turn that needs the decision endpoint never starts without it: its groups' policies are enforced there, so a
   // missing endpoint fails the task rather than running them pre-approved (§9.4). Other turns still use the endpoint
@@ -452,12 +662,30 @@ async function runCli(
       : sessionInterrupted.length > 0
         ? sessionInterruptedNotice(sessionInterrupted)
         : undefined;
+  // Completions the engine attached to this admitted turn enter model
+  // context here, as bounded prompt context. The receipt is recorded only
+  // after the prompt is on the wire, so it cannot claim an unseen result.
+  // A receipt for another task means the result already entered model
+  // context; a retry of this task rebuilds its prompt, so it may place the
+  // result again. A pod with no warm registry reads the same spool directly.
+  const attached = session?.backgroundJobs?.deliveries ?? [];
+  const deliveries =
+    entry?.jobs !== undefined
+      ? entry.jobs.unconsumed(attached, ctx.task.id)
+      : session !== undefined && jobGeneration !== undefined
+        ? unconsumedDeliveries(stateDir, session.id, jobGeneration, attached, ctx.task.id)
+        : [];
+  if (deliveries.length > 0 && driver.sessionProtocol === undefined) {
+    throw new Error("this agent runtime cannot place background completions");
+  }
+  const completion = completionNotice(deliveries);
   const prompt = renderPrompt(operation, input, {
     history: session?.resumed === true && resume === undefined ? session.history : undefined,
     schemaInstructions: driver.schemaInPrompt,
     notice,
+    completion,
   });
-  const turn = {
+  const turn: Turn = {
     prompt,
     resume,
     persist: session !== undefined || journalling,
@@ -490,11 +718,29 @@ async function runCli(
     if (failure.budget) stop({ kind: "failed", reason: `model budget exceeded: ${failure.message}`, budget: true });
   });
   const openCalls = new Map<string, { name: string; args: unknown }>();
+  /**
+   * Before an awaiting-work reply ends: adopt any native job the frame
+   * stream has not named yet, then wait for every job's latest report to be
+   * durably accepted. A transient failure stays in the spool and this waits
+   * for its retry; it never reports a registration the engine did not accept.
+   */
+  const registrationFlush = async (jobs: SessionJobs): Promise<void> => {
+    const inventory = await jobs.nativeList();
+    await Promise.all(
+      inventory.map(async (adopted) => {
+        if (jobs.get(adopted.nativeId) !== undefined) return;
+        await jobs.observe({ eventId: `adopt:${adopted.nativeId}:${adopted.state}`, job: adopted });
+      }),
+    );
+    await Promise.all(jobs.list().map((job) => jobs.registrationOf(job.nativeId, ctx.signal)));
+  };
   const onLine = (rec: Record<string, unknown>): void => {
     if (halt !== undefined) return;
+    if (rec["type"] === "daimyo_reply_end" && entry?.jobs !== undefined && entry.admissionHold === undefined) {
+      // Hold native automatic parent turns while independently routed children continue.
+      entry.admissionHold = proxy.hold(new Promise<void>(() => {}), (_request, headers) => !headers.has("x-daimyo-background-job"));
+    }
     driver.observe(rec, observation);
-    // Stored at once: a turn interrupted before the CLI exits still hands
-    // its session to the next turn.
     if (resumeKey !== undefined && observation.sessionId !== undefined) sessions.set(resumeKey, observation.sessionId);
     if (persistent === undefined) oneShotLines.push(rec);
     const reason = haltFor(driver, limits, operation, observation, upstream);
@@ -508,16 +754,61 @@ async function runCli(
       }, ANSWERED_GRACE_MS);
       answeredTimer.unref();
     }
+    const jobs = entry?.jobs;
+    if (jobs !== undefined && session !== undefined) {
+      const claude = driver.kind === "claude-code" && entry?.claudeTasks !== undefined && entry?.claudeShells !== undefined
+        ? { tasks: entry.claudeTasks, shells: entry.claudeShells }
+        : undefined;
+      if (claude !== undefined) captureClaudeTask(claude.tasks, claude.shells, rec);
+      const observed = jobFromLine(rec, session.id, jobs.generation, ctx.task.id, session.turn, claude, jobs);
+      if (observed !== undefined && entry !== undefined) void observeJob(entry.process, jobs, observed, rec).catch(() => undefined);
+    }
   };
-  if (session !== undefined && driver.sessionProtocol !== undefined) {
+  if (driver.sessionProtocol !== undefined && (session !== undefined || driver.kind === "omp")) {
     if (entry === undefined) {
-      entry = { process: new SessionProcess(driver.sessionProtocol(turn)), compatibility };
-      hot.set(session.id, entry);
+      entry = { process: new SessionProcess(driver.sessionProtocol(turn)), compatibility, permissionUrl };
+      if (session !== undefined) hot.set(session.id, entry);
     }
     persistent = entry.process;
+    if (session !== undefined) {
+      const generation = invocation.env[JOB_GENERATION];
+      if (generation !== undefined && generation.length > 0) {
+        // First turn over a prewarmed entry only stamps the origin; the
+        // registry (and its idle routing) already exists from prewarm.
+        const current = entry;
+        current.jobOrigin ??= { task: ctx.task.id, turn: session.turn };
+        current.jobOrigin.task = ctx.task.id;
+        current.jobOrigin.turn = session.turn;
+        current.lastTurn = { task: ctx.task.id, turn: session.turn };
+        ensureJobs(current, driver, stateDir, session.id, generation, current.jobOrigin, () => current.lastTurn ?? { task: ctx.task.id, turn: session.turn }, nativeHookFor);
+        turn.nativeHook = current.nativeHook;
+      }
+    }
+    const jobs = entry.jobs;
+    const current = entry;
+    const admitTurn = jobs === undefined ? undefined : (): void => {
+      if (current.admissionHold !== undefined) proxy.release(current.admissionHold);
+      current.admissionHold = undefined;
+      jobs.admit();
+    };
+    if (current.admissionHold !== undefined) proxy.discard(current.admissionHold);
     const running = persistent.begin(turn, onLine);
     lines = running.lines;
+    // A completion is admitted when this prompt is actually on the wire, not
+    // merely when the turn starts: Claude may be holding an auto-turn behind
+    // a control interrupt.
+    if (admitTurn !== undefined) void running.written.then(admitTurn, () => undefined);
     void running.finished.then(done.resolve);
+    if (jobs !== undefined && deliveries.length > 0) {
+      // The prompt is composed. Its receipt waits until the runtime has
+      // acknowledged it on the wire: a prompt queued behind another turn is
+      // not receipted early, and a prompt that never reaches the runtime
+      // leaves the completion unclaimed. The drop then removes the CLI's
+      // queued copy so it cannot inject a second one.
+      void running.accepted
+        .then(() => jobs.deliver(deliveries, ctx.task.id))
+        .catch(() => undefined);
+    }
   } else {
     child = spawn(command, args, { cwd: invocation.cwd, env: invocation.env, stdio: ["pipe", "pipe", "pipe"] });
     child.once("error", (error) => done.resolve({ code: null, signal: null, error }));
@@ -554,8 +845,33 @@ async function runCli(
   let text = "";
   const deltas = new TextDeltaBatcher((event) => ctx.emit(event));
   let exit: Awaited<typeof exited>;
+  const jobs = entry?.jobs;
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  if (jobs !== undefined) {
+    pollTimer = setInterval(() => {
+      void (async () => {
+        for (const adopted of await jobs.nativeList()) {
+          if (jobs.get(adopted.nativeId) === undefined) {
+            await jobs.observe({ eventId: `adopt:${adopted.nativeId}:${adopted.state}`, job: adopted }).catch(() => undefined);
+          }
+        }
+      })().catch(() => undefined);
+    }, 500);
+    pollTimer.unref();
+  }
+  const adapted = (async function* (): AsyncGenerator<AdapterOutput> {
+    yield* driver.adapt(lines);
+    // A reply closed by `agent_end awaitingAsyncWork` must not end before
+    // every adopted job's latest report is queued durably: otherwise the
+    // engine can observe an idle session before it knows the work exists.
+    if (jobs !== undefined) {
+      try { await registrationFlush(jobs); }
+      catch (error) { if (!ctx.signal.aborted) throw error; }
+      if (session !== undefined && entry !== undefined) hot.set(session.id, entry);
+    }
+  })();
   try {
-    for await (const output of driver.adapt(lines)) {
+    for await (const output of adapted) {
       if (output.frame === "event") {
         const ev = output.event;
         const evType = ev["type"];
@@ -577,8 +893,12 @@ async function runCli(
   } finally {
     clearTimeout(answeredTimer);
     clearTimeout(deadlineTimer);
+    if (pollTimer !== undefined) clearInterval(pollTimer);
     ctx.signal.removeEventListener("abort", cancel);
     unwatch();
+    // Standalone omp tasks also need subscribed native-child RPC, but never
+    // retain a hot process after their owning task has drained its turn.
+    if (session === undefined && persistent !== undefined) await persistent.kill();
     await deltas.finish();
   }
 

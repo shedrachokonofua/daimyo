@@ -84,6 +84,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
     }
   } else if (kind === "omp") {
     if (message.type === "get_state") emit({ type: "response", command: "get_state", id: message.id, success: true, data: { sessionFile: session, sessionId: "omp-session-id" } });
+    else if (message.type === "set_subagent_subscription") emit({ type: "response", command: "set_subagent_subscription", id: message.id, success: true, data: { level: message.level } });
     else if (message.type === "prompt") begin(message.message, message.id);
     else if (message.type === "abort") {
       log("interrupt");

@@ -266,6 +266,8 @@ pub enum TriggerKind {
     Workflow,
     /// A cron schedule (section 12.6).
     Schedule,
+    /// Pending background-job completions coalesced by the engine (§11a.9).
+    Job,
 }
 
 impl fmt::Display for TriggerKind {
@@ -277,6 +279,7 @@ impl fmt::Display for TriggerKind {
             TriggerKind::Trigger => "trigger",
             TriggerKind::Workflow => "workflow",
             TriggerKind::Schedule => "schedule",
+            TriggerKind::Job => "job",
         };
         f.write_str(text)
     }

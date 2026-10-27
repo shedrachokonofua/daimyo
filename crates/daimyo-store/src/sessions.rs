@@ -564,6 +564,64 @@ pub async fn set_revision(
     .await?;
     Ok(())
 }
+/// Assigns the session's runtime generation when it has none (§11a.9).
+///
+/// Returns `true` only when this call wrote `generation`. A later launch uses
+/// [`replace_job_generation`] so a restarted runtime cannot keep the previous
+/// fence.
+pub async fn assign_job_generation(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    generation: &str,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        "UPDATE sessions SET job_generation = $2, updated_at = now() \
+         WHERE id = $1 AND job_generation IS NULL",
+        id.as_str(),
+        generation
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// The session's current runtime generation, or `None` when unset.
+pub async fn job_generation(conn: &mut PgConnection, id: &SessionId) -> Result<Option<String>> {
+    let generation = sqlx::query_scalar!(
+        "SELECT job_generation FROM sessions WHERE id = $1",
+        id.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(generation.flatten())
+}
+
+/// Replaces the runtime generation and returns the previous one.
+///
+/// `None` means the session is missing, or `generation` is already current.
+/// The caller marks the returned generation lost; this function does not.
+pub async fn replace_job_generation(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    generation: &str,
+) -> Result<Option<String>> {
+    let previous = sqlx::query_scalar!(
+        "WITH previous AS ( \
+             SELECT job_generation FROM sessions WHERE id = $1 \
+         ), replaced AS ( \
+             UPDATE sessions SET job_generation = $2, updated_at = now() \
+             WHERE id = $1 AND job_generation IS DISTINCT FROM $2 \
+             RETURNING id \
+         ) \
+         SELECT previous.job_generation FROM previous \
+         WHERE EXISTS (SELECT 1 FROM replaced)",
+        id.as_str(),
+        generation
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(previous.flatten())
+}
 
 /// Reserves the session's next turn number, storing `next_turn + 1`.
 ///
@@ -739,10 +797,13 @@ pub async fn claim_hot(
     rows.into_iter().map(|row| session_row!(row)).collect()
 }
 
-/// Lists hot sessions whose idle window passed before `now`.
+/// Lists hot sessions whose idle window passed before `now` and that have
+/// no live job or runnable completion (§11a.2, §11a.9).
 ///
-/// The session supervisor snapshots those rows and moves them to `cold`
-/// (§11a.2). A session whose `idle_ttl_s` is zero never idles out.
+/// The session supervisor snapshots those rows and moves them to `cold`.
+/// A session whose `idle_ttl_s` is zero never idles out. A running or
+/// stopping job, or a pending or claimed delivery, keeps the session hot
+/// without touching `last_activity_at`.
 pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SessionRow>> {
     let rows = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
@@ -754,6 +815,16 @@ pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
          FROM sessions \
          WHERE state = 'hot' AND evict_requested_at IS NULL AND idle_ttl_s > 0 \
            AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM session_jobs \
+               WHERE session_jobs.session_id = sessions.id \
+                 AND session_jobs.state IN ('running', 'stopping') \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM session_job_deliveries \
+               WHERE session_job_deliveries.session_id = sessions.id \
+                 AND session_job_deliveries.state IN ('pending', 'claimed') \
+           ) \
          ORDER BY last_activity_at",
         now
     )
@@ -804,7 +875,8 @@ pub async fn count_hot_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<
 /// Chooses the least-recently-used idle hot session of `org` to evict
 /// (§11a.2): `hot`, not already stamped for eviction, no turn running
 /// (`admitted`, `starting`, `running` or `canceling`) and none queued
-/// (`pending`), oldest `last_activity_at` first (`id` breaks ties).
+/// (`pending`), no live background job and no runnable completion
+/// (§11a.9), oldest `last_activity_at` first (`id` breaks ties).
 /// `exclude` spares the session being admitted when it is itself hot.
 ///
 /// The row is taken `FOR UPDATE SKIP LOCKED`: a victim whose row is
@@ -834,6 +906,16 @@ pub async fn pick_eviction_victim(
                SELECT 1 FROM tasks \
                WHERE tasks.session_id = sessions.id \
                  AND tasks.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM session_jobs \
+               WHERE session_jobs.session_id = sessions.id \
+                 AND session_jobs.state IN ('running', 'stopping') \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM session_job_deliveries \
+               WHERE session_job_deliveries.session_id = sessions.id \
+                 AND session_job_deliveries.state IN ('pending', 'claimed') \
            ) \
          ORDER BY last_activity_at, id \
          FOR UPDATE SKIP LOCKED LIMIT 1",

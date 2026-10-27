@@ -88,6 +88,9 @@ impl ModelKeys for StaticKeys {
     async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
         Ok(Some(0.01))
     }
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
 }
 
 /// The baseline authorizer; the tests load no `Policy` resources.

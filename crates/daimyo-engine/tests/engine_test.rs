@@ -133,6 +133,9 @@ impl ModelKeys for RecordingKeys {
     async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
         Ok(*self.spend.lock().expect("lock"))
     }
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
 }
 
 /// A backend that records its calls and can make its instances vanish.

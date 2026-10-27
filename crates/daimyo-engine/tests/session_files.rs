@@ -400,6 +400,8 @@ async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
                 enabled: true,
                 idle_ttl: Some(daimyo_types::crd::Duration::parse("600s").unwrap()),
                 max_lifetime: Some(daimyo_types::crd::Duration::parse("86400s").unwrap()),
+                background_jobs: false,
+                budget_usd: None,
             }),
             memory: Vec::new(),
         })

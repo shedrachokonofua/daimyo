@@ -23,8 +23,9 @@ use chrono::{DateTime, Utc};
 use daimyo_authz::{Action, AuthzRequest, ListDecision, Resource};
 use daimyo_store::approvals::{self, ApprovalKind, ApprovalRow, ApprovalState, NewToolApproval};
 use daimyo_store::audit::{self, AuditRecord, Decision as AuditDecision};
-use daimyo_store::{sessions, tasks, workflow_runs};
+use daimyo_store::{session_jobs, sessions, tasks, workflow_runs};
 use daimyo_types::ids::{ProjectName, SessionId, TaskId};
+use daimyo_types::jobs::JobState;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::tool_policy::{
@@ -68,6 +69,11 @@ pub struct ToolCall {
     /// `desktop_*=ask`, `org:*delete*=deny`, or `default` when no entry
     /// matched.
     pub policy: String,
+    /// Native child id of the background job that made this call.
+    /// `None` for a foreground call. Never a caller-chosen origin task.
+    pub background_native_id: Option<String>,
+    /// Runtime generation of [`Self::background_native_id`].
+    pub background_generation: Option<String>,
 }
 
 impl ToolCall {
@@ -473,9 +479,9 @@ impl Approvals {
     ///
     /// `timeout` is the seconds the caller waits — the server's
     /// `[toolPolicies] approvalTimeoutSecs`, which the broker wrote into the
-    /// workload's grants file and the sidecar echoes back. It is clamped to
-    /// the task's deadline: a parked call dies with its task anyway, so an
-    /// approval never outlives the call it holds.
+    /// workload's grants file and the sidecar echoes back. A foreground call
+    /// is clamped to the task deadline; background calls use the session
+    /// deadline and remain bound to the launching job after its turn ends.
     pub async fn park_tool_call(
         &self,
         principal: &Principal,
@@ -483,14 +489,51 @@ impl Approvals {
         call: ToolCall,
         timeout: Option<Duration>,
     ) -> Result<ToolCallOutcome, Problem> {
+        self.park_with_origin(principal, workload, call, timeout, None).await
+    }
+
+    /// Parks a call, optionally naming the background job that made it.
+    ///
+    /// `origin` is `(generation, native child id)`. Both must name one
+    /// nonterminal `session_jobs` row of this session. The approval is then
+    /// bound to that row's origin task and stays open after that turn ends.
+    /// A missing or terminal job is refused. A later running turn is never
+    /// used instead.
+    pub async fn park_tool_call_for_job(
+        &self,
+        principal: &Principal,
+        workload: &Workload,
+        call: ToolCall,
+        timeout: Option<Duration>,
+        generation: &str,
+        native_id: &str,
+    ) -> Result<ToolCallOutcome, Problem> {
+        self.park_with_origin(
+            principal,
+            workload,
+            call,
+            timeout,
+            Some((generation, native_id)),
+        )
+        .await
+    }
+
+    async fn park_with_origin(
+        &self,
+        principal: &Principal,
+        workload: &Workload,
+        call: ToolCall,
+        timeout: Option<Duration>,
+        origin: Option<(&str, &str)>,
+    ) -> Result<ToolCallOutcome, Problem> {
         self.check_workload_principal(principal, workload)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let (row, owner) = self
-            .tool_call_workload(&mut tx, principal, workload)
+        let (row, owner, job) = self
+            .tool_call_origin(&mut tx, principal, workload, origin)
             .await?;
         let task_id = row.task_id().map_err(into_problem)?;
         let task = &task_id;
-        if row.state.is_terminal() {
+        if row.state.is_terminal() && job.is_none() {
             return Err(conflict(format!("task {task} has ended")));
         }
         if let Some(prior) = approvals::find_session_allow(
@@ -509,12 +552,30 @@ impl Approvals {
             });
         }
         let id = ulid::Ulid::generate().to_string();
-        let expires_at = std::cmp::min(
-            Utc::now()
-                + chrono::Duration::from_std(timeout.unwrap_or(self.tool_timeout))
-                    .unwrap_or_else(|_| chrono::Duration::minutes(10)),
-            row.deadline,
-        );
+        let expires_at = if job.is_some() {
+            let session_id = row
+                .session_id
+                .as_deref()
+                .ok_or_else(|| conflict("a background job approval has no session"))?;
+            let session_id = session_id.parse().map_err(into_problem)?;
+            let session = sessions::get(&mut tx, &session_id)
+                .await
+                .map_err(into_problem)?
+                .ok_or_else(|| not_found("session", session_id.as_str()))?;
+            std::cmp::min(
+                Utc::now()
+                    + chrono::Duration::from_std(timeout.unwrap_or(self.tool_timeout))
+                        .unwrap_or_else(|_| chrono::Duration::minutes(10)),
+                session.expires_at,
+            )
+        } else {
+            std::cmp::min(
+                Utc::now()
+                    + chrono::Duration::from_std(timeout.unwrap_or(self.tool_timeout))
+                        .unwrap_or_else(|_| chrono::Duration::minutes(10)),
+                row.deadline,
+            )
+        };
         let arguments = redact_arguments(&call.args);
         let org = row.org_id.parse().map_err(into_problem)?;
         let project = row.project.parse().map_err(into_problem)?;
@@ -536,6 +597,8 @@ impl Approvals {
                     .map(|decision| (*decision).to_owned())
                     .collect(),
                 expires_at,
+                job_id: job.as_ref().map(|(id, _)| id.clone()),
+                job_generation: job.as_ref().map(|(_, generation)| generation.clone()),
             },
         )
         .await
@@ -574,9 +637,9 @@ impl Approvals {
     /// it on the spot, so the sidecar never reads back an `open` approval
     /// that already denied itself.
     ///
-    /// A task poll is bound to the task's own row. A session poll is bound to
-    /// the turn that parked the call: while that turn no longer runs, the
-    /// approval cannot be read.
+    /// A task poll is bound to the task's own row. A foreground session poll
+    /// requires its original running turn. A background poll requires its
+    /// original job to remain running, independently of later session turns.
     pub async fn tool_approval(
         &self,
         principal: &Principal,
@@ -602,20 +665,34 @@ impl Approvals {
                 if row.session_id.as_deref() != Some(session.as_str()) {
                     return Err(not_found("approval", id));
                 }
-                let parked_task = row
-                    .task_id
-                    .as_deref()
-                    .ok_or_else(|| not_found("approval", id))?
-                    .parse()
-                    .map_err(into_problem)?;
-                let running = tasks::get(&mut tx, &parked_task)
-                    .await
-                    .map_err(into_problem)?
-                    .is_some_and(|task| task.state == daimyo_types::task::TaskState::Running);
-                if !running {
-                    return Err(conflict(format!(
-                        "session {session} no longer has the approval's running turn"
-                    )));
+                // A background job's approval outlives its origin turn, but
+                // not the job. A finished job's call is no longer waiting.
+                if let Some(job_id) = row.job_id.as_deref() {
+                    let live = session_jobs::get(&mut tx, session, job_id)
+                        .await
+                        .map_err(into_problem)?
+                        .is_some_and(|job| job.state == JobState::Running);
+                    if !live {
+                        return Err(conflict(format!(
+                            "session {session} no longer has the approval's live job"
+                        )));
+                    }
+                } else {
+                    let parked_task = row
+                        .task_id
+                        .as_deref()
+                        .ok_or_else(|| not_found("approval", id))?
+                        .parse()
+                        .map_err(into_problem)?;
+                    let running = tasks::get(&mut tx, &parked_task)
+                        .await
+                        .map_err(into_problem)?
+                        .is_some_and(|task| task.state == daimyo_types::task::TaskState::Running);
+                    if !running {
+                        return Err(conflict(format!(
+                            "session {session} no longer has the approval's running turn"
+                        )));
+                    }
                 }
             }
         }
@@ -658,8 +735,13 @@ impl Approvals {
     ) -> Result<(), Problem> {
         self.check_workload_principal(principal, workload)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let (row, _) = self
-            .tool_call_workload(&mut tx, principal, workload)
+        let origin = match (call.background_generation.as_deref(), call.background_native_id.as_deref()) {
+            (Some(generation), Some(native_id)) => Some((generation, native_id)),
+            (None, None) => None,
+            _ => return Err(conflict("a background call requires both generation and native id")),
+        };
+        let (row, _, _) = self
+            .tool_call_origin(&mut tx, principal, workload, origin)
             .await?;
         let task = row.task_id().map_err(into_problem)?;
         let record = tool_audit_record(principal, &task, &call, decision, None, None)?;
@@ -692,9 +774,14 @@ impl Approvals {
             )
             .await?;
         }
-        let canceled = approvals::cancel_for_ended_tasks(&mut tx)
+        let mut canceled = approvals::cancel_for_ended_tasks(&mut tx)
             .await
             .map_err(into_problem)?;
+        canceled.extend(
+            approvals::cancel_for_ended_jobs(&mut tx)
+                .await
+                .map_err(into_problem)?,
+        );
         for row in &canceled {
             audit_terminal_approval(&mut tx, row, "canceled").await?;
             emit_tool_approval(
@@ -781,33 +868,72 @@ impl Approvals {
         Ok(())
     }
 
-    /// Resolves the task a workload's tool calls belong to: the task itself
-    /// for a one-shot task, the session's running turn for a session pod.
-    async fn tool_call_workload(
+    /// Resolves the task a call belongs to.
+    ///
+    /// A one-shot task is itself. A foreground session call is the running
+    /// turn. A background call is the origin task stored on the one
+    /// nonterminal job named by `(generation, native id)`. A missing or
+    /// terminal job is refused. A later running turn is never substituted,
+    /// and the caller cannot name the origin task.
+    async fn tool_call_origin(
         &self,
         tx: &mut PgConnection,
         principal: &Principal,
         workload: &Workload,
-    ) -> Result<(tasks::TaskRow, String), Problem> {
-        match workload {
-            Workload::Task(task) => {
+        origin: Option<(&str, &str)>,
+    ) -> Result<(tasks::TaskRow, String, Option<(String, String)>), Problem> {
+        match (workload, origin) {
+            (Workload::Task(task), None) => {
                 let row = tasks::get_for_update(tx, task)
                     .await
                     .map_err(into_problem)?
                     .ok_or_else(|| not_found("task", task))?;
                 let owner = row.principal.clone();
-                Ok((row, owner))
+                Ok((row, owner, None))
             }
-            Workload::Session(session) => {
-                let row = self.session_workload(tx, principal, session).await?;
+            (Workload::Task(_), Some(_)) => Err(conflict(
+                "a one-shot task cannot park a background job approval",
+            )),
+            (Workload::Session(session), None) => {
+                let session_row = self.session_workload(tx, principal, session).await?;
                 let turn = sessions::running_turn(tx, session)
                     .await
                     .map_err(into_problem)?
                     .ok_or_else(|| conflict(format!("session {session} has no running turn")))?;
-                Ok((turn, row.owner))
+                Ok((turn, session_row.owner, None))
+            }
+            (Workload::Session(session), Some((generation, native_id))) => {
+                let session_row = self.session_workload(tx, principal, session).await?;
+                let origin_task =
+                    approvals::live_job_origin(tx, session.as_str(), generation, native_id)
+                        .await
+                        .map_err(into_problem)?
+                        .ok_or_else(|| {
+                            conflict(format!(
+                                "session {session} has no live job {native_id} in generation {generation}"
+                            ))
+                        })?;
+                let task_id = origin_task.parse().map_err(into_problem)?;
+                let row = tasks::get(tx, &task_id)
+                    .await
+                    .map_err(into_problem)?
+                    .ok_or_else(|| not_found("task", &origin_task))?;
+                if row.session_id.as_deref() != Some(session.as_str()) {
+                    return Err(not_found("task", &origin_task));
+                }
+                let job = session_jobs::live_native(tx, session, generation, native_id)
+                    .await
+                    .map_err(into_problem)?
+                    .ok_or_else(|| {
+                        conflict(format!(
+                            "session {session} has no live job {native_id} in generation {generation}"
+                        ))
+                    })?;
+                Ok((row, session_row.owner, Some((job.id, job.generation))))
             }
         }
     }
+
 
     async fn session_workload(
         &self,
@@ -815,6 +941,14 @@ impl Approvals {
         principal: &Principal,
         session: &SessionId,
     ) -> Result<sessions::SessionRow, Problem> {
+        // Serialize origin resolution and approval insertion with session close.
+        let (state, _) = sessions::lock_state(tx, session)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("session", session))?;
+        if state.is_terminal() {
+            return Err(conflict(format!("session {session} has closed")));
+        }
         let row = sessions::get(tx, session)
             .await
             .map_err(into_problem)?
@@ -964,6 +1098,11 @@ fn tool_audit_record(
     }
     if let Some(arguments) = arguments {
         detail["args"] = arguments.clone();
+    }
+    if let (Some(native_id), Some(generation)) =
+        (&call.background_native_id, &call.background_generation)
+    {
+        detail["backgroundJob"] = json!({ "id": native_id, "generation": generation });
     }
     Ok(AuditRecord {
         org: org.clone(),

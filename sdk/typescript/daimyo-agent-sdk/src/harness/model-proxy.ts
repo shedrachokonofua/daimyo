@@ -21,9 +21,24 @@ export type UpstreamFailure = {
   budget: boolean;
 };
 
+export type ModelRequestBody = Record<string, unknown>;
+export type ModelHoldMatch = (request: ModelRequestBody, headers: Headers) => boolean;
+export type ModelProxyOptions = { subagentModel?: { alias: string; target: string } };
+
 export type ModelProxy = {
   /** The base URL to give the CLI in place of the upstream's; same path as the upstream's. */
   url: string;
+  /**
+   * Gate model calls until `gate` settles. The CLI may wake itself (Claude's
+   * task notification, omp's awaited async work) without a Daimyo turn; a
+   * held call must not reach the upstream model before an admitted prompt
+   * releases it. Returns a token for {@link release}.
+   */
+  hold(gate: Promise<void>, match?: ModelHoldMatch): symbol;
+  /** Discard waiting requests without forwarding their pre-admission bodies. */
+  discard(token: symbol): void;
+  /** Release a hold; a call waiting on it may continue. */
+  release(token: symbol): void;
   /** Calls `watcher` for every failed model call until the returned function is called. */
   watch(watcher: (failure: UpstreamFailure) => void): () => void;
   stop(): void;
@@ -59,22 +74,63 @@ function forwardHeaders(headers: Headers): Headers {
   for (const name of DROPPED_HEADERS) out.delete(name);
   return out;
 }
-
 /** Starts the proxy on an ephemeral loopback port in front of `upstream` (e.g. `http://127.0.0.1:15001/v1`). */
-export function startModelProxy(upstream: string): ModelProxy {
+export function startModelProxy(upstream: string, options: ModelProxyOptions = {}): ModelProxy {
   const target = new URL(upstream);
   const watchers = new Set<(failure: UpstreamFailure) => void>();
+  type Hold = { gate: Promise<void>; wake: () => void; discarded: boolean; match?: ModelHoldMatch };
+  const holds = new Map<symbol, Hold>();
+  /**
+   * Wait for every hold installed before this request. A request that
+   * arrives while the session is idle has no admitted turn to attribute a
+   * model call to, so it waits; an aborted request never reaches upstream.
+   */
+  const waitForHolds = async (signal: AbortSignal, headers: Headers, body?: ModelRequestBody): Promise<boolean> => {
+    for (;;) {
+      if (signal.aborted) return false;
+      const matching = [...holds.values()].filter((hold) => hold.match === undefined || hold.match(body ?? {}, headers));
+      if (matching.length === 0) return true;
+      const gates = matching.map((hold) => hold.gate);
+      const aborted = Promise.withResolvers<void>();
+      const onAbort = () => aborted.resolve();
+      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        await Promise.race([Promise.allSettled(gates), aborted.promise]);
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
+      if (matching.some((hold) => hold.discarded)) return false;
+    }
+  };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     // Model calls stream for minutes; the CLI's own timeouts apply.
     idleTimeout: 0,
     async fetch(req) {
+      const raw = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
+      let request: ModelRequestBody | undefined;
+      if (raw !== undefined) {
+        try {
+          const value: unknown = JSON.parse(new TextDecoder().decode(raw));
+          if (typeof value === "object" && value !== null && !Array.isArray(value)) request = value as ModelRequestBody;
+        } catch { /* Preserve non-JSON request bytes unchanged. */ }
+      }
+      if (!await waitForHolds(req.signal, req.headers, request)) {
+        return Response.json(
+          { type: "error", error: { type: "invalid_request_error", message: "model call was not admitted by the session" } },
+          { status: 400 },
+        );
+      }
       const url = new URL(req.url);
       const headers = forwardHeaders(req.headers);
-      // Uncompressed upstream bodies pass through byte for byte.
       headers.delete("accept-encoding");
-      const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
+      let body: ArrayBuffer | string | undefined = raw;
+      const route = options.subagentModel;
+      if (route !== undefined && request?.["model"] === route.alias) {
+        request["model"] = route.target;
+        body = JSON.stringify(request);
+      }
       let res: Response;
       try {
         res = await fetch(`${target.origin}${url.pathname}${url.search}`, { method: req.method, headers, body, redirect: "manual" });
@@ -100,6 +156,38 @@ export function startModelProxy(upstream: string): ModelProxy {
       watchers.add(watcher);
       return () => watchers.delete(watcher);
     },
-    stop: () => void server.stop(true),
+    hold(gate, match) {
+      const token = Symbol("model-hold");
+      const ready = Promise.withResolvers<void>();
+      const held: Hold = { gate: ready.promise, wake: ready.resolve, discarded: false, match };
+      holds.set(token, held);
+      void gate.then(() => {
+        if (holds.get(token) === held) holds.delete(token);
+        held.wake();
+      }, () => {
+        // Refused registration must also fence retries from the native child.
+        held.discarded = true;
+        held.wake();
+      });
+      return token;
+    },
+    release(token) {
+      const held = holds.get(token);
+      holds.delete(token);
+      held?.wake();
+    },
+    discard(token) {
+      const held = holds.get(token);
+      if (held === undefined) return;
+      // Keep rejecting retries until the native abort is drained. The
+      // admitted prompt write releases this fence explicitly.
+      held.discarded = true;
+      held.wake();
+    },
+    stop() {
+      for (const held of holds.values()) { held.discarded = true; held.wake(); }
+      holds.clear();
+      server.stop(true);
+    },
   };
 }

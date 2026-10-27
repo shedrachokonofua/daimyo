@@ -1,0 +1,1173 @@
+//! Queries over session background jobs (§11a.9).
+//!
+//! A report is idempotent by `(session, generation, event id)` and monotone:
+//! a terminal job stays terminal, and a later snapshot of that same terminal
+//! state may only enrich output. Completions are separate rows. The caller
+//! locks the session row before any method that writes, using
+//! [`crate::sessions::lock_state`], so registration cannot race cooling or
+//! close.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::postgres::PgConnection;
+
+use daimyo_types::ids::SessionId;
+use daimyo_types::jobs::{
+    BackgroundJob, JOB_OUTPUT_SNAPSHOT_MAX_BYTES, JobDelivery, JobKind, JobMode, JobOutputSnapshot,
+    JobReport, JobState,
+};
+
+use crate::error::{Result, StoreError};
+use crate::store::parse_id;
+/// Stable primary key for one native job of one session generation.
+///
+/// [`report`] ignores the reporter's `BackgroundJob.id` and stores this value.
+/// The same session, generation, and native id always name the same row.
+/// Another session or a restarted generation cannot collide with it.
+pub fn scoped_job_id(session: &SessionId, generation: &str, native_id: &str) -> String {
+    format!("job-{session}-{generation}-{native_id}")
+}
+
+/// What [`report`] did with one lifecycle snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobReportOutcome {
+    /// The snapshot was stored and the revision advanced.
+    Applied(BackgroundJob),
+    /// This event id was already stored. The value is that stored snapshot.
+    Duplicate(BackgroundJob),
+    /// The report's generation is not the session's current generation.
+    StaleGeneration,
+    /// The job is already terminal in a different state. The value is the
+    /// stored snapshot; execution was not reopened.
+    Terminal(BackgroundJob),
+    /// No session row exists.
+    UnknownSession,
+    /// `parentJobId` does not name a job of this session and generation.
+    UnknownParent,
+    /// The session is closed, so a new or live job cannot be registered.
+    Closed,
+}
+
+/// What [`stop`] recorded.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StopOutcome {
+    /// The job was already terminal. Nothing changed.
+    AlreadyTerminal(BackgroundJob),
+    /// Stop intent is recorded. Native acknowledgement has not arrived.
+    Stopping(BackgroundJob),
+}
+
+/// What [`acknowledge`] did with the claimed completions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AckOutcome {
+    /// Every named delivery is now delivered for this task.
+    Delivered,
+    /// This task already acknowledged every named delivery.
+    Duplicate,
+    /// A named delivery is not claimed by this task.
+    NotClaimed,
+    /// No named delivery exists on this session.
+    Unknown,
+}
+
+/// One `session_jobs` row as the queries read it.
+#[derive(Debug, sqlx::FromRow)]
+struct JobSql {
+    id: String,
+    session_id: String,
+    generation: String,
+    native_id: String,
+    revision: i64,
+    kind: String,
+    mode: Option<String>,
+    origin_task: String,
+    origin_turn: i32,
+    parent_tool_call_id: String,
+    parent_job_id: Option<String>,
+    label: String,
+    state: String,
+    created_at: DateTime<Utc>,
+    started_at: Option<DateTime<Utc>>,
+    ended_at: Option<DateTime<Utc>>,
+    command: Option<String>,
+    cwd: Option<String>,
+    exit_code: Option<i32>,
+    summary: Option<String>,
+    result: Option<Value>,
+    output_cursor: Option<i64>,
+    delivery_error: Option<String>,
+    output_base_cursor: Option<i64>,
+    output_text: Option<String>,
+    output_eof: bool,
+}
+
+macro_rules! job_columns {
+    () => {
+        "id, session_id, generation, native_id, revision, kind, mode, \
+         origin_task, origin_turn, parent_tool_call_id, parent_job_id, label, state, \
+         created_at, started_at, ended_at, command, cwd, exit_code, summary, result, \
+         output_cursor, delivery_error, output_base_cursor, output_text, output_eof"
+    };
+}
+
+fn job_from(row: JobSql) -> Result<BackgroundJob> {
+    let revision = u64::try_from(row.revision).map_err(|_| StoreError::InvalidValue {
+        entity: "session job revision",
+        value: row.revision.to_string(),
+    })?;
+    let origin_turn = u32::try_from(row.origin_turn).map_err(|_| StoreError::InvalidValue {
+        entity: "session job origin turn",
+        value: row.origin_turn.to_string(),
+    })?;
+    Ok(BackgroundJob {
+        id: row.id,
+        session: parse_id("session", row.session_id)?,
+        generation: row.generation,
+        native_id: row.native_id,
+        revision,
+        kind: parse_kind(&row.kind)?,
+        mode: row.mode.as_deref().map(parse_mode).transpose()?,
+        origin_task: row.origin_task,
+        origin_turn,
+        parent_tool_call_id: row.parent_tool_call_id,
+        parent_job_id: row.parent_job_id,
+        label: row.label,
+        state: parse_state(&row.state)?,
+        created_at: row.created_at,
+        started_at: row.started_at,
+        ended_at: row.ended_at,
+        command: row.command,
+        cwd: row.cwd,
+        exit_code: row.exit_code,
+        summary: row.summary,
+        result: row.result,
+        output_cursor: row
+            .output_cursor
+            .map(|cursor| u64::try_from(cursor).unwrap_or(0)),
+        delivery_error: row.delivery_error,
+        output_snapshot: match (row.output_base_cursor, row.output_text) {
+            (Some(base), Some(text)) => Some(JobOutputSnapshot {
+                base_cursor: u64::try_from(base).map_err(|_| StoreError::InvalidValue {
+                    entity: "session job output base cursor",
+                    value: base.to_string(),
+                })?,
+                text,
+                eof: row.output_eof,
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(StoreError::InvalidValue {
+                    entity: "session job output snapshot",
+                    value: "partially stored".to_owned(),
+                })
+            }
+        },
+    })
+}
+
+fn parse_kind(value: &str) -> Result<JobKind> {
+    match value {
+        "agent" => Ok(JobKind::Agent),
+        "command" => Ok(JobKind::Command),
+        other => Err(StoreError::InvalidValue {
+            entity: "session job kind",
+            value: other.to_owned(),
+        }),
+    }
+}
+
+fn parse_mode(value: &str) -> Result<JobMode> {
+    match value {
+        "service" => Ok(JobMode::Service),
+        other => Err(StoreError::InvalidValue {
+            entity: "session job mode",
+            value: other.to_owned(),
+        }),
+    }
+}
+
+fn parse_state(value: &str) -> Result<JobState> {
+    match value {
+        "running" => Ok(JobState::Running),
+        "stopping" => Ok(JobState::Stopping),
+        "succeeded" => Ok(JobState::Succeeded),
+        "failed" => Ok(JobState::Failed),
+        "canceled" => Ok(JobState::Canceled),
+        "lost" => Ok(JobState::Lost),
+        other => Err(StoreError::InvalidValue {
+            entity: "session job state",
+            value: other.to_owned(),
+        }),
+    }
+}
+
+fn kind_text(kind: JobKind) -> &'static str {
+    kind.as_str()
+}
+
+fn mode_text(mode: Option<JobMode>) -> Option<&'static str> {
+    mode.map(JobMode::as_wire)
+}
+
+fn state_text(state: JobState) -> &'static str {
+    state.as_str()
+}
+
+async fn load_job(conn: &mut PgConnection, session: &SessionId, id: &str) -> Result<Option<BackgroundJob>> {
+    let row = sqlx::query_as::<_, JobSql>(concat!(
+        "SELECT ", job_columns!(), " FROM session_jobs WHERE session_id = $1 AND id = $2"
+    ))
+    .bind(session.as_str())
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    row.map(job_from).transpose()
+}
+
+async fn load_native(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    generation: &str,
+    native_id: &str,
+) -> Result<Option<BackgroundJob>> {
+    let row = sqlx::query_as::<_, JobSql>(concat!(
+        "SELECT ", job_columns!(), " FROM session_jobs ",
+        "WHERE session_id = $1 AND generation = $2 AND native_id = $3"
+    ))
+    .bind(session.as_str())
+    .bind(generation)
+    .bind(native_id)
+    .fetch_optional(conn)
+    .await?;
+    row.map(job_from).transpose()
+}
+
+/// The registered job named by a runtime generation and native child id.
+///
+/// This is the only origin a background tool call may claim. A missing row,
+/// a different generation, or a terminal job is `None`: the caller must not
+/// substitute a later running turn.
+pub async fn live_native(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    generation: &str,
+    native_id: &str,
+) -> Result<Option<BackgroundJob>> {
+    let Some(job) = load_native(conn, session, generation, native_id).await? else {
+        return Ok(None);
+    };
+    Ok((!job.state.is_terminal()).then_some(job))
+}
+
+/// Applies one lifecycle report.
+///
+/// The caller holds the session row lock. A repeated `event_id` returns the
+/// snapshot stored for it. A stale generation is refused. A terminal job
+/// accepts another snapshot only when the state is unchanged, and then only
+/// to fill output fields.
+pub async fn report(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    report: &JobReport,
+) -> Result<JobReportOutcome> {
+    // The job snapshot is the only output carrier: a report never repeats the
+    // retained tail in a parallel field, so there is one window to validate.
+    validate_output(&report.job.output_snapshot)?;
+    if report.job.session != *session || report.job.generation != report.generation {
+        return Ok(JobReportOutcome::StaleGeneration);
+    }
+    let Some((org, current, closed)) = session_fence(conn, session).await? else {
+        return Ok(JobReportOutcome::UnknownSession);
+    };
+    if current.as_deref() != Some(report.generation.as_str()) {
+        return Ok(JobReportOutcome::StaleGeneration);
+    }
+    if let Some(job) = event_job(conn, session, &report.generation, &report.event_id).await? {
+        return Ok(JobReportOutcome::Duplicate(job));
+    }
+    if let Some(parent) = report.job.parent_job_id.as_deref() {
+        let known = parent_exists(conn, session, &report.generation, parent).await?;
+        if !known {
+            return Ok(JobReportOutcome::UnknownParent);
+        }
+    }
+    let existing = load_native(conn, session, &report.generation, &report.job.native_id).await?;
+    let output = report.job.output_snapshot.as_ref();
+    let job = match existing {
+        Some(existing) if existing.state.is_terminal() && existing.state != report.job.state => {
+            record_event(conn, session, &org, report, &existing.id).await?;
+            return Ok(JobReportOutcome::Terminal(existing));
+        }
+        Some(existing) if existing.state.is_terminal() => {
+            validate_output_window(existing.output_snapshot.as_ref(), output)?;
+            enrich(conn, session, &existing, &report.job).await?
+        }
+        Some(existing) => {
+            validate_output_window(existing.output_snapshot.as_ref(), output)?;
+            advance(conn, session, &existing, &report.job).await?
+        }
+        None if closed => return Ok(JobReportOutcome::Closed),
+        None => insert_job(conn, session, &org, &report.job).await?,
+    };
+    record_event(conn, session, &org, report, &job.id).await?;
+    if job.state.is_terminal() {
+        ensure_delivery(conn, session, &org, &job).await?;
+    }
+    Ok(JobReportOutcome::Applied(job))
+}
+
+/// Every job of the session, oldest first.
+pub async fn list(conn: &mut PgConnection, session: &SessionId) -> Result<Vec<BackgroundJob>> {
+    let rows = sqlx::query_as::<_, JobSql>(concat!(
+        "SELECT ", job_columns!(), " FROM session_jobs WHERE session_id = $1 ORDER BY created_at, id"
+    ))
+    .bind(session.as_str())
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(job_from).collect()
+}
+
+/// One job, or `None` when this session has no such id.
+pub async fn get(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    job_id: &str,
+) -> Result<Option<BackgroundJob>> {
+    load_job(conn, session, job_id).await
+}
+
+/// Whether cooling and eviction must treat the session as busy (§11a.9).
+///
+/// True when a job is `running` or `stopping`, or a completion is `pending`
+/// or `claimed`. Delivered, refused, and suppressed completions do not count.
+pub async fn busy(conn: &mut PgConnection, session: &SessionId) -> Result<bool> {
+    let busy = sqlx::query_scalar!(
+        r#"SELECT (
+               EXISTS (
+                   SELECT 1 FROM session_jobs
+                   WHERE session_id = $1 AND state IN ('running', 'stopping')
+               ) OR EXISTS (
+                   SELECT 1 FROM session_job_deliveries
+                   WHERE session_id = $1 AND state IN ('pending', 'claimed')
+               )
+           ) AS "busy!""#,
+        session.as_str()
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(busy)
+}
+
+/// Records stop intent.
+///
+/// A live job moves to `stopping`. An already terminal job is returned
+/// unchanged. `None` means the session has no such job.
+pub async fn stop(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    job_id: &str,
+) -> Result<Option<StopOutcome>> {
+    let Some(job) = load_job(conn, session, job_id).await? else {
+        return Ok(None);
+    };
+    if job.state.is_terminal() {
+        return Ok(Some(StopOutcome::AlreadyTerminal(job)));
+    }
+    if job.state == JobState::Stopping {
+        return Ok(Some(StopOutcome::Stopping(job)));
+    }
+    let row = sqlx::query_as::<_, JobSql>(concat!(
+        "UPDATE session_jobs SET state = 'stopping', revision = revision + 1, updated_at = now() ",
+        "WHERE session_id = $1 AND id = $2 AND state = 'running' ",
+        "RETURNING ", job_columns!()
+    ))
+    .bind(session.as_str())
+    .bind(job_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(load_job(conn, session, job_id)
+            .await?
+            .map(StopOutcome::AlreadyTerminal));
+    };
+    Ok(Some(StopOutcome::Stopping(job_from(row)?)))
+}
+
+/// Claims at most `limit` pending completions for `task`, oldest first.
+///
+/// Already claimed or delivered rows are not returned. Pass the batch size
+/// the turn can carry. A limit below one claims nothing.
+pub async fn claim_completions(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    task_id: &str,
+    limit: i64,
+) -> Result<Vec<JobDelivery>> {
+    if limit < 1 {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query!(
+        "UPDATE session_job_deliveries AS d \
+         SET state = 'claimed', claimed_by = $2, claimed_at = now() \
+         WHERE d.id IN ( \
+             SELECT id FROM session_job_deliveries \
+             WHERE session_id = $1 AND state = 'pending' \
+             ORDER BY created_at, id \
+             LIMIT $3 \
+             FOR UPDATE \
+         ) \
+         RETURNING d.id, d.job_id",
+        session.as_str(),
+        task_id,
+        limit
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut deliveries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(job) = load_job(conn, session, &row.job_id).await? else {
+            continue;
+        };
+        deliveries.push(JobDelivery { id: row.id, job });
+    }
+    Ok(deliveries)
+}
+
+/// Moves deliveries claimed by `from_task` onto `to_task`.
+///
+/// Completion admission claims before the turn id exists. The delivery ids
+/// stay the same, so acknowledgement matches the task that received them.
+pub async fn reassign_claim(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    from_task: &str,
+    to_task: &str,
+    ids: &[&str],
+) -> Result<u64> {
+    if ids.is_empty() || from_task == to_task {
+        return Ok(0);
+    }
+    let moved = sqlx::query!(
+        "UPDATE session_job_deliveries \
+         SET claimed_by = $3 \
+         WHERE session_id = $1 AND claimed_by = $2 AND state = 'claimed' \
+           AND id = ANY($4::text[])",
+        session.as_str(),
+        from_task,
+        to_task,
+        ids as &[&str]
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(moved.rows_affected())
+}
+/// Deliveries already claimed by `task`.
+///
+/// Claims nothing. A retried or job-origin turn uses this to see the batch it
+/// already holds. One turn's claims are bounded by the claim that created them.
+pub async fn load_claimed(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    task: &str,
+) -> Result<Vec<JobDelivery>> {
+    let rows = sqlx::query!(
+        "SELECT id, job_id FROM session_job_deliveries \
+         WHERE session_id = $1 AND state = 'claimed' AND claimed_by = $2 \
+         ORDER BY created_at, id",
+        session.as_str(),
+        task
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut deliveries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(job) = load_job(conn, session, &row.job_id).await? else {
+            continue;
+        };
+        deliveries.push(JobDelivery { id: row.id, job });
+    }
+    Ok(deliveries)
+}
+
+/// Returns deliveries claimed by `task` to `pending`.
+///
+/// Used when that turn fails, is canceled, or its placeholder batch rolls
+/// back. Delivered rows stay delivered. Returns how many rows changed.
+pub async fn release_claims(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    task: &str,
+) -> Result<u64> {
+    let result = sqlx::query!(
+        "UPDATE session_job_deliveries \
+         SET state = 'pending', claimed_by = NULL, claimed_at = NULL \
+         WHERE session_id = $1 AND state = 'claimed' AND claimed_by = $2",
+        session.as_str(),
+        task
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Delivery ids awaiting an admitted completion turn, oldest first.
+pub async fn pending_delivery_ids(
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> Result<Vec<String>> {
+    delivery_ids(conn, session, "pending").await
+}
+
+/// Delivery ids held by an admission refusal, oldest first.
+pub async fn refused_delivery_ids(
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> Result<Vec<String>> {
+    delivery_ids(conn, session, "refused").await
+}
+
+async fn delivery_ids(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    state: &str,
+) -> Result<Vec<String>> {
+    let rows = sqlx::query!(
+        "SELECT id FROM session_job_deliveries          WHERE session_id = $1 AND state = $2          ORDER BY created_at, id",
+        session.as_str(),
+        state
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().map(|row| row.id).collect())
+}
+
+/// Marks deliveries refused by admission.
+///
+/// Rows must be `pending` or `claimed`. A claimed row is unclaimed first, so a
+/// later acknowledgement by the old task fails as not claimed. Delivered and
+/// suppressed rows are left untouched. The reason is durable on each delivery
+/// and copied to its job snapshot's `delivery_error`. Lifecycle and output
+/// reports never return a refused delivery to `pending`; only
+/// [`clear_delivery_refusal`] does. Returns how many rows changed.
+pub async fn mark_delivery_refused(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    ids: &[&str],
+    reason: &str,
+) -> Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let refused = sqlx::query!(
+        "UPDATE session_job_deliveries          SET state = 'refused', claimed_by = NULL, claimed_at = NULL,              refused_reason = $3, refused_at = now()          WHERE session_id = $1 AND id = ANY($2::text[]) AND state IN ('pending', 'claimed')          RETURNING job_id",
+        session.as_str(),
+        ids as &[&str],
+        reason
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    if refused.is_empty() {
+        return Ok(0);
+    }
+    let job_ids: Vec<&str> = refused.iter().map(|row| row.job_id.as_str()).collect();
+    sqlx::query!(
+        "UPDATE session_jobs          SET delivery_error = $3, updated_at = now()          WHERE session_id = $1 AND id = ANY($2::text[])",
+        session.as_str(),
+        &job_ids as &[&str],
+        reason
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(u64::try_from(refused.len()).unwrap_or(u64::MAX))
+}
+
+/// Returns refused deliveries to `pending` for an explicit retry.
+///
+/// The caller invokes this only after a new admitted attempt or a known
+/// policy, budget, or configuration change. Lifecycle and output reports do
+/// not call it. The refusal reason is cleared from both the delivery and its
+/// job snapshot. Returns how many rows changed.
+pub async fn clear_delivery_refusal(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    ids: &[&str],
+) -> Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let cleared = sqlx::query!(
+        "UPDATE session_job_deliveries          SET state = 'pending', refused_reason = NULL, refused_at = NULL          WHERE session_id = $1 AND id = ANY($2::text[]) AND state = 'refused'          RETURNING job_id",
+        session.as_str(),
+        ids as &[&str]
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    if cleared.is_empty() {
+        return Ok(0);
+    }
+    let job_ids: Vec<&str> = cleared.iter().map(|row| row.job_id.as_str()).collect();
+    sqlx::query!(
+        "UPDATE session_jobs          SET delivery_error = NULL, updated_at = now()          WHERE session_id = $1 AND id = ANY($2::text[])",
+        session.as_str(),
+        &job_ids as &[&str]
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(u64::try_from(cleared.len()).unwrap_or(u64::MAX))
+}
+
+/// Acknowledges the deliveries of `job_ids` when each is claimed by `task`.
+///
+/// The runtime sends the job id, not the delivery id. An unknown job, a
+/// pending delivery, or a delivery claimed by another task fails the whole
+/// call and writes nothing.
+pub async fn acknowledge_jobs(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    task: &str,
+    job_ids: &[&str],
+) -> Result<AckOutcome> {
+    if job_ids.is_empty() {
+        return Ok(AckOutcome::Unknown);
+    }
+    let rows = sqlx::query!(
+        "SELECT id FROM session_job_deliveries \
+         WHERE session_id = $1 AND job_id = ANY($2::text[])",
+        session.as_str(),
+        job_ids as &[&str]
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.len() != job_ids.len() {
+        return Ok(AckOutcome::Unknown);
+    }
+    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    acknowledge(conn, session, task, &ids).await
+}
+
+/// Acknowledges claimed completions by their delivery ids.
+///
+/// Every id must be claimed by, or already delivered by, `task`. Claimed rows
+/// settle in one update and delivered rows stay delivered, so a mixed set is a
+/// retry rather than a refusal. One id that belongs to another task, or that
+/// is still pending or refused, fails the whole call and changes nothing.
+pub async fn acknowledge(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    task: &str,
+    ids: &[&str],
+) -> Result<AckOutcome> {
+    if ids.is_empty() {
+        return Ok(AckOutcome::Unknown);
+    }
+    let rows = sqlx::query!(
+        "SELECT id, state, claimed_by FROM session_job_deliveries \
+         WHERE session_id = $1 AND id = ANY($2::text[])",
+        session.as_str(),
+        ids as &[&str]
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.len() != ids.len() {
+        return Ok(AckOutcome::Unknown);
+    }
+    let delivered = rows.iter().all(|row| {
+        row.state == "delivered" && row.claimed_by.as_deref() == Some(task)
+    });
+    if delivered {
+        return Ok(AckOutcome::Duplicate);
+    }
+    let settled = rows.iter().all(|row| {
+        row.claimed_by.as_deref() == Some(task)
+            && (row.state == "claimed" || row.state == "delivered")
+    });
+    if !settled {
+        return Ok(AckOutcome::NotClaimed);
+    }
+    let updated = sqlx::query!(
+        "UPDATE session_job_deliveries \
+         SET state = 'delivered', delivered_at = now() \
+         WHERE session_id = $1 AND id = ANY($2::text[]) AND state = 'claimed' AND claimed_by = $3",
+        session.as_str(),
+        ids as &[&str],
+        task
+    )
+    .execute(conn)
+    .await?;
+    Ok(if updated.rows_affected() == 0 {
+        AckOutcome::Duplicate
+    } else {
+        AckOutcome::Delivered
+    })
+}
+
+/// Suppresses every pending completion of the session.
+///
+/// Claimed completions stay claimed: a turn that already holds them must
+/// finish or be reconciled by its owner. Returns how many rows changed.
+pub async fn suppress(conn: &mut PgConnection, session: &SessionId, reason: &str) -> Result<u64> {
+    let result = sqlx::query!(
+        "UPDATE session_job_deliveries \
+         SET state = 'suppressed', suppressed_reason = $2 \
+         WHERE session_id = $1 AND state = 'pending'",
+        session.as_str(),
+        reason
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Suppresses pending and refused completions whose origin turn is in
+/// `dropped_turns`.
+///
+/// The dropped turn numbers are stored. A job from one of those turns that is
+/// still running cannot create a new pending delivery when it later finishes.
+/// A refused completion is suppressed too, so an explicit refusal clear can
+/// never resurrect it into the rewound conversation. Claimed rows stay with
+/// the turn that holds them.
+pub async fn suppress_origin_turns(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    dropped_turns: &[i32],
+) -> Result<u64> {
+    if dropped_turns.is_empty() {
+        return Ok(0);
+    }
+    let result = sqlx::query!(
+        "UPDATE session_job_deliveries AS d \
+         SET state = 'suppressed', suppressed_reason = 'rewind', \
+             refused_reason = NULL, refused_at = NULL \
+         FROM session_jobs j \
+         WHERE d.job_id = j.id AND d.session_id = $1 \
+           AND d.state IN ('pending', 'refused') \
+           AND j.origin_turn = ANY($2::int[])",
+        session.as_str(),
+        dropped_turns
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO session_job_suppressed_turns (session_id, origin_turn) \
+         SELECT $1, turn FROM unnest($2::int[]) AS turn \
+         ON CONFLICT (session_id, origin_turn) DO NOTHING",
+        session.as_str(),
+        dropped_turns
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Marks every live job of `generation` lost and suppresses its pending
+/// completions.
+///
+/// Other generations are untouched. The caller passes the generation that
+/// disappeared, not the generation that replaced it.
+pub async fn lost_generation(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    generation: &str,
+) -> Result<Vec<BackgroundJob>> {
+    let rows = sqlx::query_as::<_, JobSql>(concat!(
+        "UPDATE session_jobs ",
+        "SET state = 'lost', ended_at = COALESCE(ended_at, now()), ",
+        "revision = revision + 1, updated_at = now() ",
+        "WHERE session_id = $1 AND generation = $2 AND state IN ('running', 'stopping') ",
+        "RETURNING ", job_columns!()
+    ))
+    .bind(session.as_str())
+    .bind(generation)
+    .fetch_all(&mut *conn)
+    .await?;
+    let jobs: Vec<BackgroundJob> = rows.into_iter().map(job_from).collect::<Result<_>>()?;
+    if !jobs.is_empty() {
+        let ids: Vec<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
+        sqlx::query!(
+            "UPDATE session_job_deliveries \
+             SET state = 'suppressed', suppressed_reason = 'lost' \
+             WHERE session_id = $1 AND state = 'pending' AND job_id = ANY($2::text[])",
+            session.as_str(),
+            &ids as &[&str]
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(jobs)
+}
+/// Marks every live job of the session `canceled` or `lost`.
+///
+/// Close and expiry call this under the session lock. Other states are left
+/// unchanged. Pending completions of the returned jobs are suppressed. The
+/// caller emits one durable event per returned snapshot.
+pub async fn end_live(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    state: JobState,
+) -> Result<Vec<BackgroundJob>> {
+    let terminal = match state {
+        JobState::Canceled => "canceled",
+        JobState::Lost => "lost",
+        _ => {
+            return Err(StoreError::InvalidValue {
+                entity: "session job end state",
+                value: state.as_str().to_owned(),
+            })
+        }
+    };
+    let rows = sqlx::query_as::<_, JobSql>(concat!(
+        "UPDATE session_jobs ",
+        "SET state = $2, ended_at = COALESCE(ended_at, now()), ",
+        "revision = revision + 1, updated_at = now() ",
+        "WHERE session_id = $1 AND state IN ('running', 'stopping') ",
+        "RETURNING ", job_columns!()
+    ))
+    .bind(session.as_str())
+    .bind(terminal)
+    .fetch_all(&mut *conn)
+    .await?;
+    let jobs: Vec<BackgroundJob> = rows.into_iter().map(job_from).collect::<Result<_>>()?;
+    if !jobs.is_empty() {
+        let ids: Vec<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
+        sqlx::query!(
+            "UPDATE session_job_deliveries \
+             SET state = 'suppressed', suppressed_reason = $3 \
+             WHERE session_id = $1 AND state = 'pending' AND job_id = ANY($2::text[])",
+            session.as_str(),
+            &ids as &[&str],
+            terminal
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(jobs)
+}
+
+async fn session_fence(
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> Result<Option<(String, Option<String>, bool)>> {
+    let row = sqlx::query!(
+        "SELECT org_id, job_generation, state FROM sessions WHERE id = $1",
+        session.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| (row.org_id, row.job_generation, row.state == "closed")))
+}
+
+async fn event_job(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    generation: &str,
+    event_id: &str,
+) -> Result<Option<BackgroundJob>> {
+    let job_id = sqlx::query_scalar!(
+        "SELECT job_id FROM session_job_events \
+         WHERE session_id = $1 AND generation = $2 AND event_id = $3",
+        session.as_str(),
+        generation,
+        event_id
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    match job_id {
+        Some(job_id) => load_job(conn, session, &job_id).await,
+        None => Ok(None),
+    }
+}
+
+async fn parent_exists(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    generation: &str,
+    parent: &str,
+) -> Result<bool> {
+    let exists = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM session_jobs
+               WHERE session_id = $1 AND generation = $2 AND id = $3
+           ) AS "exists!""#,
+        session.as_str(),
+        generation,
+        parent
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(exists)
+}
+
+async fn insert_job(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    org: &str,
+    job: &BackgroundJob,
+) -> Result<BackgroundJob> {
+    let cursor = job.output_cursor.and_then(|cursor| i64::try_from(cursor).ok());
+    let output = job.output_snapshot.as_ref();
+    let output_base = output.and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok());
+    let output_text = output.map(|snapshot| snapshot.text.as_str());
+    let output_eof = output.is_some_and(|snapshot| snapshot.eof);
+    let id = scoped_job_id(session, &job.generation, &job.native_id);
+    let row = sqlx::query_as::<_, JobSql>(concat!(
+        "INSERT INTO session_jobs ( ",
+        "id, org_id, session_id, generation, native_id, revision, kind, mode, ",
+        "origin_task, origin_turn, parent_tool_call_id, parent_job_id, label, state, ",
+        "created_at, started_at, ended_at, command, cwd, exit_code, summary, result, ",
+        "output_cursor, delivery_error, output_base_cursor, output_text, output_eof) ",
+        "VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, ",
+        "$14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) ",
+        "RETURNING ", job_columns!()
+    ))
+    .bind(&id)
+    .bind(org)
+    .bind(session.as_str())
+    .bind(&job.generation)
+    .bind(&job.native_id)
+    .bind(kind_text(job.kind))
+    .bind(mode_text(job.mode))
+    .bind(&job.origin_task)
+    .bind(i32::try_from(job.origin_turn).unwrap_or(i32::MAX))
+    .bind(&job.parent_tool_call_id)
+    .bind(&job.parent_job_id)
+    .bind(&job.label)
+    .bind(state_text(job.state))
+    .bind(job.created_at)
+    .bind(job.started_at)
+    .bind(job.ended_at)
+    .bind(&job.command)
+    .bind(&job.cwd)
+    .bind(job.exit_code)
+    .bind(&job.summary)
+    .bind(&job.result)
+    .bind(cursor)
+    .bind(&job.delivery_error)
+    .bind(output_base)
+    .bind(output_text)
+    .bind(output_eof)
+    .fetch_one(conn)
+    .await?;
+    job_from(row)
+}
+
+async fn advance(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    existing: &BackgroundJob,
+    next: &BackgroundJob,
+) -> Result<BackgroundJob> {
+    let cursor = next
+        .output_cursor
+        .and_then(|cursor| i64::try_from(cursor).ok())
+        .or(existing.output_cursor.and_then(|cursor| i64::try_from(cursor).ok()));
+    let output = next.output_snapshot.as_ref();
+    let output_base = output
+        .and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok())
+        .or(existing.output_snapshot.as_ref().and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok()));
+    let output_text = output
+        .map(|snapshot| snapshot.text.as_str())
+        .or(existing.output_snapshot.as_ref().map(|snapshot| snapshot.text.as_str()));
+    let output_eof = output.is_some_and(|snapshot| snapshot.eof)
+        || existing.output_snapshot.as_ref().is_some_and(|snapshot| snapshot.eof);
+    let row = sqlx::query_as::<_, JobSql>(concat!(
+        "UPDATE session_jobs SET ",
+        "revision = revision + 1, state = CASE WHEN state = 'stopping' AND $3 = 'running' THEN 'stopping' ELSE $3 END, mode = COALESCE($4, mode), ",
+        "label = $5, started_at = COALESCE(started_at, $6), ",
+        "ended_at = COALESCE($7, ended_at), command = COALESCE($8, command), ",
+        "cwd = COALESCE($9, cwd), exit_code = COALESCE($10, exit_code), ",
+        "summary = COALESCE($11, summary), result = COALESCE($12, result), ",
+        "output_cursor = $13, delivery_error = COALESCE($14, delivery_error), ",
+        "output_base_cursor = $15, output_text = $16, output_eof = $17, ",
+        "updated_at = now() ",
+        "WHERE session_id = $1 AND id = $2 AND state IN ('running', 'stopping') ",
+        "RETURNING ", job_columns!()
+    ))
+    .bind(session.as_str())
+    .bind(&existing.id)
+    .bind(state_text(next.state))
+    .bind(mode_text(next.mode))
+    .bind(&next.label)
+    .bind(next.started_at)
+    .bind(next.ended_at.or(terminal_stamp(next)))
+    .bind(&next.command)
+    .bind(&next.cwd)
+    .bind(next.exit_code)
+    .bind(&next.summary)
+    .bind(&next.result)
+    .bind(cursor)
+    .bind(&next.delivery_error)
+    .bind(output_base)
+    .bind(output_text)
+    .bind(output_eof)
+    .fetch_one(conn)
+    .await?;
+    job_from(row)
+}
+
+async fn enrich(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    existing: &BackgroundJob,
+    next: &BackgroundJob,
+) -> Result<BackgroundJob> {
+    let cursor = next
+        .output_cursor
+        .and_then(|cursor| i64::try_from(cursor).ok());
+    let output = next.output_snapshot.as_ref();
+    let output_base = output
+        .and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok())
+        .or(existing.output_snapshot.as_ref().and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok()));
+    let output_text = output
+        .map(|snapshot| snapshot.text.as_str())
+        .or(existing.output_snapshot.as_ref().map(|snapshot| snapshot.text.as_str()));
+    let output_eof = output.is_some_and(|snapshot| snapshot.eof)
+        || existing.output_snapshot.as_ref().is_some_and(|snapshot| snapshot.eof);
+    let row = sqlx::query_as::<_, JobSql>(concat!(
+        "UPDATE session_jobs SET ",
+        "revision = revision + 1, ",
+        "summary = COALESCE($3, summary), result = COALESCE($4, result), ",
+        "output_cursor = COALESCE($5, output_cursor), ",
+        "exit_code = COALESCE($6, exit_code), ",
+        "command = COALESCE($7, command), cwd = COALESCE($8, cwd), ",
+        "output_base_cursor = $10, output_text = $11, output_eof = $12, ",
+        "updated_at = now() ",
+        "WHERE session_id = $1 AND id = $2 AND state = $9 ",
+        "RETURNING ", job_columns!()
+    ))
+    .bind(session.as_str())
+    .bind(&existing.id)
+    .bind(&next.summary)
+    .bind(&next.result)
+    .bind(cursor)
+    .bind(next.exit_code)
+    .bind(&next.command)
+    .bind(&next.cwd)
+    .bind(state_text(existing.state))
+    .bind(output_base)
+    .bind(output_text)
+    .bind(output_eof)
+    .fetch_one(conn)
+    .await?;
+    job_from(row)
+}
+
+fn snapshot_end(snapshot: &JobOutputSnapshot) -> Result<u64> {
+    let text_len = u64::try_from(snapshot.text.len()).map_err(|_| StoreError::InvalidValue {
+        entity: "session job output snapshot",
+        value: "negative length".to_owned(),
+    })?;
+    snapshot
+        .base_cursor
+        .checked_add(text_len)
+        .ok_or_else(|| StoreError::InvalidValue {
+            entity: "session job output snapshot",
+            value: "cursor overflow".to_owned(),
+        })
+}
+
+fn validate_output(snapshot: &Option<JobOutputSnapshot>) -> Result<()> {
+    let Some(snapshot) = snapshot else {
+        return Ok(());
+    };
+    if snapshot.text.len() > JOB_OUTPUT_SNAPSHOT_MAX_BYTES {
+        return Err(StoreError::InvalidValue {
+            entity: "session job output snapshot",
+            value: format!("{} bytes", snapshot.text.len()),
+        });
+    }
+    snapshot_end(snapshot)?;
+    Ok(())
+}
+
+fn validate_output_window(
+    existing: Option<&JobOutputSnapshot>,
+    next: Option<&JobOutputSnapshot>,
+) -> Result<()> {
+    validate_output(&next.cloned())?;
+    let (Some(existing), Some(next)) = (existing, next) else {
+        return Ok(());
+    };
+    let existing_end = snapshot_end(existing)?;
+    let next_end = snapshot_end(next)?;
+    if next.base_cursor < existing.base_cursor || next_end < existing_end {
+        return Err(StoreError::InvalidValue {
+            entity: "session job output snapshot",
+            value: format!(
+                "window {}..{} regresses {}..{}",
+                next.base_cursor, next_end, existing.base_cursor, existing_end
+            ),
+        });
+    }
+    if existing.eof && !next.eof {
+        return Err(StoreError::InvalidValue {
+            entity: "session job output snapshot",
+            value: "eof regressed".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn terminal_stamp(job: &BackgroundJob) -> Option<DateTime<Utc>> {
+    if job.state.is_terminal() {
+        Some(job.ended_at.unwrap_or_else(Utc::now))
+    } else {
+        None
+    }
+}
+
+async fn record_event(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    org: &str,
+    report: &JobReport,
+    job_id: &str,
+) -> Result<()> {
+    sqlx::query!(
+        "INSERT INTO session_job_events (session_id, org_id, generation, event_id, job_id) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (session_id, generation, event_id) DO NOTHING",
+        session.as_str(),
+        org,
+        report.generation,
+        report.event_id,
+        job_id
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn ensure_delivery(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    org: &str,
+    job: &BackgroundJob,
+) -> Result<()> {
+    let suppressed = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM session_job_suppressed_turns
+               WHERE session_id = $1 AND origin_turn = $2
+           ) AS "suppressed!""#,
+        session.as_str(),
+        i32::try_from(job.origin_turn).unwrap_or(i32::MAX)
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if suppressed {
+        return Ok(());
+    }
+    let id = format!("del-{}", job.id);
+    sqlx::query!(
+        "INSERT INTO session_job_deliveries (id, org_id, session_id, job_id, state) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (job_id) DO NOTHING",
+        id,
+        org,
+        session.as_str(),
+        job.id,
+        "pending"
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}

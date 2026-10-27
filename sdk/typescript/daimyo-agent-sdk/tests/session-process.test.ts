@@ -173,5 +173,28 @@ for (const kind of ["claude-code", "omp"] as const) {
       expect(textOf(next.outputs)).toBe(`resumed ${saved}: answer after cleanup`);
       expect(records().filter((entry) => entry.type === "spawn")).toHaveLength(2);
     });
+    test("a CLI exit rejects outstanding native job controls", async () => {
+      const driver = driverFor(kind);
+      const child = spawnSession(kind, driver, { prompt: "[crash]", persist: true });
+      const crashed = begin(child, driver, "[crash]");
+      await crashed.delta;
+      const command = kind === "claude-code"
+        ? { type: "control_request", request: { subtype: "stop_task", task_id: "running-job" } }
+        : { type: "daimyo_list_jobs" };
+      const result = child.control(command).then(
+        () => ({ error: undefined as Error | undefined }),
+        (error: unknown) => ({ error: error instanceof Error ? error : new Error(String(error)) }),
+      );
+      expect((await crashed.terminal).code).toBe(23);
+      await crashed.consumed;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const settled = await Promise.race([
+          result,
+          new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("native control remained pending after CLI exit")), 1000); }),
+        ]);
+        expect(settled.error?.message).toContain("session CLI exited");
+      } finally { clearTimeout(timer); }
+    });
   });
 }

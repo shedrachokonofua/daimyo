@@ -43,6 +43,8 @@ struct McpUpstream {
     authorization: tokio::sync::Mutex<Option<String>>,
     /// `x-api-key` header the upstream saw.
     x_api_key: tokio::sync::Mutex<Option<String>>,
+    /// Internal job identity must never leave the sidecar.
+    background_job: tokio::sync::Mutex<Option<String>>,
     /// `Mcp-Session-Id` the upstream saw.
     session_id: tokio::sync::Mutex<Option<String>>,
     /// Bodies received, one per request.
@@ -162,6 +164,10 @@ async fn answer(
         .map(str::to_owned);
     *upstream.session_id.lock().await = headers
         .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    *upstream.background_job.lock().await = headers
+        .get("x-daimyo-background-job")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let message: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -434,6 +440,50 @@ async fn allowed_tools_call_is_forwarded_with_the_credential() {
         "the allowlist path strips the client's x-api-key too"
     );
 
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn malformed_background_identity_never_reaches_upstream() {
+    let upstream = McpUpstream::new();
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let (shutdown, handle, _server) = start(mcp_grants(&base, None)).await;
+    let client = reqwest::Client::new();
+    for identity in [
+        "",
+        "generation",
+        "generation native extra",
+        "generation native\tid",
+    ] {
+        let response = client
+            .post(format!("http://127.0.0.1:{}/web/mcp", ports::MCP))
+            .header("x-daimyo-background-job", identity)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "browser_open", "arguments": {}}
+            }))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "identity {identity:?}");
+    }
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "browser_open", "arguments": {}}
+    });
+    let response = client
+        .post(format!("http://127.0.0.1:{}/web/mcp", ports::MCP))
+        .header("x-daimyo-background-job", "generation first")
+        .header("x-daimyo-background-job", "generation second")
+        .json(&request).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(upstream.request_count().await, 0);
+    let response = client
+        .post(format!("http://127.0.0.1:{}/web/mcp", ports::MCP))
+        .header("x-daimyo-background-job", "generation native")
+        .json(&request).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(upstream.request_count().await, 1);
+    assert_eq!(*upstream.background_job.lock().await, None);
     shutdown.cancel();
     handle.join().unwrap();
 }

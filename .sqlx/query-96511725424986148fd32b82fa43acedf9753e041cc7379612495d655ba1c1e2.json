@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE lineage AS (\n                   SELECT id, forked_from, forked_at_turn,\n                          NULL::integer AS child_at_turn, 0 AS depth\n                   FROM sessions WHERE id = $1\n                   UNION ALL\n                   SELECT parent.id, parent.forked_from, parent.forked_at_turn,\n                          lineage.forked_at_turn, lineage.depth + 1\n                   FROM sessions parent\n                   JOIN lineage ON parent.id = lineage.forked_from\n               )\n               SELECT tasks.id, tasks.turn, tasks.input, tasks.result, tasks.trigger\n               FROM lineage\n               JOIN tasks ON tasks.session_id = lineage.id\n               WHERE tasks.superseded_at IS NULL\n                 AND tasks.state IN ('succeeded', 'needs_review')\n                 AND (lineage.child_at_turn IS NULL\n                      OR tasks.turn <= lineage.child_at_turn)\n               ORDER BY lineage.depth DESC, tasks.turn",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "turn"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "input",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "input"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "result",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "result"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "trigger",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "trigger"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "96511725424986148fd32b82fa43acedf9753e041cc7379612495d655ba1c1e2"
+}

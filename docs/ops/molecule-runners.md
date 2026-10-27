@@ -64,10 +64,46 @@ crane export "$CI_REGISTRY_IMAGE/daimyo-molecule:<sha>" - \
 ```
 
 Copy that string into `molecule.agentComponent` and upgrade. The component
-comes from so/molecule at the rev the workspace pins (`MOLECULE_REV` in the
-Dockerfile's `components` stage); bumping the runner image without updating
+comes from so/molecule at the rev the workspace pins, with the checked-in
+session background jobs patch applied; bumping the runner image without updating
 `agentComponent` strands the pool unable to serve new revisions, so treat both
 as one deploy.
+
+For a fresh checkout, run `bash scripts/prepare-molecule.sh` before invoking
+Cargo directly. It clones revision `b5e6dbdffd8e3ad850df92551638c510693d2d41`
+and applies `harness/molecule/patches/<revision>/session-background-jobs.patch`
+into the ignored `.daimyo-sources/molecule` tree. `.cargo/config.toml` uses
+that repo-relative tree for both native Molecule crates. The lint, build,
+test and sqlx:prepare tasks, `scripts/cargo.sh`, and CI Rust jobs prepare it
+automatically. Docker prepares it once in its source stage and shares the
+same patched tree with the dependency planner/cache, native host, and wasm
+component builds so their WIT stays aligned.
+
+Preparation fails without changing an existing tree if its revision, patch
+digest or source content differs. Move such a tree aside explicitly rather
+than discarding local edits; a failed or interrupted preparation lock must
+also be removed explicitly after confirming no preparation is running.
+
+## Session background jobs
+
+Enabled sessions retain commands, named services and native subagents outside
+the per-reply Wasmtime store. A reply finishing or a foreground wait being
+canceled leaves those jobs running; session close, expiry and runtime loss do
+not. The engine alone admits completion turns. Job origins and completion
+receipts use the engine task id, independently of the A2A transport task id.
+
+The runner writes lifecycle reports and admitted-task receipts atomically to
+`<workspace>/.daimyo/molecule/job-reports.json`. Idle retries run every two
+seconds without invoking a model. Receipts wait for provider context acceptance;
+definitive 409 refusals move to bounded `job-reports.rejected.json` evidence
+instead of stealing another task's claim. Changed idle spool state is journaled
+without splitting an active reply's event journal. New work is refused before
+execution when report-retention capacity is exhausted.
+
+Output and stop use authenticated `daimyo/jobs` controls, not model turns. A
+service's readiness result does not imply exit; nonzero command exits remain
+failed jobs with retained output. Parent reply completion waits for the root
+execution signal, not an event channel that background children still hold.
 
 ## Sizing
 

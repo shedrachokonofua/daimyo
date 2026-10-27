@@ -91,6 +91,22 @@ pub struct ParkToolCallRequest {
     /// workload's grants file (§9.4). Clamped to the task's deadline.
     #[serde(default)]
     pub timeout_secs: Option<u32>,
+    /// The background job that made this call. `id` is the native child id,
+    /// not the Daimyo job id. Absent for a foreground call. The server
+    /// resolves the origin task from the registered live job; a supplied
+    /// origin task is not accepted.
+    #[serde(default)]
+    pub background_job: Option<BackgroundJobRef>,
+}
+
+/// The native identity of one background job (§11a.9).
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundJobRef {
+    /// Native child id (`session_jobs.native_id`).
+    pub id: String,
+    /// Runtime generation that owns the child.
+    pub generation: String,
 }
 
 /// What parking a tool call produced (§9.4).
@@ -147,6 +163,9 @@ pub struct AuditToolCallRequest {
     /// The decision: `allow` or `deny`. An `ask` is audited by the park
     /// itself, not reported here.
     pub decision: String,
+    /// Registered native job identity for a call made between parent turns.
+    #[serde(default)]
+    pub background_job: Option<BackgroundJobRef>,
 }
 
 /// `POST /v1/tasks/{id}/tool-approvals`.
@@ -212,20 +231,40 @@ async fn park(
     workload: Workload,
     body: ParkToolCallRequest,
 ) -> Response {
+    let job = body.background_job.clone();
     let call = daimyo_workflow::ToolCall {
         server: body.server,
         tool: body.tool,
         args: body.args.unwrap_or(Value::Null),
         policy: body.policy,
+        background_native_id: job.as_ref().map(|job| job.id.clone()),
+        background_generation: job.as_ref().map(|job| job.generation.clone()),
     };
     let timeout = body
         .timeout_secs
         .map(|secs| std::time::Duration::from_secs(u64::from(secs)));
-    match state
-        .approvals
-        .park_tool_call(principal, &workload, call, timeout)
-        .await
-    {
+    let parked = match job.as_ref() {
+        Some(job) => {
+            state
+                .approvals
+                .park_tool_call_for_job(
+                    principal,
+                    &workload,
+                    call,
+                    timeout,
+                    &job.generation,
+                    &job.id,
+                )
+                .await
+        }
+        None => {
+            state
+                .approvals
+                .park_tool_call(principal, &workload, call, timeout)
+                .await
+        }
+    };
+    match parked {
         Ok(daimyo_workflow::ToolCallOutcome::Allowed { approval }) => Json(ParkToolCallDoc {
             allowed: true,
             approval_id: approval,
@@ -276,8 +315,10 @@ pub async fn poll_tool_approval(
 ///
 /// The sidecar's poll while a session's call waits. A poll past the
 /// approval's timeout expires it, so the answer never claims `open` for an
-/// approval that already denied itself (§9.4). The poll is bound to the
-/// approval's original turn: once that turn stops running, it is a conflict.
+/// approval that already denied itself (§9.4). A foreground poll is bound to
+/// the approval's original turn: once that turn stops running, it is a
+/// conflict. An approval linked to a live background job stays readable
+/// after that turn ends.
 #[utoipa::path(
     get,
     path = "/v1/sessions/{id}/tool-approvals/{approval}",
@@ -288,7 +329,7 @@ pub async fn poll_tool_approval(
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "The token is not this session's.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such approval of this session.", body = crate::dto::ProblemDoc),
-        (status = 409, description = "The approval's original turn is no longer running.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "A foreground approval's original turn is no longer running.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -409,6 +450,8 @@ async fn audit(
         tool: body.tool,
         args: Value::Null,
         policy: body.policy,
+        background_native_id: body.background_job.as_ref().map(|job| job.id.clone()),
+        background_generation: body.background_job.as_ref().map(|job| job.generation.clone()),
     };
     match state
         .approvals

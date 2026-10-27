@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH previous AS ( SELECT job_generation FROM sessions WHERE id = $1 ), replaced AS ( UPDATE sessions SET job_generation = $2, updated_at = now() WHERE id = $1 AND job_generation IS DISTINCT FROM $2 RETURNING id ) SELECT previous.job_generation FROM previous WHERE EXISTS (SELECT 1 FROM replaced)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_generation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "job_generation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "57431ba7e8f0fbd8ce5e2cce44007e1841d956c60cf88e65a0500c10d1624eff"
+}

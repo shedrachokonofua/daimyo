@@ -53,19 +53,23 @@ tasks:
   lint:
     desc: Clippy with warnings denied
     cmds:
+      - bash scripts/prepare-molecule.sh
       - cargo clippy --workspace --all-targets -- -D warnings
 
   build:
     desc: Build the workspace from the committed offline query cache
     cmds:
+      - bash scripts/prepare-molecule.sh
       - SQLX_OFFLINE=true cargo build --workspace
 
   test:
     desc: Run the workspace test suite (needs the dev stack)
     cmds:
+      - bash scripts/prepare-molecule.sh
       - cargo test --workspace
 
   sqlx:prepare:
     desc: Regenerate the committed .sqlx offline query cache
     cmds:
+      - bash scripts/prepare-molecule.sh
       - cargo sqlx prepare --workspace -- --all-targets

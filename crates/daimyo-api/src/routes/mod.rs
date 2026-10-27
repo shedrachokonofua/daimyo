@@ -89,6 +89,19 @@ fn authenticated_routes(
             get(sessions::get_session).post(sessions::session_action),
         )
         .route("/v1/sessions/{id}/messages", post(sessions::send_message))
+        .route(
+            "/v1/sessions/{id}/jobs",
+            get(sessions::list_jobs),
+        )
+        .route("/v1/sessions/{id}/job-events", post(sessions::report_job))
+        .route(
+            "/v1/sessions/{id}/jobs/{job_id}",
+            get(sessions::get_job).post(sessions::job_action),
+        )
+        .route(
+            "/v1/sessions/{id}/jobs/{job_id}/output",
+            get(sessions::job_output),
+        )
         .route("/v1/sessions/{id}/files", get(session_files::list_files))
         .route(
             "/v1/sessions/{id}/files/{*path}",
