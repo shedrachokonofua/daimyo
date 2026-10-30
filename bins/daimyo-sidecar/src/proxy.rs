@@ -102,6 +102,24 @@ pub fn trace<B>(
     span
 }
 
+/// The header LiteLLM's router hook reads as a request's session key.
+const SESSION_ID: http::HeaderName = http::HeaderName::from_static("x-session-id");
+
+/// Names the workload as the session of a model call, unless the caller
+/// named one. The model gateway's router keeps a session on one model and
+/// keeps a model that refused its content off it (Moira's session pin and
+/// content-refusal exclusion); without a key every turn of a writer session
+/// was routed afresh, and a model that refused a task's context was picked
+/// again on its next call.
+pub fn session_header<B>(request: &mut Request<B>, workload: &daimyo_types::workload::Workload) {
+    if request.headers().contains_key(&SESSION_ID) {
+        return;
+    }
+    if let Ok(value) = http::HeaderValue::from_str(workload.as_str()) {
+        request.headers_mut().insert(SESSION_ID, value);
+    }
+}
+
 /// The upstream clients every proxy listener shares, built once at startup.
 #[derive(Clone)]
 pub struct Clients {
@@ -656,5 +674,26 @@ mod tests {
             .expect("the proxy span is exported");
         assert_eq!(span.span_context.span_id(), sent.span_id());
         assert_eq!(span.parent_span_id, caller.span_id());
+    }
+
+    #[test]
+    fn a_model_call_names_its_workload_as_the_session_unless_the_caller_did() {
+        let mut bare = request(None);
+        session_header(&mut bare, &workload());
+        assert_eq!(
+            bare.headers().get("x-session-id").unwrap(),
+            "01J9Z8GYB2M3N4P5Q6R7S8T9V0"
+        );
+
+        let mut named = Request::builder()
+            .uri("/v1/chat/completions")
+            .header("x-session-id", "conversation-7")
+            .body(())
+            .unwrap();
+        session_header(&mut named, &workload());
+        assert_eq!(
+            named.headers().get("x-session-id").unwrap(),
+            "conversation-7"
+        );
     }
 }
