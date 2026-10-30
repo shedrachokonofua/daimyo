@@ -388,6 +388,9 @@ async fn proxy_request(
     mut request: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let span = proxy::trace(&mut request, grants.workload(), proxy::task_root());
+    if listener.bind.port() == daimyo_types::contract::ports::MODEL {
+        proxy::session_header(&mut request, grants.workload());
+    }
     let current = grants.current();
     let listener = refreshed(&listener, &grants, &current);
     let state = policy.current(&grants);
