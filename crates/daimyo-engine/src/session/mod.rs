@@ -584,8 +584,12 @@ impl Sessions {
         query: &ListSessions,
     ) -> Result<Page<SessionView>, Problem> {
         let org = query.org.clone().unwrap_or_else(|| principal.org().clone());
-        let mut ctx = self.deps.store.engine_conn().await.map_err(unavailable)?;
-        let caller = admission::caller_context(&mut ctx, principal).await;
+        // Released before `engine_tx` below, as in `Admission::list`: holding
+        // one engine connection while waiting for a second deadlocks the pool.
+        let caller = {
+            let mut ctx = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            admission::caller_context(&mut ctx, principal).await
+        };
         authorize(
             &self.deps,
             principal,
@@ -1056,7 +1060,7 @@ async fn queue_turn(
 
     // The turn's inputs are checked here, exactly as a task's are at
     // admission: an unreadable or missing object queues no turn (§11c.2).
-    crate::files::check_inputs(deps, principal, &org, files).await?;
+    crate::files::check_inputs(conn, deps, principal, &org, files).await?;
 
     let deadline = row.expires_at;
     let task = TaskId::generate();

@@ -930,6 +930,29 @@ async fn readyz_answers_promptly_while_nats_is_unavailable() {
     assert_eq!(body["checks"]["nats"], json!("ok"));
 }
 
+/// The 2026-10-31 outage: `/readyz` probed through the engine pool, so a
+/// saturated pool marked every replica unready and the Service dropped them
+/// all. Readiness must answer from its own connection while the engine pool
+/// has none to spare.
+#[tokio::test]
+async fn readyz_stays_ready_while_the_engine_pool_is_exhausted() {
+    let fixture = Fixture::new().await;
+    let mut held = Vec::new();
+    for _ in 0..10 {
+        held.push(
+            fixture
+                .store
+                .engine_conn()
+                .await
+                .expect("engine connection"),
+        );
+    }
+    let response = fixture.call(request("GET", "/readyz", None, None)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["checks"]["database"], json!("ok"));
+    drop(held);
+}
+
 #[tokio::test]
 async fn a_request_without_a_token_is_unauthenticated() {
     let fixture = Fixture::new().await;
@@ -1169,6 +1192,32 @@ async fn parent_filter_and_workload_identity_do_not_accept_forged_parent_input()
         json_body(response).await["detail"],
         "a workload identity is required"
     );
+}
+
+/// The 2026-10-31 outage: listing tasks (and sessions, the same shape) held
+/// one engine connection while waiting for a second, so as many concurrent
+/// lists as the pool has connections each held one and waited on the others
+/// until the acquire timeout.
+#[tokio::test]
+async fn concurrent_lists_do_not_deadlock_the_engine_pool() {
+    let fixture = Fixture::new().await;
+    let parent = seeded_task(&fixture).await;
+    let user = fixture.token("alice");
+    let paths = [
+        format!("/v1/tasks?org={ORG}&parent={parent}"),
+        format!("/v1/sessions?org={ORG}"),
+    ];
+    let lists =
+        (0..32).map(|i| fixture.call(request("GET", &paths[i % paths.len()], Some(&user), None)));
+    let responses = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        futures::future::join_all(lists),
+    )
+    .await
+    .expect("32 concurrent lists finish before the pool's acquire timeout");
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 }
 
 #[tokio::test]
