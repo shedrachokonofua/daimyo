@@ -5,6 +5,36 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Session background jobs and background agent calls (0051–0057)
+
+Released on aether 2026-10-31 (helm revisions 95 and 96):
+- server and sidecar c151904;
+- claude-code harness 1c24a22, whose SDK carries the job-origin input fix;
+- the Agent CRD with `sessions.backgroundJobs` and `budgetUsd`, applied server-side before Helm.
+
+**Migrations.**
+- 0051–0055 and 0057 are additive.
+- 0056 rewrites `session_jobs.kind` `agent` to `subagent`. That table was empty before this release.
+
+Take a CNPG `Backup` before the upgrade; the pre-upgrade hook migrates. Rolling back the server after an agent enabled background jobs is not supported: an old server ignores `session_jobs`, so live jobs and completions would be stranded. Roll forward instead.
+
+**What changes for existing agents.** Everything is opt-in per agent: `sessions.backgroundJobs: true` with a positive `budgetUsd`. Without it, sessions keep their existing semantics. A sidecar offers `background: true` on agent tools only when the session's revision enables background jobs and has `calls`.
+
+**Harness pins.**
+- A runtime advertises background jobs only when its pinned harness carries the job module. On aether that is claude-code (1c24a22).
+- omp stays on harness-1030a (omp 18.14.1, built off 8a300c3), which does not. An omp agent that enables background jobs fails the runtime handshake and its turns are refused.
+- Do not pin main's omp harness (18.13.0) to get jobs: it drops the 18.14.1 snapcompact fix. Pin omp only once main carries 18.14.1 with the job patch.
+
+**Smoke.**
+1. Create a throwaway session agent in org `qa` (harness claude-code, `sessions.backgroundJobs: true`, `calls: [e2e-omp.ask]`, `idleTtl: 2m`).
+2. Ask it to call `e2e_omp_ask` with `background: true` and a prompt that sleeps longer than the idle window.
+3. Expect:
+   - the call returns at once;
+   - the parent goes `cold`;
+   - the child's completion warms it;
+   - one job-origin turn receives the wrapped result.
+4. Close the sessions and delete the agent.
+
 ## Standalone schedules (0049)
 
 Migration `0049_standalone_schedules.sql` is additive: it preserves nested CEL

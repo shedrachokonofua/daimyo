@@ -1,6 +1,6 @@
 # Background agent calls
 
-Status: design, 2026-10-30. Direction approved by Shedrach. The model chooses background per call, and a running call does not keep the parent hot.
+Status: implemented (ecb42b3, 1c24a22) and deployed on aether 2026-10-31. Direction approved by Shedrach. The model chooses background per call, and a running call does not keep the parent hot. Production evidence is in `docs/plans/2026-10-30-background-agent-calls.md`.
 
 Extends SPEC-0001 §11a.8 (agents as tools) and §11a.9 (background jobs). On implementation, update those sections and §6.5, §9.1, §12.1 and §14.1 in the same change.
 

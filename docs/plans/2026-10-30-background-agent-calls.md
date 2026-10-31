@@ -144,3 +144,21 @@
 2. Update SPEC-0001 §6.5, §9.1, §11a.8, §11a.9, §12.1 and §14.1 to match.
 3. Commit, push `main`, wait for the main pipeline images, resolve digests, back up PostgreSQL, and pin server, sidecar, claude-code and omp in `aether/tofu/home/kubernetes/daimyo.tf`. Apply the targeted `helm_release.daimyo`. The pre-upgrade hook runs migrations 0056 and 0057.
 4. Smoke on aether with a throwaway session agent that enables `backgroundJobs` and `calls` echo: a background call returns at once, the parent goes cold, the completion wakes it and lands exactly once. Then delete the throwaway agent.
+
+## Observed Evidence (2026-10-31)
+
+- **Coder (`scripts/remote.sh`, cluster dev services):**
+  - fmt, Clippy with warnings denied and `sqlx prepare --check` pass.
+  - The workspace tests, the engine lib and the `agent`, `canary`, `durable`, `session_files` and `sessions` binaries pass, `sessions` 150/150. This includes the new store and engine agent-call tests.
+  - The TypeScript suite passes except the real-CLI `two background jobs` test, which fails the same way at d5dfb4f in that workspace. `tsc` passes.
+- **Main pipelines:** 9177 (c151904) all green, 9181 (1c24a22) `ts-test` and the claude-code harness green.
+- **aether, helm revisions 95 and 96:**
+  - server and sidecar c151904, claude-code harness 1c24a22;
+  - omp left on harness-1030a;
+  - migrations 0051–0057, after the CNPG backup `daimyo-pg-pre-bgcalls-202610310642`.
+- **Production smoke (org `qa`, throwaway claude-code agent `e2e-bgcall` calling `e2e-omp.ask`, since deleted):**
+  - **Hot parent.** The tool call carried `background: true` and returned the wrapped start text at once. Turn 1 answered `STARTED`. The `agent_call` job settled `succeeded` with the wrapped `PONG`, and a second, job-origin turn answered `RESULT PONG`.
+  - **Cold parent.** The child ran `sleep 240`. The parent went `cold` while it ran, the completion warmed it, and turn 2 answered `RESULT SLEPT`.
+  - **Found and fixed (1c24a22).** The SDK validated a job-origin turn's delivery envelope against the operation's user-input schema, so harness operations requiring `prompt` refused every completion turn. Such turns now skip that check and prompt from the completion notice.
+  - **Regression.** A turn on the existing claude-code agent `d-r2-cc-int` succeeded on the new harness.
+- **Not exercised in production:** pod loss mid-call (acceptance 5) and stopping a call through `:stop`. Both are covered only by the store and engine tests.
