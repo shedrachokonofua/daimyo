@@ -41,7 +41,7 @@ export const PLACEHOLDER_KEY = "daimyo-sidecar";
  * `MCP_TOOL_TIMEOUT` must outlast the approval timeout the sidecar enforces,
  * or the CLI cuts the call before the approval is resolved.
  */
-export const PERMISSION_SERVER = "daimyo";
+export const PERMISSION_SERVER = "daimyo_permission";
 export const PERMISSION_PROMPT_TOOL = `mcp__${PERMISSION_SERVER}__permission_prompt`;
 export const PERMISSION_TOOL_TIMEOUT_MS = 30 * 60 * 1000;
 /** Reserved native child model route; rewritten by the harness proxy. */

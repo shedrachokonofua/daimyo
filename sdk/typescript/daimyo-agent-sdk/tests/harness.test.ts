@@ -140,6 +140,7 @@ function agentFor(
     termMs?: number;
     lingerMs?: number;
     mcp?: boolean;
+    mcpServers?: typeof MCP_SERVERS;
     maxModelErrors?: number;
     modelBaseUrl?: string;
     modelCall?: boolean;
@@ -159,7 +160,7 @@ function agentFor(
     env: {
       PATH: process.env["PATH"],
       HOME: dir,
-      DAIMYO_MCP_SERVERS: opts.mcp === false ? undefined : JSON.stringify(MCP_SERVERS),
+      DAIMYO_MCP_SERVERS: opts.mcp === false ? undefined : JSON.stringify(opts.mcpServers ?? MCP_SERVERS),
       FAKE_CLI_RECORD: record,
       FAKE_CLI_CONTROL_FILE: control,
       FAKE_CLI_TRANSCRIPT: transcript,
@@ -544,7 +545,9 @@ describe("claude-code runner", () => {
   }, 20_000);
 
   test("launches claude headless on the sidecar's model grant with only the granted tools", async () => {
-    await run(agentFor(`${FIXTURES}/claude-harness.jsonl`), { prompt: "Summarize", files: ["notes.md", { path: "data/x.csv" }] });
+    await run(agentFor(`${FIXTURES}/claude-harness.jsonl`, {
+      mcpServers: [...MCP_SERVERS, { name: "daimyo", url: "http://127.0.0.1:15006/daimyo/mcp" }],
+    }), { prompt: "Summarize", files: ["notes.md", { path: "data/x.csv" }] });
     const [call] = recorded();
     if (call === undefined) throw new Error("the CLI was not launched");
     expect(call.argv.slice(0, 6)).toEqual(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model"]);
@@ -562,6 +565,7 @@ describe("claude-code runner", () => {
     const tools = flag(call.argv, "--tools")?.split(",") ?? [];
     expect(tools).toEqual(expect.arrayContaining(["Agent", "TodoWrite", "Skill", "Bash", "Read", "WebSearch"]));
     expect(flag(call.argv, "--allowedTools")?.split(",")).toContain("mcp__web");
+    expect(flag(call.argv, "--allowedTools")?.split(",")).toContain("mcp__daimyo");
     // The system prompt is read from a file: on the command line, an agent's
     // own `pkill -f <word>` would match and kill the harness.
     const systemPromptFile = flag(call.argv, "--append-system-prompt-file");
@@ -1026,12 +1030,14 @@ describe("tool permission policies (§9.4)", () => {
       agentFor(`${FIXTURES}/claude-harness.jsonl`, {
         tools: { bash: { policy: "ask" }, files: { policy: "deny" }, web: true },
         permission: { url },
+        mcpServers: [...MCP_SERVERS, { name: "daimyo", url: "http://127.0.0.1:15006/daimyo/mcp" }],
       }),
       { prompt: "Summarize" },
     );
     const [call] = recorded();
     if (call === undefined) throw new Error("the CLI was not launched");
     expect(flag(call.argv, "--permission-prompt-tool")).toBe(PERMISSION_PROMPT_TOOL);
+    expect(flag(call.argv, "--permission-prompt-tool")).toBe("mcp__daimyo_permission__permission_prompt");
     expect(call.argv).not.toContain("--permission-mode");
     const tools = flag(call.argv, "--tools")?.split(",") ?? [];
     expect(tools).toContain("Agent");
@@ -1049,7 +1055,8 @@ describe("tool permission policies (§9.4)", () => {
     const mcpConfig = JSON.parse(
       readFileSync(join(dir, "workspace", ".daimyo", "harness", "claude-mcp.json"), "utf-8"),
     );
-    expect(mcpConfig.mcpServers["daimyo"]).toEqual({ type: "http", url: `${url}/mcp` });
+    expect(mcpConfig.mcpServers["daimyo"]).toEqual({ type: "http", url: "http://127.0.0.1:15006/daimyo/mcp" });
+    expect(mcpConfig.mcpServers["daimyo_permission"]).toEqual({ type: "http", url: `${url}/mcp` });
   });
 
   test("claude without a decision endpoint pre-approves its groups as before", async () => {

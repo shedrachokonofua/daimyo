@@ -3888,7 +3888,7 @@ async fn terminal_tasks_of_api_calls_do_not_call_the_workflow_hook() {
 
 /// A task whose revision grants an mcp server gets `DAIMYO_MCP_SERVERS` in
 /// its launch env (§9.1, §13.3): one entry per mcp grant, in spec order.
-/// Tasks without mcp grants get no such variable.
+/// Every task also gets the built-in daimyo server (ask_user, memory_search).
 #[tokio::test]
 async fn launched_tasks_carry_mcp_servers_in_their_env() {
     let harness = Harness::new(None).await;
@@ -3988,8 +3988,10 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
     let env = captor.env.lock().expect("lock").clone();
     assert_eq!(
         env.get("DAIMYO_MCP_SERVERS").map(String::as_str),
-        Some(r#"[{"name":"web","url":"http://127.0.0.1:15006/web/mcp"}]"#),
-        "the launch env names the granted MCP server"
+        Some(
+            r#"[{"name":"web","url":"http://127.0.0.1:15006/web/mcp"},{"name":"daimyo","url":"http://127.0.0.1:15006/daimyo/mcp"}]"#
+        ),
+        "the launch env names the granted and built-in MCP servers"
     );
     assert!(
         captor

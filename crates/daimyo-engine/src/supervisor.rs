@@ -2284,8 +2284,7 @@ fn agent_env(
     vars.insert(env::CONFIG.to_owned(), "/run/config/bundle.json".to_owned());
     // The task's root span (§15.4), the same on every launch and adoption.
     vars.insert(env::TRACEPARENT.to_owned(), trace.traceparent());
-    // The task's local MCP endpoints (§9.1, §13.3): absent when it has no
-    // `mcp` grants.
+    // The task's local MCP endpoints (§9.1, §13.3).
     let mut names: Vec<&str> = grants
         .grants
         .iter()
@@ -2295,11 +2294,8 @@ fn agent_env(
         })
         .chain((!grants.calls.is_empty()).then_some("agents"))
         .collect();
-    // A task with memory mounts also gets the sidecar's own MCP endpoint,
-    // which serves `memory_search` over them (§11c.3).
-    if !memory.is_empty() {
-        names.push(daimyo_types::contract::BUILTIN_MCP_SERVER);
-    }
+    // Every task gets ask_user, and memory_search when it has memory mounts.
+    names.push(daimyo_types::contract::BUILTIN_MCP_SERVER);
     if let Some(servers) = env::mcp_servers_json(&names) {
         vars.insert(env::MCP_SERVERS.to_owned(), servers);
     }
@@ -2443,7 +2439,11 @@ mod tests {
             !env.values().any(|value| value.contains("glpat")),
             "no secret in the env"
         );
-        assert!(!env.contains_key("DAIMYO_MCP_SERVERS"));
+        assert_eq!(
+            env.get("DAIMYO_MCP_SERVERS").map(String::as_str),
+            Some(r#"[{"name":"daimyo","url":"http://127.0.0.1:15006/daimyo/mcp"}]"#),
+            "every task gets the built-in server, which serves ask_user"
+        );
         let mut grants = grants;
         grants.calls.push(daimyo_types::grants::GrantedCall {
             call: "worker.ask".into(),
@@ -2463,7 +2463,9 @@ mod tests {
         );
         assert_eq!(
             env.get("DAIMYO_MCP_SERVERS").map(String::as_str),
-            Some(r#"[{"name":"agents","url":"http://127.0.0.1:15006/agents/mcp"}]"#)
+            Some(
+                r#"[{"name":"agents","url":"http://127.0.0.1:15006/agents/mcp"},{"name":"daimyo","url":"http://127.0.0.1:15006/daimyo/mcp"}]"#
+            )
         );
     }
 }

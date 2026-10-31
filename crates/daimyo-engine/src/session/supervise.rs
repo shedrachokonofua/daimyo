@@ -3865,8 +3865,7 @@ fn agent_env(
     );
     vars.insert(env::WORKSPACE.to_owned(), "/workspace".to_owned());
     vars.insert(env::CONFIG.to_owned(), "/run/config/bundle.json".to_owned());
-    // The session's local MCP endpoints (§9.1, §13.3): absent when it has no
-    // `mcp` grants.
+    // The session's local MCP endpoints (§9.1, §13.3).
     let mut names: Vec<&str> = grants
         .grants
         .iter()
@@ -3876,11 +3875,8 @@ fn agent_env(
         })
         .chain((!grants.calls.is_empty()).then_some("agents"))
         .collect();
-    // A session pod with memory mounts also gets the sidecar's own MCP
-    // endpoint, which serves `memory_search` over them (§11c.3).
-    if !memory.is_empty() {
-        names.push(daimyo_types::contract::BUILTIN_MCP_SERVER);
-    }
+    // Every session pod gets ask_user, and memory_search when it has memory mounts.
+    names.push(daimyo_types::contract::BUILTIN_MCP_SERVER);
     if let Some(servers) = env::mcp_servers_json(&names) {
         vars.insert(env::MCP_SERVERS.to_owned(), servers);
     }
@@ -4384,6 +4380,21 @@ mod tests {
     use super::{RETRY_BACKOFF_CAP, grant_expiry, renewal_due, retry_backoff};
     use chrono::{Duration as Span, Utc};
     use std::time::Duration;
+
+    #[test]
+    fn session_env_always_exposes_builtin_mcp_server() {
+        let session =
+            daimyo_types::ids::SessionId::new(ulid::Ulid::generate().to_string()).unwrap();
+        let grants = daimyo_types::grants::GrantsFile::new(
+            daimyo_types::workload::Workload::Session(session.clone()),
+            vec![],
+        );
+        let env = super::agent_env(&session, &grants, &[], None);
+        assert_eq!(
+            env.get("DAIMYO_MCP_SERVERS").map(String::as_str),
+            Some(r#"[{"name":"daimyo","url":"http://127.0.0.1:15006/daimyo/mcp"}]"#)
+        );
+    }
 
     #[test]
     fn missed_deferred_claim_gets_a_bounded_follow_up_without_busy_polling() {
