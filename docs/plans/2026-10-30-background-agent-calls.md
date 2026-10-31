@@ -161,4 +161,9 @@
   - **Cold parent.** The child ran `sleep 240`. The parent went `cold` while it ran, the completion warmed it, and turn 2 answered `RESULT SLEPT`.
   - **Found and fixed (1c24a22).** The SDK validated a job-origin turn's delivery envelope against the operation's user-input schema, so harness operations requiring `prompt` refused every completion turn. Such turns now skip that check and prompt from the completion notice.
   - **Regression.** A turn on the existing claude-code agent `d-r2-cc-int` succeeded on the new harness.
+- **omp parents (helm revision 101, omp and claude-code harness c2fb823, main pipeline 9257).** Main's omp harness is omp 18.14.1 with the job patch. The same throwaway agent on harness `omp`:
+  - **Hot parent.** Turn 1 answered `STARTED`; the `agent_call` job settled `succeeded` with the wrapped `PONG`; job-origin turn 2 answered `RESULT PONG`.
+  - **Cold parent.** The child ran `sleep 200` past the 2-minute idle window; the completion warmed the parent, and turn 2 answered `RESULT SLEPT`.
+  - **Regression.** A default-session turn on `d-r2-cc-int` succeeded on the new claude-code harness.
+  - The `orion` agent now enables background jobs (`budgetUsd: 20`, revision r-51 on omp c2fb823).
 - **Not exercised in production:** pod loss mid-call (acceptance 5) and stopping a call through `:stop`. Both are covered only by the store and engine tests.

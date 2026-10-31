@@ -945,7 +945,7 @@ Session close and expiry move live agent calls to `stopping` and, after commit, 
 
 ### 11a.9 Background jobs (approved 2026-10-26)
 
-**Status: deployed 2026-10-31 (server/sidecar c151904, claude-code harness 1c24a22; opt-in per agent with `sessions.backgroundJobs`).** The omp harness on aether is pinned separately (stock omp 18.14.1) and does not carry the job module yet, so only claude-code agents can enable background jobs there. This section supersedes turn-owned child lifetime and per-turn shared-key accounting for revisions enabling `sessions.backgroundJobs`. Other sessions retain their existing semantics. Native execution stays inside the existing session runtime (CLI pod or Molecule run), not a new A2A task, thread, workflow, or sandbox runner. Local evidence and remaining rollout limits are recorded in `docs/plans/session-background-jobs.md`.
+**Status: deployed 2026-10-31 (server/sidecar c151904; claude-code harness 1c24a22, then c2fb823; omp harness c2fb823, omp 18.14.1 with the job patch, since helm revision 101; opt-in per agent with `sessions.backgroundJobs`).** This section supersedes turn-owned child lifetime and per-turn shared-key accounting for revisions enabling `sessions.backgroundJobs`. Other sessions retain their existing semantics. Native execution stays inside the existing session runtime (CLI pod or Molecule run), not a new A2A task, thread, workflow, or sandbox runner. Local evidence and remaining rollout limits are recorded in `docs/plans/session-background-jobs.md`.
 
 #### Product contract and alternatives
 

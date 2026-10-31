@@ -28,7 +28,7 @@ Take a CNPG `Backup` before the upgrade; the pre-upgrade hook migrates. Rolling 
 **What changes for existing agents.** Everything is opt-in per agent: `sessions.backgroundJobs: true` with a positive `budgetUsd`. Without it, sessions keep their existing semantics. A sidecar offers `background: true` on agent tools only when the session's revision enables background jobs and has `calls`.
 
 **Harness pins.**
-- A runtime advertises background jobs only when its pinned harness carries the job module: claude-code from 1c24a22, and main's omp harness (omp 18.14.1 with the job patch).
+- A runtime advertises background jobs only when its pinned harness carries the job module: claude-code from 1c24a22, omp from c2fb823 (main's omp harness, omp 18.14.1 with the job patch; aether since helm revision 101).
 - A stock omp side build (no job patch, e.g. harness-1031-ask) does not. An omp agent that enables background jobs on one fails the runtime handshake and its turns are refused. Pin omp from main before enabling background jobs on an omp agent.
 
 **Smoke.**
