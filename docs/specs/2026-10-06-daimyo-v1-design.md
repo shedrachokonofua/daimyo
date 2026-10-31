@@ -820,6 +820,7 @@ Session pods still use the deterministic name `task-<id>`, where `<id>` is the s
 - A message with `interrupt: true` cancels the running turn (A2A `tasks/cancel`, §8.5) and runs next.
 - The interrupted turn's context is kept, not discarded: the next turn continues the same conversation. A harness agent (§6.3) sends Claude's `control_request` interrupt or omp's RPC `abort`, then waits for the protocol's turn completion before the steer starts on the same process. If startup cannot yet be interrupted or no completion arrives within 5 s, it kills the process and the next turn resumes the saved native conversation. What the CLI persisted before it was stopped (the interrupted message and every completed step) remains in that context; the tool call it was stopped in has no result. On the first turn after an interrupt, the harness runner prepends a notice naming any tool calls that were left in flight with no result, warning that they did not complete and their effects are unknown.
 - An agent may end a turn with A2A state `input-required`; the turn ends in task state `needs_review` with `blocked.reason = "awaiting_input"`, and the user's reply is the next turn.
+- A harness agent (§6.3) ends a turn this way with the sidecar's built-in `ask_user` tool, served on the built-in `daimyo` MCP endpoint every task gets. Arguments: `question` (1–500 characters), optional `choices` (2–5 labels of at most 60 characters), optional `context` (at most 1,000 characters) and optional `on_behalf_of` (the agent whose question is relayed). One call per turn; a second is refused with `already asked this turn`. When a turn that called it ends normally, the runner reports `blocked` with the arguments as `details`; a turn that fails, is canceled or times out after asking ends in that state instead.
 - Turn idempotency key: the client's `Idempotency-Key`, else the message id.
 
 ### 11a.4 Contract additions (§13)
@@ -1096,7 +1097,7 @@ A **memory store** is a named, versioned directory of text documents (markdown b
 
 | `type` | Emitted when |
 |---|---|
-| `daimyo.task.state.v1` | A task changes state |
+| `daimyo.task.state.v1` | A task changes state: data `{state, reason}`, plus `message` on terminal states with a failure message and `blocked` on `needs_review` |
 | `daimyo.task.event.v1` | An agent emits a progress event (§13.4) |
 | `daimyo.task.artifact.v1` | An artifact is stored |
 | `daimyo.task.graded.v1` | A grader scored a task's result (§6.4) |
@@ -1279,7 +1280,7 @@ Progress is sent as A2A `status-update` events whose data part is one event of t
 
 `AgentEvent::TextDelta` is `{msg: String, block: u32, kind, offset: u64, text: String}`, with `kind` serialized in snake_case. `msg` identifies a message and `block` a block within it; `offset` is the zero-based number of Unicode scalar values preceding this fragment, not UTF-8 bytes or UTF-16 code units. A final `Text` or `Reasoning` event may carry the same `msg` and `block` to replace the provisional block with its complete durable content. Those final fields are optional (`serde(default, skip_serializing_if = "Option::is_none")`), so older agents' untagged final events remain valid. Deltas are lossy hints, not a reconstruction or persistence contract: they are never inserted in the task/session event store, outbox, transcript, archive, or journal and never advance a durable sequence or count against event limits. For sessions only, the supervisor stamps the current turn and publishes them on core NATS (§11a); agents cannot supply or override that turn. Non-session tasks discard them.
 
-The terminal A2A event carries the result as a data part: `{"result": {…}}`, validated against the output schema, or `{"blocked": {"reason": "…", "details": {…}}}`, which maps to `needs_review`. A2A task state `failed` maps to run `failed` with reason `agent_error`, its data part's `message` kept as the task's failure message; a failed data part with `"reason": "budget"` (the agent's model budget ran out) maps to reason `budget` instead. A JSON-RPC error answer to `message/stream` is an agent-reported failure too (`agent_error`, with the error's message).
+The terminal A2A event carries the result as a data part: `{"result": {…}}`, validated against the output schema, or `{"blocked": {"reason": "…", "details": {…}}}`, which maps to `needs_review`. The `needs_review` state event carries the stored `blocked` object (§12.1), so a client following the stream needs no task fetch. A2A task state `failed` maps to run `failed` with reason `agent_error`, its data part's `message` kept as the task's failure message; a failed data part with `"reason": "budget"` (the agent's model budget ran out) maps to reason `budget` instead. A JSON-RPC error answer to `message/stream` is an agent-reported failure too (`agent_error`, with the error's message).
 
 Artifacts larger than 256 KiB are uploaded with `PUT $DAIMYO_API_URL/v1/tasks/{id}/artifacts/{name}` (stored in the org bucket) and referenced by an `artifact` event; uploads are accepted until the task ends (§15.1). stdout and stderr are captured for debugging only and are never parsed as events.
 

@@ -92,6 +92,17 @@ reports the budget spent, and ending a structured operation with the answer
 Claude Code's schema check rejected (the engine then fails it with `schema`).
 CLI state lives under `<workspace>/.daimyo/harness`, so it survives a session
 going cold. `src/harness/main.ts` is the image entrypoint.
+
+The sidecar's built-in `daimyo` MCP endpoint provides `ask_user` to every
+harness task. It takes a required `question` (1–500 characters), optional
+`choices` (2–5 labels of at most 60 characters), optional `context` (at most
+1,000 characters), and optional `on_behalf_of` (the agent whose question is
+relayed). One call per turn is accepted; a second is refused with `already
+asked this turn`. When a turn that called it ends normally, the runner reports
+`blocked` with the arguments as `details`; a turn that fails, is canceled or
+times out after asking ends in that state instead. The user's answer arrives as
+the next turn.
+
 Before launching an omp resume by transcript path (an absolute path or a token
 ending in `.jsonl`), the runner checks that the file exists; relative paths
 resolve under omp's session directory. If the file is missing, it drops the
