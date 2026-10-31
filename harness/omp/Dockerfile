@@ -40,17 +40,12 @@ COPY harness/omp/patch.sha256 /tmp/omp-patch/patch.sha256
 # before applying the checksum-pinned patch. source-inputs.sha256 hashes sorted
 # relative src paths and contents; regenerate from an untouched published
 # package on bumps. Update patch.sha256 whenever the reviewed patch changes.
-# The reader policy also excludes assistant reasoning from snapcompact archives
-# for daimyo gateway aliases, which may route to Claude without its identity.
 # The wrapper bypasses the stock bundled bin and resolves imports from the
 # frozen installation's node_modules, never Bun's mutable global directory.
 RUN set -eux; \
     cd /tmp/omp-patch; \
     sha256sum -c patch.sha256; \
     root=/opt/daimyo/omp/node_modules/@oh-my-pi/pi-coding-agent; \
-    modules=/opt/daimyo/omp/node_modules; \
-    test "$(jq -r .version "${modules}/@oh-my-pi/snapcompact/package.json")" = "${OMP_VERSION}"; \
-    test "$(find "${modules}" -path '*/@oh-my-pi/snapcompact/package.json' | wc -l)" = 1; \
     cd "${root}"; \
     test "$(jq -r .name package.json)" = '@oh-my-pi/pi-coding-agent'; \
     test "$(jq -r .version package.json)" = "${OMP_VERSION}"; \
@@ -58,7 +53,6 @@ RUN set -eux; \
     sha256sum -c /tmp/omp-upstream-source.sha256; \
     rm source-inputs.sha256; \
     patch --fuzz=0 --forward -p1 < "/tmp/omp-patch/${OMP_VERSION}/daimyo-jobs.patch"; \
-    patch --fuzz=0 --forward -p1 -d "${modules}/@oh-my-pi/snapcompact" < "/tmp/omp-patch/${OMP_VERSION}/daimyo-reader-policy.patch"; \
     test -f src/cli.ts; \
     printf '#!/bin/sh\nexec bun "%s/src/cli.ts" "$@"\n' "${root}" > /usr/local/bin/omp; \
     chmod 0755 /usr/local/bin/omp; \
@@ -83,12 +77,10 @@ COPY sdk/typescript/daimyo-agent-sdk/tests /opt/daimyo/sdk/tests
 COPY sdk/typescript/daimyo-agent-sdk/fixtures /opt/daimyo/sdk/fixtures
 COPY harness/omp/smoke-jobs.ts /tmp/smoke-jobs.ts
 COPY harness/omp/smoke-origin.ts /tmp/smoke-origin.ts
-COPY harness/omp/smoke-reader-policy.ts /tmp/smoke-reader-policy.ts
 WORKDIR /opt/daimyo/sdk
 RUN HOME=/tmp bun test tests/harness.test.ts tests/harness-omp.test.ts tests/session-jobs.test.ts tests/omp-driver.test.ts tests/permission-extension.test.ts \
     && HOME=/tmp bun /tmp/smoke-jobs.ts \
     && HOME=/tmp bun /tmp/smoke-origin.ts /opt/daimyo/omp/node_modules/@oh-my-pi/pi-coding-agent \
-    && HOME=/tmp bun /tmp/smoke-reader-policy.ts /opt/daimyo/omp/node_modules/@oh-my-pi/pi-coding-agent \
     && HOME=/tmp omp --version > /omp-verified
 
 FROM runtime
