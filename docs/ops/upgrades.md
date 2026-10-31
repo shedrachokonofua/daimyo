@@ -5,6 +5,13 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Relaunch waits for the old pod; per-agent pre-pull (no migrations)
+
+Released on aether 2026-10-31 (helm revision 100): server 19ae53c, sidecar unchanged.
+
+- **Kata `finish` now returns only once the pod has left the apiserver.** It force-deletes the pod by UID once the grace period plus 15 s has passed. Before this, an upgrade cycle could relaunch while the old sidecar's SIGTERM journal sync was still rewriting `manifest.json`. The relaunch's `create` then answered with the terminating pod, and the retry presigned an older chain, so `restore-journal` failed with `no --object URL names …/inc-N-M`. Teardown, cold, upgrade and lost-pod paths now take as long as the pod's actual termination (seconds for a harness that honours SIGTERM).
+- **`prepull.images`** pulls per-agent `harness.image` overrides. aether lists `omp-dev`, which removes the ~66–74 s first-pod pull of the 1 GB image on each amd64 node.
+
 ## Session background jobs and background agent calls (0051–0057)
 
 Released on aether 2026-10-31 (helm revisions 95 and 96):
