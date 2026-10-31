@@ -11,10 +11,18 @@ pub(super) async fn cancel(
     job: &str,
     principal: &str,
 ) -> Result<(), String> {
-    let canceled = approvals::cancel_for_job(conn, job).await.map_err(|err| err.to_string())?;
+    let canceled = approvals::cancel_for_job(conn, job)
+        .await
+        .map_err(|err| err.to_string())?;
     for approval in canceled {
-        let org: OrgName = approval.org_id.parse().map_err(|err: daimyo_types::ids::IdError| err.to_string())?;
-        let project: ProjectName = approval.project.parse().map_err(|err: daimyo_types::ids::IdError| err.to_string())?;
+        let org: OrgName = approval
+            .org_id
+            .parse()
+            .map_err(|err: daimyo_types::ids::IdError| err.to_string())?;
+        let project: ProjectName = approval
+            .project
+            .parse()
+            .map_err(|err: daimyo_types::ids::IdError| err.to_string())?;
         crate::audit::append_in(conn, &crate::audit::AuditRecord {
             org: org.clone(),
             principal: principal.to_owned(),
@@ -26,7 +34,9 @@ pub(super) async fn cancel(
             request_id: None,
             detail: json!({"approvalId": approval.id, "taskId": approval.task_id, "jobId": job, "cause": "job_stopped"}),
         }).await.map_err(|err| err.to_string())?;
-        let sequence = approvals::next_sequence(conn, &approval.id).await.map_err(|err| err.to_string())?;
+        let sequence = approvals::next_sequence(conn, &approval.id)
+            .await
+            .map_err(|err| err.to_string())?;
         let event = CloudEvent::new(
             source(&org, &project),
             approval_resource(&approval.id),
@@ -35,9 +45,15 @@ pub(super) async fn cancel(
             json!({"id": approval.id, "kind": "tool", "taskId": approval.task_id, "server": approval.server,
                    "tool": approval.tool, "state": "canceled", "decision": null}),
         );
-        let subject = format!("daimyo.{}.approvals.{}", subject_token(org.as_str()), subject_token(&approval.id));
+        let subject = format!(
+            "daimyo.{}.approvals.{}",
+            subject_token(org.as_str()),
+            subject_token(&approval.id)
+        );
         let event = serde_json::to_value(event).map_err(|err| err.to_string())?;
-        daimyo_store::outbox::insert(conn, org.as_str(), &subject, &event).await.map_err(|err| err.to_string())?;
+        daimyo_store::outbox::insert(conn, org.as_str(), &subject, &event)
+            .await
+            .map_err(|err| err.to_string())?;
     }
     Ok(())
 }

@@ -122,7 +122,16 @@ async fn permission(
     let decision = policy.gate.decide_builtin(tool, &args);
     match decision.decision {
         ToolDecision::Allow => {
-            if !audit(&policy, None, tool, &decision.policy, ToolDecision::Allow, background.as_ref()).await {
+            if !audit(
+                &policy,
+                None,
+                tool,
+                &decision.policy,
+                ToolDecision::Allow,
+                background.as_ref(),
+            )
+            .await
+            {
                 // An allow the audit did not record is refused: no decision escapes the audit (§9.4).
                 return json_response(
                     StatusCode::OK,
@@ -132,7 +141,15 @@ async fn permission(
             json_response(StatusCode::OK, &json!({"decision": "allow"}))
         }
         ToolDecision::Deny => {
-            audit(&policy, None, tool, &decision.policy, ToolDecision::Deny, background.as_ref()).await;
+            audit(
+                &policy,
+                None,
+                tool,
+                &decision.policy,
+                ToolDecision::Deny,
+                background.as_ref(),
+            )
+            .await;
             json_response(
                 StatusCode::OK,
                 &json!({
@@ -141,7 +158,16 @@ async fn permission(
                 }),
             )
         }
-        ToolDecision::Ask => match park(&policy, None, tool, &args, &decision.policy, background.as_ref()).await {
+        ToolDecision::Ask => match park(
+            &policy,
+            None,
+            tool,
+            &args,
+            &decision.policy,
+            background.as_ref(),
+        )
+        .await
+        {
             Parked::Allow => json_response(StatusCode::OK, &json!({"decision": "allow"})),
             Parked::Deny(note) | Parked::Expired(note) => {
                 json_response(StatusCode::OK, &json!({"decision": "deny", "reason": note}))
@@ -163,9 +189,14 @@ fn background_job(request: &Value) -> Result<Option<(String, String)>, &'static 
     let id = job.get("id").and_then(Value::as_str).unwrap_or("");
     let generation = job.get("generation").and_then(Value::as_str).unwrap_or("");
     if [id, generation].into_iter().any(|part| {
-        part.is_empty() || part.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        part.is_empty()
+            || part
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
     }) {
-        return Err("backgroundJob requires id and generation without whitespace or control characters");
+        return Err(
+            "backgroundJob requires id and generation without whitespace or control characters",
+        );
     }
     Ok(Some((generation.to_owned(), id.to_owned())))
 }
@@ -266,27 +297,46 @@ async fn decide_claude(
     let decision = policy.gate.decide_builtin(group, input);
     match decision.decision {
         ToolDecision::Allow => {
-            if !audit(&policy, None, group, &decision.policy, ToolDecision::Allow, None).await {
+            if !audit(
+                &policy,
+                None,
+                group,
+                &decision.policy,
+                ToolDecision::Allow,
+                None,
+            )
+            .await
+            {
                 return deny(format!("{tool_name} could not be audited"));
             }
             allow()
         }
         ToolDecision::Deny => {
-            audit(&policy, None, group, &decision.policy, ToolDecision::Deny, None).await;
+            audit(
+                &policy,
+                None,
+                group,
+                &decision.policy,
+                ToolDecision::Deny,
+                None,
+            )
+            .await;
             deny(format!(
                 "{tool_name} is denied by policy ({})",
                 decision.policy
             ))
         }
-        ToolDecision::Ask => match park(&policy, None, group, input, &decision.policy, None).await {
-            Parked::Allow => allow(),
-            Parked::Deny(note) | Parked::Expired(note) => {
-                deny(format!("{tool_name} was denied: {note}"))
+        ToolDecision::Ask => {
+            match park(&policy, None, group, input, &decision.policy, None).await {
+                Parked::Allow => allow(),
+                Parked::Deny(note) | Parked::Expired(note) => {
+                    deny(format!("{tool_name} was denied: {note}"))
+                }
+                Parked::Unavailable(reason) => deny(format!(
+                    "{tool_name} could not be parked for approval: {reason}"
+                )),
             }
-            Parked::Unavailable(reason) => deny(format!(
-                "{tool_name} could not be parked for approval: {reason}"
-            )),
-        },
+        }
     }
 }
 
@@ -357,7 +407,11 @@ mod tests {
             }))
             .unwrap();
             let response = permission(None, &request).await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "identity {identity:?}");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "identity {identity:?}"
+            );
         }
     }
 

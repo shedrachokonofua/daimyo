@@ -159,7 +159,7 @@ fn job_from(row: JobSql) -> Result<BackgroundJob> {
                 return Err(StoreError::InvalidValue {
                     entity: "session job output snapshot",
                     value: "partially stored".to_owned(),
-                })
+                });
             }
         },
     })
@@ -213,9 +213,15 @@ fn state_text(state: JobState) -> &'static str {
     state.as_str()
 }
 
-async fn load_job(conn: &mut PgConnection, session: &SessionId, id: &str) -> Result<Option<BackgroundJob>> {
+async fn load_job(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    id: &str,
+) -> Result<Option<BackgroundJob>> {
     let row = sqlx::query_as::<_, JobSql>(concat!(
-        "SELECT ", job_columns!(), " FROM session_jobs WHERE session_id = $1 AND id = $2"
+        "SELECT ",
+        job_columns!(),
+        " FROM session_jobs WHERE session_id = $1 AND id = $2"
     ))
     .bind(session.as_str())
     .bind(id)
@@ -231,7 +237,9 @@ async fn load_native(
     native_id: &str,
 ) -> Result<Option<BackgroundJob>> {
     let row = sqlx::query_as::<_, JobSql>(concat!(
-        "SELECT ", job_columns!(), " FROM session_jobs ",
+        "SELECT ",
+        job_columns!(),
+        " FROM session_jobs ",
         "WHERE session_id = $1 AND generation = $2 AND native_id = $3"
     ))
     .bind(session.as_str())
@@ -319,7 +327,9 @@ pub async fn report(
 /// Every job of the session, oldest first.
 pub async fn list(conn: &mut PgConnection, session: &SessionId) -> Result<Vec<BackgroundJob>> {
     let rows = sqlx::query_as::<_, JobSql>(concat!(
-        "SELECT ", job_columns!(), " FROM session_jobs WHERE session_id = $1 ORDER BY created_at, id"
+        "SELECT ",
+        job_columns!(),
+        " FROM session_jobs WHERE session_id = $1 ORDER BY created_at, id"
     ))
     .bind(session.as_str())
     .fetch_all(conn)
@@ -379,7 +389,8 @@ pub async fn stop(
     let row = sqlx::query_as::<_, JobSql>(concat!(
         "UPDATE session_jobs SET state = 'stopping', revision = revision + 1, updated_at = now() ",
         "WHERE session_id = $1 AND id = $2 AND state = 'running' ",
-        "RETURNING ", job_columns!()
+        "RETURNING ",
+        job_columns!()
     ))
     .bind(session.as_str())
     .bind(job_id)
@@ -671,9 +682,9 @@ pub async fn acknowledge(
     if rows.len() != ids.len() {
         return Ok(AckOutcome::Unknown);
     }
-    let delivered = rows.iter().all(|row| {
-        row.state == "delivered" && row.claimed_by.as_deref() == Some(task)
-    });
+    let delivered = rows
+        .iter()
+        .all(|row| row.state == "delivered" && row.claimed_by.as_deref() == Some(task));
     if delivered {
         return Ok(AckOutcome::Duplicate);
     }
@@ -774,7 +785,8 @@ pub async fn lost_generation(
         "SET state = 'lost', ended_at = COALESCE(ended_at, now()), ",
         "revision = revision + 1, updated_at = now() ",
         "WHERE session_id = $1 AND generation = $2 AND state IN ('running', 'stopping') ",
-        "RETURNING ", job_columns!()
+        "RETURNING ",
+        job_columns!()
     ))
     .bind(session.as_str())
     .bind(generation)
@@ -812,7 +824,7 @@ pub async fn end_live(
             return Err(StoreError::InvalidValue {
                 entity: "session job end state",
                 value: state.as_str().to_owned(),
-            })
+            });
         }
     };
     let rows = sqlx::query_as::<_, JobSql>(concat!(
@@ -820,7 +832,8 @@ pub async fn end_live(
         "SET state = $2, ended_at = COALESCE(ended_at, now()), ",
         "revision = revision + 1, updated_at = now() ",
         "WHERE session_id = $1 AND state IN ('running', 'stopping') ",
-        "RETURNING ", job_columns!()
+        "RETURNING ",
+        job_columns!()
     ))
     .bind(session.as_str())
     .bind(terminal)
@@ -903,7 +916,9 @@ async fn insert_job(
     org: &str,
     job: &BackgroundJob,
 ) -> Result<BackgroundJob> {
-    let cursor = job.output_cursor.and_then(|cursor| i64::try_from(cursor).ok());
+    let cursor = job
+        .output_cursor
+        .and_then(|cursor| i64::try_from(cursor).ok());
     let output = job.output_snapshot.as_ref();
     let output_base = output.and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok());
     let output_text = output.map(|snapshot| snapshot.text.as_str());
@@ -917,7 +932,8 @@ async fn insert_job(
         "output_cursor, delivery_error, output_base_cursor, output_text, output_eof) ",
         "VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, ",
         "$14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) ",
-        "RETURNING ", job_columns!()
+        "RETURNING ",
+        job_columns!()
     ))
     .bind(&id)
     .bind(org)
@@ -959,16 +975,25 @@ async fn advance(
     let cursor = next
         .output_cursor
         .and_then(|cursor| i64::try_from(cursor).ok())
-        .or(existing.output_cursor.and_then(|cursor| i64::try_from(cursor).ok()));
+        .or(existing
+            .output_cursor
+            .and_then(|cursor| i64::try_from(cursor).ok()));
     let output = next.output_snapshot.as_ref();
     let output_base = output
         .and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok())
-        .or(existing.output_snapshot.as_ref().and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok()));
-    let output_text = output
-        .map(|snapshot| snapshot.text.as_str())
-        .or(existing.output_snapshot.as_ref().map(|snapshot| snapshot.text.as_str()));
+        .or(existing
+            .output_snapshot
+            .as_ref()
+            .and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok()));
+    let output_text = output.map(|snapshot| snapshot.text.as_str()).or(existing
+        .output_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.text.as_str()));
     let output_eof = output.is_some_and(|snapshot| snapshot.eof)
-        || existing.output_snapshot.as_ref().is_some_and(|snapshot| snapshot.eof);
+        || existing
+            .output_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.eof);
     let row = sqlx::query_as::<_, JobSql>(concat!(
         "UPDATE session_jobs SET ",
         "revision = revision + 1, state = CASE WHEN state = 'stopping' AND $3 = 'running' THEN 'stopping' ELSE $3 END, mode = COALESCE($4, mode), ",
@@ -1016,12 +1041,19 @@ async fn enrich(
     let output = next.output_snapshot.as_ref();
     let output_base = output
         .and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok())
-        .or(existing.output_snapshot.as_ref().and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok()));
-    let output_text = output
-        .map(|snapshot| snapshot.text.as_str())
-        .or(existing.output_snapshot.as_ref().map(|snapshot| snapshot.text.as_str()));
+        .or(existing
+            .output_snapshot
+            .as_ref()
+            .and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok()));
+    let output_text = output.map(|snapshot| snapshot.text.as_str()).or(existing
+        .output_snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.text.as_str()));
     let output_eof = output.is_some_and(|snapshot| snapshot.eof)
-        || existing.output_snapshot.as_ref().is_some_and(|snapshot| snapshot.eof);
+        || existing
+            .output_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.eof);
     let row = sqlx::query_as::<_, JobSql>(concat!(
         "UPDATE session_jobs SET ",
         "revision = revision + 1, ",
@@ -1032,7 +1064,8 @@ async fn enrich(
         "output_base_cursor = $10, output_text = $11, output_eof = $12, ",
         "updated_at = now() ",
         "WHERE session_id = $1 AND id = $2 AND state = $9 ",
-        "RETURNING ", job_columns!()
+        "RETURNING ",
+        job_columns!()
     ))
     .bind(session.as_str())
     .bind(&existing.id)

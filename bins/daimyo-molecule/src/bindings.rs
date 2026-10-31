@@ -64,13 +64,16 @@ fn mcp_name(name: &str) -> Option<(&str, &str)> {
     name.strip_prefix(MCP_PREFIX)?.split_once("__")
 }
 
+/// Controls queued per (session, job) for background jobs.
+type JobControls = HashMap<(String, String), Vec<Control>>;
+
 /// The control source of one run: approvals the policy hook resolves, and
 /// the cancel the engine asks for, delivered between the agent's steps.
 #[derive(Clone)]
 pub struct RunControl {
     tx: mpsc::UnboundedSender<Control>,
     rx: Arc<Mutex<mpsc::UnboundedReceiver<Control>>>,
-    jobs: Arc<Mutex<HashMap<(String, String), Vec<Control>>>>,
+    jobs: Arc<Mutex<JobControls>>,
 }
 
 impl RunControl {
@@ -107,7 +110,12 @@ impl Default for RunControl {
 impl ControlSource for RunControl {
     async fn poll_for_job(&self, job: Option<molecule_host::hooks::JobIdentity>) -> Vec<Control> {
         match job {
-            Some(job) => self.jobs.lock().await.remove(&(job.generation, job.native_id)).unwrap_or_default(),
+            Some(job) => self
+                .jobs
+                .lock()
+                .await
+                .remove(&(job.generation, job.native_id))
+                .unwrap_or_default(),
             None => self.poll().await,
         }
     }
@@ -209,13 +217,26 @@ impl PolicyHook for Policy {
                 let approval = id.clone();
                 tokio::spawn(async move {
                     let approved = matches!(
-                        park(&policy, server.as_deref(), &tool, &args, &decision.policy, background.as_ref()).await,
+                        park(
+                            &policy,
+                            server.as_deref(),
+                            &tool,
+                            &args,
+                            &decision.policy,
+                            background.as_ref()
+                        )
+                        .await,
                         Parked::Allow
                     );
-                    control.send_for_job(background, Control::Approval(ApprovalPayload {
-                        id: approval,
-                        approved,
-                    })).await;
+                    control
+                        .send_for_job(
+                            background,
+                            Control::Approval(ApprovalPayload {
+                                id: approval,
+                                approved,
+                            }),
+                        )
+                        .await;
                 });
                 PolicyVerdict::Ask(id)
             }
@@ -540,7 +561,10 @@ pub struct Events {
 
 impl Events {
     /// Forwards mapped events to `tx`. Nested paths append to their job.
-    pub fn new(tx: mpsc::UnboundedSender<AgentEvent>, jobs: Option<molecule_host::jobs::SessionJobs>) -> Self {
+    pub fn new(
+        tx: mpsc::UnboundedSender<AgentEvent>,
+        jobs: Option<molecule_host::jobs::SessionJobs>,
+    ) -> Self {
         Self { tx, jobs }
     }
 }
@@ -549,10 +573,10 @@ impl Events {
 impl EventSink for Events {
     async fn emit(&self, path: &str, event: Event) {
         if let Some(native_id) = path.split('/').find(|part| part.starts_with("job-")) {
-            if let Some(jobs) = &self.jobs {
-                if let Some(text) = event_text(&event) {
-                    jobs.append_output(native_id, &text).await;
-                }
+            if let Some(jobs) = &self.jobs
+                && let Some(text) = event_text(&event)
+            {
+                jobs.append_output(native_id, &text).await;
             }
             return;
         }
@@ -568,7 +592,6 @@ fn event_text(event: &Event) -> Option<String> {
         _ => None,
     }
 }
-
 
 /// One molecule event as an agent contract event (SPEC-0003 §6.4); `None`
 /// for what the contract does not carry (usage: spend comes from LiteLLM).
@@ -640,30 +663,43 @@ mod tests {
 
     #[tokio::test]
     async fn background_policy_audits_and_approvals_keep_the_native_origin() {
-        use daimyo_types::tool_policy::{ToolPolicies, ToolPolicy, ToolPolicyContext, ToolPolicyEntry};
+        use daimyo_types::tool_policy::{
+            ToolPolicies, ToolPolicy, ToolPolicyContext, ToolPolicyEntry,
+        };
         let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
         let requests = captured.clone();
-        let app = axum::Router::new().route("/{*path}", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
-            let requests = requests.clone();
-            async move {
-                requests.lock().await.push(body);
-                axum::Json(serde_json::json!({"allowed": true}))
-            }
-        }));
+        let app = axum::Router::new().route(
+            "/{*path}",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let requests = requests.clone();
+                async move {
+                    requests.lock().await.push(body);
+                    axum::Json(serde_json::json!({"allowed": true}))
+                }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
         let session = daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap();
         let mut file = daimyo_types::grants::GrantsFile::new(
-            daimyo_types::workload::Workload::Session(session), vec![IssuedGrant::DaimyoApi {
-                name: "api".to_owned(), upstream: format!("http://{address}/").parse().unwrap(),
+            daimyo_types::workload::Workload::Session(session),
+            vec![IssuedGrant::DaimyoApi {
+                name: "api".to_owned(),
+                upstream: format!("http://{address}/").parse().unwrap(),
                 token: SecretString::new("token"),
-            }]
+            }],
         );
         file.tool_policies = Some(ToolPolicies {
-            org: Vec::new(), harness: Vec::new(), approval_timeout_secs: 60,
+            org: Vec::new(),
+            harness: Vec::new(),
+            approval_timeout_secs: 60,
             context: ToolPolicyContext {
-                org: "qa".to_owned(), project: "test".to_owned(), agent: "agent".to_owned(),
+                org: "qa".to_owned(),
+                project: "test".to_owned(),
+                agent: "agent".to_owned(),
                 id: "01J9Z8GYB2M3N4P5Q6R7S8T9V0".to_owned(),
                 workload_kind: daimyo_types::workload::WorkloadKind::Session,
                 session: Some("01J9Z8GYB2M3N4P5Q6R7S8T9V0".to_owned()),
@@ -672,26 +708,65 @@ mod tests {
         let grants = Arc::new(GrantsCell::new(file.clone()));
         let controls = RunControl::new();
         let policy = Policy::new(grants.clone(), controls.clone());
-        let job = molecule_host::hooks::JobIdentity { generation: "generation-1".to_owned(), native_id: "job-1".to_owned() };
-        let call = ToolCall { id: "call-1".to_owned(), name: "bash".to_owned(), args_json: "{}".to_owned() };
-        assert_eq!(policy.check_for_job(&call, Some(job.clone())).await.unwrap(), PolicyVerdict::Allow);
-        file.tool_policies.as_mut().unwrap().harness.push(ToolPolicyEntry {
-            name: "bash".to_owned(), policy: ToolPolicy::Ask, when: None,
-        });
+        let job = molecule_host::hooks::JobIdentity {
+            generation: "generation-1".to_owned(),
+            native_id: "job-1".to_owned(),
+        };
+        let call = ToolCall {
+            id: "call-1".to_owned(),
+            name: "bash".to_owned(),
+            args_json: "{}".to_owned(),
+        };
+        assert_eq!(
+            policy
+                .check_for_job(&call, Some(job.clone()))
+                .await
+                .unwrap(),
+            PolicyVerdict::Allow
+        );
+        file.tool_policies
+            .as_mut()
+            .unwrap()
+            .harness
+            .push(ToolPolicyEntry {
+                name: "bash".to_owned(),
+                policy: ToolPolicy::Ask,
+                when: None,
+            });
         grants.replace(file);
-        assert!(matches!(policy.check_for_job(&call, Some(job.clone())).await.unwrap(), PolicyVerdict::Ask(_)));
+        assert!(matches!(
+            policy
+                .check_for_job(&call, Some(job.clone()))
+                .await
+                .unwrap(),
+            PolicyVerdict::Ask(_)
+        ));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while controls.jobs.lock().await.is_empty() { tokio::task::yield_now().await; }
-        }).await.unwrap();
+            while controls.jobs.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(controls.poll().await.is_empty());
-        assert!(controls.poll_for_job(Some(molecule_host::hooks::JobIdentity {
-            generation: job.generation.clone(), native_id: "other-job".to_owned(),
-        })).await.is_empty());
+        assert!(
+            controls
+                .poll_for_job(Some(molecule_host::hooks::JobIdentity {
+                    generation: job.generation.clone(),
+                    native_id: "other-job".to_owned(),
+                }))
+                .await
+                .is_empty()
+        );
         let approval = controls.poll_for_job(Some(job)).await;
-        assert!(matches!(approval.as_slice(), [Control::Approval(ApprovalPayload { approved: true, .. })]));
+        assert!(matches!(
+            approval.as_slice(),
+            [Control::Approval(ApprovalPayload { approved: true, .. })]
+        ));
         let requests = captured.lock().await;
         assert!(requests.len() >= 2);
-        assert!(requests.iter().all(|body| body["backgroundJob"] == serde_json::json!({"generation": "generation-1", "id": "job-1"})));
+        assert!(requests.iter().all(|body| body["backgroundJob"]
+            == serde_json::json!({"generation": "generation-1", "id": "job-1"})));
         server.abort();
     }
 

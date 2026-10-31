@@ -11794,7 +11794,6 @@ async fn background_concurrent_settlement_preserves_admission_and_exact_total() 
     engine.await.unwrap();
 }
 
-
 /// A gateway that refuses every model key, so a session launch fails before a
 /// pod exists.
 struct RefusingKeys;
@@ -11846,8 +11845,7 @@ async fn background_agent_cancel_releases_claimed_completions() {
     // stop scheduling turns for a moment.
     shutdown.cancel();
     engine.await.expect("stops");
-    let (_, job_id) =
-        seed_terminal_job(&harness, &created.id, &origin, 1, "native-cancel").await;
+    let (_, job_id) = seed_terminal_job(&harness, &created.id, &origin, 1, "native-cancel").await;
     let sent = sessions
         .send(
             &harness.principal(),
@@ -11974,14 +11972,11 @@ async fn background_failed_start_refuses_claimed_completions() {
     let (_, job_id) =
         seed_terminal_job(&harness, &created.id, &origin, 1, "native-startfail").await;
     let mut tx = harness.deps.store.engine_tx().await.unwrap();
-    let job_turn = daimyo_engine::session::jobs::queue_completion_batch(
-        &harness.deps,
-        &mut tx,
-        &created.id,
-    )
-    .await
-    .unwrap()
-    .expect("the completion turn is queued");
+    let job_turn =
+        daimyo_engine::session::jobs::queue_completion_batch(&harness.deps, &mut tx, &created.id)
+            .await
+            .unwrap()
+            .expect("the completion turn is queued");
     tx.commit().await.unwrap();
     let deps = deps_with_model_keys(
         &harness,
@@ -11990,12 +11985,9 @@ async fn background_failed_start_refuses_claimed_completions() {
     )
     .await;
     let (engine, shutdown) = start(deps);
-    let failed = until_turn_within(
-        &harness,
-        &created.id,
-        Duration::from_secs(60),
-        |turn| turn.id == job_turn.id && turn.state == TaskState::Failed,
-    )
+    let failed = until_turn_within(&harness, &created.id, Duration::from_secs(60), |turn| {
+        turn.id == job_turn.id && turn.state == TaskState::Failed
+    })
     .await;
     let job_turn = failed
         .iter()

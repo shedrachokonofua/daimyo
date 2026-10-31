@@ -636,6 +636,22 @@ spec:
                 description: Session support (§11a.1); absent means one-shot tasks only.
                 nullable: true
                 properties:
+                  backgroundJobs:
+                    description: |-
+                      Whether session-owned background jobs are enabled (§11a.9).
+
+                      Default false. Enabling requires a positive finite [`Self::budget_usd`]
+                      and a runtime that implements the job contract; the compiler enforces
+                      both. This flag does not itself claim runtime support.
+                    type: boolean
+                  budgetUsd:
+                    description: |-
+                      Session-wide model spend cap in USD, required when [`Self::background_jobs`]
+                      is true (§11a.9). Positive and finite. `None` leaves the existing
+                      per-turn grant unchanged.
+                    format: double
+                    nullable: true
+                    type: number
                   enabled:
                     description: Whether the agent serves sessions at all.
                     type: boolean

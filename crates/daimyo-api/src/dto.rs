@@ -192,7 +192,6 @@ pub struct JobCountsDoc {
     pub command: u32,
 }
 
-
 /// A task as the API returns it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]

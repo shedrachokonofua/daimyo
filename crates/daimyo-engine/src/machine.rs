@@ -79,9 +79,7 @@ pub fn next_state(
         (TaskState::Admitted | TaskState::Starting, Cancel { deadline: true }) => {
             (TaskState::TimedOut, Some(FailureReason::Timeout))
         }
-        (TaskState::Admitted, BudgetExceeded) => {
-            (TaskState::Failed, Some(FailureReason::Budget))
-        }
+        (TaskState::Admitted, BudgetExceeded) => (TaskState::Failed, Some(FailureReason::Budget)),
         (TaskState::Admitted, Launched) => (TaskState::Starting, None),
         (TaskState::Starting, StartFailed) => (TaskState::Failed, Some(FailureReason::Start)),
         // The agent refused the stream itself (a JSON-RPC error answer): the

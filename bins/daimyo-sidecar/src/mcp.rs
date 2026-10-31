@@ -53,14 +53,22 @@ const BACKGROUND_JOB_HEADER: &str = "x-daimyo-background-job";
 ///
 /// The value is `<generation> <nativeChildId>` with exactly one space.
 /// A malformed supplied identity must never fall back to the foreground turn.
-fn background_job_header(value: Option<&http::HeaderValue>) -> Result<Option<(String, String)>, ()> {
-    let Some(value) = value else { return Ok(None); };
+fn background_job_header(
+    value: Option<&http::HeaderValue>,
+) -> Result<Option<(String, String)>, ()> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
     let value = value.to_str().map_err(|_| ())?;
     let (generation, native_id) = value.split_once(' ').ok_or(())?;
     if generation.is_empty()
         || native_id.is_empty()
-        || generation.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
-        || native_id.bytes().any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || generation
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || native_id
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
     {
         return Err(());
     }
@@ -226,7 +234,15 @@ pub async fn decide_request(
         {
             // The allowlist is the hard boundary: an unlisted tool never
             // reaches a policy (§9.1).
-            audit(policy, Some(server), name, "allowlist", ToolDecision::Deny, background).await;
+            audit(
+                policy,
+                Some(server),
+                name,
+                "allowlist",
+                ToolDecision::Deny,
+                background,
+            )
+            .await;
             errors.push(error_object(id, name));
             continue;
         }
@@ -274,7 +290,9 @@ pub async fn decide_request(
                 &args,
                 &decision.policy,
                 background,
-            ).await {
+            )
+            .await
+            {
                 Parked::Allow => {}
                 Parked::Deny(note) => {
                     errors.push(policy_error(id, name, &decision.policy, Some(&note)))
@@ -321,7 +339,14 @@ pub async fn park(
     let timeout = policy.gate.approval_timeout();
     let deadline = std::time::Instant::now() + timeout + PARK_GRACE;
     let approval = match api
-        .park(server, tool, args, label, timeout.as_secs() as u32, background)
+        .park(
+            server,
+            tool,
+            args,
+            label,
+            timeout.as_secs() as u32,
+            background,
+        )
         .await
     {
         // A prior `allow_session` resolution covers the call.
@@ -666,10 +691,15 @@ pub async fn forward(
     };
     let (mut parts, body) = request.into_parts();
     let background = match background_job_header(parts.headers.get(BACKGROUND_JOB_HEADER)) {
-        Ok(identity) if parts.headers.get_all(BACKGROUND_JOB_HEADER).iter().count() <= 1 => identity,
+        Ok(identity) if parts.headers.get_all(BACKGROUND_JOB_HEADER).iter().count() <= 1 => {
+            identity
+        }
         _ => {
             crate::proxy::record(&method, target, StatusCode::BAD_REQUEST, 0, started);
-            return crate::proxy::problem(StatusCode::BAD_REQUEST, "invalid background job identity");
+            return crate::proxy::problem(
+                StatusCode::BAD_REQUEST,
+                "invalid background job identity",
+            );
         }
     };
     parts.headers.remove(BACKGROUND_JOB_HEADER);
@@ -701,8 +731,14 @@ pub async fn forward(
         }
     }
     let filter = ToolFilter::new(tools, policy.clone(), &server);
-    if let RequestDecision::Refuse(errors) =
-        decide_request(filter.tools(), policy.as_ref(), &server, &bytes, background.as_ref()).await
+    if let RequestDecision::Refuse(errors) = decide_request(
+        filter.tools(),
+        policy.as_ref(),
+        &server,
+        &bytes,
+        background.as_ref(),
+    )
+    .await
     {
         // A refused call never reaches the upstream.
         crate::proxy::record(

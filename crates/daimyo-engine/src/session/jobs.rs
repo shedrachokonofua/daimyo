@@ -99,7 +99,11 @@ enum AuthorizedOrigin {
     /// The session's current non-superseded running turn.
     ActiveTask { task: TaskId, turn: u32 },
     /// A job this session already registered.
-    ParentJob { job: String, task: String, turn: u32 },
+    ParentJob {
+        job: String,
+        task: String,
+        turn: u32,
+    },
 }
 
 /// Store verdict for one report. Matches `daimyo_store::session_jobs`.
@@ -271,7 +275,10 @@ fn snapshot_output(snapshot: &JobOutputSnapshot, cursor: u64, limit: u32) -> Job
             cursor,
             next_cursor: end,
             eof: snapshot.eof,
-            gap: (cursor > end).then_some(JobOutputGap { from: end, to: cursor }),
+            gap: (cursor > end).then_some(JobOutputGap {
+                from: end,
+                to: cursor,
+            }),
         };
     }
     let from = cursor.max(base);
@@ -287,7 +294,10 @@ fn snapshot_output(snapshot: &JobOutputSnapshot, cursor: u64, limit: u32) -> Job
         cursor,
         next_cursor: from + (stop - start) as u64,
         eof: snapshot.eof && stop == bytes.len(),
-        gap: (cursor < base).then_some(JobOutputGap { from: cursor, to: base }),
+        gap: (cursor < base).then_some(JobOutputGap {
+            from: cursor,
+            to: base,
+        }),
     }
 }
 
@@ -365,9 +375,7 @@ pub async fn stop(
         Ok(_) => Ok((snapshot, StopStatus::Stopping)),
         // Transport or absence leaves intent recorded and pending; an
         // explicit runtime refusal is the caller's error, not a pending ack.
-        Err(problem) if is_missing_incarnation(&problem) => {
-            Ok((snapshot, StopStatus::Pending))
-        }
+        Err(problem) if is_missing_incarnation(&problem) => Ok((snapshot, StopStatus::Pending)),
         Err(problem) => Err(problem),
     }
 }
@@ -391,7 +399,7 @@ impl CompletionBatch {
         if self.deliveries.is_empty() {
             return Err("a completion batch must carry at least one delivery".to_owned());
         }
-        if self.deliveries.len() > DELIVERY_BATCH as usize {
+        if self.deliveries.len() > DELIVERY_BATCH {
             return Err(format!(
                 "a completion batch carries at most {DELIVERY_BATCH} deliveries"
             ));
@@ -451,9 +459,8 @@ async fn acknowledge_consumed(
                 && delivery.job.native_id == reported.native_id
         });
         let Some(delivery) = matching.next() else {
-            return Err(Problem::new(ProblemKind::Conflict).with_detail(
-                "the reporting turn holds no completion for this job",
-            ));
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail("the reporting turn holds no completion for this job"));
         };
         delivery.job
     } else {
@@ -461,16 +468,14 @@ async fn acknowledge_consumed(
             .await
             .map_err(unavailable)?
         else {
-            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(
-                "the reported job id is not on this session",
-            ));
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("the reported job id is not on this session"));
         };
         job
     };
     if stored.generation != reported.generation || stored.native_id != reported.native_id {
-        return Err(Problem::new(ProblemKind::InvalidInput).with_detail(
-            "the reported snapshot does not match the stored job",
-        ));
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail("the reported snapshot does not match the stored job"));
     }
     match store::acknowledge_jobs(conn, session, task, &[stored.id.as_str()])
         .await
@@ -478,9 +483,8 @@ async fn acknowledge_consumed(
     {
         AckOutcome::Delivered | AckOutcome::Duplicate => {}
         AckOutcome::NotClaimed | AckOutcome::Unknown => {
-            return Err(Problem::new(ProblemKind::Conflict).with_detail(
-                "consumedBy does not name the task that claimed this delivery",
-            ));
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail("consumedBy does not name the task that claimed this delivery"));
         }
     }
     Ok(if stored.generation == current {
@@ -504,14 +508,12 @@ pub async fn report(
         return Err(not_session_workload());
     }
     if body.job.session != *session {
-        return Err(Problem::new(ProblemKind::InvalidInput).with_detail(
-            "the report session must match the job snapshot",
-        ));
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail("the report session must match the job snapshot"));
     }
     if body.consumed_by.is_none() && body.generation != body.job.generation {
-        return Err(Problem::new(ProblemKind::InvalidInput).with_detail(
-            "the report generation must match the job snapshot",
-        ));
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail("the report generation must match the job snapshot"));
     }
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     let row = load_row(&mut tx, session).await?;
@@ -564,8 +566,10 @@ pub async fn report(
     let outcome = store::report(&mut tx, session, &stamped)
         .await
         .map_err(|err| match err {
-            daimyo_store::StoreError::InvalidValue { .. } => Problem::new(ProblemKind::InvalidInput)
-                .with_detail("the retained output snapshot regressed or exceeds the retained window"),
+            daimyo_store::StoreError::InvalidValue { .. } => Problem::new(
+                ProblemKind::InvalidInput,
+            )
+            .with_detail("the retained output snapshot regressed or exceeds the retained window"),
             other => unavailable(other),
         })?;
     let (snapshot, applied) = match outcome {
@@ -626,7 +630,11 @@ pub async fn reconcile(
     session: &SessionId,
     url: &url::Url,
 ) -> Result<(), String> {
-    let mut tx = deps.store.engine_tx().await.map_err(|err| err.to_string())?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
     sessions::lock_state(&mut tx, session)
         .await
         .map_err(|err| err.to_string())?;
@@ -669,9 +677,18 @@ pub async fn reconcile(
         },
     )
     .await
-    .map_err(|err| format!("job inventory handshake failed: {}", err.detail.unwrap_or(err.title)))?;
+    .map_err(|err| {
+        format!(
+            "job inventory handshake failed: {}",
+            err.detail.unwrap_or(err.title)
+        )
+    })?;
     handshake(&listed)?;
-    let mut tx = deps.store.engine_tx().await.map_err(|err| err.to_string())?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
     sessions::lock_state(&mut tx, session)
         .await
         .map_err(|err| err.to_string())?;
@@ -702,7 +719,11 @@ pub async fn reconcile(
                     stamped.origin_turn = turn;
                     stamped.parent_job_id = None;
                 }
-                AuthorizedOrigin::ParentJob { job: parent, task, turn } => {
+                AuthorizedOrigin::ParentJob {
+                    job: parent,
+                    task,
+                    turn,
+                } => {
                     stamped.parent_job_id = Some(parent);
                     stamped.origin_task = task;
                     stamped.origin_turn = turn;
@@ -714,7 +735,9 @@ pub async fn reconcile(
         // duplicate of the first adoption.
         let event_id = format!(
             "adopt:{generation}:{}:{}:{}",
-            stamped.native_id, stamped.revision, stamped.state.as_str()
+            stamped.native_id,
+            stamped.revision,
+            stamped.state.as_str()
         );
         let report = JobReport {
             generation: generation.clone(),
@@ -771,8 +794,16 @@ pub async fn reconcile(
 }
 
 /// Forwards one pending stop after adoption. A failed call stays pending.
-pub async fn flush_stops(deps: &EngineDeps, session: &SessionId, url: &url::Url) -> Result<(), String> {
-    let mut tx = deps.store.engine_tx().await.map_err(|err| err.to_string())?;
+pub async fn flush_stops(
+    deps: &EngineDeps,
+    session: &SessionId,
+    url: &url::Url,
+) -> Result<(), String> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
     let Some(generation) = store::generation(&mut tx, session)
         .await
         .map_err(|err| err.to_string())?
@@ -816,7 +847,9 @@ pub async fn lose_generation(
         .map_err(|err| err.to_string())?;
     for job in lost {
         super::job_approvals::cancel(conn, &job.id, "session:lost").await?;
-        emit_job(conn, row, &job).await.map_err(|err| err.detail.unwrap_or(err.title))?;
+        emit_job(conn, row, &job)
+            .await
+            .map_err(|err| err.detail.unwrap_or(err.title))?;
     }
     Ok(())
 }
@@ -842,7 +875,9 @@ pub async fn end_live(
     session: &SessionId,
     state: daimyo_types::jobs::JobState,
 ) -> Result<Vec<BackgroundJob>, String> {
-    store::end_live(conn, session, state).await.map_err(|err| err.to_string())
+    store::end_live(conn, session, state)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 /// Rewind drops pending deliveries whose origin turn was superseded.
@@ -940,9 +975,7 @@ fn handshake(listed: &JobList) -> Result<(), String> {
         .iter()
         .any(|job| !capability.kinds.contains(&job.kind))
     {
-        return Err(
-            "the live runtime listed a job kind its handshake does not support".to_owned(),
-        );
+        return Err("the live runtime listed a job kind its handshake does not support".to_owned());
     }
     Ok(())
 }
@@ -997,7 +1030,12 @@ pub async fn select_next(
     // Owner permission is the session owner's current `session::use`, not the
     // workload token that reported the completion.
     if !owner_may_use(deps, conn, session, &owner).await? {
-        refuse_pending(conn, session, "the session owner may not start a completion turn").await;
+        refuse_pending(
+            conn,
+            session,
+            "the session owner may not start a completion turn",
+        )
+        .await;
         return Ok(None);
     }
     // Refusals are retried only by an explicit authorized admission
@@ -1017,11 +1055,7 @@ pub async fn select_next(
 /// A refused delivery is not runnable: it neither pins the session hot nor
 /// retries on the next poll. Cleared deliveries become pending again when a
 /// later admission re-evaluates them.
-async fn refuse_pending(
-    conn: &mut PgConnection,
-    session: &SessionId,
-    reason: &str,
-) {
+async fn refuse_pending(conn: &mut PgConnection, session: &SessionId, reason: &str) {
     let Ok(ids) = store::pending_ids(conn, session).await else {
         return;
     };
@@ -1133,7 +1167,10 @@ pub async fn refuse_turn_claims(
     if claimed.is_empty() {
         return Ok(());
     }
-    let ids: Vec<&str> = claimed.iter().map(|delivery| delivery.id.as_str()).collect();
+    let ids: Vec<&str> = claimed
+        .iter()
+        .map(|delivery| delivery.id.as_str())
+        .collect();
     store::mark_refused(conn, session, &ids, reason)
         .await
         .map_err(|err| err.to_string())?;
@@ -1141,13 +1178,16 @@ pub async fn refuse_turn_claims(
 }
 
 /// Releases claims held by a turn that ended without a result.
-pub async fn release_turn(conn: &mut PgConnection, session: &SessionId, task: &str) -> Result<(), String> {
+pub async fn release_turn(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    task: &str,
+) -> Result<(), String> {
     store::release_claims(conn, session, task)
         .await
         .map_err(|err| err.to_string())?;
     Ok(())
 }
-
 
 /// Records that `turn` consumed the deliveries attached to its input.
 ///
@@ -1171,7 +1211,11 @@ pub async fn acknowledge_turn(deps: &EngineDeps, turn: &tasks::TaskRow) -> Resul
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let mut tx = deps.store.engine_tx().await.map_err(|err| err.to_string())?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
     let claimed: Vec<String> = store::load_claimed(&mut tx, &session, &turn.id)
         .await
         .map_err(|err| err.to_string())?
@@ -1184,8 +1228,7 @@ pub async fn acknowledge_turn(deps: &EngineDeps, turn: &tasks::TaskRow) -> Resul
         // A batch is settled atomically over the rows this turn still holds.
         // A row it already delivered, or one released and re-claimed by a
         // later turn, is left alone instead of failing the whole batch.
-        let held: std::collections::BTreeSet<&str> =
-            claimed.iter().map(String::as_str).collect();
+        let held: std::collections::BTreeSet<&str> = claimed.iter().map(String::as_str).collect();
         ids.retain(|id| held.contains(id.as_str()));
     }
     if ids.is_empty() {
@@ -1197,7 +1240,10 @@ pub async fn acknowledge_turn(deps: &EngineDeps, turn: &tasks::TaskRow) -> Resul
         .map_err(|err| err.to_string())?;
     if !matches!(outcome, AckOutcome::Delivered | AckOutcome::Duplicate) {
         tx.rollback().await.ok();
-        return Err(format!("job deliveries for turn {} were not claimed by it", turn.id));
+        return Err(format!(
+            "job deliveries for turn {} were not claimed by it",
+            turn.id
+        ));
     }
     tx.commit().await.map_err(|err| err.to_string())?;
     Ok(())
@@ -1268,12 +1314,17 @@ async fn owner_may_use(
     };
     let principal = owner_principal(&row, owner)?;
     let caller = crate::admission::caller_context(conn, &principal).await;
-    Ok(authorize_session(deps, &principal, Action::SessionUse, &row, &caller)
-        .await
-        .is_ok())
+    Ok(
+        authorize_session(deps, &principal, Action::SessionUse, &row, &caller)
+            .await
+            .is_ok(),
+    )
 }
 
-fn owner_principal(row: &daimyo_store::sessions::SessionRow, owner: &str) -> Result<Principal, String> {
+fn owner_principal(
+    row: &daimyo_store::sessions::SessionRow,
+    owner: &str,
+) -> Result<Principal, String> {
     let org = row
         .org_id
         .parse()
@@ -1314,12 +1365,15 @@ pub async fn queue_completion_batch(
         &placeholder,
         i64::try_from(DELIVERY_BATCH).unwrap_or(32),
     )
-        .await
-        .map_err(|err| err.to_string())?;
+    .await
+    .map_err(|err| err.to_string())?;
     if claimed.is_empty() {
         return Ok(None);
     }
-    let mut ids: Vec<&str> = claimed.iter().map(|delivery| delivery.id.as_str()).collect();
+    let mut ids: Vec<&str> = claimed
+        .iter()
+        .map(|delivery| delivery.id.as_str())
+        .collect();
     ids.sort_unstable();
     // A batch whose earlier attempt ended terminal must not be found by an
     // idempotency key that names only the deliveries: the retry is a new
@@ -1370,17 +1424,18 @@ pub async fn queue_completion_batch(
         }
     };
     let task = turn.task.id.clone();
-    let delivery_ids: Vec<&str> = claimed.iter().map(|delivery| delivery.id.as_str()).collect();
-    if let Err(err) = store::reassign_claim(conn, session, &placeholder, task.as_str(), &delivery_ids)
-        .await
+    let delivery_ids: Vec<&str> = claimed
+        .iter()
+        .map(|delivery| delivery.id.as_str())
+        .collect();
+    if let Err(err) =
+        store::reassign_claim(conn, session, &placeholder, task.as_str(), &delivery_ids).await
     {
         let detail = err.to_string();
         refuse_claimed(conn, session, &placeholder, &detail).await;
         return Err(detail);
     }
-    tasks::get(conn, &task)
-        .await
-        .map_err(|err| err.to_string())
+    tasks::get(conn, &task).await.map_err(|err| err.to_string())
 }
 
 /// Refuses the deliveries a not-yet-queued batch holds under `task`.
@@ -1391,7 +1446,10 @@ async fn refuse_claimed(conn: &mut PgConnection, session: &SessionId, task: &str
     if claimed.is_empty() {
         return;
     }
-    let ids: Vec<&str> = claimed.iter().map(|delivery| delivery.id.as_str()).collect();
+    let ids: Vec<&str> = claimed
+        .iter()
+        .map(|delivery| delivery.id.as_str())
+        .collect();
     let _ = store::mark_refused(conn, session, &ids, reason).await;
 }
 
@@ -1413,9 +1471,7 @@ pub async fn emit_job(
         .agent
         .parse::<AgentName>()
         .map_err(crate::session::row_unreadable)?;
-    let session = row
-        .session_id()
-        .map_err(crate::session::row_unreadable)?;
+    let session = row.session_id().map_err(crate::session::row_unreadable)?;
     let event = CloudEvent::new(
         source(&org, &project),
         session_resource(&agent, &session),
@@ -1439,14 +1495,11 @@ async fn live_url(deps: &EngineDeps, handle: Option<Value>) -> Result<url::Url, 
         return Err(Problem::new(ProblemKind::Conflict)
             .with_detail("the session has no live runtime for job output"));
     };
-    match deps
-        .backend
-        .locate(&daimyo_launcher::Handle(handle))
-        .await
-    {
+    match deps.backend.locate(&daimyo_launcher::Handle(handle)).await {
         Ok(Some(url)) => Ok(url),
-        Ok(None) => Err(Problem::new(ProblemKind::Conflict)
-            .with_detail("the session runtime is gone")),
+        Ok(None) => {
+            Err(Problem::new(ProblemKind::Conflict).with_detail("the session runtime is gone"))
+        }
         Err(err) => Err(unavailable(err)),
     }
 }
@@ -1455,17 +1508,21 @@ async fn control_list(client: &A2aClient, params: &JobControlParams) -> Result<J
     client
         .call(CONTROL_METHOD, params)
         .await
-        .map_err(|err| unavailable(err))
+        .map_err(unavailable)
 }
 
-async fn control_output(client: &A2aClient, params: &JobControlParams) -> Result<JobOutput, Problem> {
+async fn control_output(
+    client: &A2aClient,
+    params: &JobControlParams,
+) -> Result<JobOutput, Problem> {
     let output: JobOutput = client
         .call(CONTROL_METHOD, params)
         .await
-        .map_err(|err| unavailable(err))?;
+        .map_err(unavailable)?;
     if output.text.len() > OUTPUT_LIMIT_MAX as usize {
-        return Err(Problem::new(ProblemKind::PayloadTooLarge)
-            .with_detail("job output exceeded 64 KiB"));
+        return Err(
+            Problem::new(ProblemKind::PayloadTooLarge).with_detail("job output exceeded 64 KiB")
+        );
     }
     Ok(output)
 }
@@ -1477,7 +1534,7 @@ async fn control_stop(
     client
         .call(CONTROL_METHOD, params)
         .await
-        .map_err(|err| unavailable(err))
+        .map_err(unavailable)
 }
 
 fn job_not_found(job: &str) -> Problem {
@@ -1526,18 +1583,24 @@ mod store {
         report: &JobReport,
     ) -> daimyo_store::Result<ReportOutcome> {
         match daimyo_store::session_jobs::report(conn, session, report).await? {
-            daimyo_store::session_jobs::JobReportOutcome::Applied(job) => Ok(ReportOutcome::Applied(job)),
+            daimyo_store::session_jobs::JobReportOutcome::Applied(job) => {
+                Ok(ReportOutcome::Applied(job))
+            }
             daimyo_store::session_jobs::JobReportOutcome::Duplicate(job) => {
                 Ok(ReportOutcome::Duplicate(job))
             }
             daimyo_store::session_jobs::JobReportOutcome::StaleGeneration => {
                 Ok(ReportOutcome::StaleGeneration)
             }
-            daimyo_store::session_jobs::JobReportOutcome::Terminal(job) => Ok(ReportOutcome::Terminal(job)),
+            daimyo_store::session_jobs::JobReportOutcome::Terminal(job) => {
+                Ok(ReportOutcome::Terminal(job))
+            }
             daimyo_store::session_jobs::JobReportOutcome::UnknownSession => {
                 Ok(ReportOutcome::UnknownSession)
             }
-            daimyo_store::session_jobs::JobReportOutcome::UnknownParent => Ok(ReportOutcome::UnknownParent),
+            daimyo_store::session_jobs::JobReportOutcome::UnknownParent => {
+                Ok(ReportOutcome::UnknownParent)
+            }
             daimyo_store::session_jobs::JobReportOutcome::Closed => Ok(ReportOutcome::Closed),
         }
     }
@@ -1586,7 +1649,9 @@ mod store {
         native_id: &str,
     ) -> daimyo_store::Result<Option<BackgroundJob>> {
         let jobs = daimyo_store::session_jobs::list(conn, session).await?;
-        Ok(jobs.into_iter().find(|job| job.generation == generation && job.native_id == native_id))
+        Ok(jobs
+            .into_iter()
+            .find(|job| job.generation == generation && job.native_id == native_id))
     }
 
     pub async fn acknowledge_jobs(
@@ -1595,12 +1660,15 @@ mod store {
         task: &str,
         job_ids: &[&str],
     ) -> daimyo_store::Result<AckOutcome> {
-        Ok(match daimyo_store::session_jobs::acknowledge_jobs(conn, session, task, job_ids).await? {
-            daimyo_store::session_jobs::AckOutcome::Delivered => AckOutcome::Delivered,
-            daimyo_store::session_jobs::AckOutcome::NotClaimed => AckOutcome::NotClaimed,
-            daimyo_store::session_jobs::AckOutcome::Duplicate => AckOutcome::Duplicate,
-            daimyo_store::session_jobs::AckOutcome::Unknown => AckOutcome::Unknown,
-        })
+        Ok(
+            match daimyo_store::session_jobs::acknowledge_jobs(conn, session, task, job_ids).await?
+            {
+                daimyo_store::session_jobs::AckOutcome::Delivered => AckOutcome::Delivered,
+                daimyo_store::session_jobs::AckOutcome::NotClaimed => AckOutcome::NotClaimed,
+                daimyo_store::session_jobs::AckOutcome::Duplicate => AckOutcome::Duplicate,
+                daimyo_store::session_jobs::AckOutcome::Unknown => AckOutcome::Unknown,
+            },
+        )
     }
 
     pub async fn load_claimed(
@@ -1610,7 +1678,6 @@ mod store {
     ) -> daimyo_store::Result<Vec<JobDelivery>> {
         daimyo_store::session_jobs::load_claimed(conn, session, task).await
     }
-
 
     pub async fn release_claims(
         conn: &mut PgConnection,
@@ -1628,8 +1695,6 @@ mod store {
     ) -> daimyo_store::Result<Vec<JobDelivery>> {
         daimyo_store::session_jobs::claim_completions(conn, session, task, limit).await
     }
-
-
 
     pub async fn reassign_claim(
         conn: &mut PgConnection,
@@ -1671,7 +1736,6 @@ mod store {
     ) -> daimyo_store::Result<Vec<BackgroundJob>> {
         daimyo_store::session_jobs::end_live(conn, session, state).await
     }
-
 
     pub async fn suppress_origin_turns(
         conn: &mut PgConnection,
@@ -1748,19 +1812,18 @@ mod tests {
         custom: bool,
         spec: Value,
     ) -> daimyo_config::CompiledRevision {
-        let mut compiled: daimyo_config::CompiledRevision =
-            serde_json::from_value(json!({
-                "image": "registry.example/harness@sha256:4f",
-                "contract": "v1",
-                "operations": [],
-                "resources": {"cpu": "1", "memory": "2Gi", "workspace": "4Gi"},
-                "grants": [],
-                "sandboxes": [],
-                "calls": [],
-                "configContents": spec,
-                "contentHash": "test",
-            }))
-            .expect("compiled revision fixture");
+        let mut compiled: daimyo_config::CompiledRevision = serde_json::from_value(json!({
+            "image": "registry.example/harness@sha256:4f",
+            "contract": "v1",
+            "operations": [],
+            "resources": {"cpu": "1", "memory": "2Gi", "workspace": "4Gi"},
+            "grants": [],
+            "sandboxes": [],
+            "calls": [],
+            "configContents": spec,
+            "contentHash": "test",
+        }))
+        .expect("compiled revision fixture");
         compiled.harness = kind;
         compiled.harness_image_custom = custom;
         compiled
@@ -1780,7 +1843,11 @@ mod tests {
     fn opted_in_sessions_advertise_the_shipped_adapter_kinds() {
         let spec = json!({"harness": {"backgroundJobs": {"enabled": true, "budgetUsd": 5.0}}});
         assert!(opted_in(&spec));
-        let omp = compiled_with(Some(daimyo_types::crd::HarnessKind::Omp), false, spec.clone());
+        let omp = compiled_with(
+            Some(daimyo_types::crd::HarnessKind::Omp),
+            false,
+            spec.clone(),
+        );
         assert_eq!(
             capability(&omp).kinds,
             vec![JobKind::Agent, JobKind::Command]
@@ -1820,5 +1887,4 @@ mod tests {
         };
         assert!(handshake(&proven).is_ok());
     }
-
 }

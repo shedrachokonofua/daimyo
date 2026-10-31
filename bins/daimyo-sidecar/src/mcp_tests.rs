@@ -463,8 +463,14 @@ async fn malformed_background_identity_never_reaches_upstream() {
                 "jsonrpc": "2.0", "id": 7, "method": "tools/call",
                 "params": {"name": "browser_open", "arguments": {}}
             }))
-            .send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "identity {identity:?}");
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "identity {identity:?}"
+        );
     }
     let request = serde_json::json!({
         "jsonrpc": "2.0", "id": 7, "method": "tools/call",
@@ -474,13 +480,19 @@ async fn malformed_background_identity_never_reaches_upstream() {
         .post(format!("http://127.0.0.1:{}/web/mcp", ports::MCP))
         .header("x-daimyo-background-job", "generation first")
         .header("x-daimyo-background-job", "generation second")
-        .json(&request).send().await.unwrap();
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(upstream.request_count().await, 0);
     let response = client
         .post(format!("http://127.0.0.1:{}/web/mcp", ports::MCP))
         .header("x-daimyo-background-job", "generation native")
-        .json(&request).send().await.unwrap();
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(upstream.request_count().await, 1);
     assert_eq!(*upstream.background_job.lock().await, None);

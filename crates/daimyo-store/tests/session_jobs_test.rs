@@ -7,14 +7,12 @@ use chrono::{Duration as ChronoDuration, Utc};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 
-use daimyo_store::session_jobs::{
-    self, AckOutcome, JobReportOutcome, StopOutcome,
-};
+use daimyo_store::StoreError;
+use daimyo_store::session_jobs::{self, AckOutcome, JobReportOutcome, StopOutcome};
 use daimyo_store::sessions::{self, NewSession};
 use daimyo_store::{Store, create_test_database};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId};
 use daimyo_types::jobs::{BackgroundJob, JobKind, JobOutputSnapshot, JobReport, JobState};
-use daimyo_store::StoreError;
 use daimyo_types::session::SessionState;
 
 fn base_url() -> String {
@@ -101,11 +99,7 @@ fn report(job: BackgroundJob, event: &str) -> JobReport {
     }
 }
 
-fn report_with_output(
-    mut job: BackgroundJob,
-    event: &str,
-    output: JobOutputSnapshot,
-) -> JobReport {
+fn report_with_output(mut job: BackgroundJob, event: &str, output: JobOutputSnapshot) -> JobReport {
     job.output_snapshot = Some(output);
     report(job, event)
 }
@@ -141,7 +135,10 @@ async fn a_duplicate_report_returns_the_stored_snapshot() {
     let first = session_jobs::report(
         &mut conn,
         &id,
-        &report(job(SESSION, "gen-1", "native-1", JobState::Running), "evt-1"),
+        &report(
+            job(SESSION, "gen-1", "native-1", JobState::Running),
+            "evt-1",
+        ),
     )
     .await
     .expect("report");
@@ -171,12 +168,20 @@ async fn a_stale_generation_is_refused() {
     let outcome = session_jobs::report(
         &mut conn,
         &id,
-        &report(job(SESSION, "gen-old", "native-1", JobState::Running), "evt-1"),
+        &report(
+            job(SESSION, "gen-old", "native-1", JobState::Running),
+            "evt-1",
+        ),
     )
     .await
     .expect("report");
     assert_eq!(outcome, JobReportOutcome::StaleGeneration);
-    assert!(session_jobs::list(&mut conn, &id).await.expect("list").is_empty());
+    assert!(
+        session_jobs::list(&mut conn, &id)
+            .await
+            .expect("list")
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -186,7 +191,10 @@ async fn a_terminal_job_cannot_restart_but_can_enrich_output() {
     session_jobs::report(
         &mut conn,
         &id,
-        &report(job(SESSION, "gen-1", "native-1", JobState::Running), "evt-1"),
+        &report(
+            job(SESSION, "gen-1", "native-1", JobState::Running),
+            "evt-1",
+        ),
     )
     .await
     .expect("start");
@@ -205,7 +213,10 @@ async fn a_terminal_job_cannot_restart_but_can_enrich_output() {
     let reversed = session_jobs::report(
         &mut conn,
         &id,
-        &report(job(SESSION, "gen-1", "native-1", JobState::Running), "evt-3"),
+        &report(
+            job(SESSION, "gen-1", "native-1", JobState::Running),
+            "evt-3",
+        ),
     )
     .await
     .expect("reverse");
@@ -236,11 +247,13 @@ async fn stop_and_completion_race_keeps_the_observed_terminal_state() {
     let JobReportOutcome::Applied(started) = session_jobs::report(
         &mut conn,
         &id,
-        &report(job(SESSION, "gen-1", "native-1", JobState::Running), "evt-1"),
+        &report(
+            job(SESSION, "gen-1", "native-1", JobState::Running),
+            "evt-1",
+        ),
     )
     .await
-    .expect("start")
-    else {
+    .expect("start") else {
         panic!("start");
     };
     let StopOutcome::Stopping(stopping) = session_jobs::stop(&mut conn, &id, &started.id)
@@ -318,7 +331,10 @@ async fn replacing_a_generation_loses_only_that_generation() {
     session_jobs::report(
         &mut conn,
         &id,
-        &report(job(SESSION, "gen-1", "native-1", JobState::Running), "evt-1"),
+        &report(
+            job(SESSION, "gen-1", "native-1", JobState::Running),
+            "evt-1",
+        ),
     )
     .await
     .expect("start");
@@ -374,7 +390,10 @@ async fn the_api_role_cannot_read_another_orgs_jobs() {
     session_jobs::report(
         &mut conn,
         &id,
-        &report(job(SESSION, "gen-1", "native-1", JobState::Running), "evt-1"),
+        &report(
+            job(SESSION, "gen-1", "native-1", JobState::Running),
+            "evt-1",
+        ),
     )
     .await
     .expect("report");
@@ -405,7 +424,10 @@ async fn a_live_job_is_not_an_eviction_victim_or_idle() {
     session_jobs::report(
         &mut conn,
         &id,
-        &report(job(SESSION, "gen-1", "native-1", JobState::Running), "evt-1"),
+        &report(
+            job(SESSION, "gen-1", "native-1", JobState::Running),
+            "evt-1",
+        ),
     )
     .await
     .expect("start");
@@ -437,18 +459,27 @@ async fn the_same_native_id_does_not_collide_across_sessions_or_generations() {
     )
     .await
     .expect("first");
-    let JobReportOutcome::Applied(first) = first else { panic!("first"); };
+    let JobReportOutcome::Applied(first) = first else {
+        panic!("first");
+    };
     let second = session_jobs::report(
         &mut conn,
         &other_id,
-        &report(job(other_id.as_str(), "gen-1", "child", JobState::Running), "evt-1"),
+        &report(
+            job(other_id.as_str(), "gen-1", "child", JobState::Running),
+            "evt-1",
+        ),
     )
     .await
     .expect("second");
-    let JobReportOutcome::Applied(second) = second else { panic!("second"); };
+    let JobReportOutcome::Applied(second) = second else {
+        panic!("second");
+    };
     assert_ne!(first.id, second.id);
     assert_ne!(first.id, "job-child");
-    sessions::replace_job_generation(&mut conn, &id, "gen-2").await.expect("replace");
+    sessions::replace_job_generation(&mut conn, &id, "gen-2")
+        .await
+        .expect("replace");
     let restarted = session_jobs::report(
         &mut conn,
         &id,
@@ -456,7 +487,9 @@ async fn the_same_native_id_does_not_collide_across_sessions_or_generations() {
     )
     .await
     .expect("restart");
-    let JobReportOutcome::Applied(restarted) = restarted else { panic!("restart"); };
+    let JobReportOutcome::Applied(restarted) = restarted else {
+        panic!("restart");
+    };
     assert_ne!(restarted.id, first.id);
 }
 
@@ -467,16 +500,27 @@ async fn a_running_report_cannot_reverse_a_stop() {
     let JobReportOutcome::Applied(started) = session_jobs::report(
         &mut conn,
         &id,
-        &report(job(SESSION, "gen-1", "native-1", JobState::Running), "evt-1"),
+        &report(
+            job(SESSION, "gen-1", "native-1", JobState::Running),
+            "evt-1",
+        ),
     )
     .await
-    .expect("start") else { panic!("start"); };
-    session_jobs::stop(&mut conn, &id, &started.id).await.expect("stop");
+    .expect("start") else {
+        panic!("start");
+    };
+    session_jobs::stop(&mut conn, &id, &started.id)
+        .await
+        .expect("stop");
     let mut progress = job(SESSION, "gen-1", "native-1", JobState::Running);
     progress.output_cursor = Some(9);
-    let JobReportOutcome::Applied(still) = session_jobs::report(&mut conn, &id, &report(progress, "evt-2"))
-        .await
-        .expect("progress") else { panic!("progress"); };
+    let JobReportOutcome::Applied(still) =
+        session_jobs::report(&mut conn, &id, &report(progress, "evt-2"))
+            .await
+            .expect("progress")
+    else {
+        panic!("progress");
+    };
     assert_eq!(still.state, JobState::Stopping);
     assert_eq!(still.output_cursor, Some(9));
 }
@@ -486,7 +530,12 @@ async fn a_failed_turn_releases_its_claim_and_a_batch_stops_at_thirty_two() {
     let (_url, mut conn) = fresh_conn().await;
     let id = ready(&mut conn).await;
     for index in 0..33 {
-        let mut done = job(SESSION, "gen-1", &format!("native-{index}"), JobState::Succeeded);
+        let mut done = job(
+            SESSION,
+            "gen-1",
+            &format!("native-{index}"),
+            JobState::Succeeded,
+        );
         done.exit_code = Some(0);
         session_jobs::report(&mut conn, &id, &report(done, &format!("evt-{index}")))
             .await
@@ -496,9 +545,16 @@ async fn a_failed_turn_releases_its_claim_and_a_batch_stops_at_thirty_two() {
         .await
         .expect("claim");
     assert_eq!(claimed.len(), 32);
-    let held = session_jobs::load_claimed(&mut conn, &id, "task-1").await.expect("held");
+    let held = session_jobs::load_claimed(&mut conn, &id, "task-1")
+        .await
+        .expect("held");
     assert_eq!(held.len(), 32);
-    assert_eq!(session_jobs::release_claims(&mut conn, &id, "task-1").await.expect("release"), 32);
+    assert_eq!(
+        session_jobs::release_claims(&mut conn, &id, "task-1")
+            .await
+            .expect("release"),
+        32
+    );
     let retried = session_jobs::claim_completions(&mut conn, &id, "task-2", 32)
         .await
         .expect("retry");
@@ -509,7 +565,9 @@ async fn a_failed_turn_releases_its_claim_and_a_batch_stops_at_thirty_two() {
     assert_eq!(remainder.len(), 1);
     let job_id = retried[0].job.id.as_str();
     assert_eq!(
-        session_jobs::acknowledge_jobs(&mut conn, &id, "task-2", &[job_id]).await.expect("ack"),
+        session_jobs::acknowledge_jobs(&mut conn, &id, "task-2", &[job_id])
+            .await
+            .expect("ack"),
         AckOutcome::Delivered
     );
 }
@@ -520,18 +578,23 @@ async fn a_dropped_origin_cannot_recreate_its_delivery_when_the_job_finishes() {
     let id = ready(&mut conn).await;
     let mut live = job(SESSION, "gen-1", "native-1", JobState::Running);
     live.origin_turn = 2;
-    session_jobs::report(&mut conn, &id, &report(live, "evt-1")).await.expect("start");
-    session_jobs::suppress_origin_turns(&mut conn, &id, &[2]).await.expect("rewind");
+    session_jobs::report(&mut conn, &id, &report(live, "evt-1"))
+        .await
+        .expect("start");
+    session_jobs::suppress_origin_turns(&mut conn, &id, &[2])
+        .await
+        .expect("rewind");
     let mut done = job(SESSION, "gen-1", "native-1", JobState::Succeeded);
     done.origin_turn = 2;
     done.exit_code = Some(0);
-    session_jobs::report(&mut conn, &id, &report(done, "evt-2")).await.expect("finish");
+    session_jobs::report(&mut conn, &id, &report(done, "evt-2"))
+        .await
+        .expect("finish");
     let claimed = session_jobs::claim_completions(&mut conn, &id, "task-1", 32)
         .await
         .expect("claim");
     assert!(claimed.is_empty());
 }
-
 
 #[tokio::test]
 async fn refused_deliveries_are_not_busy_or_claimable_until_explicitly_cleared() {
@@ -542,9 +605,15 @@ async fn refused_deliveries_are_not_busy_or_claimable_until_explicitly_cleared()
     session_jobs::report(&mut conn, &id, &report(done, "evt-1"))
         .await
         .expect("finish");
-    let pending = session_jobs::pending_delivery_ids(&mut conn, &id).await.expect("pending");
+    let pending = session_jobs::pending_delivery_ids(&mut conn, &id)
+        .await
+        .expect("pending");
     assert_eq!(pending.len(), 1);
-    assert!(session_jobs::busy(&mut conn, &id).await.expect("busy before refusal"));
+    assert!(
+        session_jobs::busy(&mut conn, &id)
+            .await
+            .expect("busy before refusal")
+    );
 
     assert_eq!(
         session_jobs::mark_delivery_refused(
@@ -557,18 +626,34 @@ async fn refused_deliveries_are_not_busy_or_claimable_until_explicitly_cleared()
         .expect("refuse"),
         1
     );
-    assert!(session_jobs::pending_delivery_ids(&mut conn, &id).await.expect("pending after").is_empty());
+    assert!(
+        session_jobs::pending_delivery_ids(&mut conn, &id)
+            .await
+            .expect("pending after")
+            .is_empty()
+    );
     assert_eq!(
-        session_jobs::refused_delivery_ids(&mut conn, &id).await.expect("refused"),
+        session_jobs::refused_delivery_ids(&mut conn, &id)
+            .await
+            .expect("refused"),
         pending
     );
-    assert!(!session_jobs::busy(&mut conn, &id).await.expect("busy after refusal"));
-    assert!(session_jobs::claim_completions(&mut conn, &id, "task-1", 32)
-        .await
-        .expect("claim refused")
-        .is_empty());
+    assert!(
+        !session_jobs::busy(&mut conn, &id)
+            .await
+            .expect("busy after refusal")
+    );
+    assert!(
+        session_jobs::claim_completions(&mut conn, &id, "task-1", 32)
+            .await
+            .expect("claim refused")
+            .is_empty()
+    );
     let jobs = session_jobs::list(&mut conn, &id).await.expect("jobs");
-    assert_eq!(jobs[0].delivery_error.as_deref(), Some("session budget exhausted"));
+    assert_eq!(
+        jobs[0].delivery_error.as_deref(),
+        Some("session budget exhausted")
+    );
 
     // A new applied output/lifecycle report must not revive the refusal.
     let mut richer = job(SESSION, "gen-1", "native-1", JobState::Succeeded);
@@ -578,13 +663,17 @@ async fn refused_deliveries_are_not_busy_or_claimable_until_explicitly_cleared()
         .await
         .expect("enrich while refused");
     assert_eq!(
-        session_jobs::refused_delivery_ids(&mut conn, &id).await.expect("still refused"),
+        session_jobs::refused_delivery_ids(&mut conn, &id)
+            .await
+            .expect("still refused"),
         pending
     );
-    assert!(session_jobs::claim_completions(&mut conn, &id, "task-1", 32)
-        .await
-        .expect("claim still refused")
-        .is_empty());
+    assert!(
+        session_jobs::claim_completions(&mut conn, &id, "task-1", 32)
+            .await
+            .expect("claim still refused")
+            .is_empty()
+    );
 
     assert_eq!(
         session_jobs::clear_delivery_refusal(&mut conn, &id, &[pending[0].as_str()])
@@ -593,11 +682,19 @@ async fn refused_deliveries_are_not_busy_or_claimable_until_explicitly_cleared()
         1
     );
     assert_eq!(
-        session_jobs::pending_delivery_ids(&mut conn, &id).await.expect("pending cleared"),
+        session_jobs::pending_delivery_ids(&mut conn, &id)
+            .await
+            .expect("pending cleared"),
         pending
     );
-    assert!(session_jobs::busy(&mut conn, &id).await.expect("busy after clear"));
-    let jobs = session_jobs::list(&mut conn, &id).await.expect("jobs after clear");
+    assert!(
+        session_jobs::busy(&mut conn, &id)
+            .await
+            .expect("busy after clear")
+    );
+    let jobs = session_jobs::list(&mut conn, &id)
+        .await
+        .expect("jobs after clear");
     assert_eq!(jobs[0].delivery_error, None);
     let claimed = session_jobs::claim_completions(&mut conn, &id, "task-1", 32)
         .await
@@ -630,10 +727,12 @@ async fn refusing_a_claimed_delivery_unclaims_it() {
         .expect("refuse claimed"),
         1
     );
-    assert!(session_jobs::load_claimed(&mut conn, &id, "task-1")
-        .await
-        .expect("claimed after refusal")
-        .is_empty());
+    assert!(
+        session_jobs::load_claimed(&mut conn, &id, "task-1")
+            .await
+            .expect("claimed after refusal")
+            .is_empty()
+    );
     assert_eq!(
         session_jobs::acknowledge(&mut conn, &id, "task-1", &[claimed[0].id.as_str()])
             .await
@@ -659,24 +758,38 @@ async fn output_snapshots_are_bounded_monotone_and_preserved_when_omitted() {
     let (_url, mut conn) = fresh_conn().await;
     let id = ready(&mut conn).await;
     let live = job(SESSION, "gen-1", "native-1", JobState::Running);
-    let first = JobOutputSnapshot { base_cursor: 4, text: "tail".into(), eof: false };
-    let JobReportOutcome::Applied(started) =
-        session_jobs::report(&mut conn, &id, &report_with_output(live, "evt-1", first.clone()))
-            .await
-            .expect("start with output")
-    else { panic!("start with output"); };
+    let first = JobOutputSnapshot {
+        base_cursor: 4,
+        text: "tail".into(),
+        eof: false,
+    };
+    let JobReportOutcome::Applied(started) = session_jobs::report(
+        &mut conn,
+        &id,
+        &report_with_output(live, "evt-1", first.clone()),
+    )
+    .await
+    .expect("start with output") else {
+        panic!("start with output");
+    };
     assert_eq!(started.output_snapshot, Some(first));
 
     let mut progressed = job(SESSION, "gen-1", "native-1", JobState::Running);
     progressed.output_cursor = Some(12);
-    let second = JobOutputSnapshot { base_cursor: 8, text: "more".into(), eof: false };
+    let second = JobOutputSnapshot {
+        base_cursor: 8,
+        text: "more".into(),
+        eof: false,
+    };
     let JobReportOutcome::Applied(updated) = session_jobs::report(
         &mut conn,
         &id,
         &report_with_output(progressed, "evt-2", second.clone()),
     )
     .await
-    .expect("progress output") else { panic!("progress output"); };
+    .expect("progress output") else {
+        panic!("progress output");
+    };
     assert_eq!(updated.output_snapshot, Some(second.clone()));
 
     // Omission preserves the durable window.
@@ -686,21 +799,35 @@ async fn output_snapshots_are_bounded_monotone_and_preserved_when_omitted() {
         session_jobs::report(&mut conn, &id, &report(omitted, "evt-3"))
             .await
             .expect("omitted output")
-    else { panic!("omitted output"); };
+    else {
+        panic!("omitted output");
+    };
     assert_eq!(kept.output_snapshot, Some(second));
 
     // End regression and EOF regression reject the whole report.
-    let backward = JobOutputSnapshot { base_cursor: 8, text: "x".into(), eof: false };
+    let backward = JobOutputSnapshot {
+        base_cursor: 8,
+        text: "x".into(),
+        eof: false,
+    };
     let err = session_jobs::report(
         &mut conn,
         &id,
-        &report_with_output(job(SESSION, "gen-1", "native-1", JobState::Running), "evt-4", backward),
+        &report_with_output(
+            job(SESSION, "gen-1", "native-1", JobState::Running),
+            "evt-4",
+            backward,
+        ),
     )
     .await
     .expect_err("backward output");
     assert!(matches!(err, StoreError::InvalidValue { .. }), "{err:?}");
 
-    let done_output = JobOutputSnapshot { base_cursor: 12, text: String::new(), eof: true };
+    let done_output = JobOutputSnapshot {
+        base_cursor: 12,
+        text: String::new(),
+        eof: true,
+    };
     let mut done = job(SESSION, "gen-1", "native-1", JobState::Succeeded);
     done.exit_code = Some(0);
     let JobReportOutcome::Applied(finished) = session_jobs::report(
@@ -709,9 +836,15 @@ async fn output_snapshots_are_bounded_monotone_and_preserved_when_omitted() {
         &report_with_output(done, "evt-5", done_output.clone()),
     )
     .await
-    .expect("finish output") else { panic!("finish output"); };
+    .expect("finish output") else {
+        panic!("finish output");
+    };
     assert_eq!(finished.output_snapshot, Some(done_output));
-    let reopen_eof = JobOutputSnapshot { base_cursor: 12, text: String::new(), eof: false };
+    let reopen_eof = JobOutputSnapshot {
+        base_cursor: 12,
+        text: String::new(),
+        eof: false,
+    };
     let mut same_terminal = job(SESSION, "gen-1", "native-1", JobState::Succeeded);
     same_terminal.exit_code = Some(0);
     let err = session_jobs::report(
@@ -732,10 +865,20 @@ async fn output_snapshots_are_bounded_monotone_and_preserved_when_omitted() {
     let err = session_jobs::report(
         &mut conn,
         &id,
-        &report_with_output(job(SESSION, "gen-1", "native-2", JobState::Running), "evt-7", huge),
+        &report_with_output(
+            job(SESSION, "gen-1", "native-2", JobState::Running),
+            "evt-7",
+            huge,
+        ),
     )
     .await
     .expect_err("huge output");
     assert!(matches!(err, StoreError::InvalidValue { .. }), "{err:?}");
-    assert_eq!(session_jobs::list(&mut conn, &id).await.expect("list").len(), 1);
+    assert_eq!(
+        session_jobs::list(&mut conn, &id)
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
 }

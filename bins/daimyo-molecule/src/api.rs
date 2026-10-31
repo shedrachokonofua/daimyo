@@ -439,7 +439,10 @@ async fn rpc(
             Err(message) => Err(rpc_error(message)),
         },
         "daimyo/jobs" => match decode::<JobControl>(params) {
-            Ok(control) => job_control(&run, control).await.map(Reply::Json).map_err(rpc_error),
+            Ok(control) => job_control(&run, control)
+                .await
+                .map(Reply::Json)
+                .map_err(rpc_error),
             Err(message) => Err(rpc_error(message)),
         },
         _ => Err(JsonRpcError::new(CODE_METHOD_NOT_FOUND, "method not found")),
@@ -480,17 +483,27 @@ async fn job_control(run: &crate::run::Run, control: JobControl) -> Result<Value
         return Err("stale job generation".to_string());
     }
     match control.action.as_str() {
-        "list" => Ok(json!({ "backgroundJobs": run.job_capability(), "jobs": run.list_jobs().await })),
+        "list" => {
+            Ok(json!({ "backgroundJobs": run.job_capability(), "jobs": run.list_jobs().await }))
+        }
         "output" => {
-            let id = control.job_id.ok_or_else(|| "jobId is required".to_string())?;
+            let id = control
+                .job_id
+                .ok_or_else(|| "jobId is required".to_string())?;
             let output = run
-                .job_output(&id, control.cursor.unwrap_or(0), control.limit.unwrap_or(65_536))
+                .job_output(
+                    &id,
+                    control.cursor.unwrap_or(0),
+                    control.limit.unwrap_or(65_536),
+                )
                 .await
                 .ok_or_else(|| "job not found".to_string())?;
             serde_json::to_value(output).map_err(|error| error.to_string())
         }
         "stop" => {
-            let id = control.job_id.ok_or_else(|| "jobId is required".to_string())?;
+            let id = control
+                .job_id
+                .ok_or_else(|| "jobId is required".to_string())?;
             let job = run
                 .stop_job(&id)
                 .await
@@ -500,7 +513,6 @@ async fn job_control(run: &crate::run::Run, control: JobControl) -> Result<Value
         other => Err(format!("unknown job action {other}")),
     }
 }
-
 
 fn task_json(task: daimyo_a2a::Task) -> Reply {
     Reply::Json(serde_json::to_value(task).expect("a task is JSON"))
@@ -588,4 +600,3 @@ mod tests {
         assert_eq!(control.job_id.as_deref(), Some("job-1"));
     }
 }
-

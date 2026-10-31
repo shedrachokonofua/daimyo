@@ -489,7 +489,8 @@ impl Approvals {
         call: ToolCall,
         timeout: Option<Duration>,
     ) -> Result<ToolCallOutcome, Problem> {
-        self.park_with_origin(principal, workload, call, timeout, None).await
+        self.park_with_origin(principal, workload, call, timeout, None)
+            .await
     }
 
     /// Parks a call, optionally naming the background job that made it.
@@ -735,10 +736,17 @@ impl Approvals {
     ) -> Result<(), Problem> {
         self.check_workload_principal(principal, workload)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let origin = match (call.background_generation.as_deref(), call.background_native_id.as_deref()) {
+        let origin = match (
+            call.background_generation.as_deref(),
+            call.background_native_id.as_deref(),
+        ) {
             (Some(generation), Some(native_id)) => Some((generation, native_id)),
             (None, None) => None,
-            _ => return Err(conflict("a background call requires both generation and native id")),
+            _ => {
+                return Err(conflict(
+                    "a background call requires both generation and native id",
+                ));
+            }
         };
         let (row, _, _) = self
             .tool_call_origin(&mut tx, principal, workload, origin)
@@ -904,15 +912,19 @@ impl Approvals {
             }
             (Workload::Session(session), Some((generation, native_id))) => {
                 let session_row = self.session_workload(tx, principal, session).await?;
-                let origin_task =
-                    approvals::live_job_origin(tx, session.as_str(), generation, native_id)
-                        .await
-                        .map_err(into_problem)?
-                        .ok_or_else(|| {
-                            conflict(format!(
-                                "session {session} has no live job {native_id} in generation {generation}"
-                            ))
-                        })?;
+                let origin_task = approvals::live_job_origin(
+                    tx,
+                    session.as_str(),
+                    generation,
+                    native_id,
+                )
+                .await
+                .map_err(into_problem)?
+                .ok_or_else(|| {
+                    conflict(format!(
+                        "session {session} has no live job {native_id} in generation {generation}"
+                    ))
+                })?;
                 let task_id = origin_task.parse().map_err(into_problem)?;
                 let row = tasks::get(tx, &task_id)
                     .await
@@ -933,7 +945,6 @@ impl Approvals {
             }
         }
     }
-
 
     async fn session_workload(
         &self,

@@ -22,10 +22,10 @@ pub mod rewind;
 pub mod workspace;
 pub use fork::ForkSession;
 pub use rewind::{Restore, Rewind, RewindMessage, RewindSession};
+mod job_approvals;
+pub mod jobs;
 mod supervise;
 mod transcript;
-pub mod jobs;
-mod job_approvals;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -723,7 +723,8 @@ impl Sessions {
             &parse::<RevisionId>("revision", &row.revision)?,
         )
         .await?;
-        if jobs::opted_in(&compiled.config_contents) && jobs::pins_hot(&mut tx, id).await.map_err(unavailable)?
+        if jobs::opted_in(&compiled.config_contents)
+            && jobs::pins_hot(&mut tx, id).await.map_err(unavailable)?
         {
             return Err(jobs::rotation_conflict(id));
         }
@@ -741,7 +742,9 @@ impl Sessions {
         let next = load_revision(&mut tx, &org, &agent, &revision).await?;
         let shared_budget = |contents: &serde_json::Value| {
             jobs::opted_in(contents).then(|| {
-                contents.pointer("/harness/backgroundJobs/budgetUsd").and_then(serde_json::Value::as_f64)
+                contents
+                    .pointer("/harness/backgroundJobs/budgetUsd")
+                    .and_then(serde_json::Value::as_f64)
             })
         };
         // A session's provider user and spend baseline share one immutable cap.
@@ -1023,14 +1026,14 @@ async fn queue_turn(
         // A completion turn carries the engine's fixed envelope, not a user
         // prompt: validating it against the operation's prompt schema would
         // reject every batch. Its own typed validation is the whole check.
-        let batch: crate::session::jobs::CompletionBatch =
-            serde_json::from_value(input.clone()).map_err(|err| {
+        let batch: crate::session::jobs::CompletionBatch = serde_json::from_value(input.clone())
+            .map_err(|err| {
                 Problem::new(ProblemKind::InvalidInput)
                     .with_detail(format!("completion envelope is malformed: {err}"))
             })?;
-        batch.validate().map_err(|detail| {
-            Problem::new(ProblemKind::InvalidInput).with_detail(detail)
-        })?;
+        batch
+            .validate()
+            .map_err(|detail| Problem::new(ProblemKind::InvalidInput).with_detail(detail))?;
     } else {
         let validator = jsonschema::validator_for(&operation_spec.input_schema).map_err(|err| {
             Problem::new(ProblemKind::Unavailable).with_detail(format!(
@@ -1577,13 +1580,7 @@ async fn load_row(
 async fn load_view(conn: &mut PgConnection, id: &SessionId) -> Result<SessionView, Problem> {
     let row = load_row(conn, id).await?;
     let mut view = SessionView::from_row(&row)?;
-    let compiled = load_revision(
-        conn,
-        &view.org,
-        &view.agent,
-        &view.revision,
-    )
-    .await?;
+    let compiled = load_revision(conn, &view.org, &view.agent, &view.revision).await?;
     view.background_jobs = jobs::capability(&compiled);
     view.job_counts = jobs::counts(conn, id).await;
     Ok(view)

@@ -847,7 +847,9 @@ async fn finalize_turn(deps: &EngineDeps, task: &TaskId) {
 pub(crate) async fn settle_session_spend(deps: &EngineDeps, session: &SessionId, close: bool) {
     match background_session_budget(deps, session).await {
         Ok(Some(_)) => {
-            if let Err(err) = background::settle_background_session_spend(deps, session, close).await {
+            if let Err(err) =
+                background::settle_background_session_spend(deps, session, close).await
+            {
                 warn!(%session, error = %err, "background session spend settlement failed");
             }
             return;

@@ -616,13 +616,9 @@ impl Guard {
                     .await
                     .map_err(|e| e.to_string())?;
                 let enabled = crate::session::jobs::opted_in(&self.compiled.config_contents);
-                let turn = crate::session::jobs::select_next(
-                    &self.deps,
-                    &mut tx,
-                    &session,
-                    enabled,
-                )
-                .await?;
+                let turn =
+                    crate::session::jobs::select_next(&self.deps, &mut tx, &session, enabled)
+                        .await?;
                 tx.commit().await.map_err(|e| e.to_string())?;
                 turn.map(|turn| (turn, Delivery::Fresh))
             } else {
@@ -724,10 +720,12 @@ impl Guard {
                         Err(err) => return Err(err),
                     }
                 }
-                None if self.evict_requested() && !self.jobs_pin().await? => match self.go_cold().await? {
-                    IdleExit::Cold => return Ok(()),
-                    IdleExit::Pod => {}
-                },
+                None if self.evict_requested() && !self.jobs_pin().await? => {
+                    match self.go_cold().await? {
+                        IdleExit::Cold => return Ok(()),
+                        IdleExit::Pod => {}
+                    }
+                }
                 None if self.idle() && !self.jobs_pin().await? => match self.go_cold().await? {
                     IdleExit::Cold => return Ok(()),
                     IdleExit::Pod => {}
@@ -980,9 +978,10 @@ impl Guard {
                 .map_err(|e| e.to_string())?;
             // The previous process is already gone on this path: ensure_pod
             // only launches when locate returned none or there was no handle.
-            let generation = crate::session::jobs::assign_launch_generation(&mut tx, &session, true, &self.row)
-                .await
-                .map_err(|err| err.detail.unwrap_or(err.title))?;
+            let generation =
+                crate::session::jobs::assign_launch_generation(&mut tx, &session, true, &self.row)
+                    .await
+                    .map_err(|err| err.detail.unwrap_or(err.title))?;
             tx.commit().await.map_err(|e| e.to_string())?;
             Some(generation)
         } else {
@@ -1537,8 +1536,9 @@ impl Guard {
         let Ok(session) = self.session() else {
             return;
         };
-        let _ = crate::session::jobs::refuse_turn_claims(&mut conn, &session, task.as_str(), reason)
-            .await;
+        let _ =
+            crate::session::jobs::refuse_turn_claims(&mut conn, &session, task.as_str(), reason)
+                .await;
     }
 
     /// Relays the turn's stream until it ends, is interrupted, or the deadline hits.
@@ -2154,8 +2154,15 @@ impl Guard {
                 .engine_tx()
                 .await
                 .map_err(|e| e.to_string())?;
-            crate::session::jobs::attach_context(&self.deps, &mut tx, &session, turn, session_context, true)
-                .await?;
+            crate::session::jobs::attach_context(
+                &self.deps,
+                &mut tx,
+                &session,
+                turn,
+                session_context,
+                true,
+            )
+            .await?;
             tx.commit().await.map_err(|e| e.to_string())?;
         }
         Ok(TaskMessage {
@@ -2243,25 +2250,24 @@ impl Guard {
         let mut entries = Vec::new();
         for row in &rows {
             let turn = u32::try_from(row.turn.unwrap_or(0)).unwrap_or(0);
-            let provenance = serde_json::from_value::<daimyo_types::task::TriggerInfo>(
-                row.trigger.clone(),
-            )
-            .ok()
-            .filter(|trigger| trigger.kind == daimyo_types::task::TriggerKind::Job)
-            .map(|_| daimyo_types::jobs::SessionHistoryProvenance {
-                origin: daimyo_types::jobs::SessionTurnOrigin::Job,
-                task: row.id.clone(),
-                job_ids: row
-                    .input
-                    .get("jobIds")
-                    .and_then(|ids| ids.as_array())
-                    .map(|ids| {
-                        ids.iter()
-                            .filter_map(|id| id.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            });
+            let provenance =
+                serde_json::from_value::<daimyo_types::task::TriggerInfo>(row.trigger.clone())
+                    .ok()
+                    .filter(|trigger| trigger.kind == daimyo_types::task::TriggerKind::Job)
+                    .map(|_| daimyo_types::jobs::SessionHistoryProvenance {
+                        origin: daimyo_types::jobs::SessionTurnOrigin::Job,
+                        task: row.id.clone(),
+                        job_ids: row
+                            .input
+                            .get("jobIds")
+                            .and_then(|ids| ids.as_array())
+                            .map(|ids| {
+                                ids.iter()
+                                    .filter_map(|id| id.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    });
             entries.push(SessionHistoryEntry {
                 turn,
                 role: SessionRole::User,
@@ -3786,7 +3792,10 @@ fn agent_env(
     // reuses a ready process instead of paying the CLI's cold start.
     vars.insert(env::SESSION_ID.to_owned(), session.to_string());
     if let Some(generation) = generation {
-        vars.insert(crate::session::jobs::GENERATION_ENV.to_owned(), generation.to_owned());
+        vars.insert(
+            crate::session::jobs::GENERATION_ENV.to_owned(),
+            generation.to_owned(),
+        );
     }
     vars.insert(
         env::MODEL_BASE_URL.to_owned(),

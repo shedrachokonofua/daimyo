@@ -73,7 +73,11 @@ pub struct SessionContext {
     pub history: Option<Vec<SessionHistoryEntry>>,
     /// Completions and the runtime generation for an enabled session (§11a.9).
     /// Absent when background jobs are off: the key is absent rather than null.
-    #[serde(default, rename = "backgroundJobs", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "backgroundJobs",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub background_jobs: Option<SessionBackgroundContext>,
 }
 

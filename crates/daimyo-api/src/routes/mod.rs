@@ -89,10 +89,7 @@ fn authenticated_routes(
             get(sessions::get_session).post(sessions::session_action),
         )
         .route("/v1/sessions/{id}/messages", post(sessions::send_message))
-        .route(
-            "/v1/sessions/{id}/jobs",
-            get(sessions::list_jobs),
-        )
+        .route("/v1/sessions/{id}/jobs", get(sessions::list_jobs))
         .route("/v1/sessions/{id}/job-events", post(sessions::report_job))
         .route(
             "/v1/sessions/{id}/jobs/{job_id}",

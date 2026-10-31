@@ -245,9 +245,7 @@ impl Broker {
         org: &OrgName,
         session: &SessionId,
     ) -> Result<Option<f64>> {
-        self.models
-            .user_spend(&session_user_id(org, session))
-            .await
+        self.models.user_spend(&session_user_id(org, session)).await
     }
 
     /// The Git host a `git` grant points at: the org's `spec.git.baseUrl`, else

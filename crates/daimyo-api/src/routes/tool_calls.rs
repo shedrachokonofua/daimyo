@@ -451,7 +451,10 @@ async fn audit(
         args: Value::Null,
         policy: body.policy,
         background_native_id: body.background_job.as_ref().map(|job| job.id.clone()),
-        background_generation: body.background_job.as_ref().map(|job| job.generation.clone()),
+        background_generation: body
+            .background_job
+            .as_ref()
+            .map(|job| job.generation.clone()),
     };
     match state
         .approvals

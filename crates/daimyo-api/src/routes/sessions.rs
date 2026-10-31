@@ -77,7 +77,6 @@ pub struct JobOutputQuery {
     pub limit: Option<u32>,
 }
 
-
 /// The body of `POST /v1/sessions/{id}/messages` (§14.1).
 #[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -864,7 +863,9 @@ pub async fn stop_job(
     let Ok(session) = session.parse::<SessionId>() else {
         return crate::problem_response(not_found("session", session));
     };
-    match daimyo_engine::session::jobs::stop(&state.engine, &principal, &session, &job_id, None).await {
+    match daimyo_engine::session::jobs::stop(&state.engine, &principal, &session, job_id, None)
+        .await
+    {
         Ok((job, status)) => {
             // Recorded-but-unacknowledged stops are also 202: intent is
             // durable, native acknowledgement is still outstanding.
@@ -878,7 +879,6 @@ pub async fn stop_job(
         Err(problem) => crate::problem_response(problem),
     }
 }
-
 
 /// The body of `POST /v1/sessions/{id}:rewind` (§11a.7).
 #[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]

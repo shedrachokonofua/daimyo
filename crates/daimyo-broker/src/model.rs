@@ -497,13 +497,14 @@ impl Embedder for LiteLlm {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     fn request(shared: Option<SharedUserBudget>) -> ModelKeyRequest {
-        let mut request = ModelKeyRequest::new(Some(1.0), "3900s", vec!["model".into()], BTreeMap::new());
+        let mut request =
+            ModelKeyRequest::new(Some(1.0), "3900s", vec!["model".into()], BTreeMap::new());
         request.shared_user = shared;
         request
     }
@@ -560,20 +561,34 @@ mod tests {
     /// the mounted expectations on drop.
     async fn mount_creation(server: &MockServer, shared: &SharedUserBudget, row: Value) {
         let created = Arc::new(AtomicBool::new(false));
-        Mock::given(method("GET")).and(path("/user/info")).and(query_param("user_id", &shared.id))
-            .respond_with(UserInfo { created: created.clone(), row })
-            .mount(server).await;
-        Mock::given(method("POST")).and(path("/user/new")).and(body_json(json!({
-            "user_id": shared.id, "max_budget": shared.max_budget, "auto_create_key": false
-        }))).respond_with(CreatedFlag(created))
-            .expect(1).mount(server).await;
+        Mock::given(method("GET"))
+            .and(path("/user/info"))
+            .and(query_param("user_id", &shared.id))
+            .respond_with(UserInfo {
+                created: created.clone(),
+                row,
+            })
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/user/new"))
+            .and(body_json(json!({
+                "user_id": shared.id, "max_budget": shared.max_budget, "auto_create_key": false
+            })))
+            .respond_with(CreatedFlag(created))
+            .expect(1)
+            .mount(server)
+            .await;
     }
 
     /// Two keys of one session create the user once and attach to that same cap.
     #[tokio::test]
     async fn two_keys_share_one_user_budget() {
         let server = MockServer::start().await;
-        let shared = SharedUserBudget { id: "daimyo-session:seven30:ses-1".into(), max_budget: 2.5 };
+        let shared = SharedUserBudget {
+            id: "daimyo-session:seven30:ses-1".into(),
+            max_budget: 2.5,
+        };
         mount_creation(&server, &shared, user(&shared.id, 2.5, 1.25)).await;
         Mock::given(method("POST")).and(path("/key/generate")).and(body_json(json!({
             "max_budget": 1.0, "duration": "3900s", "models": ["model"], "metadata": {}, "user_id": shared.id
@@ -589,29 +604,54 @@ mod tests {
     #[tokio::test]
     async fn an_inconsistent_shared_user_fails_closed() {
         let server = MockServer::start().await;
-        let shared = SharedUserBudget { id: "daimyo-session:seven30:ses-1".into(), max_budget: 2.5 };
+        let shared = SharedUserBudget {
+            id: "daimyo-session:seven30:ses-1".into(),
+            max_budget: 2.5,
+        };
         let mut row = user(&shared.id, 9.0, 0.0);
         row["user_info"]["budget_duration"] = json!("30d");
-        Mock::given(method("GET")).and(path("/user/info"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(row)).mount(&server).await;
-        Mock::given(method("POST")).and(path("/key/generate"))
-            .respond_with(ResponseTemplate::new(500)).expect(0).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/user/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(row))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/key/generate"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
         let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
-        let error = gateway.create(request(Some(shared))).await.unwrap_err().to_string();
+        let error = gateway
+            .create(request(Some(shared)))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("does not match"), "{error}");
     }
     /// A reset window the gateway adds while creating is refused before a key.
     #[tokio::test]
     async fn a_gateway_default_reset_after_create_fails_closed() {
         let server = MockServer::start().await;
-        let shared = SharedUserBudget { id: "daimyo-session:seven30:ses-1".into(), max_budget: 2.5 };
+        let shared = SharedUserBudget {
+            id: "daimyo-session:seven30:ses-1".into(),
+            max_budget: 2.5,
+        };
         let mut row = user(&shared.id, 2.5, 0.0);
         row["user_info"]["budget_duration"] = json!("30d");
         mount_creation(&server, &shared, row).await;
-        Mock::given(method("POST")).and(path("/key/generate"))
-            .respond_with(ResponseTemplate::new(500)).expect(0).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/key/generate"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
         let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
-        let error = gateway.create(request(Some(shared))).await.unwrap_err().to_string();
+        let error = gateway
+            .create(request(Some(shared)))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("does not match"), "{error}");
     }
 
@@ -619,13 +659,24 @@ mod tests {
     #[tokio::test]
     async fn a_shared_user_without_spend_is_not_zero() {
         let server = MockServer::start().await;
-        let shared = SharedUserBudget { id: "daimyo-session:seven30:ses-1".into(), max_budget: 2.5 };
+        let shared = SharedUserBudget {
+            id: "daimyo-session:seven30:ses-1".into(),
+            max_budget: 2.5,
+        };
         let mut row = user(&shared.id, 2.5, 0.0);
         row["user_info"].as_object_mut().unwrap().remove("spend");
-        Mock::given(method("GET")).and(path("/user/info")).and(query_param("user_id", &shared.id))
-            .respond_with(ResponseTemplate::new(200).set_body_json(row)).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/user/info"))
+            .and(query_param("user_id", &shared.id))
+            .respond_with(ResponseTemplate::new(200).set_body_json(row))
+            .mount(&server)
+            .await;
         let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
-        let error = gateway.user_spend(&shared.id).await.unwrap_err().to_string();
+        let error = gateway
+            .user_spend(&shared.id)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("did not report spend"), "{error}");
     }
 
@@ -635,7 +686,10 @@ mod tests {
     #[tokio::test]
     async fn a_created_user_without_spend_still_mints_and_spend_fails() {
         let server = MockServer::start().await;
-        let shared = SharedUserBudget { id: "daimyo-session:seven30:ses-1".into(), max_budget: 2.5 };
+        let shared = SharedUserBudget {
+            id: "daimyo-session:seven30:ses-1".into(),
+            max_budget: 2.5,
+        };
         let mut row = user(&shared.id, 2.5, 0.0);
         row["user_info"].as_object_mut().unwrap().remove("spend");
         mount_creation(&server, &shared, row).await;
@@ -645,7 +699,11 @@ mod tests {
             .expect(1).mount(&server).await;
         let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
         gateway.create(request(Some(shared.clone()))).await.unwrap();
-        let error = gateway.user_spend(&shared.id).await.unwrap_err().to_string();
+        let error = gateway
+            .user_spend(&shared.id)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("did not report spend"), "{error}");
     }
 }

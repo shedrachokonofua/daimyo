@@ -50,7 +50,6 @@ pub struct BackgroundJobs {
     pub enabled: bool,
 }
 
-
 /// One served operation.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -396,11 +395,13 @@ mod tests {
             prompt.starts_with("Background work you started in this session has finished."),
             "{prompt}"
         );
-        assert!(prompt.contains("Background job completions admitted into this turn:"), "{prompt}");
         assert!(
-            prompt.contains(
-                "- job native-1 (command \"build\") ended succeeded, exit code 0: built"
-            ),
+            prompt.contains("Background job completions admitted into this turn:"),
+            "{prompt}"
+        );
+        assert!(
+            prompt
+                .contains("- job native-1 (command \"build\") ended succeeded, exit code 0: built"),
             "{prompt}"
         );
         assert!(

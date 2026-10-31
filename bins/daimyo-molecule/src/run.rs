@@ -47,10 +47,7 @@ const CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// Jobs exist only when the revision's compiled `sessions.backgroundJobs` is
 /// on: a session with jobs off must not advertise or accept
 /// `run_in_background`. A task workload never holds a registry.
-fn session_jobs(
-    spec: &LaunchSpec,
-    doc: &HarnessDoc,
-) -> Option<molecule_host::jobs::SessionJobs> {
+fn session_jobs(spec: &LaunchSpec, doc: &HarnessDoc) -> Option<molecule_host::jobs::SessionJobs> {
     (doc.jobs_enabled() && spec.target.workload.session().is_some())
         .then(molecule_host::jobs::SessionJobs::new)
 }
@@ -96,23 +93,34 @@ impl Clone for JobReporter {
 }
 
 impl JobReporter {
-    fn from_spec(spec: &LaunchSpec, work: &Path, journal: Option<Arc<Mutex<Journal>>>, turn: Arc<Mutex<()>>) -> Option<Self> {
+    fn from_spec(
+        spec: &LaunchSpec,
+        work: &Path,
+        journal: Option<Arc<Mutex<Journal>>>,
+        turn: Arc<Mutex<()>>,
+    ) -> Option<Self> {
         let session = spec.target.workload.session()?.clone();
         let generation = spec.env.get("DAIMYO_JOB_GENERATION")?.clone();
         let (upstream, token) = spec.grants.grants.iter().find_map(|grant| match grant {
-            IssuedGrant::DaimyoApi { upstream, token, .. } => Some((upstream.clone(), token.clone())),
+            IssuedGrant::DaimyoApi {
+                upstream, token, ..
+            } => Some((upstream.clone(), token.clone())),
             _ => None,
         })?;
         let spool = work.join(".daimyo/molecule/job-reports.json");
-        let pending: std::collections::BTreeMap<String, daimyo_types::jobs::JobReport> = match std::fs::read(&spool) {
-            Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
-            Err(_) => return None,
-        };
+        let pending: std::collections::BTreeMap<String, daimyo_types::jobs::JobReport> =
+            match std::fs::read(&spool) {
+                Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+                Err(_) => return None,
+            };
         if pending.len() > 512 {
             return None;
         }
-        let pending = pending.into_iter().filter(|(_, report)| report.generation == generation).collect();
+        let pending = pending
+            .into_iter()
+            .filter(|(_, report)| report.generation == generation)
+            .collect();
         Some(Self {
             pending: Arc::new(Mutex::new(pending)),
             registration: Arc::new(Mutex::new(())),
@@ -125,31 +133,49 @@ impl JobReporter {
             generation,
             upstream,
             token,
-            client: reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("job report HTTP client"),
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("job report HTTP client"),
             seen: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             ids: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         })
     }
 
-    async fn persist(&self, reports: &std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>) -> Result<(), String> {
+    async fn persist(
+        &self,
+        reports: &std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>,
+    ) -> Result<(), String> {
         self.persist_at(&self.spool, reports).await
     }
 
-    async fn persist_at(&self, path: &Path, reports: &std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>) -> Result<(), String> {
+    async fn persist_at(
+        &self,
+        path: &Path,
+        reports: &std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>,
+    ) -> Result<(), String> {
         let bytes = serde_json::to_vec(reports).map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(path.parent().expect("spool parent")).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(path.parent().expect("spool parent"))
+            .map_err(|error| error.to_string())?;
         let temporary = path.with_extension("tmp");
         use std::io::Write;
         let mut file = std::fs::File::create(&temporary).map_err(|error| error.to_string())?;
-        file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|error| error.to_string())?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|error| error.to_string())?;
         std::fs::rename(temporary, path).map_err(|error| error.to_string())?;
         std::fs::File::open(path.parent().expect("spool parent"))
-            .and_then(|directory| directory.sync_all()).map_err(|error| error.to_string())?;
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| error.to_string())?;
         self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
-    async fn enqueue(&self, key: String, report: daimyo_types::jobs::JobReport) -> Result<(), String> {
+    async fn enqueue(
+        &self,
+        key: String,
+        report: daimyo_types::jobs::JobReport,
+    ) -> Result<(), String> {
         let mut pending = self.pending.lock().await;
         if pending.len() >= 512 && !pending.contains_key(&key) {
             return Err("background job report spool is full".to_owned());
@@ -175,15 +201,17 @@ impl JobReporter {
                 reporter.flush().await;
                 // Foreground turns own journal segmentation. Archive only
                 // changed idle spool state, not every timer tick or POST.
-                if let Ok(_idle) = reporter.turn.try_lock() {
-                    if reporter.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                        if let Some(journal) = &reporter.journal {
-                            if let Err(error) = journal.lock().await.sync().await {
-                                reporter.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-                                tracing::warn!(%error, "could not journal background reports");
-                            }
-                        }
-                    }
+                if let Ok(_idle) = reporter.turn.try_lock()
+                    && reporter
+                        .dirty
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    && let Some(journal) = &reporter.journal
+                    && let Err(error) = journal.lock().await.sync().await
+                {
+                    reporter
+                        .dirty
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    tracing::warn!(%error, "could not journal background reports");
                 }
             }
         })
@@ -194,11 +222,21 @@ impl JobReporter {
     }
 
     async fn flush_for_task(&self, task: Option<&str>) {
-        let reports: Vec<_> = self.pending.lock().await.iter()
-            .filter(|(_, report)| task.is_none_or(|task| report.consumed_by.as_deref() == Some(task)))
-            .map(|(key, report)| (key.clone(), report.clone())).collect();
+        let reports: Vec<_> = self
+            .pending
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, report)| {
+                task.is_none_or(|task| report.consumed_by.as_deref() == Some(task))
+            })
+            .map(|(key, report)| (key.clone(), report.clone()))
+            .collect();
         for (key, report) in reports {
-            let sent = match (report.consumed_by.as_ref(), report.job.delivery_error.as_ref()) {
+            let sent = match (
+                report.consumed_by.as_ref(),
+                report.job.delivery_error.as_ref(),
+            ) {
                 (Some(_), Some(error)) => Err(error.clone()),
                 _ => self.send_report(&report).await,
             };
@@ -213,9 +251,13 @@ impl JobReporter {
                     }
                     let path = self.spool.with_extension("rejected.json");
                     let rejected = match std::fs::read(&path) {
-                        Ok(bytes) => serde_json::from_slice::<std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>>(&bytes)
-                            .map_err(|error| error.to_string()),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+                        Ok(bytes) => serde_json::from_slice::<
+                            std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>,
+                        >(&bytes)
+                        .map_err(|error| error.to_string()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            Ok(Default::default())
+                        }
                         Err(error) => Err(error.to_string()),
                     };
                     let archived = match rejected {
@@ -223,7 +265,9 @@ impl JobReporter {
                             if let Some(current) = pending.get(&key) {
                                 rejected.insert(key.clone(), current.clone());
                             }
-                            while rejected.len() > 256 { rejected.pop_first(); }
+                            while rejected.len() > 256 {
+                                rejected.pop_first();
+                            }
                             self.persist_at(&path, &rejected).await
                         }
                         Err(error) => Err(error),
@@ -235,14 +279,19 @@ impl JobReporter {
                                 tracing::error!(%error, "could not journal archived receipt removal");
                             }
                         }
-                        Err(error) => tracing::error!(%error, "could not journal refused completion receipt"),
+                        Err(error) => {
+                            tracing::error!(%error, "could not journal refused completion receipt")
+                        }
                     }
                 }
                 tracing::warn!(%error, event_id = %report.event_id, "retaining background job report");
                 continue;
             }
             let mut pending = self.pending.lock().await;
-            if pending.get(&key).is_some_and(|current| current.event_id == report.event_id) {
+            if pending
+                .get(&key)
+                .is_some_and(|current| current.event_id == report.event_id)
+            {
                 pending.remove(&key);
                 if let Err(error) = self.persist(&pending).await {
                     tracing::warn!(%error, "could not journal acknowledged background reports");
@@ -275,10 +324,18 @@ impl JobReporter {
         task: &str,
         turn: u32,
     ) -> Result<Option<daimyo_types::jobs::JobReport>, String> {
-        let signature = format!("{}:{:?}:{}", job_state(snapshot.state).as_str(), snapshot.exit_code, snapshot.output_cursor);
+        let signature = format!(
+            "{}:{:?}:{}",
+            job_state(snapshot.state).as_str(),
+            snapshot.exit_code,
+            snapshot.output_cursor
+        );
         {
             let seen = self.seen.lock().await;
-            if seen.get(&snapshot.native_id).is_some_and(|prior| prior == &signature) {
+            if seen
+                .get(&snapshot.native_id)
+                .is_some_and(|prior| prior == &signature)
+            {
                 return Ok(None);
             }
         }
@@ -345,7 +402,10 @@ impl JobReporter {
             cwd: snapshot.cwd,
             exit_code: snapshot.exit_code,
             summary: snapshot.summary,
-            result: snapshot.result_json.as_deref().and_then(|text| serde_json::from_str(text).ok()),
+            result: snapshot
+                .result_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok()),
             output_cursor: Some(snapshot.output_cursor),
             output_snapshot: snapshot.output_snapshot.map(job_output_snapshot),
             delivery_error: None,
@@ -382,9 +442,20 @@ impl JobReporter {
             .await
             .map_err(|error| format!("job report response: {error}"))?;
         if report.consumed_by.is_none() {
-            let signature = format!("{}:{:?}:{}", report.job.state.as_str(), report.job.exit_code, report.job.output_cursor.unwrap_or(0));
-            self.seen.lock().await.insert(report.job.native_id.clone(), signature);
-            self.ids.lock().await.insert(report.job.native_id.clone(), stored.id.clone());
+            let signature = format!(
+                "{}:{:?}:{}",
+                report.job.state.as_str(),
+                report.job.exit_code,
+                report.job.output_cursor.unwrap_or(0)
+            );
+            self.seen
+                .lock()
+                .await
+                .insert(report.job.native_id.clone(), signature);
+            self.ids
+                .lock()
+                .await
+                .insert(report.job.native_id.clone(), stored.id.clone());
             if report.job.state.is_terminal() {
                 self.reserved.lock().await.remove(&report.job.native_id);
             }
@@ -402,22 +473,29 @@ impl JobReporter {
         deliveries: &[daimyo_types::jobs::JobDelivery],
         task: &str,
     ) -> Result<(), String> {
-        if deliveries.is_empty() { return Ok(()); }
+        if deliveries.is_empty() {
+            return Ok(());
+        }
         let mut pending = self.pending.lock().await;
-        let additional = deliveries.iter().filter(|delivery| !pending.contains_key(&format!("receipt:{}", delivery.id))).count();
+        let additional = deliveries
+            .iter()
+            .filter(|delivery| !pending.contains_key(&format!("receipt:{}", delivery.id)))
+            .count();
         if pending.len() + additional > 512 {
             return Err("background job report spool is full".to_owned());
         }
         for delivery in deliveries {
-            pending.insert(format!("receipt:{}", delivery.id), daimyo_types::jobs::JobReport {
-                generation: self.generation.clone(),
-                event_id: format!("{}:receipt:{task}:{}", self.generation, delivery.id),
-                job: delivery.job.clone(),
-                consumed_by: Some(task.to_string()),
-            });
+            pending.insert(
+                format!("receipt:{}", delivery.id),
+                daimyo_types::jobs::JobReport {
+                    generation: self.generation.clone(),
+                    event_id: format!("{}:receipt:{task}:{}", self.generation, delivery.id),
+                    job: delivery.job.clone(),
+                    consumed_by: Some(task.to_string()),
+                },
+            );
         }
         self.persist(&pending).await
-
     }
 
     async fn snapshot(
@@ -486,11 +564,15 @@ impl molecule_host::jobs::JobObserver for ReportingObserver {
         snapshot: molecule_host::bindings::molecule::agent::types::JobSnapshot,
     ) -> Result<(), String> {
         let _registration = self.reporter.registration.lock().await;
-        if self.reporter.reserved.lock().await.len() + self.reporter.pending.lock().await.len() >= 256 {
+        if self.reporter.reserved.lock().await.len() + self.reporter.pending.lock().await.len()
+            >= 256
+        {
             return Err("background job report retention limit reached".to_owned());
         }
         let native_id = snapshot.native_id.clone();
-        self.reporter.publish(snapshot, &origin.task, origin.turn).await?;
+        self.reporter
+            .publish(snapshot, &origin.task, origin.turn)
+            .await?;
         self.reporter.reserved.lock().await.insert(native_id);
         Ok(())
     }
@@ -504,13 +586,18 @@ impl molecule_host::jobs::JobObserver for ReportingObserver {
         origin: molecule_host::jobs::JobOrigin,
         snapshot: molecule_host::bindings::molecule::agent::types::JobSnapshot,
     ) -> Result<(), String> {
-        if let Some(report) = self.reporter.report(snapshot, &origin.task, origin.turn).await? {
-            self.reporter.enqueue(format!("job:{}", report.job.native_id), report).await?;
+        if let Some(report) = self
+            .reporter
+            .report(snapshot, &origin.task, origin.turn)
+            .await?
+        {
+            self.reporter
+                .enqueue(format!("job:{}", report.job.native_id), report)
+                .await?;
         }
         Ok(())
     }
 }
-
 
 fn job_state(
     state: molecule_host::bindings::molecule::agent::types::JobState,
@@ -702,7 +789,9 @@ impl Run {
             }
             (None, _) => {}
         }
-        let report_retry = reporter.as_ref().filter(|_| jobs.is_some())
+        let report_retry = reporter
+            .as_ref()
+            .filter(|_| jobs.is_some())
             .map(|reporter| reporter.retry(Duration::from_secs(2)));
 
         Ok(Self {
@@ -792,7 +881,6 @@ impl Run {
         self.reporter.as_ref().map(|reporter| reporter.generation())
     }
 
-
     /// What this runtime can actually do with session jobs, for the engine's
     /// fail-closed handshake. Agent and command kinds. A command launched
     /// with a name and a stdout readiness pattern is a service: readiness is
@@ -823,10 +911,7 @@ impl Run {
         };
         let mut out = Vec::new();
         for snapshot in jobs.list().await {
-            let origin = jobs
-                .origin(&snapshot.native_id)
-                .await
-                .unwrap_or_default();
+            let origin = jobs.origin(&snapshot.native_id).await.unwrap_or_default();
             out.push(reporter.snapshot(snapshot, origin).await);
         }
         out
@@ -1217,14 +1302,8 @@ impl Turn {
             return;
         };
         for snapshot in jobs.list().await {
-            let origin = jobs
-                .origin(&snapshot.native_id)
-                .await
-                .unwrap_or_default();
-            if let Err(error) = reporter
-                .publish(snapshot, &origin.task, origin.turn)
-                .await
-            {
+            let origin = jobs.origin(&snapshot.native_id).await.unwrap_or_default();
+            if let Err(error) = reporter.publish(snapshot, &origin.task, origin.turn).await {
                 tracing::warn!(%error, "job snapshot was not accepted; it remains registered");
             }
         }
@@ -1251,19 +1330,17 @@ impl Turn {
         // engine receipt carries the whole snapshot.
         let acknowledged: Vec<_> = deliveries
             .iter()
-            .map(|delivery| {
-                molecule_host::bindings::molecule::agent::types::JobDelivery {
+            .map(
+                |delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
                     id: delivery.id.clone(),
                     native_id: delivery.job.native_id.clone(),
-                }
-            })
+                },
+            )
             .collect();
-        jobs.deliver(&acknowledged, &engine_task.to_string())
+        jobs.deliver(&acknowledged, engine_task.as_ref())
             .await
             .map(|_| ())
     }
-
-
 
     /// Runs the agent once and returns how the turn ended.
     async fn execute(
@@ -1300,10 +1377,11 @@ impl Turn {
         }
 
         let (state, history) = run.session_start(session).await;
-        let input = match render_prompt(&operation, &message.input, &history, deliveries, job_origin) {
-            Ok(prompt) => prompt,
-            Err(error) => return failed(error),
-        };
+        let input =
+            match render_prompt(&operation, &message.input, &history, deliveries, job_origin) {
+                Ok(prompt) => prompt,
+                Err(error) => return failed(error),
+            };
         let remaining = (message.task.deadline - Utc::now())
             .to_std()
             .unwrap_or(Duration::ZERO);
@@ -1459,14 +1537,19 @@ impl Turn {
             self.publish_jobs(jobs).await;
         }
         let outcome = handle.join().await;
-        if !admission.seen.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Some(jobs) = &run.jobs {
-                let placed: Vec<_> = deliveries.iter().map(|delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
-                    id: delivery.id.clone(),
-                    native_id: delivery.job.native_id.clone(),
-                }).collect();
-                jobs.unplace(&placed, &message.task.id.to_string()).await;
-            }
+        if !admission.seen.load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(jobs) = &run.jobs
+        {
+            let placed: Vec<_> = deliveries
+                .iter()
+                .map(
+                    |delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
+                        id: delivery.id.clone(),
+                        native_id: delivery.job.native_id.clone(),
+                    },
+                )
+                .collect();
+            jobs.unplace(&placed, message.task.id.as_ref()).await;
         }
         while let Ok(event) = events_rx.try_recv() {
             self.forward(event, turn_number).await;
@@ -1639,7 +1722,8 @@ mod tests {
                 "createdAt": "2026-10-06T21:15:00Z", "outputCursor": 5,
                 "outputSnapshot": {"baseCursor": 0, "text": "done!", "eof": true}
             }
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1647,14 +1731,20 @@ mod tests {
         let (reporter, reports, server) = reporter_fixture().await;
         let mut report = report_fixture("one");
         report.consumed_by = Some("old-task".to_owned());
-        report.job.delivery_error = Some("job report refused: 409 Conflict released claim".to_owned());
-        reporter.enqueue("receipt:one".to_owned(), report.clone()).await.unwrap();
+        report.job.delivery_error =
+            Some("job report refused: 409 Conflict released claim".to_owned());
+        reporter
+            .enqueue("receipt:one".to_owned(), report.clone())
+            .await
+            .unwrap();
         reporter.flush().await;
         assert!(reporter.pending.lock().await.is_empty());
         assert!(reports.lock().await.is_empty());
-        let rejected: std::collections::BTreeMap<String, daimyo_types::jobs::JobReport> = serde_json::from_slice(
-            &std::fs::read(reporter.spool.with_extension("rejected.json")).unwrap()
-        ).unwrap();
+        let rejected: std::collections::BTreeMap<String, daimyo_types::jobs::JobReport> =
+            serde_json::from_slice(
+                &std::fs::read(reporter.spool.with_extension("rejected.json")).unwrap(),
+            )
+            .unwrap();
         assert_eq!(rejected["receipt:one"], report);
         reporter.flush().await;
         assert!(reports.lock().await.is_empty());
@@ -1662,30 +1752,50 @@ mod tests {
         std::fs::remove_dir_all(reporter.spool.parent().unwrap()).unwrap();
     }
 
-    async fn reporter_fixture() -> (JobReporter, Arc<Mutex<Vec<daimyo_types::jobs::JobReport>>>, tokio::task::JoinHandle<()>) {
+    async fn reporter_fixture() -> (
+        JobReporter,
+        Arc<Mutex<Vec<daimyo_types::jobs::JobReport>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let reports = Arc::new(Mutex::new(Vec::<daimyo_types::jobs::JobReport>::new()));
         let captured = reports.clone();
-        let app = axum::Router::new().route("/v1/sessions/{session}/job-events", axum::routing::post(
-            move |axum::Json(report): axum::Json<daimyo_types::jobs::JobReport>| {
-                let captured = captured.clone();
-                async move {
-                    let mut reports = captured.lock().await;
-                    reports.push(report.clone());
-                    // First lifecycle POST, or first receipt for delivery two,
-                    // fails. Stable retries must retain both records.
-                    let fail = (report.consumed_by.is_none() && reports.len() == 1)
-                        || (report.event_id.ends_with(":two") && reports.iter().filter(|prior| prior.event_id == report.event_id).count() == 1);
-                    if fail {
-                        (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error": "retry"})))
-                    } else {
-                        (axum::http::StatusCode::OK, axum::Json(serde_json::to_value(report.job).unwrap()))
+        let app = axum::Router::new().route(
+            "/v1/sessions/{session}/job-events",
+            axum::routing::post(
+                move |axum::Json(report): axum::Json<daimyo_types::jobs::JobReport>| {
+                    let captured = captured.clone();
+                    async move {
+                        let mut reports = captured.lock().await;
+                        reports.push(report.clone());
+                        // First lifecycle POST, or first receipt for delivery two,
+                        // fails. Stable retries must retain both records.
+                        let fail = (report.consumed_by.is_none() && reports.len() == 1)
+                            || (report.event_id.ends_with(":two")
+                                && reports
+                                    .iter()
+                                    .filter(|prior| prior.event_id == report.event_id)
+                                    .count()
+                                    == 1);
+                        if fail {
+                            (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(json!({"error": "retry"})),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::to_value(report.job).unwrap()),
+                            )
+                        }
                     }
-                }
-            }
-        ));
+                },
+            ),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
         let reporter = JobReporter {
             session: daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
             generation: "generation-1".to_owned(),
@@ -1697,7 +1807,9 @@ mod tests {
             pending: Arc::new(Mutex::new(Default::default())),
             registration: Arc::new(Mutex::new(())),
             reserved: Arc::new(Mutex::new(Default::default())),
-            spool: std::env::temp_dir().join(format!("molecule-reports-{}", ulid::Ulid::generate())).join("reports.json"),
+            spool: std::env::temp_dir()
+                .join(format!("molecule-reports-{}", ulid::Ulid::generate()))
+                .join("reports.json"),
             journal: None,
             turn: Arc::new(Mutex::new(())),
             dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -1709,7 +1821,10 @@ mod tests {
     async fn idle_terminal_report_retries_after_503_without_a_turn() {
         let (reporter, reports, server) = reporter_fixture().await;
         let report = report_fixture("one");
-        reporter.enqueue("job:one".to_owned(), report.clone()).await.unwrap();
+        reporter
+            .enqueue("job:one".to_owned(), report.clone())
+            .await
+            .unwrap();
         reporter.flush().await;
         assert_eq!(reports.lock().await.len(), 1);
         let durable: std::collections::BTreeMap<String, daimyo_types::jobs::JobReport> =
@@ -1717,31 +1832,53 @@ mod tests {
         assert_eq!(durable["job:one"], report);
         let worker = reporter.retry(Duration::from_millis(1));
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !reporter.pending.lock().await.is_empty() { tokio::task::yield_now().await; }
-        }).await.unwrap();
+            while !reporter.pending.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let received = reports.lock().await;
         assert_eq!(received.len(), 2);
         assert_eq!(received[0], received[1]);
-        assert_eq!(received[1].job.output_snapshot.as_ref().unwrap().text, "done!");
+        assert_eq!(
+            received[1].job.output_snapshot.as_ref().unwrap().text,
+            "done!"
+        );
         drop(received);
-        worker.abort(); server.abort();
+        worker.abort();
+        server.abort();
         std::fs::remove_dir_all(reporter.spool.parent().unwrap()).unwrap();
     }
 
-    struct AdmissionProvider { accept: bool }
+    struct AdmissionProvider {
+        accept: bool,
+    }
     struct EmptyModelStream;
 
     #[async_trait::async_trait]
     impl molecule_host::hooks::ModelCompletionStream for EmptyModelStream {
-        async fn next_delta(&mut self) -> anyhow::Result<Option<molecule_host::hooks::ModelDelta>> { Ok(None) }
-        async fn finish(&mut self) -> anyhow::Result<molecule_host::hooks::Completion> { anyhow::bail!("empty test stream has no completion") }
+        async fn next_delta(&mut self) -> anyhow::Result<Option<molecule_host::hooks::ModelDelta>> {
+            Ok(None)
+        }
+        async fn finish(&mut self) -> anyhow::Result<molecule_host::hooks::Completion> {
+            anyhow::bail!("empty test stream has no completion")
+        }
     }
 
     #[async_trait::async_trait]
     impl molecule_host::hooks::ModelProvider for AdmissionProvider {
-        async fn complete(&self, request: molecule_host::hooks::ChatRequest) -> anyhow::Result<Box<dyn molecule_host::hooks::ModelCompletionStream>> {
-            assert_eq!(request.messages[0].content, "completion one; completion two");
-            if !self.accept { anyhow::bail!("provider refused context"); }
+        async fn complete(
+            &self,
+            request: molecule_host::hooks::ChatRequest,
+        ) -> anyhow::Result<Box<dyn molecule_host::hooks::ModelCompletionStream>> {
+            assert_eq!(
+                request.messages[0].content,
+                "completion one; completion two"
+            );
+            if !self.accept {
+                anyhow::bail!("provider refused context");
+            }
             Ok(Box::new(EmptyModelStream))
         }
     }
@@ -1755,21 +1892,35 @@ mod tests {
         let engine_task = daimyo_types::ids::TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V1").unwrap();
         let transport_task = "01J9Z8GYB2M3N4P5Q6R7S8T9V2";
         let admission = Arc::new(DeliveryAdmission {
-            reporter: Some(reporter.clone()), task: engine_task.clone(),
-            deliveries: ["one", "two"].into_iter().map(|id| daimyo_types::jobs::JobDelivery {
-                id: id.to_owned(), job: report_fixture(id).job,
-            }).collect(),
-            admitted: tokio::sync::OnceCell::new(), seen: std::sync::atomic::AtomicBool::new(false),
+            reporter: Some(reporter.clone()),
+            task: engine_task.clone(),
+            deliveries: ["one", "two"]
+                .into_iter()
+                .map(|id| daimyo_types::jobs::JobDelivery {
+                    id: id.to_owned(),
+                    job: report_fixture(id).job,
+                })
+                .collect(),
+            admitted: tokio::sync::OnceCell::new(),
+            seen: std::sync::atomic::AtomicBool::new(false),
         });
         let request = || molecule_host::hooks::ChatRequest {
             messages: vec![molecule_host::hooks::Message {
-                role: molecule_host::hooks::Role::User, content: "completion one; completion two".to_owned(),
-                reasoning: None, tool_calls: Vec::new(), tool_call_id: None,
-            }], tools: Vec::new(), max_tokens: None, tool_choice: molecule_host::hooks::ToolChoice::Auto,
+                role: molecule_host::hooks::Role::User,
+                content: "completion one; completion two".to_owned(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            tools: Vec::new(),
+            max_tokens: None,
+            tool_choice: molecule_host::hooks::ToolChoice::Auto,
         };
         let mut model = TimedModel {
-            inner: Arc::new(AdmissionProvider { accept: false }), started: Instant::now(),
-            first_call: Arc::new(std::sync::OnceLock::new()), admission: admission.clone(),
+            inner: Arc::new(AdmissionProvider { accept: false }),
+            started: Instant::now(),
+            first_call: Arc::new(std::sync::OnceLock::new()),
+            admission: admission.clone(),
         };
         assert!(model.complete(request()).await.is_err());
         assert!(reports.lock().await.is_empty());
@@ -1783,9 +1934,22 @@ mod tests {
         assert!(reporter.pending.lock().await.is_empty());
         let received = reports.lock().await;
         assert_eq!(received.len(), 3);
-        assert!(received.iter().all(|report| report.consumed_by.as_deref() == Some(engine_task.as_str())));
-        assert!(received.iter().all(|report| report.consumed_by.as_deref() != Some(transport_task)));
-        assert!(received.iter().all(|report| report.event_id.contains(engine_task.as_str()) && !report.event_id.contains(transport_task)));
+        assert!(
+            received
+                .iter()
+                .all(|report| report.consumed_by.as_deref() == Some(engine_task.as_str()))
+        );
+        assert!(
+            received
+                .iter()
+                .all(|report| report.consumed_by.as_deref() != Some(transport_task))
+        );
+        assert!(
+            received
+                .iter()
+                .all(|report| report.event_id.contains(engine_task.as_str())
+                    && !report.event_id.contains(transport_task))
+        );
         assert_eq!(received[1], received[2]);
         assert_ne!(received[0].event_id, received[1].event_id);
         drop(received);

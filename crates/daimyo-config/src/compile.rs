@@ -489,7 +489,11 @@ pub async fn compile_revision(
             message,
         ));
     }
-    if agent.sessions.as_ref().is_some_and(|sessions| sessions.background_jobs) {
+    if agent
+        .sessions
+        .as_ref()
+        .is_some_and(|sessions| sessions.background_jobs)
+    {
         if agent.harness.is_none() {
             conditions.push(not_ready(
                 ConditionReason::HarnessUnsupported,
@@ -1645,8 +1649,7 @@ mod tests {
     #[tokio::test]
     async fn background_jobs_refuse_a_custom_harness_image() {
         let mut spec = harness_agent();
-        spec.harness.as_mut().unwrap().image =
-            Some(format!("registry.example/ivy@{DIGEST}"));
+        spec.harness.as_mut().unwrap().image = Some(format!("registry.example/ivy@{DIGEST}"));
         spec.sessions = Some(daimyo_types::crd::SessionsSpec {
             enabled: true,
             idle_ttl: None,
