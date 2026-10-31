@@ -1587,9 +1587,11 @@ async fn remint_during_release_preserves_new_cleanup_generation() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
+    // The second mint must land while the release is in flight; a starved CI
+    // runner can take longer than 100 ms to mint, so hold the release longer.
     Mock::given(method("POST"))
         .and(path("/api/sessions/release"))
-        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(100)))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(2)))
         .mount(&server)
         .await;
     let broker = Arc::new(broker_with_release(
