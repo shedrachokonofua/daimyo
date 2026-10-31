@@ -10,9 +10,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { McpServer } from "../src/env.ts";
 import { parseHarnessConfig } from "../src/harness/config.ts";
 import { createHarnessAgent } from "../src/harness/runner.ts";
 import { startFakeOpenAI, type FakeOpenAI, type Script } from "./fake-openai.ts";
+import { startFakeMcp } from "./fake-mcp.ts";
 import { runTask } from "./harness-run.ts";
 
 const omp = Bun.which("omp");
@@ -25,7 +27,7 @@ afterEach(() => {
   if (workspace !== undefined) rmSync(workspace, { recursive: true, force: true });
 });
 
-function ompAgent(script: Script, maxTurns: number, systemPrompt?: string) {
+function ompAgent(script: Script, maxTurns: number, systemPrompt?: string, mcpServers: McpServer[] = []) {
   fake = startFakeOpenAI(script);
   workspace = mkdtempSync(join(tmpdir(), "daimyo-harness-omp-"));
   return createHarnessAgent({
@@ -41,12 +43,32 @@ function ompAgent(script: Script, maxTurns: number, systemPrompt?: string) {
     }),
     workspace,
     modelBaseUrl: fake.url,
-    mcpServers: [],
+    mcpServers,
     env: { PATH: process.env["PATH"], HOME: workspace },
   });
 }
 
 describe.skipIf(omp === null)("omp harness with the real CLI", () => {
+  test("an accepted ask ends the turn blocked with the question", async () => {
+    const mcp = startFakeMcp({ ask: true });
+    try {
+      const agent = ompAgent(
+        ({ n }) => n === 1
+          ? { kind: "tool", name: "write", args: { path: "xd://mcp__daimyo_ask_user", content: JSON.stringify({ question: "Which city?", choices: ["Lagos", "Toronto"] }) } }
+          : { kind: "text", text: "Asked which city." },
+        5,
+        undefined,
+        [{ name: "daimyo", url: mcp.url }],
+      );
+      const outcome = await runTask(agent, "ask", { prompt: "Check the weather" });
+      expect(outcome.state).toBe("completed");
+      expect(outcome.terminal).toEqual({ blocked: { reason: "awaiting_input", details: { question: "Which city?", choices: ["Lagos", "Toronto"] } } });
+      expect(mcp.calls().map((call) => call.name)).toEqual(["ask_user"]);
+    } finally {
+      mcp.stop();
+    }
+  }, 60_000);
+
   test("each tool call is reported once, and a task within maxTurns completes", async () => {
     const agent = ompAgent(
       ({ n }) => (n <= 2 ? { kind: "tool", name: "bash", args: { command: `echo step-${n}` } } : { kind: "text", text: "done" }),

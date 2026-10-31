@@ -45,9 +45,10 @@ import Ajv from "ajv";
 import { Agent } from "../agent.ts";
 import type { TaskContext } from "../context.ts";
 import { journalEnabled, modelBaseUrl, SESSION_ID, workspace } from "../env.ts";
-import { TaskFailure } from "../events.ts";
+import { Blocked, TaskFailure } from "../events.ts";
 import { mcpServersFromEnv } from "../mcp.ts";
 import type { McpServer } from "../env.ts";
+import { askAccepted, askArgs, type AskDetails } from "./ask.ts";
 import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type HarnessOperation } from "./config.ts";
 import type { AdapterOutput } from "../adapters.ts";
 import { CLAUDE_SUBAGENT_MODEL_ALIAS, createDriver, newObservation, type HarnessDriver, type Observation, type Turn } from "./drivers.ts";
@@ -871,6 +872,8 @@ async function runCli(
       if (session !== undefined && entry !== undefined) hot.set(session.id, entry);
     }
   })();
+  const askCalls = new Map<string, AskDetails>();
+  let asked: AskDetails | undefined;
   try {
     for await (const output of adapted) {
       if (output.frame === "event") {
@@ -881,8 +884,13 @@ async function runCli(
           const name = typeof ev["name"] === "string" ? ev["name"] : "tool";
           const args = ev["args"] ?? {};
           openCalls.set(id, { name, args });
+          const ask = askArgs(name, args);
+          if (ask !== undefined) askCalls.set(id, ask);
         } else if (evType === "tool_result") {
           const id = typeof ev["id"] === "string" ? ev["id"] : "";
+          const ask = askCalls.get(id);
+          if (ask !== undefined && askAccepted(ev)) asked = ask;
+          askCalls.delete(id);
           openCalls.delete(id);
         }
         await deltas.push(ev);
@@ -924,6 +932,7 @@ async function runCli(
     const how = exit.signal !== null ? `signal ${exit.signal}` : `status ${exit.code}`;
     throw new Error(`${driver.kind} exited with ${how}: ${stderr.trim().slice(-1024)}`);
   }
+  if (asked !== undefined) throw new Blocked("awaiting_input", asked);
   if (!operation.structured) return { text };
   return observation.structured ?? parseStructured(text);
 }

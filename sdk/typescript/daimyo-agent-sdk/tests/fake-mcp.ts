@@ -1,6 +1,6 @@
 /**
  * A fake MCP server for harness tests: the sidecar's Streamable HTTP
- * endpoint as a CLI sees it. Its one tool, `ping`, carries no annotations
+ * endpoint as a CLI sees it. Its `ping` tool carries no annotations
  * (as Deskplane's tools do), so a CLI must treat it as needing approval.
  * Every `tools/call` is recorded.
  */
@@ -23,7 +23,7 @@ const TOOLS = [
 ];
 
 /** Starts the server on an ephemeral port. */
-export function startFakeMcp(): FakeMcp {
+export function startFakeMcp(options: { ask?: boolean } = {}): FakeMcp {
   const calls: McpCall[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -41,11 +41,18 @@ export function startFakeMcp(): FakeMcp {
             serverInfo: { name: "fake-mcp", version: "0.0.0" },
           });
         case "tools/list":
-          return respond({ tools: TOOLS });
+          return respond({ tools: options.ask ? [...TOOLS, {
+            name: "ask_user",
+            description: "Ask the user.",
+            inputSchema: { type: "object", properties: { question: { type: "string" } }, required: ["question"] },
+          }] : TOOLS });
         case "tools/call": {
           const params = message.params ?? {};
           const args = (params["arguments"] ?? {}) as Record<string, unknown>;
           calls.push({ name: String(params["name"]), arguments: args });
+          if (options.ask && params["name"] === "ask_user") {
+            return respond({ content: [{ type: "text", text: "Recorded. End your turn now; the user's answer arrives as the next message." }], isError: false });
+          }
           return respond({ content: [{ type: "text", text: `pong:${String(args["message"] ?? "")}` }], isError: false });
         }
         default:
