@@ -73,6 +73,7 @@ macro_rules! task_row {
             parent_turn: row.parent_turn,
             superseded_at: row.superseded_at,
             superseded_by: row.superseded_by.clone(),
+            background_call: row.background_call,
         })
     }};
 }
@@ -158,6 +159,9 @@ pub struct TaskRow {
     pub superseded_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The session-log event id of the rewind that dropped this turn.
     pub superseded_by: Option<String>,
+    /// Whether the task is a background agent call: a child of a session turn
+    /// that outlives the turn and is delivered later as a session job.
+    pub background_call: bool,
 }
 
 impl TaskRow {
@@ -218,6 +222,10 @@ pub struct NewTask {
     pub turn: Option<i32>,
     /// The active turn this one follows (§11a.7).
     pub parent_turn: Option<i32>,
+    /// Whether the task is a background agent call (§11a.9): exempt from its
+    /// parent turn's cancel cascade, and settled into a session job when it
+    /// ends.
+    pub background_call: bool,
 }
 
 /// The optional columns a transition may set.
@@ -289,10 +297,26 @@ pub async fn parent_link(conn: &mut PgConnection, task: &TaskId) -> Result<Optio
         .transpose()
 }
 
-/// Persisted agent-call counts; callers lock the parent before count-and-insert.
+/// Persisted agent-call counts `(total, concurrent)`; callers lock the parent
+/// before count-and-insert (§11a.8).
+///
+/// `total` is the parent turn's calls, blocking and background. `concurrent`
+/// is the parent's own nonterminal blocking calls plus every live background
+/// call of the parent's session (§11a.9), however many turns started them.
 pub async fn call_counts(conn: &mut PgConnection, parent: &TaskId) -> Result<(i64, i64)> {
-    Ok(sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE state IN ('pending', 'admitted', 'starting', 'running', 'canceling')) FROM tasks WHERE parent_task_id = $1 AND agent_call")
-        .bind(parent.as_str()).fetch_one(conn).await?)
+    Ok(sqlx::query_as(
+        "SELECT \
+           (SELECT count(*) FROM tasks WHERE parent_task_id = $1 AND agent_call), \
+           (SELECT count(*) FROM tasks \
+             WHERE parent_task_id = $1 AND agent_call AND NOT background_call \
+               AND state IN ('pending', 'admitted', 'starting', 'running', 'canceling')) \
+           + (SELECT count(*) FROM session_jobs \
+               WHERE kind = 'agent_call' AND state IN ('running', 'stopping') \
+                 AND session_id = (SELECT session_id FROM tasks WHERE id = $1))",
+    )
+    .bind(parent.as_str())
+    .fetch_one(conn)
+    .await?)
 }
 
 /// Records the authenticated caller's task, in the insertion transaction.
@@ -356,9 +380,9 @@ pub async fn insert(conn: &mut PgConnection, task: &NewTask) -> Result<()> {
         r#"
         INSERT INTO tasks (
             id, org_id, project, agent, operation, revision, state,
-            input, trigger, principal, act, deadline, session_id, files, outcome, endpoint, config_version, fingerprint, turn, parent_turn
+            input, trigger, principal, act, deadline, session_id, files, outcome, endpoint, config_version, fingerprint, turn, parent_turn, background_call
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
         "#,
         task.id.as_str(),
         task.org.as_str(),
@@ -379,7 +403,8 @@ pub async fn insert(conn: &mut PgConnection, task: &NewTask) -> Result<()> {
         task.config_version,
         task.fingerprint,
         task.turn,
-        task.parent_turn
+        task.parent_turn,
+        task.background_call
     )
     .execute(conn)
     .await?;
@@ -393,7 +418,7 @@ pub async fn get(conn: &mut PgConnection, task: &TaskId) -> Result<Option<TaskRo
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
+               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call
         FROM tasks
         WHERE id = $1
         "#,
@@ -414,7 +439,7 @@ pub async fn get_for_update(conn: &mut PgConnection, task: &TaskId) -> Result<Op
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
+               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call
         FROM tasks
         WHERE id = $1
         FOR UPDATE
@@ -433,7 +458,7 @@ pub async fn list(conn: &mut PgConnection, filter: &TaskFilter<'_>) -> Result<Ve
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
+               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call
         FROM tasks
         WHERE ($1::text IS NULL OR org_id = $1)
           AND ($2::text IS NULL OR project = $2)
@@ -463,6 +488,9 @@ pub async fn list(conn: &mut PgConnection, filter: &TaskFilter<'_>) -> Result<Ve
 /// (§7.3, §8.5): see [`cancel_calls`]. A crash between the two cannot skip
 /// the cascade.
 ///
+/// A background call that becomes terminal also settles its session job in
+/// the same transaction: see [`crate::session_jobs::settle_agent_call`].
+///
 /// Fails with [`StoreError::StaleState`] when the task is not in `from`, so a
 /// racing replica cannot double-apply a transition.
 // The signature is fixed by the M1 plan's shared contract.
@@ -477,6 +505,22 @@ pub async fn transition(
     mut event: CloudEvent,
     subject: &str,
 ) -> Result<Transitioned> {
+    // A background call's end settles its session job, which needs the session
+    // row lock. Take it before this task's row, the order close and expiry use
+    // when they cancel the child, so the two cannot deadlock (§11a.9).
+    if to.is_terminal() {
+        let session: Option<String> = sqlx::query_scalar(
+            "SELECT j.session_id FROM tasks t \
+             JOIN session_jobs j ON j.child_task = t.id AND j.kind = 'agent_call' \
+             WHERE t.id = $1 AND t.background_call",
+        )
+        .bind(task.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(session) = session {
+            crate::sessions::lock_state(&mut *conn, &parse_id("session", session)?).await?;
+        }
+    }
     let row = sqlx::query!(
         r#"
         UPDATE tasks
@@ -498,7 +542,7 @@ pub async fn transition(
         RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,
                   input, result, blocked, trigger, principal, act, deadline, lease_owner,
                   lease_expires_at, backend_handle, session_id, created_at, updated_at,
-                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by,
+                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call,
                   next_sequence - 1 AS "sequence!"
         "#,
         task.as_str(),
@@ -581,6 +625,13 @@ pub async fn transition(
 
     let sequence = row.sequence;
     let task = task_row!(row)?;
+    // A background call's end settles its session job in this transaction, so
+    // the job and its completion can never disagree with the child (§11a.9).
+    // Boxed: every task transition awaits this function, and an inline
+    // settlement future would grow each of their stack frames.
+    if to.is_terminal() && task.background_call {
+        Box::pin(crate::session_jobs::settle_agent_call(&mut *conn, &task)).await?;
+    }
     let admitted_calls = match ends_calls(to, reason) {
         Some(ended) => cancel_calls(&mut *conn, &task, ended).await?,
         None => Vec::new(),
@@ -651,7 +702,7 @@ pub async fn cancel_calls(
         "UPDATE tasks SET cancel_requested = true, \
          cancel_message = CASE WHEN cancel_requested THEN cancel_message ELSE $2 END, updated_at = now() \
          WHERE (parent_task_id = $4 OR (parent_task_id IS NULL AND principal = $1 AND session_id IS NULL)) \
-         AND ended_at IS NULL AND state = ANY($3::text[]) \
+         AND ended_at IS NULL AND NOT background_call AND state = ANY($3::text[]) \
          AND trigger->>'kind' IN ('api', 'a2a', 'mcp') RETURNING id, state")
         .bind(principal).bind(message).bind(&active).bind(&parent.id)
         .fetch_all(conn).await?;
@@ -675,7 +726,7 @@ pub async fn flagged_admitted_calls(
     let calls: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM tasks \
          WHERE (parent_task_id = $2 OR (parent_task_id IS NULL AND principal = $1 AND session_id IS NULL)) \
-         AND state IN ('pending', 'admitted') AND cancel_requested AND ended_at IS NULL \
+         AND state IN ('pending', 'admitted') AND cancel_requested AND ended_at IS NULL AND NOT background_call \
          AND trigger->>'kind' IN ('api', 'a2a', 'mcp')",
     )
     .bind(principal)
@@ -746,7 +797,7 @@ pub async fn expired_leases(conn: &mut PgConnection, now: DateTime<Utc>) -> Resu
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
+               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call
         FROM tasks
         WHERE lease_expires_at IS NOT NULL
           AND lease_expires_at < $1
@@ -911,7 +962,7 @@ pub async fn claim_admitted(
         RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,
                   input, result, blocked, trigger, principal, act, deadline, lease_owner,
                   lease_expires_at, backend_handle, session_id, created_at, updated_at,
-                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
+                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call
         "#,
         owner,
         expires_at,
@@ -967,7 +1018,7 @@ pub async fn expired_unleased(conn: &mut PgConnection) -> Result<Vec<TaskRow>> {
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by
+               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call
         FROM tasks
         WHERE state = ANY($1::text[])
           AND session_id IS NULL

@@ -197,6 +197,12 @@ impl SessionEngine {
         loop {
             if scan {
                 wake.drain();
+                // A cold parent whose background call finished is warmed first,
+                // so the claim below picks the now-hot session up (§11a.9).
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    () = self.wake_cold() => {}
+                }
                 let excluded: Vec<&str> = held.values().map(|id| id.as_str()).collect();
                 let batch = tokio::select! {
                     _ = shutdown.cancelled() => break,
@@ -279,6 +285,35 @@ impl SessionEngine {
         }
     }
 
+    /// Warms cold sessions that hold a pending job completion (§11a.9).
+    ///
+    /// A finished background agent call notifies `w:sessions` in its own
+    /// transaction; this scan also runs on the poll backstop, so a crash
+    /// between the child's terminal commit and the wake is recovered. A
+    /// session the hot-slot limit refuses stays cold with its completion
+    /// pending and is retried on the next pass.
+    async fn wake_cold(&self) {
+        let pending = match self.deps.store.engine_tx().await {
+            Ok(mut tx) => {
+                let pending = sessions_with_pending(&mut tx).await;
+                let _ = tx.commit().await;
+                pending
+            }
+            Err(err) => {
+                warn!(error = %err, "cold session discovery could not open a transaction");
+                return;
+            }
+        };
+        for session in pending {
+            match crate::session::jobs::wake_cold(&self.deps, &session).await {
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(%session, error = %err, "waking a cold session for a job completion failed");
+                }
+            }
+        }
+    }
+
     /// Claims unsupervised hot sessions.
     async fn claim(&self, excluded: &[&str]) -> Vec<SessionId> {
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
@@ -342,6 +377,16 @@ impl SessionEngine {
         tx.commit().await.ok()?;
         Some(due)
     }
+}
+
+/// Cold sessions with a pending completion, at most [`CLAIM_BATCH`] per pass.
+async fn sessions_with_pending(conn: &mut sqlx::PgConnection) -> Vec<SessionId> {
+    daimyo_store::session_jobs::cold_with_pending(conn, CLAIM_BATCH)
+        .await
+        .unwrap_or_else(|err| {
+            warn!(error = %err, "cold session discovery failed");
+            Vec::new()
+        })
 }
 
 /// The wait before the `attempt`th retry: `base` doubled per earlier
@@ -3047,6 +3092,7 @@ impl Guard {
                     .await
                     .map_err(|err| err.detail.unwrap_or(err.title))?;
             }
+            crate::session::jobs::stop_agent_calls(&mut tx, &self.row).await?;
             crate::session::jobs::suppress_wakes(&mut tx, &session).await?;
             self.emit(&mut tx, SessionState::Closed).await?;
             ended
@@ -3060,6 +3106,14 @@ impl Guard {
             for task in &ended {
                 self.settle_terminal(task).await;
             }
+        }
+        if moved {
+            Box::pin(crate::session::jobs::cancel_stopping_children(
+                &self.deps,
+                &session,
+                &format!("session {session} expired"),
+            ))
+            .await;
         }
         release_closed_resources(&self.deps, &session).await;
         if moved {
@@ -3974,6 +4028,12 @@ async fn release(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) 
         crate::completion::settle_flagged_calls(deps, task).await;
         crate::completion::settle_terminal(deps, task).await;
     }
+    crate::session::jobs::cancel_stopping_children(
+        deps,
+        session,
+        &format!("session {session} closed"),
+    )
+    .await;
     release_closed_resources(deps, session).await;
     super::transcript::archive(deps, session).await;
 }

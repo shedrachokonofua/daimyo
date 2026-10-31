@@ -358,6 +358,12 @@ impl Broker {
                 file.agent_call_limits = self.cfg.agent_call_limits;
                 file.calls =
                     resolve_calls(&mut conn, context, self.cfg.call_deadline_default).await;
+                // A background call is a session job (§11a.9): the sidecar
+                // offers it only to a session whose revision enabled background
+                // jobs and that has callees to start.
+                file.background_calls = context.session.is_some()
+                    && !file.calls.is_empty()
+                    && background_jobs_enabled(&mut conn, context).await?;
                 // The policy block is what makes the sidecar enforce tool
                 // permissions at all: without it, only the bare allowlists
                 // apply and no `ask` or `deny` is honoured (§9.4).
@@ -906,6 +912,23 @@ async fn session_model_budget(
             "background jobs require a positive finite sessions.budgetUsd".into(),
         )),
     }
+}
+
+/// Whether the revision's compiled config enables background jobs (§11a.9).
+async fn background_jobs_enabled(conn: &mut PgConnection, context: &MintContext) -> Result<bool> {
+    let row = daimyo_store::revisions::get(
+        conn,
+        context.org.as_str(),
+        context.agent.as_str(),
+        context.revision.as_str(),
+    )
+    .await?;
+    Ok(row.is_some_and(|row| {
+        row.compiled
+            .pointer("/configContents/harness/backgroundJobs/enabled")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    }))
 }
 
 /// The org's `spec.git.baseUrl` from the mirrored org row, if it sets one.

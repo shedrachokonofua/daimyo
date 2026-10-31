@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (\n               EXISTS (\n                   SELECT 1 FROM session_jobs\n                   WHERE session_id = $1 AND state IN ('running', 'stopping')\n                     AND kind <> 'agent_call'\n               ) OR EXISTS (\n                   SELECT 1 FROM session_job_deliveries\n                   WHERE session_id = $1 AND state IN ('pending', 'claimed')\n               )\n           ) AS \"busy!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "busy!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d29e9f3d4c87d0840533619cf24e0b44753256ce0adc3c7b955b5ee4a0e1fbfd"
+}

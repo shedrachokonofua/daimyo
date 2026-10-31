@@ -275,6 +275,7 @@ async fn spawn_upstream(upstream: Arc<Upstream>) -> String {
 fn grants(mcp: &str, api: &str, policies: ToolPolicies, tools: Option<Vec<McpTool>>) -> GrantsFile {
     GrantsFile {
         agent_call_limits: Default::default(),
+        background_calls: false,
         workload: daimyo_types::workload::Workload::Task(TASK.parse().unwrap()),
         grants: vec![
             IssuedGrant::Mcp {

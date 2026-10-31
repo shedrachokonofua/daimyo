@@ -187,7 +187,7 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> R
     let id = request.id.clone();
     let result = match request.method.as_str() {
         "daimyo/jobs" if app.jobs => Ok(RpcReply::Value(Box::new(json!({
-            "backgroundJobs": {"supported": true, "kinds": ["agent", "command"]},
+            "backgroundJobs": {"supported": true, "kinds": ["subagent", "command"]},
             "jobs": [],
         })))),
         METHOD_MESSAGE_STREAM => message_stream(app, &request).await,

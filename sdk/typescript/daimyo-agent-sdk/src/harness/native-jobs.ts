@@ -49,8 +49,10 @@ function wireOf(value: unknown): Wire {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("native job is not an object");
   const raw = value as Record<string, unknown>;
   const nativeId = text(raw["nativeId"]);
-  const kind = raw["kind"];
-  if (nativeId === undefined || (kind !== "agent" && kind !== "command")) throw new Error("native job is missing its identity");
+  // The pinned omp patch names a native subagent `agent` on its own wire.
+  const native = raw["kind"];
+  const kind: JobKind | undefined = native === "agent" ? "subagent" : native === "command" ? "command" : undefined;
+  if (nativeId === undefined || kind === undefined) throw new Error("native job is missing its identity");
   const mode = raw["mode"];
   if (mode !== undefined && mode !== "service") throw new Error("native job mode is not recognized");
   return {
@@ -165,7 +167,7 @@ export function ompNativeJobs(process: SessionProcess, session: string, generati
   const stamp = (wire: Wire, parent = "native"): BackgroundJob => stampJob(wire, session, generation, origin.task, origin.turn, wire.parentToolCallId ?? parent, wire.parentNativeId === undefined ? undefined : parentJob(wire.parentNativeId));
   return {
     kind: "omp",
-    kinds: ["agent", "command"],
+    kinds: ["subagent", "command"],
     async list() {
       const data = await command(process, { type: "daimyo_list_jobs" });
       const jobs = data["jobs"];
@@ -249,7 +251,7 @@ export function observeClaudeTask(
     // Agent carries its own agent task type. The tool-input join is only a
     // fallback for a frame that omits `task_type`.
     const taskType = line["task_type"];
-    current.kind ??= taskType === "local_bash" ? "command" : typeof taskType === "string" && taskType.length > 0 ? "agent" : isBackgroundShell(toolUseId) ? "command" : "agent";
+    current.kind ??= taskType === "local_bash" ? "command" : typeof taskType === "string" && taskType.length > 0 ? "subagent" : isBackgroundShell(toolUseId) ? "command" : "subagent";
     if (typeof line["description"] === "string") current.summary = line["description"];
   } else if (subtype === "task_progress" || subtype === "task_updated") {
     if (typeof line["description"] === "string") current.summary = line["description"];
@@ -292,11 +294,11 @@ export function claudeNativeJobs(
 ): NativeJobs {
   return {
     kind: "claude-code",
-    kinds: ["agent", "command"],
+    kinds: ["subagent", "command"],
     async list() {
       return [...tasks.values()].map((task) => stampJob({
         nativeId: task.nativeId,
-        kind: task.kind ?? "agent",
+        kind: task.kind ?? "subagent",
         mode: task.mode,
         label: task.label,
         state: task.state,

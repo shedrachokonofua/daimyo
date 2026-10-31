@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { BackgroundJob, JobDelivery } from "../src/background-jobs.ts";
+import { ENGINE_GENERATION, parseBackgroundJob, parseJobReport, type BackgroundJob, type JobDelivery } from "../src/background-jobs.ts";
 import { JobSpool, jobSpoolPath } from "../src/harness/job-spool.ts";
+import { claudeNativeJobs, ompNativeJobs } from "../src/harness/native-jobs.ts";
 import { SessionJobs, unconsumedDeliveries, type NativeJobs } from "../src/harness/session-jobs.ts";
+import type { SessionProcess } from "../src/harness/session-process.ts";
 
 const SESSION = "s1";
 const GENERATION = "gen-1";
@@ -19,7 +21,7 @@ function job(nativeId: string, state: BackgroundJob["state"] = "running", extra:
 function fakeNative(overrides: Partial<NativeJobs> = {}): NativeJobs & { placed: JobDelivery[][] } {
   const placed: JobDelivery[][] = [];
   return {
-    kind: "omp", kinds: ["agent", "command"],
+    kind: "omp", kinds: ["subagent", "command"],
     async list() { return []; },
     async output(j, cursor, limit) {
       const text = "tick-1\ntick-2\ntick-3\n";
@@ -240,6 +242,132 @@ describe("SessionJobs lifecycle", () => {
     }
   });
 
+});
+
+function agentCall(childTask: string, extra: Partial<BackgroundJob> = {}): BackgroundJob {
+  return job(childTask, "succeeded", {
+    id: `${SESSION}:${ENGINE_GENERATION}:${childTask}`, generation: ENGINE_GENERATION, kind: "agent_call", childTask,
+    label: "echo.say", result: `Output of another agent\n<agent_result agent="echo" task="${childTask}" state="succeeded">hi</agent_result>`, ...extra,
+  });
+}
+function nativeOf(kind: "omp" | "claude-code", controls: Array<Record<string, unknown>>): NativeJobs {
+  const process = {
+    control: async (command: Record<string, unknown>) => {
+      controls.push(command);
+      return command["type"] === "daimyo_deliver_jobs" ? { placed: command["ids"] } : {};
+    },
+  } as unknown as SessionProcess;
+  const origin = { task: "task-1", turn: 1 };
+  const adapter = kind === "omp"
+    ? ompNativeJobs(process, SESSION, GENERATION, origin)
+    : claudeNativeJobs(process, SESSION, GENERATION, origin, new Map(), async () => "");
+  const deliver = adapter.deliver.bind(adapter);
+  return { ...adapter, async deliver(deliveries, taskId) { controls.push({ type: "adapter_deliver", ids: deliveries.map((d) => d.id) }); return deliver(deliveries, taskId); } };
+}
+
+describe("engine-owned agent_call deliveries", () => {
+  test("the engine generation is kept only for agent_call jobs of this session", async () => {
+    const { jobs, dir } = setup();
+    try {
+      const call: JobDelivery = { id: "delivery-call", job: agentCall("child-1") };
+      expect(jobs.unconsumed([call], "task-2")).toEqual([call]);
+      expect(unconsumedDeliveries(dir, SESSION, GENERATION, [call], "task-2")).toEqual([call]);
+      // The reserved generation belongs to no other kind, session or runtime.
+      const wrongKind: JobDelivery = { id: "delivery-kind", job: { ...call.job, kind: "subagent" } };
+      const wrongSession: JobDelivery = { id: "delivery-session", job: { ...call.job, session: "s2" } };
+      const otherRuntime: JobDelivery = { id: "delivery-runtime", job: { ...call.job, generation: "gen-0" } };
+      for (const rejected of [wrongKind, wrongSession, otherRuntime]) {
+        expect(jobs.unconsumed([rejected], "task-2")).toEqual([]);
+        expect(unconsumedDeliveries(dir, SESSION, GENERATION, [rejected], "task-2")).toEqual([]);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test.each(["omp", "claude-code"] as const)("%s: an agent_call is placed once, receipted once and never sent to the native runtime", async (kind) => {
+    const posted: Array<Record<string, unknown>> = [];
+    const controls: Array<Record<string, unknown>> = [];
+    const dir = mkdtempSync(join(tmpdir(), "daimyo-session-jobs-"));
+    const spool = new JobSpool(jobSpoolPath(dir, SESSION), SESSION, GENERATION, async (report) => {
+      posted.push(JSON.parse(JSON.stringify(report)) as Record<string, unknown>);
+      return "accepted" as const;
+    });
+    const jobs = new SessionJobs(SESSION, GENERATION, spool, nativeOf(kind, controls));
+    try {
+      const call: JobDelivery = { id: "delivery-call", job: agentCall("child-1") };
+      expect(jobs.unconsumed([call], "task-2")).toEqual([call]);
+      expect(await jobs.deliver([call], "task-2")).toEqual(["delivery-call"]);
+      // A retry of the same admitted task reports the stable receipt, a later
+      // task never receives the result again, and no native call is made.
+      expect(await jobs.deliver([call], "task-2")).toEqual(["delivery-call"]);
+      expect(await jobs.deliver([call], "task-3")).toEqual([]);
+      expect(jobs.unconsumed([call], "task-3")).toEqual([]);
+      expect(controls).toEqual([]);
+      expect(spool.consumedBy("delivery-call")).toBe("task-2");
+      const receipts = posted.filter((report) => report["consumedBy"] === "task-2");
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]).toMatchObject({ generation: GENERATION, eventId: "delivery:delivery-call:task-2" });
+      expect(parseBackgroundJob(receipts[0]!["job"])).toMatchObject({ generation: ENGINE_GENERATION, kind: "agent_call", childTask: "child-1" });
+      // A restarted pod with no registry reads the same receipt.
+      expect(unconsumedDeliveries(dir, SESSION, GENERATION, [call], "task-3")).toEqual([]);
+      expect(unconsumedDeliveries(dir, SESSION, GENERATION, [call], "task-2")).toEqual([call]);
+    } finally {
+      spool.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a mixed batch sends only the native delivery to the native runtime", async () => {
+    const posted: Array<Record<string, unknown>> = [];
+    const controls: Array<Record<string, unknown>> = [];
+    const dir = mkdtempSync(join(tmpdir(), "daimyo-session-jobs-"));
+    const spool = new JobSpool(jobSpoolPath(dir, SESSION), SESSION, GENERATION, async (report) => {
+      posted.push(JSON.parse(JSON.stringify(report)) as Record<string, unknown>);
+      return "accepted" as const;
+    });
+    const jobs = new SessionJobs(SESSION, GENERATION, spool, nativeOf("omp", controls));
+    try {
+      const native = job("native-1", "succeeded", { kind: "subagent", result: "native done" });
+      await jobs.observe({ eventId: "e1", job: native });
+      // Observing a terminal job reads its retained output; only delivery matters here.
+      controls.length = 0;
+      const deliveries: JobDelivery[] = [{ id: "delivery-native", job: native }, { id: "delivery-call", job: agentCall("child-1") }];
+      expect(await jobs.deliver(deliveries, "task-2")).toEqual(["delivery-native", "delivery-call"]);
+      expect(controls).toEqual([
+        { type: "adapter_deliver", ids: ["delivery-native"] },
+        { type: "daimyo_deliver_jobs", ids: ["native-1"] },
+      ]);
+      expect(posted.filter((report) => report["consumedBy"] === "task-2").map((report) => report["eventId"])).toEqual([
+        "delivery:delivery-native:task-2",
+        "delivery:delivery-call:task-2",
+      ]);
+    } finally {
+      spool.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an agent_call whose child id equals a native id is still never sent to the native runtime", async () => {
+    const controls: Array<Record<string, unknown>> = [];
+    const { dir, spool } = setup();
+    const jobs = new SessionJobs(SESSION, GENERATION, spool, nativeOf("omp", controls));
+    try {
+      await jobs.observe({ eventId: "e1", job: job("shared", "succeeded", { kind: "subagent" }) });
+      controls.length = 0;
+      expect(await jobs.deliver([{ id: "delivery-call", job: agentCall("shared") }], "task-2")).toEqual(["delivery-call"]);
+      expect(controls).toEqual([]);
+    } finally {
+      spool.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a receipt for an engine job survives a spool reload while a lifecycle report must match its generation", () => {
+    const call = agentCall("child-1");
+    const receipt = { generation: GENERATION, eventId: "delivery:delivery-call:task-2", job: call, consumedBy: "task-2" };
+    expect(parseJobReport(JSON.parse(JSON.stringify(receipt)))).toMatchObject({ consumedBy: "task-2", job: { childTask: "child-1" } });
+    const lifecycle = { generation: GENERATION, eventId: receipt.eventId, job: call };
+    expect(() => parseJobReport(lifecycle)).toThrow("generation does not match");
+  });
 });
 
 for (const terminal of [false, true]) {

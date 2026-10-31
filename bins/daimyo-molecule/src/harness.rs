@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use daimyo_types::contract::{SessionHistoryEntry, SessionRole};
-use daimyo_types::jobs::{JobDelivery, JobKind, JobMode, JobState};
+use daimyo_types::jobs::{JobDelivery, JobMode, JobState};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -221,10 +221,7 @@ fn rendered_completion(delivery: &JobDelivery) -> String {
     let mut line = format!(
         "- job {} ({} \"{}\") ended {}",
         job.native_id,
-        match job.kind {
-            JobKind::Agent => "agent",
-            JobKind::Command => "command",
-        },
+        job.kind.as_str(),
         job.label,
         match job.state {
             JobState::Succeeded => "succeeded".to_string(),

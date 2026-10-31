@@ -186,10 +186,12 @@ pub struct BackgroundJobCapabilityDoc {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct JobCountsDoc {
-    /// Live agent jobs.
-    pub agent: u32,
+    /// Live subagent jobs.
+    pub subagent: u32,
     /// Live command jobs, including services.
     pub command: u32,
+    /// Live background agent calls.
+    pub agent_call: u32,
 }
 
 /// A task as the API returns it.
@@ -591,6 +593,15 @@ pub struct CreateTaskRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub outcome: Option<daimyo_types::outcome::OutcomeRequest>,
+    /// Start the call as a background session job (§11a.9). Honoured only for
+    /// an agent call made with a session workload token whose revision enabled
+    /// background jobs; any other caller is refused with `invalid-input`.
+    #[serde(default)]
+    pub background: Option<bool>,
+    /// The parent tool call a background call answers, as the sidecar names it
+    /// (`mcp:<mcp-session>:<json-rpc id>`); `api` when absent.
+    #[serde(default)]
+    pub parent_tool_call_id: Option<String>,
 }
 
 /// Query parameters of `GET /v1/tasks`.

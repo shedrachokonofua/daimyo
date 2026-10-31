@@ -595,6 +595,7 @@ async fn seed(store: &Store, issuer: &Url) {
             fingerprint: None,
             turn: None,
             parent_turn: None,
+            background_call: false,
         },
     )
     .await
@@ -4710,6 +4711,7 @@ async fn a_session_sidecar_parks_polls_and_audits_the_running_turn() {
             fingerprint: None,
             turn: Some(2),
             parent_turn: Some(1),
+            background_call: false,
         },
     )
     .await
@@ -6365,6 +6367,8 @@ impl daimyo_workflow::TaskLauncher for ScheduleLauncher {
                     request_id: None,
                     files: Vec::new(),
                     outcome: None,
+                    background: false,
+                    parent_tool_call_id: None,
                 },
             )
             .await?;

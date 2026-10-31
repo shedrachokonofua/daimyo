@@ -1271,6 +1271,7 @@ async fn tool_approval_sweep_expiry_and_owner_cancel_are_audited_once() {
                 fingerprint: None,
                 turn: None,
                 parent_turn: None,
+                background_call: false,
             },
         )
         .await
@@ -2563,6 +2564,7 @@ async fn a_background_approval_keeps_its_origin_after_a_later_turn_starts() {
                 fingerprint: None,
                 turn: Some(turn),
                 parent_turn: None,
+                background_call: false,
             },
         )
         .await
@@ -2574,7 +2576,7 @@ async fn a_background_approval_keeps_its_origin_after_a_later_turn_starts() {
         generation: "gen-approval".into(),
         native_id: "native-approval".into(),
         revision: 1,
-        kind: JobKind::Agent,
+        kind: JobKind::Subagent,
         mode: None,
         origin_task: origin.to_string(),
         origin_turn: 1,
@@ -2593,6 +2595,7 @@ async fn a_background_approval_keeps_its_origin_after_a_later_turn_starts() {
         output_cursor: None,
         delivery_error: None,
         output_snapshot: None,
+        child_task: None,
     };
     session_jobs::report(
         &mut tx,

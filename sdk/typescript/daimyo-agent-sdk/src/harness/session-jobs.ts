@@ -7,6 +7,7 @@
  * {@link SessionJobs.place}, and only for a delivery the admitted turn named.
  */
 import {
+  ENGINE_GENERATION,
   isTerminalJobState,
   sliceJobOutput,
   type BackgroundJob,
@@ -20,6 +21,16 @@ import {
 import { JobSpool, jobSpoolPath } from "./job-spool.ts";
 import { JOB_OUTPUT_RETENTION, jobOutputDir, JobOutputSpool } from "./output-spool.ts";
 import { join } from "node:path";
+
+/**
+ * Whether a delivery's job may enter this runtime's prompt: a job of the
+ * runtime's own generation, or an engine-owned `agent_call` (generation
+ * {@link ENGINE_GENERATION}), whose child runs outside every runtime.
+ */
+function belongsToRuntime(job: BackgroundJob, session: string, generation: string): boolean {
+  if (job.session !== session) return false;
+  return job.generation === generation || (job.kind === "agent_call" && job.generation === ENGINE_GENERATION);
+}
 
 /**
  * Receipt-only filter for a turn whose session registry does not exist yet
@@ -39,7 +50,7 @@ export function unconsumedDeliveries(
   // Receipt-only view: do not resume a report queue with a fake poster.
   spool.close();
   return deliveries.filter((delivery) => {
-    if (delivery.job.session !== session || delivery.job.generation !== generation) return false;
+    if (!belongsToRuntime(delivery.job, session, generation)) return false;
     const prior = spool.consumedBy(delivery.id);
     return prior === undefined || prior === taskId;
   });
@@ -351,7 +362,7 @@ export class SessionJobs {
    */
   unconsumed(deliveries: readonly JobDelivery[], taskId: string): JobDelivery[] {
     return deliveries.filter((delivery) => {
-      if (delivery.job.session !== this.session || delivery.job.generation !== this.generation) return false;
+      if (!belongsToRuntime(delivery.job, this.session, this.generation)) return false;
       const prior = this.spool.consumedBy(delivery.id);
       return prior === undefined || prior === taskId;
     });
@@ -367,10 +378,12 @@ export class SessionJobs {
    * stable); a completion already receipted for another task is not injected
    * twice and is not reported as placed.
    *
-   * A current-generation job also has its queued native follow-up dropped:
-   * the text is already in the prompt, so the CLI must not wake the parent
-   * with a second copy. The drop is best effort — the model already has the
-   * text and a failed drop leaves the entry deferred, never injected.
+   * A native job of this generation also has its queued native follow-up
+   * dropped: the text is already in the prompt, so the CLI must not wake the
+   * parent with a second copy. The drop is best effort — the model already
+   * has the text and a failed drop leaves the entry deferred, never injected.
+   * An engine-owned `agent_call` has no native entry: it is receipted through
+   * the same spool path and never reaches {@link NativeJobs.deliver}.
    */
   async deliver(deliveries: readonly JobDelivery[], taskId: string): Promise<readonly string[]> {
     const placed: string[] = [];
@@ -401,7 +414,7 @@ export class SessionJobs {
         job: delivery.job,
         consumedBy: taskId,
       });
-      if (delivery.job.generation === this.generation && this.idForNative(delivery.job.nativeId) !== undefined) {
+      if (delivery.job.kind !== "agent_call" && delivery.job.generation === this.generation && this.idForNative(delivery.job.nativeId) !== undefined) {
         toDrop.push(delivery);
       }
     }

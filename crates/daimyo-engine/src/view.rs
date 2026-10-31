@@ -43,6 +43,13 @@ pub struct CreateTask {
     pub files: Vec<daimyo_types::files::FileInput>,
     /// The outcome to grade the result against (§6.4), already resolved.
     pub outcome: Option<ResolvedOutcome>,
+    /// Start the call as a background session job (§11a.9): honoured only for
+    /// an agent call by a session workload whose revision enabled background
+    /// jobs, else admission refuses with `invalid-input`.
+    pub background: bool,
+    /// The parent's tool call this background call answers, as the sidecar
+    /// names it (`mcp:<mcp-session>:<json-rpc id>`); `api` when absent.
+    pub parent_tool_call_id: Option<String>,
 }
 
 /// One task as the API returns it (§14.1).

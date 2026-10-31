@@ -103,6 +103,8 @@ pub async fn create_task(
         request_id: Some(crate::request_id(&headers)),
         files: body.files,
         outcome,
+        background: body.background.unwrap_or(false),
+        parent_tool_call_id: body.parent_tool_call_id,
     };
     match state.admission().create_task(&principal, &request).await {
         Ok(task) => (StatusCode::OK, Json(task_doc(&task))).into_response(),

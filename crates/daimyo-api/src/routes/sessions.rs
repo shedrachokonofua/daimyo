@@ -1080,8 +1080,9 @@ fn session_doc(view: &SessionView) -> SessionDoc {
                 .collect(),
         },
         job_counts: crate::dto::JobCountsDoc {
-            agent: view.job_counts.agent,
+            subagent: view.job_counts.subagent,
             command: view.job_counts.command,
+            agent_call: view.job_counts.agent_call,
         },
     }
 }

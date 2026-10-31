@@ -9873,6 +9873,7 @@ async fn background_job_routes_report_list_and_stop() {
         output_cursor: Some(0),
         delivery_error: None,
         output_snapshot: None,
+        child_task: None,
     };
     let mut seeded = job.clone();
     seeded.origin_task = origin.id.clone();
@@ -9975,6 +9976,7 @@ async fn seed_terminal_job(
         output_cursor: Some(0),
         delivery_error: None,
         output_snapshot: None,
+        child_task: None,
     };
     let outcome = daimyo_store::session_jobs::report(
         &mut conn,
@@ -10257,6 +10259,7 @@ async fn background_completion_wakes_one_job_turn_once() {
         output_cursor: Some(0),
         delivery_error: None,
         output_snapshot: None,
+        child_task: None,
     };
     daimyo_store::session_jobs::report(
         &mut conn,
@@ -10890,6 +10893,7 @@ async fn background_report_from_stale_turn_is_refused() {
         output_cursor: Some(0),
         delivery_error: None,
         output_snapshot: None,
+        child_task: None,
     };
     let refused = daimyo_engine::session::jobs::report(
         &harness.deps,
@@ -10963,6 +10967,7 @@ async fn background_old_generation_delivery_acknowledges_once() {
                 output_cursor: Some(0),
                 delivery_error: None,
                 output_snapshot: None,
+                child_task: None,
             },
             consumed_by: None,
         },
@@ -11116,6 +11121,7 @@ fn seeded_background_job(
         output_cursor: Some(0),
         delivery_error: None,
         output_snapshot: None,
+        child_task: None,
     }
 }
 
@@ -11561,6 +11567,7 @@ async fn background_rewind_refuses_while_job_live() {
                 output_cursor: Some(0),
                 delivery_error: None,
                 output_snapshot: None,
+                child_task: None,
             },
             consumed_by: None,
         },
@@ -12023,4 +12030,169 @@ async fn background_failed_start_refuses_claimed_completions() {
     conn.close().await.unwrap();
     shutdown.cancel();
     engine.await.expect("stops");
+}
+
+/// A background agent call to `marrow.say` (§11a.9), as the sidecar sends it.
+fn background_call(org: &OrgName) -> daimyo_engine::CreateTask {
+    daimyo_engine::CreateTask {
+        org: org.clone(),
+        project: ProjectName::new(PROJECT).unwrap(),
+        agent: AgentName::new(AGENT).unwrap(),
+        operation: OperationName::new("say").unwrap(),
+        input: json!({}),
+        endpoint: None,
+        idempotency_key: ulid::Ulid::generate().to_string(),
+        trigger: daimyo_types::task::TriggerInfo::new(daimyo_types::task::TriggerKind::Api, "test"),
+        deadline: None,
+        request_id: None,
+        files: Vec::new(),
+        outcome: None,
+        background: true,
+        parent_tool_call_id: Some("mcp:s:1".into()),
+    }
+}
+
+/// The session token of `turn`'s session: it resolves to the running turn.
+fn session_sender(turn: &daimyo_engine::session::TurnView) -> Principal {
+    Principal::Workload {
+        trust: Default::default(),
+        org: turn.session.org.clone(),
+        project: turn.session.project.clone(),
+        agent: turn.session.agent.clone(),
+        workload: Workload::Session(turn.session.id.clone()),
+        revision: turn.session.revision.clone(),
+        act: None,
+    }
+}
+
+/// Puts the root turn in `running` (a session token names only the running
+/// turn) and, when `enabled`, opts the revision into background jobs. The
+/// org permits workloads to invoke the declared callee.
+async fn background_fixture(
+    enabled: bool,
+) -> (Harness, Arc<EngineDeps>, daimyo_engine::session::TurnView) {
+    let (harness, deps, root) = delegation_fixture().await;
+    let mut deps = with_cfg(&deps, |_| {});
+    Arc::get_mut(&mut deps).unwrap().authz = Arc::new(Permitting(Arc::new(
+        Authorizer::new(&[(
+            "background-calls".to_owned(),
+            "permit(principal, action in [Action::\"session::create\", Action::\"session::use\", Action::\"agent::invoke\"], resource);"
+                .to_owned(),
+        )])
+        .unwrap(),
+    )));
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    if enabled {
+        sqlx::query("UPDATE revisions SET compiled = jsonb_set(compiled, '{configContents}', $1)")
+            .bind(json!({"harness": {"backgroundJobs": {"enabled": true, "budgetUsd": 5.0}}}))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE tasks SET state = 'running' WHERE id = $1")
+        .bind(root.task.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    (harness, deps, root)
+}
+
+#[tokio::test]
+async fn a_background_agent_call_registers_its_job_and_outlives_its_spawning_turn() {
+    let (_harness, deps, root) = background_fixture(true).await;
+    let admission = daimyo_engine::Admission::new(deps.clone());
+    // A turn's task token is not the session: only a session owns jobs.
+    let refused = admission
+        .create_task(&turn_sender(&root), &background_call(&root.session.org))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, ProblemKind::InvalidInput);
+
+    let request = background_call(&root.session.org);
+    let child = admission
+        .create_task(&session_sender(&root), &request)
+        .await
+        .unwrap();
+    let replay = admission
+        .create_task(&session_sender(&root), &request)
+        .await
+        .unwrap();
+    assert_eq!(replay.id, child.id, "a retried call reuses its child");
+
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    let jobs = daimyo_store::session_jobs::list(&mut tx, &root.session.id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1, "a replay registers no second job");
+    let job = &jobs[0];
+    assert_eq!(job.kind, daimyo_types::jobs::JobKind::AgentCall);
+    assert_eq!(job.generation, daimyo_types::jobs::ENGINE_GENERATION);
+    assert_eq!(job.child_task.as_deref(), Some(child.id.as_str()));
+    assert_eq!(job.origin_task, root.task.id.to_string());
+    assert_eq!(job.parent_tool_call_id, "mcp:s:1");
+    assert_eq!(
+        job.id,
+        daimyo_types::jobs::scoped_job_id(
+            &root.session.id,
+            daimyo_types::jobs::ENGINE_GENERATION,
+            child.id.as_str()
+        )
+    );
+    assert!(
+        !daimyo_store::session_jobs::busy(&mut tx, &root.session.id)
+            .await
+            .unwrap(),
+        "a running agent call does not keep the session hot"
+    );
+
+    // The spawning turn ends canceled, as an interrupt ends it: its cascade
+    // passes over the background child (§11a.9).
+    let event = CloudEvent::new(
+        daimyo_types::events::source(&root.session.org, &root.session.project),
+        format!("agents/{}/tasks/{}", root.session.agent, root.task.id),
+        daimyo_types::events::TASK_STATE_V1,
+        0,
+        json!({"state": "canceled"}),
+    );
+    let ended = daimyo_store::tasks::transition(
+        &mut tx,
+        &root.task.id,
+        TaskState::Running,
+        TaskState::Canceled,
+        Some(FailureReason::Canceled),
+        daimyo_store::tasks::TaskPatch {
+            ended: true,
+            ..Default::default()
+        },
+        event,
+        "daimyo.test.state",
+    )
+    .await
+    .unwrap();
+    assert!(ended.admitted_calls.is_empty());
+    assert!(
+        !daimyo_store::tasks::cancel_requested(&mut tx, &child.id)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn background_calls_need_a_session_that_enabled_background_jobs() {
+    let (_harness, deps, root) = background_fixture(false).await;
+    let refused = daimyo_engine::Admission::new(deps.clone())
+        .create_task(&session_sender(&root), &background_call(&root.session.org))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, ProblemKind::InvalidInput);
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    assert!(
+        daimyo_store::session_jobs::list(&mut tx, &root.session.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tx.commit().await.unwrap();
 }

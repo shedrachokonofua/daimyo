@@ -11,22 +11,18 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
-use daimyo_types::ids::SessionId;
+use daimyo_types::agent_result;
+use daimyo_types::events::{CloudEvent, SESSION_JOB_V1, session_resource, session_subject, source};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, SessionId};
 use daimyo_types::jobs::{
     BackgroundJob, JOB_OUTPUT_SNAPSHOT_MAX_BYTES, JobDelivery, JobKind, JobMode, JobOutputSnapshot,
-    JobReport, JobState,
+    JobReport, JobState, scoped_job_id,
 };
+use daimyo_types::task::TaskState;
 
 use crate::error::{Result, StoreError};
 use crate::store::parse_id;
-/// Stable primary key for one native job of one session generation.
-///
-/// [`report`] ignores the reporter's `BackgroundJob.id` and stores this value.
-/// The same session, generation, and native id always name the same row.
-/// Another session or a restarted generation cannot collide with it.
-pub fn scoped_job_id(session: &SessionId, generation: &str, native_id: &str) -> String {
-    format!("job-{session}-{generation}-{native_id}")
-}
+use crate::tasks::TaskRow;
 
 /// What [`report`] did with one lifecycle snapshot.
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +95,7 @@ struct JobSql {
     output_base_cursor: Option<i64>,
     output_text: Option<String>,
     output_eof: bool,
+    child_task: Option<String>,
 }
 
 macro_rules! job_columns {
@@ -106,7 +103,7 @@ macro_rules! job_columns {
         "id, session_id, generation, native_id, revision, kind, mode, \
          origin_task, origin_turn, parent_tool_call_id, parent_job_id, label, state, \
          created_at, started_at, ended_at, command, cwd, exit_code, summary, result, \
-         output_cursor, delivery_error, output_base_cursor, output_text, output_eof"
+         output_cursor, delivery_error, output_base_cursor, output_text, output_eof, child_task"
     };
 }
 
@@ -162,13 +159,15 @@ fn job_from(row: JobSql) -> Result<BackgroundJob> {
                 });
             }
         },
+        child_task: row.child_task,
     })
 }
 
 fn parse_kind(value: &str) -> Result<JobKind> {
     match value {
-        "agent" => Ok(JobKind::Agent),
+        "subagent" => Ok(JobKind::Subagent),
         "command" => Ok(JobKind::Command),
+        "agent_call" => Ok(JobKind::AgentCall),
         other => Err(StoreError::InvalidValue {
             entity: "session job kind",
             value: other.to_owned(),
@@ -348,14 +347,17 @@ pub async fn get(
 
 /// Whether cooling and eviction must treat the session as busy (§11a.9).
 ///
-/// True when a job is `running` or `stopping`, or a completion is `pending`
-/// or `claimed`. Delivered, refused, and suppressed completions do not count.
+/// True when a native job is `running` or `stopping`, or a completion is
+/// `pending` or `claimed`. A live `agent_call` job does not count: its child
+/// runs in its own pod, so nothing in this session's pod must stay alive
+/// (§11a.9). Delivered, refused, and suppressed completions do not count.
 pub async fn busy(conn: &mut PgConnection, session: &SessionId) -> Result<bool> {
     let busy = sqlx::query_scalar!(
         r#"SELECT (
                EXISTS (
                    SELECT 1 FROM session_jobs
                    WHERE session_id = $1 AND state IN ('running', 'stopping')
+                     AND kind <> 'agent_call'
                ) OR EXISTS (
                    SELECT 1 FROM session_job_deliveries
                    WHERE session_id = $1 AND state IN ('pending', 'claimed')
@@ -519,6 +521,29 @@ pub async fn release_claims(
     .execute(conn)
     .await?;
     Ok(result.rows_affected())
+}
+
+/// Cold, unexpired sessions that hold a pending completion, oldest session
+/// first, at most `limit` (§11a.9).
+///
+/// A background agent call finishes in its own pod, so its parent may have
+/// gone cold. The session supervisor warms each one to deliver the result. A
+/// delivery that an admission refused is `refused`, not `pending`, so it does
+/// not appear here.
+pub async fn cold_with_pending(conn: &mut PgConnection, limit: i64) -> Result<Vec<SessionId>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT s.id FROM sessions s \
+         WHERE s.state = 'cold' AND s.expires_at > now() \
+           AND EXISTS ( \
+               SELECT 1 FROM session_job_deliveries d \
+               WHERE d.session_id = s.id AND d.state = 'pending' \
+           ) \
+         ORDER BY s.id LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    ids.into_iter().map(|id| parse_id("session", id)).collect()
 }
 
 /// Delivery ids awaiting an admitted completion turn, oldest first.
@@ -807,11 +832,14 @@ pub async fn lost_generation(
     }
     Ok(jobs)
 }
-/// Marks every live job of the session `canceled` or `lost`.
+
+/// Marks every live native job of the session `canceled` or `lost`.
 ///
 /// Close and expiry call this under the session lock. Other states are left
-/// unchanged. Pending completions of the returned jobs are suppressed. The
-/// caller emits one durable event per returned snapshot.
+/// unchanged. `agent_call` jobs are not ended here: they end when their child
+/// task does (see [`stop_agent_calls`]). Pending completions of the returned
+/// jobs are suppressed. The caller emits one durable event per returned
+/// snapshot.
 pub async fn end_live(
     conn: &mut PgConnection,
     session: &SessionId,
@@ -831,7 +859,7 @@ pub async fn end_live(
         "UPDATE session_jobs ",
         "SET state = $2, ended_at = COALESCE(ended_at, now()), ",
         "revision = revision + 1, updated_at = now() ",
-        "WHERE session_id = $1 AND state IN ('running', 'stopping') ",
+        "WHERE session_id = $1 AND state IN ('running', 'stopping') AND kind <> 'agent_call' ",
         "RETURNING ",
         job_columns!()
     ))
@@ -854,6 +882,216 @@ pub async fn end_live(
         .await?;
     }
     Ok(jobs)
+}
+
+/// Registers the job of a background agent call (§11a.9).
+///
+/// The caller holds the session row lock. The job id is
+/// `scoped_job_id(session, ENGINE_GENERATION, child_task)`, so a replay of the
+/// same admission returns the stored row instead of inserting a second one.
+/// Fails with [`StoreError::InvalidValue`] for a job that is not an
+/// `agent_call` under [`daimyo_types::jobs::ENGINE_GENERATION`].
+pub async fn register_agent_call(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    org: &str,
+    job: &BackgroundJob,
+) -> Result<BackgroundJob> {
+    if job.kind != JobKind::AgentCall
+        || job.generation != daimyo_types::jobs::ENGINE_GENERATION
+        || job.child_task.is_none()
+    {
+        return Err(StoreError::InvalidValue {
+            entity: "agent call job",
+            value: job.id.clone(),
+        });
+    }
+    let id = scoped_job_id(session, &job.generation, &job.native_id);
+    if let Some(existing) = load_job(conn, session, &id).await? {
+        return Ok(existing);
+    }
+    insert_job(conn, session, org, job).await
+}
+
+/// Moves every live `agent_call` job of the session to `stopping` and returns
+/// them, so close and expiry can cancel each child (§11a.9).
+///
+/// The caller holds the session row lock. A job already `stopping` is
+/// returned unchanged. Each job ends when its child task does
+/// ([`settle_agent_call`]).
+pub async fn stop_agent_calls(
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> Result<Vec<BackgroundJob>> {
+    sqlx::query(
+        "UPDATE session_jobs SET state = 'stopping', revision = revision + 1, updated_at = now() \
+         WHERE session_id = $1 AND kind = 'agent_call' AND state = 'running'",
+    )
+    .bind(session.as_str())
+    .execute(&mut *conn)
+    .await?;
+    let rows = sqlx::query_as::<_, JobSql>(concat!(
+        "SELECT ",
+        job_columns!(),
+        " FROM session_jobs WHERE session_id = $1 AND kind = 'agent_call' AND state = 'stopping' ",
+        "ORDER BY created_at, id"
+    ))
+    .bind(session.as_str())
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(job_from).collect()
+}
+
+/// Settles the `agent_call` job of a background child that became terminal
+/// (§11a.9).
+///
+/// Takes the session row lock first, so the order is session, then
+/// deliveries. The job moves to the state that matches the child
+/// (`succeeded`→`succeeded`, `failed`/`timed_out`/`needs_review`→`failed`,
+/// `canceled`→`canceled`, `lost`→`lost`), carries the shared
+/// [`agent_result::render`] wrapper as its `result`, and gets one `pending`
+/// delivery, or a `suppressed` one with reason `closed` when the session is
+/// closed. The `daimyo.session.job.v1` event is appended and the session
+/// supervisor is woken, so a cold parent is warmed to receive it.
+///
+/// Returns `None` when `child` has no job or the job is already terminal, so
+/// settling twice changes nothing.
+pub async fn settle_agent_call(
+    conn: &mut PgConnection,
+    child: &TaskRow,
+) -> Result<Option<(SessionId, BackgroundJob)>> {
+    let session: Option<String> = sqlx::query_scalar(
+        "SELECT session_id FROM session_jobs WHERE kind = 'agent_call' AND child_task = $1",
+    )
+    .bind(&child.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    let session: SessionId = parse_id("session", session)?;
+    // Lock order: session, then deliveries.
+    let Some((session_state, _)) = crate::sessions::lock_state(conn, &session).await? else {
+        return Ok(None);
+    };
+    let Some(row) = crate::sessions::get(conn, &session).await? else {
+        return Ok(None);
+    };
+    let id = scoped_job_id(&session, daimyo_types::jobs::ENGINE_GENERATION, &child.id);
+    let Some(job) = load_job(conn, &session, &id).await? else {
+        return Ok(None);
+    };
+    if job.state.is_terminal() {
+        return Ok(None);
+    }
+    let (state, summary, body) = child_outcome(child);
+    let result = agent_result::render(&child.agent, &child.id, &child.state.to_string(), &body);
+    let updated = sqlx::query_as::<_, JobSql>(concat!(
+        "UPDATE session_jobs SET state = $3, revision = revision + 1, ",
+        "ended_at = COALESCE(ended_at, now()), summary = COALESCE($4, summary), result = $5, ",
+        "updated_at = now() ",
+        "WHERE session_id = $1 AND id = $2 AND state IN ('running', 'stopping') ",
+        "RETURNING ",
+        job_columns!()
+    ))
+    .bind(session.as_str())
+    .bind(&id)
+    .bind(state_text(state))
+    .bind(summary)
+    .bind(Value::String(result))
+    .fetch_one(&mut *conn)
+    .await?;
+    let job = job_from(updated)?;
+    if session_state.is_terminal() {
+        sqlx::query(
+            "INSERT INTO session_job_deliveries (id, org_id, session_id, job_id, state, suppressed_reason) \
+             VALUES ($1, $2, $3, $4, 'suppressed', 'closed') ON CONFLICT (job_id) DO NOTHING",
+        )
+        .bind(format!("del-{}", job.id))
+        .bind(&row.org_id)
+        .bind(session.as_str())
+        .bind(&job.id)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        ensure_delivery(conn, &session, &row.org_id, &job).await?;
+    }
+    append_job_event(conn, &row, &job).await?;
+    crate::log_wake::notify_session(conn, session.as_str()).await?;
+    crate::log_wake::notify_work(conn, "sessions").await?;
+    Ok(Some((session, job)))
+}
+
+/// How a terminal child maps onto its job: the job state, the summary a
+/// failure carries, and the body wrapped into the job's `result`.
+fn child_outcome(child: &TaskRow) -> (JobState, Option<String>, String) {
+    let state = child.state;
+    let reason = child
+        .failure_message
+        .clone()
+        .or_else(|| {
+            child.blocked.as_ref().and_then(|blocked| {
+                blocked["details"]
+                    .as_str()
+                    .or_else(|| blocked["reason"].as_str())
+                    .map(str::to_owned)
+            })
+        })
+        .unwrap_or_default();
+    let described = if reason.is_empty() {
+        state.to_string()
+    } else {
+        format!("{state}: {reason}")
+    };
+    match state {
+        TaskState::Succeeded => {
+            let body = match child.result.as_ref() {
+                Some(result) => result["text"]
+                    .as_str()
+                    .map_or_else(|| result.to_string(), str::to_owned),
+                None => String::new(),
+            };
+            (JobState::Succeeded, None, body)
+        }
+        TaskState::Canceled => (JobState::Canceled, None, described),
+        TaskState::Lost => (JobState::Lost, None, described),
+        _ => (
+            JobState::Failed,
+            Some(format!("child task {described}")),
+            described,
+        ),
+    }
+}
+
+/// Appends the durable `daimyo.session.job.v1` snapshot event for `job` to
+/// the session log and the outbox.
+///
+/// The one builder of that event: the engine and [`settle_agent_call`] both
+/// call it, so every snapshot has the same source, subject and subject path.
+pub async fn append_job_event(
+    conn: &mut PgConnection,
+    row: &crate::sessions::SessionRow,
+    job: &BackgroundJob,
+) -> Result<()> {
+    let org: OrgName = row.org()?;
+    let project: ProjectName = parse_id("project", row.project.clone())?;
+    let agent: AgentName = parse_id("agent", row.agent.clone())?;
+    let session = row.session_id()?;
+    let event = CloudEvent::new(
+        source(&org, &project),
+        session_resource(&agent, &session),
+        SESSION_JOB_V1,
+        0,
+        serde_json::to_value(job).unwrap_or(Value::Null),
+    );
+    crate::sessions::append_event(
+        conn,
+        &session,
+        event,
+        Some(&session_subject(&org, &project, &agent, &session)),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn session_fence(
@@ -929,9 +1167,9 @@ async fn insert_job(
         "id, org_id, session_id, generation, native_id, revision, kind, mode, ",
         "origin_task, origin_turn, parent_tool_call_id, parent_job_id, label, state, ",
         "created_at, started_at, ended_at, command, cwd, exit_code, summary, result, ",
-        "output_cursor, delivery_error, output_base_cursor, output_text, output_eof) ",
+        "output_cursor, delivery_error, output_base_cursor, output_text, output_eof, child_task) ",
         "VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, ",
-        "$14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) ",
+        "$14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) ",
         "RETURNING ",
         job_columns!()
     ))
@@ -961,6 +1199,11 @@ async fn insert_job(
     .bind(output_base)
     .bind(output_text)
     .bind(output_eof)
+    .bind(
+        job.child_task
+            .as_deref()
+            .filter(|_| job.kind == JobKind::AgentCall),
+    )
     .fetch_one(conn)
     .await?;
     job_from(row)

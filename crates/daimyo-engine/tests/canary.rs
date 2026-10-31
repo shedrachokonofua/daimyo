@@ -209,6 +209,8 @@ impl Harness {
             request_id: None,
             files: Vec::new(),
             outcome: None,
+            background: false,
+            parent_tool_call_id: None,
         }
     }
 

@@ -92,6 +92,7 @@ fn new_turn(id: &str, session: &str, state: TaskState) -> NewTask {
         fingerprint: None,
         turn: None,
         parent_turn: None,
+        background_call: false,
     }
 }
 

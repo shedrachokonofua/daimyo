@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by\n        FROM tasks\n        WHERE id = $1\n        ",
+  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call FROM tasks WHERE session_id = $1 ORDER BY created_at, id",
   "describe": {
     "columns": [
       {
@@ -387,6 +387,17 @@
             "name": "superseded_by"
           }
         }
+      },
+      {
+        "ordinal": 35,
+        "name": "background_call",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "background_call"
+          }
+        }
       }
     ],
     "parameters": {
@@ -429,8 +440,9 @@
       true,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "e1d73b77513a466e663b8859419fb2d41d48668bb2f7ac59045fa6537490bfe3"
+  "hash": "b4f1d213c4f05f3a9bf4f5da3d3ba765099189bcb0fc3bf64495e3e8498ccd77"
 }

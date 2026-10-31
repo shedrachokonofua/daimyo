@@ -25,7 +25,7 @@
 All JSON uses camelCase. Define Rust structs in `daimyo-types/src/jobs.rs` and matching TypeScript types in `src/background-jobs.ts`. IDs are opaque strings; timestamps are RFC3339 strings.
 
 ```typescript
-export type JobKind = 'agent' | 'command';
+export type JobKind = 'subagent' | 'command';
 export type JobState = 'running' | 'stopping' | 'succeeded' | 'failed' | 'canceled' | 'lost';
 export interface BackgroundJob {
   id: string; session: string; generation: string; nativeId: string; revision: number;
@@ -59,7 +59,7 @@ External engine routes:
 - `GET /v1/sessions/{id}/jobs` -> `{jobs: BackgroundJob[]}` and `GET .../jobs/{job}` -> snapshot; session read permission.
 - `GET .../jobs/{job}/output?cursor=&limit=` -> JobOutput, 64 KiB maximum; session read permission.
 - `POST .../jobs/{job}:stop` -> snapshot, session use permission; 202 while stopping, 200 terminal.
-- Durable event `daimyo.session.job.v1` data is the snapshot. Session view adds `backgroundJobs: {supported:boolean,kinds:JobKind[]}` and `jobCounts: {agent:number,command:number}`.
+- Durable event `daimyo.session.job.v1` data is the snapshot. Session view adds `backgroundJobs: {supported:boolean,kinds:JobKind[]}` and `jobCounts: {subagent:number,command:number}`.
 
 Authenticated engine-to-runtime controls use the existing live A2A capability URL with method `daimyo/jobs` (JSON-RPC) and parameters `{action:'list'|'output'|'stop', generation, jobId?, cursor?, limit?, requestId?}`. List returns `{jobs:BackgroundJob[]}`, output returns JobOutput, stop returns the native snapshot. Implement these in SDK Agent request dispatch and Molecule runner A2A dispatch; do not create a model turn for control. The engine uses existing A2aClient transport and propagates its authorization/capability rather than opening an unauthenticated port. Native list includes all live generation jobs for adoption.
 

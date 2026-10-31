@@ -251,6 +251,7 @@ async fn seed_task(store: &Store, task: &str) {
             fingerprint: None,
             turn: None,
             parent_turn: None,
+            background_call: false,
         },
     )
     .await

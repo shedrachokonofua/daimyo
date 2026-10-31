@@ -43,7 +43,7 @@ export function createClaudeHooks(options: ClaudeHooksOptions): (input: Record<s
   };
   const observe = async (task: ClaudeTask, origin: Origin, parentJobId?: string): Promise<void> => {
     tasks.set(task.nativeId, task);
-    await jobs.observe({ eventId: `claude-hook:${task.nativeId}:${task.state}`, job: stampJob({ nativeId: task.nativeId, kind: task.kind ?? "agent", mode: task.mode, label: task.label, exitCode: task.exitCode, state: task.state, command: task.command, summary: task.summary }, jobs.session, generation, origin.task, origin.turn, task.parentToolCallId, parentJobId) });
+    await jobs.observe({ eventId: `claude-hook:${task.nativeId}:${task.state}`, job: stampJob({ nativeId: task.nativeId, kind: task.kind ?? "subagent", mode: task.mode, label: task.label, exitCode: task.exitCode, state: task.state, command: task.command, summary: task.summary }, jobs.session, generation, origin.task, origin.turn, task.parentToolCallId, parentJobId) });
     await jobs.registrationOf(task.nativeId);
     registration(task.nativeId).resolve();
   };
@@ -63,7 +63,7 @@ export function createClaudeHooks(options: ClaudeHooksOptions): (input: Record<s
         const token = options.proxy.hold(gate.promise, (_request, headers) => headers.get("X-Daimyo-Background-Job") === `${generation} ${agent}`);
         launch.release = () => options.proxy.release(token);
         try {
-          await observe(tasks.get(agent) ?? { nativeId: agent, state: "running", kind: "agent", output: "", eof: false, parentToolCallId: spawn! }, launch.origin, launch.parentJobId);
+          await observe(tasks.get(agent) ?? { nativeId: agent, state: "running", kind: "subagent", output: "", eof: false, parentToolCallId: spawn! }, launch.origin, launch.parentJobId);
           launch.release();
         } catch (error) { registration(agent).reject(error); throw error; }
       }
@@ -96,7 +96,7 @@ export function createClaudeHooks(options: ClaudeHooksOptions): (input: Record<s
         const id = text(response["agentId"]);
         if (id === undefined) throw new Error("background Agent result omitted native agentId");
         try {
-          const task = tasks.get(id) ?? { nativeId: id, state: "running", kind: "agent", output: "", eof: false, parentToolCallId: toolId } satisfies ClaudeTask;
+          const task = tasks.get(id) ?? { nativeId: id, state: "running", kind: "subagent", output: "", eof: false, parentToolCallId: toolId } satisfies ClaudeTask;
           task.output = text(response["outputFile"]) ?? task.output;
           await observe(task, launch.origin, launch.parentJobId);
           launch.posted = true;

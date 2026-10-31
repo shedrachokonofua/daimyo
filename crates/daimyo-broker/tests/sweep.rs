@@ -200,6 +200,7 @@ async fn insert_task(
             fingerprint: None,
             turn: None,
             parent_turn: None,
+            background_call: false,
         },
     )
     .await

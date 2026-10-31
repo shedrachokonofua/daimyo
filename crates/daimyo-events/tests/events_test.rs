@@ -139,6 +139,7 @@ fn new_task(org: &OrgName, state: TaskState) -> NewTask {
         fingerprint: None,
         turn: None,
         parent_turn: None,
+        background_call: false,
     }
 }
 

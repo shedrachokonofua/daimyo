@@ -930,6 +930,18 @@ Admission walks the recorded task-parent chain before creating an agent-initiate
 
 Outcome graders and follow-up attempts are trusted engine-generated children, recorded with `agent_call = false`. They retain parent links for visibility and cancellation, but do not consume agent-call counts or add delegation depth. Only a crate-internal outcome admission entry point can select this exemption; no request body or tool argument can opt out. Input validation, Cedar authorization (including external-model forbids), quotas and budgets still apply.
 
+**Background calls** (`docs/specs/2026-10-30-background-agent-calls-design.md`). When the pinned revision of a session enables `sessions.backgroundJobs` and has calls, the broker sets `backgroundCalls: true` in its grants file. Each agent tool whose input schema is an object without its own `background` property then offers `background: true`. Such a call creates the child with `background: true` and `parentToolCallId` in the create body, returns at once with the wrapped start text and `_meta.job`, and is never followed or cancelled on disconnect.
+
+Admission accepts `background` only from a session token whose revision enabled background jobs (else `invalid-input`). Under the session lock, admission marks the child `background_call` and registers an engine-owned job:
+- kind `agent_call`;
+- generation `engine`;
+- `nativeId` = `childTask` = the child task;
+- attributed to the running turn.
+
+A background child is exempt from its turn's cancel cascade. The concurrent agent-call count of a turn includes the session's live background calls. The child's terminal transition settles the job in the same transaction, with `result` = the shared `agent_result` wrapper, and inserts one completion: pending, or suppressed when the session is closed. That completion reaches the parent through §11a.9 delivery, warming a cold parent (`WARMED_BY_JOB`).
+
+Session close and expiry move live agent calls to `stopping` and, after commit, cancel each child. `:stop` does the same for one. A runtime cannot report an `agent_call` lifecycle event; it only receipts the delivery.
+
 ### 11a.9 Background jobs (approved 2026-10-26)
 
 **Status: implemented for explicitly enabled sessions; not deployed.** This section supersedes turn-owned child lifetime and per-turn shared-key accounting for revisions enabling `sessions.backgroundJobs`. Other sessions retain their existing semantics. Native execution stays inside the existing session runtime (CLI pod or Molecule run), not a new A2A task, thread, workflow, or sandbox runner. Local evidence and remaining rollout limits are recorded in `docs/plans/session-background-jobs.md`.
@@ -948,7 +960,7 @@ Foreground work is unchanged. An explicit native wait keeps the reply active; or
 
 #### Job identity, state and events
 
-Persist a session job projection and an append-only `daimyo.session.job.v1` event. A job carries `id`, monotone `revision`, `session`, `generation`, `nativeId`, `kind` (`agent` or `command`), `originTask`, `originTurn`, `parentToolCallId`, optional `parentJobId`, `label`, `state`, creation/start/end timestamps, optional `exitCode`/failure, and bounded result/output references. Command metadata includes the command and cwd subject to the existing redaction policy. Native IDs are namespaced by runtime generation; a restarted CLI cannot accidentally update or stop a previous process's job.
+Persist a session job projection and an append-only `daimyo.session.job.v1` event. A job carries `id`, monotone `revision`, `session`, `generation`, `nativeId`, `kind` (`subagent`, `command`, or the engine-owned `agent_call` of §11a.8), `originTask`, `originTurn`, `parentToolCallId`, optional `parentJobId`, optional `childTask` (agent calls only), `label`, `state`, creation/start/end timestamps, optional `exitCode`/failure, and bounded result/output references. Command metadata includes the command and cwd subject to the existing redaction policy. Native IDs are namespaced by runtime generation; a restarted CLI cannot accidentally update or stop a previous process's job. Runtime adapters map their own names onto these kinds: omp's native `agent` and Claude's `local_agent` are `subagent`.
 
 The accepted wire extension `outputSnapshot?: {baseCursor: number, text: string, eof: boolean}` retains at most 65,536 UTF-8 bytes with absolute byte offsets. Reports persist this tail atomically with the job, allowing bounded output reads after runtime loss with an explicit retention gap. `JobReport` remains `{generation, eventId, job, consumedBy?}`; delivery state is internal. Service readiness belongs to the native launching-call result, not a public `ready` field or a terminal completion.
 
@@ -990,7 +1002,7 @@ Jobs inherit the launching execution context for tool policy, approvals, audit, 
 
 #### Session lifetime, history and accounting
 
-Any `running`/`stopping` job or runnable pending/claimed delivery makes a session busy for idle cooling and LRU selection, even when its parent is idle. Do not fake this by continually touching `last_activity_at`; check busy state under the same lock used by cooling/eviction. Re-check job registration and delivery state before committing cold. A durably retained policy/budget-blocked delivery is the exception described above. The idle window starts after the last runnable job/delivery and turn settle. Session `maxLifetime` remains a hard cap; jobs cannot extend grants or the session beyond it.
+Any `running`/`stopping` native job or runnable pending/claimed delivery makes a session busy for idle cooling and LRU selection, even when its parent is idle. A live `agent_call` job does not: its child runs in its own pod, and its completion warms the session when it arrives (§11a.8). Do not fake this by continually touching `last_activity_at`; check busy state under the same lock used by cooling/eviction. Re-check job registration and delivery state before committing cold. A durably retained policy/budget-blocked delivery is the exception described above. The idle window starts after the last runnable job/delivery and turn settle. Session `maxLifetime` remains a hard cap; jobs cannot extend grants or the session beyond it.
 
 An upgrade that needs process replacement waits for nonterminal jobs and claimed deliveries before retiring their pod; durably retained unclaimed completions transfer to the replacement without executing twice. A changed launch-time output schema/permission hook must not silently rotate a busy CLI; refuse the incompatible turn with an explicit conflict until jobs settle, while unchanged compatible turns continue. Rewind is refused while jobs are nonterminal or deliveries are claimed. Once those settle, rewind atomically suppresses any unclaimed completion whose origin it supersedes, retaining the result for audit; that completion must not wake the shortened conversation. Fork copies conversation/workspace state, never live processes or pending completion obligations; the original session keeps its jobs. A confirmed pod loss terminalizes its nonterminal jobs as `lost`; ordinary workspace/journal restore does not restart arbitrary shell commands or pretend live child contexts survived. Durable parent-turn replay retains its existing replay-safety guard.
 

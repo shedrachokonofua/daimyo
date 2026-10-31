@@ -11,8 +11,7 @@ use daimyo_a2a::A2aClient;
 use daimyo_authz::Action;
 use daimyo_store::{sessions, tasks};
 use daimyo_types::contract::SessionContext;
-use daimyo_types::events::{CloudEvent, session_resource, session_subject, source};
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, SessionId, TaskId};
+use daimyo_types::ids::{SessionId, TaskId};
 use daimyo_types::jobs::{
     BackgroundJob, BackgroundJobCapability, JobCounts, JobDelivery, JobKind, JobOutput,
     JobOutputGap, JobOutputSnapshot, JobReport, JobState, SessionBackgroundContext,
@@ -27,7 +26,9 @@ use sqlx::PgConnection;
 use ulid::Ulid;
 
 use crate::deps::EngineDeps;
-use crate::session::{authorize_session, closed, load_row, not_found, queue_turn, unavailable};
+use crate::session::{
+    WARMED_BY_JOB, authorize_session, closed, load_row, not_found, queue_turn, unavailable, warm,
+};
 
 /// JSON-RPC method the live harness answers for job control.
 ///
@@ -42,9 +43,6 @@ pub const OUTPUT_LIMIT_MAX: u32 = 64 * 1024;
 
 /// Completions coalesced into one follow-up turn.
 const DELIVERY_BATCH: usize = 32;
-
-/// Durable event type for one job snapshot.
-const SESSION_JOB_V1: &str = "daimyo.session.job.v1";
 
 /// What `daimyo/jobs` is asked to do.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,7 +303,7 @@ fn snapshot_output(snapshot: &JobOutputSnapshot, cursor: u64, limit: u32) -> Job
 ///
 /// `Stopping` is HTTP 202. `Terminal` is HTTP 200. No turn is queued.
 pub async fn stop(
-    deps: &EngineDeps,
+    deps: &std::sync::Arc<EngineDeps>,
     principal: &Principal,
     session: &SessionId,
     job: &str,
@@ -330,6 +328,21 @@ pub async fn stop(
         StopOutcome::AlreadyTerminal(job) => (job, StopStatus::Terminal),
         StopOutcome::Stopping(job) => (job, StopStatus::Stopping),
     };
+    if status == StopStatus::Stopping && snapshot.kind == JobKind::AgentCall {
+        // A background call has no native process: stopping it cancels its
+        // child task, whose terminal transition ends the job (§11a.9). The
+        // child is canceled after this transaction commits, never under the
+        // session lock (see [`stop_agent_calls`]).
+        let child = snapshot
+            .child_task
+            .as_deref()
+            .ok_or_else(|| unavailable("agent call job has no child task"))?;
+        let child = child.parse::<TaskId>().map_err(unavailable)?;
+        emit_job(&mut tx, &row, &snapshot).await?;
+        tx.commit().await.map_err(unavailable)?;
+        cancel_children(deps, &[child], &format!("stopped by {}", principal.sub())).await;
+        return Ok((snapshot, StopStatus::Stopping));
+    }
     if status == StopStatus::Stopping {
         super::job_approvals::cancel(&mut tx, &snapshot.id, &principal.sub())
             .await
@@ -510,6 +523,10 @@ pub async fn report(
     if body.job.session != *session {
         return Err(Problem::new(ProblemKind::InvalidInput)
             .with_detail("the report session must match the job snapshot"));
+    }
+    if body.consumed_by.is_none() && body.job.kind == JobKind::AgentCall {
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail("agent_call jobs are engine-owned; a runtime cannot report them"));
     }
     if body.consumed_by.is_none() && body.generation != body.job.generation {
         return Err(Problem::new(ProblemKind::InvalidInput)
@@ -880,6 +897,114 @@ pub async fn end_live(
         .map_err(|err| err.to_string())
 }
 
+/// Stops every live background agent call of a closing session (§11a.9).
+///
+/// The caller holds the session lock. Each job moves to `stopping` and its
+/// snapshot is emitted. The children are asked to cancel only after the
+/// session transaction commits ([`cancel_stopping_children`]): a child's
+/// terminal transition locks the child row and then the session, so locking a
+/// child row here, under the session lock, would invert that order.
+pub async fn stop_agent_calls(
+    conn: &mut PgConnection,
+    row: &daimyo_store::sessions::SessionRow,
+) -> Result<(), String> {
+    let session = row.session_id().map_err(|err| err.to_string())?;
+    let stopping = store::stop_agent_calls(conn, &session)
+        .await
+        .map_err(|err| err.to_string())?;
+    for job in stopping {
+        emit_job(conn, row, &job)
+            .await
+            .map_err(|err| err.detail.unwrap_or(err.title))?;
+    }
+    Ok(())
+}
+
+/// Asks the child of every `stopping` agent call of `session` to cancel, with
+/// `reason` as its cancel message (§11a.9).
+///
+/// Runs after the transaction that stopped the jobs committed, one child per
+/// transaction, without the session lock. A child that never launched ends
+/// `canceled` at once; a running one is canceled by its supervisor. Each
+/// child's terminal transition then ends its job. A failure is logged: the
+/// child then runs to its own end, which still settles the job.
+pub(crate) async fn cancel_stopping_children(
+    deps: &std::sync::Arc<EngineDeps>,
+    session: &SessionId,
+    reason: &str,
+) {
+    let jobs = match deps.store.engine_tx().await {
+        Ok(mut tx) => {
+            let jobs = store::list(&mut tx, session).await;
+            let _ = tx.commit().await;
+            jobs.map_err(|err| err.to_string())
+        }
+        Err(err) => Err(err.to_string()),
+    };
+    let children: Vec<TaskId> = match jobs {
+        Ok(jobs) => jobs
+            .into_iter()
+            .filter(|job| job.kind == JobKind::AgentCall && job.state == JobState::Stopping)
+            .filter_map(|job| job.child_task.and_then(|child| child.parse().ok()))
+            .collect(),
+        Err(err) => {
+            tracing::warn!(%session, error = %err, "reading the stopping agent calls failed");
+            return;
+        }
+    };
+    cancel_children(deps, &children, reason).await;
+}
+
+/// Requests the cancel of each background-call child, each in its own
+/// transaction, then settles the ones that never launched (§8.5).
+async fn cancel_children(deps: &std::sync::Arc<EngineDeps>, children: &[TaskId], reason: &str) {
+    let mut unlaunched = Vec::new();
+    for child in children {
+        match request_child_cancel(deps, child, reason).await {
+            Ok(Some(true)) => unlaunched.push(child.clone()),
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(%child, error = %err, "canceling a background call's child failed");
+            }
+        }
+    }
+    crate::completion::settle_admitted_calls(deps, &unlaunched).await;
+}
+
+/// Records the cancel of one live child. `Some(true)` when it never launched,
+/// `None` when it is already terminal or gone.
+async fn request_child_cancel(
+    deps: &EngineDeps,
+    child: &TaskId,
+    reason: &str,
+) -> Result<Option<bool>, String> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
+    let Some(row) = tasks::get(&mut tx, child)
+        .await
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(None);
+    };
+    if row.state.is_terminal() {
+        return Ok(None);
+    }
+    tasks::request_cancel(&mut tx, child)
+        .await
+        .map_err(|err| err.to_string())?;
+    tasks::set_cancel_message(&mut tx, child, reason)
+        .await
+        .map_err(|err| err.to_string())?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok(Some(matches!(
+        row.state,
+        TaskState::Pending | TaskState::Admitted
+    )))
+}
+
 /// Rewind drops pending deliveries whose origin turn was superseded.
 pub async fn suppress_dropped_turns(
     conn: &mut PgConnection,
@@ -913,8 +1038,9 @@ pub async fn counts(conn: &mut PgConnection, session: &SessionId) -> JobCounts {
             continue;
         }
         match job.kind {
-            JobKind::Agent => counts.agent = counts.agent.saturating_add(1),
+            JobKind::Subagent => counts.subagent = counts.subagent.saturating_add(1),
             JobKind::Command => counts.command = counts.command.saturating_add(1),
+            JobKind::AgentCall => counts.agent_call = counts.agent_call.saturating_add(1),
         }
     }
     counts
@@ -923,9 +1049,11 @@ pub async fn counts(conn: &mut PgConnection, session: &SessionId) -> JobCounts {
 /// Capability advertised on the session view.
 ///
 /// The revision must have opted in on the server's built-in harness image
-/// (a custom image is refused at compile). Kinds are the ones the shipped
-/// adapter for that harness kind implements; the live `daimyo/jobs` list
-/// handshake must still confirm them before any enabled turn is dispatched.
+/// (a custom image is refused at compile). Kinds are the native ones the
+/// shipped adapter for that harness kind implements, plus `agent_call` when
+/// the revision can call other agents (§11a.8): that kind is engine-owned, so
+/// no adapter implements it. The live `daimyo/jobs` list handshake must still
+/// confirm the native kinds before any enabled turn is dispatched.
 pub fn capability(compiled: &daimyo_config::CompiledRevision) -> BackgroundJobCapability {
     let unsupported = BackgroundJobCapability {
         supported: false,
@@ -934,20 +1062,23 @@ pub fn capability(compiled: &daimyo_config::CompiledRevision) -> BackgroundJobCa
     if !opted_in(&compiled.config_contents) || compiled.harness_image_custom {
         return unsupported;
     }
-    // Every shipped adapter implements both kinds (probed against the
+    // Every shipped adapter implements both native kinds (probed against the
     // pinned runtimes). Named-service readiness is a `mode`, not a kind:
     // no adapter stamps it without a real readiness signal.
-    let kinds: &[JobKind] = match compiled.harness {
+    let mut kinds = match compiled.harness {
         Some(
             daimyo_types::crd::HarnessKind::ClaudeCode
             | daimyo_types::crd::HarnessKind::Omp
             | daimyo_types::crd::HarnessKind::Molecule,
-        ) => &JobKind::ALL,
+        ) => JobKind::NATIVE.to_vec(),
         None => return unsupported,
     };
+    if !compiled.calls.is_empty() {
+        kinds.push(JobKind::AgentCall);
+    }
     BackgroundJobCapability {
         supported: true,
-        kinds: kinds.to_vec(),
+        kinds,
     }
 }
 
@@ -966,7 +1097,7 @@ fn handshake(listed: &JobList) -> Result<(), String> {
     if capability
         .kinds
         .iter()
-        .any(|kind| !JobKind::ALL.contains(kind))
+        .any(|kind| !JobKind::NATIVE.contains(kind))
     {
         return Err("the live runtime advertised an unknown background job kind".to_owned());
     }
@@ -1010,9 +1141,67 @@ pub async fn select_next(
     if !enabled {
         return Ok(None);
     }
-    // Claiming or refusing a completion writes delivery rows, so take the
-    // session lock first: close, rewind and report all follow session then
-    // deliveries, and the reverse order deadlocks.
+    select_completion(deps, conn, session).await
+}
+
+/// Wakes a cold session whose pending completions are runnable (§11a.9).
+///
+/// A background agent call finishes in its own pod, so its parent may have
+/// gone cold meanwhile. Under the session lock, the owner's `session::use` is
+/// re-proven, the session is warmed with [`crate::session::WARMED_BY_JOB`] and
+/// one completion turn is queued. Returns whether a turn was queued; a session
+/// that is no longer cold, has no pending completion, or did not opt in is left
+/// alone. A hot-slot refusal is an error and leaves the completions pending, so
+/// the next discovery pass retries.
+pub async fn wake_cold(deps: &EngineDeps, session: &SessionId) -> Result<bool, String> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
+    let Some((state, _)) = sessions::lock_state(&mut tx, session)
+        .await
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(false);
+    };
+    if state != SessionState::Cold {
+        return Ok(false);
+    }
+    let row = sessions::get(&mut tx, session)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("session {session} is gone"))?;
+    let org = row.org().map_err(|err| err.to_string())?;
+    let agent = row
+        .agent
+        .parse::<daimyo_types::ids::AgentName>()
+        .map_err(|err| err.to_string())?;
+    let revision = row
+        .revision
+        .parse::<daimyo_types::ids::RevisionId>()
+        .map_err(|err| err.to_string())?;
+    let compiled = crate::session::load_revision(&mut tx, &org, &agent, &revision)
+        .await
+        .map_err(|err| err.detail.unwrap_or(err.title))?;
+    if !opted_in(&compiled.config_contents) {
+        return Ok(false);
+    }
+    let queued = select_completion(deps, &mut tx, session).await?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok(queued.is_some())
+}
+
+/// Claims the session's pending completions into one job-origin turn.
+///
+/// Claiming or refusing a completion writes delivery rows, so the session lock
+/// comes first: close, rewind and report all follow session then deliveries,
+/// and the reverse order deadlocks.
+async fn select_completion(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> Result<Option<tasks::TaskRow>, String> {
     if sessions::lock_state(conn, session)
         .await
         .map_err(|err| err.to_string())?
@@ -1355,8 +1544,24 @@ pub async fn queue_completion_batch(
         .await
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("session {session} is gone"))?;
-    if row.state != SessionState::Hot {
-        return Ok(None);
+    let mut row = row;
+    match row.state {
+        SessionState::Hot => {}
+        // The parent went cold while its background call ran: warm it before
+        // claiming, so a hot-slot refusal leaves the completions pending
+        // instead of refusing them (§11a.9).
+        SessionState::Cold => {
+            let pending = store::pending_ids(conn, session)
+                .await
+                .map_err(|err| err.to_string())?;
+            if pending.is_empty() {
+                return Ok(None);
+            }
+            Box::pin(warm(deps, conn, &mut row, WARMED_BY_JOB))
+                .await
+                .map_err(|err| err.detail.unwrap_or(err.title))?;
+        }
+        _ => return Ok(None),
     }
     let placeholder = format!("claim:{session}");
     let claimed = store::claim_completions(
@@ -1454,40 +1659,17 @@ async fn refuse_claimed(conn: &mut PgConnection, session: &SessionId, task: &str
 }
 
 /// Appends the durable `daimyo.session.job.v1` snapshot event for `job`.
+///
+/// The store owns the one builder of this event, so the snapshots the engine
+/// emits and the ones a settled background call emits are identical in shape.
 pub async fn emit_job(
     conn: &mut PgConnection,
     row: &daimyo_store::sessions::SessionRow,
     job: &BackgroundJob,
 ) -> Result<(), Problem> {
-    let org = row
-        .org_id
-        .parse::<OrgName>()
-        .map_err(crate::session::row_unreadable)?;
-    let project = row
-        .project
-        .parse::<ProjectName>()
-        .map_err(crate::session::row_unreadable)?;
-    let agent = row
-        .agent
-        .parse::<AgentName>()
-        .map_err(crate::session::row_unreadable)?;
-    let session = row.session_id().map_err(crate::session::row_unreadable)?;
-    let event = CloudEvent::new(
-        source(&org, &project),
-        session_resource(&agent, &session),
-        SESSION_JOB_V1,
-        0,
-        serde_json::to_value(job).unwrap_or(Value::Null),
-    );
-    sessions::append_event(
-        conn,
-        &session,
-        event,
-        Some(&session_subject(&org, &project, &agent, &session)),
-    )
-    .await
-    .map_err(unavailable)?;
-    Ok(())
+    store::append_job_event(conn, row, job)
+        .await
+        .map_err(unavailable)
 }
 
 async fn live_url(deps: &EngineDeps, handle: Option<Value>) -> Result<url::Url, Problem> {
@@ -1603,6 +1785,14 @@ mod store {
             }
             daimyo_store::session_jobs::JobReportOutcome::Closed => Ok(ReportOutcome::Closed),
         }
+    }
+
+    pub async fn append_job_event(
+        conn: &mut PgConnection,
+        row: &daimyo_store::sessions::SessionRow,
+        job: &BackgroundJob,
+    ) -> daimyo_store::Result<()> {
+        daimyo_store::session_jobs::append_job_event(conn, row, job).await
     }
 
     pub async fn list(
@@ -1737,6 +1927,12 @@ mod store {
         daimyo_store::session_jobs::end_live(conn, session, state).await
     }
 
+    pub async fn stop_agent_calls(
+        conn: &mut PgConnection,
+        session: &SessionId,
+    ) -> daimyo_store::Result<Vec<BackgroundJob>> {
+        daimyo_store::session_jobs::stop_agent_calls(conn, session).await
+    }
     pub async fn suppress_origin_turns(
         conn: &mut PgConnection,
         session: &SessionId,
@@ -1850,7 +2046,7 @@ mod tests {
         );
         assert_eq!(
             capability(&omp).kinds,
-            vec![JobKind::Agent, JobKind::Command]
+            vec![JobKind::Subagent, JobKind::Command]
         );
         // The pinned Claude adapter rides background Bash on its task
         // frames, so both kinds are implemented; service readiness is not.
@@ -1861,7 +2057,7 @@ mod tests {
         );
         assert_eq!(
             capability(&claude).kinds,
-            vec![JobKind::Agent, JobKind::Command]
+            vec![JobKind::Subagent, JobKind::Command]
         );
         // A custom image never advertises support from its kind alone.
         let custom = compiled_with(Some(daimyo_types::crd::HarnessKind::Omp), true, spec);
@@ -1881,7 +2077,7 @@ mod tests {
         let proven = JobList {
             background_jobs: BackgroundJobCapability {
                 supported: true,
-                kinds: vec![JobKind::Agent],
+                kinds: vec![JobKind::Subagent],
             },
             jobs: Vec::new(),
         };

@@ -49,6 +49,12 @@ pub async fn notify_task(conn: &mut sqlx::PgConnection, task: &str) -> crate::er
     notify(conn, &task_payload(task)).await
 }
 
+/// Announces new work on `topic` (a `w:` payload), delivered when `conn`'s
+/// transaction commits; see [`LogWake::work`].
+pub async fn notify_work(conn: &mut sqlx::PgConnection, topic: &str) -> crate::error::Result<()> {
+    notify(conn, &format!("w:{topic}")).await
+}
+
 async fn notify(conn: &mut sqlx::PgConnection, payload: &str) -> crate::error::Result<()> {
     sqlx::query("SELECT pg_notify($1, $2)")
         .bind(LOG_CHANNEL)

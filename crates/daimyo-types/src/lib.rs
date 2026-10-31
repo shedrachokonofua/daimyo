@@ -5,6 +5,7 @@
 //! crates; it must stay dependency-light and stable across a release.
 #![warn(missing_docs)]
 
+pub mod agent_result;
 pub mod contract;
 pub mod crd;
 pub mod events;

@@ -84,6 +84,9 @@ pub(crate) const EVICTED_REASON: &str = "evicted";
 pub(crate) const WARMED_BY_MESSAGE: &str = "message";
 /// What woke a cold session: a `:warm` (`trigger` label `warm`, §15.4).
 pub(crate) const WARMED_BY_WARM: &str = "warm";
+/// What woke a cold session: a finished background agent call whose result
+/// is owed to the session (§11a.9, `trigger` label `job`).
+pub(crate) const WARMED_BY_JOB: &str = "job";
 
 /// A request to create a session (§14.1).
 #[derive(Clone, Debug, PartialEq)]
@@ -1082,6 +1085,7 @@ async fn queue_turn(
             fingerprint: Some(compiled.content_hash.clone()),
             turn: None,
             parent_turn: None,
+            background_call: false,
         },
     )
     .await
@@ -1138,7 +1142,8 @@ async fn queue_turn(
 /// it is warmed again: it went cold under its supervisor and this message
 /// (or `:warm`) resumed it, so the stamp is cleared with the transition.
 /// The transition is also stamped for the cold-resume histogram (§15.4):
-/// [`WARMED_BY_MESSAGE`] or [`WARMED_BY_WARM`], whichever woke the session.
+/// [`WARMED_BY_MESSAGE`], [`WARMED_BY_WARM`] or [`WARMED_BY_JOB`], whichever
+/// woke the session.
 async fn warm(
     deps: &EngineDeps,
     conn: &mut PgConnection,
@@ -1408,6 +1413,9 @@ async fn close_in(
             .map_err(unavailable)?;
         jobs::emit_job(conn, row, &job).await?;
     }
+    jobs::stop_agent_calls(conn, row)
+        .await
+        .map_err(unavailable)?;
     jobs::suppress_wakes(conn, id).await.map_err(unavailable)?;
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;

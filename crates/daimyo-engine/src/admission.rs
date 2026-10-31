@@ -272,6 +272,16 @@ impl Admission {
         let deadline_at =
             Utc::now() + chrono::Duration::from_std(deadline).unwrap_or(chrono::Duration::MAX);
 
+        // 3c. A background call (§11a.9) must come from a session whose pinned
+        // revision enabled background jobs. The session row is locked first,
+        // before the idempotency claim and the parent turn lock, the order
+        // close and settlement use.
+        let background = if req.background {
+            Some(Box::pin(background_session(&mut tx, principal, agent_call)).await?)
+        } else {
+            None
+        };
+
         // 4. Idempotency: claim the principal's key for the task about to be
         // created, before any row exists. A concurrent repeat waits on the
         // claim and is answered with this task; a key already bound to another
@@ -330,6 +340,7 @@ impl Admission {
                 deadline_at,
                 parent.as_ref(),
                 agent_call,
+                false,
             )
             .await?;
             idempotency::release(&mut tx, key, task.as_str())
@@ -383,6 +394,7 @@ impl Admission {
                 deadline_at,
                 parent.as_ref(),
                 agent_call,
+                false,
             )
             .await?;
             idempotency::release(&mut tx, key, task.as_str())
@@ -432,6 +444,7 @@ impl Admission {
             deadline_at,
             parent.as_ref(),
             agent_call,
+            background.is_some(),
         )
         .await?;
         let events = TaskEvents::new(&req.org, &req.project, &req.agent, &task);
@@ -450,6 +463,12 @@ impl Admission {
         .await
         .map_err(unavailable)?;
         debug_assert_eq!(transitioned.task.state, TaskState::Admitted);
+        if let (Some(session), Some(parent)) = (&background, parent.as_ref()) {
+            Box::pin(register_background_call(
+                &mut tx, session, &task, parent, req,
+            ))
+            .await?;
+        }
         // The Cedar decision (step 2) already audited this allow on the canonical
         // operation resource; a second `agent::invoke` row would duplicate it (§15.2).
         tx.commit().await.map_err(unavailable)?;
@@ -916,6 +935,116 @@ pub(crate) async fn admit_workload_call(
     Ok(parent)
 }
 
+/// The session a background call (§11a.9) belongs to, locked until the
+/// transaction ends.
+///
+/// Refuses with `invalid-input` unless the caller is a session workload, the
+/// request is an agent call, and the session's pinned revision enabled
+/// background jobs. The session row is locked here, before the parent turn
+/// [`admit_workload_call`] locks, the order close, interrupt and settlement use.
+async fn background_session(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    agent_call: bool,
+) -> Result<daimyo_store::sessions::SessionRow, Problem> {
+    let refused = || {
+        Problem::new(ProblemKind::InvalidInput)
+            .with_detail("background calls need a session with background jobs")
+    };
+    let Some(daimyo_types::workload::Workload::Session(session)) = principal.workload() else {
+        return Err(refused());
+    };
+    if !agent_call {
+        return Err(refused());
+    }
+    let (state, _) = daimyo_store::sessions::lock_state(conn, session)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("authenticated workload has no active parent task")
+        })?;
+    if state.is_terminal() {
+        return Err(Problem::new(ProblemKind::PolicyDenied)
+            .with_detail("authenticated workload has no active parent task"));
+    }
+    let row = daimyo_store::sessions::get(conn, session)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("authenticated workload has no active parent task")
+        })?;
+    let org = row.org().map_err(unavailable)?;
+    let agent = row.agent.parse::<AgentName>().map_err(unavailable)?;
+    let revision = row.revision.parse::<RevisionId>().map_err(unavailable)?;
+    let compiled = load_revision(conn, &org, &agent, &revision).await?;
+    if !crate::session::jobs::opted_in(&compiled.config_contents) {
+        return Err(refused());
+    }
+    Ok(row)
+}
+
+/// Registers the `agent_call` job of the background `child` and emits its
+/// snapshot, in the admission transaction (§11a.9).
+///
+/// The job is attributed to the spawning turn `parent`, keeps the child's id
+/// as its native id, and is `running` from admission. Registering the same
+/// child again returns the stored job, so a replay never adds a second one.
+async fn register_background_call(
+    conn: &mut PgConnection,
+    session: &daimyo_store::sessions::SessionRow,
+    child: &TaskId,
+    parent: &TaskId,
+    req: &CreateTask,
+) -> Result<(), Problem> {
+    use daimyo_types::jobs::{BackgroundJob, ENGINE_GENERATION, JobKind, JobState, scoped_job_id};
+    let session_id = session.session_id().map_err(unavailable)?;
+    let origin = load_row(conn, parent).await?;
+    let now = Utc::now();
+    let job = BackgroundJob {
+        id: scoped_job_id(&session_id, ENGINE_GENERATION, child.as_str()),
+        session: session_id.clone(),
+        generation: ENGINE_GENERATION.to_owned(),
+        native_id: child.to_string(),
+        revision: 1,
+        kind: JobKind::AgentCall,
+        mode: None,
+        origin_task: parent.to_string(),
+        origin_turn: origin
+            .turn
+            .and_then(|turn| u32::try_from(turn).ok())
+            .unwrap_or(0),
+        parent_tool_call_id: req
+            .parent_tool_call_id
+            .clone()
+            .unwrap_or_else(|| "api".to_owned()),
+        parent_job_id: None,
+        label: format!("{}.{}", req.agent, req.operation),
+        state: JobState::Running,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        command: None,
+        cwd: None,
+        exit_code: None,
+        summary: None,
+        result: None,
+        output_cursor: None,
+        delivery_error: None,
+        output_snapshot: None,
+        child_task: Some(child.to_string()),
+    };
+    let stored =
+        daimyo_store::session_jobs::register_agent_call(conn, &session_id, &session.org_id, &job)
+            .await
+            .map_err(unavailable)?;
+    daimyo_store::session_jobs::append_job_event(conn, session, &stored)
+        .await
+        .map_err(unavailable)?;
+    Ok(())
+}
+
 /// Resolves only authenticated identity, never a task id supplied in input.
 pub(crate) async fn workload_parent(
     conn: &mut PgConnection,
@@ -1079,7 +1208,7 @@ fn invalid_deadline(message: String) -> Problem {
 /// The hash an idempotency key is bound to: everything that selects and shapes
 /// the task, so the same key on another target or body is told apart (§8.2).
 fn request_hash(req: &CreateTask, endpoint: &str) -> String {
-    idempotency::request_hash(&json!({
+    let mut shape = json!({
         "project": req.project.as_str(),
         "agent": req.agent.as_str(),
         "operation": req.operation.as_str(),
@@ -1087,7 +1216,13 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
         "deadline": req.deadline.map(|d| d.as_secs()),
         "input": &req.input,
         "outcome": &req.outcome,
-    }))
+    });
+    // Only a background request carries the field, so a key claimed before
+    // background calls existed keeps the hash it was bound to.
+    if req.background {
+        shape["background"] = json!(true);
+    }
+    idempotency::request_hash(&shape)
 }
 
 /// The audit resource of the request's operation: the canonical
@@ -1117,6 +1252,7 @@ async fn insert_task(
     deadline: DateTime<Utc>,
     parent: Option<&TaskId>,
     agent_call: bool,
+    background_call: bool,
 ) -> Result<(), Problem> {
     tasks::insert(
         conn,
@@ -1144,6 +1280,7 @@ async fn insert_task(
             fingerprint: Some(compiled.content_hash.clone()),
             turn: None,
             parent_turn: None,
+            background_call,
         },
     )
     .await

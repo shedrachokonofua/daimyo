@@ -155,6 +155,8 @@ pub async fn start(
                 request_id: None,
                 files: Vec::new(),
                 outcome: None,
+                background: false,
+                parent_tool_call_id: None,
             },
         )
         .await;

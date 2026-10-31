@@ -802,7 +802,8 @@ pub async fn claim_hot(
 ///
 /// The session supervisor snapshots those rows and moves them to `cold`.
 /// A session whose `idle_ttl_s` is zero never idles out. A running or
-/// stopping job, or a pending or claimed delivery, keeps the session hot
+/// stopping native job (not an `agent_call`, which runs in its own pod), or a
+/// pending or claimed delivery, keeps the session hot
 /// without touching `last_activity_at`.
 pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SessionRow>> {
     let rows = sqlx::query!(
@@ -819,6 +820,7 @@ pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
                SELECT 1 FROM session_jobs \
                WHERE session_jobs.session_id = sessions.id \
                  AND session_jobs.state IN ('running', 'stopping') \
+                 AND session_jobs.kind <> 'agent_call' \
            ) \
            AND NOT EXISTS ( \
                SELECT 1 FROM session_job_deliveries \
@@ -911,6 +913,7 @@ pub async fn pick_eviction_victim(
                SELECT 1 FROM session_jobs \
                WHERE session_jobs.session_id = sessions.id \
                  AND session_jobs.state IN ('running', 'stopping') \
+                 AND session_jobs.kind <> 'agent_call' \
            ) \
            AND NOT EXISTS ( \
                SELECT 1 FROM session_job_deliveries \
@@ -977,7 +980,7 @@ pub async fn next_pending_turn(
         "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
                 input, result, blocked, trigger, principal, act, deadline, lease_owner, \
                 lease_expires_at, backend_handle, session_id, created_at, updated_at, \
-                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by \
+                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call \
          FROM tasks \
          WHERE session_id = $1 AND state = 'pending' \
          ORDER BY created_at, id LIMIT 1",
@@ -997,7 +1000,7 @@ pub async fn running_turn(conn: &mut PgConnection, session: &SessionId) -> Resul
         "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
                 input, result, blocked, trigger, principal, act, deadline, lease_owner, \
                 lease_expires_at, backend_handle, session_id, created_at, updated_at, \
-                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by \
+                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call \
          FROM tasks \
          WHERE session_id = $1 AND state = 'running' AND superseded_at IS NULL \
          LIMIT 1 FOR UPDATE",
@@ -1017,7 +1020,7 @@ pub async fn turns(conn: &mut PgConnection, session: &SessionId) -> Result<Vec<T
         "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
                 input, result, blocked, trigger, principal, act, deadline, lease_owner, \
                 lease_expires_at, backend_handle, session_id, created_at, updated_at, \
-                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by \
+                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call \
          FROM tasks WHERE session_id = $1 ORDER BY created_at, id",
         session.as_str()
     )
@@ -1042,7 +1045,7 @@ pub async fn turn_at(
                 lease_expires_at, backend_handle, session_id, created_at, updated_at, \
                 ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, \
                 outcome, endpoint, config_version, fingerprint, turn, parent_turn, \
-                superseded_at, superseded_by \
+                superseded_at, superseded_by, background_call \
          FROM tasks WHERE session_id = $1 AND turn = $2",
         session.as_str(),
         turn
@@ -1060,7 +1063,7 @@ pub async fn active_turns(conn: &mut PgConnection, session: &SessionId) -> Resul
                 lease_expires_at, backend_handle, session_id, created_at, updated_at, \
                 ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, \
                 outcome, endpoint, config_version, fingerprint, turn, parent_turn, \
-                superseded_at, superseded_by \
+                superseded_at, superseded_by, background_call \
          FROM tasks WHERE session_id = $1 AND superseded_at IS NULL ORDER BY turn",
         session.as_str()
     )

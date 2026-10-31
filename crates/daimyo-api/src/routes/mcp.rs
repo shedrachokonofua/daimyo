@@ -1713,6 +1713,8 @@ async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
         request_id: None,
         files: args.files,
         outcome,
+        background: false,
+        parent_tool_call_id: None,
     };
     let view = state.admission().create_task(principal, &request).await?;
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))

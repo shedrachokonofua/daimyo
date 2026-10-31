@@ -32,6 +32,14 @@ pub struct GrantsFile {
     /// Server-configured child-call budget for each parent task/turn.
     #[serde(default, rename = "agentCallLimits")]
     pub agent_call_limits: AgentCallLimits,
+    /// Whether the `agents` tools offer `background: true` (a session whose
+    /// revision enables background jobs). Older files read as `false`.
+    #[serde(
+        default,
+        rename = "backgroundCalls",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub background_calls: bool,
     /// The journal sink the sidecar streams progress to (§8.7); absent for
     /// tasks and sessions that do not journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,6 +62,7 @@ impl GrantsFile {
             grants,
             calls: Vec::new(),
             agent_call_limits: AgentCallLimits::default(),
+            background_calls: false,
             journal: None,
             tool_policies: None,
             memory: None,

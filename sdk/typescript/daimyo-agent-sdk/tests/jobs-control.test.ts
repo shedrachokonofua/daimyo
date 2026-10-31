@@ -15,11 +15,11 @@ describe("daimyo/jobs dispatch", () => {
     const agent = new Agent("jobs-test");
     agent.onJobs(async (params) => {
       expect(params["action"]).toBe("list");
-      return { backgroundJobs: { supported: true, kinds: ["agent", "command"] }, jobs: [] };
+      return { backgroundJobs: { supported: true, kinds: ["subagent", "command"] }, jobs: [] };
     });
     const { body } = await call(agent, { action: "list", generation: "gen-1" });
     const result = body["result"] as Record<string, unknown>;
-    expect(result["backgroundJobs"]).toEqual({ supported: true, kinds: ["agent", "command"] });
+    expect(result["backgroundJobs"]).toEqual({ supported: true, kinds: ["subagent", "command"] });
     expect(result["jobs"]).toEqual([]);
   });
 

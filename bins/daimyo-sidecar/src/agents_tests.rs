@@ -273,6 +273,20 @@ impl Rig {
         held: bool,
         limits: daimyo_types::grants::AgentCallLimits,
     ) -> Self {
+        Self::configured(workload, state, result, held, |grants| {
+            grants.agent_call_limits = limits;
+        })
+        .await
+    }
+
+    /// A rig whose grants `configure` may adjust after the default calls are set.
+    async fn configured(
+        workload: Workload,
+        state: &'static str,
+        result: Value,
+        held: bool,
+        configure: impl FnOnce(&mut GrantsFile),
+    ) -> Self {
         let server = crate::test_support::SERVER.lock().await;
         let parent_path = match &workload {
             Workload::Task(id) => format!("/v1/tasks/{id}"),
@@ -311,7 +325,7 @@ impl Rig {
             }],
         );
         grants.calls = calls();
-        grants.agent_call_limits = limits;
+        configure(&mut grants);
         // No IssuedGrant::Mcp: calls alone must bind the built-in listener.
         let (shutdown, handle) = crate::bin_tests::start_without_lock(grants).await;
         let mut rig = Self {
@@ -1147,4 +1161,310 @@ async fn disconnect_while_queued_for_creation_does_not_create_a_child() {
             .count(),
         2
     );
+}
+
+const BACKGROUND_PROPERTY: &str =
+    "Start the call and continue without its answer. The result arrives in a later message.";
+const BACKGROUND_LINE: &str =
+    "Pass background: true to start it and get the answer in a later message instead of waiting.";
+
+fn session() -> Workload {
+    Workload::Session(PARENT.parse().unwrap())
+}
+
+fn background_call(id: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+        "name": "trip_planner_ask",
+        "arguments": {"prompt": "Plan a train journey", "background": true}
+    }})
+}
+
+/// A session rig that offers `background` and whose child never ends.
+async fn background_rig(limits: daimyo_types::grants::AgentCallLimits) -> Rig {
+    Rig::configured(
+        session(),
+        "succeeded",
+        json!({"text": "done"}),
+        true,
+        |grants| {
+            grants.background_calls = true;
+            grants.agent_call_limits = limits;
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn background_is_listed_only_with_backgroundcalls_and_an_object_schema_without_its_own() {
+    let mut own = calls().remove(0);
+    own.agent = "own".into();
+    own.input_schema = json!({"type": "object", "properties": {"background": {"type": "string"}}});
+    let mut text_only = calls().remove(1);
+    text_only.input_schema = json!({"type": "string"});
+    let mut bare_properties = calls().remove(0);
+    bare_properties.agent = "bare".into();
+    bare_properties.input_schema = json!({"properties": {"q": {"type": "string"}}});
+    let all = vec![
+        calls().remove(0),
+        own.clone(),
+        text_only.clone(),
+        bare_properties.clone(),
+    ];
+
+    let rig = Rig::configured(session(), "succeeded", Value::Null, false, |grants| {
+        grants.background_calls = true;
+        grants.calls = all.clone();
+    })
+    .await;
+    let reply = rig
+        .rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .await;
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    let by_name = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+
+    let offered = by_name("trip_planner_ask");
+    assert_eq!(
+        offered["inputSchema"]["properties"]["background"],
+        json!({"type": "boolean", "description": BACKGROUND_PROPERTY})
+    );
+    assert_eq!(
+        offered["inputSchema"]["properties"]["prompt"],
+        json!({"type": "string"})
+    );
+    assert_eq!(offered["inputSchema"]["required"], json!(["prompt"]));
+    assert_eq!(
+        offered["description"],
+        format!(
+            "{}\nRuns the trip-planner agent's ask operation as a child task and returns its answer; may take up to 7m.\n{BACKGROUND_LINE}",
+            all[0].description
+        )
+    );
+
+    let bare = by_name("bare_ask");
+    assert_eq!(
+        bare["inputSchema"]["properties"]["background"]["type"],
+        "boolean"
+    );
+    assert!(
+        bare["description"]
+            .as_str()
+            .unwrap()
+            .ends_with(BACKGROUND_LINE)
+    );
+
+    // The callee's own `background` property and a non-object schema list unchanged.
+    let own_tool = by_name("own_ask");
+    assert_eq!(own_tool["inputSchema"], own.input_schema);
+    assert!(
+        !own_tool["description"]
+            .as_str()
+            .unwrap()
+            .contains(BACKGROUND_LINE)
+    );
+    let text_tool = by_name("dev_chat");
+    assert_eq!(text_tool["inputSchema"], text_only.input_schema);
+    assert!(
+        !text_tool["description"]
+            .as_str()
+            .unwrap()
+            .contains(BACKGROUND_LINE)
+    );
+    drop(rig);
+
+    let rig = Rig::configured(session(), "succeeded", Value::Null, false, |grants| {
+        grants.calls = all.clone();
+    })
+    .await;
+    let reply = rig
+        .rpc(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+        .await;
+    for (tool, grant) in reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&all)
+    {
+        assert_eq!(tool["inputSchema"], grant.input_schema);
+        assert!(
+            !tool["description"]
+                .as_str()
+                .unwrap()
+                .contains(BACKGROUND_LINE)
+        );
+    }
+}
+
+#[tokio::test]
+async fn background_call_answers_before_the_child_ends_and_is_never_followed_or_canceled() {
+    let rig = background_rig(Default::default()).await;
+    let response = rig.post(background_call(json!("bg-1"))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply: Value = serde_json::from_slice(
+        &tokio::time::timeout(WAIT, response.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(reply["id"], "bg-1");
+    assert_eq!(reply["result"]["isError"], false);
+    let job = daimyo_types::jobs::scoped_job_id(
+        &PARENT.parse().unwrap(),
+        daimyo_types::jobs::ENGINE_GENERATION,
+        CHILD,
+    );
+    assert_eq!(job, format!("job-{PARENT}-engine-{CHILD}"));
+    assert_eq!(
+        text(&reply),
+        wrapped(
+            "running",
+            &format!(
+                "Started trip-planner ask in the background as job {job}. Its result will arrive in a later message; do not wait for it or call it again."
+            )
+        )
+    );
+    assert_eq!(
+        reply["result"]["_meta"],
+        json!({"task": CHILD, "agent": "trip-planner", "operation": "ask", "job": job})
+    );
+
+    // The reply body is gone; neither that nor the held child may cause a follow or cancel.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !rig.api
+            .all()
+            .iter()
+            .any(|seen| seen.path != "/v1/workload/parent" && seen.path != CREATE),
+        "background call touched the child: {:?}",
+        rig.api.all()
+    );
+}
+
+#[tokio::test]
+async fn background_create_body_carries_the_flag_and_origin_but_not_the_input_field() {
+    let rig = background_rig(Default::default()).await;
+    assert_eq!(
+        rig.rpc(background_call(json!("bg-2"))).await["result"]["isError"],
+        false
+    );
+    let created = rig.creates();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].body["background"], true);
+    assert_eq!(
+        created[0].body["parentToolCallId"],
+        format!("mcp:{}:bg-2", rig.session)
+    );
+    assert_eq!(
+        created[0].body["input"],
+        json!({"prompt": "Plan a train journey"})
+    );
+
+    // The key derives from the workload, parent turn, MCP session and request id,
+    // so replaying the request id replays the same creation.
+    assert_eq!(
+        rig.rpc(background_call(json!("bg-2"))).await["result"]["isError"],
+        false
+    );
+    let created = rig.creates();
+    assert_eq!(created.len(), 2);
+    assert!(!created[0].headers["idempotency-key"].as_bytes().is_empty());
+    assert_eq!(
+        created[0].headers["idempotency-key"],
+        created[1].headers["idempotency-key"]
+    );
+}
+
+#[tokio::test]
+async fn background_call_spends_total_and_releases_its_concurrent_slot_after_the_reply() {
+    let rig = background_rig(daimyo_types::grants::AgentCallLimits {
+        concurrent: 1,
+        total: 2,
+    })
+    .await;
+    for id in 0..2 {
+        assert_eq!(
+            rig.rpc(background_call(json!(id))).await["result"]["isError"],
+            false,
+            "the slot of call {id} was not released"
+        );
+    }
+    let refused = rig.rpc(background_call(json!(2))).await;
+    assert_eq!(refused["result"]["isError"], true);
+    assert_eq!(text(&refused), "Too many agent calls in this turn");
+    assert_eq!(rig.creates().len(), 2);
+}
+
+#[tokio::test]
+async fn non_boolean_background_is_a_tool_error_and_creates_nothing() {
+    let rig = background_rig(Default::default()).await;
+    for value in [json!("true"), json!(1), json!(null), json!({})] {
+        let reply = rig
+            .rpc(
+                json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+                    "name": "trip_planner_ask",
+                    "arguments": {"prompt": "Plan", "background": value}
+                }}),
+            )
+            .await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(text(&reply), "background must be a boolean");
+    }
+    assert!(rig.api.all().is_empty());
+}
+
+#[tokio::test]
+async fn background_false_keeps_the_blocking_path_and_is_stripped() {
+    let rig = Rig::configured(
+        session(),
+        "succeeded",
+        json!({"text": "done"}),
+        false,
+        |grants| {
+            grants.background_calls = true;
+        },
+    )
+    .await;
+    let reply = rig
+        .rpc(
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "trip_planner_ask",
+                "arguments": {"prompt": "Plan", "background": false}
+            }}),
+        )
+        .await;
+    assert_eq!(text(&reply), wrapped("succeeded", "done"));
+    let created = rig.creates();
+    assert_eq!(created[0].body["input"], json!({"prompt": "Plan"}));
+    assert!(created[0].body["background"].is_null());
+}
+
+#[tokio::test]
+async fn a_callee_background_field_passes_through_without_backgroundcalls() {
+    let mut own = calls().remove(0);
+    own.input_schema = json!({"type": "object", "properties": {"background": {"type": "boolean"}}});
+    for background_calls in [false, true] {
+        let own = own.clone();
+        let rig = Rig::configured(
+            session(),
+            "succeeded",
+            json!({"text": "done"}),
+            false,
+            |grants| {
+                grants.background_calls = background_calls;
+                grants.calls = vec![own];
+            },
+        )
+        .await;
+        let reply = rig.rpc(background_call(json!(5))).await;
+        assert_eq!(text(&reply), wrapped("succeeded", "done"));
+        let created = rig.creates();
+        assert_eq!(created.len(), 1);
+        assert_eq!(
+            created[0].body["input"],
+            json!({"prompt": "Plan a train journey", "background": true})
+        );
+        assert!(created[0].body["background"].is_null());
+        assert!(created[0].body["parentToolCallId"].is_null());
+    }
 }

@@ -260,6 +260,8 @@ fn grader_request(
         request_id: None,
         files: Vec::new(),
         outcome: None,
+        background: false,
+        parent_tool_call_id: None,
     })
 }
 
@@ -487,6 +489,8 @@ async fn start_follow_up(
             request_id: None,
             files: serde_json::from_value(row.files.clone()).unwrap_or_default(),
             outcome: Some(carried.clone()),
+            background: false,
+            parent_tool_call_id: None,
         })
     })
     .await

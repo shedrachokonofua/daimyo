@@ -626,7 +626,7 @@ describe.skipIf(claude === null)("claude-code harness with the real CLI", () => 
       const initialJobs = initial["jobs"] as Array<Record<string, unknown>>;
       expect(initialJobs).toHaveLength(2);
       const command = initialJobs.find((job) => job["kind"] === "command");
-      const child = initialJobs.find((job) => job["kind"] === "agent");
+      const child = initialJobs.find((job) => job["kind"] === "subagent");
       if (command === undefined || child === undefined) throw new Error(`missing job kind: ${JSON.stringify(initialJobs)}`);
       const commandId = String(command["id"]);
       const commandNative = String(command["nativeId"]);

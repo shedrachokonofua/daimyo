@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by FROM tasks WHERE session_id = $1 AND superseded_at IS NULL ORDER BY turn",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call\n        FROM tasks\n        WHERE state = ANY($1::text[])\n          AND session_id IS NULL\n          AND (\n                (lease_expires_at IS NOT NULL AND lease_expires_at < now())\n             OR (lease_expires_at IS NULL AND deadline < now())\n          )\n        ORDER BY lease_expires_at NULLS LAST\n        ",
   "describe": {
     "columns": [
       {
@@ -387,11 +387,22 @@
             "name": "superseded_by"
           }
         }
+      },
+      {
+        "ordinal": 35,
+        "name": "background_call",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "background_call"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "TextArray"
       ]
     },
     "nullable": [
@@ -429,8 +440,9 @@
       true,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "7355291e0efe7e50478929d819f344395338da4acdb0a73e82d2728ac765e8f8"
+  "hash": "928b52ebc86099635022d5925d7d9a3e7b1100b07ffb78cdd7af0550b66feb18"
 }

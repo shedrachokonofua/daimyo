@@ -52,6 +52,7 @@ describe("omp lifecycle frames", () => {
       { task: "task-1", turn: 3 },
       (nativeId) => (nativeId === "bg_parent" ? "stored-parent" : undefined),
     );
+    expect(observed?.job.kind).toBe("subagent");
     expect(observed?.job.parentJobId).toBe("stored-parent");
     expect(ompJobEvent({ type: "message_update" }, "session-1", "gen-1", { task: "task-1", turn: 3 })).toBeUndefined();
   });
@@ -66,7 +67,7 @@ describe("Claude task frames", () => {
     writeFileSync(output, "line one\nline two\n");
     const tasks = new Map<string, ClaudeTask>([
       ["task-shell", { nativeId: "task-shell", kind: "command", state: "running", output: "", eof: false, parentToolCallId: "toolu_shell" }],
-      ["task-agent", { nativeId: "task-agent", kind: "agent", state: "running", output: "", eof: false, parentToolCallId: "toolu_agent" }],
+      ["task-agent", { nativeId: "task-agent", kind: "subagent", state: "running", output: "", eof: false, parentToolCallId: "toolu_agent" }],
     ]);
     const shell = observeClaudeTask(tasks, {
       type: "system",
@@ -85,7 +86,7 @@ describe("Claude task frames", () => {
       description: "research child",
       task_type: "local_agent",
     }, () => false);
-    expect(agent).toMatchObject({ kind: "agent", state: "running", summary: "research child" });
+    expect(agent).toMatchObject({ kind: "subagent", state: "running", summary: "research child" });
     const settled = observeClaudeTask(tasks, {
       type: "system",
       subtype: "task_notification",
@@ -102,7 +103,7 @@ describe("Claude task frames", () => {
     const listed = await jobs.list();
     expect(listed.map((job) => [job.nativeId, job.kind, job.state])).toEqual([
       ["task-shell", "command", "succeeded"],
-      ["task-agent", "agent", "running"],
+      ["task-agent", "subagent", "running"],
     ]);
     const first = await jobs.output(listed[0]!, 0, 7);
     expect(first).toMatchObject({ text: "line on", cursor: 0, nextCursor: 7, eof: false });
@@ -111,7 +112,7 @@ describe("Claude task frames", () => {
   });
 
   test("stop uses the pinned stop_task control wire and Claude deliveries need no native injection", async () => {
-    const tasks = new Map<string, ClaudeTask>([["task-1", { nativeId: "task-1", kind: "agent", state: "running", output: "", eof: false, parentToolCallId: "toolu_1" }]]);
+    const tasks = new Map<string, ClaudeTask>([["task-1", { nativeId: "task-1", kind: "subagent", state: "running", output: "", eof: false, parentToolCallId: "toolu_1" }]]);
     observeClaudeTask(tasks, {
       type: "system",
       subtype: "task_started",
@@ -124,7 +125,7 @@ describe("Claude task frames", () => {
     const [job] = await jobs.list();
     const stopping = await jobs.stop(job!);
     expect(seen).toEqual([{ type: "control_request", request: { subtype: "stop_task", task_id: "task-1" } }]);
-    expect(stopping).toMatchObject({ nativeId: "task-1", state: "stopping", kind: "agent" });
+    expect(stopping).toMatchObject({ nativeId: "task-1", state: "stopping", kind: "subagent" });
     const deliveries = [{ id: "delivery-1", job: stopping }];
     expect(await jobs.deliver(deliveries, "task-1")).toEqual(["delivery-1"]);
   });

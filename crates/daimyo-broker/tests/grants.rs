@@ -1120,6 +1120,7 @@ async fn superseding_a_grant_does_not_release_a_live_task() {
             fingerprint: None,
             turn: None,
             parent_turn: None,
+            background_call: false,
         },
     )
     .await
@@ -1211,6 +1212,7 @@ async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
                 fingerprint: None,
                 turn: None,
                 parent_turn: None,
+                background_call: false,
             },
         )
         .await

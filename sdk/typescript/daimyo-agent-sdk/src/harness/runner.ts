@@ -80,7 +80,7 @@ function jobFromLine(line: Record<string, unknown>, session: string, generation:
     const state = status === "completed" ? "succeeded" : status === "failed" ? "failed" : status === "aborted" || status === "killed" ? "canceled" : "running";
     return {
       eventId: `${type}:${nativeId}:${status}`,
-      job: stampJob({ nativeId, kind: "agent", state, summary: typeof raw["description"] === "string" ? raw["description"] : undefined }, session, generation, taskName, turn, typeof raw["parentToolCallId"] === "string" ? raw["parentToolCallId"] : typeof nested?.["parentToolCallId"] === "string" ? nested["parentToolCallId"] : nativeId),
+      job: stampJob({ nativeId, kind: "subagent", state, summary: typeof raw["description"] === "string" ? raw["description"] : undefined }, session, generation, taskName, turn, typeof raw["parentToolCallId"] === "string" ? raw["parentToolCallId"] : typeof nested?.["parentToolCallId"] === "string" ? nested["parentToolCallId"] : nativeId),
     };
   }
   if (type === "system" && (line["subtype"] === "task_started" || line["subtype"] === "task_progress" || line["subtype"] === "task_updated" || line["subtype"] === "task_notification") && typeof line["task_id"] === "string" && claude !== undefined) {
@@ -97,7 +97,7 @@ function jobFromLine(line: Record<string, unknown>, session: string, generation:
       eventId,
       job: stampJob({
         nativeId: task.nativeId,
-        kind: task.kind ?? "agent",
+        kind: task.kind ?? "subagent",
         mode: task.mode,
         label: task.label,
         state: task.state,
@@ -474,7 +474,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
       // Output and stop stay fail-closed until a registry exists.
       if (params["action"] === "list") {
         const result: JobListResult = {
-          backgroundJobs: { supported: true, kinds: ["agent", "command"] },
+          backgroundJobs: { supported: true, kinds: ["subagent", "command"] },
           jobs: [],
         };
         return result;

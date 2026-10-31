@@ -117,6 +117,7 @@ fn new_task(state: TaskState) -> NewTask {
         fingerprint: None,
         turn: None,
         parent_turn: None,
+        background_call: false,
     }
 }
 

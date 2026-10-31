@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by FROM tasks WHERE session_id = $1 AND turn = $2",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call\n        FROM tasks\n        WHERE lease_expires_at IS NOT NULL\n          AND lease_expires_at < $1\n          AND state <> ALL($2::text[])\n        ORDER BY lease_expires_at\n        ",
   "describe": {
     "columns": [
       {
@@ -387,12 +387,23 @@
             "name": "superseded_by"
           }
         }
+      },
+      {
+        "ordinal": 35,
+        "name": "background_call",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "background_call"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Int4"
+        "Timestamptz",
+        "TextArray"
       ]
     },
     "nullable": [
@@ -430,8 +441,9 @@
       true,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "d54fd364a82a8730ce4923d8dc50242f9ea876ce97ae3be52b884c3010ad89b3"
+  "hash": "a0a608699cd8cbf340a0d55f7a3776f33ed1357179506b483aa6d06b1c6b36df"
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn FROM sessions WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL AND ($2::text IS NULL OR id <> $2) AND NOT EXISTS ( SELECT 1 FROM tasks WHERE tasks.session_id = sessions.id AND tasks.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') ) AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at, id FOR UPDATE SKIP LOCKED LIMIT 1",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn FROM sessions WHERE state = 'hot' AND evict_requested_at IS NULL AND idle_ttl_s > 0 AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') AND session_jobs.kind <> 'agent_call' ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at",
   "describe": {
     "columns": [
       {
@@ -325,8 +325,7 @@
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Text"
+        "Timestamptz"
       ]
     },
     "nullable": [
@@ -361,5 +360,5 @@
       true
     ]
   },
-  "hash": "9a72226523d6a4533cd78dd67bda9dbe250e530523ee5cf55ed59e2c5b0bb758"
+  "hash": "48343711619e07e72f913bb775c311fe1c74b27f8340d4d5017b6ab604ef3e41"
 }

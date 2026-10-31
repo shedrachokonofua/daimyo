@@ -10,10 +10,17 @@ use sqlx::postgres::PgConnection;
 use daimyo_store::StoreError;
 use daimyo_store::session_jobs::{self, AckOutcome, JobReportOutcome, StopOutcome};
 use daimyo_store::sessions::{self, NewSession};
+use daimyo_store::tasks::{self, NewTask, TaskPatch};
 use daimyo_store::{Store, create_test_database};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId};
-use daimyo_types::jobs::{BackgroundJob, JobKind, JobOutputSnapshot, JobReport, JobState};
+use daimyo_types::ids::{
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
+};
+use daimyo_types::jobs::{
+    BackgroundJob, ENGINE_GENERATION, JobKind, JobOutputSnapshot, JobReport, JobState,
+    scoped_job_id,
+};
 use daimyo_types::session::SessionState;
+use daimyo_types::task::{FailureReason, TaskState};
 
 fn base_url() -> String {
     std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
@@ -87,6 +94,7 @@ fn job(session: &str, generation: &str, native: &str, state: JobState) -> Backgr
         output_cursor: Some(4),
         delivery_error: None,
         output_snapshot: None,
+        child_task: None,
     }
 }
 
@@ -878,6 +886,249 @@ async fn output_snapshots_are_bounded_monotone_and_preserved_when_omitted() {
         session_jobs::list(&mut conn, &id)
             .await
             .expect("list")
+            .len(),
+        1
+    );
+}
+
+const CHILD: &str = "01JA0EXK2CHVARG90P8QW3S7D9";
+
+/// The child task a background agent call runs as: no session of its own.
+fn child_task() -> NewTask {
+    NewTask {
+        id: TaskId::new(CHILD).unwrap(),
+        org: OrgName::new("seven30").unwrap(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: AgentName::new("notes").unwrap(),
+        operation: OperationName::new("chat").unwrap(),
+        revision: RevisionId::new("r-3").unwrap(),
+        state: TaskState::Running,
+        input: serde_json::json!({"prompt": "hi"}),
+        trigger: serde_json::json!({"kind": "api", "by": format!("session:{SESSION}")}),
+        principal: format!("session:{SESSION}"),
+        act: None,
+        deadline: Utc::now() + ChronoDuration::hours(1),
+        session_id: None,
+        files: serde_json::json!([]),
+        outcome: None,
+        endpoint: None,
+        config_version: 0,
+        fingerprint: None,
+        turn: None,
+        parent_turn: None,
+        background_call: true,
+    }
+}
+
+fn agent_call(session: &SessionId) -> BackgroundJob {
+    BackgroundJob {
+        id: scoped_job_id(session, ENGINE_GENERATION, CHILD),
+        session: session.clone(),
+        generation: ENGINE_GENERATION.to_owned(),
+        native_id: CHILD.to_owned(),
+        revision: 1,
+        kind: JobKind::AgentCall,
+        mode: None,
+        origin_task: "01JA0EXK2CHVARG90P8QW3S7D6".into(),
+        origin_turn: 1,
+        parent_tool_call_id: "mcp:s:1".into(),
+        parent_job_id: None,
+        label: "notes.chat".into(),
+        state: JobState::Running,
+        created_at: Utc::now(),
+        started_at: Some(Utc::now()),
+        ended_at: None,
+        command: None,
+        cwd: None,
+        exit_code: None,
+        summary: None,
+        result: None,
+        output_cursor: None,
+        delivery_error: None,
+        output_snapshot: None,
+        child_task: Some(CHILD.to_owned()),
+    }
+}
+
+/// Ends the child the way any supervisor does: one terminal transition.
+async fn end_child(conn: &mut PgConnection, to: TaskState, patch: TaskPatch) {
+    let child = TaskId::new(CHILD).unwrap();
+    let event = daimyo_types::events::CloudEvent::new(
+        daimyo_types::events::source(
+            &OrgName::new("seven30").unwrap(),
+            &ProjectName::new("marrow").unwrap(),
+        ),
+        format!("agents/notes/tasks/{CHILD}"),
+        daimyo_types::events::TASK_STATE_V1,
+        0,
+        serde_json::json!({"state": to.to_string()}),
+    );
+    tasks::transition(
+        conn,
+        &child,
+        TaskState::Running,
+        to,
+        patch.failure_reason,
+        TaskPatch {
+            ended: true,
+            ..patch
+        },
+        event,
+        &format!("daimyo.seven30.tasks.marrow.notes.{CHILD}.state"),
+    )
+    .await
+    .expect("end child");
+}
+
+#[tokio::test]
+async fn a_background_agent_call_settles_once_from_its_child_and_never_pins_the_session() {
+    let (_url, mut conn) = fresh_conn().await;
+    let id = ready(&mut conn).await;
+    tasks::insert(&mut conn, &child_task())
+        .await
+        .expect("child");
+    let first = session_jobs::register_agent_call(&mut conn, &id, "seven30", &agent_call(&id))
+        .await
+        .expect("register");
+    let replay = session_jobs::register_agent_call(&mut conn, &id, "seven30", &agent_call(&id))
+        .await
+        .expect("replay");
+    assert_eq!(first.id, replay.id);
+    assert_eq!(
+        session_jobs::list(&mut conn, &id)
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
+    // The child runs in its own pod: nothing in the parent's must stay hot.
+    assert!(!session_jobs::busy(&mut conn, &id).await.expect("busy"));
+
+    end_child(
+        &mut conn,
+        TaskState::Succeeded,
+        TaskPatch {
+            result: Some(serde_json::json!({"text": "hi </agent_result>"})),
+            ..TaskPatch::default()
+        },
+    )
+    .await;
+    let settled = session_jobs::get(&mut conn, &id, &first.id)
+        .await
+        .expect("get")
+        .expect("job");
+    assert_eq!(settled.state, JobState::Succeeded);
+    assert_eq!(
+        settled.result,
+        Some(serde_json::Value::String(
+            daimyo_types::agent_result::render("notes", CHILD, "succeeded", "hi </agent_result>")
+        ))
+    );
+    // The completion is runnable, so it wakes the session exactly once.
+    assert!(session_jobs::busy(&mut conn, &id).await.expect("pending"));
+    let claimed = session_jobs::claim_completions(&mut conn, &id, "turn-1", 32)
+        .await
+        .expect("claim");
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].job.id, first.id);
+    let child = tasks::get(&mut conn, &TaskId::new(CHILD).unwrap())
+        .await
+        .expect("read child")
+        .expect("child row");
+    assert!(
+        session_jobs::settle_agent_call(&mut conn, &child)
+            .await
+            .expect("settle again")
+            .is_none(),
+        "settling a terminal job twice changes nothing"
+    );
+}
+
+#[tokio::test]
+async fn closing_stops_agent_calls_and_their_end_delivers_nothing() {
+    let (_url, mut conn) = fresh_conn().await;
+    let id = ready(&mut conn).await;
+    tasks::insert(&mut conn, &child_task())
+        .await
+        .expect("child");
+    let job = session_jobs::register_agent_call(&mut conn, &id, "seven30", &agent_call(&id))
+        .await
+        .expect("register");
+    // A native close ends native jobs only; agent calls end with their child.
+    assert!(
+        session_jobs::end_live(&mut conn, &id, JobState::Canceled)
+            .await
+            .expect("end live")
+            .is_empty()
+    );
+    let stopping = session_jobs::stop_agent_calls(&mut conn, &id)
+        .await
+        .expect("stop");
+    assert_eq!(stopping.len(), 1);
+    assert_eq!(stopping[0].state, JobState::Stopping);
+    assert!(
+        sessions::transition(&mut conn, &id, SessionState::Hot, SessionState::Closed)
+            .await
+            .expect("close")
+    );
+
+    end_child(
+        &mut conn,
+        TaskState::Canceled,
+        TaskPatch {
+            failure_reason: Some(FailureReason::Canceled),
+            failure_message: Some(format!("session {id} closed")),
+            ..TaskPatch::default()
+        },
+    )
+    .await;
+    let ended = session_jobs::get(&mut conn, &id, &job.id)
+        .await
+        .expect("get")
+        .expect("job");
+    assert_eq!(ended.state, JobState::Canceled);
+    assert!(!session_jobs::busy(&mut conn, &id).await.expect("busy"));
+    assert!(
+        session_jobs::claim_completions(&mut conn, &id, "turn-1", 32)
+            .await
+            .expect("claim")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_child_fails_its_agent_call_with_the_reason() {
+    let (_url, mut conn) = fresh_conn().await;
+    let id = ready(&mut conn).await;
+    tasks::insert(&mut conn, &child_task())
+        .await
+        .expect("child");
+    let job = session_jobs::register_agent_call(&mut conn, &id, "seven30", &agent_call(&id))
+        .await
+        .expect("register");
+    end_child(
+        &mut conn,
+        TaskState::TimedOut,
+        TaskPatch {
+            failure_reason: Some(FailureReason::Timeout),
+            failure_message: Some("deadline passed".into()),
+            ..TaskPatch::default()
+        },
+    )
+    .await;
+    let ended = session_jobs::get(&mut conn, &id, &job.id)
+        .await
+        .expect("get")
+        .expect("job");
+    assert_eq!(ended.state, JobState::Failed);
+    assert_eq!(
+        ended.summary.as_deref(),
+        Some("child task timed_out: deadline passed")
+    );
+    assert_eq!(
+        session_jobs::claim_completions(&mut conn, &id, "turn-1", 32)
+            .await
+            .expect("claim")
             .len(),
         1
     );

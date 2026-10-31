@@ -556,6 +556,8 @@ async fn run_now(state: &ApiState, row: &ScheduleRow) -> Response {
                     request_id: None,
                     files: Vec::new(),
                     outcome: None,
+                    background: false,
+                    parent_tool_call_id: None,
                 },
             )
             .await

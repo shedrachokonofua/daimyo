@@ -8,7 +8,7 @@
  */
 
 /** What a background job is. */
-export type JobKind = "agent" | "command";
+export type JobKind = "subagent" | "command" | "agent_call";
 
 /**
  * How far a background job has got.
@@ -39,7 +39,7 @@ export interface BackgroundJob {
   nativeId: string;
   /** Monotone snapshot revision, starting at 1. */
   revision: number;
-  /** Agent or command. */
+  /** Native subagent, native command, or an engine-owned background agent call. */
   kind: JobKind;
   /** `service` when a command's readiness is distinct from its exit. */
   mode?: JobMode;
@@ -63,6 +63,8 @@ export interface BackgroundJob {
   endedAt?: string;
   /** Command text, for a command job, after redaction. */
   command?: string;
+  /** Child task an `agent_call` job executes, so a client can follow the child's own stream. */
+  childTask?: string;
   /** Working directory, for a command job, after redaction. */
   cwd?: string;
   /** Process exit status, once known. */
@@ -180,13 +182,19 @@ export interface JobListResult {
 /** Nonsecret launch env carrying the persisted runtime generation. */
 export const JOB_GENERATION = "DAIMYO_JOB_GENERATION";
 
+/**
+ * Reserved generation of engine-owned jobs (`agent_call`). Runtime generations
+ * are ULIDs, so it never names a runtime and a pod cannot report against it.
+ */
+export const ENGINE_GENERATION = "engine";
+
 /** Loopback route a CLI harness posts lifecycle reports to. */
 export const JOB_EVENTS_PORT = 15003;
 
 /** Largest output body one control response returns. */
 export const JOB_OUTPUT_LIMIT = 64 * 1024;
 
-const KINDS: readonly JobKind[] = ["agent", "command"];
+const KINDS: readonly JobKind[] = ["subagent", "command", "agent_call"];
 const STATES: readonly JobState[] = ["running", "stopping", "succeeded", "failed", "canceled", "lost"];
 const TERMINAL: Partial<Record<JobState, true>> = { succeeded: true, failed: true, canceled: true, lost: true };
 
@@ -226,7 +234,7 @@ function optionalInteger(value: unknown, what: string): number | undefined {
 export function parseBackgroundJob(value: unknown): BackgroundJob {
   const raw = record(value, "job");
   const kind = text(raw["kind"], "job.kind");
-  if (!KINDS.includes(kind as JobKind)) throw new Error("job.kind must be agent or command");
+  if (!KINDS.includes(kind as JobKind)) throw new Error("job.kind must be subagent, command or agent_call");
   const state = text(raw["state"], "job.state");
   if (!STATES.includes(state as JobState)) throw new Error(`job.state is not a job state: ${state}`);
   const mode = raw["mode"];
@@ -271,6 +279,8 @@ export function parseBackgroundJob(value: unknown): BackgroundJob {
   if (raw["outputSnapshot"] !== undefined) job.outputSnapshot = parseJobOutputSnapshot(raw["outputSnapshot"], "job.outputSnapshot");
   const deliveryError = optionalText(raw["deliveryError"], "job.deliveryError");
   if (deliveryError !== undefined) job.deliveryError = deliveryError;
+  const childTask = optionalText(raw["childTask"], "job.childTask");
+  if (childTask !== undefined) job.childTask = childTask;
   return job;
 }
 
@@ -295,8 +305,9 @@ export function parseJobReport(value: unknown): JobReport {
   };
   const consumedBy = optionalText(raw["consumedBy"], "job report.consumedBy");
   if (consumedBy !== undefined) report.consumedBy = consumedBy;
-
-  if (report.job.generation !== report.generation) {
+  // A receipt names the job of the generation that owned the completion, which
+  // may be an older runtime or the engine; only a lifecycle report must match.
+  if (report.consumedBy === undefined && report.job.generation !== report.generation) {
     throw new Error("job report generation does not match its snapshot");
   }
   return report;

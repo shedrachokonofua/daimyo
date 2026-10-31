@@ -353,7 +353,7 @@ impl JobReporter {
             revision: 1,
             kind: match snapshot.kind {
                 molecule_host::bindings::molecule::agent::types::JobKind::Agent => {
-                    daimyo_types::jobs::JobKind::Agent
+                    daimyo_types::jobs::JobKind::Subagent
                 }
                 molecule_host::bindings::molecule::agent::types::JobKind::Command => {
                     daimyo_types::jobs::JobKind::Command
@@ -409,6 +409,7 @@ impl JobReporter {
             output_cursor: Some(snapshot.output_cursor),
             output_snapshot: snapshot.output_snapshot.map(job_output_snapshot),
             delivery_error: None,
+            child_task: None,
         };
         let report = daimyo_types::jobs::JobReport {
             generation: self.generation.clone(),
@@ -517,7 +518,7 @@ impl JobReporter {
             revision: 1,
             kind: match native.kind {
                 molecule_host::bindings::molecule::agent::types::JobKind::Agent => {
-                    daimyo_types::jobs::JobKind::Agent
+                    daimyo_types::jobs::JobKind::Subagent
                 }
                 molecule_host::bindings::molecule::agent::types::JobKind::Command => {
                     daimyo_types::jobs::JobKind::Command
@@ -549,6 +550,7 @@ impl JobReporter {
             output_cursor: Some(native.output_cursor),
             output_snapshot: native.output_snapshot.map(job_output_snapshot),
             delivery_error: None,
+            child_task: None,
         }
     }
 }
@@ -890,7 +892,7 @@ impl Run {
             Some(_) => daimyo_types::jobs::BackgroundJobCapability {
                 supported: true,
                 kinds: vec![
-                    daimyo_types::jobs::JobKind::Agent,
+                    daimyo_types::jobs::JobKind::Subagent,
                     daimyo_types::jobs::JobKind::Command,
                 ],
             },

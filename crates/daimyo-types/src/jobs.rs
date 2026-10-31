@@ -12,25 +12,42 @@ use serde_json::Value;
 
 use crate::ids::SessionId;
 
+/// The reserved generation of engine-owned `agent_call` jobs. Runtime
+/// generations are ULIDs, so a runtime can never report against it.
+pub const ENGINE_GENERATION: &str = "engine";
+
+/// Stable primary key for one job of one session generation. The same
+/// session, generation and native id always name the same row; another
+/// session or generation cannot collide with it. An `agent_call` job is
+/// `scoped_job_id(session, ENGINE_GENERATION, child_task)`.
+pub fn scoped_job_id(session: &SessionId, generation: &str, native_id: &str) -> String {
+    format!("job-{session}-{generation}-{native_id}")
+}
+
 /// What a background job is (§11a.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
     /// A native subagent with its own model context.
-    Agent,
+    Subagent,
     /// A process and its output stream, including a named service.
     Command,
+    /// A background call to another Daimyo agent. The engine owns it and its
+    /// execution is the child task, never a native process.
+    AgentCall,
 }
 
 impl JobKind {
-    /// Every kind, in declaration order.
-    pub const ALL: [JobKind; 2] = [Self::Agent, Self::Command];
+    /// Kinds a native runtime may report and advertise, in declaration order.
+    /// `agent_call` is engine-owned and never native.
+    pub const NATIVE: [JobKind; 2] = [Self::Subagent, Self::Command];
 
-    /// The wire name: `agent` or `command`.
+    /// The wire name: `subagent`, `command` or `agent_call`.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Agent => "agent",
+            Self::Subagent => "subagent",
             Self::Command => "command",
+            Self::AgentCall => "agent_call",
         }
     }
 }
@@ -171,7 +188,7 @@ pub struct BackgroundJob {
     pub native_id: String,
     /// Monotone snapshot revision, starting at 1.
     pub revision: u64,
-    /// Agent or command.
+    /// Subagent or command.
     pub kind: JobKind,
     /// `service` when a command's readiness is distinct from its exit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,6 +238,9 @@ pub struct BackgroundJob {
     /// Latest bounded retained output window reported by the runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_snapshot: Option<JobOutputSnapshot>,
+    /// The child task an `agent_call` job runs as. Absent for native jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_task: Option<String>,
 }
 
 /// A retained output tail for one job (§11a.9).
@@ -329,10 +349,12 @@ pub struct BackgroundJobCapability {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobCounts {
-    /// Live agent jobs.
-    pub agent: u32,
+    /// Live subagent jobs.
+    pub subagent: u32,
     /// Live command jobs, including services.
     pub command: u32,
+    /// Live background agent calls.
+    pub agent_call: u32,
 }
 
 /// Provenance of one transcript entry when the turn was started by jobs (§11a.9).
@@ -400,6 +422,7 @@ mod tests {
                 text: "tail".into(),
                 eof: false,
             }),
+            child_task: None,
         }
     }
 

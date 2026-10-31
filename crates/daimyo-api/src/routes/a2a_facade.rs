@@ -502,6 +502,8 @@ async fn send_message(
         request_id: None,
         files: Vec::new(),
         outcome: None,
+        background: false,
+        parent_tool_call_id: None,
     };
     let task = match state.admission().create_task(principal, &request).await {
         Ok(view) => view,

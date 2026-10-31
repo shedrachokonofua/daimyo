@@ -65,6 +65,7 @@ export {
   terminalData,
 } from "./events.ts";
 export {
+  ENGINE_GENERATION,
   JOB_EVENTS_PORT,
   JOB_GENERATION,
   JOB_OUTPUT_LIMIT,
