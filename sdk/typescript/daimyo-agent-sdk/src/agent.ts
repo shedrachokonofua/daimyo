@@ -425,7 +425,10 @@ export class Agent {
         a2a.failure(requestId, a2a.CODE_INVALID_PARAMS, `Unknown operation ${JSON.stringify(parsed.operation)}`),
       );
     }
-    if (!this.validSchema(operation.inputSchema, parsed.input)) {
+    // A job-origin turn's input is the engine's completion envelope, not a
+    // request: it is validated by the engine, never against the operation's
+    // user-input schema (spec §11a.9).
+    if (parsed.task.trigger.kind !== "job" && !this.validSchema(operation.inputSchema, parsed.input)) {
       return Response.json(
         a2a.failure(requestId, a2a.CODE_INVALID_PARAMS, "Input does not match the operation schema"),
       );

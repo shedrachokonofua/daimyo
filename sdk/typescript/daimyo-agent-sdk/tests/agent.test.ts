@@ -353,6 +353,29 @@ describe("errors", () => {
     expect(errorOf(badInput.json)["code"]).toBe(-32602);
   });
 
+  test("a job-origin turn carries the completion envelope past the input schema", async () => {
+    const agent = new Agent("asker");
+    agent.operation("ask", { inputSchema: { type: "object", required: ["prompt"] } })(async () => ({ ok: true }));
+    const envelope = { deliveries: [{ id: "del-1" }], jobIds: ["job-1"] };
+    const request = (kind: string) => ({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "message/stream",
+      params: {
+        message: {
+          kind: "message",
+          role: "user",
+          messageId: `msg-${kind}`,
+          parts: [{ kind: "data", data: { operation: "ask", input: envelope, task: { ...TASK, trigger: { kind, by: "session:s" } } } }],
+        },
+      },
+    });
+    const human = await post(agent, request("api"));
+    expect(errorOf(human.json)["code"]).toBe(-32602);
+    const completion = await stream(agent, request("job"));
+    expect(statusOf(last(completion))["state"]).toBe("completed");
+  });
+
   test("handler failure maps to failed; bad result maps to failed", async () => {
     const agent = new Agent("echo");
     agent.operation("boom")(async () => {

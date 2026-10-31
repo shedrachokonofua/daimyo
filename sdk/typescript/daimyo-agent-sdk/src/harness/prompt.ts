@@ -6,6 +6,10 @@ import { evaluate } from "@marcbachmann/cel-js";
 import type { SessionHistoryEntry } from "../context.ts";
 import type { HarnessOperation } from "./config.ts";
 
+/** The request of a turn the engine started only to deliver job completions. */
+const JOB_ORIGIN_PROMPT =
+  "Background work you started in this session has finished. Its completions are above; this turn was started to deliver them, and there is no new user message.";
+
 /**
  * The prompt for one task or session turn.
  *
@@ -22,11 +26,14 @@ import type { HarnessOperation } from "./config.ts";
  * - `completion` is the admitted turn's background-job completion notice
  *   (§11a.9), placed before the request so the model sees the result as
  *   context, never as a new user message.
+ * - `jobOrigin` marks a turn the engine started to deliver completions: its
+ *   input is the delivery envelope, not a request, so no template or
+ *   `input.prompt` applies and the prompt says no user message arrived.
  */
 export function renderPrompt(
   operation: HarnessOperation,
   input: unknown,
-  opts: { history?: SessionHistoryEntry[]; schemaInstructions?: boolean; notice?: string; completion?: string } = {},
+  opts: { history?: SessionHistoryEntry[]; schemaInstructions?: boolean; notice?: string; completion?: string; jobOrigin?: boolean } = {},
 ): string {
   const record = typeof input === "object" && input !== null && !Array.isArray(input)
     ? (input as Record<string, unknown>)
@@ -34,7 +41,9 @@ export function renderPrompt(
   // A retry after a failed outcome grade carries the verdict as `feedback` (§6.4).
   const { feedback, ...base } = record;
   let prompt: string;
-  if (operation.promptTemplate !== undefined) {
+  if (opts.jobOrigin === true) {
+    prompt = JOB_ORIGIN_PROMPT;
+  } else if (operation.promptTemplate !== undefined) {
     const rendered: unknown = evaluate(operation.promptTemplate, { input });
     if (typeof rendered !== "string") {
       throw new Error(`promptTemplate of ${operation.name} must produce a string, got ${typeof rendered}`);

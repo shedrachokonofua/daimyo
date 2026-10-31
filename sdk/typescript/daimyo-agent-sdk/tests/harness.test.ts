@@ -968,6 +968,14 @@ describe("prompts", () => {
     expect(renderPrompt({ ...ask, name: "other" }, { a: 1 })).toBe('{"a":1}');
   });
 
+  test("a job-origin turn prompts with the completion, never its delivery envelope", () => {
+    const envelope = { deliveries: [{ id: "del-1" }], jobIds: ["job-1"] };
+    const prompt = renderPrompt(triage, envelope, { completion: "NOTICE", jobOrigin: true });
+    expect(prompt.startsWith("NOTICE\n\nBackground work you started in this session has finished.")).toBe(true);
+    expect(prompt).not.toContain("del-1");
+    expect(prompt).not.toContain("Triage");
+  });
+
   test("structured answers parse from bare, fenced, or embedded JSON", () => {
     expect(parseStructured('{"a": 1}')).toEqual({ a: 1 });
     expect(parseStructured('Here:\n```json\n{"a": 2}\n```')).toEqual({ a: 2 });

@@ -684,6 +684,7 @@ async function runCli(
     schemaInstructions: driver.schemaInPrompt,
     notice,
     completion,
+    jobOrigin: ctx.task.trigger.kind === "job",
   });
   const turn: Turn = {
     prompt,
