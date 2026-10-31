@@ -70,7 +70,7 @@ session background jobs patch applied; bumping the runner image without updating
 as one deploy.
 
 For a fresh checkout, run `bash scripts/prepare-molecule.sh` before invoking
-Cargo directly. It clones revision `b5e6dbdffd8e3ad850df92551638c510693d2d41`
+Cargo directly. It clones revision `12d2587deab951f16b0641a7208a22dca4a3b96c`
 and applies `harness/molecule/patches/<revision>/session-background-jobs.patch`
 into the ignored `.daimyo-sources/molecule` tree. `.cargo/config.toml` uses
 that repo-relative tree for both native Molecule crates. The lint, build,

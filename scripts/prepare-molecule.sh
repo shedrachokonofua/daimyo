@@ -2,7 +2,7 @@
 # Materialize the same pinned and patched Molecule source for Cargo and wasm.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-revision=b5e6dbdffd8e3ad850df92551638c510693d2d41
+revision=12d2587deab951f16b0641a7208a22dca4a3b96c
 patch="$root/harness/molecule/patches/$revision/session-background-jobs.patch"
 destination="${1:-$root/.daimyo-sources/molecule}"
 if command -v sha256sum >/dev/null 2>&1; then

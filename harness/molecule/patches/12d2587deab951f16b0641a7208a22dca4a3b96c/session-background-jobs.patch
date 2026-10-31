@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index a61730b..aedc3c7 100644
+index cca91bd..e572717 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -2554,6 +2554,7 @@ dependencies = [
@@ -466,7 +466,7 @@ index 3bb3c8e..87b9997 100644
      }
 diff --git a/commands/bash/Cargo.lock b/commands/bash/Cargo.lock
 new file mode 100644
-index 0000000..9203348
+index 0000000..e85e679
 --- /dev/null
 +++ b/commands/bash/Cargo.lock
 @@ -0,0 +1,2659 @@
@@ -699,7 +699,7 @@ index 0000000..9203348
 +[[package]]
 +name = "brush-builtins"
 +version = "0.1.0"
-+source = "git+https://github.com/sd2k/brush?rev=94f4a936badaa16223cf736418f7b87c153ea960#94f4a936badaa16223cf736418f7b87c153ea960"
++source = "git+https://gitlab.home.shdr.ch/so/brush?rev=af61ca0052b35d9c3427948380e272a49f91e180#af61ca0052b35d9c3427948380e272a49f91e180"
 +dependencies = [
 + "brush-core",
 + "brush-parser",
@@ -723,7 +723,7 @@ index 0000000..9203348
 +[[package]]
 +name = "brush-core"
 +version = "0.4.0"
-+source = "git+https://github.com/sd2k/brush?rev=94f4a936badaa16223cf736418f7b87c153ea960#94f4a936badaa16223cf736418f7b87c153ea960"
++source = "git+https://gitlab.home.shdr.ch/so/brush?rev=af61ca0052b35d9c3427948380e272a49f91e180#af61ca0052b35d9c3427948380e272a49f91e180"
 +dependencies = [
 + "async-recursion",
 + "async-trait",
@@ -759,7 +759,7 @@ index 0000000..9203348
 +[[package]]
 +name = "brush-parser"
 +version = "0.3.0"
-+source = "git+https://github.com/sd2k/brush?rev=94f4a936badaa16223cf736418f7b87c153ea960#94f4a936badaa16223cf736418f7b87c153ea960"
++source = "git+https://gitlab.home.shdr.ch/so/brush?rev=af61ca0052b35d9c3427948380e272a49f91e180#af61ca0052b35d9c3427948380e272a49f91e180"
 +dependencies = [
 + "bon",
 + "cached",
@@ -7894,7 +7894,7 @@ index df0f5a2..aac8ae8 100644
          );
          assert!(!results[0].1);
 diff --git a/crates/molecule/src/tools.rs b/crates/molecule/src/tools.rs
-index f0ec2ca..63614c1 100644
+index daf85c4..07e753b 100644
 --- a/crates/molecule/src/tools.rs
 +++ b/crates/molecule/src/tools.rs
 @@ -21,6 +21,7 @@ pub const EDIT_FILE: &str = "edit_file";
@@ -7922,7 +7922,7 @@ index f0ec2ca..63614c1 100644
  /// Whether a built-in tool only reads. Read-only calls may run in parallel;
  /// everything else runs serially. Embedder tools are never read-only here, so
  /// they are always serial.
-@@ -642,6 +653,7 @@ mod tests {
+@@ -659,6 +670,7 @@ mod tests {
  pub struct Builtins {
      files: Workspace,
      host: std::sync::Arc<dyn crate::bash::CommandHost>,
@@ -7930,7 +7930,7 @@ index f0ec2ca..63614c1 100644
      shell: Option<crate::bash::BashSession>,
      runtime: tokio::runtime::Runtime,
      bash_only: bool,
-@@ -671,6 +683,7 @@ impl Builtins {
+@@ -688,6 +700,7 @@ impl Builtins {
          Self {
              files,
              host,
@@ -7938,7 +7938,7 @@ index f0ec2ca..63614c1 100644
              shell: None,
              runtime,
              bash_only,
-@@ -681,14 +694,35 @@ impl Builtins {
+@@ -698,14 +711,35 @@ impl Builtins {
          self.bash_only
      }
  
@@ -7976,7 +7976,7 @@ index f0ec2ca..63614c1 100644
          if !self.handles(name) {
              return Err(format!("{name}: not a built-in tool in this action space"));
          }
-@@ -701,7 +735,8 @@ impl Builtins {
+@@ -718,7 +752,8 @@ impl Builtins {
                  .ok_or_else(|| format!("{name}: missing string argument `{key}`"))
          };
          match name {
@@ -7986,7 +7986,7 @@ index f0ec2ca..63614c1 100644
              READ_FILE => {
                  let path = arg("path")?;
                  if self.bash_only && self.host.commands().iter().any(|c| c == CAT) {
-@@ -823,6 +858,161 @@ impl Builtins {
+@@ -840,6 +875,161 @@ impl Builtins {
              Err(format!("exit code {}\n{text}", out.exit_code))
          }
      }
