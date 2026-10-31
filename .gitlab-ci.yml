@@ -433,6 +433,10 @@ build:daimyo-sidecar:
 # changes, not only when the runner's Rust changes.
 build:daimyo-molecule:
   extends: [.buildah-image, .rust-image-rules]
+  # A cold build (a new molecule pin, or layers past the 24h cache TTL)
+  # compiles every wasm command, CPython included, and the runner: pipeline
+  # 8654 hit the 1h default with the image built but not yet pushed.
+  timeout: 2h
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-molecule
     DOCKERFILE: Dockerfile
