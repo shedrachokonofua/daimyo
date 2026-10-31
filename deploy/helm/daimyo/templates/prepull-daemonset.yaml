@@ -1,5 +1,6 @@
-{{- /* DaemonSet that pulls the sidecar and every configured harness image
-       onto each node an agent pod can land on, before a user-facing cold
+{{- /* DaemonSet that pulls the sidecar, every configured harness image and
+       every extra `prepull.images` entry (per-agent `harness.image`
+       overrides) onto each node an agent pod can land on, before a user-facing cold
        start pays for the pull. One initContainer per image runs a STATIC
        sleep copied out of the pause image (`prepull.pause`, busybox musl):
        the sidecar is distroless (no shell, and its entrypoint serves the
@@ -17,6 +18,9 @@
 {{- if ne $kind "molecule" }}
 {{- $images = append $images (dict "name" (printf "harness-%s" $kind) "image" $image) }}
 {{- end }}
+{{- end }}
+{{- range $name, $image := .Values.prepull.images }}
+{{- $images = append $images (dict "name" (printf "image-%s" $name) "image" $image) }}
 {{- end }}
 apiVersion: apps/v1
 kind: DaemonSet

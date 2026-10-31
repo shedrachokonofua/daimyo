@@ -22,10 +22,11 @@ image:
 # Task pods get theirs from `config.launcher.imagePullSecrets` instead.
 imagePullSecrets: []
 
-# -- DaemonSet that pulls the sidecar and every `config.harness.images` entry
-# onto each node before the first agent pod on that node pays for it. Enabled
-# by default. It uses `config.launcher.imagePullSecrets` (the task pods' pull
-# secrets, not `imagePullSecrets` above) and rolls whenever a digest changes.
+# -- DaemonSet that pulls the sidecar, every `config.harness.images` entry
+# and every `prepull.images` entry onto each node before the first agent pod
+# on that node pays for it. Enabled by default. It uses
+# `config.launcher.imagePullSecrets` (the task pods' pull secrets, not
+# `imagePullSecrets` above) and rolls whenever a digest changes.
 prepull:
   enabled: true
   # -- Image that supplies `/bin/sleep`. The initContainers copy it into an
@@ -38,6 +39,11 @@ prepull:
     repository: busybox
     tag: "1.37-musl"
     pullPolicy: IfNotPresent
+  # -- More images to pull, by name: the per-agent `harness.image` overrides
+  # (Agent CR `spec.harness.image`), which `config.harness.images` does not
+  # list. Each becomes an initContainer `image-<name>`, so a name must be a
+  # DNS label. Pin digests, as the Agent CRs do.
+  images: {}
   # -- Requests and limits for every pre-pull container. The initContainers
   # exit immediately; the pause container holds the pod.
   resources:

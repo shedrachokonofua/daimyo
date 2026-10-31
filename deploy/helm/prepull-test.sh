@@ -2,8 +2,9 @@
 # Renders the chart and asserts the image pre-pull DaemonSet
 # (docs/ops/upgrades.md, "Image pre-pull"):
 #
-#   - with the default values it lists the sidecar image and every configured
-#     harness image, using the launcher's imagePullSecrets;
+#   - with the default values it lists the sidecar image, every configured
+#     harness image and every prepull.images entry, using the launcher's
+#     imagePullSecrets;
 #   - a digest change is visible in the pod template, so the DaemonSet rolls;
 #   - prepull.enabled=false renders nothing;
 #   - it carries no ServiceAccount token and does not follow the server pod's
@@ -101,6 +102,13 @@ printf '%s\n' "$overridden" | grep -Fqx "          image: $override" \
 if printf '%s\n' "$overridden" | grep -Fq "$sidecar"; then
   fail "pre-pull still lists sidecarImage.* when the launcher overrides it"
 fi
+# A per-agent harness.image override is pulled when listed in prepull.images.
+dev="registry.example/daimyo-harness-omp-dev@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+extra="$(prepull --set-json "prepull.images={\"omp-dev\":\"$dev\"}")"
+printf '%s\n' "$extra" | grep -Fqx '        - name: image-omp-dev' \
+  || fail "a prepull.images entry is not an image-<name> initContainer"
+printf '%s\n' "$extra" | grep -Fqx "          image: $dev" \
+  || fail "a prepull.images entry is not pulled"
 # Placement is the DaemonSet's own, not the server pod's.
 placed="$(prepull \
   --set-json 'nodeSelector={"pool":"server"}' \

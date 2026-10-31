@@ -456,16 +456,19 @@ built-in server-image exemption does not apply. Run the
 [conformance kit](conformance-kit.md) for this digest with the dev Agent
 manifest and `--attest --org personal` before expecting tasks to run.
 No new server image allowlist is required: the existing custom-image
-attestation gate applies. The pre-pull DaemonSet below only covers server
-defaults, not per-agent overrides, so dev's first pod may pull its layers.
+attestation gate applies. The pre-pull DaemonSet below pulls server defaults
+only; list the override in `prepull.images` (for example
+`prepull.images = { "omp-dev" = local.daimyo_harness_omp_dev_image }`), or
+dev's first pod on each node pulls the ~1 GB image during its cold start.
 
 ## Image pre-pull
 
 The first agent pod on a node otherwise pays the whole image pull during a
 user-facing cold start (the 444 MB omp harness took 29.6 s). With
 `prepull.enabled` (the default) the chart runs a DaemonSet,
-`<release>-daimyo-prepull`, that pulls the sidecar image and every image in
-`config.harness.images` onto each node, then idles. One initContainer per
+`<release>-daimyo-prepull`, that pulls the sidecar image, every image in
+`config.harness.images` and every image in `prepull.images` onto each node,
+then idles. One initContainer per
 image runs a static `sleep` copied out of `prepull.pause` (`busybox:1.37-musl`)
 into an emptyDir, because the sidecar image is distroless — no shell, and its
 entrypoint serves the proxy — and a harness image has no binary the chart can
@@ -474,7 +477,9 @@ linked and fails in the sidecar (`GLIBC_2.38 not found`); a `-musl` or
 `-uclibc` tag is. A pause container holds the pod so the layers stay cached.
 
 It pulls exactly the references the task pods use: `config.launcher.sidecarImage`
-when set, otherwise `sidecarImage.*`, plus each `config.harness.images` entry.
+when set, otherwise `sidecarImage.*`, plus each `config.harness.images` entry
+and each `prepull.images` entry (named `image-<name>`; use it for per-agent
+`harness.image` overrides, which the server's harness map does not list).
 Pull credentials come from `config.launcher.imagePullSecrets` (the task pods'
 secrets, a list of Secret names), not from the server's `imagePullSecrets`.
 Those Secrets must exist in the release namespace and be readable by the
