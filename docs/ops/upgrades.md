@@ -22,8 +22,8 @@ Take a CNPG `Backup` before the upgrade; the pre-upgrade hook migrates. Rolling 
 
 **Harness pins.**
 - A runtime advertises background jobs only when its pinned harness carries the job module. On aether that is claude-code (1c24a22).
-- omp stays on harness-1030a (omp 18.14.1, built off 8a300c3), which does not. An omp agent that enables background jobs fails the runtime handshake and its turns are refused.
-- Do not pin main's omp harness (18.13.0) to get jobs: it drops the 18.14.1 snapcompact fix. Pin omp only once main carries 18.14.1 with the job patch.
+- omp is pinned separately (stock omp 18.14.1, harness-1031a since helm revision 97), which does not. An omp agent that enables background jobs fails the runtime handshake and its turns are refused.
+- Do not pin main's omp harness (18.13.0) to get jobs: it downgrades omp. Pin omp from main only once main's omp harness carries 18.14.1 with the job patch.
 
 **Smoke.**
 1. Create a throwaway session agent in org `qa` (harness claude-code, `sessions.backgroundJobs: true`, `calls: [e2e-omp.ask]`, `idleTtl: 2m`).

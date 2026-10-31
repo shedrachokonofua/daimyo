@@ -154,7 +154,7 @@
 - **Main pipelines:** 9177 (c151904) all green, 9181 (1c24a22) `ts-test` and the claude-code harness green.
 - **aether, helm revisions 95 and 96:**
   - server and sidecar c151904, claude-code harness 1c24a22;
-  - omp left on harness-1030a;
+  - omp left on its separately built 18.14.1 harness (harness-1030a, then harness-1031a in revision 97);
   - migrations 0051–0057, after the CNPG backup `daimyo-pg-pre-bgcalls-202610310642`.
 - **Production smoke (org `qa`, throwaway claude-code agent `e2e-bgcall` calling `e2e-omp.ask`, since deleted):**
   - **Hot parent.** The tool call carried `background: true` and returned the wrapped start text at once. Turn 1 answered `STARTED`. The `agent_call` job settled `succeeded` with the wrapped `PONG`, and a second, job-origin turn answered `RESULT PONG`.
