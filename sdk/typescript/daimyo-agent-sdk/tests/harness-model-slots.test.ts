@@ -98,6 +98,8 @@ describe("omp model slots", () => {
     expect(entries).toHaveLength(1);
     expect(models).toContain('- id: "moira/strong"');
     expect(models).toContain('compactionModel: "daimyo/moira/strong"');
+    // omp's 16,384 default for undeclared models truncated long answers.
+    expect(models).toContain("maxTokens: 65536");
     const roles = readFileSync(join(dir, "omp", "config.yml"), "utf-8");
     expect(roles).toContain('smol: "daimyo/moira/strong"');
     expect(roles).toContain('task: "daimyo/moira/strong"');

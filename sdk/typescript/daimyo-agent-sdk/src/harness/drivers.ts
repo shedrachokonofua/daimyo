@@ -422,6 +422,9 @@ export const OMP_TOOL_GROUPS = {
   web: ["web_search"],
 } as const;
 
+/** Output tokens omp asks of every granted alias (the Moira tier members accept 65,536). */
+export const OMP_MAX_OUTPUT_TOKENS = 65_536;
+
 /**
  * omp: invocation converted to subscribed RPC by the runner for every task.
  *
@@ -467,6 +470,9 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
       // Image input is declared: the granted model accepts images (LiteLLM `supports_vision`), and
       // Claude Code sends an MCP screenshot's image to it. Without this line omp replaces the image
       // with "[image omitted: the active model does not support image input]" (R3-01).
+      // maxTokens is the output budget asked of the gateway: without it omp caps every call at
+      // 16,384, which cut verbose reasoners off mid-answer. The router ranks backends whose own
+      // cap is lower last and LiteLLM clamps the request to the chosen backend's cap.
       const models = [
         "providers:",
         "  daimyo:",
@@ -478,6 +484,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
           `      - id: ${JSON.stringify(alias)}`,
           `        name: ${JSON.stringify(alias)}`,
           "        input: [text, image]",
+          `        maxTokens: ${OMP_MAX_OUTPUT_TOKENS}`,
           ...(alias === model ? [`        compactionModel: ${JSON.stringify(`daimyo/${compaction}`)}`] : []),
         ]),
         "",
