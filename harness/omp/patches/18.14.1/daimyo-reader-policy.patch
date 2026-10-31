@@ -1,0 +1,12 @@
+--- a/src/snapcompact.ts
++++ b/src/snapcompact.ts
+@@ -2249,6 +2249,9 @@
+  * `¶think:` sections and their legend left out.
+  */
+ export function readerIncludesThinking(model: Model): boolean {
++	// daimyo: the sidecar grant's aliases are gateway routes that may reach
++	// Claude while carrying no Claude identity for the catalog to resolve.
++	if (model.provider === "daimyo") return false;
+ 	return resolveCatalogPolicy(model).classifierCotExtraction !== true;
+ }
+ 
