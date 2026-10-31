@@ -10743,19 +10743,27 @@ async fn background_canceled_turn_still_settles() {
         "the interrupt cancels the running turn: {canceled:?}"
     );
     // Settlement is observable: it clears the turn's backend handle. A
-    // cancel path that only releases job claims leaves it set.
+    // cancel path that only releases job claims leaves it set. Settlement
+    // commits after the terminal transition, so wait for it.
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
-    let handle: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT backend_handle FROM tasks WHERE id = $1")
-            .bind(running.as_str())
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let handle: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT backend_handle FROM tasks WHERE id = $1")
+                .bind(running.as_str())
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        if handle.is_none() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a canceled turn must still settle, clearing its backend handle"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     conn.close().await.unwrap();
-    assert!(
-        handle.is_none(),
-        "a canceled turn must still settle, clearing its backend handle"
-    );
     shutdown.cancel();
     engine.await.expect("stops");
 }
