@@ -586,6 +586,12 @@ pub async fn transition(
     if let Some(message) = row.failure_message.as_deref().filter(|_| to.is_terminal()) {
         event.data["message"] = Value::String(message.to_owned());
     }
+    // Stream clients need the stored report with the needs_review event.
+    if to == TaskState::NeedsReview
+        && let Some(blocked) = row.blocked.as_ref()
+    {
+        event.data["blocked"] = blocked.clone();
+    }
 
     // The event carries the sequence the database assigned, so SSE ids and the
     // outbox row agree (§12.5).

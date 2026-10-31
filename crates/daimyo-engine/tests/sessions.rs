@@ -3859,6 +3859,21 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
             .and_then(Value::as_str),
         Some("awaiting_input")
     );
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let event_blocked: Value = sqlx::query_scalar(
+        "SELECT event->'data'->'blocked' FROM task_events WHERE task_id = $1 AND event->'data'->>'state' = 'needs_review'",
+    )
+    .bind(&turns[0].id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(
+        Some(&event_blocked),
+        turns[0].blocked.as_ref(),
+        "the state event carries the turn's blocked report"
+    );
+    assert_eq!(event_blocked["reason"], "awaiting_input");
     sessions
         .send(
             &principal,

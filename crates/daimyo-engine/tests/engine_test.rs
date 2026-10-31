@@ -1593,6 +1593,18 @@ async fn blocked_result_becomes_needs_review() {
     assert_eq!(blocked.reason, "needs-input");
     assert_eq!(backend.count("finish"), 1);
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+    let events = harness.events(&created.id).await;
+    let state = events
+        .iter()
+        .map(|row| &row.event)
+        .find(|event| event.data["state"] == "needs_review")
+        .expect("a needs_review state event");
+    assert_eq!(state.data["blocked"]["reason"], "needs-input");
+    assert_eq!(
+        state.data["blocked"],
+        serde_json::to_value(&blocked).expect("blocked serializes"),
+        "the event carries the stored blocked report"
+    );
 }
 
 #[tokio::test]
