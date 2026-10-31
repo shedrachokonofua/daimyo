@@ -109,10 +109,19 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 RUN rustup target add wasm32-wasip1 wasm32-wasip2
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ /molecule/
+# Only target/components leaves this step: the toolchains, every command's
+# build tree and the cargo caches would otherwise be committed into the
+# layer, which overflowed the buildah runner's scratch disk (pipelines 9128
+# and 9152, "no space left on device" while committing this step).
 RUN cd /molecule \
     && bash tools/fetch-tool.sh wasi-sdk \
     && bash tools/fetch-tool.sh cmake \
-    && scripts/build-components.sh
+    && scripts/build-components.sh \
+    && mv target/components /tmp/components \
+    && rm -rf target .tools commands/*/target commands/*/.tools \
+       "$CARGO_HOME/registry" "$CARGO_HOME/git" /root/.cache \
+    && mkdir target \
+    && mv /tmp/components target/components
 # The agent is not a command: molecule's Registry loads every top-level
 # .wasm as a command, so the agent moves to agents/, which the runner indexes
 # by sha256. The pin file next to it is what operators copy into the chart's
