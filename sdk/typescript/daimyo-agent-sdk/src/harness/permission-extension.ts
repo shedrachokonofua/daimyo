@@ -1,5 +1,5 @@
 /**
- * Loaded explicitly by the harness and rebound by omp 18.13.0 into native
+ * Loaded explicitly by the harness and rebound by omp 18.14.1 into native
  * children through its effective extension roots/preloaded factories.
  * Child agent definitions choose their own tools, so parent argv is not a
  * security boundary. Local deny applies even without a permission endpoint;

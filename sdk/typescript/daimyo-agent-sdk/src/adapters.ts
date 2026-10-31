@@ -618,10 +618,10 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
         event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(resultContent(event["result"]), isError), ...fullToolResult(toolCalls.get(callId), resultContent(event["result"]), record(event["result"])?.["details"]) },
       };
     } else if (type === "agent_end") {
-      // omp 18.13.0 settles a reply at its terminal `agent_end`; a
+      // omp 18.14.1 settles a reply at its terminal `agent_end`; a
       // non-terminal end only pauses scheduling (retries, async wakes), and
       // an end awaiting background work closes this reply while the session
-      // keeps its jobs. There is no `agent_settled` frame in 18.13.0.
+      // keeps its jobs. There is no `agent_settled` frame in 18.14.1.
       if (event["awaitingAsyncWork"] === true) break;
       if (event["isTerminal"] === false) continue;
       break;
