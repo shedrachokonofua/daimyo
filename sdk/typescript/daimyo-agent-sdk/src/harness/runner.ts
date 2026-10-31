@@ -738,9 +738,17 @@ async function runCli(
   };
   const onLine = (rec: Record<string, unknown>): void => {
     if (halt !== undefined) return;
-    if (rec["type"] === "daimyo_reply_end" && entry?.jobs !== undefined && entry.admissionHold === undefined) {
-      // Hold native automatic parent turns while independently routed children continue.
-      entry.admissionHold = proxy.hold(new Promise<void>(() => {}), (_request, headers) => !headers.has("x-daimyo-background-job"));
+    if (entry !== undefined && entry.admissionHold === undefined) {
+      if (entry.jobs !== undefined && rec["type"] === "daimyo_reply_end") {
+        // Hold native automatic parent turns while independently routed children continue.
+        entry.admissionHold = proxy.hold(new Promise<void>(() => {}), (_request, headers) => !headers.has("x-daimyo-background-job"));
+      } else if (entry.jobs === undefined && driver.kind === "claude-code" && rec["type"] === "result") {
+        // Without background jobs Claude still wakes itself when a native
+        // background task completes; the idle interrupt alone can lose the
+        // race to that auto-turn's first model call. Its children carry no
+        // job header, so hold only calls carrying the injected notification.
+        entry.admissionHold = proxy.hold(new Promise<void>(() => {}), (request) => JSON.stringify(request["messages"] ?? []).includes("<task-notification>"));
+      }
     }
     driver.observe(rec, observation);
     if (resumeKey !== undefined && observation.sessionId !== undefined) sessions.set(resumeKey, observation.sessionId);
@@ -788,10 +796,10 @@ async function runCli(
     }
     const jobs = entry.jobs;
     const current = entry;
-    const admitTurn = jobs === undefined ? undefined : (): void => {
+    const admitTurn = jobs === undefined && driver.kind !== "claude-code" ? undefined : (): void => {
       if (current.admissionHold !== undefined) proxy.release(current.admissionHold);
       current.admissionHold = undefined;
-      jobs.admit();
+      jobs?.admit();
     };
     if (current.admissionHold !== undefined) proxy.discard(current.admissionHold);
     const running = persistent.begin(turn, onLine);

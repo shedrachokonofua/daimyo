@@ -150,6 +150,10 @@ impl Admission {
             }
         }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        // The task's `created_at` is this transaction's start (`now()`), so the
+        // deadline counts from here too: a slow admission must not stretch the
+        // recorded deadline (its timeout message names `deadline - created_at`).
+        let admitted_at = Utc::now();
         let Some(agent_row) = agents::get(&mut tx, req.org.as_str(), req.agent.as_str())
             .await
             .map_err(unavailable)?
@@ -270,7 +274,7 @@ impl Admission {
         let operation_deadline = operation.deadline.map(|d| Duration::from_secs(d.as_secs()));
         let deadline = compute_deadline(req.deadline, operation_deadline, &self.deps.cfg)?;
         let deadline_at =
-            Utc::now() + chrono::Duration::from_std(deadline).unwrap_or(chrono::Duration::MAX);
+            admitted_at + chrono::Duration::from_std(deadline).unwrap_or(chrono::Duration::MAX);
 
         // 3c. A background call (§11a.9) must come from a session whose pinned
         // revision enabled background jobs. The session row is locked first,

@@ -4113,8 +4113,16 @@ async fn a_canceling_task_keeps_its_lease_until_the_agent_stops() {
         .wait_for_state(&created.id, TaskState::Canceling)
         .await;
     let canceling_at = tokio::time::Instant::now();
+    let first_expiry = harness
+        .row(&created.id)
+        .await
+        .lease_expires_at
+        .expect("leased");
+    let mut last_expiry = first_expiry;
     // Several lease TTLs pass inside the grace: the task stays canceling
-    // under the first replica's lease, which never runs out.
+    // under the first replica's lease, which never runs out. A starved CI
+    // runner may renew a moment late, so renewal is checked as an advancing
+    // expiry, and losing the lease shows as another owner.
     while canceling_at.elapsed() < grace - Duration::from_millis(800) {
         let row = harness.row(&created.id).await;
         assert_eq!(
@@ -4128,12 +4136,13 @@ async fn a_canceling_task_keeps_its_lease_until_the_agent_stops() {
             Some(first.cfg.replica_id.as_str()),
             "no replica adopted the canceling task"
         );
-        assert!(
-            row.lease_expires_at.expect("leased") > chrono::Utc::now(),
-            "the lease is renewed during the grace"
-        );
+        last_expiry = last_expiry.max(row.lease_expires_at.expect("leased"));
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(
+        last_expiry - first_expiry >= chrono::Duration::from_std(LEASE_TTL).expect("ttl"),
+        "the lease is renewed during the grace: {first_expiry} → {last_expiry}"
+    );
     let row = harness.terminal(&created.id).await;
     let elapsed = canceling_at.elapsed();
     poll_count(|| backend.count("finish"), 1).await;
