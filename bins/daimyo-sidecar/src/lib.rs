@@ -9,6 +9,7 @@
 pub mod agents;
 pub mod approval;
 pub mod archive;
+pub mod ask;
 pub mod config;
 pub mod conformance;
 pub mod decision;
@@ -27,6 +28,9 @@ pub mod tunnel;
 
 #[cfg(test)]
 mod agents_tests;
+
+#[cfg(test)]
+mod ask_tests;
 
 #[cfg(test)]
 #[path = "bin_tests.rs"]

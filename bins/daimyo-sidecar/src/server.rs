@@ -156,17 +156,10 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     // Binding runs alongside the local set: a bind that blocks or fails must
     // not freeze the readiness listener that is already serving.
     let mut planned: Vec<Listener> = config.listeners();
-    // Built-in memory and agent tools share the MCP listener even without
-    // any user MCP grants.
-    if (!config.grants.calls.is_empty()
-        || config
-            .grants
-            .memory
-            .as_ref()
-            .is_some_and(|memory| !memory.mounts.is_empty()))
-        && !planned
-            .iter()
-            .any(|listener| listener.bind.port() == ports::MCP)
+    // Built-in tools share the MCP listener even without user MCP grants.
+    if !planned
+        .iter()
+        .any(|listener| listener.bind.port() == ports::MCP)
     {
         planned.push(Listener {
             bind: SocketAddr::new(LOOPBACK, ports::MCP),

@@ -306,9 +306,8 @@ impl Rig {
     }
 }
 
-/// Starts a rig. With `memory`, the sidecar's own grants carry that section,
-/// so it also spawns the sync loop and serves the built-in endpoint on 15006;
-/// without it the sidecar is only the two proxies the sync talks through.
+/// Starts a rig. With `memory`, the sidecar also spawns the sync loop; the
+/// built-in MCP endpoint is served whether or not memory is mounted.
 async fn rig(memory: Option<MemorySync>) -> Rig {
     let s3 = Arc::new(S3Upstream::default());
     let api = Arc::new(ApiUpstream::default());
@@ -1000,7 +999,7 @@ fn the_built_in_endpoint_path_names_the_built_in_server() {
 }
 
 #[tokio::test]
-async fn tools_list_advertises_exactly_memory_search() {
+async fn tools_list_advertises_memory_search_then_ask_user() {
     let rig = rig(Some(MemorySync {
         bucket: BUCKET.into(),
         token: SecretString::new(SYNC_TOKEN),
@@ -1019,8 +1018,11 @@ async fn tools_list_advertises_exactly_memory_search() {
         post_mcp(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
     assert_eq!(status, StatusCode::OK);
     let tools = body["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "memory_search");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["memory_search", "ask_user"]);
     let schema = &tools[0]["inputSchema"];
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["required"], json!(["query"]));
@@ -1037,8 +1039,8 @@ async fn tools_list_advertises_exactly_memory_search() {
     assert_eq!(schema["properties"]["limit"]["type"], "integer");
     drop(rig);
 
-    // Without memory mounts the built-in server answers an empty list rather
-    // than failing, on the 15006 port an ordinary `mcp` grant binds.
+    // Without memory mounts the built-in server lists only `ask_user`, on the
+    // 15006 port an ordinary `mcp` grant binds.
     let grants = GrantsFile::new(
         daimyo_types::workload::Workload::Task(TASK.parse().unwrap()),
         vec![IssuedGrant::Mcp {
@@ -1050,7 +1052,13 @@ async fn tools_list_advertises_exactly_memory_search() {
     );
     let (shutdown, handle, _server) = start_sidecar(grants).await;
     let (_, _, body) = post_mcp(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
-    assert_eq!(body["result"]["tools"], json!([]));
+    let names: Vec<&str> = body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["ask_user"]);
     // With no mount there is nothing to search: a JSON-RPC error, not a crash.
     let (_, _, body) = post_mcp(&json!({
         "jsonrpc": "2.0",

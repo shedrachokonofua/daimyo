@@ -131,6 +131,8 @@ pub struct Clients {
     kubernetes: Arc<std::sync::Mutex<Option<(String, ProxyClient)>>>,
     /// MCP identities and per-parent-turn child-call budgets.
     pub(crate) agents: Arc<crate::agents::AgentState>,
+    /// The turns that already used their one `ask_user`.
+    pub(crate) ask: Arc<crate::ask::AskState>,
 }
 
 impl Clients {
@@ -146,6 +148,7 @@ impl Clients {
             buffered: Client::builder(TokioExecutor::new()).build(connector),
             kubernetes: Arc::new(std::sync::Mutex::new(None)),
             agents: Arc::default(),
+            ask: Arc::default(),
         }
     }
 
@@ -262,7 +265,7 @@ pub async fn dispatch(
         && *request.method() == http::Method::POST
         && request.uri().path() == crate::memory::MCP_PATH
     {
-        return crate::memory::serve_mcp(memory, request).await;
+        return crate::memory::serve_mcp(grants, &clients.ask, request).await;
     }
     let path = request
         .uri()

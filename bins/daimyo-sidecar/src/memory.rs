@@ -26,10 +26,9 @@
 //! [`SYNC_REQUEST_TIMEOUT`] is a failure too, so the loop is never held.
 //!
 //! The module also answers `POST` [`MCP_PATH`] on the `mcp` proxy port: a
-//! stateless Streamable-HTTP MCP server named `daimyo` that exposes exactly
-//! one tool, `memory_search`, and proxies it to the API's `:search` route.
-//! The engine names that URL in `DAIMYO_MCP_SERVERS` for a task with memory
-//! mounts.
+//! stateless Streamable-HTTP MCP server named `daimyo` that exposes
+//! `memory_search` when the pod mounts a store and `ask_user` on every pod.
+//! The engine advertises this server in `DAIMYO_MCP_SERVERS`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -38,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use daimyo_types::contract::ports;
+use daimyo_types::grants::GrantsFile;
 use daimyo_types::memory::{
     BaselineDoc, MAX_DOC_BYTES, MAX_SYNC_CHANGES, MemorySync, SyncChange, SyncMount, SyncRequest,
     SyncSummary, validate_path, validate_store,
@@ -53,6 +53,7 @@ use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::ask::AskState;
 use crate::config::SidecarConfig;
 use crate::error::Error;
 use crate::proxy::{ProxyBody, record};
@@ -67,11 +68,10 @@ const SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The path of the built-in MCP endpoint on the `mcp` proxy port (§11c.3).
 ///
-/// The engine advertises exactly this URL, as the server named
-/// [`daimyo_types::contract::BUILTIN_MCP_SERVER`], in `DAIMYO_MCP_SERVERS` for
-/// a task with memory mounts. The compiler refuses an `mcp` grant of that
-/// name (`GrantNameReserved`): `proxy::dispatch` answers this path before
-/// every grant route, so the grant would be unreachable.
+/// The engine advertises this URL as the server named
+/// [`daimyo_types::contract::BUILTIN_MCP_SERVER`] in `DAIMYO_MCP_SERVERS`.
+/// The compiler reserves that name: `proxy::dispatch` answers this path
+/// before every grant route, so a grant of that name would be unreachable.
 pub const MCP_PATH: &str = "/daimyo/mcp";
 
 /// The server name the built-in endpoint reports on `initialize`.
@@ -80,7 +80,7 @@ const SERVER_NAME: &str = daimyo_types::contract::BUILTIN_MCP_SERVER;
 /// The MCP protocol version answered when the client names none.
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
-/// The one tool the built-in endpoint serves (§11c.3).
+/// The memory tool the built-in endpoint serves (§11c.3).
 const SEARCH_TOOL: &str = "memory_search";
 
 /// The content type a synced document body carries.
@@ -570,13 +570,14 @@ fn http_client() -> &'static reqwest::Client {
     &CLIENT
 }
 
-/// Answers one `POST /daimyo/mcp` request: the built-in, stateless
-/// Streamable-HTTP MCP server of a pod with memory mounts (§11c.3).
+/// Answers one `POST /daimyo/mcp` request: the built-in Streamable-HTTP MCP
+/// server of the pod (§11c.3).
 ///
 /// Every answer is `application/json` (no SSE) and there is no session to
 /// keep; notifications are answered 202 with an empty body.
 pub async fn serve_mcp(
-    memory: Option<&MemorySync>,
+    grants: &GrantsFile,
+    ask: &AskState,
     request: Request<Incoming>,
 ) -> Response<ProxyBody> {
     let started = Instant::now();
@@ -604,7 +605,7 @@ pub async fn serve_mcp(
             );
         }
     };
-    match answer(memory, &message).await {
+    match answer(grants, ask, &message).await {
         None => {
             record(&Method::POST, MCP_PATH, StatusCode::ACCEPTED, 0, started);
             Response::builder()
@@ -617,7 +618,7 @@ pub async fn serve_mcp(
 }
 
 /// Decides one JSON-RPC message; `None` is a notification, answered 202.
-async fn answer(memory: Option<&MemorySync>, message: &Value) -> Option<Value> {
+async fn answer(grants: &GrantsFile, ask: &AskState, message: &Value) -> Option<Value> {
     if !message.is_object() {
         return Some(error_reply(
             Value::Null,
@@ -635,8 +636,11 @@ async fn answer(memory: Option<&MemorySync>, message: &Value) -> Option<Value> {
     match message.get("method").and_then(Value::as_str) {
         Some("initialize") => Some(ok_reply(id, initialize(&params))),
         Some("ping") => Some(ok_reply(id, json!({}))),
-        Some("tools/list") => Some(ok_reply(id, json!({ "tools": tools(memory) }))),
-        Some("tools/call") => Some(tool_call(memory, id, &params).await),
+        Some("tools/list") => Some(ok_reply(
+            id,
+            json!({ "tools": tools(grants.memory.as_ref()) }),
+        )),
+        Some("tools/call") => Some(tool_call(grants, ask, id, &params).await),
         Some(other) => Some(error_reply(
             id,
             METHOD_NOT_FOUND,
@@ -663,13 +667,11 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-/// The `tools/list` answer: `memory_search` when the pod mounts at least one
-/// store, an empty list otherwise (§11c.3).
+/// The `tools/list` answer: `memory_search` when mounted, then `ask_user`.
 fn tools(memory: Option<&MemorySync>) -> Vec<Value> {
-    if stores(memory).is_empty() {
-        return Vec::new();
-    }
-    vec![json!({
+    let mut tools = Vec::new();
+    if !stores(memory).is_empty() {
+        tools.push(json!({
         "name": SEARCH_TOOL,
         "description": "Searches a memory store mounted in this pod (§11c.3). With no 'store' and several mounts, searches each and merges the hits by score.",
         "inputSchema": {
@@ -683,7 +685,10 @@ fn tools(memory: Option<&MemorySync>) -> Vec<Value> {
             "additionalProperties": false,
         },
         "annotations": { "readOnlyHint": true, "idempotentHint": true },
-    })]
+        }));
+    }
+    tools.push(crate::ask::tool());
+    tools
 }
 
 /// The stores the pod mounts, in grants-file order.
@@ -699,14 +704,24 @@ fn stores(memory: Option<&MemorySync>) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// Answers one `tools/call` of `memory_search` (§11c.3).
+/// Answers one `tools/call` of `ask_user` or `memory_search` (§11c.3).
 ///
 /// The store is the `store` argument, else the single mounted store, else —
 /// with several mounts and no argument — every mount merged by score. A tool
 /// failure is an `isError` result, as MCP wants it; only a malformed call is
 /// a JSON-RPC error.
-async fn tool_call(memory: Option<&MemorySync>, id: Value, params: &Value) -> Value {
+async fn tool_call(grants: &GrantsFile, ask: &AskState, id: Value, params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    if name == crate::ask::TOOL {
+        return match crate::ask::call(ask, &grants.workload, params.get("arguments")).await {
+            Ok((text, is_error)) => ok_reply(
+                id,
+                json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }),
+            ),
+            Err(message) => error_reply(id, INVALID_PARAMS, message),
+        };
+    }
+    let memory = grants.memory.as_ref();
     if name != SEARCH_TOOL {
         return error_reply(
             id,

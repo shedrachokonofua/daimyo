@@ -40,8 +40,9 @@ const BODY_LIMIT: usize = 4 * 1024 * 1024;
 const PERMISSION_TOOL: &str = "permission_prompt";
 
 /// The MCP server name the runner registers this endpoint under, so the
-/// prompt tool's full name is `mcp__daimyo__permission_prompt`.
-pub const MCP_SERVER_NAME: &str = "daimyo";
+/// prompt tool's full name is `mcp__daimyo_permission__permission_prompt`.
+/// `daimyo` names the separate built-in MCP server on the MCP port.
+pub const MCP_SERVER_NAME: &str = "daimyo_permission";
 
 /// Answers one request on the decision port (§9.4).
 pub async fn handle(
@@ -462,5 +463,11 @@ mod tests {
         assert_eq!(claude_group("WebSearch"), Some("web"));
         assert_eq!(claude_group("TodoWrite"), None);
         assert_eq!(claude_group("mcp__deskplane__desktop_open"), None);
+    }
+
+    #[test]
+    fn the_permission_server_does_not_share_the_built_in_servers_name() {
+        assert_eq!(MCP_SERVER_NAME, "daimyo_permission");
+        assert_ne!(MCP_SERVER_NAME, daimyo_types::contract::BUILTIN_MCP_SERVER);
     }
 }
