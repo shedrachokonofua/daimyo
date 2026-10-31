@@ -682,6 +682,86 @@ async fn finish_is_idempotent_when_everything_is_already_gone() {
     backend.finish(&handle()).await.unwrap();
 }
 
+/// A pod the apiserver keeps while it terminates, as a graceful DELETE (and
+/// every GET until it is gone) returns it.
+fn terminating_pod(grace_seconds: i64) -> String {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": format!("task-{}", TASK.to_lowercase()),
+            "namespace": "seven30-tasks",
+            "uid": "old-pod-uid",
+            "deletionTimestamp": "2026-10-31T13:56:39Z",
+            "deletionGracePeriodSeconds": grace_seconds,
+        },
+    })
+    .to_string()
+}
+
+/// The old pod's sidecar journals once more on SIGTERM (§8.7): `finish` must
+/// not return while the apiserver still holds the terminating pod, or the
+/// relaunch reuses its name and reads a manifest that is about to change.
+#[tokio::test]
+async fn finish_returns_only_after_a_terminating_pod_is_gone() {
+    let (client, mut seen) = recording(vec![
+        Step::Body(StatusCode::OK, terminating_pod(30)),
+        Step::Body(StatusCode::OK, terminating_pod(30)),
+        not_found(),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+    ]);
+    let backend = KataPodBackend::new(client, config());
+    backend.finish(&handle()).await.unwrap();
+    let seen = paths(&mut seen, 5).await;
+    assert!(
+        seen[0].starts_with("DELETE") && seen[0].contains("/pods/"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[1].starts_with("GET") && seen[1].contains("/pods/"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[2].starts_with("GET") && seen[2].contains("/pods/"),
+        "{seen:?}"
+    );
+    assert!(seen[3].contains("/secrets/"), "{seen:?}");
+    assert!(seen[4].contains("/configmaps/"), "{seen:?}");
+}
+
+/// A pod that outlives its grace period (plus the margin) has been killed by
+/// the kubelet; `finish` force-deletes the object instead of waiting forever.
+#[tokio::test(start_paused = true)]
+async fn finish_force_deletes_a_pod_that_outlives_its_grace() {
+    let (client, mut seen) = recording(vec![
+        Step::Body(StatusCode::OK, terminating_pod(1)),
+        Step::WhileGetting(terminating_pod(1)),
+        Step::DeletePodImmediately,
+        Step::Body(StatusCode::OK, status("Success", 200)),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+    ]);
+    let backend = KataPodBackend::new(client, config());
+    let started = tokio::time::Instant::now();
+    backend.finish(&handle()).await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_secs(16),
+        "{:?}",
+        started.elapsed()
+    );
+    let mut requests = Vec::new();
+    while let Ok(request) = seen.try_recv() {
+        requests.push(request);
+    }
+    let tail = &requests[requests.len() - 3..];
+    assert!(
+        tail[0].starts_with("DELETE") && tail[0].contains("/pods/"),
+        "{requests:?}"
+    );
+    assert!(tail[1].contains("/secrets/"), "{requests:?}");
+    assert!(tail[2].contains("/configmaps/"), "{requests:?}");
+}
+
 /// A policy refresh rewrites the running task's grants Secret with a merge
 /// patch (§9.4). The apiserver must see a PATCH on that Secret, which the
 /// tasks Role has to grant (see the test below).

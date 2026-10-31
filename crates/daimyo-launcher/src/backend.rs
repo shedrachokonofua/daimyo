@@ -83,6 +83,9 @@ pub trait Backend: Send + Sync {
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError>;
 
     /// Deletes everything `start` created. A second call is a no-op.
+    ///
+    /// Returns once the workload has stopped, so nothing of it still writes
+    /// the journal a relaunch reads (§8.7).
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError>;
 
     /// Fetches presigned `{url,path}` inputs into the live pod before a turn.

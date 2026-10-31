@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use daimyo_types::grants::{GrantsFile, SecretBinding};
 use k8s_openapi::api::core::v1::{ConfigMap, ContainerStateTerminated, Pod, Secret};
-use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
+use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
 use kube::{Client, Resource, ResourceExt};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -22,6 +22,11 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often the pod is read and `/readyz` probed while waiting for
 /// readiness: a task is `running` at most this long after it is ready.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// The termination grace Kubernetes gives a pod whose spec sets none.
+const DEFAULT_TERMINATION_GRACE: Duration = Duration::from_secs(30);
+/// How long past a deleted pod's grace period `finish` keeps waiting for the
+/// apiserver to drop it before force-deleting the object.
+const TERMINATION_MARGIN: Duration = Duration::from_secs(15);
 
 /// Launches each task as a Kata pod with a native sidecar (§8.3, §22).
 ///
@@ -523,13 +528,12 @@ impl KataPodBackend {
     }
 
     /// Deletes the pod, the Secret and the ConfigMap; missing ones are fine.
+    ///
+    /// Returns only once the pod has left the apiserver (see
+    /// [`Self::delete_pod_and_wait`]).
     async fn remove(&self, handle: &PodHandle) -> Result<(), LaunchError> {
         let namespace = &handle.namespace;
-        delete(
-            &Api::<Pod>::namespaced(self.client.clone(), namespace),
-            &handle.pod,
-        )
-        .await?;
+        self.delete_pod_and_wait(namespace, &handle.pod).await?;
         delete(
             &Api::<Secret>::namespaced(self.client.clone(), namespace),
             &handle.secret,
@@ -541,6 +545,78 @@ impl KataPodBackend {
         )
         .await?;
         Ok(())
+    }
+
+    /// Deletes the pod gracefully and waits until the apiserver no longer has
+    /// it.
+    ///
+    /// A terminating pod's sidecar runs one last journal sync on SIGTERM
+    /// (§8.7), rewriting the journal manifest. A relaunch under the same name
+    /// must not start before that lands: its `create` would answer with the
+    /// terminating pod, and the restore URLs it was handed would name a chain
+    /// the old sidecar is still extending. Past the pod's grace period plus
+    /// [`TERMINATION_MARGIN`] the kubelet has killed its containers, so the
+    /// object is force-deleted (bound to its UID) and the wait ends.
+    async fn delete_pod_and_wait(&self, namespace: &str, name: &str) -> Result<(), LaunchError> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let terminating = match pods.delete(name, &DeleteParams::default()).await {
+            // A pod object back means the apiserver keeps it while it terminates;
+            // a Status means it is already gone.
+            Ok(deleted) => match deleted.left() {
+                Some(pod) => pod,
+                None => return Ok(()),
+            },
+            Err(kube::Error::Api(status)) if status.is_not_found() => return Ok(()),
+            Err(error) => return Err(LaunchError::Kubernetes(error)),
+        };
+        let uid = terminating.metadata.uid.clone();
+        let grace = terminating
+            .metadata
+            .deletion_grace_period_seconds
+            .or_else(|| {
+                terminating
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.termination_grace_period_seconds)
+            })
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .map_or(DEFAULT_TERMINATION_GRACE, Duration::from_secs);
+        let deadline = Instant::now() + grace + TERMINATION_MARGIN;
+        loop {
+            match pods.get_opt(name).await.map_err(LaunchError::Kubernetes)? {
+                None => return Ok(()),
+                // Another pod under the same name: the one deleted here is gone.
+                Some(pod) if pod.metadata.uid != uid => return Ok(()),
+                Some(_) => {}
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    pod = name,
+                    namespace,
+                    ?grace,
+                    "the pod outlived its termination grace; force-deleting it"
+                );
+                let force = DeleteParams {
+                    grace_period_seconds: Some(0),
+                    preconditions: Some(Preconditions {
+                        uid,
+                        resource_version: None,
+                    }),
+                    ..DeleteParams::default()
+                };
+                return match pods.delete(name, &force).await {
+                    Ok(_) => Ok(()),
+                    // Gone meanwhile, or the name now holds another pod.
+                    Err(kube::Error::Api(status))
+                        if status.is_not_found() || status.code == 409 =>
+                    {
+                        Ok(())
+                    }
+                    Err(error) => Err(LaunchError::Kubernetes(error)),
+                };
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
     }
 
     /// Polls the pod every second until it has an IP and both containers are
