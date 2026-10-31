@@ -186,13 +186,18 @@ printf '%s\n' "$ds" | grep -Fqx "          image: $claude" \
 
 # --- sizing values land -----------------------------------------------------------
 sized="$(render --set molecule.enabled=true --set molecule.replicas=4 \
-  --set molecule.maxRuns=64 --set molecule.runs.volumeSize=50Gi)"
+  --set molecule.maxRuns=64 --set molecule.runs.volumeSize=50Gi \
+  --set-string 'molecule.nodeSelector.kubernetes\.io/arch=amd64')"
 printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '  replicas: 4' \
   || fail "molecule.replicas is ignored"
 printf '%s\n' "$sized" | doc_of ConfigMap rel-daimyo-molecule-config | grep -Fqx '    maxRuns = 64' \
   || fail "molecule.maxRuns does not reach the runner config"
 printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '            sizeLimit: 50Gi' \
   || fail "molecule.runs.volumeSize does not reach the runs emptyDir"
+printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '        kubernetes.io/arch: amd64' \
+  || fail "molecule.nodeSelector does not reach the runner pods"
+render --set molecule.enabled=true | doc_of StatefulSet rel-daimyo-molecule | grep -Fq 'nodeSelector:' \
+  && fail "an empty molecule.nodeSelector still renders a nodeSelector"
 
 # --- enabled without a pin: pool runs, revisions report HarnessImageMissing -------
 nopin="$(render --set molecule.enabled=true | doc_of ConfigMap rel-daimyo-config | toml_of daimyo.toml)"

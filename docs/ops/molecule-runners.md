@@ -17,6 +17,10 @@ molecule:
   agentComponent: molecule-agent@sha256:<hex>   # see "Pinning the agent"
 ```
 
+The runner image is single-arch (amd64). On a mixed-arch cluster also set
+`molecule.nodeSelector` (e.g. `kubernetes.io/arch: amd64`), or a runner can
+land on a node that cannot run it.
+
 That renders, alongside the server:
 
 - StatefulSet `<release>-daimyo-molecule` (`molecule.replicas`, default 2)

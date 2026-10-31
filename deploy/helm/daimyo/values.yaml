@@ -115,6 +115,9 @@ molecule:
     # -- sizeLimit of each runner's emptyDir holding the run workspaces
     # (/var/lib/daimyo-molecule/runs, spec §7): the one bound on run disk.
     volumeSize: 20Gi
+  # -- Node selector for runner pods. The runner image is single-arch; on a
+  # mixed-arch cluster pin the pool to it (e.g. `kubernetes.io/arch: amd64`).
+  nodeSelector: {}
 
 # -- Number of `daimyo-server` replicas (spec §18.4: 2 in production).
 replicaCount: 2
