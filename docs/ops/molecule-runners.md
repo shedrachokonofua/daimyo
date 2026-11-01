@@ -21,6 +21,12 @@ The runner image is single-arch (amd64). On a mixed-arch cluster also set
 `molecule.nodeSelector` (e.g. `kubernetes.io/arch: amd64`), or a runner can
 land on a node that cannot run it.
 
+A runner process holds the runs (and their grants) of every org it serves,
+isolated from each other by the wasm sandbox (spec D-M8). Set
+`molecule.runtimeClassName` to a VM runtime such as `kata` to also put a VM
+between the runners and the node, as task pods have; the pool still shares
+one VM per runner, so density and run start-up are unchanged.
+
 That renders, alongside the server:
 
 - StatefulSet `<release>-daimyo-molecule` (`molecule.replicas`, default 2)

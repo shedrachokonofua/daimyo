@@ -187,7 +187,8 @@ printf '%s\n' "$ds" | grep -Fqx "          image: $claude" \
 # --- sizing values land -----------------------------------------------------------
 sized="$(render --set molecule.enabled=true --set molecule.replicas=4 \
   --set molecule.maxRuns=64 --set molecule.runs.volumeSize=50Gi \
-  --set-string 'molecule.nodeSelector.kubernetes\.io/arch=amd64')"
+  --set-string 'molecule.nodeSelector.kubernetes\.io/arch=amd64' \
+  --set molecule.runtimeClassName=kata)"
 printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '  replicas: 4' \
   || fail "molecule.replicas is ignored"
 printf '%s\n' "$sized" | doc_of ConfigMap rel-daimyo-molecule-config | grep -Fqx '    maxRuns = 64' \
@@ -198,6 +199,10 @@ printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '   
   || fail "molecule.nodeSelector does not reach the runner pods"
 render --set molecule.enabled=true | doc_of StatefulSet rel-daimyo-molecule | grep -Fq 'nodeSelector:' \
   && fail "an empty molecule.nodeSelector still renders a nodeSelector"
+printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '      runtimeClassName: kata' \
+  || fail "molecule.runtimeClassName does not reach the runner pods"
+render --set molecule.enabled=true | doc_of StatefulSet rel-daimyo-molecule | grep -Fq 'runtimeClassName:' \
+  && fail "an empty molecule.runtimeClassName still renders a runtimeClassName"
 
 # --- enabled without a pin: pool runs, revisions report HarnessImageMissing -------
 nopin="$(render --set molecule.enabled=true | doc_of ConfigMap rel-daimyo-config | toml_of daimyo.toml)"

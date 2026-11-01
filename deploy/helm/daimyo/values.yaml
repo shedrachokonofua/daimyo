@@ -118,6 +118,10 @@ molecule:
   # -- Node selector for runner pods. The runner image is single-arch; on a
   # mixed-arch cluster pin the pool to it (e.g. `kubernetes.io/arch: amd64`).
   nodeSelector: {}
+  # -- RuntimeClass of runner pods. Runs from every org share a runner process,
+  # isolated from each other by the wasm sandbox; a VM runtime (e.g. `kata`)
+  # also puts a VM wall between the runners and the node, as task pods have.
+  runtimeClassName: ""
 
 # -- Number of `daimyo-server` replicas (spec §18.4: 2 in production).
 replicaCount: 2
