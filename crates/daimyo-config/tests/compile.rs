@@ -1162,19 +1162,21 @@ async fn attestation_flips_the_revision_ready() {
     // The controller may run on another replica than the API that recorded
     // the attestation: the flip is announced so it refreshes the Agent status
     // at once rather than at its next periodic recheck.
-    let mut gate = store
-        .listen(daimyo_store::attestations::GATE_CHANNEL)
-        .await
-        .expect("listen");
+    let mut gate = daimyo_store::log_wake::LogWake::gate(&store);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        daimyo_store::log_wake::listener_attached_for(&store),
+    )
+    .await
+    .expect("gate listener attached");
     let changed = daimyo_config::recheck_attestations(&store, &org(), &agent_name(), true)
         .await
         .expect("recheck");
     assert_eq!(changed, 1);
-    let notification = tokio::time::timeout(std::time::Duration::from_secs(10), gate.recv())
+    let flipped = tokio::time::timeout(std::time::Duration::from_secs(10), gate.next_gate())
         .await
-        .expect("the gate flip is announced")
-        .expect("listener");
-    assert_eq!(notification.payload(), "seven30/echo");
+        .expect("the gate flip is announced");
+    assert_eq!(flipped.as_deref(), Some("seven30/echo"));
     let mut tx = store.engine_tx().await.unwrap();
     let row = daimyo_store::revisions::get(&mut tx, "seven30", "echo", revision.as_str())
         .await

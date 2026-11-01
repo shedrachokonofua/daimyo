@@ -119,6 +119,22 @@ impl AuthzSource for Baseline {
     }
 }
 
+/// Wakes the session supervisors from the owner connection: marks
+/// `w:sessions` and publishes it with whatever that connection's committed
+/// writes marked (the owner connection is not pooled, so nothing else does).
+async fn announce_sessions(harness: &Harness, owner: &mut PgConnection) {
+    sqlx::query("SELECT daimyo_mark_wake('w:sessions')")
+        .execute(&mut *owner)
+        .await
+        .expect("mark w:sessions");
+    harness
+        .deps
+        .store
+        .publish_wakes(owner)
+        .await
+        .expect("publish wakes");
+}
+
 struct Harness {
     cleanup: support::CleanupFixture,
     // Owns the test database: dropped (and the database with it) when the
@@ -726,11 +742,7 @@ async fn session_grant_deadlines_do_not_wait_for_a_sixty_second_backstop() {
     sqlx::query("UPDATE sessions SET grants_expires_at = now() + interval '30 minutes 1 second' WHERE id = $1")
         .bind(created.id.as_str()).execute(&mut owner).await.expect("set renewal deadline");
     // Reload the changed deadline once; its later expiry has no notification.
-    sqlx::query("SELECT pg_notify($1, 'w:sessions')")
-        .bind(daimyo_store::log_wake::LOG_CHANNEL)
-        .execute(&mut owner)
-        .await
-        .expect("announce changed session metadata");
+    announce_sessions(&harness, &mut owner).await;
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(harness.keys.created(), 1, "renewal is not due yet");
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -1663,8 +1675,9 @@ async fn two_creates_racing_at_the_limit_evict_distinct_victims() {
     engine.await.expect("stops");
 }
 
-/// Stamps a session for eviction directly, as admission does: the
-/// supervisor's poll then drives it cold unless a message re-admits it.
+/// Stamps a session for eviction directly, as admission does, and publishes
+/// the stamp's `w:sessions` wake as admission's pooled connection would: the
+/// supervisor then drives it cold unless a message re-admits it.
 async fn stamp_for_eviction(harness: &Harness, id: &SessionId) {
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     assert!(
@@ -1672,6 +1685,7 @@ async fn stamp_for_eviction(harness: &Harness, id: &SessionId) {
             .await
             .unwrap()
     );
+    harness.deps.store.publish_wakes(&mut conn).await.unwrap();
     conn.close().await.unwrap();
 }
 
@@ -2439,11 +2453,7 @@ async fn a_sessions_sandboxes_survive_going_cold_and_go_on_close() {
         .execute(&mut owner)
         .await
         .expect("expire session");
-    sqlx::query("SELECT pg_notify($1, 'w:sessions')")
-        .bind(daimyo_store::log_wake::LOG_CHANNEL)
-        .execute(&mut owner)
-        .await
-        .expect("announce expiry");
+    announce_sessions(&harness, &mut owner).await;
     cleaner.until_cleaned(&expired.id).await;
     assert_eq!(harness.row(&expired.id).await.state, SessionState::Closed);
 
@@ -2468,11 +2478,7 @@ async fn a_sessions_sandboxes_survive_going_cold_and_go_on_close() {
         .await
         .expect("commit close without release")
     );
-    sqlx::query("SELECT pg_notify($1, 'w:sessions')")
-        .bind(daimyo_store::log_wake::LOG_CHANNEL)
-        .execute(&mut owner)
-        .await
-        .expect("announce committed close");
+    announce_sessions(&harness, &mut owner).await;
     cleaner.until_cleaned(&adopted.id).await;
     shutdown.cancel();
     engine.await.expect("stops");
@@ -4216,6 +4222,9 @@ async fn progress(harness: &Harness, task: &TaskId, range: std::ops::Range<i64>)
         .await
         .unwrap();
     }
+    // The owner connection is not pooled: publish its marks as a pooled
+    // connection would on release, so each append wakes the stream.
+    harness.deps.store.publish_wakes(&mut conn).await.unwrap();
     conn.close().await.unwrap();
 }
 
@@ -4299,8 +4308,8 @@ async fn a_live_session_stream_delivers_every_event_then_ends_on_close() {
     // More than the stream's 32 buffered events keeps its first, open-state
     // page in flight until we resume consuming after the close.
     progress(&harness, &task, 0..64).await;
-    let mut close_barrier =
-        daimyo_store::log_wake::LogWake::session(&harness.deps.store, "test-close-barrier");
+    let mut close_wake =
+        daimyo_store::log_wake::LogWake::session(&harness.deps.store, created.id.as_str());
     tokio::time::timeout(
         Duration::from_secs(10),
         daimyo_store::log_wake::listener_attached_for(&harness.deps.store),
@@ -4323,21 +4332,17 @@ async fn a_live_session_stream_delivers_every_event_then_ends_on_close() {
         );
     }
     progress(&harness, &task, 64..84).await;
+    // Those appends' wakes were dispatched before `progress` returned.
+    close_wake.drain();
     sessions
         .close(&harness.principal(), &created.id)
         .await
         .expect("closed");
-    // PostgreSQL delivers notifications in commit order. This later hint
-    // proves the close hint reached the stream while its first page was
-    // still blocked, rather than racing the final drain below.
-    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
-    daimyo_store::log_wake::notify_session(&mut conn, "test-close-barrier")
+    // The close's own wake proves it reached the stream while its first page
+    // was still blocked, rather than racing the final drain below.
+    tokio::time::timeout(Duration::from_secs(10), close_wake.changed())
         .await
-        .unwrap();
-    conn.close().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), close_barrier.changed())
-        .await
-        .expect("close notification dispatched before draining the stream");
+        .expect("close wake dispatched before draining the stream");
     while let Some(item) = tokio::time::timeout(Duration::from_secs(10), stream.next())
         .await
         .expect("the stream ends after the close")
@@ -5681,7 +5686,7 @@ async fn held_cleanup_is_excluded_from_claims_until_its_supervisor_joins() {
     .unwrap();
     gate.notify_one();
     // The ten-second bound is shorter than the fifteen-second claim backstop.
-    // Completion must rescan even though cleanup's NOTIFY is suppressed.
+    // Completion must rescan even though cleanup's wake is suppressed.
     let resumed = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
     assert_eq!(resumed.state, SessionState::Hot);
     assert_ne!(resumed.pod_handle.as_ref(), Some(&original));

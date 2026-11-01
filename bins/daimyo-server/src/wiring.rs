@@ -67,6 +67,9 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     let nats = NatsRouter::connect(&nats_config(&config))
         .await
         .map_err(|err| Error::Messaging(err.to_string()))?;
+    // Wake hints cross replicas over NATS (see daimyo_store::log_wake);
+    // attached before any loop or stream subscribes.
+    store.wake_over_nats(nats.default_client().clone());
     ensure_streams_for_known_orgs(&store, &nats).await;
 
     // One OpenBao login per address and auth method, shared by the Transit

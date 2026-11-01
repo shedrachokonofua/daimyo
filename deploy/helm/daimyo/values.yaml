@@ -240,7 +240,7 @@ config:
   requireAttestations: true
   polling:
     # -- Positive milliseconds between fallback work-discovery scans when a
-    # notification is missed. Timers and schedules also wake at their next deadline.
+    # wake is missed. Timers and schedules also wake at their next deadline.
     backstopMs: 5000
   controller:
     # -- This install's controller instance. The controller reconciles only

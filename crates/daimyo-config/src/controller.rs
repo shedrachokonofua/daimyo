@@ -1108,32 +1108,26 @@ impl Controller {
 ///
 /// Failures are logged and retried on the next tick: a missed tick only
 /// delays `Ready`. The attestation `POST` route rechecks the store at once
-/// and announces each flip on [`daimyo_store::attestations::GATE_CHANNEL`];
-/// the loop wakes on that too, so the `Agent` status follows within moments
-/// rather than at the next tick. Agents whose status still says
-/// `AttestationMissing` are then reconciled again, so their `Ready` condition
-/// follows the store without a spec change. The agent a notification names is
-/// reconciled whatever its status, so a revocation that closes a ready
-/// revision's gate shows at once (I3-01).
+/// and announces each flip as a gate wake
+/// ([`daimyo_store::attestations::notify_gate_changed`]); the loop wakes on
+/// that too, so the `Agent` status follows within moments rather than at the
+/// next tick. Agents whose status still says `AttestationMissing` are then
+/// reconciled again, so their `Ready` condition follows the store without a
+/// spec change. The agent a wake names is reconciled whatever its status, so
+/// a revocation that closes a ready revision's gate shows at once (I3-01).
 async fn attestation_recheck_loop(
     client: kube::Client,
     store: Store,
     config: ControllerConfig,
     shutdown: CancellationToken,
 ) -> Result<(), ControllerError> {
-    let mut listener = listen_for_gate_changes(&store).await;
+    let mut gates = daimyo_store::log_wake::LogWake::gate(&store);
     loop {
         let mut moved: Option<String> = None;
-        let ticked = tokio::select! {
+        tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
-            () = tokio::time::sleep(config.attestation_recheck_interval) => true,
-            payload = next_gate_change(&mut listener) => {
-                moved = payload;
-                false
-            }
-        };
-        if ticked && listener.is_none() {
-            listener = listen_for_gate_changes(&store).await;
+            () = tokio::time::sleep(config.attestation_recheck_interval) => {}
+            gate = gates.next_gate() => moved = gate,
         }
         match recheck_all_attestations(&store, config.require_attestations).await {
             Ok(changed) => {
@@ -1155,35 +1149,6 @@ async fn attestation_recheck_loop(
         }
         if let Err(err) = refresh_schedule_targets(&store, &client, &config, None).await {
             tracing::warn!(error = %err, "schedule target refresh failed");
-        }
-    }
-}
-
-/// Listens on the attestation gate channel; `None` (logged) when the
-/// listener cannot connect, leaving the interval as the only trigger.
-async fn listen_for_gate_changes(store: &Store) -> Option<sqlx::postgres::PgListener> {
-    match store.listen(daimyo_store::attestations::GATE_CHANNEL).await {
-        Ok(listener) => Some(listener),
-        Err(err) => {
-            tracing::warn!(error = %err, "attestation gate listener failed to start");
-            None
-        }
-    }
-}
-
-/// Resolves with the payload (`<org>/<agent>`) of the next gate notification,
-/// or never while there is no listener. A failed listener is dropped and
-/// resolves `None`; the next tick starts another.
-async fn next_gate_change(listener: &mut Option<sqlx::postgres::PgListener>) -> Option<String> {
-    let Some(active) = listener else {
-        return std::future::pending().await;
-    };
-    match active.recv().await {
-        Ok(notification) => Some(notification.payload().to_owned()),
-        Err(err) => {
-            tracing::warn!(error = %err, "attestation gate listener failed");
-            *listener = None;
-            None
         }
     }
 }

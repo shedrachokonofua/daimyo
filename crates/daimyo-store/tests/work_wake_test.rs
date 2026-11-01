@@ -9,28 +9,48 @@ use tokio::time::timeout;
 const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(50);
 
-async fn execute(conn: &mut PgConnection, statement: &str) {
-    sqlx::query(sqlx::AssertSqlSafe(statement))
-        .execute(conn)
-        .await
-        .expect("execute fixture write");
+/// The owner connection. It is not pooled, so after each statement it
+/// publishes its committed wake marks the way a pooled connection does when
+/// it returns to the pool.
+struct Owner {
+    conn: PgConnection,
+    store: Store,
 }
 
-async fn wakes(conn: &mut PgConnection, wake: &mut LogWake, statement: &str) {
-    execute(conn, statement).await;
+impl Owner {
+    async fn connect(url: &str, store: &Store) -> Self {
+        Self {
+            conn: PgConnection::connect(url).await.expect("owner"),
+            store: store.share(),
+        }
+    }
+
+    async fn publish(&mut self) {
+        self.store
+            .publish_wakes(&mut self.conn)
+            .await
+            .expect("publish wakes");
+    }
+}
+
+async fn execute(owner: &mut Owner, statement: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(&mut owner.conn)
+        .await
+        .expect("execute fixture write");
+    owner.publish().await;
+}
+
+async fn wakes(owner: &mut Owner, wake: &mut LogWake, statement: &str) {
+    execute(owner, statement).await;
     timeout(WAIT, wake.changed()).await.expect("work wake");
     wake.drain();
 }
 
-async fn silent(
-    conn: &mut PgConnection,
-    wake: &mut LogWake,
-    barrier: &mut LogWake,
-    statement: &str,
-) {
-    execute(conn, statement).await;
-    // A same-connection notification orders this check after trigger dispatch.
-    execute(conn, "SELECT pg_notify('daimyo_log', 'w:barrier')").await;
+async fn silent(owner: &mut Owner, wake: &mut LogWake, barrier: &mut LogWake, statement: &str) {
+    execute(owner, statement).await;
+    // A later wake from the same connection orders this check after dispatch.
+    execute(owner, "SELECT daimyo_mark_wake('w:barrier')").await;
     timeout(WAIT, barrier.changed()).await.expect("barrier");
     assert!(
         timeout(QUIET, wake.changed()).await.is_err(),
@@ -47,7 +67,7 @@ async fn work_triggers_are_transactional_isolated_and_share_the_event_listener()
     let url = create_test_database(&base).await.expect("test database");
     Store::migrate(&url).await.expect("migrate");
     let store = Store::connect(&url, &url).await.expect("store");
-    let mut conn = PgConnection::connect(&url).await.expect("owner");
+    let mut conn = Owner::connect(&url, &store).await;
     let mut tasks = LogWake::work(&store, "tasks");
     let mut tasks_peer = LogWake::work(&store, "tasks");
     let mut sessions = LogWake::work(&store, "sessions");
@@ -96,6 +116,40 @@ async fn work_triggers_are_transactional_isolated_and_share_the_event_listener()
     execute(&mut conn, "ROLLBACK").await;
     silent(&mut conn, &mut tasks, &mut barrier, "SELECT 1").await;
     silent(&mut conn, &mut tasks_peer, &mut barrier, "SELECT 1").await;
+
+    // A rolled-back savepoint drops its marks even though the transaction commits.
+    execute(&mut conn, "BEGIN").await;
+    execute(&mut conn, "SAVEPOINT undone").await;
+    execute(
+        &mut conn,
+        "UPDATE tasks SET state = 'running' WHERE id = 'task'",
+    )
+    .await;
+    execute(&mut conn, "ROLLBACK TO SAVEPOINT undone").await;
+    execute(&mut conn, "COMMIT").await;
+    silent(&mut conn, &mut tasks, &mut barrier, "SELECT 1").await;
+
+    // Pooled connections publish when they return to the pool: a committed
+    // transaction wakes, a dropped (rolled-back) one does not.
+    let mut tx = store.engine_tx().await.expect("pooled transaction");
+    log_wake::notify_work(&mut tx, "tasks")
+        .await
+        .expect("mark tasks");
+    assert!(
+        timeout(QUIET, tasks.changed()).await.is_err(),
+        "a pooled transaction wakes nobody before commit"
+    );
+    tx.commit().await.expect("commit");
+    timeout(WAIT, tasks.changed())
+        .await
+        .expect("a pooled commit wakes on release");
+    tasks_peer.drain();
+    let mut tx = store.engine_tx().await.expect("pooled transaction");
+    log_wake::notify_work(&mut tx, "tasks")
+        .await
+        .expect("mark tasks");
+    drop(tx);
+    silent(&mut conn, &mut tasks, &mut barrier, "SELECT 1").await;
 
     silent(&mut conn, &mut tasks, &mut barrier, "UPDATE tasks SET lease_owner = 'worker', lease_expires_at = now() + interval '1 minute' WHERE id = 'task'").await;
     silent(
@@ -300,16 +354,18 @@ async fn work_triggers_are_transactional_isolated_and_share_the_event_listener()
     .await;
     wakes(&mut conn, &mut schedules, "DELETE FROM schedules").await;
 
-    // Existing stream notifications still use that same listener, not work maps.
-    log_wake::notify_session(&mut conn, "tasks")
+    // Stream wakes still use that same listener, not work maps.
+    log_wake::notify_session(&mut conn.conn, "tasks")
         .await
         .expect("session notify");
+    conn.publish().await;
     timeout(WAIT, session_log.changed())
         .await
         .expect("session stream");
-    log_wake::notify_task(&mut conn, "tasks")
+    log_wake::notify_task(&mut conn.conn, "tasks")
         .await
         .expect("task notify");
+    conn.publish().await;
     timeout(WAIT, task_log.changed())
         .await
         .expect("task stream");
@@ -344,9 +400,7 @@ async fn work_triggers_are_transactional_isolated_and_share_the_event_listener()
     let other_store = Store::connect(&other_url, &other_url)
         .await
         .expect("second store");
-    let mut other_conn = PgConnection::connect(&other_url)
-        .await
-        .expect("second owner");
+    let mut other_conn = Owner::connect(&other_url, &other_store).await;
     let mut other_timers = LogWake::work(&other_store, "timers");
     timeout(WAIT, log_wake::listener_attached_for(&other_store))
         .await

@@ -838,10 +838,10 @@ impl Sessions {
 /// append-only, so following it by sequence delivers every event once. The
 /// stream stays open while the session does and ends after its close.
 ///
-/// A commit that appends to the log `NOTIFY`s, and the stream wakes on it.
-/// Initial replay need not wait for `LISTEN`: attaching the listener triggers
+/// A commit that appends to the log publishes a wake, and the stream wakes on
+/// it. Initial replay need not wait for the listener: attaching it triggers
 /// another read to cover commits before it was ready. `backstop` is how often
-/// it re-reads anyway, covering a notification missed while reconnecting.
+/// it re-reads anyway, covering a wake missed while reconnecting.
 pub fn session_event_stream(
     store: daimyo_store::Store,
     session: SessionId,
@@ -872,10 +872,10 @@ pub fn session_event_stream_with(
 /// How many log events one pass of [`drive_events`] reads.
 const LOG_PAGE: i64 = 500;
 
-/// How often [`drive_events`] re-reads a caught-up log when no `NOTIFY` arrived.
+/// How often [`drive_events`] re-reads a caught-up log when no wake arrived.
 ///
-/// The wake is the prompt path. This only covers a notification missed while
-/// the replica's one listener was reconnecting.
+/// The wake is the prompt path. This only covers a wake missed while the
+/// replica's one subscription was reconnecting.
 const LOG_BACKSTOP: Duration = Duration::from_secs(30);
 
 /// Pages the session log after `after` until the session closes.

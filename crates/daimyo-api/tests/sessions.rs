@@ -1784,7 +1784,7 @@ async fn a_stored_event_reaches_an_open_stream_by_wake_not_by_poll() {
     use futures::StreamExt;
 
     // The backstop is an hour out, so the only way the appended event arrives
-    // inside this test is the NOTIFY waking the stream.
+    // inside this test is the wake waking the stream.
     let fixture = Fixture::build_with(
         false,
         std::time::Duration::from_secs(3600),

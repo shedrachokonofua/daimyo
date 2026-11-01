@@ -1,29 +1,36 @@
-//! One `LISTEN` per logical database per process, shared by streams and work loops.
+//! One wake subscription per logical database per process, shared by streams
+//! and work loops.
 //!
-//! Stored events (a session's log, a task's events) commit in PostgreSQL and
-//! become visible to other replicas only then. Each append `NOTIFY`s on the
-//! shared [`LOG_CHANNEL`] in that same transaction, so a listener sees the row
-//! the moment it commits — no outbox hop, no per-stream database connection.
+//! Stored events (a session's log, a task's events) and new work commit in
+//! PostgreSQL and become visible to other replicas only then. A write marks
+//! its wake on its connection in that same transaction (`daimyo_mark_wake`,
+//! migration 0058): a rollback drops the mark with the work, a commit keeps
+//! it. When the connection returns to its pool, the store takes the committed
+//! marks and hands them to its [`WakeBus`]: over NATS to every replica, or
+//! straight into this process's fan-out when the store has no NATS client
+//! (tests and single-process tools).
+//!
+//! Wakes do not use `NOTIFY`. A transaction that queued one takes a
+//! database-wide lock at commit and holds it through its WAL flush, so every
+//! notifying commit waited for the previous one to reach disk.
 //!
 //! The payload is `<kind>:<id>` (`s:` a session, `t:` a task, `w:` a work
-//! topic). `NOTIFY` carries at most 8000 bytes, so one channel
-//! names every resource. A replica opens one listener and hands each
-//! notification to the streams waiting on that id; a notification that names
-//! nobody waiting is dropped. Notifications sent while the listener is
-//! reconnecting are lost, so every stream also keeps a slow backstop poll.
+//! topic, `g:` an attestation gate `<org>/<agent>`). A replica holds one
+//! subscription and hands each payload to the streams waiting on that id; a
+//! payload that names nobody waiting is dropped. Wakes published while the
+//! subscription reconnects, or marked on a connection that closes instead of
+//! returning to its pool, are lost, so every stream also keeps a slow
+//! backstop poll.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
+use futures::StreamExt;
+use sha2::{Digest, Sha256};
+use sqlx::Connection;
 use tokio::sync::broadcast;
 
 use crate::store::Store;
-
-/// The `NOTIFY` channel every stored-event append announces on.
-///
-/// One channel for the whole database: the payload says which resource
-/// changed, and each API replica listens once.
-pub const LOG_CHANNEL: &str = "daimyo_log";
 
 /// A payload naming a session whose log grew.
 pub fn session_payload(session: &str) -> String {
@@ -35,59 +42,157 @@ pub fn task_payload(task: &str) -> String {
     format!("t:{task}")
 }
 
-/// Announces that `session`'s log grew, delivered when `conn`'s transaction
-/// commits. A caller already outside a transaction delivers it at once.
+/// Announces that `session`'s log grew, delivered once `conn`'s transaction
+/// has committed and the connection is back in its pool. A caller outside a
+/// transaction announces it when it releases the connection.
 pub async fn notify_session(
     conn: &mut sqlx::PgConnection,
     session: &str,
 ) -> crate::error::Result<()> {
-    notify(conn, &session_payload(session)).await
+    mark(conn, &session_payload(session)).await
 }
 
 /// Announces that `task`'s event log grew; see [`notify_session`].
 pub async fn notify_task(conn: &mut sqlx::PgConnection, task: &str) -> crate::error::Result<()> {
-    notify(conn, &task_payload(task)).await
+    mark(conn, &task_payload(task)).await
 }
 
-/// Announces new work on `topic` (a `w:` payload), delivered when `conn`'s
-/// transaction commits; see [`LogWake::work`].
+/// Announces new work on `topic` (a `w:` payload); see [`notify_session`]
+/// and [`LogWake::work`].
 pub async fn notify_work(conn: &mut sqlx::PgConnection, topic: &str) -> crate::error::Result<()> {
-    notify(conn, &format!("w:{topic}")).await
+    mark(conn, &format!("w:{topic}")).await
 }
 
-async fn notify(conn: &mut sqlx::PgConnection, payload: &str) -> crate::error::Result<()> {
-    sqlx::query("SELECT pg_notify($1, $2)")
-        .bind(LOG_CHANNEL)
+/// Marks `payload` on `conn`; the store publishes it after commit.
+pub(crate) async fn mark(conn: &mut sqlx::PgConnection, payload: &str) -> crate::error::Result<()> {
+    sqlx::query("SELECT daimyo_mark_wake($1)")
         .bind(payload)
         .execute(conn)
         .await?;
     Ok(())
 }
 
-/// How many notifications one subscriber may have queued unread.
+/// Where a store's committed wake marks go when a connection returns to its
+/// pool: NATS once [`Store::wake_over_nats`] attached a client, else this
+/// process's fan-out.
+pub(crate) struct WakeBus {
+    /// The logical database the marks were made in; keys the fan-out.
+    database: String,
+    /// The core NATS subject for this database's wakes.
+    subject: String,
+    nats: OnceLock<async_nats::Client>,
+}
+
+impl WakeBus {
+    pub(crate) fn new(database: String) -> Self {
+        // Every replica of one install derives the same subject; databases on
+        // one NATS server (test fixtures) stay apart.
+        let digest = hex::encode(Sha256::digest(database.as_bytes()));
+        Self {
+            subject: format!("daimyo.wake.{}", &digest[..16]),
+            database,
+            nats: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn database(&self) -> &str {
+        &self.database
+    }
+
+    fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    fn nats(&self) -> Option<&async_nats::Client> {
+        self.nats.get()
+    }
+
+    /// Publishes over `client` from now on; `false` when a client was
+    /// already attached.
+    pub(crate) fn attach_nats(&self, client: async_nats::Client) -> bool {
+        self.nats.set(client).is_ok()
+    }
+
+    /// The pool's `after_release` hook: takes the marks `conn` committed and
+    /// publishes them. Returns whether the connection may be pooled again.
+    ///
+    /// A connection still inside a transaction (sqlx's own, or one that has
+    /// written since a raw `BEGIN`) is closed instead: its marks are not
+    /// committed, and it must not be handed to the next caller. A failed take
+    /// keeps the connection; sqlx's release ping decides whether it is still
+    /// usable, and the lost wake falls to the backstop.
+    pub(crate) async fn release(&self, conn: &mut sqlx::PgConnection) -> sqlx::Result<bool> {
+        if conn.is_in_transaction() {
+            return Ok(false);
+        }
+        let pending: Option<String> = match sqlx::query_scalar("SELECT daimyo_take_wakes()")
+            .fetch_one(&mut *conn)
+            .await
+        {
+            Ok(pending) => pending,
+            Err(err) => {
+                tracing::warn!(error = %err, "taking committed wake marks failed");
+                return Ok(true);
+            }
+        };
+        let Some(pending) = pending else {
+            return Ok(false);
+        };
+        if !pending.is_empty() {
+            self.publish(pending).await;
+        }
+        Ok(true)
+    }
+
+    async fn publish(&self, pending: String) {
+        match self.nats.get() {
+            Some(client) => {
+                if let Err(err) = client.publish(self.subject.clone(), pending.into()).await {
+                    tracing::warn!(error = %err, "publishing wakes failed; the backstop polls cover them");
+                }
+            }
+            None => {
+                let hub = hubs()
+                    .lock()
+                    .expect("log-wake hubs")
+                    .get(&self.database)
+                    .cloned();
+                if let Some(hub) = hub {
+                    dispatch_all(&hub, &pending);
+                }
+            }
+        }
+    }
+}
+
+/// How many wakes one subscriber may have queued unread.
 ///
 /// A burst larger than this drops the oldest for that subscriber only. The
-/// drop is harmless: the notification is a hint, and the stream re-reads the
-/// log, which is the source of truth.
+/// drop is harmless: the wake is a hint, and the stream re-reads the log,
+/// which is the source of truth.
 const FANOUT_CAPACITY: usize = 64;
 
-/// The database-wide fan-out: one PostgreSQL `LISTEN` connection, shared by
-/// every stream and worker using that database on this replica.
+/// The one key in [`Hub::gates`]: gate wakes go to every gate subscriber.
+const GATE_KEY: &str = "*";
+
+/// The database-wide fan-out: one wake subscription, shared by every stream
+/// and worker using that database on this replica.
 struct Hub {
     sessions: HashMap<String, broadcast::Sender<String>>,
     tasks: HashMap<String, broadcast::Sender<String>>,
     work: HashMap<String, broadcast::Sender<String>>,
-    /// `LISTEN` connections this process currently holds. One while any
-    /// stream is open; a listener that lost its connection is replaced by
+    gates: HashMap<String, broadcast::Sender<String>>,
+    /// Wake subscriptions this process currently holds. One while any
+    /// stream is open; a listener whose subscription ended is replaced by
     /// the next subscriber, never stacked on top of a live one.
     listeners: usize,
     /// The live listener task. The last subscriber aborts it, because a
-    /// `LISTEN` socket with nothing to read does not wake on its own and the
+    /// subscription with nothing to read does not wake on its own and the
     /// task would otherwise keep the count at 1 forever.
     listener: Option<tokio::task::JoinHandle<()>>,
-    /// Bumped each time a listener finishes `LISTEN` and back to the value it
-    /// had before when that listener stops, so a subscriber can tell a
-    /// notification it sends now will be received by a listener that is up.
+    /// Bumped each time a listener has subscribed and back to the value it
+    /// had before when that listener stops, so a subscriber can tell a wake
+    /// published now will be received by a listener that is up.
     attached: tokio::sync::watch::Sender<u64>,
     is_attached: bool,
     dispatched: tokio::sync::watch::Sender<u64>,
@@ -99,6 +204,7 @@ impl Hub {
             sessions: HashMap::new(),
             tasks: HashMap::new(),
             work: HashMap::new(),
+            gates: HashMap::new(),
             listeners: 0,
             listener: None,
             attached: tokio::sync::watch::channel(0).0,
@@ -108,7 +214,19 @@ impl Hub {
     }
 
     fn subscribed(&self) -> bool {
-        !self.sessions.is_empty() || !self.tasks.is_empty() || !self.work.is_empty()
+        !self.sessions.is_empty()
+            || !self.tasks.is_empty()
+            || !self.work.is_empty()
+            || !self.gates.is_empty()
+    }
+
+    fn map(&mut self, kind: &Kind) -> &mut HashMap<String, broadcast::Sender<String>> {
+        match kind {
+            Kind::Session => &mut self.sessions,
+            Kind::Task => &mut self.tasks,
+            Kind::Work => &mut self.work,
+            Kind::Gate => &mut self.gates,
+        }
     }
 
     fn detach(&mut self) {
@@ -135,7 +253,7 @@ fn hub_for(store: &Store) -> Option<SharedHub> {
         .cloned()
 }
 
-/// How many `LISTEN` connections this process currently holds for [`LOG_CHANNEL`].
+/// How many wake subscriptions this process currently holds.
 ///
 /// Each logical database has one shared listener; a normal replica uses one
 /// database. Counts aggregate across databases used by integration fixtures.
@@ -207,11 +325,11 @@ pub async fn dispatched_past_for(store: &Store, seen: u64) {
     }
 }
 
-/// A subscription to one resource's stored-event notifications.
+/// A subscription to one resource's wakes.
 ///
 /// The subscription is what keeps the shared listener up: the first one opens
 /// it, and the last one to drop closes it, so a replica with no open stream
-/// holds no `LISTEN` connection. Dropping it also removes the resource from
+/// holds no wake subscription. Dropping it also removes the resource from
 /// the fan-out once no stream still waits on it.
 pub struct LogWake {
     id: String,
@@ -225,16 +343,17 @@ enum Kind {
     Session,
     Task,
     Work,
+    Gate,
 }
 
 impl LogWake {
-    /// Subscribes to `session`'s log notifications and starts the shared
-    /// listener if this is the first subscriber on the process.
+    /// Subscribes to `session`'s log wakes and starts the shared listener if
+    /// this is the first subscriber on the process.
     pub fn session(store: &Store, session: &str) -> Self {
         Self::open(store, Kind::Session, session)
     }
 
-    /// Subscribes to `task`'s event-log notifications; see [`Self::session`].
+    /// Subscribes to `task`'s event-log wakes; see [`Self::session`].
     pub fn task(store: &Store, task: &str) -> Self {
         Self::open(store, Kind::Task, task)
     }
@@ -246,6 +365,13 @@ impl LogWake {
         Self::open(store, Kind::Work, topic)
     }
 
+    /// Subscribes to every attestation gate flip
+    /// ([`crate::attestations::notify_gate_changed`]); read them with
+    /// [`Self::next_gate`].
+    pub fn gate(store: &Store) -> Self {
+        Self::open(store, Kind::Gate, GATE_KEY)
+    }
+
     fn open(store: &Store, kind: Kind, id: &str) -> Self {
         let database = store.wake_database_key();
         let mut registry = hubs().lock().expect("log-wake hubs");
@@ -255,19 +381,15 @@ impl LogWake {
             .clone();
         let rx = {
             let mut hub = shared.lock().expect("log-wake hub");
-            let map = match kind {
-                Kind::Session => &mut hub.sessions,
-                Kind::Task => &mut hub.tasks,
-                Kind::Work => &mut hub.work,
-            };
+            let map = hub.map(&kind);
             let tx = map.entry(id.to_owned()).or_insert_with(|| {
                 let (tx, _) = broadcast::channel(FANOUT_CAPACITY);
                 tx
             });
             let rx = tx.subscribe();
             // The listener starts while the subscription already exists, so a
-            // notification that arrives as the first stream opens is not lost
-            // to a hub that nobody has subscribed to yet.
+            // wake that arrives as the first stream opens is not lost to a
+            // hub that nobody has subscribed to yet.
             if hub.listeners == 0 {
                 hub.listeners = 1;
                 let task = tokio::spawn(run(store.share(), shared.clone()));
@@ -287,10 +409,10 @@ impl LogWake {
 
     /// Resolves when this resource's log has grown.
     ///
-    /// A notification that arrived before the call is consumed too, so a
-    /// commit that races the stream's first read is not missed. A lagged
-    /// subscriber (its queue overflowed) resolves as well: the log, not the
-    /// notification, decides what is new.
+    /// A wake that arrived before the call is consumed too, so a commit that
+    /// races the stream's first read is not missed. A lagged subscriber (its
+    /// queue overflowed) resolves as well: the log, not the wake, decides
+    /// what is new.
     pub async fn changed(&mut self) {
         loop {
             match self
@@ -308,12 +430,40 @@ impl LogWake {
         }
     }
 
-    /// Drops queued notifications, returning whether any hint was consumed.
+    /// Resolves with the `<org>/<agent>` of the next gate flip, or `None`
+    /// when this subscriber fell behind and lost some: the caller then
+    /// rechecks every gate.
+    pub async fn next_gate(&mut self) -> Option<String> {
+        loop {
+            match self
+                .rx
+                .as_mut()
+                .expect("live log-wake receiver")
+                .recv()
+                .await
+            {
+                Ok(payload) => {
+                    return Some(
+                        payload
+                            .split_once(':')
+                            .map_or(payload.as_str(), |(_, gate)| gate)
+                            .to_owned(),
+                    );
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => return None,
+                Err(broadcast::error::RecvError::Closed) => {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
+    /// Drops queued wakes, returning whether any hint was consumed.
     ///
-    /// A stream calls this after a re-read that found nothing new. The
-    /// notification is a hint that the log grew, and once the log has been
-    /// read the hint is spent; leaving it queued would make [`changed`] ready
-    /// at once and starve whatever else the stream waits on.
+    /// A stream calls this after a re-read that found nothing new. The wake
+    /// is a hint that the log grew, and once the log has been read the hint
+    /// is spent; leaving it queued would make [`changed`] ready at once and
+    /// starve whatever else the stream waits on.
     pub fn drain(&mut self) -> bool {
         let mut drained = false;
         let rx = self.rx.as_mut().expect("live log-wake receiver");
@@ -335,22 +485,18 @@ impl Drop for LogWake {
         let mut registry = hubs().lock().expect("log-wake hubs");
         let mut hub = self.hub.lock().expect("log-wake hub");
         drop(self.rx.take());
-        let map = match self.kind {
-            Kind::Session => &mut hub.sessions,
-            Kind::Task => &mut hub.tasks,
-            Kind::Work => &mut hub.work,
-        };
+        let map = hub.map(&self.kind);
         // Remove our receiver while serialized with every other drop, so the
         // final concurrent drop sees zero receivers rather than stale counts.
         if map.get(&self.id).is_some_and(|tx| tx.receiver_count() == 0) {
             map.remove(&self.id);
         }
-        // The listener task blocks on a socket that only wakes for a
-        // notification or a broken connection, so it cannot notice it has
-        // nobody left. The last subscriber stops it here. The count drops
-        // and the attach counter moves back to even, so the next subscriber
-        // waits for its own listener. The task is aborted and never reaches
-        // its own accounting.
+        // The listener task waits on a subscription that only wakes for a
+        // message or a lost connection, so it cannot notice it has nobody
+        // left. The last subscriber stops it here. The count drops and the
+        // attach counter moves back to even, so the next subscriber waits for
+        // its own listener. The task is aborted and never reaches its own
+        // accounting.
         if !hub.subscribed() && hub.listeners > 0 {
             hub.listeners = 0;
             hub.detach();
@@ -362,14 +508,17 @@ impl Drop for LogWake {
     }
 }
 
-/// Listens on [`LOG_CHANNEL`] and fans notifications out until the connection
-/// dies or the last subscriber aborts it.
+/// Receives this database's wakes and fans them out until the subscription
+/// ends or the last subscriber aborts it.
 async fn run(store: Store, hub: SharedHub) {
     if let Err(err) = drive(&store, &hub).await {
         tracing::warn!(
             error = %err,
-            "session/task log listener stopped; the next stream opens another"
+            "wake listener stopped; a replacement subscribes shortly"
         );
+        // A transport that fails at once would otherwise respin the
+        // replacement in a tight loop.
+        tokio::time::sleep(LISTENER_RETRY).await;
     }
     // A stream that subscribed while this listener was shutting down found
     // the count still at 1 and did not start its own. Start one for it now,
@@ -419,36 +568,33 @@ fn took_over(hub: &SharedHub) -> bool {
     restart
 }
 
-async fn drive(store: &Store, hub: &SharedHub) -> crate::error::Result<()> {
-    let mut listener = store.listen(LOG_CHANNEL).await?;
-    {
-        let mut hub = hub.lock().expect("log-wake hub");
-        hub.is_attached = true;
-        hub.attached.send_modify(|n| *n += 1);
+async fn drive(store: &Store, hub: &SharedHub) -> Result<(), String> {
+    match store.wake_bus().nats() {
+        Some(client) => drive_nats(client, store.wake_bus().subject(), hub).await,
+        None => drive_local(hub).await,
     }
-    // `recv` hides a dropped connection: it reconnects and waits forever, so a
-    // listener whose database went away would keep the count at 1 and no stream
-    // could ever start another. `try_recv` reports the loss instead, and a few
-    // losses in a row means the connection is gone.
-    let mut lost = 0_u32;
+}
+
+/// One core NATS subscription on the database's wake subject. The client
+/// reconnects and resubscribes on its own; wakes published meanwhile are
+/// lost to the backstops.
+async fn drive_nats(
+    client: &async_nats::Client,
+    subject: &str,
+    hub: &SharedHub,
+) -> Result<(), String> {
+    let mut subscription = client
+        .subscribe(subject.to_owned())
+        .await
+        .map_err(|err| format!("subscribing to {subject}: {err}"))?;
+    attach(hub);
     loop {
-        let notification = tokio::time::timeout(LISTENER_LINGER, listener.try_recv()).await;
-        match notification {
-            Ok(Ok(Some(notification))) => {
-                lost = 0;
-                dispatch(hub, notification.payload());
-            }
-            Ok(Ok(None)) => {
-                lost += 1;
-                if lost >= LISTENER_LOST_LIMIT {
-                    return Err(sqlx::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionAborted,
-                        "the log listener lost its connection",
-                    ))
-                    .into());
-                }
-            }
-            Ok(Err(err)) => return Err(err.into()),
+        match tokio::time::timeout(LISTENER_LINGER, subscription.next()).await {
+            Ok(Some(message)) => match std::str::from_utf8(&message.payload) {
+                Ok(pending) => dispatch_all(hub, pending),
+                Err(_) => tracing::warn!(%subject, "dropping a wake that is not UTF-8"),
+            },
+            Ok(None) => return Err(format!("the {subject} subscription ended")),
             Err(_) => {}
         }
         if idle(hub) {
@@ -457,19 +603,44 @@ async fn drive(store: &Store, hub: &SharedHub) -> crate::error::Result<()> {
     }
 }
 
-/// How long the listener waits for a notification before checking it still
-/// has a subscriber. The last subscriber aborts the task itself; this only
-/// catches a listener whose subscribers were leaked.
+/// Without NATS the releasing connection dispatches straight into the hub
+/// ([`WakeBus::release`]); the listener only holds the attachment.
+async fn drive_local(hub: &SharedHub) -> Result<(), String> {
+    attach(hub);
+    loop {
+        tokio::time::sleep(LISTENER_LINGER).await;
+        if idle(hub) {
+            return Ok(());
+        }
+    }
+}
+
+fn attach(hub: &SharedHub) {
+    let mut hub = hub.lock().expect("log-wake hub");
+    hub.is_attached = true;
+    hub.attached.send_modify(|n| *n += 1);
+}
+
+/// How long the listener waits for a wake before checking it still has a
+/// subscriber. The last subscriber aborts the task itself; this only catches
+/// a listener whose subscribers were leaked.
 const LISTENER_LINGER: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Dropped connections in a row before the listener gives up and lets the next
-/// subscriber open a fresh one. One is a blip; several mean the database is gone.
-const LISTENER_LOST_LIMIT: u32 = 3;
+/// How long a failed listener waits before its replacement subscribes.
+const LISTENER_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Whether no stream is subscribed.
 fn idle(hub: &SharedHub) -> bool {
     let hub = hub.lock().expect("log-wake hub");
     !hub.subscribed()
+}
+
+/// Hands every payload in `pending` (space-separated) to the streams waiting
+/// on the resource it names.
+fn dispatch_all(hub: &SharedHub, pending: &str) {
+    for payload in pending.split(' ').filter(|payload| !payload.is_empty()) {
+        dispatch(hub, payload);
+    }
 }
 
 /// Hands `payload` to the streams waiting on the resource it names.
@@ -479,10 +650,11 @@ fn dispatch(hub: &SharedHub, payload: &str) {
     };
     let hub = hub.lock().expect("log-wake hub");
     hub.dispatched.send_modify(|n| *n += 1);
-    let map = match prefix {
-        "s" => &hub.sessions,
-        "t" => &hub.tasks,
-        "w" => &hub.work,
+    let (map, id) = match prefix {
+        "s" => (&hub.sessions, id),
+        "t" => (&hub.tasks, id),
+        "w" => (&hub.work, id),
+        "g" => (&hub.gates, GATE_KEY),
         _ => return,
     };
     if let Some(tx) = map.get(id) {

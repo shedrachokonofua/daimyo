@@ -329,16 +329,26 @@ RBAC.
 
 ## Work discovery and polling
 
-The server uses transactional PostgreSQL notifications for latency-sensitive
-work discovery. Table triggers publish `w:tasks`, `w:sessions`, `w:workflows`,
-`w:timers`, `w:outbox`, `w:schedules` and `w:triggers` on the existing
-`daimyo_log` channel. One process-wide `LISTEN` connection per logical database
-(host, port and database name) fans them out alongside durable log notifications;
-the production single-database deployment shares one listener per replica, while
-concurrent test databases remain isolated. Loops do not open their own listeners.
-A notification is a hint to re-read authoritative rows, not a claim or a delivery
-guarantee. Claims,
-lease ownership, advisory locks and transactional idempotency remain unchanged.
+The server announces latency-sensitive work with transactional wake hints.
+Table triggers mark `w:tasks`, `w:sessions`, `w:workflows`, `w:timers`,
+`w:outbox`, `w:schedules` and `w:triggers`, and log appends mark `s:<session>`
+and `t:<task>`, on the writing connection (`daimyo_mark_wake`, migration
+0058). A rollback drops the mark with the work. When the connection returns
+to its pool the server takes the committed marks and publishes them in one
+core NATS message on `daimyo.wake.<hash of host, port and database>` (default
+account). One process-wide subscription per logical database fans them out;
+the production single-database deployment shares one subscription per
+replica, while concurrent test databases remain isolated. Loops do not open
+their own subscriptions. A wake is a hint to re-read authoritative rows, not a
+claim or a delivery guarantee. Claims, lease ownership, advisory locks and
+transactional idempotency remain unchanged.
+
+Wakes no longer use PostgreSQL `NOTIFY`: a transaction that queued one took a
+database-wide lock at commit and held it through its WAL flush, so notifying
+commits queued behind each other's fsync (2026-11-01, multi-second COMMITs and
+engine pool timeouts on Ceph RBD). During the rollout from a `NOTIFY` release,
+replicas still on the old image stop receiving wakes once migration 0058 runs
+and fall back to the backstop until they are replaced.
 
 Set Helm `config.polling.backstopMs` to a positive integer number of milliseconds
 (default `5000`). The chart renders:
@@ -349,12 +359,13 @@ backstopMs = 5000
 ```
 
 The server deserializes this as a nonzero unsigned 64-bit value; zero is invalid.
-The shared duration bounds fallback discovery when a notification is lost or the
-listener reconnects. It is not an intentional delay after every notification:
-ready work wakes its loop immediately, and batches with more work continue
-without sleeping. These are idle-wait bounds, not completion-time promises under
-load or during database outages. Raising the backstop reduces idle scans but
-increases missed-notification recovery latency.
+The shared duration bounds fallback discovery when a wake is lost (the NATS
+subscription reconnecting, or a connection closed instead of returned to its
+pool). It is not an intentional delay after every wake: ready work wakes its
+loop immediately, and batches with more work continue without sleeping. These
+are idle-wait bounds, not completion-time promises under load or during
+database or NATS outages. Raising the backstop reduces idle scans but
+increases missed-wake recovery latency.
 
 | Loop | Wake source and timing |
 |---|---|
@@ -367,7 +378,8 @@ increases missed-notification recovery latency.
 | Schedule firing | `w:schedules`; earliest `next_fire_at` or backstop, whichever is earlier. |
 | Outbox publish | `w:outbox`; earliest retry/due row or backstop, whichever is earlier. Publish failures retain their existing per-row retry policy. |
 | Trigger consumers | NATS rounds retain their 500 ms cadence. Cached `orgs::list` inventory refreshes on `w:triggers` from org INSERT/UPDATE/DELETE or the shared backstop (default 5 s), rather than querying the database every round. |
-| Durable SSE replay | Log notifications on the same listener; separate 30 s fallback re-read, not `polling.backstopMs`. |
+| Durable SSE replay | Log wakes on the same subscription; separate 30 s fallback re-read, not `polling.backstopMs`. |
+| Attestation gate | `g:<org>/<agent>` from the attestation route's recheck; the controller refreshes that agent at once, else at its 300 s recheck interval. |
 
 The engine defaults are a 30 s lease TTL and renewal every 10 s
 (`crates/daimyo-engine/src/config.rs`). Time passing emits no notification: a

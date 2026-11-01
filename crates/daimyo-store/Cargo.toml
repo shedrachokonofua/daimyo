@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 daimyo-types.workspace = true
+async-nats.workspace = true
+futures.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

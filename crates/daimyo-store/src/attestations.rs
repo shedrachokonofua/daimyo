@@ -199,22 +199,14 @@ pub async fn has_revoked_passing(
     Ok(found)
 }
 
-/// The `NOTIFY` channel announcing that an agent's attestation gate flipped
-/// a revision's `Ready` in the store. The controller listens on it to refresh
-/// the `Agent` status at once instead of at its next periodic recheck; the
-/// API replica that recorded the attestation may not be the one running the
-/// controller, so the signal goes through PostgreSQL.
-pub const GATE_CHANNEL: &str = "daimyo_attestation_gate";
-
-/// Announces on [`GATE_CHANNEL`] that `agent`'s gate flipped; the payload is
-/// `<org>/<agent>`. Delivered when the surrounding transaction commits.
+/// Announces that `agent`'s attestation gate flipped a revision's `Ready` in
+/// the store, as a `g:<org>/<agent>` wake published after commit. The
+/// controller subscribes ([`crate::log_wake::LogWake::gate`]) to refresh the
+/// `Agent` status at once instead of at its next periodic recheck; the API
+/// replica that recorded the attestation may not be the one running the
+/// controller.
 pub async fn notify_gate_changed(conn: &mut PgConnection, org_id: &str, agent: &str) -> Result<()> {
-    sqlx::query("SELECT pg_notify($1, $2)")
-        .bind(GATE_CHANNEL)
-        .bind(format!("{org_id}/{agent}"))
-        .execute(conn)
-        .await?;
-    Ok(())
+    crate::log_wake::mark(conn, &format!("g:{org_id}/{agent}")).await
 }
 
 /// A row as the queries below read it; [`Record::into_row`] parses it.

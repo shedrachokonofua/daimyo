@@ -93,6 +93,12 @@ impl NatsRouter {
     pub fn default_context(&self) -> &Context {
         &self.default.1
     }
+
+    /// The default account's core NATS client, for org-less traffic such as
+    /// the store's wake hints.
+    pub fn default_client(&self) -> &async_nats::Client {
+        &self.default.0
+    }
 }
 
 async fn connect_context(conn: &NatsConn) -> Result<(async_nats::Client, Context)> {

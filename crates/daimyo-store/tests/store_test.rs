@@ -558,11 +558,13 @@ async fn insert_session(conn: &mut PgConnection, id: &daimyo_types::ids::Session
     .expect("insert session");
 }
 
-/// Commits `conn` and opens a fresh one: `pg_notify` fires at commit.
-async fn commit_and_reopen(conn: PgConnection, url: &str) -> PgConnection {
-    conn.close().await.expect("commit");
+/// A fresh owner connection, leaving behind the old one's wake marks (the
+/// fixture writes made before anything subscribed).
+async fn reopen(conn: PgConnection, url: &str) -> PgConnection {
+    conn.close().await.expect("close");
     PgConnection::connect(url).await.expect("reopen")
 }
+
 #[tokio::test]
 async fn one_listener_wakes_every_stream_of_the_named_session_only() {
     let db = EmptyDb::create().await;
@@ -589,10 +591,11 @@ async fn one_listener_wakes_every_stream_of_the_named_session_only() {
     .expect("the shared listener connects");
 
     let seen = daimyo_store::log_wake::dispatched_for(&store);
-    // pg_notify is delivered at commit, so the append has to commit.
-    conn = commit_and_reopen(conn, &owner_url).await;
+    conn = reopen(conn, &owner_url).await;
     append_session_event(&mut conn, &second, "other").await;
-    conn = commit_and_reopen(conn, &owner_url).await;
+    // The owner connection is not pooled, so it publishes its committed marks
+    // itself, as a pooled connection does on release.
+    store.publish_wakes(&mut conn).await.expect("publish wakes");
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         daimyo_store::log_wake::dispatched_past_for(&store, seen),
@@ -613,7 +616,7 @@ async fn one_listener_wakes_every_stream_of_the_named_session_only() {
         .expect("the other session's own stream wakes");
 
     append_session_event(&mut conn, &first, "mine").await;
-    commit_and_reopen(conn, &owner_url).await;
+    store.publish_wakes(&mut conn).await.expect("publish wakes");
     tokio::time::timeout(std::time::Duration::from_secs(5), a.changed())
         .await
         .expect("the named session's stream wakes");

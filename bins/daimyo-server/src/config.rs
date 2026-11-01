@@ -110,11 +110,12 @@ impl Default for KubernetesSection {
     }
 }
 
-/// Idle database polling is a backstop; transactional notifications wake work immediately.
+/// Idle database polling is a backstop; transactional wakes (over NATS) wake
+/// work immediately.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct PollingSection {
-    /// Maximum idle wait in milliseconds when a work notification is lost.
+    /// Maximum idle wait in milliseconds when a work wake is lost.
     pub backstop_ms: std::num::NonZeroU64,
 }
 
@@ -127,7 +128,7 @@ impl Default for PollingSection {
 }
 
 impl PollingSection {
-    /// The configured lost-notification polling bound.
+    /// The configured lost-wake polling bound.
     pub fn backstop(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.backstop_ms.get())
     }

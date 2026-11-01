@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::Connection;
@@ -13,6 +14,7 @@ use daimyo_types::ids::{IdError, OrgName};
 use crate::audit::{self, AuditRecord, AuditRow};
 use crate::error::{Result, StoreError};
 use crate::lock::{AdvisoryLockGuard, LockKey};
+use crate::log_wake::WakeBus;
 
 /// The migrations in `./migrations`, embedded at build time.
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -50,6 +52,9 @@ const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `BYPASSRLS` pool for the cross-org loops (P6), a small `BYPASSRLS` pool
 /// reserved for authorization audits, a small lazy `BYPASSRLS` pool for
 /// Deskplane cleanup, and a one-connection pool for readiness checks.
+///
+/// Every pool a write can use hands its connections' committed wake marks to
+/// the store's [`WakeBus`] as they return (see [`crate::log_wake`]).
 #[derive(Clone)]
 pub struct Store {
     api: PgPool,
@@ -58,34 +63,48 @@ pub struct Store {
     cleanup: PgPool,
     health: PgPool,
     engine_url: String,
+    wakes: Arc<WakeBus>,
 }
 
 impl Store {
     /// Connects the pools; `api_url` must be the RLS-enforced role and
     /// `engine_url` the `BYPASSRLS` role.
+    ///
+    /// Wakes stay in this process until [`Store::wake_over_nats`] attaches a
+    /// client.
     pub async fn connect(api_url: &str, engine_url: &str) -> Result<Self> {
-        let api = PgPoolOptions::new()
+        let engine_options = PgConnectOptions::from_str(engine_url)?;
+        let wakes = Arc::new(WakeBus::new(format!(
+            "{:?}",
+            (
+                engine_options.get_host(),
+                engine_options.get_port(),
+                engine_options.get_database()
+            )
+        )));
+        let api = waking(&wakes)
             .max_connections(10)
             .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
             .connect(api_url)
             .await?;
-        let engine = PgPoolOptions::new()
+        let engine = waking(&wakes)
             .max_connections(10)
             .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
-            .connect(engine_url)
+            .connect_with(engine_options.clone())
             .await?;
-        let audit = PgPoolOptions::new()
+        let audit = waking(&wakes)
             .max_connections(AUDIT_POOL_SIZE)
             .connect_lazy_with(
-                PgConnectOptions::from_str(engine_url)?
+                engine_options
+                    .clone()
                     .options([("lock_timeout", AUDIT_LOCK_TIMEOUT)]),
             );
-        let cleanup = PgPoolOptions::new()
+        let cleanup = waking(&wakes)
             .max_connections(CLEANUP_POOL_SIZE)
-            .connect_lazy_with(PgConnectOptions::from_str(engine_url)?);
+            .connect_lazy_with(engine_options.clone());
         let health = PgPoolOptions::new()
             .max_connections(1)
-            .connect_lazy_with(PgConnectOptions::from_str(engine_url)?);
+            .connect_lazy_with(engine_options);
         Ok(Self {
             api,
             engine,
@@ -93,7 +112,29 @@ impl Store {
             cleanup,
             health,
             engine_url: engine_url.to_owned(),
+            wakes,
         })
+    }
+
+    /// Publishes this store's wakes over `client` (core NATS) and receives
+    /// them from there, so every replica on the database sees them.
+    ///
+    /// Call it right after [`Store::connect`], before any
+    /// [`crate::log_wake::LogWake`] subscribes: a listener picks its
+    /// transport when it starts. Shared handles ([`Store::share`], clones)
+    /// follow. A second client is ignored.
+    pub fn wake_over_nats(&self, client: async_nats::Client) {
+        if !self.wakes.attach_nats(client) {
+            tracing::warn!("wakes already publish over NATS; ignoring a second client");
+        }
+    }
+
+    /// Publishes the wake marks `conn` has committed, for a connection that
+    /// is not one of this store's pools (pooled connections publish on
+    /// release). Call it outside a transaction.
+    pub async fn publish_wakes(&self, conn: &mut PgConnection) -> Result<()> {
+        self.wakes.release(conn).await?;
+        Ok(())
     }
 
     /// Runs the pending migrations as the schema owner, then rehashes any
@@ -191,30 +232,16 @@ impl Store {
             cleanup: self.cleanup.clone(),
             health: self.health.clone(),
             engine_url: self.engine_url.clone(),
+            wakes: self.wakes.clone(),
         }
     }
 
     pub(crate) fn wake_database_key(&self) -> String {
-        let options = self.engine.connect_options();
-        format!(
-            "{:?}",
-            (
-                options.get_host(),
-                options.get_port(),
-                options.get_database()
-            )
-        )
+        self.wakes.database().to_owned()
     }
 
-    /// A `LISTEN` connection on `channel`, as the engine role.
-    ///
-    /// The listener opens its own connection rather than holding one of the
-    /// engine pool's, and reconnects on its own; a notification sent while it
-    /// was reconnecting is lost, so callers keep a periodic fallback.
-    pub async fn listen(&self, channel: &str) -> Result<sqlx::postgres::PgListener> {
-        let mut listener = sqlx::postgres::PgListener::connect(&self.engine_url).await?;
-        listener.listen(channel).await?;
-        Ok(listener)
+    pub(crate) fn wake_bus(&self) -> &WakeBus {
+        &self.wakes
     }
 
     /// Closes the pools, waiting until every connection returns.
@@ -245,6 +272,16 @@ impl Store {
             Ok(None)
         }
     }
+}
+
+/// Pool options whose connections hand their committed wake marks to `wakes`
+/// on release.
+fn waking(wakes: &Arc<WakeBus>) -> PgPoolOptions {
+    let wakes = wakes.clone();
+    PgPoolOptions::new().after_release(move |conn, _| {
+        let wakes = wakes.clone();
+        Box::pin(async move { wakes.release(conn).await })
+    })
 }
 
 /// Parses an identifier read from the database, mapping rejections to

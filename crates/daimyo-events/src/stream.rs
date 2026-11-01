@@ -25,7 +25,7 @@ const PAGE: i64 = 100;
 const TAIL_WAIT: Duration = Duration::from_secs(2);
 /// How many quiet tail waits pass before the log is re-read anyway.
 ///
-/// `TAIL_WAIT` times this is the backstop for a missed `NOTIFY` (§12.5): the
+/// `TAIL_WAIT` times this is the backstop for a missed wake (§12.5): the
 /// wake re-reads at once, so an idle stream no longer re-reads every 2 seconds.
 const BACKSTOP_EVERY: u32 = 15;
 /// How long the server keeps a tail's consumer after its reader stops pulling.
@@ -179,8 +179,8 @@ async fn drive(
     }
     let mut tail = open_tail(&nats, &org, &task, &row).await?;
     // How many backstop intervals have passed since the log was last re-read.
-    // The wake is the prompt path; the backstop only covers a NOTIFY missed
-    // while this replica's listener was reconnecting (§12.5).
+    // The wake is the prompt path; the backstop only covers a wake missed
+    // while this replica's NATS subscription was reconnecting (§12.5).
     let mut quiet = 0u32;
     loop {
         tokio::select! {

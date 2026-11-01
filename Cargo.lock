@@ -1732,8 +1732,10 @@ dependencies = [
 name = "daimyo-store"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
  "chrono",
  "daimyo-types",
+ "futures",
  "hex",
  "rust_decimal",
  "serde",

@@ -11,8 +11,8 @@ use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::session::SessionState;
 use serde_json::json;
 
-/// How often a caught-up session stream re-reads the log when no
-/// `NOTIFY` arrived (§11a.6).
+/// How often a caught-up session stream re-reads the log when no wake
+/// arrived (§11a.6).
 ///
 /// The wake is the prompt path. This only covers a notification missed while
 /// the replica's one listener was reconnecting, so it is far slower than the
@@ -478,8 +478,8 @@ pub async fn session_events_with_ping(
     let frames = async_stream::stream! {
         use futures::StreamExt;
         let mut finalized = std::collections::HashMap::<(u32, u32), std::collections::HashSet<String>>::new();
-        // The log grows by NOTIFY (§11a.6). This interval only backstops a
-        // notification missed while the replica's listener was reconnecting.
+        // The log grows by wake (§11a.6). This interval only backstops a
+        // wake missed while the replica's subscription was reconnecting.
         let mut backstop = tokio::time::interval(backstop_period);
         backstop.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
