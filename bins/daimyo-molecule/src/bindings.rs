@@ -12,9 +12,15 @@ use daimyo_types::crd::GitAccess;
 use daimyo_types::git_pattern::RepoPattern;
 use daimyo_types::grants::{GrantCredential, IssuedGrant};
 use daimyo_types::tool_policy::ToolDecision;
+use futures::future::Either;
 use molecule_host::hooks::{
     ApprovalPayload, Control, ControlSource, DeltaKind, Event, EventSink, GitConnection, GitRemote,
     GitService, PolicyHook, PolicyVerdict, ToolCall, ToolProvider, ToolSpec,
+};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
+    StreamableHttpPostResponse,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
@@ -273,6 +279,127 @@ type McpClient =
 /// instead: an entry whose refresh never ends would never be refreshed again.
 const MCP_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a session keeps an MCP client it is not using. Releasing it ends
+/// the server-side session (rmcp sends the Streamable-HTTP `DELETE`), so an
+/// idle run holds no gateway sessions: the LiteLLM MCP gateway caps one
+/// caller (every agent of an org shares its key) at 100 live sessions and
+/// refuses new `initialize`s once they are all in use.
+const MCP_CLIENT_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// rmcp's Streamable-HTTP client without the standalone notification stream.
+///
+/// A standalone `GET` stream stays open for the whole MCP session, and the
+/// LiteLLM MCP gateway counts it as a request in flight, so a session holding
+/// one can never be evicted and the gateway's per-caller session cap fills.
+/// Declining it the way a server's 405 does keeps request/response traffic
+/// intact; resuming an interrupted POST response (`last_event_id` set) still
+/// goes through. Server-pushed notifications on that stream are given up.
+#[derive(Clone)]
+struct NoStandaloneStream<C>(C);
+
+impl<C: StreamableHttpClient> StreamableHttpClient for NoStandaloneStream<C> {
+    type Error = C::Error;
+
+    fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: rmcp::model::ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> impl Future<Output = Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>>>
+    + Send
+    + '_ {
+        self.0
+            .post_message(uri, message, session_id, auth_header, custom_headers)
+    }
+
+    fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: rmcp::model::ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> impl Future<Output = Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>>>
+    + Send
+    + '_ {
+        self.0.post_message_with_max_sse_event_size(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            max_sse_event_size,
+        )
+    }
+
+    fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> impl Future<Output = Result<(), StreamableHttpError<Self::Error>>> + Send + '_ {
+        self.0
+            .delete_session(uri, session_id, auth_header, custom_headers)
+    }
+
+    fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> impl Future<Output = Result<SseStream, StreamableHttpError<Self::Error>>> + Send + '_ {
+        // The inner future is the client's own (`Send`); borrowing `self` in
+        // an async block instead would need `C: Sync`.
+        if last_event_id.is_none() {
+            return Either::Left(futures::future::ready(Err(
+                StreamableHttpError::ServerDoesNotSupportSse,
+            )));
+        }
+        Either::Right(self.0.get_stream(
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
+        ))
+    }
+
+    fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> impl Future<Output = Result<SseStream, StreamableHttpError<Self::Error>>> + Send + '_ {
+        if last_event_id.is_none() {
+            return Either::Left(futures::future::ready(Err(
+                StreamableHttpError::ServerDoesNotSupportSse,
+            )));
+        }
+        Either::Right(self.0.get_stream_with_max_sse_event_size(
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
+            max_sse_event_size,
+        ))
+    }
+}
+
+type SseStream = futures::stream::BoxStream<
+    'static,
+    Result<sse_stream::Sse, rmcp::transport::streamable_http_client::SseError>,
+>;
+
 /// One MCP grant as the current set describes it.
 #[derive(Clone)]
 struct McpTarget {
@@ -289,6 +416,14 @@ struct McpState {
     client: Option<Arc<McpClient>>,
 }
 
+/// How a slot's client is being used: calls in flight and the last finish.
+/// Changed only while `state` is held, so the idle release and a new lease
+/// never race.
+struct Usage {
+    in_flight: usize,
+    last_used: tokio::time::Instant,
+}
+
 /// One server's slot. `state` is held while connecting, so one server
 /// connects at most once at a time and other servers are never blocked by
 /// it; it is never held while listing or calling. `listing` makes
@@ -299,6 +434,35 @@ struct McpSlot {
     /// The shared-cache key of the grant's current upstream, readable
     /// without `state`.
     key: std::sync::Mutex<McpCacheKey>,
+    usage: std::sync::Mutex<Usage>,
+    /// How long an unused client is kept ([`MCP_CLIENT_IDLE`]).
+    idle: std::time::Duration,
+}
+
+/// A client in use: counted in flight until dropped, then released once the
+/// slot has been idle for its idle period.
+struct Lease {
+    slot: Arc<McpSlot>,
+    client: Arc<McpClient>,
+}
+
+impl std::ops::Deref for Lease {
+    type Target = McpClient;
+
+    fn deref(&self) -> &McpClient {
+        &self.client
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        {
+            let mut usage = self.slot.usage();
+            usage.in_flight -= 1;
+            usage.last_used = tokio::time::Instant::now();
+        }
+        McpSlot::release_when_idle(self.slot.clone(), self.client.clone());
+    }
 }
 
 impl McpSlot {
@@ -309,6 +473,11 @@ impl McpSlot {
             .clone()
     }
 
+    fn usage(&self) -> std::sync::MutexGuard<'_, Usage> {
+        self.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     /// Brings `state` in line with `target`: a new upstream is another
     /// server, so its client goes; a rotated credential also retires the
     /// client, which sends the credential it was connected with.
@@ -323,14 +492,28 @@ impl McpSlot {
         }
     }
 
-    /// The connected client of `target`, connecting on first use or after
-    /// the grant changed. Other servers connect meanwhile.
-    async fn client(&self, target: &McpTarget) -> anyhow::Result<Arc<McpClient>> {
+    /// The connected client of `target` for one use, connecting on first use
+    /// or after the grant changed. Other servers connect meanwhile.
+    async fn lease(self: &Arc<Self>, target: &McpTarget) -> anyhow::Result<Lease> {
         let mut state = self.state.lock().await;
         Self::sync(&mut state, target);
-        if let Some(client) = &state.client {
-            return Ok(client.clone());
-        }
+        let client = match &state.client {
+            Some(client) => client.clone(),
+            None => {
+                let client = Arc::new(Self::connect(target).await?);
+                state.client = Some(client.clone());
+                client
+            }
+        };
+        // Counted under `state`, so an idle release cannot take it now.
+        self.usage().in_flight += 1;
+        Ok(Lease {
+            slot: self.clone(),
+            client,
+        })
+    }
+
+    async fn connect(target: &McpTarget) -> anyhow::Result<McpClient> {
         let mut headers = HashMap::new();
         if let Some(credential) = &target.credential {
             headers.insert(
@@ -338,21 +521,47 @@ impl McpSlot {
                 http::HeaderValue::try_from(credential.token.expose())?,
             );
         }
-        use rmcp::transport::streamable_http_client::{
-            StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
-        };
+        // rmcp's own reqwest settings: no idle pooling, no redirects (custom
+        // headers must not be replayed to a redirect target).
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         let config = StreamableHttpClientTransportConfig::with_uri(target.upstream.to_string())
             .custom_headers(headers);
-        let transport = StreamableHttpClientTransport::from_config(config);
-        let client = Arc::new(
-            rmcp::service::serve_client(rmcp::model::ClientConfig::default(), transport)
-                .await
-                .map_err(|error| {
-                    anyhow::anyhow!("connecting to MCP grant {}: {error}", target.name)
-                })?,
-        );
-        state.client = Some(client.clone());
-        Ok(client)
+        let transport =
+            StreamableHttpClientTransport::with_client(NoStandaloneStream(http), config);
+        rmcp::service::serve_client(rmcp::model::ClientConfig::default(), transport)
+            .await
+            .map_err(|error| anyhow::anyhow!("connecting to MCP grant {}: {error}", target.name))
+    }
+
+    /// After the idle period, releases `client` if nothing used the slot
+    /// since: the slot forgets it and its MCP session ends. A client that
+    /// was replaced meanwhile is ended once its last user drops it.
+    fn release_when_idle(slot: Arc<Self>, client: Arc<McpClient>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            tokio::time::sleep(slot.idle).await;
+            let mut state = slot.state.lock().await;
+            {
+                let usage = slot.usage();
+                if usage.in_flight > 0 || usage.last_used.elapsed() < slot.idle {
+                    return;
+                }
+            }
+            if state
+                .client
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &client))
+            {
+                state.client = None;
+                drop(state);
+                client.cancellation_token().cancel();
+            }
+        });
     }
 
     /// Forgets the client after a failure of `failed`, unless something
@@ -373,13 +582,13 @@ impl McpSlot {
     /// that restarted reconnects) and the shared entry. With `reuse`, a list
     /// another fetch stored while this one waited is returned instead.
     async fn fetch(
-        &self,
+        self: &Arc<Self>,
         cache: &McpToolCache,
         target: &McpTarget,
         key: &McpCacheKey,
         reuse: bool,
     ) -> anyhow::Result<Arc<Vec<rmcp::model::Tool>>> {
-        let client = match self.client(target).await {
+        let client = match self.lease(target).await {
             Ok(client) => client,
             Err(error) => {
                 cache.remove(key);
@@ -399,7 +608,7 @@ impl McpSlot {
             }
             Err(error) => {
                 cache.remove(key);
-                self.evict(&client).await;
+                self.evict(&client.client).await;
                 Err(error.into())
             }
         }
@@ -424,6 +633,8 @@ pub struct McpTools {
     grants: Arc<GrantsCell>,
     scope: McpScope,
     cache: Arc<McpToolCache>,
+    /// How long a session keeps an MCP client it is not using.
+    client_idle: std::time::Duration,
     /// Held only to look up or insert a slot, never across an await.
     slots: std::sync::Mutex<HashMap<String, Arc<McpSlot>>>,
 }
@@ -436,6 +647,7 @@ impl McpTools {
             grants,
             scope,
             cache,
+            client_idle: MCP_CLIENT_IDLE,
             slots: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -498,6 +710,11 @@ impl McpTools {
                     }),
                     listing: Mutex::new(()),
                     key: std::sync::Mutex::new(key.clone()),
+                    usage: std::sync::Mutex::new(Usage {
+                        in_flight: 0,
+                        last_used: tokio::time::Instant::now(),
+                    }),
+                    idle: self.client_idle,
                 })
             })
             .clone();
@@ -611,7 +828,7 @@ impl ToolProvider for McpTools {
             .ok_or_else(|| anyhow::anyhow!("no MCP grant named {server}"))?;
         let key = self.key(&target);
         let slot = self.slot(&target, &key);
-        let client = match slot.client(&target).await {
+        let client = match slot.lease(&target).await {
             Ok(client) => client,
             Err(error) => {
                 self.cache.remove(&key);
@@ -627,7 +844,7 @@ impl ToolProvider for McpTools {
             Ok(result) => result,
             Err(error) => {
                 self.cache.remove(&key);
-                slot.evict(&client).await;
+                slot.evict(&client.client).await;
                 return Err(error.into());
             }
         };
@@ -1001,6 +1218,12 @@ mod tests {
         calls: std::sync::atomic::AtomicUsize,
         /// The `authorization` header of the latest request.
         authorization: std::sync::Mutex<Option<String>>,
+        /// Standalone notification streams opened (`GET /mcp`).
+        gets: std::sync::atomic::AtomicUsize,
+        /// Sessions ended (`DELETE /mcp`).
+        deletes: std::sync::atomic::AtomicUsize,
+        /// Delay before answering `tools/call`, in milliseconds.
+        call_delay_ms: std::sync::atomic::AtomicU64,
     }
 
     impl FakeMcp {
@@ -1047,6 +1270,10 @@ mod tests {
             }
             Some("tools/call") => {
                 fake.calls.fetch_add(1, SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    fake.call_delay_ms.load(SeqCst),
+                ))
+                .await;
                 if fake.failing_calls.load(SeqCst) {
                     return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
@@ -1054,8 +1281,34 @@ mod tests {
             }
             _ => return axum::http::StatusCode::ACCEPTED.into_response(),
         };
-        axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "result": result}))
-            .into_response()
+        let mut response = axum::Json(
+            serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "result": result}),
+        )
+        .into_response();
+        // A stateful server: the session id makes the client open the
+        // standalone stream and end the session with a DELETE.
+        if message["method"] == "initialize" {
+            response.headers_mut().insert(
+                "mcp-session-id",
+                axum::http::HeaderValue::from_static("fake-session"),
+            );
+        }
+        response
+    }
+
+    async fn fake_mcp_stream(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeMcp>>,
+    ) -> axum::http::StatusCode {
+        fake.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        axum::http::StatusCode::METHOD_NOT_ALLOWED
+    }
+
+    async fn fake_mcp_end(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeMcp>>,
+    ) -> axum::http::StatusCode {
+        fake.deletes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        axum::http::StatusCode::OK
     }
 
     async fn fake_mcp(tool: &str, connect_delay: std::time::Duration) -> (Arc<FakeMcp>, url::Url) {
@@ -1065,7 +1318,12 @@ mod tests {
             ..FakeMcp::default()
         });
         let app = axum::Router::new()
-            .route("/mcp", axum::routing::post(fake_mcp_answer))
+            .route(
+                "/mcp",
+                axum::routing::post(fake_mcp_answer)
+                    .get(fake_mcp_stream)
+                    .delete(fake_mcp_end),
+            )
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap())
@@ -1115,6 +1373,14 @@ mod tests {
     /// A session of agent `acme/web/bot` with a cache of its own.
     fn mcp_tools(grants: Arc<GrantsCell>) -> McpTools {
         McpTools::new(grants, test_scope("acme", "web", "bot"), Arc::default())
+    }
+
+    impl McpTools {
+        /// Releases unused clients after `idle` instead of [`MCP_CLIENT_IDLE`].
+        fn with_client_idle(mut self, idle: std::time::Duration) -> Self {
+            self.client_idle = idle;
+            self
+        }
     }
 
     /// A session of `scope` over the shared `cache`.
@@ -1222,6 +1488,73 @@ mod tests {
             assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__two"]);
             assert_eq!(FakeMcp::count(&second.lists), 2);
             assert_eq!(FakeMcp::count(&first.lists), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_mcp_client_never_opens_the_standalone_stream() {
+        bounded(async {
+            let (fake, url) = fake_mcp("search", std::time::Duration::ZERO).await;
+            let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![mcp_grant(
+                "web", &url, None,
+            )])));
+            let mcp = mcp_tools(grants);
+            mcp.list().await.unwrap();
+            let text = mcp
+                .invoke("mcp__web__search".to_owned(), "{}".to_owned())
+                .await
+                .unwrap();
+            assert_eq!(text, "ok");
+            // rmcp would open the stream right after `initialized`.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(FakeMcp::count(&fake.gets), 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_mcp_client_ends_its_session_and_the_next_call_reconnects() {
+        bounded(async {
+            let (fake, url) = fake_mcp("search", std::time::Duration::ZERO).await;
+            let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![mcp_grant(
+                "web", &url, None,
+            )])));
+            let mcp = mcp_tools(grants).with_client_idle(std::time::Duration::from_millis(100));
+            mcp.invoke("mcp__web__search".to_owned(), "{}".to_owned())
+                .await
+                .unwrap();
+            assert_eq!(FakeMcp::count(&fake.initializes), 1);
+            eventually(|| FakeMcp::count(&fake.deletes) == 1).await;
+
+            mcp.invoke("mcp__web__search".to_owned(), "{}".to_owned())
+                .await
+                .unwrap();
+            assert_eq!(FakeMcp::count(&fake.initializes), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_mcp_call_in_flight_keeps_its_client() {
+        bounded(async {
+            use std::sync::atomic::Ordering::SeqCst;
+            let (fake, url) = fake_mcp("search", std::time::Duration::ZERO).await;
+            fake.call_delay_ms.store(400, SeqCst);
+            let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![mcp_grant(
+                "web", &url, None,
+            )])));
+            let mcp = mcp_tools(grants).with_client_idle(std::time::Duration::from_millis(100));
+            // The list's release fires while the slower call is in flight.
+            mcp.list().await.unwrap();
+            let text = mcp
+                .invoke("mcp__web__search".to_owned(), "{}".to_owned())
+                .await
+                .unwrap();
+            assert_eq!(text, "ok");
+            assert_eq!(FakeMcp::count(&fake.deletes), 0);
+            assert_eq!(FakeMcp::count(&fake.initializes), 1);
+            eventually(|| FakeMcp::count(&fake.deletes) == 1).await;
         })
         .await;
     }
