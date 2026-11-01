@@ -783,15 +783,19 @@ impl Guard {
                     // hot and relaunches, and with nothing queued the session
                     // goes cold and the next message cold-resumes from the
                     // journal.
+                    // `note_pod_gone` cleared the handle, so `url` names the
+                    // dead pod: anything but going cold relaunches before the
+                    // next turn is driven. Driving a turn at the stale URL
+                    // leaves it `starting` with no handle to locate, and the
+                    // next holder neither redelivers nor adopts it.
                     let resuming = self.note_pod_gone().await?;
-                    if resuming {
-                        let Some(relaunched) = self.ensure_pod().await? else {
-                            return Ok(());
-                        };
-                        url = relaunched;
-                    } else if self.go_cold_unless_queued(None).await? {
+                    if !resuming && self.go_cold_unless_queued(None).await? {
                         return Ok(());
                     }
+                    let Some(relaunched) = self.ensure_pod().await? else {
+                        return Ok(());
+                    };
+                    url = relaunched;
                 }
                 None => {
                     let now = Utc::now();
