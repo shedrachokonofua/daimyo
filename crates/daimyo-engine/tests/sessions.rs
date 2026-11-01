@@ -3172,6 +3172,114 @@ async fn a_message_to_a_vanished_pod_relaunches_instead_of_losing_the_turn() {
     assert_eq!(restored, 1, "the relaunch restores the saved workspace");
 }
 
+/// A [`DyingBackend`] whose next `finish`, once armed, first hands the test a
+/// moment to queue a turn: the idle watch removes a vanished pod in its
+/// lost-pod path, so the go-cold check that follows finds that turn queued.
+struct QueueDuringPodLoss {
+    inner: Arc<DyingBackend>,
+    armed: std::sync::atomic::AtomicBool,
+    loss: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[async_trait]
+impl Backend for QueueDuringPodLoss {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.inner.start(spec).await
+    }
+
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let (queued, wait) = tokio::sync::oneshot::channel();
+            self.loss.send(queued).expect("the test listens");
+            wait.await.expect("the test queued a turn");
+        }
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// The idle watch finds the pod gone, and a turn is queued before it decides
+/// to go cold: the session stays hot and that turn runs on a relaunched pod.
+/// Driving it at the dead pod's cached URL instead left it `starting` with
+/// no pod handle, a turn no later supervisor redelivered, adopted or let be
+/// canceled (2026-11-01, a rewind racing the watch).
+#[tokio::test]
+async fn a_turn_queued_while_the_idle_watch_handles_a_vanished_pod_runs_on_a_relaunch() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let (loss, mut losses) = tokio::sync::mpsc::unbounded_channel();
+    let backend = Arc::new(QueueDuringPodLoss {
+        inner: DyingBackend::new(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        loss,
+    });
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60);
+        cfg.lease_renew = Duration::from_millis(100);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let hot = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let handle = Handle(hot.pod_handle.expect("a pod"));
+    backend
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    backend.inner.finish(&handle).await.expect("pod removed");
+
+    let queued = tokio::time::timeout(Duration::from_secs(10), losses.recv())
+        .await
+        .expect("the idle watch found the pod gone")
+        .expect("the backend signals the loss");
+    send(&sessions, &harness, &created.id, 2).await;
+    queued.send(()).expect("the watch waits");
+
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    let row = harness.row(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert_eq!(row.state, SessionState::Hot, "the queued turn kept the session hot");
+    assert!(row.pod_handle.is_some(), "the turn ran on a relaunched pod: {row:?}");
+}
+
 /// A locate error is not a vanished pod: the session stays hot, handle and
 /// grants included, and the next heartbeat tries again (§11a.2).
 #[tokio::test]
