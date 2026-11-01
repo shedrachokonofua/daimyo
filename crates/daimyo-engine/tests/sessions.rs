@@ -3276,8 +3276,15 @@ async fn a_turn_queued_while_the_idle_watch_handles_a_vanished_pod_runs_on_a_rel
     engine.await.expect("stops");
     let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
     assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
-    assert_eq!(row.state, SessionState::Hot, "the queued turn kept the session hot");
-    assert!(row.pod_handle.is_some(), "the turn ran on a relaunched pod: {row:?}");
+    assert_eq!(
+        row.state,
+        SessionState::Hot,
+        "the queued turn kept the session hot"
+    );
+    assert!(
+        row.pod_handle.is_some(),
+        "the turn ran on a relaunched pod: {row:?}"
+    );
 }
 
 /// A locate error is not a vanished pod: the session stays hot, handle and
