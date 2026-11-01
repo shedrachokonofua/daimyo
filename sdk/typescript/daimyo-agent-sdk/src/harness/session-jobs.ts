@@ -204,8 +204,19 @@ export class SessionJobs {
     const eventId = this.lastReport.get(id);
     if (eventId === undefined) return true;
     if (this.spool.acceptedEvent(eventId)) return true;
-    if (this.spool.refusedReports().some((report) => report.eventId === eventId)) return false;
+    if (this.refused(nativeId)) return false;
     return !this.spool.queued().some((report) => report.eventId === eventId);
+  }
+
+  /**
+   * Whether the engine permanently refused `nativeId`'s latest report. The
+   * refusal is final: no retry registers it, and the launch gate already
+   * answered the native launcher with it.
+   */
+  refused(nativeId: string): boolean {
+    const id = this.byNative.get(nativeId);
+    const eventId = id === undefined ? undefined : this.lastReport.get(id);
+    return eventId !== undefined && this.spool.refusedReports().some((report) => report.eventId === eventId);
   }
 
   /**

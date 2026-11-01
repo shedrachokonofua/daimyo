@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { claudeNativeJobs, observeClaudeTask, ompJobEvent, readClaudeOutput, type ClaudeTask } from "../src/harness/native-jobs.ts";
+import { claudeNativeJobs, observeClaudeTask, ompJobEvent, ompNativeJobs, readClaudeOutput, type ClaudeTask } from "../src/harness/native-jobs.ts";
 import type { SessionProcess } from "../src/harness/session-process.ts";
 import { SessionJobs } from "../src/harness/session-jobs.ts";
 import { JobSpool } from "../src/harness/job-spool.ts";
@@ -41,20 +41,31 @@ describe("omp lifecycle frames", () => {
     expect(observed?.job.parentJobId).toBeUndefined();
   });
 
-  test("a nested frame names the registered parent and a non-job frame is ignored", () => {
-    const observed = ompJobEvent(
-      {
-        type: "daimyo_job",
-        job: { nativeId: "bg_child", kind: "agent", state: "running", parentNativeId: "bg_parent", ready: false },
-      },
+  test("a nested frame names its parent by the engine's job key, not the native id", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "daimyo-native-jobs-"));
+    directories.push(directory);
+    const posted: Record<string, unknown>[] = [];
+    const spool = new JobSpool(join(directory, "spool.json"), "session-1", "gen-1", async (report) => {
+      posted.push(JSON.parse(JSON.stringify(report.job)) as Record<string, unknown>);
+      return "accepted" as const;
+    });
+    const jobs = new SessionJobs("session-1", "gen-1", spool, ompNativeJobs(claudeProcess([]), "session-1", "gen-1", { task: "task-1", turn: 3 }));
+    const frame = (nativeId: string, parentNativeId?: string) => ompJobEvent(
+      { type: "daimyo_job", job: { nativeId, kind: "agent", state: "running", parentNativeId, ready: false } },
       "session-1",
       "gen-1",
       { task: "task-1", turn: 3 },
-      (nativeId) => (nativeId === "bg_parent" ? "stored-parent" : undefined),
-    );
-    expect(observed?.job.kind).toBe("subagent");
-    expect(observed?.job.parentJobId).toBe("stored-parent");
+      (native) => jobs.idForNative(native),
+    )!;
+    await jobs.observe(frame("Research"));
+    await jobs.observe(frame("Research.ClusterA", "Research"));
+    // The engine stores and resolves jobs by `scoped_job_id(session, generation, nativeId)`.
+    expect(posted.map((job) => [job["id"], job["parentJobId"]])).toEqual([
+      ["job-session-1-gen-1-Research", undefined],
+      ["job-session-1-gen-1-Research.ClusterA", "job-session-1-gen-1-Research"],
+    ]);
     expect(ompJobEvent({ type: "message_update" }, "session-1", "gen-1", { task: "task-1", turn: 3 })).toBeUndefined();
+    spool.close();
   });
 });
 

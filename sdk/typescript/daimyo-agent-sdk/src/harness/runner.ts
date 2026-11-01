@@ -780,6 +780,9 @@ async function runCli(
    * stream has not named yet, then wait for every job's latest report to be
    * durably accepted. A transient failure stays in the spool and this waits
    * for its retry; it never reports a registration the engine did not accept.
+   * A permanently refused job is skipped: no wait can register it, its launch
+   * gate already answered with the refusal, and failing here would fail every
+   * later turn of the session for one job.
    */
   const registrationFlush = async (jobs: SessionJobs): Promise<void> => {
     const inventory = await jobs.nativeList();
@@ -789,7 +792,7 @@ async function runCli(
         await jobs.observe({ eventId: `adopt:${adopted.nativeId}:${adopted.state}`, job: adopted });
       }),
     );
-    await Promise.all(jobs.list().map((job) => jobs.registrationOf(job.nativeId, ctx.signal)));
+    await Promise.all(jobs.list().filter((job) => !jobs.refused(job.nativeId)).map((job) => jobs.registrationOf(job.nativeId, ctx.signal)));
   };
   const onLine = (rec: Record<string, unknown>): void => {
     if (halt !== undefined) return;
@@ -929,7 +932,9 @@ async function runCli(
     // A reply closed by `agent_end awaitingAsyncWork` must not end before
     // every adopted job's latest report is queued durably: otherwise the
     // engine can observe an idle session before it knows the work exists.
-    if (jobs !== undefined) {
+    // A halted turn already killed its CLI and fails with the halt reason;
+    // a flush would only replace that reason with "CLI is not running".
+    if (jobs !== undefined && halt === undefined) {
       try { await registrationFlush(jobs); }
       catch (error) { if (!ctx.signal.aborted) throw error; }
       if (session !== undefined && entry !== undefined) hot.set(session.id, entry);

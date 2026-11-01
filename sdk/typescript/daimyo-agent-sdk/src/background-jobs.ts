@@ -188,6 +188,15 @@ export const JOB_GENERATION = "DAIMYO_JOB_GENERATION";
  */
 export const ENGINE_GENERATION = "engine";
 
+/**
+ * Stable id of one native job of one session generation: the engine's
+ * primary key (`scoped_job_id`). A report's `id` and a nested job's
+ * `parentJobId` must use it; the engine never resolves a native id.
+ */
+export function scopedJobId(session: string, generation: string, nativeId: string): string {
+  return `job-${session}-${generation}-${nativeId}`;
+}
+
 /** Loopback route a CLI harness posts lifecycle reports to. */
 export const JOB_EVENTS_PORT = 15003;
 

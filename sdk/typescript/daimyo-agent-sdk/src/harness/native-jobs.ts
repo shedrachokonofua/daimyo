@@ -9,6 +9,7 @@ import { readFile } from "node:fs/promises";
 import {
   JOB_OUTPUT_LIMIT,
   parseJobOutputSnapshot,
+  scopedJobId,
   type BackgroundJob,
   type JobDelivery,
   type JobKind,
@@ -76,7 +77,7 @@ function wireOf(value: unknown): Wire {
 /** Fill the origin the engine stamps. The native wire cannot choose it. */
 export function stampJob(wire: Wire, session: string, generation: string, originTask: string, originTurn: number, parentToolCallId: string, parentJobId?: string): BackgroundJob {
   const job: BackgroundJob = {
-    id: wire.nativeId,
+    id: scopedJobId(session, generation, wire.nativeId),
     session,
     generation,
     nativeId: wire.nativeId,

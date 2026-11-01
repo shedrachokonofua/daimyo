@@ -13,7 +13,7 @@ function setup() {
   const dir = mkdtempSync(join(tmpdir(), "daimyo-claude-hooks-"));
   const ack = Promise.withResolvers<void>();
   const reports: string[] = [];
-  const spool = new JobSpool(jobSpoolPath(dir, "s1"), "s1", "g1", async (report) => { reports.push(report.job.id); await ack.promise; return "accepted"; });
+  const spool = new JobSpool(jobSpoolPath(dir, "s1"), "s1", "g1", async (report) => { reports.push(report.job.nativeId); await ack.promise; return "accepted"; });
   const native: NativeJobs = { kind: "claude-code", kinds: ["subagent", "command"], async list() { return []; }, async output() { throw new Error("unused"); }, async stop() { throw new Error("unused"); }, async deliver() { return []; } };
   const jobs = new SessionJobs("s1", "g1", spool, native);
   const tasks = new Map<string, ClaudeTask>();
