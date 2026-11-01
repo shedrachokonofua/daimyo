@@ -20,6 +20,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::grants::{Current, GrantsCell};
+use crate::mcp_cache::{McpCacheKey, McpScope, McpToolCache};
 
 /// Prefix of an MCP tool's name as the model sees it: `mcp__<grant>__<tool>`,
 /// the spelling the sidecar's journal already splits (§8.7).
@@ -268,23 +269,24 @@ fn allowed(current: &Current, server: &str, tool: &str) -> bool {
 type McpClient =
     rmcp::service::RunningService<rmcp::service::RoleClient, rmcp::model::ClientConfig>;
 
+/// How long a background refresh may run before its cache entry is dropped
+/// instead: an entry whose refresh never ends would never be refreshed again.
+const MCP_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// One MCP grant as the current set describes it.
+#[derive(Clone)]
 struct McpTarget {
     name: String,
     upstream: url::Url,
     credential: Option<GrantCredential>,
 }
 
-/// What the run holds for one MCP grant: the connection and the tool list
-/// its server returned.
+/// What the session holds for one MCP grant: the connection.
 struct McpState {
     upstream: url::Url,
     /// The credential the client was connected with.
     credential: Option<GrantCredential>,
     client: Option<Arc<McpClient>>,
-    /// The server's raw tool list (no allowlist applied), kept for the
-    /// session until the grant changes or the server fails.
-    tools: Option<Arc<Vec<rmcp::model::Tool>>>,
 }
 
 /// One server's slot. `state` is held while connecting, so one server
@@ -294,28 +296,146 @@ struct McpState {
 struct McpSlot {
     state: Mutex<McpState>,
     listing: Mutex<()>,
+    /// The shared-cache key of the grant's current upstream, readable
+    /// without `state`.
+    key: std::sync::Mutex<McpCacheKey>,
+}
+
+impl McpSlot {
+    fn key(&self) -> McpCacheKey {
+        self.key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Brings `state` in line with `target`: a new upstream is another
+    /// server, so its client goes; a rotated credential also retires the
+    /// client, which sends the credential it was connected with.
+    fn sync(state: &mut McpState, target: &McpTarget) {
+        if state.upstream != target.upstream {
+            state.upstream = target.upstream.clone();
+            state.credential = target.credential.clone();
+            state.client = None;
+        } else if state.credential != target.credential {
+            state.credential = target.credential.clone();
+            state.client = None;
+        }
+    }
+
+    /// The connected client of `target`, connecting on first use or after
+    /// the grant changed. Other servers connect meanwhile.
+    async fn client(&self, target: &McpTarget) -> anyhow::Result<Arc<McpClient>> {
+        let mut state = self.state.lock().await;
+        Self::sync(&mut state, target);
+        if let Some(client) = &state.client {
+            return Ok(client.clone());
+        }
+        let mut headers = HashMap::new();
+        if let Some(credential) = &target.credential {
+            headers.insert(
+                http::HeaderName::try_from(credential.header.as_str())?,
+                http::HeaderValue::try_from(credential.token.expose())?,
+            );
+        }
+        use rmcp::transport::streamable_http_client::{
+            StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+        };
+        let config = StreamableHttpClientTransportConfig::with_uri(target.upstream.to_string())
+            .custom_headers(headers);
+        let transport = StreamableHttpClientTransport::from_config(config);
+        let client = Arc::new(
+            rmcp::service::serve_client(rmcp::model::ClientConfig::default(), transport)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("connecting to MCP grant {}: {error}", target.name)
+                })?,
+        );
+        state.client = Some(client.clone());
+        Ok(client)
+    }
+
+    /// Forgets the client after a failure of `failed`, unless something
+    /// already replaced it.
+    async fn evict(&self, failed: &Arc<McpClient>) {
+        let mut state = self.state.lock().await;
+        if state
+            .client
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, failed))
+        {
+            state.client = None;
+        }
+    }
+
+    /// Fetches `target`'s raw tool list through this session's connection
+    /// and stores it in `cache`. A failure drops both the client (a server
+    /// that restarted reconnects) and the shared entry. With `reuse`, a list
+    /// another fetch stored while this one waited is returned instead.
+    async fn fetch(
+        &self,
+        cache: &McpToolCache,
+        target: &McpTarget,
+        key: &McpCacheKey,
+        reuse: bool,
+    ) -> anyhow::Result<Arc<Vec<rmcp::model::Tool>>> {
+        let client = match self.client(target).await {
+            Ok(client) => client,
+            Err(error) => {
+                cache.remove(key);
+                return Err(error);
+            }
+        };
+        // Concurrent lists share one fetch; the late one finds the cache.
+        let _listing = self.listing.lock().await;
+        if reuse && let Some(tools) = cache.peek(key) {
+            return Ok(tools);
+        }
+        match client.list_all_tools().await {
+            Ok(tools) => {
+                let tools = Arc::new(tools);
+                cache.put(key.clone(), tools.clone());
+                Ok(tools)
+            }
+            Err(error) => {
+                cache.remove(key);
+                self.evict(&client).await;
+                Err(error.into())
+            }
+        }
+    }
 }
 
 /// `molecule:tools`: the run's MCP grants, listed and called through an MCP
 /// client holding each grant's credential (§9.1).
 ///
-/// Servers connect and list concurrently, and each server's raw tool list is
-/// cached for the session: the allowlist and policy are applied from the
-/// current grants at every list, so they need no refetch. A server's client
-/// and tools are dropped when its grant disappears, its upstream changes, or
-/// a list or call fails. A rotated credential reconnects the client (the
-/// credential is a header fixed at connect) and keeps the tool list.
+/// Servers connect and list concurrently. Each server's raw tool list lives
+/// in the runner-wide [`McpToolCache`], shared by every session of the same
+/// org, project and agent: a cached list is served with no network I/O, even
+/// before this session has connected, and one older than the cache's TTL is
+/// refreshed in the background through this session's connection. The
+/// allowlist and policy are applied from the current grants at every list,
+/// so they need no refetch. Clients are per session and connect on first
+/// use with the session's credential. A list or call that fails drops the
+/// server's client and its shared list; a changed upstream is another cache
+/// key. A rotated credential reconnects the client (the credential is a
+/// header fixed at connect) and keeps the tool list.
 pub struct McpTools {
     grants: Arc<GrantsCell>,
+    scope: McpScope,
+    cache: Arc<McpToolCache>,
     /// Held only to look up or insert a slot, never across an await.
     slots: std::sync::Mutex<HashMap<String, Arc<McpSlot>>>,
 }
 
 impl McpTools {
-    /// Serves the MCP grants in `grants`.
-    pub fn new(grants: Arc<GrantsCell>) -> Self {
+    /// Serves the MCP grants in `grants` for the agent `scope`, sharing tool
+    /// lists through `cache`.
+    pub fn new(grants: Arc<GrantsCell>, scope: McpScope, cache: Arc<McpToolCache>) -> Self {
         Self {
             grants,
+            scope,
+            cache,
             slots: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -352,15 +472,22 @@ impl McpTools {
             .collect()
     }
 
+    /// The shared-cache key of `target`: no credential in it.
+    fn key(&self, target: &McpTarget) -> McpCacheKey {
+        McpCacheKey::new(&self.scope, &target.name, &target.upstream)
+    }
+
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<McpSlot>>> {
         self.slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The slot of `target`, created empty on first use.
-    fn slot(&self, target: &McpTarget) -> Arc<McpSlot> {
-        self.slots()
+    /// The slot of `target`, created empty on first use, and noting the
+    /// cache key `target` has now.
+    fn slot(&self, target: &McpTarget, key: &McpCacheKey) -> Arc<McpSlot> {
+        let slot = self
+            .slots()
             .entry(target.name.clone())
             .or_insert_with(|| {
                 Arc::new(McpSlot {
@@ -368,122 +495,64 @@ impl McpTools {
                         upstream: target.upstream.clone(),
                         credential: target.credential.clone(),
                         client: None,
-                        tools: None,
                     }),
                     listing: Mutex::new(()),
+                    key: std::sync::Mutex::new(key.clone()),
                 })
             })
-            .clone()
+            .clone();
+        *slot
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = key.clone();
+        slot
     }
 
-    /// Forgets the servers whose grant is gone.
+    /// Forgets the servers whose grant is gone, and their shared lists.
     fn retain_granted(&self, targets: &[McpTarget]) {
-        self.slots()
-            .retain(|name, _| targets.iter().any(|target| target.name == *name));
+        self.slots().retain(|name, slot| {
+            let granted = targets.iter().any(|target| target.name == *name);
+            if !granted {
+                self.cache.remove(&slot.key());
+            }
+            granted
+        });
     }
 
-    /// Brings `state` in line with `target`: a new upstream is another server,
-    /// so its client and tools go; a rotated credential only retires the
-    /// client, which sends the credential it was connected with.
-    fn sync(state: &mut McpState, target: &McpTarget) {
-        if state.upstream != target.upstream {
-            state.upstream = target.upstream.clone();
-            state.credential = target.credential.clone();
-            state.client = None;
-            state.tools = None;
-        } else if state.credential != target.credential {
-            state.credential = target.credential.clone();
-            state.client = None;
-        }
-    }
-
-    /// The connected client of `target`, connecting on first use or after
-    /// the grant changed. Other servers connect meanwhile.
-    async fn client(&self, target: &McpTarget) -> anyhow::Result<Arc<McpClient>> {
-        let slot = self.slot(target);
-        let mut state = slot.state.lock().await;
-        Self::sync(&mut state, target);
-        if let Some(client) = &state.client {
-            return Ok(client.clone());
-        }
-        let mut headers = HashMap::new();
-        if let Some(credential) = &target.credential {
-            headers.insert(
-                http::HeaderName::try_from(credential.header.as_str())?,
-                http::HeaderValue::try_from(credential.token.expose())?,
-            );
-        }
-        use rmcp::transport::streamable_http_client::{
-            StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
-        };
-        let config = StreamableHttpClientTransportConfig::with_uri(target.upstream.to_string())
-            .custom_headers(headers);
-        let transport = StreamableHttpClientTransport::from_config(config);
-        let client = Arc::new(
-            rmcp::service::serve_client(rmcp::model::ClientConfig::default(), transport)
-                .await
-                .map_err(|error| {
-                    anyhow::anyhow!("connecting to MCP grant {}: {error}", target.name)
-                })?,
-        );
-        state.client = Some(client.clone());
-        Ok(client)
-    }
-
-    /// The raw tool list of `target`: cached, else fetched once.
+    /// The raw tool list of `target`: the shared cache's, else fetched once.
     async fn tools(&self, target: &McpTarget) -> anyhow::Result<Arc<Vec<rmcp::model::Tool>>> {
-        let slot = self.slot(target);
-        {
-            let mut state = slot.state.lock().await;
-            Self::sync(&mut state, target);
-            if let Some(tools) = &state.tools {
-                return Ok(tools.clone());
+        let key = self.key(target);
+        let slot = self.slot(target, &key);
+        if let Some(hit) = self.cache.get(&key) {
+            if hit.refresh {
+                Self::refresh(slot, self.cache.clone(), target.clone(), key);
             }
+            return Ok(hit.tools);
         }
-        let client = self.client(target).await?;
-        // Concurrent lists share one fetch; the late one finds the cache.
-        let _listing = slot.listing.lock().await;
-        if let Some(tools) = &slot.state.lock().await.tools {
-            return Ok(tools.clone());
-        }
-        match client.list_all_tools().await {
-            Ok(tools) => {
-                let tools = Arc::new(tools);
-                let mut state = slot.state.lock().await;
-                // Not stored if the grant or client changed meanwhile.
-                if state
-                    .client
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &client))
-                {
-                    state.tools = Some(tools.clone());
-                }
-                Ok(tools)
-            }
-            Err(error) => {
-                // Drop the client so the next list reconnects (a server
-                // that restarted).
-                self.evict(&target.name, &client).await;
-                Err(error.into())
-            }
-        }
+        slot.fetch(&self.cache, target, &key, true).await
     }
 
-    /// Forgets `server`'s client and tools after a failure of `failed`, unless
-    /// something already replaced that client.
-    async fn evict(&self, server: &str, failed: &Arc<McpClient>) {
-        let slot = self.slots().get(server).cloned();
-        if let Some(slot) = slot {
-            let mut state = slot.state.lock().await;
-            if state
-                .client
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, failed))
+    /// Refreshes the stale entry of `key` in the background through this
+    /// session's connection. The cache hands out one refresh per key at a
+    /// time; a failed or overlong refresh drops the entry.
+    fn refresh(slot: Arc<McpSlot>, cache: Arc<McpToolCache>, target: McpTarget, key: McpCacheKey) {
+        tokio::spawn(async move {
+            match tokio::time::timeout(
+                MCP_REFRESH_TIMEOUT,
+                slot.fetch(&cache, &target, &key, false),
+            )
+            .await
             {
-                state.client = None;
-                state.tools = None;
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(server = %target.name, %error, "an MCP tool list could not be refreshed");
+                }
+                Err(_) => {
+                    cache.remove(&key);
+                    tracing::warn!(server = %target.name, "an MCP tool list refresh timed out");
+                }
             }
-        }
+        });
     }
 }
 
@@ -540,7 +609,15 @@ impl ToolProvider for McpTools {
             .into_iter()
             .find(|target| target.name == server)
             .ok_or_else(|| anyhow::anyhow!("no MCP grant named {server}"))?;
-        let client = self.client(&target).await?;
+        let key = self.key(&target);
+        let slot = self.slot(&target, &key);
+        let client = match slot.client(&target).await {
+            Ok(client) => client,
+            Err(error) => {
+                self.cache.remove(&key);
+                return Err(error);
+            }
+        };
         let result = match client
             .call_tool(
                 rmcp::model::CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments),
@@ -549,7 +626,8 @@ impl ToolProvider for McpTools {
         {
             Ok(result) => result,
             Err(error) => {
-                self.evict(server, &client).await;
+                self.cache.remove(&key);
+                slot.evict(&client).await;
                 return Err(error.into());
             }
         };
@@ -914,8 +992,13 @@ mod tests {
         connect_delay: std::time::Duration,
         /// Answer `initialize` with a 500 while set.
         failing: std::sync::atomic::AtomicBool,
+        /// Answer `tools/list` with a 500 while set.
+        failing_lists: std::sync::atomic::AtomicBool,
+        /// Answer `tools/call` with a 500 while set.
+        failing_calls: std::sync::atomic::AtomicBool,
         initializes: std::sync::atomic::AtomicUsize,
         lists: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
         /// The `authorization` header of the latest request.
         authorization: std::sync::Mutex<Option<String>>,
     }
@@ -953,6 +1036,9 @@ mod tests {
             }
             Some("tools/list") => {
                 fake.lists.fetch_add(1, SeqCst);
+                if fake.failing_lists.load(SeqCst) {
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
                 serde_json::json!({"tools": [{
                     "name": fake.tool,
                     "description": "a tool",
@@ -960,6 +1046,10 @@ mod tests {
                 }]})
             }
             Some("tools/call") => {
+                fake.calls.fetch_add(1, SeqCst);
+                if fake.failing_calls.load(SeqCst) {
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
                 serde_json::json!({"content": [{"type": "text", "text": "ok"}]})
             }
             _ => return axum::http::StatusCode::ACCEPTED.into_response(),
@@ -1014,6 +1104,41 @@ mod tests {
             .expect("the test hung");
     }
 
+    fn test_scope(org: &str, project: &str, agent: &str) -> McpScope {
+        McpScope::new(
+            org.parse().unwrap(),
+            project.parse().unwrap(),
+            agent.parse().unwrap(),
+        )
+    }
+
+    /// A session of agent `acme/web/bot` with a cache of its own.
+    fn mcp_tools(grants: Arc<GrantsCell>) -> McpTools {
+        McpTools::new(grants, test_scope("acme", "web", "bot"), Arc::default())
+    }
+
+    /// A session of `scope` over the shared `cache`.
+    fn session(
+        url: &url::Url,
+        token: &str,
+        scope: McpScope,
+        cache: &Arc<McpToolCache>,
+    ) -> McpTools {
+        let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![mcp_grant(
+            "web",
+            url,
+            Some(token),
+        )])));
+        McpTools::new(grants, scope, cache.clone())
+    }
+
+    /// Waits until `condition` holds.
+    async fn eventually(mut condition: impl FnMut() -> bool) {
+        while !condition() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     fn names(specs: &[ToolSpec]) -> Vec<&str> {
         specs.iter().map(|spec| spec.name.as_str()).collect()
     }
@@ -1030,7 +1155,7 @@ mod tests {
                 mcp_grant("b", &url_b, None),
                 mcp_grant("c", &url_c, None),
             ])));
-            let mcp = McpTools::new(grants);
+            let mcp = mcp_tools(grants);
             let started = std::time::Instant::now();
             let specs = mcp.list().await.unwrap();
             let elapsed = started.elapsed();
@@ -1055,7 +1180,7 @@ mod tests {
             let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![mcp_grant(
                 "web", &url, None,
             )])));
-            let mcp = McpTools::new(grants.clone());
+            let mcp = mcp_tools(grants.clone());
             assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__search"]);
             assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__search"]);
             assert_eq!(FakeMcp::count(&fake.initializes), 1);
@@ -1082,7 +1207,7 @@ mod tests {
             let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![mcp_grant(
                 "web", &first_url, None,
             )])));
-            let mcp = McpTools::new(grants.clone());
+            let mcp = mcp_tools(grants.clone());
             assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__one"]);
 
             grants.replace(mcp_grants_file(vec![mcp_grant("web", &second_url, None)]));
@@ -1110,7 +1235,7 @@ mod tests {
                 &url,
                 Some("Bearer old"),
             )])));
-            let mcp = McpTools::new(grants.clone());
+            let mcp = mcp_tools(grants.clone());
             mcp.list().await.unwrap();
             assert_eq!(
                 fake.authorization.lock().unwrap().as_deref(),
@@ -1150,7 +1275,7 @@ mod tests {
                 mcp_grant("flaky", &flaky_url, None),
                 mcp_grant("steady", &steady_url, None),
             ])));
-            let mcp = McpTools::new(grants);
+            let mcp = mcp_tools(grants);
             assert_eq!(
                 names(&mcp.list().await.unwrap()),
                 ["mcp__steady__steady_tool"]
@@ -1277,5 +1402,153 @@ mod tests {
             }))
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_session_lists_from_the_shared_cache_and_connects_on_first_call() {
+        bounded(async {
+            let (fake, url) = fake_mcp("search", std::time::Duration::ZERO).await;
+            let cache = Arc::new(McpToolCache::default());
+            let scope = test_scope("acme", "web", "bot");
+            let first = session(&url, "first", scope.clone(), &cache);
+            assert_eq!(names(&first.list().await.unwrap()), ["mcp__web__search"]);
+            assert_eq!(FakeMcp::count(&fake.initializes), 1);
+            assert_eq!(FakeMcp::count(&fake.lists), 1);
+
+            let second = session(&url, "second", scope, &cache);
+            assert_eq!(names(&second.list().await.unwrap()), ["mcp__web__search"]);
+            assert_eq!(FakeMcp::count(&fake.initializes), 1);
+            assert_eq!(FakeMcp::count(&fake.lists), 1);
+            assert_eq!(FakeMcp::count(&fake.calls), 0);
+
+            let text = second
+                .invoke("mcp__web__search".to_owned(), "{}".to_owned())
+                .await
+                .unwrap();
+            assert_eq!(text, "ok");
+            assert_eq!(FakeMcp::count(&fake.initializes), 2);
+            assert_eq!(FakeMcp::count(&fake.lists), 1);
+            assert_eq!(FakeMcp::count(&fake.calls), 1);
+            // The call carried this session's credential, not the first's.
+            assert_eq!(
+                fake.authorization.lock().unwrap().as_deref(),
+                Some("second")
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_shared_cache_never_crosses_org_project_or_agent() {
+        bounded(async {
+            let (fake, url) = fake_mcp("search", std::time::Duration::ZERO).await;
+            let cache = Arc::new(McpToolCache::default());
+            let mut lists = 0;
+            for (org, project, agent) in [
+                ("acme", "web", "bot"),
+                ("acme", "web", "other"),
+                ("acme", "docs", "bot"),
+                ("other", "web", "bot"),
+            ] {
+                let mcp = session(&url, "token", test_scope(org, project, agent), &cache);
+                assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__search"]);
+                lists += 1;
+                assert_eq!(
+                    FakeMcp::count(&fake.lists),
+                    lists,
+                    "{org}/{project}/{agent}"
+                );
+            }
+            // The same identity reuses its entry.
+            let again = session(&url, "token", test_scope("acme", "web", "bot"), &cache);
+            again.list().await.unwrap();
+            assert_eq!(FakeMcp::count(&fake.lists), lists);
+            assert_eq!(cache.len(), 4);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_stale_entry_is_served_and_refreshed_once_in_the_background() {
+        bounded(async {
+            let (fake, url) = fake_mcp("search", std::time::Duration::from_millis(150)).await;
+            let cache = Arc::new(McpToolCache::with_limits(std::time::Duration::ZERO, 8));
+            let scope = test_scope("acme", "web", "bot");
+            let first = session(&url, "first", scope.clone(), &cache);
+            first.list().await.unwrap();
+            assert_eq!(FakeMcp::count(&fake.lists), 1);
+
+            let second = Arc::new(session(&url, "second", scope, &cache));
+            // Concurrent lists all serve the stale entry at once.
+            let started = std::time::Instant::now();
+            let listed = futures::future::join_all((0..5).map(|_| second.list())).await;
+            assert!(started.elapsed() < std::time::Duration::from_millis(100));
+            for specs in listed {
+                assert_eq!(names(&specs.unwrap()), ["mcp__web__search"]);
+            }
+            // Lists while the refresh is in flight do not start another.
+            second.list().await.unwrap();
+            eventually(|| FakeMcp::count(&fake.lists) == 2).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(FakeMcp::count(&fake.lists), 2);
+            assert_eq!(FakeMcp::count(&fake.initializes), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failing_call_drops_the_shared_entry() {
+        bounded(async {
+            use std::sync::atomic::Ordering::SeqCst;
+            let (fake, url) = fake_mcp("search", std::time::Duration::ZERO).await;
+            let cache = Arc::new(McpToolCache::default());
+            let scope = test_scope("acme", "web", "bot");
+            let first = session(&url, "first", scope.clone(), &cache);
+            first.list().await.unwrap();
+            assert_eq!(cache.len(), 1);
+
+            fake.failing_calls.store(true, SeqCst);
+            assert!(
+                first
+                    .invoke("mcp__web__search".to_owned(), "{}".to_owned())
+                    .await
+                    .is_err()
+            );
+            assert!(cache.is_empty());
+
+            let second = session(&url, "second", scope, &cache);
+            assert_eq!(names(&second.list().await.unwrap()), ["mcp__web__search"]);
+            assert_eq!(FakeMcp::count(&fake.lists), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failing_list_drops_the_shared_entry() {
+        bounded(async {
+            use std::sync::atomic::Ordering::SeqCst;
+            let (fake, url) = fake_mcp("search", std::time::Duration::ZERO).await;
+            let cache = Arc::new(McpToolCache::with_limits(std::time::Duration::ZERO, 8));
+            let scope = test_scope("acme", "web", "bot");
+            session(&url, "first", scope.clone(), &cache)
+                .list()
+                .await
+                .unwrap();
+
+            // The stale entry is served; its refresh fails and drops it.
+            fake.failing_lists.store(true, SeqCst);
+            let second = session(&url, "second", scope.clone(), &cache);
+            assert_eq!(names(&second.list().await.unwrap()), ["mcp__web__search"]);
+            eventually(|| cache.is_empty()).await;
+
+            // The next session refetches (and sees the failure inline).
+            let third = session(&url, "third", scope.clone(), &cache);
+            assert!(third.list().await.unwrap().is_empty());
+            assert!(cache.is_empty());
+            fake.failing_lists.store(false, SeqCst);
+            assert_eq!(names(&third.list().await.unwrap()), ["mcp__web__search"]);
+            assert_eq!(FakeMcp::count(&fake.lists), 4);
+        })
+        .await;
     }
 }

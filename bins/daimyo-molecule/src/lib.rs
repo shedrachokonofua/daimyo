@@ -16,5 +16,6 @@ pub mod config;
 pub mod files;
 pub mod grants;
 pub mod harness;
+pub mod mcp_cache;
 pub mod pool;
 pub mod run;

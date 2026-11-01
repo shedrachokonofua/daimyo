@@ -33,6 +33,7 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 use crate::bindings::{Events, GrantGit, McpTools, Policy, RunControl};
 use crate::grants::GrantsCell;
 use crate::harness::{HarnessDoc, render_prompt, result_of};
+use crate::mcp_cache::{McpScope, McpToolCache};
 
 /// Where a run keeps molecule's serialized session state, inside its
 /// workspace so the journal and snapshots carry it (SPEC-0003 §7).
@@ -686,6 +687,8 @@ pub struct Shared {
     pub model_client: molecule_reqwest::Client,
     /// HTTP client for git remotes (never follows redirects).
     pub git_client: molecule_reqwest::Client,
+    /// MCP tool lists shared by every session of this runner process.
+    pub mcp_tools: Arc<McpToolCache>,
 }
 
 /// One A2A task of a run: one turn's events, kept for replay.
@@ -801,7 +804,11 @@ impl Run {
             workload: spec.target.workload.to_string(),
             secret,
             deadline: spec.deadline,
-            mcp: Arc::new(McpTools::new(grants.clone())),
+            mcp: Arc::new(McpTools::new(
+                grants.clone(),
+                McpScope::of(&spec.target),
+                shared.mcp_tools.clone(),
+            )),
             grants,
             doc,
             agent,
