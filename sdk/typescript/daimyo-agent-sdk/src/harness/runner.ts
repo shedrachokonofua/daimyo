@@ -51,7 +51,7 @@ import type { McpServer } from "../env.ts";
 import { askAccepted, askArgs, type AskDetails } from "./ask.ts";
 import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type HarnessOperation } from "./config.ts";
 import type { AdapterOutput } from "../adapters.ts";
-import { CLAUDE_SUBAGENT_MODEL_ALIAS, createDriver, newObservation, type HarnessDriver, type Observation, type Turn } from "./drivers.ts";
+import { CLAUDE_SUBAGENT_MODEL_ALIAS, PLACEHOLDER_KEY, createDriver, newObservation, type HarnessDriver, type ModelLimits, type Observation, type Turn } from "./drivers.ts";
 import { parseStructured, renderPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
@@ -195,6 +195,11 @@ export type HarnessRunnerOptions = {
   env?: Record<string, string | undefined>;
   /** The CLI executable; `DAIMYO_HARNESS_BINARY`, else the kind's default name. */
   binary?: string;
+  /**
+   * Per-alias context and output limits, from {@link resolveModelLimits}; an alias without an
+   * entry has unknown limits. Only the omp driver reads them.
+   */
+  modelLimits?: ReadonlyMap<string, ModelLimits>;
   /** Failed model calls in a row after which a task fails; {@link DEFAULT_MAX_MODEL_ERRORS}. */
   maxModelErrors?: number;
   /**
@@ -396,6 +401,55 @@ class SessionMap {
   }
 }
 
+/** How long {@link fetchModelLimits} waits for the gateway's model list. */
+export const MODEL_LIMITS_TIMEOUT_MS = 5_000;
+
+/**
+ * Reads each granted alias's context window and output cap from the gateway's model list
+ * (`GET <base>/models`, LiteLLM `max_input_tokens` / `max_output_tokens`). The sidecar replaces
+ * the placeholder credential with the grant's key and lists only granted models (§9.1). A
+ * field the gateway omits, or reports as anything but a positive integer, stays unknown; a
+ * failed or malformed answer yields no limits at all. The limits only tighten the CLI's own
+ * budgeting, so a failure warns and never fails the task.
+ */
+export async function fetchModelLimits(base: string, timeoutMs: number = MODEL_LIMITS_TIMEOUT_MS): Promise<Map<string, ModelLimits>> {
+  const limits = new Map<string, ModelLimits>();
+  const url = `${base.replace(/\/+$/, "")}/models`;
+  try {
+    const res = await fetch(url, { headers: { authorization: `Bearer ${PLACEHOLDER_KEY}` }, signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = await res.json() as { data?: unknown };
+    if (!Array.isArray(body.data)) throw new Error("no data array");
+    const positive = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+    for (const entry of body.data as unknown[]) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const record = entry as Record<string, unknown>;
+      if (typeof record["id"] !== "string") continue;
+      const contextWindow = positive(record["max_input_tokens"]);
+      const maxOutputTokens = positive(record["max_output_tokens"]);
+      limits.set(record["id"], {
+        ...(contextWindow === undefined ? {} : { contextWindow }),
+        ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+      });
+    }
+  } catch (error) {
+    console.warn(`harness: model limits unavailable from ${url} (${error instanceof Error ? error.message : String(error)}); context and output limits stay unknown`);
+    limits.clear();
+  }
+  return limits;
+}
+
+/**
+ * The limits to hand {@link createHarnessAgent} for `config`: fetched for omp, the only driver
+ * with a context-window dial (Claude Code's `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is deliberately
+ * left unset), and empty for the others so they make no extra request. Run it before the agent
+ * is built; `base` defaults to `DAIMYO_MODEL_BASE_URL`.
+ */
+export async function resolveModelLimits(config: HarnessConfig, base: string | undefined = modelBaseUrl()): Promise<Map<string, ModelLimits>> {
+  if (config.kind !== "omp" || base === undefined) return new Map();
+  return fetchModelLimits(base);
+}
+
 /** Builds the agent serving `options.config`'s operations (§6.3). */
 export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
   const { config } = options;
@@ -425,6 +479,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     stateDir,
     workspace: cwd,
     modelBaseUrl: proxy.url,
+    modelLimits: options.modelLimits,
     mcpServers: options.mcpServers ?? mcpServersFromEnv(env["DAIMYO_MCP_SERVERS"]),
     env: { ...env, HOME: home, TMPDIR: tmp },
     binary: options.binary ?? env["DAIMYO_HARNESS_BINARY"],
