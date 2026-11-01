@@ -85,18 +85,10 @@ pub async fn readyz(State(state): State<Arc<ApiState>>) -> Response {
         .into_response()
 }
 
-/// `SELECT 1` in an engine transaction.
+/// `SELECT 1` on the store's dedicated health connection, so a saturated
+/// engine pool reads as slow requests, not as an unready replica.
 async fn database_check(state: &ApiState) -> Result<(), String> {
-    let mut tx = state
-        .store()
-        .engine_tx()
-        .await
-        .map_err(|err| err.to_string())?;
-    sqlx::query("SELECT 1")
-        .execute(&mut *tx)
-        .await
-        .map(|_| ())
-        .map_err(|err| err.to_string())
+    state.store().ping().await.map_err(|err| err.to_string())
 }
 
 /// The probe status and body for the database and NATS check results.

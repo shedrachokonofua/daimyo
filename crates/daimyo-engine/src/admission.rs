@@ -267,7 +267,8 @@ impl Admission {
         // readable object or prefix and a path that cannot escape
         // /workspace/inputs. A key the caller may not read, or that does not
         // exist, fails admission here and starts no pod.
-        crate::files::check_inputs(self.deps.as_ref(), principal, &req.org, &req.files).await?;
+        crate::files::check_inputs(&mut tx, self.deps.as_ref(), principal, &req.org, &req.files)
+            .await?;
 
         // The requested deadline is input too: positive and at most the §17
         // maximum. The operation's deadline may still shorten it.
@@ -631,8 +632,13 @@ impl Admission {
         }
 
         let org = query.org.clone().unwrap_or_else(|| principal.org().clone());
-        let mut ctx_conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-        let caller = caller_context(&mut ctx_conn, principal).await;
+        // Released before `engine_tx` below: holding one engine connection
+        // while waiting for a second deadlocks the pool once as many lists
+        // run concurrently as it has connections (2026-10-31 outage).
+        let caller = {
+            let mut ctx_conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            caller_context(&mut ctx_conn, principal).await
+        };
         authorize(
             &self.deps,
             principal,

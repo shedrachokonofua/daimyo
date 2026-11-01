@@ -39,16 +39,24 @@ const AUDIT_LOCK_TIMEOUT: &str = "15s";
 /// the lease/engine pool. The pool is lazy, so disabled cleanup opens nothing.
 const CLEANUP_POOL_SIZE: u32 = 4;
 
+/// How long the API and engine pools wait for a free connection.
+///
+/// Every holder runs short statements, so a wait this long means the pool is
+/// overloaded; failing at once (503) beats queueing requests behind sqlx's
+/// 30 s default until they pile up.
+const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Daimyo's database access: one RLS-enforced pool for request handlers, one
 /// `BYPASSRLS` pool for the cross-org loops (P6), a small `BYPASSRLS` pool
-/// reserved for authorization audits, and a small lazy `BYPASSRLS` pool for
-/// Deskplane cleanup.
+/// reserved for authorization audits, a small lazy `BYPASSRLS` pool for
+/// Deskplane cleanup, and a one-connection pool for readiness checks.
 #[derive(Clone)]
 pub struct Store {
     api: PgPool,
     engine: PgPool,
     audit: PgPool,
     cleanup: PgPool,
+    health: PgPool,
     engine_url: String,
 }
 
@@ -58,10 +66,12 @@ impl Store {
     pub async fn connect(api_url: &str, engine_url: &str) -> Result<Self> {
         let api = PgPoolOptions::new()
             .max_connections(10)
+            .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
             .connect(api_url)
             .await?;
         let engine = PgPoolOptions::new()
             .max_connections(10)
+            .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
             .connect(engine_url)
             .await?;
         let audit = PgPoolOptions::new()
@@ -73,11 +83,15 @@ impl Store {
         let cleanup = PgPoolOptions::new()
             .max_connections(CLEANUP_POOL_SIZE)
             .connect_lazy_with(PgConnectOptions::from_str(engine_url)?);
+        let health = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(PgConnectOptions::from_str(engine_url)?);
         Ok(Self {
             api,
             engine,
             audit,
             cleanup,
+            health,
             engine_url: engine_url.to_owned(),
         })
     }
@@ -138,6 +152,17 @@ impl Store {
         Ok(self.cleanup.acquire().await?)
     }
 
+    /// `SELECT 1` on the dedicated health connection.
+    ///
+    /// Readiness asks "is the database reachable", not "is the engine pool
+    /// free": probing through the engine pool took every replica out of the
+    /// Service whenever that pool was saturated, turning a slow endpoint into
+    /// a full outage.
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query("SELECT 1").execute(&self.health).await?;
+        Ok(())
+    }
+
     /// Appends `rec` to its org's audit chain in a transaction of its own.
     ///
     /// The record commits whatever the caller's transactions do, so a refused
@@ -164,6 +189,7 @@ impl Store {
             engine: self.engine.clone(),
             audit: self.audit.clone(),
             cleanup: self.cleanup.clone(),
+            health: self.health.clone(),
             engine_url: self.engine_url.clone(),
         }
     }
@@ -202,6 +228,7 @@ impl Store {
         self.engine.close().await;
         self.audit.close().await;
         self.cleanup.close().await;
+        self.health.close().await;
     }
 
     /// Tries to take a session-level advisory lock on a dedicated connection

@@ -21,6 +21,7 @@ use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use futures::StreamExt;
 use serde_json::json;
+use sqlx::PgConnection;
 use url::Url;
 
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -649,11 +650,19 @@ async fn object_store(
     org: &OrgName,
 ) -> Result<Arc<object_store::aws::AmazonS3>, Problem> {
     let bucket = org_bucket(deps, org).await?;
-    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
-    archive
-        .stores()
-        .for_bucket(&bucket)
-        .map_err(|err| *unavailable(err))
+    bucket_store(deps, &bucket).map_err(|err| *err)
+}
+
+/// The object store of `bucket`.
+fn bucket_store(
+    deps: &EngineDeps,
+    bucket: &str,
+) -> Result<Arc<object_store::aws::AmazonS3>, Box<Problem>> {
+    let archive = deps
+        .archive
+        .as_ref()
+        .ok_or_else(|| Box::new(no_storage()))?;
+    archive.stores().for_bucket(bucket).map_err(unavailable)
 }
 
 /// The size the bucket holds for `key`. An object that has not arrived is a
@@ -695,7 +704,12 @@ async fn org_bucket(deps: &EngineDeps, org: &OrgName) -> Result<String, Problem>
         .engine_tx()
         .await
         .map_err(|err| *unavailable(err))?;
-    let row = daimyo_store::orgs::get(&mut tx, org.as_str())
+    org_bucket_on(&mut tx, org).await
+}
+
+/// [`org_bucket`] on a connection the caller already holds.
+async fn org_bucket_on(conn: &mut PgConnection, org: &OrgName) -> Result<String, Problem> {
+    let row = daimyo_store::orgs::get(conn, org.as_str())
         .await
         .map_err(|err| *unavailable(err))?
         .ok_or_else(|| {
@@ -787,17 +801,12 @@ fn input_dir(prefix: &str) -> Result<String, Box<Problem>> {
 
 /// Refuses a prefix input under a project the org does not have, as the upload
 /// path does (N3-02). Called after authorization, as the upload path orders it.
-async fn ensure_project(deps: &EngineDeps, org: &OrgName, dir: &str) -> Result<(), Problem> {
+async fn ensure_project(conn: &mut PgConnection, org: &OrgName, dir: &str) -> Result<(), Problem> {
     let project = files::key_project(dir);
     if project.is_empty() {
         return Ok(());
     }
-    let mut tx = deps
-        .store
-        .engine_tx()
-        .await
-        .map_err(|err| *unavailable(err))?;
-    let found = daimyo_store::projects::get(&mut tx, org.as_str(), project)
+    let found = daimyo_store::projects::get(conn, org.as_str(), project)
         .await
         .map_err(|err| *unavailable(err))?;
     found
@@ -814,7 +823,11 @@ async fn ensure_project(deps: &EngineDeps, org: &OrgName, dir: &str) -> Result<(
 /// neither starts a pod. A prefix is authorized as the directory it names,
 /// so one decision covers every object under it. The 1 GiB total is the sum
 /// of the objects the entries name; a prefix that lists nothing counts zero.
+///
+/// Database reads run on `conn`, the caller's admission transaction: taking a
+/// second engine connection while holding that one could deadlock the pool.
 pub async fn check_inputs(
+    conn: &mut PgConnection,
     deps: &EngineDeps,
     principal: &Principal,
     org: &OrgName,
@@ -824,7 +837,8 @@ pub async fn check_inputs(
     if inputs.is_empty() {
         return Ok(());
     }
-    let store = object_store(deps, org).await?;
+    let bucket = org_bucket_on(conn, org).await?;
+    let store = bucket_store(deps, &bucket).map_err(|err| *err)?;
     let mut total: i64 = 0;
     for input in inputs {
         match (&input.key, &input.prefix) {
@@ -851,7 +865,7 @@ pub async fn check_inputs(
             (None, Some(prefix)) => {
                 let dir = input_dir(prefix).map_err(|err| *err)?;
                 authorize(deps, principal, org, &dir, Action::FileRead, None).await?;
-                ensure_project(deps, org, &dir).await?;
+                ensure_project(conn, org, &dir).await?;
                 let mut listed = store.list(Some(&object_store::path::Path::from(dir.as_str())));
                 while let Some(item) = listed.next().await {
                     let meta = item.map_err(|err| *unavailable(err))?;
