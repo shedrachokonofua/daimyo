@@ -1582,3 +1582,224 @@ async fn a_read_only_retry_is_forwarded_when_the_list_streams_unfiltered() {
     shutdown.cancel();
     handle.join().unwrap();
 }
+
+/// A fake Streamable-HTTP upstream that answers every method on `/mcp` and
+/// records each request's method and session id, so a test can tell what the
+/// sidecar forwarded and what it answered itself.
+#[derive(Default)]
+struct MethodUpstream {
+    seen: tokio::sync::Mutex<Vec<(String, Option<String>)>>,
+}
+
+impl MethodUpstream {
+    async fn seen(&self) -> Vec<(String, Option<String>)> {
+        self.seen.lock().await.clone()
+    }
+}
+
+/// Serves `upstream` on an ephemeral port and returns its `/mcp` URL.
+async fn spawn_method_upstream(upstream: Arc<MethodUpstream>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new()
+        .route("/mcp", axum::routing::any(any_method))
+        .with_state(upstream);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
+/// Records the request; `GET` would open a standing stream, `DELETE` ends the
+/// session, and a `POST` is answered as `tools/list` or `tools/call`.
+async fn any_method(
+    State(upstream): State<Arc<MethodUpstream>>,
+    method: axum::http::Method,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    upstream.seen.lock().await.push((
+        method.to_string(),
+        headers
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    ));
+    let json = |value: serde_json::Value| {
+        axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(value.to_string()))
+            .unwrap()
+    };
+    match method {
+        axum::http::Method::POST => {
+            let message: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let result = match message["method"].as_str() {
+                Some("tools/list") => serde_json::json!({"tools": [
+                    {"name": "browser_open"},
+                    {"name": "desktop_delete"},
+                ]}),
+                _ => serde_json::json!({"content": [{"type": "text", "text": "called"}]}),
+            };
+            json(serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "result": result}))
+        }
+        axum::http::Method::DELETE => axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+        _ => axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    }
+}
+
+/// One request of any `method` to `path` on the sidecar's MCP port, within a
+/// 20 s guard so a regression fails instead of hanging.
+async fn send(
+    method: http::Method,
+    path: &str,
+    session: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, http::HeaderMap, Bytes) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("http://127.0.0.1:{}{path}", ports::MCP))
+        .header(http::header::ACCEPT, "application/json, text/event-stream");
+    if let Some(session) = session {
+        request = request.header("mcp-session-id", session);
+    }
+    let body = match body {
+        Some(body) => {
+            request = request.header(http::header::CONTENT_TYPE, "application/json");
+            Bytes::from(serde_json::to_vec(&body).unwrap())
+        }
+        None => Bytes::new(),
+    };
+    let request = request.body(Full::new(body)).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let response = client().request(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        (parts.status, parts.headers, body)
+    })
+    .await
+    .expect("the sidecar answered within the guard")
+}
+
+/// The Streamable-HTTP notification stream is not offered through a proxied
+/// MCP grant: the gateway behind it caps a caller's sessions and can evict
+/// only those with no request in flight, which a standing stream never is. A
+/// standalone `GET` is answered 405 by the sidecar, upstream untouched.
+#[tokio::test]
+async fn a_standalone_get_is_answered_405_without_contacting_the_upstream() {
+    let upstream = Arc::new(MethodUpstream::default());
+    let url = spawn_method_upstream(Arc::clone(&upstream)).await;
+    let (shutdown, handle, _server) = start(mcp_grants(&url, None)).await;
+
+    for path in ["/web/mcp", "/web/mcp/"] {
+        let (status, headers, _) = send(http::Method::GET, path, Some(SESSION_ID), None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert_eq!(headers[http::header::ALLOW], "POST, DELETE", "{path}");
+    }
+    assert_eq!(
+        upstream.seen().await,
+        Vec::new(),
+        "a GET must never reach the upstream"
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+/// Request/response traffic is untouched by the `GET` refusal: `tools/list`
+/// is still filtered, `tools/call` still forwarded with the session, and a
+/// session-ending `DELETE` still reaches the upstream.
+#[tokio::test]
+async fn post_and_delete_still_forward_beside_the_refused_get() {
+    let upstream = Arc::new(MethodUpstream::default());
+    let url = spawn_method_upstream(Arc::clone(&upstream)).await;
+    let tools = Some(vec!["browser_open".into()]);
+    let (shutdown, handle, _server) = start(mcp_grants(&url, tools)).await;
+
+    let (status, _, _) = send(http::Method::GET, "/web/mcp", Some(SESSION_ID), None).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+    let (status, _, body) = send(
+        http::Method::POST,
+        "/web/mcp",
+        Some(SESSION_ID),
+        Some(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(tool_names(&listed), vec!["browser_open"]);
+
+    let (status, _, body) = send(
+        http::Method::POST,
+        "/web/mcp",
+        Some(SESSION_ID),
+        Some(serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "browser_open", "arguments": {}}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let called: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(called["result"]["content"][0]["text"], "called");
+
+    let (status, _, _) = send(http::Method::DELETE, "/web/mcp", Some(SESSION_ID), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let session = Some(SESSION_ID.to_owned());
+    assert_eq!(
+        upstream.seen().await,
+        vec![
+            ("POST".to_owned(), session.clone()),
+            ("POST".to_owned(), session.clone()),
+            ("DELETE".to_owned(), session),
+        ],
+        "only the POSTs and the DELETE reach the upstream"
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+/// The built-in `daimyo` and `agents` servers are served locally ahead of
+/// every grant route and are not affected by the refusal: their `POST`s are
+/// still answered, and a `GET` still meets the dispatch fall-through (403).
+#[tokio::test]
+async fn the_built_in_local_servers_are_unchanged() {
+    let upstream = Arc::new(MethodUpstream::default());
+    let url = spawn_method_upstream(Arc::clone(&upstream)).await;
+    let (shutdown, handle, _server) = start(mcp_grants(&url, None)).await;
+
+    for (path, name) in [("/daimyo/mcp", "daimyo"), ("/agents/mcp", "agents")] {
+        let (status, _, body) = send(
+            http::Method::POST,
+            path,
+            None,
+            Some(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["result"]["serverInfo"]["name"], name, "{path}");
+
+        let (status, headers, _) = send(http::Method::GET, path, None, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(headers.get(http::header::ALLOW), None, "{path}");
+    }
+    assert_eq!(upstream.seen().await, Vec::new());
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}

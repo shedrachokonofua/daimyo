@@ -342,6 +342,23 @@ pub async fn forward(
     };
 
     if matches!(route.rule, crate::config::PathRule::Mcp { .. }) {
+        // A standalone `GET` is the Streamable-HTTP notification stream. It is
+        // answered here, never upstream: the gateway (LiteLLM) caps the
+        // sessions per caller and may evict only those with no request in
+        // flight, and an open standalone stream counts as one, so every agent
+        // holding it pins its sessions until the cap rejects new ones. The
+        // spec lets a server answer 405 to say it offers no such stream, and
+        // clients (omp included) then neither retry nor fail the server. Only
+        // server-pushed notifications are given up; POST and DELETE forward.
+        if method == http::Method::GET {
+            record(&method, target, StatusCode::METHOD_NOT_ALLOWED, 0, started);
+            let mut response = problem(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            response.headers_mut().insert(
+                header::ALLOW,
+                http::HeaderValue::from_static("POST, DELETE"),
+            );
+            return response;
+        }
         let tools = route.tools.clone().filter(|tools| !tools.is_empty());
         return crate::mcp::forward(
             route,
