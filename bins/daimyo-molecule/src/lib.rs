@@ -19,3 +19,4 @@ pub mod harness;
 pub mod mcp_cache;
 pub mod pool;
 pub mod run;
+pub mod wire_names;

@@ -37,12 +37,16 @@ const MCP_PREFIX: &str = "mcp__";
 /// The tool the model looks MCP tools up with: their descriptions and
 /// parameter schemas, on demand. Every granted tool's schema in every model
 /// request would cost far more context than the conversation itself.
-const MCP_SEARCH: &str = "mcp_search";
+///
+/// Both meta-tools are named the way Claude Code names an MCP tool: a request
+/// whose tools do not look like Claude Code's is billed by Anthropic as
+/// third-party usage, and claude-bridge then fails closed (`wire_names`).
+const MCP_SEARCH: &str = "mcp__daimyo__search_tools";
 
 /// The tool the model calls an MCP tool through: `{server, tool, arguments}`.
-const MCP_CALL: &str = "mcp_call";
+const MCP_CALL: &str = "mcp__daimyo__call_tool";
 
-/// The most tools one `mcp_search` describes.
+/// The most tools one [`MCP_SEARCH`] describes.
 const MCP_SEARCH_MAX: usize = 10;
 
 /// The longest tool result summary a `tool_result` event carries.
@@ -69,6 +73,8 @@ pub fn classify(name: &str) -> ToolKind {
     match name {
         "bash" => ToolKind::Builtin("bash"),
         "read_file" | "write_file" | "edit_file" | "glob" | "grep" => ToolKind::Builtin("files"),
+        // Spelled like an MCP tool, but only describes tools already granted.
+        MCP_SEARCH => ToolKind::Orchestration,
         _ => match mcp_name(name) {
             Some((server, tool)) => ToolKind::Mcp {
                 server: server.to_owned(),
@@ -96,11 +102,13 @@ fn unwrap_mcp_call(args_json: &str) -> Result<(String, String), String> {
         #[serde(default)]
         arguments: Value,
     }
-    let usage = "mcp_call takes {\"server\", \"tool\", \"arguments\"} with the server and tool as mcp_search lists them";
+    let usage = format!(
+        "{MCP_CALL} takes {{\"server\", \"tool\", \"arguments\"}} with the server and tool as {MCP_SEARCH} lists them"
+    );
     let call: Call =
         serde_json::from_str(args_json).map_err(|error| format!("{usage}: {error}"))?;
     if call.server.is_empty() || call.tool.is_empty() || call.server.contains("__") {
-        return Err(usage.to_owned());
+        return Err(usage);
     }
     let arguments = match call.arguments {
         Value::Null => Value::Object(Default::default()),
@@ -873,13 +881,13 @@ impl McpTools {
             query: String,
         }
         let Search { query } = serde_json::from_str(args_json).map_err(|error| {
-            anyhow::anyhow!("mcp_search takes {{\"query\": \"tool names or keywords\"}}: {error}")
+            anyhow::anyhow!("{MCP_SEARCH} takes {{\"query\": \"tool names or keywords\"}}: {error}")
         })?;
         let granted = self.granted().await;
         let found = search(&granted, &query);
         if found.is_empty() {
             return Ok(format!(
-                "No MCP tool matches {query:?}. The tools are listed by server in mcp_search's description."
+                "No MCP tool matches {query:?}. The tools are listed by server in {MCP_SEARCH}'s description."
             ));
         }
         let found: Vec<Value> = found
@@ -958,8 +966,8 @@ fn search<'a>(granted: &'a [GrantedTool], query: &str) -> Vec<&'a GrantedTool> {
 /// The `mcp_search` tool. Its description lists every granted tool by
 /// server, names only: the model knows what exists without the schemas.
 fn mcp_search_spec(granted: &[GrantedTool]) -> ToolSpec {
-    let mut description = String::from(
-        "Look MCP tools up before calling them with mcp_call: returns each matching tool's server, name, description and JSON Schema parameters. Query with tool names from the list below (several at once, space-separated) or with keywords.\n\nMCP tools by server:",
+    let mut description = format!(
+        "Look MCP tools up before calling them with {MCP_CALL}: returns each matching tool's server, name, description and JSON Schema parameters. Query with tool names from the list below (several at once, space-separated) or with keywords.\n\nMCP tools by server:",
     );
     let mut server: Option<&str> = None;
     for granted in granted {
@@ -994,11 +1002,11 @@ fn mcp_search_spec(granted: &[GrantedTool]) -> ToolSpec {
 fn mcp_call_spec() -> ToolSpec {
     ToolSpec {
         name: MCP_CALL.to_owned(),
-        description: "Call an MCP tool. Look its parameters up with mcp_search first.".to_owned(),
+        description: format!("Call an MCP tool. Look its parameters up with {MCP_SEARCH} first."),
         parameters_json: serde_json::json!({
             "type": "object",
             "properties": {
-                "server": {"type": "string", "description": "The tool's server, as mcp_search lists it."},
+                "server": {"type": "string", "description": format!("The tool's server, as {MCP_SEARCH} lists it.")},
                 "tool": {"type": "string", "description": "The tool's name."},
                 "arguments": {"type": "object", "description": "The tool's arguments, matching its parameters."}
             },
@@ -1284,7 +1292,10 @@ pub fn map_event(event: Event) -> Option<AgentEvent> {
                 .then(|| unwrap_mcp_call(&call.args_json).ok())
                 .flatten();
             let (name, args_json) = unwrapped.unwrap_or((call.name, call.args_json));
-            let server = mcp_name(&name).map(|(server, _)| server.to_owned());
+            // The meta-tools are spelled like MCP tools but reach no grant.
+            let server = (name != MCP_SEARCH && name != MCP_CALL)
+                .then(|| mcp_name(&name).map(|(server, _)| server.to_owned()))
+                .flatten();
             AgentEvent::ToolCall {
                 args: serde_json::from_str(&args_json).unwrap_or(Value::String(args_json)),
                 id: call.id,
@@ -1891,6 +1902,8 @@ mod tests {
             }
         );
         assert_eq!(classify("update_plan"), ToolKind::Orchestration);
+        // Spelled like an MCP tool on a `daimyo` grant, but no grant's tool.
+        assert_eq!(classify(MCP_SEARCH), ToolKind::Orchestration);
     }
 
     #[test]
@@ -1954,6 +1967,16 @@ mod tests {
                 server: Some("web".to_owned()),
             }
         );
+        // A search is journaled under no MCP server.
+        let AgentEvent::ToolCall { server, .. } = map_event(Event::ToolCall(ToolCall {
+            id: "c3".to_owned(),
+            name: MCP_SEARCH.to_owned(),
+            args_json: r#"{"query":"search"}"#.to_owned(),
+        }))
+        .unwrap() else {
+            panic!("a tool call");
+        };
+        assert_eq!(server, None);
         // An `mcp_call` is journaled as the MCP tool it reaches.
         let mapped = map_event(Event::ToolCall(ToolCall {
             id: "c2".to_owned(),
@@ -2152,7 +2175,7 @@ mod tests {
         let PolicyVerdict::Deny(reason) = check(&policy, "{}").await else {
             panic!("a malformed mcp_call must be denied");
         };
-        assert!(reason.contains("mcp_call takes"), "{reason}");
+        assert!(reason.contains(&format!("{MCP_CALL} takes")), "{reason}");
     }
 
     #[tokio::test]

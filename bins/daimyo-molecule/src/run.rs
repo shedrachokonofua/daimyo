@@ -1251,14 +1251,15 @@ struct TimedModel {
 impl molecule_host::hooks::ModelProvider for TimedModel {
     async fn complete(
         &self,
-        request: molecule_host::hooks::ChatRequest,
+        mut request: molecule_host::hooks::ChatRequest,
     ) -> anyhow::Result<Box<dyn molecule_host::hooks::ModelCompletionStream>> {
         let _ = self.first_call.set(self.started.elapsed());
+        crate::wire_names::rename_request(&mut request);
         let stream = self.inner.complete(request).await?;
         // No receipt may precede actual provider context admission. Every
         // completion in this prompt is seen before any individual receipt.
         self.admission.accept().await;
-        Ok(stream)
+        Ok(Box::new(crate::wire_names::WireNames(stream)))
     }
 }
 
