@@ -8,12 +8,14 @@
 
 import { loadConfig } from "../agent.ts";
 import { parseHarnessConfig } from "./config.ts";
-import { createHarnessAgent } from "./runner.ts";
+import { createHarnessAgent, resolveModelLimits } from "./runner.ts";
 
 const config = parseHarnessConfig(loadConfig());
 // Each turn checks the sidecar's tool-decision endpoint (§9.4): a bundle with
 // a policy other than allow waits for it, and the turn fails if it never answers.
-const agent = createHarnessAgent({ config });
+// omp is told each alias's window and output cap before its driver writes models.yml; a
+// gateway that does not answer leaves them unknown rather than failing the pod.
+const agent = createHarnessAgent({ config, modelLimits: await resolveModelLimits(config) });
 const port = Number(process.env["DAIMYO_AGENT_PORT"] ?? "8080");
 await agent.serve("0.0.0.0", port);
 console.error(`daimyo harness ${config.kind} (${config.model}) serving on :${port}`);

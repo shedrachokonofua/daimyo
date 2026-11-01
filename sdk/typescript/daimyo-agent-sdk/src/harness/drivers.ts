@@ -47,6 +47,9 @@ export const PERMISSION_TOOL_TIMEOUT_MS = 30 * 60 * 1000;
 /** Reserved native child model route; rewritten by the harness proxy. */
 export const CLAUDE_SUBAGENT_MODEL_ALIAS = "daimyo-subagent";
 
+/** What the gateway's model list says about one alias; a field the gateway does not report stays absent. */
+export type ModelLimits = { contextWindow?: number; maxOutputTokens?: number };
+
 /** What the runner knows when it builds a driver. */
 export type DriverContext = {
   config: HarnessConfig;
@@ -59,6 +62,11 @@ export type DriverContext = {
   mcpServers: McpServer[];
   /** The environment the CLI inherits (secret-free, §13.3). */
   env: Record<string, string | undefined>;
+  /**
+   * Context and output limits the gateway reports per model alias (`GET /models`), read by the
+   * runner before the driver is built. An alias with no entry has unknown limits.
+   */
+  modelLimits?: ReadonlyMap<string, ModelLimits>;
   /** Override for the CLI executable (tests, dev shells). */
   binary?: string;
 };
@@ -426,6 +434,27 @@ export const OMP_TOOL_GROUPS = {
 export const OMP_MAX_OUTPUT_TOKENS = 65_536;
 
 /**
+ * Tokens kept free below an alias's window beyond the output reservation, so omp's compaction
+ * fires before a call can exceed the window. omp tests the context only between model calls, from
+ * an estimate (characters / 4, which undercounts code and JSON), and one tool result lands before
+ * the next test. omp truncates a tool result at 50 KiB: about 12,800 tokens by its estimate, up to
+ * ~20,000 real tokens at 2.5 bytes per token. 24,576 covers that result plus ~4,000 tokens of
+ * estimate drift; the price is compacting 24,576 tokens earlier than strictly needed.
+ */
+export const OMP_COMPACTION_MARGIN = 24_576;
+
+/**
+ * The context size at which omp compacts an alias. omp's default reserve is 15% of the window
+ * (min 16,384), which with a 65,536-token output budget still admits input + output > window
+ * (incident: 199,817 + 65,536 > 262,144); a fixed trigger of window - maxTokens - margin cannot.
+ * Floored at half the window so a window smaller than the reservation still yields the positive
+ * trigger omp validates.
+ */
+export function ompCompactionTrigger(contextWindow: number, maxTokens: number): number {
+  return Math.max(contextWindow - maxTokens - OMP_COMPACTION_MARGIN, Math.floor(contextWindow / 2));
+}
+
+/**
  * omp: invocation converted to subscribed RPC by the runner for every task.
  *
  * `PI_CODING_AGENT_DIR` under the state dir holds `models.yml` (a `daimyo`
@@ -471,8 +500,15 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
       // Claude Code sends an MCP screenshot's image to it. Without this line omp replaces the image
       // with "[image omitted: the active model does not support image input]" (R3-01).
       // maxTokens is the output budget asked of the gateway: without it omp caps every call at
-      // 16,384, which cut verbose reasoners off mid-answer. The router ranks backends whose own
-      // cap is lower last and LiteLLM clamps the request to the chosen backend's cap.
+      // 16,384, which cut verbose reasoners off mid-answer. It is clamped to the alias's reported
+      // output cap (a request over it is a 400); the router also ranks backends whose own cap is
+      // lower last. contextWindow is written only when the gateway reports one, and then the
+      // compaction trigger in config.yml keeps input + maxTokens inside it.
+      const limits = new Map(aliases.map((alias) => {
+        const reported = ctx.modelLimits?.get(alias);
+        const maxTokens = Math.min(OMP_MAX_OUTPUT_TOKENS, reported?.maxOutputTokens ?? OMP_MAX_OUTPUT_TOKENS);
+        return [alias, { maxTokens, contextWindow: reported?.contextWindow }] as const;
+      }));
       const models = [
         "providers:",
         "  daimyo:",
@@ -484,12 +520,18 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
           `      - id: ${JSON.stringify(alias)}`,
           `        name: ${JSON.stringify(alias)}`,
           "        input: [text, image]",
-          `        maxTokens: ${OMP_MAX_OUTPUT_TOKENS}`,
+          ...(limits.get(alias)!.contextWindow === undefined ? [] : [`        contextWindow: ${limits.get(alias)!.contextWindow}`]),
+          `        maxTokens: ${limits.get(alias)!.maxTokens}`,
           ...(alias === model ? [`        compactionModel: ${JSON.stringify(`daimyo/${compaction}`)}`] : []),
         ]),
         "",
       ];
       writeFileSync(join(agentDir, "models.yml"), models.join("\n"));
+      // One fixed trigger per alias with a known window (omp keys thresholds `provider/model-id`).
+      const thresholds = aliases.flatMap((alias) => {
+        const { maxTokens, contextWindow } = limits.get(alias)!;
+        return contextWindow === undefined ? [] : [`    ${JSON.stringify(`daimyo/${alias}`)}: "f${ompCompactionTrigger(contextWindow, maxTokens)}"`];
+      });
       // Assigned roles keep the slots from omp's own role defaults, which
       // name catalog models the grant never covers (§6.3).
       const config = [
@@ -499,6 +541,8 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         "task:",
         "  structured: true",
         "  speculativeLaunch: false",
+        // A fixed ("f") trigger: a plain number is only the base omp scales to 85% of the window.
+        ...(thresholds.length === 0 ? [] : ["compaction:", "  modelThresholds:", ...thresholds]),
         "",
       ];
       writeFileSync(join(agentDir, "config.yml"), config.join("\n"));
