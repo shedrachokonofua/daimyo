@@ -634,12 +634,15 @@ function haltFor(driver: HarnessDriver, limits: Limits, operation: HarnessOperat
     return { kind: "failed", reason: `error_max_turns (maxTurns ${limits.maxTurns})` };
   }
   if (observation.modelErrors >= limits.maxModelErrors) {
-    let error = observation.modelError ?? "error";
-    // Claude Code reports only a status; name what the upstream said.
-    if (upstream !== undefined && !error.includes(upstream.message)) error += ` (upstream ${upstream.status}: ${upstream.message})`;
-    return { kind: "failed", reason: `${observation.modelErrors} model calls failed in a row: ${error}` };
+    return { kind: "failed", reason: `${observation.modelErrors} model calls failed in a row: ${modelFailure(observation, upstream)}` };
   }
   return undefined;
+}
+
+/** The latest failed model call, naming what the upstream said when the CLI reports only a status (Claude Code). */
+function modelFailure(observation: Observation, upstream?: UpstreamFailure): string {
+  const error = observation.modelError ?? "error";
+  return upstream !== undefined && !error.includes(upstream.message) ? `${error} (upstream ${upstream.status}: ${upstream.message})` : error;
 }
 
 /** SIGTERM, then SIGKILL after {@link KILL_GRACE_MS}. */
@@ -1001,6 +1004,10 @@ async function runCli(
     throw new Error(`${driver.kind} exited with ${how}: ${stderr.trim().slice(-1024)}`);
   }
   if (asked !== undefined) throw new Blocked("awaiting_input", asked);
+  // The CLI gave up on its last model call (a 401 it does not retry, say)
+  // and closed the reply with nothing after it: that is no answer, so the
+  // turn fails with the error instead of succeeding with empty text.
+  if (observation.modelErrors > 0) throw new Error(`${driver.kind}: the model call failed: ${modelFailure(observation, upstream)}`);
   if (!operation.structured) return { text };
   return observation.structured ?? parseStructured(text);
 }

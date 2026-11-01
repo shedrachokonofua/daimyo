@@ -737,10 +737,12 @@ describe("claude-code runner", () => {
     }
   });
 
-  test("fewer failed model calls in a row than the limit leave the task running", async () => {
+  test("fewer failed model calls in a row than the limit do not halt the CLI; the reply still fails", async () => {
     const outcome = await run(agentFor(`${FIXTURES}/claude-429.jsonl`, { maxModelErrors: 11 }), { prompt: "hi" });
-    // The recording ends without a result: the CLI's own exit status decides.
-    expect(outcome.state).toBe("completed");
+    // The recording ends on its tenth failed call: no halt cut it short, and
+    // a reply whose last model call failed is no answer.
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal).toEqual({ message: "claude-code: the model call failed: model API error 429: rate_limit" });
     expect(outcome.events).toEqual([{ type: "reasoning", text: "claude error: model API error 429: rate_limit" }]);
   });
 
@@ -955,6 +957,18 @@ describe("claude-code runner", () => {
     const run2 = runs[1];
     expect(run2?.stdin).toBe("Continue");
     expect(run2?.stdin).not.toContain("interrupted");
+  });
+});
+
+describe("omp runner", () => {
+  test("a reply that ends on a model call omp does not retry fails with the upstream error", async () => {
+    // A revoked LiteLLM key: omp gives up on the 401 at once and closes the
+    // reply with no text. It used to succeed with an empty answer.
+    const outcome = await run(agentFor(`${FIXTURES}/omp-401.jsonl`, { kind: "omp" }), { prompt: "add my old spice" });
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal).toEqual({
+      message: expect.stringContaining("omp: the model call failed: 401 Authentication Error, Invalid proxy server token passed."),
+    });
   });
 });
 
