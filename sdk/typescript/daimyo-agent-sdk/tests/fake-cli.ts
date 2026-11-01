@@ -129,6 +129,8 @@ if (persistentKind !== undefined) {
         else if (message.type === "set_subagent_subscription") emit({ type: "response", command: "set_subagent_subscription", id: message.id, success: true, data: { level: message.level } });
         else if (message.type === "prompt") begin(message.message, message.id);
         else if (message.type === "abort") { emit({ type: "response", command: "abort", id: message.id, success: true }); finish(true); }
+        // A jobs-enabled session with no native jobs: the inventory is empty.
+        else if (message.type === "daimyo_list_jobs") emit({ type: "response", command: message.type, id: message.id, success: true, data: { jobs: [] } });
       }
     });
   });

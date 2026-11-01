@@ -522,11 +522,16 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     const launchGeneration = env[JOB_GENERATION];
     if (launchGeneration === undefined || launchGeneration.length === 0) throw new Error("background jobs are not enabled for this agent");
     if (typeof generation !== "string" || generation !== launchGeneration) throw new Error("background job generation is not live");
-    const entry = [...hot.values()].find((candidate) => candidate.jobs?.generation === generation);
+    // Only a live CLI owns an inventory. A dead one (budget stop, crash) took
+    // its native jobs with it, and the next turn respawns over a fresh
+    // registry; asking it would fail every pre-turn reconcile and so wedge
+    // the session, since only that turn evicts the dead entry.
+    const entry = [...hot.values()].find((candidate) => candidate.jobs?.generation === generation && candidate.process.alive);
     const jobs = entry?.jobs;
     if (jobs === undefined) {
-      // Pristine handshake: jobs are enabled and no process has run yet, so
+      // Pristine handshake: jobs are enabled and no live process exists, so
       // the inventory is honestly empty and the kinds are the driver's own.
+      // The engine marks jobs it still knew live as lost.
       // Output and stop stay fail-closed until a registry exists.
       if (params["action"] === "list") {
         const result: JobListResult = {

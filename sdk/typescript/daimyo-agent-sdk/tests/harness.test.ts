@@ -8,6 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Agent } from "../src/agent.ts";
+import { JOB_GENERATION } from "../src/background-jobs.ts";
 import type { SessionHistoryEntry } from "../src/context.ts";
 import {
   needsPermissionHook,
@@ -55,6 +56,7 @@ const TASK = {
 type Overrides = {
   tools?: { bash?: unknown; files?: unknown; web?: unknown };
   maxTurns?: number;
+  backgroundJobs?: { enabled: boolean; budgetUsd: number };
 };
 
 /** The rendered §6.3 researcher config for `kind`. */
@@ -67,6 +69,7 @@ function harnessConfig(kind: HarnessKind = "claude-code", overrides: Overrides =
       skills: { "deep-research": { "SKILL.md": "---\nname: deep-research\n---\nSearch widely.", "refs/a.md": "a" } },
       tools: overrides.tools ?? { bash: true, files: true, web: true },
       maxTurns: overrides.maxTurns ?? 200,
+      ...(overrides.backgroundJobs === undefined ? {} : { backgroundJobs: overrides.backgroundJobs }),
       operations: [
         { name: "ask", inputSchema: ASK_INPUT, outputSchema: TEXT_OUTPUT, structured: false },
         {
@@ -146,6 +149,7 @@ function agentFor(
     modelCall?: boolean;
     permission?: { url: string; waitMs?: number };
     prewarmSession?: string;
+    jobGeneration?: string;
   } & Overrides = {},
 ): Agent {
   writeFileSync(control, JSON.stringify({ transcript, holdMs: opts.holdMs ?? 0 }));
@@ -171,6 +175,7 @@ function agentFor(
       FAKE_CLI_TERM_MS: String(opts.termMs ?? 0),
       FAKE_CLI_LINGER_MS: String(opts.lingerMs ?? 0),
       FAKE_CLI_MODEL_CALL: opts.modelCall === true ? "1" : undefined,
+      [JOB_GENERATION]: opts.jobGeneration,
     },
   });
   agents.push(agent);
@@ -378,6 +383,32 @@ describe("persistent session lifecycle", () => {
     const second = recorded()[1];
     expect(second?.pid).not.toBe(first.pid);
     expect(second?.stdin).toBe("Continue");
+  });
+
+  test("omp: a dead CLI answers the job inventory empty, so the next turn is dispatched and respawns", async () => {
+    const transcript = `${FIXTURES}/pi-omp.jsonl`;
+    const generation = "generation-dead-cli";
+    const agent = agentFor(transcript, { kind: "omp", holdMs: 30_000, jobGeneration: generation, backgroundJobs: { enabled: true, budgetUsd: 1 } });
+    const session = { id: "dead-cli-omp", turn: 1, resumed: false };
+    const running = await start(agent, { prompt: "Wait. [hold]" }, { session });
+    const first = await waitForPrompt();
+    // Stands in for the runner's budget stop: the CLI dies and the turn fails.
+    process.kill(first.pid, "SIGKILL");
+    expect((await running.finish()).state).toBe("failed");
+    // The engine's pre-turn reconcile: before the fix this answered
+    // "session CLI is not running" forever, and the next turn never ran.
+    const response = await agent.fetch(new Request("http://agent/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "daimyo/jobs", params: { action: "list", generation } }),
+    }));
+    const body = await response.json() as { result?: Record<string, unknown>; error?: unknown };
+    expect(body.error).toBeUndefined();
+    expect(body.result?.["jobs"]).toEqual([]);
+    expect(body.result?.["backgroundJobs"]).toEqual({ supported: true, kinds: ["subagent", "command"] });
+    nextTranscript(transcript);
+    expect((await run(agent, { prompt: "Continue" }, { session: { ...session, turn: 2 } })).state).toBe("completed");
+    expect(recorded()[1]?.pid).not.toBe(first.pid);
   });
 });
 
