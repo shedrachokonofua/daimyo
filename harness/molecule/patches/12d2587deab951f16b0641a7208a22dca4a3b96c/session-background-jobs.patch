@@ -56,7 +56,7 @@ index 0289653..4b82df2 100644
  
  `molecule-wasmcloud::MoleculePlugin::new(HostConfig)` registers Molecule's
 diff --git a/agents/molecule-agent/src/lib.rs b/agents/molecule-agent/src/lib.rs
-index 3bb3c8e..87b9997 100644
+index 3bb3c8e..f4880fc 100644
 --- a/agents/molecule-agent/src/lib.rs
 +++ b/agents/molecule-agent/src/lib.rs
 @@ -31,6 +31,7 @@ mod component {
@@ -67,20 +67,26 @@ index 3bb3c8e..87b9997 100644
  
      struct Agent;
      export!(Agent);
-@@ -44,10 +45,12 @@ mod component {
+@@ -44,10 +45,18 @@ mod component {
                  None => None,
              };
              let system = system_prompt_with_skills(&req.config.system_prompt);
 +            let has_jobs = self::molecule::agent::jobs::enabled();
++            // One `molecule:tools/call.list` per run: it is a host round trip
++            // (for MCP, one per server), so both the model's tool specs and the
++            // embedder name set below derive from this single result.
++            let embedder_specs = tool_call::list();
++            let embedder: Vec<String> = embedder_specs.iter().map(|t| t.name.clone()).collect();
              let tools = tool_specs(
                  req.config.action_space,
                  req.config.plan,
                  req.config.limits.spawn_depth_remaining,
 +                has_jobs,
++                embedder_specs,
              );
              let fixed_overhead_tokens = fixed_overhead_tokens(&system, &tools);
              let config = RunConfig {
-@@ -62,18 +65,23 @@ mod component {
+@@ -62,18 +71,23 @@ mod component {
              };
  
              let mut model = WitModel { system, tools };
@@ -103,8 +109,9 @@ index 3bb3c8e..87b9997 100644
 -                } else {
 -                    ::molecule::tools::Builtins::new(workspace(), std::sync::Arc::new(WitHost))
 -                },
+-                embedder: tool_call::list().into_iter().map(|t| t.name).collect(),
 +                builtins,
-                 embedder: tool_call::list().into_iter().map(|t| t.name).collect(),
++                embedder,
                  spawn_depth_remaining: req.config.limits.spawn_depth_remaining,
 +                has_jobs,
              };
@@ -112,11 +119,12 @@ index 3bb3c8e..87b9997 100644
              let mut policy = WitPolicy;
              let mut sink = WitSink;
              let mut clock = MonotonicClock::default();
-@@ -306,13 +314,17 @@ mod component {
+@@ -306,13 +320,18 @@ mod component {
          action_space: ActionSpace,
          plan_enabled: bool,
          spawn_depth_remaining: u32,
 +        has_jobs: bool,
++        embedder_specs: Vec<model_types::ToolSpec>,
      ) -> Vec<model_types::ToolSpec> {
          let bash_only = matches!(action_space, ActionSpace::Bash);
          let mut names = ::molecule::tools::advertised_names(bash_only, spawn_depth_remaining);
@@ -131,7 +139,7 @@ index 3bb3c8e..87b9997 100644
          let mut specs: Vec<model_types::ToolSpec> = names
              .into_iter()
              .map(|name| {
-@@ -320,7 +332,10 @@ mod component {
+@@ -320,7 +339,10 @@ mod component {
                      Some((task_name, description, parameters)) if name == task_name => {
                          (description, parameters)
                      }
@@ -143,7 +151,12 @@ index 3bb3c8e..87b9997 100644
                  };
                  model_types::ToolSpec {
                      name: name.to_string(),
-@@ -333,9 +348,17 @@ mod component {
+@@ -329,13 +351,21 @@ mod component {
+                 }
+             })
+             .collect();
+-        specs.extend(tool_call::list());
++        specs.extend(embedder_specs);
          specs
      }
  
@@ -163,7 +176,7 @@ index 3bb3c8e..87b9997 100644
              "read_file" => "Read a file in the workspace.",
              "write_file" => "Create or overwrite a file in the workspace.",
              "edit_file" => "Replace exact text in a file. The old text must match once.",
-@@ -348,10 +371,16 @@ mod component {
+@@ -348,10 +378,16 @@ mod component {
          }
      }
  
@@ -182,7 +195,7 @@ index 3bb3c8e..87b9997 100644
              }
              "read_file" => {
                  r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#
-@@ -425,22 +454,192 @@ mod component {
+@@ -425,22 +461,192 @@ mod component {
          }
      }
  
@@ -379,7 +392,7 @@ index 3bb3c8e..87b9997 100644
              if self.spawn_depth_remaining > 0 {
                  names.push(::molecule::task::TASK.to_string());
              }
-@@ -453,8 +652,13 @@ mod component {
+@@ -453,8 +659,13 @@ mod component {
          }
  
          fn invoke(&mut self, call: &ToolCall) -> Result<String, String> {
@@ -394,7 +407,7 @@ index 3bb3c8e..87b9997 100644
              } else {
                  tool_call::invoke(&call.name, &call.args_json)
              }
-@@ -476,6 +680,8 @@ mod component {
+@@ -476,6 +687,8 @@ mod component {
  
      struct WitChild(self::molecule::agent::spawn::Subagent);
  
@@ -403,7 +416,7 @@ index 3bb3c8e..87b9997 100644
      impl ::molecule::task::ChildRun for WitChild {
          fn wait(&mut self) -> Result<::molecule::task::SubagentOutcome, String> {
              let outcome = self.0.wait()?;
-@@ -495,23 +701,48 @@ mod component {
+@@ -495,23 +708,48 @@ mod component {
          }
      }
  
