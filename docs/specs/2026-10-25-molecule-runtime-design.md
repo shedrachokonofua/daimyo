@@ -173,12 +173,16 @@ Each model grant is an `IssuedGrant::Model {upstream, token}`: the LiteLLM virtu
 
 ### 6.2 Tools and policies
 
-- **Embedder tools.** Each MCP grant is listed through an rmcp Streamable-HTTP client against the grant's `upstream`, with its credential header (`IssuedGrant::Mcp`). Tools appear to the model as `mcp__<grant>__<tool>`, the name the sidecar's journal already splits. The grant's `tools` allowlist and the policy's `deny` hide tools from the list (`PolicyGate::hides_mcp`), as the sidecar does on `tools/list`.
+- **Embedder tools.** Each MCP grant is listed through an rmcp Streamable-HTTP client against the grant's `upstream`, with its credential header (`IssuedGrant::Mcp`). The grant's `tools` allowlist and the policy's `deny` hide tools from the list (`PolicyGate::hides_mcp`), as the sidecar does on `tools/list`.
+- **MCP tools on demand.** The model is not sent every granted tool's schema: across an agent's grants that can be hundreds of tools and more context than the conversation. It gets two tools instead, as omp exposes MCP through `xd://` paths:
+  - `mcp_search {query}`, whose description lists the granted tools by server, names only. It returns the matching tools' descriptions and JSON Schema parameters: the tools a term names exactly (`tool`, `server.tool`, `server/tool`, `server__tool`), then the best keyword matches, at most ten.
+  - `mcp_call {server, tool, arguments}`, which calls one.
+  Inside the runner an MCP tool is `mcp__<grant>__<tool>`, the name the sidecar's journal already splits: policy, audit, approvals and the journal see the tool an `mcp_call` reaches and its own arguments, never the wrapper.
 - **Every call goes through `molecule:policy`.** The runner maps the call to the sidecar's policy engine:
   - `bash` → built-in group `bash`;
   - `read_file`, `write_file`, `edit_file`, `glob`, `grep` → built-in group `files`;
-  - `mcp__<grant>__<tool>` → MCP `<grant>/<tool>`;
-  - `update_plan` and `task` (molecule's subagents) are orchestration tools, allowed without policy, like Claude Code's `TodoWrite` and `Agent` (§6.3).
+  - `mcp_call` → MCP `<grant>/<tool>` of the tool it names; a malformed one is denied;
+  - `mcp_search`, `update_plan` and `task` (molecule's subagents) are orchestration tools, allowed without policy, like Claude Code's `TodoWrite` and `Agent` (§6.3). `mcp_search` only describes tools the grants already allow.
 - **Decisions** come from `PolicyGate::decide_builtin` / `decide_mcp` with the org and agent lattices of §9.4, CEL `when` rules included. `allow` is audited through `ApprovalApi::audit` before the tool runs (an audit failure denies, as in the sidecar). `deny` returns molecule's `deny(reason)`: the reason becomes the tool result and the run continues. `ask` parks an approval through `ApprovalApi::park` and returns molecule's `ask(<approval id>)`; a background poll (`ApprovalApi::poll`) resolves it and delivers `approval(id, decision)` through molecule's control source, so cancel still works while a person decides. `allow_session` scopes, approval timeouts and assignees are the API's, unchanged.
 
 ### 6.3 Git

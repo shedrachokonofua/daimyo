@@ -28,9 +28,22 @@ use tokio::sync::{Mutex, mpsc};
 use crate::grants::{Current, GrantsCell};
 use crate::mcp_cache::{McpCacheKey, McpScope, McpToolCache};
 
-/// Prefix of an MCP tool's name as the model sees it: `mcp__<grant>__<tool>`,
-/// the spelling the sidecar's journal already splits (§8.7).
+/// Prefix of an MCP tool's name inside the runner: `mcp__<grant>__<tool>`,
+/// the spelling the sidecar's journal already splits (§8.7). Policy, audit
+/// and the journal see this name; the model reaches the tool through
+/// [`MCP_CALL`].
 const MCP_PREFIX: &str = "mcp__";
+
+/// The tool the model looks MCP tools up with: their descriptions and
+/// parameter schemas, on demand. Every granted tool's schema in every model
+/// request would cost far more context than the conversation itself.
+const MCP_SEARCH: &str = "mcp_search";
+
+/// The tool the model calls an MCP tool through: `{server, tool, arguments}`.
+const MCP_CALL: &str = "mcp_call";
+
+/// The most tools one `mcp_search` describes.
+const MCP_SEARCH_MAX: usize = 10;
 
 /// The longest tool result summary a `tool_result` event carries.
 const SUMMARY_MAX_BYTES: usize = 4096;
@@ -69,6 +82,39 @@ pub fn classify(name: &str) -> ToolKind {
 /// Splits `mcp__<grant>__<tool>` into the grant and the tool.
 fn mcp_name(name: &str) -> Option<(&str, &str)> {
     name.strip_prefix(MCP_PREFIX)?.split_once("__")
+}
+
+/// The MCP tool an `mcp_call` reaches, as `mcp__<grant>__<tool>`, and its
+/// arguments as a JSON object. Policy and the journal judge and record that
+/// tool, never the wrapper. Arguments sent as a JSON string are accepted:
+/// models do that.
+fn unwrap_mcp_call(args_json: &str) -> Result<(String, String), String> {
+    #[derive(serde::Deserialize)]
+    struct Call {
+        server: String,
+        tool: String,
+        #[serde(default)]
+        arguments: Value,
+    }
+    let usage = "mcp_call takes {\"server\", \"tool\", \"arguments\"} with the server and tool as mcp_search lists them";
+    let call: Call =
+        serde_json::from_str(args_json).map_err(|error| format!("{usage}: {error}"))?;
+    if call.server.is_empty() || call.tool.is_empty() || call.server.contains("__") {
+        return Err(usage.to_owned());
+    }
+    let arguments = match call.arguments {
+        Value::Null => Value::Object(Default::default()),
+        Value::Object(arguments) => Value::Object(arguments),
+        Value::String(text) => match serde_json::from_str(&text) {
+            Ok(Value::Object(arguments)) => Value::Object(arguments),
+            _ => return Err(format!("{usage}: arguments must be a JSON object")),
+        },
+        _ => return Err(format!("{usage}: arguments must be a JSON object")),
+    };
+    Ok((
+        format!("{MCP_PREFIX}{}__{}", call.server, call.tool),
+        arguments.to_string(),
+    ))
 }
 
 /// Controls queued per (session, job) for background jobs.
@@ -163,6 +209,22 @@ impl PolicyHook for Policy {
         job: Option<molecule_host::hooks::JobIdentity>,
     ) -> anyhow::Result<PolicyVerdict> {
         let background = job.map(|job| (job.generation, job.native_id));
+        let unwrapped;
+        let call = if call.name == MCP_CALL {
+            match unwrap_mcp_call(&call.args_json) {
+                Ok((name, args_json)) => {
+                    unwrapped = ToolCall {
+                        id: call.id.clone(),
+                        name,
+                        args_json,
+                    };
+                    &unwrapped
+                }
+                Err(error) => return Ok(PolicyVerdict::Deny(error)),
+            }
+        } else {
+            call
+        };
         let (server, tool) = match classify(&call.name) {
             ToolKind::Orchestration => return Ok(PolicyVerdict::Allow),
             ToolKind::Builtin(group) => (None, group.to_owned()),
@@ -771,43 +833,208 @@ impl McpTools {
             }
         });
     }
-}
 
-#[async_trait::async_trait]
-impl ToolProvider for McpTools {
-    async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+    /// The tools the grants allow, server by server in grant order. One
+    /// unreachable server must not take the others away: it is skipped.
+    async fn granted(&self) -> Vec<GrantedTool> {
         let current = self.grants.current();
         let targets = Self::targets(&current);
         self.retain_granted(&targets);
         // Every server at once; `join_all` keeps grant order.
         let listed =
             futures::future::join_all(targets.iter().map(|target| self.tools(target))).await;
-        let mut specs = Vec::new();
+        let mut granted = Vec::new();
         for (target, tools) in targets.iter().zip(listed) {
             let tools = match tools {
                 Ok(tools) => tools,
                 Err(error) => {
-                    // One unreachable server must not take the others away.
                     tracing::warn!(server = %target.name, %error, "an MCP grant could not be listed");
                     continue;
                 }
             };
-            for tool in tools.iter() {
-                if !allowed(&current, &target.name, &tool.name) {
-                    continue;
-                }
-                specs.push(ToolSpec {
-                    name: format!("{MCP_PREFIX}{}__{}", target.name, tool.name),
-                    description: tool.description.as_deref().unwrap_or_default().to_owned(),
-                    parameters_json: serde_json::to_string(&*tool.input_schema)?,
-                });
-            }
+            granted.extend(
+                tools
+                    .iter()
+                    .filter(|tool| allowed(&current, &target.name, &tool.name))
+                    .map(|tool| GrantedTool {
+                        server: target.name.clone(),
+                        tool: tool.clone(),
+                    }),
+            );
         }
-        Ok(specs)
+        granted
+    }
+
+    /// `mcp_search`: the tools `args_json`'s query names or describes, with
+    /// their parameter schemas.
+    async fn search(&self, args_json: &str) -> anyhow::Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Search {
+            query: String,
+        }
+        let Search { query } = serde_json::from_str(args_json).map_err(|error| {
+            anyhow::anyhow!("mcp_search takes {{\"query\": \"tool names or keywords\"}}: {error}")
+        })?;
+        let granted = self.granted().await;
+        let found = search(&granted, &query);
+        if found.is_empty() {
+            return Ok(format!(
+                "No MCP tool matches {query:?}. The tools are listed by server in mcp_search's description."
+            ));
+        }
+        let found: Vec<Value> = found
+            .into_iter()
+            .map(|granted| {
+                serde_json::json!({
+                    "server": granted.server,
+                    "tool": granted.tool.name,
+                    "description": granted.tool.description,
+                    "parameters": granted.tool.input_schema,
+                })
+            })
+            .collect();
+        Ok(serde_json::to_string_pretty(&found)?)
+    }
+}
+
+/// One MCP tool a run may call.
+struct GrantedTool {
+    server: String,
+    tool: rmcp::model::Tool,
+}
+
+/// The tools `query` names or describes, best first, at most
+/// [`MCP_SEARCH_MAX`]: first every tool a term names exactly (`tool`,
+/// `server.tool`, `server/tool`, `server__tool` or `mcp__server__tool`), then
+/// the tools whose server, name or description hold the most terms, a term
+/// in the server or name counting double.
+fn search<'a>(granted: &'a [GrantedTool], query: &str) -> Vec<&'a GrantedTool> {
+    let terms: Vec<String> = query
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|term| !term.is_empty())
+        .map(|term| term.trim_start_matches(MCP_PREFIX).to_lowercase())
+        .collect();
+    let mut scored: Vec<(bool, usize, &GrantedTool)> = granted
+        .iter()
+        .filter_map(|granted| {
+            let server = granted.server.to_lowercase();
+            let tool = granted.tool.name.to_lowercase();
+            let description = granted
+                .tool
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase();
+            let exact = terms.iter().any(|term| {
+                *term == tool
+                    || ["__", ".", "/"]
+                        .iter()
+                        .any(|sep| *term == format!("{server}{sep}{tool}"))
+            });
+            let score = terms
+                .iter()
+                .map(|term| {
+                    if server.contains(term.as_str()) || tool.contains(term.as_str()) {
+                        2
+                    } else if description.contains(term.as_str()) {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .sum::<usize>();
+            (exact || score > 0).then_some((exact, score, granted))
+        })
+        .collect();
+    // A stable sort: equal scores keep grant order.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    scored
+        .into_iter()
+        .take(MCP_SEARCH_MAX)
+        .map(|(_, _, granted)| granted)
+        .collect()
+}
+
+/// The `mcp_search` tool. Its description lists every granted tool by
+/// server, names only: the model knows what exists without the schemas.
+fn mcp_search_spec(granted: &[GrantedTool]) -> ToolSpec {
+    let mut description = String::from(
+        "Look MCP tools up before calling them with mcp_call: returns each matching tool's server, name, description and JSON Schema parameters. Query with tool names from the list below (several at once, space-separated) or with keywords.\n\nMCP tools by server:",
+    );
+    let mut server: Option<&str> = None;
+    for granted in granted {
+        if server == Some(granted.server.as_str()) {
+            description.push_str(", ");
+        } else {
+            description.push_str("\n- ");
+            description.push_str(&granted.server);
+            description.push_str(": ");
+            server = Some(&granted.server);
+        }
+        description.push_str(&granted.tool.name);
+    }
+    ToolSpec {
+        name: MCP_SEARCH.to_owned(),
+        description,
+        parameters_json: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Tool names or keywords, space-separated."
+                }
+            },
+            "required": ["query"]
+        })
+        .to_string(),
+    }
+}
+
+/// The `mcp_call` tool.
+fn mcp_call_spec() -> ToolSpec {
+    ToolSpec {
+        name: MCP_CALL.to_owned(),
+        description: "Call an MCP tool. Look its parameters up with mcp_search first.".to_owned(),
+        parameters_json: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": "The tool's server, as mcp_search lists it."},
+                "tool": {"type": "string", "description": "The tool's name."},
+                "arguments": {"type": "object", "description": "The tool's arguments, matching its parameters."}
+            },
+            "required": ["server", "tool", "arguments"]
+        })
+        .to_string(),
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolProvider for McpTools {
+    /// [`MCP_SEARCH`] and [`MCP_CALL`], when any MCP tool is granted.
+    async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+        let granted = self.granted().await;
+        if granted.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![mcp_search_spec(&granted), mcp_call_spec()])
     }
 
     async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
-        let Some((server, tool)) = mcp_name(&name) else {
+        match name.as_str() {
+            MCP_SEARCH => self.search(&args_json).await,
+            MCP_CALL => {
+                let (name, args_json) = unwrap_mcp_call(&args_json).map_err(anyhow::Error::msg)?;
+                self.call(&name, &args_json).await
+            }
+            _ => self.call(&name, &args_json).await,
+        }
+    }
+}
+
+impl McpTools {
+    /// Calls the MCP tool `name` (`mcp__<grant>__<tool>`) with `args_json`.
+    async fn call(&self, name: &str, args_json: &str) -> anyhow::Result<String> {
+        let Some((server, tool)) = mcp_name(name) else {
             anyhow::bail!("{name} is not an MCP tool");
         };
         // The policy hook already decided the call; the allowlist is checked
@@ -820,7 +1047,7 @@ impl ToolProvider for McpTools {
         let arguments: rmcp::model::JsonObject = if args_json.trim().is_empty() {
             Default::default()
         } else {
-            serde_json::from_str(&args_json)?
+            serde_json::from_str(args_json)?
         };
         let target = Self::targets(&current)
             .into_iter()
@@ -1051,12 +1278,17 @@ pub fn map_event(event: Event) -> Option<AgentEvent> {
             text: delta.text,
         },
         Event::ToolCall(call) => {
-            let server = mcp_name(&call.name).map(|(server, _)| server.to_owned());
+            // The journal records the MCP tool an `mcp_call` reaches, as it
+            // would a direct call; a malformed one stays as the model sent it.
+            let unwrapped = (call.name == MCP_CALL)
+                .then(|| unwrap_mcp_call(&call.args_json).ok())
+                .flatten();
+            let (name, args_json) = unwrapped.unwrap_or((call.name, call.args_json));
+            let server = mcp_name(&name).map(|(server, _)| server.to_owned());
             AgentEvent::ToolCall {
-                args: serde_json::from_str(&call.args_json)
-                    .unwrap_or(Value::String(call.args_json)),
+                args: serde_json::from_str(&args_json).unwrap_or(Value::String(args_json)),
                 id: call.id,
-                name: call.name,
+                name,
                 server,
             }
         }
@@ -1224,6 +1456,8 @@ mod tests {
         deletes: std::sync::atomic::AtomicUsize,
         /// Delay before answering `tools/call`, in milliseconds.
         call_delay_ms: std::sync::atomic::AtomicU64,
+        /// The arguments of every `tools/call`.
+        call_arguments: std::sync::Mutex<Vec<Value>>,
     }
 
     impl FakeMcp {
@@ -1270,6 +1504,10 @@ mod tests {
             }
             Some("tools/call") => {
                 fake.calls.fetch_add(1, SeqCst);
+                fake.call_arguments
+                    .lock()
+                    .unwrap()
+                    .push(message["params"]["arguments"].clone());
                 tokio::time::sleep(std::time::Duration::from_millis(
                     fake.call_delay_ms.load(SeqCst),
                 ))
@@ -1405,8 +1643,12 @@ mod tests {
         }
     }
 
-    fn names(specs: &[ToolSpec]) -> Vec<&str> {
-        specs.iter().map(|spec| spec.name.as_str()).collect()
+    /// The runner-side names of the tools the catalog holds.
+    fn names(granted: &[GrantedTool]) -> Vec<String> {
+        granted
+            .iter()
+            .map(|granted| format!("{MCP_PREFIX}{}__{}", granted.server, granted.tool.name))
+            .collect()
     }
 
     #[tokio::test]
@@ -1423,7 +1665,7 @@ mod tests {
             ])));
             let mcp = mcp_tools(grants);
             let started = std::time::Instant::now();
-            let specs = mcp.list().await.unwrap();
+            let specs = mcp.granted().await;
             let elapsed = started.elapsed();
             assert!(elapsed >= delay, "{elapsed:?}");
             assert!(elapsed < delay * 2, "serial listing: {elapsed:?}");
@@ -1447,8 +1689,8 @@ mod tests {
                 "web", &url, None,
             )])));
             let mcp = mcp_tools(grants.clone());
-            assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__search"]);
-            assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__search"]);
+            assert_eq!(names(&mcp.granted().await), ["mcp__web__search"]);
+            assert_eq!(names(&mcp.granted().await), ["mcp__web__search"]);
             assert_eq!(FakeMcp::count(&fake.initializes), 1);
             assert_eq!(FakeMcp::count(&fake.lists), 1);
 
@@ -1474,10 +1716,10 @@ mod tests {
                 "web", &first_url, None,
             )])));
             let mcp = mcp_tools(grants.clone());
-            assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__one"]);
+            assert_eq!(names(&mcp.granted().await), ["mcp__web__one"]);
 
             grants.replace(mcp_grants_file(vec![mcp_grant("web", &second_url, None)]));
-            assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__two"]);
+            assert_eq!(names(&mcp.granted().await), ["mcp__web__two"]);
             assert_eq!(FakeMcp::count(&second.initializes), 1);
             assert_eq!(FakeMcp::count(&second.lists), 1);
 
@@ -1485,7 +1727,7 @@ mod tests {
             grants.replace(mcp_grants_file(Vec::new()));
             assert!(mcp.list().await.unwrap().is_empty());
             grants.replace(mcp_grants_file(vec![mcp_grant("web", &second_url, None)]));
-            assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__two"]);
+            assert_eq!(names(&mcp.granted().await), ["mcp__web__two"]);
             assert_eq!(FakeMcp::count(&second.lists), 2);
             assert_eq!(FakeMcp::count(&first.lists), 1);
         })
@@ -1580,7 +1822,7 @@ mod tests {
                 &url,
                 Some("Bearer new"),
             )]));
-            assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__search"]);
+            assert_eq!(names(&mcp.granted().await), ["mcp__web__search"]);
             // Same tools, no refetch and no reconnect yet: the list is cached.
             assert_eq!(FakeMcp::count(&fake.lists), 1);
             assert_eq!(FakeMcp::count(&fake.initializes), 1);
@@ -1609,16 +1851,13 @@ mod tests {
                 mcp_grant("steady", &steady_url, None),
             ])));
             let mcp = mcp_tools(grants);
-            assert_eq!(
-                names(&mcp.list().await.unwrap()),
-                ["mcp__steady__steady_tool"]
-            );
+            assert_eq!(names(&mcp.granted().await), ["mcp__steady__steady_tool"]);
             assert_eq!(FakeMcp::count(&flaky.initializes), 1);
             assert_eq!(FakeMcp::count(&flaky.lists), 0);
 
             flaky.failing.store(false, SeqCst);
             assert_eq!(
-                names(&mcp.list().await.unwrap()),
+                names(&mcp.granted().await),
                 ["mcp__flaky__flaky_tool", "mcp__steady__steady_tool"]
             );
             assert_eq!(FakeMcp::count(&flaky.initializes), 2);
@@ -1715,6 +1954,22 @@ mod tests {
                 server: Some("web".to_owned()),
             }
         );
+        // An `mcp_call` is journaled as the MCP tool it reaches.
+        let mapped = map_event(Event::ToolCall(ToolCall {
+            id: "c2".to_owned(),
+            name: MCP_CALL.to_owned(),
+            args_json: r#"{"server":"web","tool":"search","arguments":{"q":"wasm"}}"#.to_owned(),
+        }))
+        .unwrap();
+        assert_eq!(
+            mapped,
+            AgentEvent::ToolCall {
+                id: "c2".to_owned(),
+                name: "mcp__web__search".to_owned(),
+                args: serde_json::json!({"q": "wasm"}),
+                server: Some("web".to_owned()),
+            }
+        );
         let long = "é".repeat(4000);
         let AgentEvent::ToolResult { summary, ok, .. } =
             map_event(Event::ToolResult(molecule_host::hooks::ToolResult {
@@ -1738,18 +1993,181 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_model_sees_mcp_search_and_mcp_call_and_tool_names_not_schemas() {
+        bounded(async {
+            let (_web, web_url) = fake_mcp("search", std::time::Duration::ZERO).await;
+            let (_notes, notes_url) = fake_mcp("notes_get", std::time::Duration::ZERO).await;
+            let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![
+                mcp_grant("web", &web_url, None),
+                mcp_grant("notes", &notes_url, None),
+            ])));
+            let specs = mcp_tools(grants).list().await.unwrap();
+            let listed: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+            assert_eq!(listed, [MCP_SEARCH, MCP_CALL]);
+            let catalog = &specs[0].description;
+            assert!(
+                catalog.contains("\n- web: search\n- notes: notes_get"),
+                "{catalog}"
+            );
+            // Names only: no tool's description or schema rides along.
+            assert!(!catalog.contains("a tool"), "{catalog}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mcp_search_describes_tools_and_mcp_call_reaches_them() {
+        bounded(async {
+            let (_web, web_url) = fake_mcp("search", std::time::Duration::ZERO).await;
+            let (notes, notes_url) = fake_mcp("notes_get", std::time::Duration::ZERO).await;
+            let mut web = mcp_grant("web", &web_url, None);
+            if let IssuedGrant::Mcp { tools, .. } = &mut web {
+                *tools = Some(vec!["other".into()]);
+            }
+            let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![
+                web,
+                mcp_grant("notes", &notes_url, None),
+            ])));
+            let mcp = mcp_tools(grants);
+
+            let found = mcp
+                .invoke(MCP_SEARCH.to_owned(), r#"{"query":"notes_get"}"#.to_owned())
+                .await
+                .unwrap();
+            let found: Value = serde_json::from_str(&found).unwrap();
+            assert_eq!(
+                found,
+                serde_json::json!([{
+                    "server": "notes",
+                    "tool": "notes_get",
+                    "description": "a tool",
+                    "parameters": {"type": "object"},
+                }])
+            );
+            // A tool the grant does not allow is never found.
+            let none = mcp
+                .invoke(MCP_SEARCH.to_owned(), r#"{"query":"search"}"#.to_owned())
+                .await
+                .unwrap();
+            assert!(none.starts_with("No MCP tool matches"), "{none}");
+
+            for args in [
+                r#"{"server":"notes","tool":"notes_get","arguments":{"id":"7"}}"#,
+                r#"{"server":"notes","tool":"notes_get","arguments":"{\"id\":\"8\"}"}"#,
+            ] {
+                let text = mcp
+                    .invoke(MCP_CALL.to_owned(), args.to_owned())
+                    .await
+                    .unwrap();
+                assert_eq!(text, "ok");
+            }
+            assert_eq!(
+                *notes.call_arguments.lock().unwrap(),
+                [
+                    serde_json::json!({"id": "7"}),
+                    serde_json::json!({"id": "8"})
+                ]
+            );
+            let refused = mcp
+                .invoke(
+                    MCP_CALL.to_owned(),
+                    r#"{"server":"web","tool":"search","arguments":{}}"#.to_owned(),
+                )
+                .await
+                .unwrap_err();
+            assert!(refused.to_string().contains("not granted"), "{refused}");
+        })
+        .await;
+    }
+
+    #[test]
+    fn mcp_search_puts_exact_names_first_then_the_best_keyword_matches() {
+        let tool = |server: &str, name: &str, description: &str| GrantedTool {
+            server: server.to_owned(),
+            tool: serde_json::from_value(serde_json::json!({
+                "name": name,
+                "description": description,
+                "inputSchema": {"type": "object"},
+            }))
+            .unwrap(),
+        };
+        let mut granted: Vec<GrantedTool> = (0..12)
+            .map(|i| tool("docs", &format!("page_{i}"), "edit a page"))
+            .collect();
+        granted.push(tool("notes", "notes_search", "find notes"));
+        granted.push(tool("web", "fetch", "read a page from the web"));
+        let names = |query: &str| -> Vec<String> {
+            search(&granted, query)
+                .iter()
+                .map(|granted| format!("{}/{}", granted.server, granted.tool.name))
+                .collect()
+        };
+        // Exact names in any spelling, ahead of keyword matches.
+        assert_eq!(
+            names("mcp__web__fetch notes.notes_search"),
+            ["notes/notes_search", "web/fetch"]
+        );
+        // A term in a name outranks one in a description; at most ten.
+        let pages = names("page web");
+        assert_eq!(pages.len(), MCP_SEARCH_MAX);
+        assert_eq!(pages[0], "web/fetch");
+        assert_eq!(pages[1], "docs/page_0");
+        assert!(names("nothing").is_empty());
+    }
+
+    #[tokio::test]
+    async fn policy_judges_an_mcp_call_as_the_tool_it_reaches() {
+        let url = url::Url::parse("http://127.0.0.1:9/mcp").unwrap();
+        let mut web = mcp_grant("web", &url, None);
+        if let IssuedGrant::Mcp { tools, .. } = &mut web {
+            *tools = Some(vec!["search".into()]);
+        }
+        let policy = Policy::new(
+            Arc::new(GrantsCell::new(mcp_grants_file(vec![web]))),
+            RunControl::new(),
+        );
+        async fn check(policy: &Policy, args: &str) -> PolicyVerdict {
+            let call = ToolCall {
+                id: "c1".to_owned(),
+                name: MCP_CALL.to_owned(),
+                args_json: args.to_owned(),
+            };
+            policy.check(&call).await.unwrap()
+        }
+        let verdict = check(
+            &policy,
+            r#"{"server":"web","tool":"search","arguments":{}}"#,
+        )
+        .await;
+        assert!(matches!(verdict, PolicyVerdict::Allow));
+        let PolicyVerdict::Deny(reason) = check(
+            &policy,
+            r#"{"server":"web","tool":"delete","arguments":{}}"#,
+        )
+        .await
+        else {
+            panic!("an ungranted tool must be denied");
+        };
+        assert!(reason.contains("not granted"), "{reason}");
+        let PolicyVerdict::Deny(reason) = check(&policy, "{}").await else {
+            panic!("a malformed mcp_call must be denied");
+        };
+        assert!(reason.contains("mcp_call takes"), "{reason}");
+    }
+
+    #[tokio::test]
     async fn a_new_session_lists_from_the_shared_cache_and_connects_on_first_call() {
         bounded(async {
             let (fake, url) = fake_mcp("search", std::time::Duration::ZERO).await;
             let cache = Arc::new(McpToolCache::default());
             let scope = test_scope("acme", "web", "bot");
             let first = session(&url, "first", scope.clone(), &cache);
-            assert_eq!(names(&first.list().await.unwrap()), ["mcp__web__search"]);
+            assert_eq!(names(&first.granted().await), ["mcp__web__search"]);
             assert_eq!(FakeMcp::count(&fake.initializes), 1);
             assert_eq!(FakeMcp::count(&fake.lists), 1);
 
             let second = session(&url, "second", scope, &cache);
-            assert_eq!(names(&second.list().await.unwrap()), ["mcp__web__search"]);
+            assert_eq!(names(&second.granted().await), ["mcp__web__search"]);
             assert_eq!(FakeMcp::count(&fake.initializes), 1);
             assert_eq!(FakeMcp::count(&fake.lists), 1);
             assert_eq!(FakeMcp::count(&fake.calls), 0);
@@ -1784,7 +2202,7 @@ mod tests {
                 ("other", "web", "bot"),
             ] {
                 let mcp = session(&url, "token", test_scope(org, project, agent), &cache);
-                assert_eq!(names(&mcp.list().await.unwrap()), ["mcp__web__search"]);
+                assert_eq!(names(&mcp.granted().await), ["mcp__web__search"]);
                 lists += 1;
                 assert_eq!(
                     FakeMcp::count(&fake.lists),
@@ -1814,10 +2232,10 @@ mod tests {
             let second = Arc::new(session(&url, "second", scope, &cache));
             // Concurrent lists all serve the stale entry at once.
             let started = std::time::Instant::now();
-            let listed = futures::future::join_all((0..5).map(|_| second.list())).await;
+            let listed = futures::future::join_all((0..5).map(|_| second.granted())).await;
             assert!(started.elapsed() < std::time::Duration::from_millis(100));
             for specs in listed {
-                assert_eq!(names(&specs.unwrap()), ["mcp__web__search"]);
+                assert_eq!(names(&specs), ["mcp__web__search"]);
             }
             // Lists while the refresh is in flight do not start another.
             second.list().await.unwrap();
@@ -1850,7 +2268,7 @@ mod tests {
             assert!(cache.is_empty());
 
             let second = session(&url, "second", scope, &cache);
-            assert_eq!(names(&second.list().await.unwrap()), ["mcp__web__search"]);
+            assert_eq!(names(&second.granted().await), ["mcp__web__search"]);
             assert_eq!(FakeMcp::count(&fake.lists), 2);
         })
         .await;
@@ -1871,7 +2289,7 @@ mod tests {
             // The stale entry is served; its refresh fails and drops it.
             fake.failing_lists.store(true, SeqCst);
             let second = session(&url, "second", scope.clone(), &cache);
-            assert_eq!(names(&second.list().await.unwrap()), ["mcp__web__search"]);
+            assert_eq!(names(&second.granted().await), ["mcp__web__search"]);
             eventually(|| cache.is_empty()).await;
 
             // The next session refetches (and sees the failure inline).
@@ -1879,7 +2297,7 @@ mod tests {
             assert!(third.list().await.unwrap().is_empty());
             assert!(cache.is_empty());
             fake.failing_lists.store(false, SeqCst);
-            assert_eq!(names(&third.list().await.unwrap()), ["mcp__web__search"]);
+            assert_eq!(names(&third.granted().await), ["mcp__web__search"]);
             assert_eq!(FakeMcp::count(&fake.lists), 4);
         })
         .await;
