@@ -112,7 +112,8 @@ function turnText(body: unknown): string {
 /**
  * Parses a structured answer: the whole text as JSON, else the last fenced
  * or bare `{...}` block. Returns the text itself when nothing parses, so the
- * engine's output-schema check fails the task with `schema` (§6.3).
+ * runner's repair turn, and then the engine's output-schema check, see it
+ * (§6.3).
  */
 export function parseStructured(text: string): unknown {
   const candidates = [text.trim()];
@@ -130,4 +131,24 @@ export function parseStructured(text: string): unknown {
     }
   }
   return text;
+}
+
+/** The longest previous answer a schema repair prompt quotes. */
+const REPAIR_QUOTE_CHARS = 32_000;
+
+/**
+ * The follow-up turn for a structured answer that does not match its
+ * schema: the validation error, the schema, and the answer itself, so the
+ * model can restate it even in a CLI that does not remember it.
+ */
+export function schemaRepairPrompt(schema: Record<string, unknown>, problem: string, answer: unknown): string {
+  const previous = typeof answer === "string" ? answer : JSON.stringify(answer);
+  const quoted = previous.length > REPAIR_QUOTE_CHARS ? `${previous.slice(0, REPAIR_QUOTE_CHARS)}\n[truncated]` : previous;
+  return (
+    `Your final reply is not the JSON object this task must return: ${problem}.\n\n` +
+    "Reply now with only that JSON object (no prose, no code fence), matching this JSON Schema:\n" +
+    `${JSON.stringify(schema)}\n\n` +
+    "Keep what your reply said; change only its form. Escape every double quote inside a string value. " +
+    `Your reply was:\n${quoted}`
+  );
 }

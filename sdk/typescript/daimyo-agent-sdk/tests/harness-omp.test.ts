@@ -106,6 +106,57 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
     expect(outcome.state).toBe("completed");
     expect(JSON.stringify((fake as FakeOpenAI).calls()[0]?.body["messages"])).toContain("You research topics and write cited reports.");
   }, 60_000);
+
+  /** A review verdict, the way Cicada's lenses declare theirs. */
+  const VERDICT = {
+    type: "object",
+    required: ["verdict", "findings"],
+    additionalProperties: false,
+    properties: { verdict: { enum: ["pass", "changes"] }, findings: { type: "array" } },
+  };
+
+  function reviewAgent(script: Script) {
+    fake = startFakeOpenAI(script);
+    workspace = mkdtempSync(join(tmpdir(), "daimyo-harness-omp-"));
+    return createHarnessAgent({
+      config: parseHarnessConfig({
+        harness: {
+          kind: "omp",
+          model: "moira/flash",
+          tools: { bash: true, files: true, web: false },
+          maxTurns: 5,
+          operations: [{ name: "review", inputSchema: { type: "object" }, outputSchema: VERDICT, structured: true }],
+        },
+      }),
+      workspace,
+      modelBaseUrl: fake.url,
+      env: { PATH: process.env["PATH"], HOME: workspace },
+    });
+  }
+
+  test("a structured answer that misses the schema is sent back once, and the corrected answer is the result", async () => {
+    const agent = reviewAgent(({ n }) => ({
+      kind: "text",
+      text: n === 1 ? '{"verdict":"pass","blockers":[]}' : '{"verdict":"pass","findings":[]}',
+    }));
+    const outcome = await runTask(agent, "review", { prompt: "Review the change" });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: { verdict: "pass", findings: [] } });
+    const calls = (fake as FakeOpenAI).calls();
+    expect(calls).toHaveLength(2);
+    const repair = JSON.stringify(calls[1]?.body["messages"]);
+    expect(repair).toContain("findings");
+    expect(repair).toContain('\\"blockers\\":[]');
+  }, 60_000);
+
+  test("a prose answer gets one repair turn only, and a second miss is returned for the engine to fail", async () => {
+    const agent = reviewAgent(() => ({ kind: "text", text: "Verdict: pass. No blockers." }));
+    const outcome = await runTask(agent, "review", { prompt: "Review the change" });
+    expect(outcome.terminal).toEqual({ result: "Verdict: pass. No blockers." });
+    const calls = (fake as FakeOpenAI).calls();
+    expect(calls).toHaveLength(2);
+    expect(JSON.stringify(calls[1]?.body["messages"])).toContain("Verdict: pass. No blockers.");
+  }, 60_000);
   test("standalone task owns native async children, shares model routing, and enforces inherited deny", async () => {
     workspace = mkdtempSync(join(tmpdir(), "daimyo-native-child-"));
     const forbidden = join(workspace, "forbidden.txt");

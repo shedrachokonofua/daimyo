@@ -7,7 +7,10 @@
  * to §13.4 events with the existing adapters and return `{text}` — or,
  * for a structured operation, the JSON object produced. The engine
  * validates that result against the operation's output schema, so an
- * invalid answer fails the task with `schema`.
+ * invalid answer fails the task with `schema`. A CLI that only reads the
+ * schema from its prompt (omp) gets one more turn first: an answer that does
+ * not match is sent back with the validation error, and the reply to that is
+ * the result.
  *
  * Limits the CLI does not enforce itself are enforced here, from the
  * stream: past `maxTurns` model calls, or after `maxModelErrors` failed
@@ -41,7 +44,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import Ajv from "ajv";
+import Ajv, { type ValidateFunction } from "ajv";
 import { Agent } from "../agent.ts";
 import type { TaskContext } from "../context.ts";
 import { journalEnabled, modelBaseUrl, SESSION_ID, workspace } from "../env.ts";
@@ -52,7 +55,7 @@ import { askAccepted, askArgs, type AskDetails } from "./ask.ts";
 import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type HarnessOperation } from "./config.ts";
 import type { AdapterOutput } from "../adapters.ts";
 import { CLAUDE_SUBAGENT_MODEL_ALIAS, PLACEHOLDER_KEY, createDriver, newObservation, type HarnessDriver, type ModelLimits, type Observation, type Turn } from "./drivers.ts";
-import { parseStructured, renderPrompt } from "./prompt.ts";
+import { parseStructured, renderPrompt, schemaRepairPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
 import { TextDeltaBatcher } from "./text-deltas.ts";
@@ -148,6 +151,24 @@ const ANSWERED_GRACE_MS = 5_000;
 export const DEFAULT_MAX_MODEL_ERRORS = 10;
 
 const answerCheck = new Ajv({ strict: false });
+const answerValidators = new WeakMap<Record<string, unknown>, ValidateFunction>();
+
+/**
+ * Why `answer` does not match `schema`, or `undefined` when it does. A
+ * schema Ajv cannot compile is left to the engine's own check.
+ */
+function answerProblem(schema: Record<string, unknown>, answer: unknown): string | undefined {
+  let validate = answerValidators.get(schema);
+  if (validate === undefined) {
+    try {
+      validate = answerCheck.compile(schema);
+    } catch {
+      return undefined;
+    }
+    answerValidators.set(schema, validate);
+  }
+  return validate(answer) ? undefined : answerCheck.errorsText(validate.errors, { dataVar: "the answer" });
+}
 
 /** The sidecar's tool-decision port (§9.4): `ports::DECISION`. */
 export const PERMISSION_PORT = 15008;
@@ -659,7 +680,14 @@ function terminate(child: ChildProcess): void {
   }, KILL_GRACE_MS).unref();
 }
 
-/** Runs one task or session turn through the CLI. */
+/**
+ * Runs one task or session turn through the CLI. A structured answer from a
+ * CLI that only reads the schema from its prompt is checked here: one that
+ * does not match gets one repair turn in the same conversation (or, without
+ * a resumable one, a fresh CLI shown the previous reply), and the reply to
+ * that is returned whatever it is, so the engine still fails a second miss
+ * with `schema`.
+ */
 async function runTurn(
   driver: HarnessDriver,
   proxy: ModelProxy,
@@ -676,13 +704,23 @@ async function runTurn(
 ): Promise<unknown> {
   const release = ctx.session === undefined ? undefined : await sessions.exclusive(ctx.session.id);
   try {
-    return await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor);
+    const answer = await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor);
+    if (!operation.structured || !driver.schemaInPrompt || ctx.cancelled) return answer;
+    const problem = answerProblem(operation.outputSchema, answer);
+    if (problem === undefined) return answer;
+    await ctx.emit({ type: "reasoning", text: `${driver.kind}: ${problem}; asking for the answer once more` });
+    const repair = schemaRepairPrompt(operation.outputSchema, problem, answer);
+    return await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, repair);
   } finally {
     release?.();
   }
 }
 
-/** Runs one CLI turn, retaining bidirectional processes for hot sessions. */
+/**
+ * Runs one CLI turn, retaining bidirectional processes for hot sessions.
+ * `repair` replaces the rendered prompt with a schema repair request; such a
+ * turn places no background completions, which its first turn already did.
+ */
 async function runCli(
   driver: HarnessDriver,
   proxy: ModelProxy,
@@ -696,6 +734,7 @@ async function runCli(
   input: unknown,
   jobGeneration: string | undefined,
   nativeHookFor: NativeHookFactory,
+  repair?: string,
 ): Promise<unknown> {
   // A turn that needs the decision endpoint never starts without it: its groups' policies are enforced there, so a
   // missing endpoint fails the task rather than running them pre-approved (§9.4). Other turns still use the endpoint
@@ -734,16 +773,18 @@ async function runCli(
   // result again. A pod with no warm registry reads the same spool directly.
   const attached = session?.backgroundJobs?.deliveries ?? [];
   const deliveries =
-    entry?.jobs !== undefined
-      ? entry.jobs.unconsumed(attached, ctx.task.id)
-      : session !== undefined && jobGeneration !== undefined
-        ? unconsumedDeliveries(stateDir, session.id, jobGeneration, attached, ctx.task.id)
-        : [];
+    repair !== undefined
+      ? []
+      : entry?.jobs !== undefined
+        ? entry.jobs.unconsumed(attached, ctx.task.id)
+        : session !== undefined && jobGeneration !== undefined
+          ? unconsumedDeliveries(stateDir, session.id, jobGeneration, attached, ctx.task.id)
+          : [];
   if (deliveries.length > 0 && driver.sessionProtocol === undefined) {
     throw new Error("this agent runtime cannot place background completions");
   }
   const completion = completionNotice(deliveries);
-  const prompt = renderPrompt(operation, input, {
+  const prompt = repair ?? renderPrompt(operation, input, {
     history: session?.resumed === true && resume === undefined ? session.history : undefined,
     schemaInstructions: driver.schemaInPrompt,
     notice,
