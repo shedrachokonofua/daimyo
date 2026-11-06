@@ -2279,11 +2279,12 @@ async fn upgrade_without_a_new_revision_keeps_the_pin() {
 }
 
 #[tokio::test]
-async fn upgrade_preserves_session_accounting_mode_and_budget() {
+async fn upgrade_keeps_accounting_mode_and_only_raises_budget() {
     for (before, after, allowed) in [
         (None, Some(2.5), false),
         (Some(2.5), None, false),
-        (Some(2.5), Some(4.0), false),
+        (Some(4.0), Some(2.5), false),
+        (Some(2.5), Some(4.0), true),
         (Some(2.5), Some(2.5), true),
     ] {
         let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;

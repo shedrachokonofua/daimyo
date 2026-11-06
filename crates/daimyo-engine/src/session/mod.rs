@@ -754,10 +754,21 @@ impl Sessions {
                     .and_then(serde_json::Value::as_f64)
             })
         };
-        // A session's provider user and spend baseline share one immutable cap.
-        if shared_budget(&compiled.config_contents) != shared_budget(&next.config_contents) {
-            return Err(Problem::new(ProblemKind::Conflict)
-                .with_detail("background job accounting mode and budget cannot change within a session; create a new session"));
+        // A session's provider user and spend baseline share one cap. The
+        // accounting mode is fixed and the cap may only grow: the next key
+        // minted on the new revision raises the provider user to match it.
+        let allowed = match (
+            shared_budget(&compiled.config_contents),
+            shared_budget(&next.config_contents),
+        ) {
+            (None, None) => true,
+            (Some(Some(current)), Some(Some(next))) => next >= current,
+            _ => false,
+        };
+        if !allowed {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(
+                "background job accounting mode cannot change and its budget cannot shrink within a session; create a new session",
+            ));
         }
         sessions::set_revision(&mut tx, id, &revision)
             .await

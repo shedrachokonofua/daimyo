@@ -50,7 +50,9 @@ impl ModelKeyRequest {
 /// The id is stable for one session (`daimyo-session:<org>:<session>`). The
 /// gateway creates the user without a `budget_duration`, so spend is never
 /// reset. A later key reads the existing user and refuses it when the id,
-/// cap, or reset fields differ.
+/// reset fields or team differ, or when its cap is above this one. A lower
+/// cap is raised to this one: the session was upgraded to a revision with a
+/// larger background budget (§11a.9).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SharedUserBudget {
     /// LiteLLM `user_id`.
@@ -104,6 +106,13 @@ struct NewUserBody<'a> {
     auto_create_key: bool,
 }
 
+/// Body of `POST /user/update` raising a shared user's cap.
+#[derive(Serialize)]
+struct UpdateUserBudgetBody<'a> {
+    user_id: &'a str,
+    max_budget: f64,
+}
+
 /// Envelope of `GET /user/info?user_id=`.
 #[derive(Debug, Deserialize)]
 struct UserInfoResponse {
@@ -127,24 +136,38 @@ struct SharedUserRecord {
     team_id: Option<String>,
 }
 
-fn validate_shared_user(expected: &SharedUserBudget, existing: &SharedUserRecord) -> Result<()> {
+/// Everything but the cap: the same user, no reset window, no team.
+fn shape_matches(expected: &SharedUserBudget, existing: &SharedUserRecord) -> bool {
     let identity_matches = existing
         .user_id
         .as_deref()
         .is_none_or(|id| id == expected.id);
-    let budget_matches = existing
-        .max_budget
-        .is_some_and(|budget| budget.to_bits() == expected.max_budget.to_bits());
     let no_reset = existing.budget_duration.as_deref().unwrap_or("").is_empty()
         && existing.budget_reset_at.as_deref().unwrap_or("").is_empty();
     let no_team = existing.team_id.as_deref().unwrap_or("").is_empty();
-    if identity_matches && budget_matches && no_reset && no_team {
+    identity_matches && no_reset && no_team
+}
+
+fn validate_shared_user(expected: &SharedUserBudget, existing: &SharedUserRecord) -> Result<()> {
+    let budget_matches = existing
+        .max_budget
+        .is_some_and(|budget| budget.to_bits() == expected.max_budget.to_bits());
+    if budget_matches && shape_matches(expected, existing) {
         return Ok(());
     }
     Err(BrokerError::Model(format!(
         "shared user {} does not match the pinned session budget",
         expected.id
     )))
+}
+
+/// Whether `existing` is this session's user under a lower cap, the state an
+/// upgrade to a larger background budget leaves until the next mint.
+fn needs_raise(expected: &SharedUserBudget, existing: &SharedUserRecord) -> bool {
+    existing
+        .max_budget
+        .is_some_and(|budget| budget.is_finite() && budget < expected.max_budget)
+        && shape_matches(expected, existing)
 }
 
 fn finite_nonnegative(spend: Option<f64>, user_id: &str) -> Result<f64> {
@@ -198,7 +221,8 @@ impl LiteLlm {
     /// Creates `shared` when absent. An existing user is kept, including its
     /// spend. After a successful create, the user is read and checked the same
     /// way, because the gateway may apply defaults the request did not ask for.
-    /// A different cap, a reset window, or a different id fails closed. A create
+    /// A higher cap, a reset window, a team, or a different id fails closed.
+    /// A lower cap is raised and read back before the same check. A create
     /// that loses the race is accepted only after that same check.
     async fn ensure_shared_user(&self, shared: &SharedUserBudget) -> Result<()> {
         if !shared.max_budget.is_finite() || shared.max_budget <= 0.0 {
@@ -208,7 +232,7 @@ impl LiteLlm {
             )));
         }
         match self.shared_user(&shared.id).await? {
-            Some(existing) => validate_shared_user(shared, &existing),
+            Some(existing) => self.adopt_shared_user(shared, existing).await,
             None => match self.create_shared_user(shared).await {
                 Ok(()) => {
                     let created = self.shared_user(&shared.id).await?.ok_or_else(|| {
@@ -226,11 +250,51 @@ impl LiteLlm {
                             shared.id
                         ))
                     })?;
-                    validate_shared_user(shared, &existing)
+                    self.adopt_shared_user(shared, existing).await
                 }
                 Err(other) => Err(other),
             },
         }
+    }
+
+    /// Accepts an existing user for `shared`, first raising a lower cap.
+    async fn adopt_shared_user(
+        &self,
+        shared: &SharedUserBudget,
+        existing: SharedUserRecord,
+    ) -> Result<()> {
+        if !needs_raise(shared, &existing) {
+            return validate_shared_user(shared, &existing);
+        }
+        self.raise_shared_user(shared).await?;
+        let raised = self.shared_user(&shared.id).await?.ok_or_else(|| {
+            BrokerError::Model(format!(
+                "shared user {} was raised but could not be read",
+                shared.id
+            ))
+        })?;
+        validate_shared_user(shared, &raised)
+    }
+
+    async fn raise_shared_user(&self, shared: &SharedUserBudget) -> Result<()> {
+        let url = self.endpoint("user/update")?;
+        let body = UpdateUserBudgetBody {
+            user_id: &shared.id,
+            max_budget: shared.max_budget,
+        };
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(self.admin_key.expose())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(BrokerError::Model(format!("user/update returned {status}")));
+        }
+        Ok(())
     }
 
     async fn shared_user(&self, id: &str) -> Result<Option<SharedUserRecord>> {
@@ -618,6 +682,131 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/key/generate"))
             .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
+        let error = gateway
+            .create(request(Some(shared)))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not match"), "{error}");
+    }
+
+    /// `/user/info` answers `before` until `/user/update` runs, then `after`.
+    #[derive(Clone)]
+    struct RaisedUser {
+        raised: Arc<AtomicBool>,
+        before: Value,
+        after: Value,
+    }
+
+    impl Respond for RaisedUser {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let row = if self.raised.load(Ordering::SeqCst) {
+                &self.after
+            } else {
+                &self.before
+            };
+            ResponseTemplate::new(200).set_body_json(row.clone())
+        }
+    }
+
+    /// After an upgrade to a larger session budget, the next key raises the
+    /// user's cap, keeps its spend and attaches to it.
+    #[tokio::test]
+    async fn a_lower_shared_cap_is_raised_before_the_key() {
+        let server = MockServer::start().await;
+        let shared = SharedUserBudget {
+            id: "daimyo-session:seven30:ses-1".into(),
+            max_budget: 200.0,
+        };
+        let raised = Arc::new(AtomicBool::new(false));
+        Mock::given(method("GET"))
+            .and(path("/user/info"))
+            .and(query_param("user_id", &shared.id))
+            .respond_with(RaisedUser {
+                raised: raised.clone(),
+                before: user(&shared.id, 20.0, 20.04),
+                after: user(&shared.id, 200.0, 20.04),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/user/update"))
+            .and(body_json(
+                json!({"user_id": shared.id, "max_budget": 200.0}),
+            ))
+            .respond_with(move |_: &Request| {
+                raised.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({"user_id": "updated"}))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/key/generate")).and(body_json(json!({
+            "max_budget": 1.0, "duration": "3900s", "models": ["model"], "metadata": {}, "user_id": shared.id
+        }))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"key": "sk-a", "token_id": "tok-a"})))
+            .expect(1).mount(&server).await;
+        let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
+        gateway.create(request(Some(shared.clone()))).await.unwrap();
+        assert_eq!(gateway.user_spend(&shared.id).await.unwrap(), Some(20.04));
+    }
+
+    /// A key pinned to a smaller budget than the user's never lowers the cap.
+    #[tokio::test]
+    async fn a_higher_shared_cap_is_not_lowered() {
+        let server = MockServer::start().await;
+        let shared = SharedUserBudget {
+            id: "daimyo-session:seven30:ses-1".into(),
+            max_budget: 20.0,
+        };
+        Mock::given(method("GET"))
+            .and(path("/user/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(user(&shared.id, 200.0, 0.0)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/user/update"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/key/generate"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
+        let error = gateway
+            .create(request(Some(shared)))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not match"), "{error}");
+    }
+
+    /// A user with a reset window is refused even when its cap is lower:
+    /// raising it would leave the window in place.
+    #[tokio::test]
+    async fn a_lower_cap_with_a_reset_window_is_not_raised() {
+        let server = MockServer::start().await;
+        let shared = SharedUserBudget {
+            id: "daimyo-session:seven30:ses-1".into(),
+            max_budget: 200.0,
+        };
+        let mut row = user(&shared.id, 20.0, 0.0);
+        row["user_info"]["budget_duration"] = json!("30d");
+        Mock::given(method("GET"))
+            .and(path("/user/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(row))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/user/update"))
+            .respond_with(ResponseTemplate::new(200))
             .expect(0)
             .mount(&server)
             .await;
