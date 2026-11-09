@@ -2,13 +2,18 @@
 //! login, renewal, re-login, token-file rotation and error reporting.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use daimyo_identity::{OpenBao, OpenBaoAuthMethod, Signer, TransitSigner};
+use daimyo_identity::{OpenBao, OpenBaoAuthMethod, OpenBaoError, Signer, TransitSigner};
 use daimyo_types::ids::{OrgName, TaskId};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -280,4 +285,173 @@ async fn the_maintenance_task_logs_in_at_start() {
     let task = bao.spawn_maintenance();
     tokio::time::sleep(Duration::from_millis(300)).await;
     task.abort();
+}
+
+// The first response sends headers but never finishes its body. Later
+// connections return a valid login or ordinary API response.
+async fn stalled_server(
+    stall_every_request: bool,
+) -> (String, Arc<Notify>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    let entered = Arc::new(Notify::new());
+    let started = entered.clone();
+    let task = tokio::spawn(async move {
+        let requests = AtomicUsize::new(0);
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let stall = stall_every_request || requests.fetch_add(1, Ordering::SeqCst) == 0;
+            let started = started.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                if stream.read(&mut request).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                if stall {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                        .await
+                        .unwrap();
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                } else {
+                    let body = serde_json::to_string(&json!({
+                        "auth": {
+                            "client_token": "s.fresh",
+                            "lease_duration": 3600,
+                            "renewable": true
+                        },
+                        "data": {}
+                    }))
+                    .unwrap();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    });
+    (address, entered, task)
+}
+
+#[tokio::test]
+async fn stalled_maintenance_body_releases_auth_lock() {
+    let (address, entered, server) = stalled_server(false).await;
+    let token = TempFile::new("s.periodic");
+    let bao = OpenBao::new(
+        reqwest::Client::new(),
+        address.parse().unwrap(),
+        OpenBaoAuthMethod::TokenFile(token.path().to_path_buf()),
+    );
+    let maintenance = tokio::spawn({
+        let bao = bao.clone();
+        async move { bao.maintain().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    let waiting = tokio::spawn({
+        let bao = bao.clone();
+        async move { bao.token().await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_secs(12), maintenance)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+    assert!(bao.get("v1/test").await.is_ok());
+    server.abort();
+}
+
+#[tokio::test]
+async fn stalled_login_times_out_and_next_login_succeeds() {
+    let (address, entered, server) = stalled_server(false).await;
+    let jwt = TempFile::new("sa-jwt");
+    let bao = OpenBao::new(
+        reqwest::Client::new(),
+        address.parse().unwrap(),
+        OpenBaoAuthMethod::Kubernetes {
+            mount: MOUNT.to_owned(),
+            role: ROLE.to_owned(),
+            jwt_file: jwt.path().to_path_buf(),
+        },
+    );
+    let first = tokio::spawn({
+        let bao = bao.clone();
+        async move { bao.token().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(12), first)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(OpenBaoError::Timeout)
+    ));
+    assert!(bao.get("v1/test").await.is_ok());
+    server.abort();
+}
+
+#[tokio::test]
+async fn get_and_post_deadlines_include_response_body() {
+    let (address, _, server) = stalled_server(true).await;
+    let token = TempFile::new("s.token");
+    let bao = OpenBao::new(
+        reqwest::Client::new(),
+        address.parse().unwrap(),
+        OpenBaoAuthMethod::TokenFile(token.path().to_path_buf()),
+    );
+    let body = json!({"data": "value"});
+    let (get, post) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(bao.get("v1/test"), bao.post("v1/test", &body))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(get, Err(OpenBaoError::Timeout)));
+    assert!(matches!(post, Err(OpenBaoError::Timeout)));
+    server.abort();
+}
+
+#[tokio::test]
+async fn expired_token_is_not_used_after_slow_failed_login() {
+    let server = MockServer::start().await;
+    login("jwt-first")
+        .respond_with(auth("s.first", 3))
+        .expect(1)
+        .mount(&server)
+        .await;
+    login("jwt-next")
+        .respond_with(ResponseTemplate::new(403).set_delay(Duration::from_millis(1200)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/auth/token/renew-self"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let jwt = TempFile::new("jwt-first");
+    let bao = kubernetes(&server, &jwt);
+    bao.token().await.unwrap();
+    jwt.rewrite("jwt-next");
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(matches!(
+        bao.token().await,
+        Err(OpenBaoError::Status { status: 403, .. })
+    ));
 }

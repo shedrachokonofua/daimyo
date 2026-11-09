@@ -41,17 +41,21 @@ const AUDIT_LOCK_TIMEOUT: &str = "15s";
 /// the lease/engine pool. The pool is lazy, so disabled cleanup opens nothing.
 const CLEANUP_POOL_SIZE: u32 = 4;
 
-/// How long the API and engine pools wait for a free connection.
+/// Reconciliation holds cross-replica locks across GitLab requests. Keep its
+/// capacity separate from both engine work and Deskplane cleanup.
+const GIT_IDENTITY_POOL_SIZE: u32 = 4;
+
+/// How long the API, engine and GitLab identity pools wait for a connection.
 ///
-/// Every holder runs short statements, so a wait this long means the pool is
-/// overloaded; failing at once (503) beats queueing requests behind sqlx's
-/// 30 s default until they pile up.
+/// Engine/API holders run short statements; GitLab reconciliation may wait
+/// on its provider. Fail an overloaded pool promptly rather than queueing
+/// requests behind sqlx's 30 s default.
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Daimyo's database access: one RLS-enforced pool for request handlers, one
 /// `BYPASSRLS` pool for the cross-org loops (P6), a small `BYPASSRLS` pool
 /// reserved for authorization audits, a small lazy `BYPASSRLS` pool for
-/// Deskplane cleanup, and a one-connection pool for readiness checks.
+/// Deskplane cleanup, a lazy GitLab identity pool, and a readiness pool.
 ///
 /// Every pool a write can use hands its connections' committed wake marks to
 /// the store's [`WakeBus`] as they return (see [`crate::log_wake`]).
@@ -61,6 +65,7 @@ pub struct Store {
     engine: PgPool,
     audit: PgPool,
     cleanup: PgPool,
+    git_identity: PgPool,
     health: PgPool,
     engine_url: String,
     wakes: Arc<WakeBus>,
@@ -102,6 +107,10 @@ impl Store {
         let cleanup = waking(&wakes)
             .max_connections(CLEANUP_POOL_SIZE)
             .connect_lazy_with(engine_options.clone());
+        let git_identity = waking(&wakes)
+            .max_connections(GIT_IDENTITY_POOL_SIZE)
+            .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+            .connect_lazy_with(engine_options.clone());
         let health = PgPoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(engine_options);
@@ -110,6 +119,7 @@ impl Store {
             engine,
             audit,
             cleanup,
+            git_identity,
             health,
             engine_url: engine_url.to_owned(),
             wakes,
@@ -193,6 +203,12 @@ impl Store {
         Ok(self.cleanup.acquire().await?)
     }
 
+    /// A bounded connection for cross-replica GitLab identity reconciliation.
+    /// Provider waits here cannot consume engine or Deskplane cleanup capacity.
+    pub async fn git_identity_conn(&self) -> Result<sqlx::pool::PoolConnection<Postgres>> {
+        Ok(self.git_identity.acquire().await?)
+    }
+
     /// `SELECT 1` on the dedicated health connection.
     ///
     /// Readiness asks "is the database reachable", not "is the engine pool
@@ -230,6 +246,7 @@ impl Store {
             engine: self.engine.clone(),
             audit: self.audit.clone(),
             cleanup: self.cleanup.clone(),
+            git_identity: self.git_identity.clone(),
             health: self.health.clone(),
             engine_url: self.engine_url.clone(),
             wakes: self.wakes.clone(),
@@ -255,6 +272,7 @@ impl Store {
         self.engine.close().await;
         self.audit.close().await;
         self.cleanup.close().await;
+        self.git_identity.close().await;
         self.health.close().await;
     }
 

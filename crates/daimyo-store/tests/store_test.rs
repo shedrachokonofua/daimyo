@@ -647,3 +647,56 @@ async fn one_listener_wakes_every_stream_of_the_named_session_only() {
     );
     store.close().await;
 }
+
+/// GitLab identity reconciliation holds its connection across provider
+/// requests, so exhausting its dedicated pool must leave both engine work
+/// and Deskplane cleanup able to run their short queries.
+#[tokio::test]
+async fn git_identity_pool_does_not_starve_engine_or_cleanup_queries() {
+    let db = EmptyDb::create().await;
+    let owner_url = db.url.clone();
+    Store::migrate(&owner_url).await.expect("migrate");
+    let store = Store::connect(&owner_url, &owner_url)
+        .await
+        .expect("connect");
+    let shared = store.share();
+
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(
+            shared
+                .git_identity_conn()
+                .await
+                .expect("git identity connection"),
+        );
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut conn = store.engine_conn().await.expect("engine connection");
+        let selected: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("engine query");
+        assert_eq!(selected, 1);
+    })
+    .await
+    .expect("holding every git identity connection must not block an engine query");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut conn = store.cleanup_conn().await.expect("cleanup connection");
+        let selected: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("cleanup query");
+        assert_eq!(selected, 1);
+    })
+    .await
+    .expect("holding every git identity connection must not block a cleanup query");
+
+    drop(held);
+    shared.close().await;
+    assert!(
+        store.git_identity_conn().await.is_err(),
+        "closing a shared handle closes the shared git identity pool"
+    );
+}

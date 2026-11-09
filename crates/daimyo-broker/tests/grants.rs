@@ -10,8 +10,8 @@ use chrono::Utc;
 use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
 use daimyo_types::crd::{
-    GitAccess, GitGrant, GrantAuth, GrantSpec, HeaderRef, HttpGrant, McpGrant, SecretRef,
-    TunnelAuth, TunnelGrant,
+    GitAccess, GitGrant, GrantAuth, GrantSpec, HeaderRef, HttpGrant, McpGrant, ModelGrant,
+    SecretRef, TunnelAuth, TunnelGrant,
 };
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
@@ -22,7 +22,7 @@ use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 use url::Url;
 
-use daimyo_broker::{Broker, BrokerConfig, MintContext};
+use daimyo_broker::{Broker, BrokerConfig, MintContext, ModelKeyRequest, ModelKeys};
 
 /// The org's GitLab bot token the tests plant in the secret store.
 const GITLAB_TOKEN: &str = "glpat-bot-token";
@@ -330,6 +330,115 @@ impl daimyo_broker::SecretStore for StaticSecrets {
                 reason: "not in the static map".into(),
             })
     }
+}
+
+/// Model gateway double: issues distinct key ids and records every delete a
+/// rollback asks for.
+#[derive(Default)]
+struct RecordingModels {
+    next: std::sync::atomic::AtomicUsize,
+    deleted: std::sync::Mutex<Vec<String>>,
+}
+
+impl RecordingModels {
+    fn deleted(&self) -> Vec<String> {
+        self.deleted.lock().expect("deleted model keys").clone()
+    }
+}
+
+#[async_trait]
+impl ModelKeys for RecordingModels {
+    async fn create(
+        &self,
+        _request: ModelKeyRequest,
+    ) -> daimyo_broker::Result<(String, daimyo_broker::SecretString)> {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok((
+            format!("model-key-{id}"),
+            daimyo_broker::SecretString::new("sk-test"),
+        ))
+    }
+
+    async fn delete(&self, key_id: &str) -> daimyo_broker::Result<()> {
+        self.deleted
+            .lock()
+            .expect("deleted model keys")
+            .push(key_id.to_owned());
+        Ok(())
+    }
+
+    async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
+
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
+}
+
+/// Secret provider double: every read waits until the test has seen all
+/// concurrent mints arrive, waits again for release, then fails.
+struct PausedSecrets {
+    entered: Arc<tokio::sync::Barrier>,
+    release: Arc<tokio::sync::Barrier>,
+}
+
+#[async_trait]
+impl daimyo_broker::SecretStore for PausedSecrets {
+    async fn read(
+        &self,
+        path: &str,
+        key: &str,
+    ) -> daimyo_broker::Result<daimyo_broker::SecretString> {
+        assert_eq!(
+            (path, key),
+            ("orgs/seven30/gitlab", "issues"),
+            "the contention test only pauses the http grant's secret"
+        );
+        self.entered.wait().await;
+        self.release.wait().await;
+        Err(daimyo_broker::BrokerError::Secret {
+            path: path.to_owned(),
+            key: key.to_owned(),
+            reason: "provider unavailable after release".into(),
+        })
+    }
+}
+
+fn model_grant() -> GrantSpec {
+    GrantSpec {
+        name: "models".into(),
+        model: Some(ModelGrant {
+            models: vec!["marrow-author".into()],
+            budget_usd: Some(5.0),
+        }),
+        git: None,
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: None,
+    }
+}
+
+fn broker_with_providers(
+    models: Arc<dyn ModelKeys>,
+    secrets: Arc<dyn daimyo_broker::SecretStore>,
+) -> Broker {
+    let issuer = Arc::new(daimyo_identity::TaskTokenIssuer::new(
+        Url::parse("https://daimyo.home.shdr.ch").unwrap(),
+        Arc::new(StubSigner),
+    ));
+    Broker::new(
+        models,
+        issuer,
+        BrokerConfig::new(
+            Url::parse("https://litellm.home.shdr.ch").unwrap(),
+            Url::parse("https://daimyo.home.shdr.ch").unwrap(),
+            Url::parse("https://gitlab.default.shdr.ch").unwrap(),
+        ),
+        secrets,
+    )
 }
 
 fn secrets() -> StaticSecrets {
@@ -1703,4 +1812,111 @@ async fn permanent_release_errors_park_identity_without_losing_recovery_state() 
         .await
         .unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+/// Regression for provider waits exhausting the engine pool: more mints than
+/// the old pool's ten connections pause inside the secret provider after each
+/// has recorded a model key. An unrelated engine query must still complete;
+/// when the provider then fails, every model key is deleted and its row is
+/// left revoked rather than open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_secret_waits_do_not_exhaust_engine_pool_and_roll_back_model_rows() {
+    const CONCURRENT_MINTS: usize = 11;
+
+    let entered = Arc::new(tokio::sync::Barrier::new(CONCURRENT_MINTS + 1));
+    let release = Arc::new(tokio::sync::Barrier::new(CONCURRENT_MINTS + 1));
+    let models = Arc::new(RecordingModels::default());
+    let provider = Arc::new(PausedSecrets {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let broker = Arc::new(broker_with_providers(models.clone(), provider));
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let contexts: Vec<MintContext> = (0..CONCURRENT_MINTS).map(|_| context()).collect();
+    let workload_ids: Vec<String> = contexts
+        .iter()
+        .map(|task| task.workload.as_str().to_owned())
+        .collect();
+    let handles: Vec<_> = contexts
+        .into_iter()
+        .map(|task| {
+            let broker = broker.clone();
+            let store = store.share();
+            tokio::spawn(async move {
+                let operation = parse("shape");
+                broker
+                    .mint(
+                        &store,
+                        &task,
+                        None,
+                        &[model_grant(), http_secret_grant()],
+                        &operation,
+                        None,
+                    )
+                    .await
+            })
+        })
+        .collect();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.wait())
+        .await
+        .expect("every mint reaches the paused secret provider");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut conn = store.engine_conn().await.expect("engine connection");
+        let selected: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("unrelated engine query");
+        assert_eq!(selected, 1);
+    })
+    .await
+    .expect("an unrelated engine query completes while secret reads are paused");
+    release.wait().await;
+
+    for handle in handles {
+        let err = handle
+            .await
+            .expect("mint task")
+            .expect_err("the released secret provider fails the mint");
+        assert!(
+            err.to_string()
+                .contains("provider unavailable after release"),
+            "{err}"
+        );
+    }
+
+    let deleted = models.deleted();
+    assert_eq!(
+        deleted.len(),
+        CONCURRENT_MINTS,
+        "rollback deletes every model key once: {deleted:?}"
+    );
+    let deleted: std::collections::BTreeSet<&String> = deleted.iter().collect();
+    let expected_deleted: std::collections::BTreeSet<String> = (0..CONCURRENT_MINTS)
+        .map(|id| format!("model-key-{id}"))
+        .collect();
+    let expected_deleted: std::collections::BTreeSet<&String> = expected_deleted.iter().collect();
+    assert_eq!(deleted, expected_deleted);
+
+    let mut conn = db.connect().await;
+    let (total, open, revoked_models): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*)::bigint, \
+                count(*) FILTER (WHERE revoked_at IS NULL)::bigint, \
+                count(*) FILTER (WHERE kind = 'model' AND revoked_at IS NOT NULL)::bigint \
+         FROM grants_issued WHERE workload_id = ANY($1::text[])",
+    )
+    .bind(&workload_ids)
+    .fetch_one(&mut conn)
+    .await
+    .expect("grant rows");
+    assert_eq!(
+        total, CONCURRENT_MINTS as i64,
+        "one recorded model row per mint"
+    );
+    assert_eq!(open, 0, "rollback leaves no grant unrevoked");
+    assert_eq!(
+        revoked_models, CONCURRENT_MINTS as i64,
+        "rollback marks every preceding model row revoked"
+    );
 }

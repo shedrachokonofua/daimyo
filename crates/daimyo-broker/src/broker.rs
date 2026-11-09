@@ -338,10 +338,11 @@ impl Broker {
         }
         let mut conn = store.engine_conn().await?;
         check_grants(&mut conn, &context.org, grants).await?;
+        drop(conn);
         let mut recorder = Recorder::new(context);
         match self
             .mint_recorded(
-                &mut conn,
+                store,
                 context,
                 owner,
                 grants,
@@ -353,31 +354,42 @@ impl Broker {
             .await
         {
             Ok(issued) => {
-                let policies = self.tool_policies(&mut conn, context, &issued).await?;
-                let mut file = GrantsFile::new(context.workload.clone(), issued);
-                file.agent_call_limits = self.cfg.agent_call_limits;
-                file.calls =
-                    resolve_calls(&mut conn, context, self.cfg.call_deadline_default).await;
-                // A background call is a session job (§11a.9): the sidecar
-                // offers it only to a session whose revision enabled background
-                // jobs and that has callees to start.
-                file.background_calls = context.session.is_some()
-                    && !file.calls.is_empty()
-                    && background_jobs_enabled(&mut conn, context).await?;
-                // The policy block is what makes the sidecar enforce tool
-                // permissions at all: without it, only the bare allowlists
-                // apply and no `ask` or `deny` is honoured (§9.4).
-                let file = match policies {
-                    Some(policies) => file.with_tool_policies(policies),
-                    None => file,
-                };
-                Ok(MintedSet {
-                    file,
-                    id: recorder.mint_id,
-                })
+                let assembled = async {
+                    let mut conn = store.engine_conn().await?;
+                    let policies = self.tool_policies(&mut conn, context, &issued).await?;
+                    let mut file = GrantsFile::new(context.workload.clone(), issued);
+                    file.agent_call_limits = self.cfg.agent_call_limits;
+                    file.calls =
+                        resolve_calls(&mut conn, context, self.cfg.call_deadline_default).await;
+                    // A background call is a session job (§11a.9): the sidecar
+                    // offers it only to a session whose revision enabled background
+                    // jobs and that has callees to start.
+                    file.background_calls = context.session.is_some()
+                        && !file.calls.is_empty()
+                        && background_jobs_enabled(&mut conn, context).await?;
+                    // The policy block is what makes the sidecar enforce tool
+                    // permissions at all: without it, only the bare allowlists
+                    // apply and no `ask` or `deny` is honoured (§9.4).
+                    let file = match policies {
+                        Some(policies) => file.with_tool_policies(policies),
+                        None => file,
+                    };
+                    Ok::<_, BrokerError>(MintedSet {
+                        file,
+                        id: recorder.mint_id.clone(),
+                    })
+                }
+                .await;
+                match assembled {
+                    Ok(set) => Ok(set),
+                    Err(err) => {
+                        self.roll_back(store, &recorder).await;
+                        Err(err)
+                    }
+                }
             }
             Err(err) => {
-                self.roll_back(&mut conn, &recorder.minted).await;
+                self.roll_back(store, &recorder).await;
                 Err(err)
             }
         }
@@ -422,7 +434,7 @@ impl Broker {
     #[allow(clippy::too_many_arguments)]
     async fn mint_recorded(
         &self,
-        conn: &mut PgConnection,
+        store: &Store,
         context: &MintContext,
         owner: Option<&str>,
         grants: &[GrantSpec],
@@ -444,7 +456,10 @@ impl Broker {
                 &spec.kubernetes,
             ) {
                 (Some(model), None, None, None, None, None, None) => {
-                    let shared_user = session_model_budget(conn, context).await?;
+                    let shared_user = {
+                        let mut conn = store.engine_conn().await?;
+                        session_model_budget(&mut conn, context).await?
+                    };
                     let mut request = ModelKeyRequest::new(
                         model.budget_usd,
                         duration_seconds(context.deadline),
@@ -454,7 +469,7 @@ impl Broker {
                     request.shared_user = shared_user;
                     let (key_id, token) = self.models.create(request).await?;
                     recorder
-                        .record(conn, &spec.name, KIND_MODEL, Some(key_id))
+                        .record(store, &spec.name, KIND_MODEL, Some(key_id))
                         .await?;
                     issued.push(IssuedGrant::Model {
                         name: spec.name.clone(),
@@ -464,17 +479,20 @@ impl Broker {
                 }
                 (None, Some(git_grant), None, None, None, None, None) => {
                     if git_identity.is_none() {
-                        git_identity = Some(self.mint_git_identity(conn, context, grants).await?);
+                        git_identity = Some(self.mint_git_identity(store, context, grants).await?);
                     }
                     let (token, external_ref) =
                         git_identity.as_ref().expect("git identity initialized");
                     recorder
-                        .record(conn, &spec.name, KIND_GIT, external_ref.clone())
+                        .record(store, &spec.name, KIND_GIT, external_ref.clone())
                         .await?;
-
+                    let upstream = {
+                        let mut conn = store.engine_conn().await?;
+                        self.git_upstream(&mut conn, &context.org).await?
+                    };
                     issued.push(IssuedGrant::Git {
                         name: spec.name.clone(),
-                        upstream: self.git_upstream(conn, &context.org).await?,
+                        upstream,
                         repo: git_grant.repo.clone(),
                         access: git_grant.access,
                         token: token.clone(),
@@ -484,9 +502,9 @@ impl Broker {
                     let credential = self
                         .grant_credential(context, http.auth.as_ref(), operation, act.clone())
                         .await?;
-                    recorder.record(conn, &spec.name, KIND_HTTP, None).await?;
+                    recorder.record(store, &spec.name, KIND_HTTP, None).await?;
                     self.record_deskplane_cleanup(
-                        conn,
+                        store,
                         recorder,
                         context,
                         operation,
@@ -505,9 +523,9 @@ impl Broker {
                     let credential = self
                         .grant_credential(context, mcp.auth.as_ref(), operation, act.clone())
                         .await?;
-                    recorder.record(conn, &spec.name, KIND_MCP, None).await?;
+                    recorder.record(store, &spec.name, KIND_MCP, None).await?;
                     self.record_deskplane_cleanup(
-                        conn,
+                        store,
                         recorder,
                         context,
                         operation,
@@ -523,8 +541,8 @@ impl Broker {
                     });
                 }
                 (None, None, None, None, Some(s3), None, None) => {
-                    let grant = self.s3_grant(conn, context, owner, spec, s3).await?;
-                    recorder.record(conn, &spec.name, KIND_S3, None).await?;
+                    let grant = self.s3_grant(store, context, owner, spec, s3).await?;
+                    recorder.record(store, &spec.name, KIND_S3, None).await?;
                     issued.push(grant);
                 }
                 (None, None, None, None, None, Some(tunnel), None) => {
@@ -532,7 +550,9 @@ impl Broker {
                     let token = self
                         .mint_task_token(context, aud, operation, act.clone())
                         .await?;
-                    recorder.record(conn, &spec.name, KIND_TUNNEL, None).await?;
+                    recorder
+                        .record(store, &spec.name, KIND_TUNNEL, None)
+                        .await?;
                     issued.push(IssuedGrant::Tunnel {
                         name: spec.name.clone(),
                         upstream: upstream.clone(),
@@ -561,7 +581,7 @@ impl Broker {
                         .await?;
                     recorder
                         .record(
-                            conn,
+                            store,
                             &spec.name,
                             KIND_KUBERNETES,
                             Some(format!(
@@ -602,7 +622,7 @@ impl Broker {
             })
             .await?;
         recorder
-            .record(conn, KIND_DAIMYO_API, KIND_DAIMYO_API, None)
+            .record(store, KIND_DAIMYO_API, KIND_DAIMYO_API, None)
             .await?;
         issued.push(IssuedGrant::DaimyoApi {
             name: KIND_DAIMYO_API.to_owned(),
@@ -615,27 +635,57 @@ impl Broker {
     /// Revokes what a failed mint created: deletes its model keys and marks
     /// its rows revoked. A key whose delete fails keeps its unrevoked row, so
     /// the sweep deletes it once the workload ends or the grant expires (§9.3).
-    async fn roll_back(&self, conn: &mut PgConnection, minted: &[GrantRow]) {
+    async fn roll_back(&self, store: &Store, recorder: &Recorder) {
         let mut deleted = BTreeSet::new();
-        for row in minted {
+        for row in &recorder.minted {
             if let Err(err) = self.delete_external(row, &mut deleted).await {
                 tracing::warn!(
                     workload = %row.workload,
                     grant = %row.name,
                     error = %err,
-                    "a failed mint could not delete its external credential; the sweep revokes it"
+                    "a failed mint could not delete its external credential; persisting it for the sweep"
                 );
+                if let Err(err) = self.persist_unrecorded(store, recorder, row).await {
+                    tracing::warn!(
+                        workload = %row.workload,
+                        grant = %row.name,
+                        error = %err,
+                        "a failed mint could not persist rollback bookkeeping; the external credential may be unrecorded"
+                    );
+                }
                 continue;
             }
-            if let Err(err) = grants::mark_revoked(conn, &row.id).await {
-                tracing::warn!(
-                    workload = %row.workload,
-                    grant = %row.name,
-                    error = %err,
-                    "a failed mint could not mark its grant revoked"
-                );
+            match store.engine_conn().await {
+                Ok(mut conn) => {
+                    if let Err(err) = grants::mark_revoked(&mut conn, &row.id).await {
+                        tracing::warn!(
+                            workload = %row.workload,
+                            grant = %row.name,
+                            error = %err,
+                            "a failed mint could not mark its grant revoked"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        workload = %row.workload,
+                        grant = %row.name,
+                        error = %err,
+                        "a failed mint could not persist rollback bookkeeping; the external credential may be unrecorded"
+                    );
+                }
             }
         }
+    }
+    async fn persist_unrecorded(
+        &self,
+        store: &Store,
+        recorder: &Recorder,
+        row: &GrantRow,
+    ) -> Result<()> {
+        let mut conn = store.engine_conn().await?;
+        grants::insert(&mut conn, recorder.org.as_str(), row).await?;
+        Ok(())
     }
 
     /// Deletes every external key of the workload and marks its grants revoked.
@@ -717,7 +767,7 @@ impl Broker {
     // Keep identity, not the signed bearer, outside the grant/archive records.
     async fn record_deskplane_cleanup(
         &self,
-        conn: &mut PgConnection,
+        store: &Store,
         recorder: &Recorder,
         context: &MintContext,
         operation: &OperationName,
@@ -749,8 +799,9 @@ impl Broker {
         let claims = serde_json::to_value(claims).map_err(|_| {
             BrokerError::Grant("could not encode Deskplane cleanup identity".into())
         })?;
+        let mut conn = store.engine_conn().await?;
         daimyo_store::deskplane_cleanup::upsert(
-            conn,
+            &mut conn,
             context.org.as_str(),
             &context.workload,
             target.as_str(),
@@ -1100,7 +1151,7 @@ impl Broker {
     /// `owner`, the principal that created the work item (see [`Self::mint`]).
     async fn s3_grant(
         &self,
-        conn: &mut PgConnection,
+        store: &Store,
         context: &MintContext,
         owner: Option<&str>,
         spec: &GrantSpec,
@@ -1112,7 +1163,11 @@ impl Broker {
                 spec.name
             ))
         })?;
-        let bucket = org_bucket(conn, &context.org).await?.ok_or_else(|| {
+        let bucket = {
+            let mut conn = store.engine_conn().await?;
+            org_bucket(&mut conn, &context.org).await?
+        }
+        .ok_or_else(|| {
             BrokerError::Grant(format!(
                 "grant {}: org {} has no storage bucket",
                 spec.name, context.org
@@ -1400,11 +1455,11 @@ fn mint_of(row_id: &str) -> &str {
 /// Records one mint's credentials in `grants_issued`, each the moment it exists.
 struct Recorder {
     /// Distinguishes this mint's rows from any other mint for the same workload.
-    mint_id: String,
+    pub(crate) mint_id: String,
     /// The workload the grants belong to.
     workload: Workload,
     /// The workload's org.
-    org: OrgName,
+    pub(crate) org: OrgName,
     /// When every credential of this mint expires.
     expires_at: DateTime<Utc>,
     /// Every credential minted so far, recorded or not; a failed mint
@@ -1427,7 +1482,7 @@ impl Recorder {
     /// onto `minted` first, so a failed insert still rolls the credential back.
     async fn record(
         &mut self,
-        conn: &mut PgConnection,
+        store: &Store,
         name: &str,
         kind: &str,
         external_ref: Option<String>,
@@ -1446,7 +1501,8 @@ impl Recorder {
             revoked_at: None,
         };
         self.minted.push(row.clone());
-        grants::insert(conn, self.org.as_str(), &row).await?;
+        let mut conn = store.engine_conn().await?;
+        grants::insert(&mut conn, self.org.as_str(), &row).await?;
         Ok(())
     }
 }

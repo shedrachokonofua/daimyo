@@ -109,6 +109,7 @@ impl GitlabAdmin {
         Self {
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(10))
                 .build()
                 .expect("building GitLab HTTP client"),
             base,
@@ -810,5 +811,81 @@ mod tests {
             .await;
         assert!(admin(&server).list_pats(7).await.is_err());
         assert!(destination.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A body that stalls after its headers must hit the client's total
+    /// request timeout (10s), not hang forever, and the same client must
+    /// still serve the next request once the upstream recovers.
+    #[tokio::test]
+    async fn stalled_response_body_times_out_and_client_recovers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stall = std::sync::Arc::new(AtomicBool::new(true));
+        let server_stall = stall.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => return,
+                };
+                let stall = server_stall.clone();
+                tokio::spawn(async move {
+                    // Read the request headers (terminated by a blank line).
+                    let mut request = Vec::new();
+                    let mut byte = [0_u8; 1];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => request.push(byte[0]),
+                        }
+                    }
+                    if stall.swap(false, Ordering::SeqCst) {
+                        // Promise a JSON array, deliver only its opening
+                        // byte, then stall the body indefinitely.
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n[",
+                            )
+                            .await;
+                        let _ = stream.flush().await;
+                        std::future::pending::<()>().await;
+                    } else {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]",
+                            )
+                            .await;
+                        let _ = stream.flush().await;
+                    }
+                });
+            }
+        });
+
+        let client = GitlabAdmin::new(
+            format!("http://{addr}").parse().unwrap(),
+            SecretString::new("admin-secret"),
+        );
+        // First request stalls mid-body: the decode must fail via the
+        // client timeout (~10s) with the existing sanitized error.
+        let started = std::time::Instant::now();
+        let err = client.list_pats(7).await.unwrap_err().to_string();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_secs(9),
+            "stalled body failed too early, after {elapsed:?}: {err}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "stalled body was not bounded near the 10s timeout, took {elapsed:?}: {err}"
+        );
+        assert!(err.contains("GET personal_access_tokens"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+        // The same client recovers for the next (healthy) request.
+        assert_eq!(client.list_pats(7).await.unwrap(), Vec::<Pat>::new());
+        server.abort();
     }
 }

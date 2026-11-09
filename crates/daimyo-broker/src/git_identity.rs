@@ -8,7 +8,7 @@ use daimyo_store::{Store, git_identities};
 use daimyo_types::crd::{GitAccess, GitConfig, GitIdentityMode, GrantSpec};
 use daimyo_types::git_pattern::RepoPattern;
 use daimyo_types::grants::SecretString;
-use sqlx::{Connection, PgConnection};
+use sqlx::Connection;
 
 use crate::broker::Broker;
 use crate::error::{BrokerError, Result};
@@ -31,16 +31,24 @@ impl Broker {
 
     pub(crate) async fn mint_git_identity(
         &self,
-        conn: &mut PgConnection,
+        store: &Store,
         context: &MintContext,
         grants: &[GrantSpec],
     ) -> Result<(SecretString, Option<String>)> {
-        let git = daimyo_store::orgs::get(conn, context.org.as_str())
-            .await?
-            .and_then(|row| row.spec.get("git").cloned())
-            .map(serde_json::from_value::<GitConfig>)
-            .transpose()
-            .map_err(|_| BrokerError::Grant("invalid org git configuration".into()))?;
+        // Read the org's git configuration on a short-lived connection and
+        // release it before any OpenBao read: secret reads must never hold a
+        // database connection.
+        let git = {
+            let mut conn = store.engine_conn().await?;
+            let git = daimyo_store::orgs::get(&mut conn, context.org.as_str())
+                .await?
+                .and_then(|row| row.spec.get("git").cloned())
+                .map(serde_json::from_value::<GitConfig>)
+                .transpose()
+                .map_err(|_| BrokerError::Grant("invalid org git configuration".into()))?;
+            drop(conn);
+            git
+        };
         if git
             .as_ref()
             .is_none_or(|git| git.identity == GitIdentityMode::OrgToken)
@@ -59,6 +67,12 @@ impl Broker {
             ));
         }
         let admin = self.gitlab_admin().await?;
+        // The reconcile transaction must hold its per-agent advisory lock
+        // across the GitLab calls below, so it cannot use short statements;
+        // it runs on the dedicated identity pool instead of the engine or
+        // Deskplane cleanup pools. The transaction-scoped lock still serializes
+        // replicas on (org, agent).
+        let mut conn = store.git_identity_conn().await?;
         let mut tx = conn.begin().await.map_err(daimyo_store::StoreError::from)?;
         git_identities::lock_reconcile(&mut tx, context.org.as_str(), context.agent.as_str())
             .await?;
@@ -171,6 +185,7 @@ impl Broker {
             return Err(error);
         }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        drop(conn);
         let writes = grants
             .iter()
             .filter_map(|grant| grant.git.as_ref())
@@ -206,8 +221,14 @@ impl Broker {
         if self.cfg.git_admin_token_secret.is_none() {
             return Ok(());
         }
-        let mut conn = store.engine_conn().await?;
-        let identities = git_identities::list(&mut conn).await?;
+        // List identities on a short-lived connection; the admin secret read
+        // and the GitLab calls below hold no database connection.
+        let identities = {
+            let mut conn = store.engine_conn().await?;
+            let identities = git_identities::list(&mut conn).await?;
+            drop(conn);
+            identities
+        };
         if identities.is_empty() {
             return Ok(());
         }
@@ -228,9 +249,16 @@ impl Broker {
                 if task.parse::<daimyo_types::ids::TaskId>().is_err() {
                     continue;
                 }
-                let done: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = $1 AND org_id = $3 AND state = ANY($2::text[])) OR EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND org_id = $3 AND state = 'closed')"
-                ).bind(task).bind(&terminal).bind(&identity.org_id).fetch_one(&mut *conn).await.map_err(daimyo_store::StoreError::from)?;
+                // One short connection per terminal check, released before
+                // the GitLab revocation call.
+                let done: bool = {
+                    let mut conn = store.engine_conn().await?;
+                    let done: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = $1 AND org_id = $3 AND state = ANY($2::text[])) OR EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND org_id = $3 AND state = 'closed')"
+                    ).bind(task).bind(&terminal).bind(&identity.org_id).fetch_one(&mut *conn).await.map_err(daimyo_store::StoreError::from)?;
+                    drop(conn);
+                    done
+                };
                 if done && let Err(error) = admin.revoke_pat(pat.id).await {
                     tracing::warn!(%error, pat_id = pat.id, "GitLab orphan PAT revocation failed; sweep retries");
                 }

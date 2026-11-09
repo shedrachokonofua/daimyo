@@ -13,6 +13,11 @@
 //!
 //! Error responses surface as `openbao returned <status>: <messages>`, never
 //! as a body decode failure.
+//!
+//! Each `get`, `post`, `token`, and maintenance pass has a 10-second
+//! end-to-end deadline, including credential reads, session-lock waits,
+//! authentication, and response bodies. A timed-out maintenance pass logs
+//! the failure and retries on a subsequent pass.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -22,6 +27,9 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
+
+/// Maximum duration of one public operation, including authentication.
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the maintenance task wakes when no renewal is due: re-reads a
 /// token file and retries a failed lookup or login.
@@ -62,6 +70,9 @@ pub enum OpenBaoError {
     /// The request could not be sent or its body not received.
     #[error("openbao request failed: {0}")]
     Transport(String),
+    /// The entire operation exceeded its deadline.
+    #[error("openbao operation timed out")]
+    Timeout,
     /// A success response whose body is not what the caller expected.
     #[error("openbao response is not usable: {0}")]
     Body(String),
@@ -176,6 +187,12 @@ impl OpenBao {
     /// Token file mode re-reads the file. Kubernetes mode logs in when there
     /// is no token, and renews (or logs in again) once the lease is due.
     pub async fn token(&self) -> Result<SecretString, OpenBaoError> {
+        tokio::time::timeout(OPERATION_TIMEOUT, self.token_inner())
+            .await
+            .map_err(|_| OpenBaoError::Timeout)?
+    }
+
+    async fn token_inner(&self) -> Result<SecretString, OpenBaoError> {
         match &self.inner.method {
             OpenBaoAuthMethod::TokenFile(path) => self.token_from_file(path).await,
             OpenBaoAuthMethod::Kubernetes {
@@ -202,7 +219,21 @@ impl OpenBao {
     /// learns its TTL (token file), and renews a lease that is due. Failures
     /// are logged. Returns when the next renewal is due, if any.
     pub async fn maintain(&self) -> Option<Instant> {
-        if let Err(err) = self.token().await {
+        match tokio::time::timeout(OPERATION_TIMEOUT, self.maintain_inner()).await {
+            Ok(next) => next,
+            Err(_) => {
+                tracing::error!(
+                    address = %self.inner.address,
+                    error = %OpenBaoError::Timeout,
+                    "openbao maintenance failed"
+                );
+                None
+            }
+        }
+    }
+
+    async fn maintain_inner(&self) -> Option<Instant> {
+        if let Err(err) = self.token_inner().await {
             tracing::error!(address = %self.inner.address, error = %err, "openbao authentication failed");
         }
         if matches!(self.inner.method, OpenBaoAuthMethod::TokenFile(_)) {
@@ -239,8 +270,19 @@ impl OpenBao {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, OpenBaoError> {
+        tokio::time::timeout(OPERATION_TIMEOUT, self.send_inner(method, path, body))
+            .await
+            .map_err(|_| OpenBaoError::Timeout)?
+    }
+
+    async fn send_inner(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, OpenBaoError> {
         let url = self.url(path)?;
-        let token = self.token().await?;
+        let token = self.token_inner().await?;
         let mut request = self
             .inner
             .http
@@ -372,7 +414,7 @@ impl OpenBao {
             Err(err) => {
                 if let Some(current) = session.as_mut()
                     && let Some(lease) = current.lease.as_mut()
-                    && now < lease.expires_at
+                    && Instant::now() < lease.expires_at
                 {
                     tracing::warn!(error = %err, "openbao login failed; keeping the current token");
                     lease.retry_later();

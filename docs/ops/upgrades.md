@@ -12,6 +12,59 @@ Released on aether 2026-10-31 (helm revision 100): server 19ae53c, sidecar uncha
 - **Kata `finish` now returns only once the pod has left the apiserver.** It force-deletes the pod by UID once the grace period plus 15 s has passed. Before this, an upgrade cycle could relaunch while the old sidecar's SIGTERM journal sync was still rewriting `manifest.json`. The relaunch's `create` then answered with the terminating pod, and the retry presigned an older chain, so `restore-journal` failed with `no --object URL names …/inc-N-M`. Teardown, cold, upgrade and lost-pod paths now take as long as the pod's actual termination (seconds for a harness that honours SIGTERM).
 - **`prepull.images`** pulls per-agent `harness.image` overrides. aether lists `omp-dev`, which removes the ~66–74 s first-pod pull of the 1 GB image on each amd64 node.
 
+## Provider waits and the engine pool
+
+**Failure mode.** Broker minting used to retain one engine-pool connection
+for the whole mint while it waited on external providers. If OpenBao hung,
+enough concurrent mints could therefore occupy every engine connection even
+though the mints themselves were making no database progress. Other engine
+work then stalled or timed out.
+
+This was masked by readiness: `/readyz` checks database reachability through
+its separate reserved health pool, not through the engine pool. Pods could
+therefore remain Ready while the engine pool was exhausted. Green readiness
+did not prove that mints, admission or other engine work could proceed; it
+only proved that the database answered the readiness probe.
+
+**Mitigation and recovery order.** During this failure, in this order:
+
+1. Stop feeding or retrying the affected mint path; do not drain queued mints
+   into a provider wait that is still unbounded.
+2. Restore or restart the hung provider path, or deploy the server fix that
+   bounds it, before resuming mint retries.
+3. Verify that the engine pool itself has recovered: engine connections are
+   released and unrelated engine work completes. Do not use a green `/readyz`
+   alone as the recovery signal, because readiness can remain green
+   throughout the divergence.
+4. Resume or retry mints only after the provider bound or fix is in place.
+5. Let the broker sweep clean up recorded orphaned credentials, and treat
+   rollback warnings as items to follow up rather than as proof that cleanup
+   completed.
+
+**Post-fix invariants.**
+
+- Every public OpenBao operation has a ten-second end-to-end deadline,
+  including credential reads, authentication/session waits, the request and
+  the response body. A timed-out operation surfaces an error instead of
+  waiting indefinitely; OpenBao maintenance retries on a later pass.
+- Minting borrows an engine connection only for short database work and
+  releases it before awaiting an external provider. It borrows another
+  connection afterwards when it needs to record or read state. A provider
+  wait therefore holds no engine-pool connection.
+- The per-agent GitLab membership reconcile keeps its cross-replica
+  transaction lock for that org/agent on a dedicated lazy four-connection
+  pool, separate from engine work and Deskplane cleanup. Acquiring a
+  reconciliation connection takes at most five seconds; GitLab HTTP requests
+  have a ten-second deadline including response bodies. Short identity reads
+  and sweep bookkeeping use engine connections only between provider calls.
+- Rollback accounting is preserved. A failed mint attempts to delete an
+  external credential before marking its grant row revoked. If the external
+  delete fails, the row remains discoverable for the sweep rather than being
+  marked revoked. Marking or persisting that bookkeeping is best-effort and
+  failures are logged explicitly; if the database itself is unavailable, there
+  is no durable guarantee that an undeleted credential was recorded, so
+  rollback warnings require follow-up.
+
 ## Session background jobs and background agent calls (0051–0057)
 
 Released on aether 2026-10-31 (helm revisions 95 and 96):
