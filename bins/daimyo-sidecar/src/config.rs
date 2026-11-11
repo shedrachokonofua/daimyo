@@ -341,6 +341,10 @@ pub struct SidecarConfig {
     /// renewal rewriting the Secret takes effect. `None` for grants built in
     /// memory ([`SidecarConfig::fixed`]), which are never re-read.
     pub grants_path: Option<PathBuf>,
+    /// The live copy `install-grants` writes, preferred over `grants_path`
+    /// whenever it exists (see [`crate::grants`]). `None` when no live copy is
+    /// consulted: grants built in memory, and tests.
+    pub live_path: Option<PathBuf>,
     /// The loaded grants file.
     pub grants: GrantsFile,
     /// Every grant's route, in grants-file order.
@@ -357,18 +361,34 @@ pub struct SidecarConfig {
 
 impl SidecarConfig {
     /// Loads `path`, defaulting to [`GRANTS_FILE_ENV`] or [`DEFAULT_GRANTS_FILE`].
+    ///
+    /// Unless `path` is explicit, the live copy `install-grants` wrote
+    /// ([`crate::grants::live_file`]) wins when it exists, so a container
+    /// restarted inside a renewed pod does not fall back to a stale Secret.
     pub fn load(path: Option<&Path>) -> Result<Self, Error> {
+        let live = path.is_none().then(crate::grants::live_file);
+        Self::load_with_live(path, live.as_deref())
+    }
+
+    /// [`load`](Self::load) with an explicit live copy to prefer.
+    pub fn load_with_live(path: Option<&Path>, live: Option<&Path>) -> Result<Self, Error> {
         let path = grants_path(path);
-        let bytes = std::fs::read(&path).map_err(|source| Error::ReadGrants {
-            path: path.clone(),
+        let (source, read) = crate::grants::read_current(&path, live);
+        let read_from = match (source, live) {
+            (crate::grants::Source::Live, Some(live)) => live.to_path_buf(),
+            _ => path.clone(),
+        };
+        let bytes = read.map_err(|source| Error::ReadGrants {
+            path: read_from.clone(),
             source,
         })?;
         let grants: GrantsFile =
             serde_json::from_slice(&bytes).map_err(|source| Error::ParseGrants {
-                path: path.clone(),
+                path: read_from,
                 source,
             })?;
         let mut config = Self::from_grants_at(path, grants)?;
+        config.live_path = live.map(Path::to_path_buf);
         config.extra_ca = std::env::var_os(CA_BUNDLE_ENV)
             .filter(|path| !path.is_empty())
             .map(PathBuf::from);
@@ -533,6 +553,7 @@ impl SidecarConfig {
         }
         Ok(Self {
             grants_path: path,
+            live_path: None,
             grants,
             routes,
             extra_ca: None,
@@ -565,7 +586,7 @@ impl SidecarConfig {
 }
 
 /// Resolves the grants file path: the explicit path, else the env var, else the default.
-fn grants_path(explicit: Option<&Path>) -> PathBuf {
+pub(crate) fn grants_path(explicit: Option<&Path>) -> PathBuf {
     match explicit {
         Some(path) => path.to_path_buf(),
         None => std::env::var_os(GRANTS_FILE_ENV)

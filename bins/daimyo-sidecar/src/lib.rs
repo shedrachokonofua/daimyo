@@ -16,6 +16,7 @@ pub mod decision;
 pub mod error;
 pub mod grants;
 pub mod inputs;
+pub mod install_grants;
 pub mod journal;
 pub mod mcp;
 pub mod memory;

@@ -27,6 +27,10 @@ const DEFAULT_TERMINATION_GRACE: Duration = Duration::from_secs(30);
 /// How long past a deleted pod's grace period `finish` keeps waiting for the
 /// apiserver to drop it before force-deleting the object.
 const TERMINATION_MARGIN: Duration = Duration::from_secs(15);
+/// How long `replace_grants` waits for the sidecar to install a renewed
+/// grants file. The command only validates and writes a small file; a longer
+/// wait means the exec stream is wedged, and the engine retries the renewal.
+const INSTALL_GRANTS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Launches each task as a Kata pod with a native sidecar (§8.3, §22).
 ///
@@ -270,7 +274,7 @@ impl Backend for KataPodBackend {
     ) -> Result<std::process::Output, LaunchError> {
         // Dropping the exec closes its stream; the pod's teardown ends a
         // command that keeps running inside it.
-        tokio::time::timeout(timeout, self.exec(handle, args))
+        tokio::time::timeout(timeout, self.exec(handle, args, None))
             .await
             .map_err(|_| LaunchError::ExecTimeout(timeout))?
     }
@@ -280,17 +284,32 @@ impl Backend for KataPodBackend {
         handle: &Handle,
         grants: &GrantsFile,
     ) -> Result<(), LaunchError> {
-        let handle = PodHandle::from_handle(handle)?;
-        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &handle.namespace);
-        let patch = serde_json::json!({ "data": manifest::grants_data(grants) });
+        let pod = PodHandle::from_handle(handle)?;
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &pod.namespace);
+        let mut data = manifest::grants_data(grants);
+        let patch = serde_json::json!({ "data": data });
         secrets
-            .patch(
-                &handle.secret,
-                &PatchParams::default(),
-                &Patch::Merge(&patch),
-            )
+            .patch(&pod.secret, &PatchParams::default(), &Patch::Merge(&patch))
             .await
             .map_err(LaunchError::Kubernetes)?;
+        // A running Kata pod does not see the Secret change in time, so the
+        // sidecar is handed the same bytes directly. They go over stdin: an
+        // exec argv is part of the apiserver request URI and reaches audit
+        // logs, and these are live credentials. The compact JSON holds no raw
+        // newline, so a trailing `\n` ends the input without relying on the
+        // exec protocol to signal stdin close.
+        let mut line = data
+            .remove(manifest::GRANTS_KEY)
+            .expect("grants_data holds the grants file")
+            .0;
+        line.push(b'\n');
+        let args = ["install-grants".to_owned()];
+        tokio::time::timeout(
+            INSTALL_GRANTS_TIMEOUT,
+            self.exec(handle, &args, Some(&line)),
+        )
+        .await
+        .map_err(|_| LaunchError::ExecTimeout(INSTALL_GRANTS_TIMEOUT))??;
         Ok(())
     }
 
@@ -405,12 +424,18 @@ where
 
 impl KataPodBackend {
     /// One sidecar exec, read to the end, without a time bound.
+    ///
+    /// `stdin`, when given, is written to the command's standard input and
+    /// then closed. Credentials MUST travel this way, never in `args`: the
+    /// exec argv is part of the apiserver request URI and reaches audit logs.
     async fn exec(
         &self,
         handle: &Handle,
         args: &[String],
+        stdin: Option<&[u8]>,
     ) -> Result<std::process::Output, LaunchError> {
         use kube::api::AttachParams;
+        use tokio::io::AsyncWriteExt;
 
         let handle = PodHandle::from_handle(handle)?;
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &handle.namespace);
@@ -420,7 +445,7 @@ impl KataPodBackend {
                 manifest::sidecar_argv(args),
                 &AttachParams {
                     container: Some(SIDECAR_CONTAINER.to_owned()),
-                    stdin: false,
+                    stdin: stdin.is_some(),
                     stdout: true,
                     stderr: true,
                     tty: false,
@@ -429,12 +454,32 @@ impl KataPodBackend {
             )
             .await
             .map_err(LaunchError::Kubernetes)?;
-        // Both streams are drained together: the exec multiplexes them over
-        // one connection, so a full, unread stderr would stall stdout.
-        let (stdout, stderr) = tokio::try_join!(
-            drain(attached.stdout(), "stdout"),
-            drain(attached.stderr(), "stderr"),
-        )?;
+        let writer = attached.stdin();
+        let send = async {
+            let (Some(bytes), Some(mut writer)) = (stdin, writer) else {
+                return Ok(());
+            };
+            writer
+                .write_all(bytes)
+                .await
+                .map_err(|err| LaunchError::Handle(format!("sidecar stdin: {err}")))?;
+            // Closing stdin is what tells the command its input is complete.
+            writer
+                .shutdown()
+                .await
+                .map_err(|err| LaunchError::Handle(format!("sidecar stdin: {err}")))
+        };
+        // Both output streams are drained together with the stdin write: the
+        // exec multiplexes them over one connection, so a full, unread stderr
+        // would stall stdout, and a command that exits early must still have
+        // its stderr read.
+        let (sent, drained) = tokio::join!(send, async {
+            tokio::try_join!(
+                drain(attached.stdout(), "stdout"),
+                drain(attached.stderr(), "stderr"),
+            )
+        },);
+        let (stdout, stderr) = drained?;
         let status = attached
             .take_status()
             .ok_or_else(|| LaunchError::Handle("exec returned no status channel".to_owned()))?;
@@ -457,6 +502,7 @@ impl KataPodBackend {
                 )));
             }
         }
+        sent?;
         Ok(std::process::Output {
             status: std::process::ExitStatus::default(),
             stdout,

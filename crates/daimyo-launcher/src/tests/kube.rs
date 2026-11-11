@@ -762,11 +762,15 @@ async fn finish_force_deletes_a_pod_that_outlives_its_grace() {
     assert!(tail[2].contains("/configmaps/"), "{requests:?}");
 }
 
-/// A policy refresh rewrites the running task's grants Secret with a merge
-/// patch (§9.4). The apiserver must see a PATCH on that Secret, which the
-/// tasks Role has to grant (see the test below).
+/// A renewal or policy refresh merge-patches the running task's grants Secret
+/// (§9.4), which the tasks Role has to grant (see the test below), and then
+/// hands the same file to the running sidecar through `pods/exec`, because a
+/// Kata guest does not apply Secret updates to a running pod. The credentials
+/// ride on stdin, never in the exec URI (apiserver audit logs record it), and
+/// a delivery the sidecar never got is an error, so the engine keeps the set
+/// it was replacing.
 #[tokio::test]
-async fn replacing_grants_merge_patches_the_grants_secret() {
+async fn replacing_grants_patches_the_secret_then_installs_through_the_sidecar() {
     let (client, mut seen) = recording(vec![Step::Body(
         StatusCode::OK,
         serde_json::to_string(&json!({
@@ -777,14 +781,30 @@ async fn replacing_grants_merge_patches_the_grants_secret() {
         .unwrap(),
     )]);
     let backend = KataPodBackend::new(client, config());
-    backend
+    let error = backend
         .replace_grants(&handle(), &spec().grants)
         .await
-        .unwrap();
-    let seen = paths(&mut seen, 1).await;
+        .expect_err("the scripted apiserver refuses the exec upgrade");
+    assert!(!error.to_string().contains(super::GRANTS_TOKEN), "{error}");
+    let seen = paths(&mut seen, 2).await;
     assert!(
         seen[0].starts_with("PATCH") && seen[0].contains("/secrets/task-"),
         "{seen:?}"
+    );
+    let exec = &seen[1];
+    assert!(
+        exec.contains("/pods/task-") && exec.contains("/exec?"),
+        "{seen:?}"
+    );
+    assert!(
+        exec.contains(&format!("container={SIDECAR_CONTAINER}")),
+        "{exec}"
+    );
+    assert!(exec.contains("command=install-grants"), "{exec}");
+    assert!(exec.contains("stdin=true"), "{exec}");
+    assert!(
+        !exec.contains(super::GRANTS_TOKEN),
+        "credentials in the exec URI: {exec}"
     );
 }
 

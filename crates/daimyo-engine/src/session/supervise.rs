@@ -510,8 +510,9 @@ struct Guard {
     /// The mint id of the grant set the pod holds, once this supervisor
     /// minted it; every other set of the session is superseded.
     grants_set: Option<String>,
-    /// When the sets the pod's current one replaced are revoked: a renewed
-    /// set needs the kubelet's Secret sync to reach the pod first.
+    /// When the sets the pod's current one replaced are revoked: the backend
+    /// has delivered the renewed set to the running sidecar by then, and the
+    /// handoff only lets requests already in flight finish on the old key.
     revoke_superseded_at: Option<Instant>,
     /// No renewal is tried before this, after one failed.
     renew_after: Option<Instant>,
@@ -3224,10 +3225,11 @@ impl Guard {
         }
     }
 
-    /// Mints a new set, writes it into the pod's grants file (the sidecar
-    /// re-reads it when its mtime changes) and records its expiry. The set
-    /// it replaces is revoked after [`EngineConfig::grant_handoff`], once
-    /// the kubelet has delivered the new file.
+    /// Mints a new set, has the backend deliver it to the running pod
+    /// (`Backend::replace_grants` returns once the sidecar holds it) and
+    /// records its expiry. The set it replaces is revoked after
+    /// [`EngineConfig::grant_handoff`], once requests in flight on the old key
+    /// have finished.
     ///
     /// The launch layers the journal sink (§8.7) and the memory sync block
     /// (§11c.3) onto the minted file, and a fresh mint carries neither, so

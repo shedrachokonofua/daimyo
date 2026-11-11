@@ -67,9 +67,10 @@ pub struct EngineConfig {
     /// to be gone — the manifest cut must not race the dying pod's
     /// journal sync — and refuses with nothing changed (§11a.7).
     pub session_pod_wait: Duration,
-    /// How long a renewed session grants file is given to reach the
-    /// running pod (the kubelet's Secret sync) before the set it replaced
-    /// is revoked (X5).
+    /// How long a renewed session grants file is given to settle on the
+    /// running pod (its sidecar re-reads the file on every request, so a
+    /// request already in flight keeps the old key) before the set it
+    /// replaced is revoked (X5).
     pub grant_handoff: Duration,
     /// How often a pod syncs its memory mounts while it lives (§11c.3).
     pub memory_sync_interval: Duration,

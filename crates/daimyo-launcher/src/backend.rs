@@ -112,12 +112,16 @@ pub trait Backend: Send + Sync {
         timeout: Duration,
     ) -> Result<std::process::Output, LaunchError>;
 
-    /// Rewrites the grants file the running task's sidecar reads (X5).
+    /// Delivers a renewed grants file to the running task's sidecar (X5).
     ///
-    /// The sidecar re-reads `/grants/grants.json` when its mtime changes, so
-    /// a renewed set reaches the running pod without a restart. A successful
-    /// return means the backend stored the new file; the pod sees it once
-    /// the runtime propagates it (the kubelet's Secret sync).
+    /// The sidecar re-reads its grants file on every proxied request, so a
+    /// renewed set reaches the running pod without a restart. A successful
+    /// return means the running sidecar holds the new file: the Kata backend
+    /// patches the grants Secret (so a relaunch sees it) and installs the file
+    /// through `daimyo-sidecar install-grants` over `pods/exec`, with the
+    /// credentials on stdin; it does not wait on the kubelet's Secret sync,
+    /// which a Kata guest does not reliably apply. Any failure is an error and
+    /// the caller keeps the set it replaces.
     async fn replace_grants(&self, handle: &Handle, grants: &GrantsFile)
     -> Result<(), LaunchError>;
 
