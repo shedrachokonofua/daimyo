@@ -7,6 +7,18 @@ are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 
 ## Live session grant delivery (no migrations)
 
+Released on aether 2026-11-13, Helm revision 119: server and sidecar
+`82ef13c6433fe41d7a95ec1e9b732e853dc9d70e` (MR !24; pipelines 13658 and
+13659 green). Aether pin commit: `c4e6392`. Seven idle old Orion pods were
+recycled; the session that reported the 401 was warmed on the new sidecar.
+
+Live QA proof, session `01M7BJEDX9DK0XCR3HAK8AH905`: baseline model turn
+succeeded; only that session's renewal deadline was brought forward. The
+running sidecar acquired the replacement key over exec. The original model
+key was revoked at 23:09:54Z; the next turn at 23:10:07Z logged a live-file
+reload and model HTTP 200, returning `GRANTS_RENEWAL_OK`. The disposable
+session was closed afterward. No production session deadline was changed.
+
 Deploy the server and sidecar together. New Kata pods mount a sidecar-only
 `medium: Memory` volume at `/grants-live`; recycle pre-upgrade session pods
 after their active turns finish so they acquire both the mount and new sidecar.
