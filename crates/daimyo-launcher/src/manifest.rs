@@ -59,6 +59,17 @@ const GRANTS_MOUNT: &str = "/grants";
 /// Key of the grants file inside the Secret.
 pub(crate) const GRANTS_KEY: &str = "grants.json";
 
+/// Volume of the live grants copy (sidecar only): a `medium: Memory` emptyDir
+/// the engine installs each renewed grants file into through `pods/exec`
+/// (`daimyo-sidecar install-grants`). The Secret mount alone never refreshes
+/// on a Kata pod, and the credentials in it must not reach a disk.
+const GRANTS_LIVE_VOLUME: &str = "grants-live";
+/// Where the sidecar reads the live grants copy (`DAIMYO_SIDECAR_GRANTS_LIVE`
+/// defaults to the same path).
+const GRANTS_LIVE_MOUNT: &str = "/grants-live";
+/// Size cap of the live grants volume: one small JSON file plus its temp copy.
+const GRANTS_LIVE_SIZE: &str = "1Mi";
+
 /// Volume and mount of the config bundle (agent only).
 const CONFIG_VOLUME: &str = "config";
 /// Directory holding the agent's `/run/config/bundle.json`.
@@ -233,6 +244,7 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
     init.push(sidecar(cfg, &sidecar_image, spec, &memory));
     let mut volumes = vec![
         grants_volume(spec),
+        grants_live_volume(),
         config_volume(spec),
         workspace_volume(spec),
     ];
@@ -283,12 +295,20 @@ fn pod_security_context() -> PodSecurityContext {
 }
 
 fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec, memory: &[MemoryVolume]) -> Container {
-    let mut mounts = vec![VolumeMount {
-        name: GRANTS_VOLUME.to_owned(),
-        mount_path: GRANTS_MOUNT.to_owned(),
-        read_only: Some(true),
-        ..VolumeMount::default()
-    }];
+    let mut mounts = vec![
+        VolumeMount {
+            name: GRANTS_VOLUME.to_owned(),
+            mount_path: GRANTS_MOUNT.to_owned(),
+            read_only: Some(true),
+            ..VolumeMount::default()
+        },
+        VolumeMount {
+            name: GRANTS_LIVE_VOLUME.to_owned(),
+            mount_path: GRANTS_LIVE_MOUNT.to_owned(),
+            read_only: Some(false),
+            ..VolumeMount::default()
+        },
+    ];
     if spec.workspace_readonly_in_sidecar {
         mounts.push(VolumeMount {
             name: WORKSPACE_VOLUME.to_owned(),
@@ -737,6 +757,19 @@ fn workspace_volume(spec: &LaunchSpec) -> Volume {
         empty_dir: Some(EmptyDirVolumeSource {
             size_limit: Some(Quantity(spec.resources.workspace.clone())),
             ..EmptyDirVolumeSource::default()
+        }),
+        ..Volume::default()
+    }
+}
+
+/// In-memory emptyDir holding the live copy of the grants file. Only the
+/// sidecar mounts it; `medium: Memory` keeps the credentials off any disk.
+fn grants_live_volume() -> Volume {
+    Volume {
+        name: GRANTS_LIVE_VOLUME.to_owned(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            medium: Some("Memory".to_owned()),
+            size_limit: Some(Quantity(GRANTS_LIVE_SIZE.to_owned())),
         }),
         ..Volume::default()
     }

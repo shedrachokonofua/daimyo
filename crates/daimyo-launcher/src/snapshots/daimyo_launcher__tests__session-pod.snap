@@ -151,6 +151,9 @@ spec:
         - mountPath: /grants
           name: grants
           readOnly: true
+        - mountPath: /grants-live
+          name: grants-live
+          readOnly: false
         - mountPath: /workspace
           name: workspace
           readOnly: true
@@ -177,6 +180,10 @@ spec:
           - key: grants.json
             path: grants.json
         secretName: task-01j9z8gyb2m3n4p5q6r7s8t9v0-grants
+    - emptyDir:
+        medium: Memory
+        sizeLimit: 1Mi
+      name: grants-live
     - configMap:
         items:
           - key: bundle.json

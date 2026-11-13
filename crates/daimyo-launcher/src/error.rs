@@ -57,6 +57,13 @@ pub enum LaunchError {
     /// A sidecar command was still running when its timeout ran out.
     #[error("sidecar command did not finish within {0:?}")]
     ExecTimeout(Duration),
+    /// Delivering a grants file to a running pod failed after the install
+    /// command may have reached the sidecar, so the pod may hold the file.
+    /// The caller MUST NOT revoke the credentials it tried to deliver: they
+    /// may be the ones the proxy now enforces. A later renewal that installs
+    /// over the file the pod actually holds supersedes them.
+    #[error("grants delivery is uncertain: {0}")]
+    GrantsDeliveryUncertain(#[source] Box<LaunchError>),
     /// The backend or sidecar image does not support live input delivery.
     #[error("live input delivery is unsupported")]
     InputsUnsupported,

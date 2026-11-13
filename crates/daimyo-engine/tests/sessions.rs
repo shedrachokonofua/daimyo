@@ -5222,6 +5222,120 @@ async fn a_renewal_near_expiry_mints_once_and_revokes_the_set_it_replaced() {
     assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-2"]);
 }
 
+/// A [`FakeBackend`] whose renewal delivery installs the file in the pod and
+/// then reports [`LaunchError::GrantsDeliveryUncertain`], as an exec that
+/// times out after the sidecar acted does.
+struct UncertainDelivery {
+    inner: Arc<FakeBackend>,
+    uncertain: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl Backend for UncertainDelivery {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.inner.start(spec).await
+    }
+
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await?;
+        if self.uncertain.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(LaunchError::GrantsDeliveryUncertain(Box::new(
+                LaunchError::ExecTimeout(Duration::from_secs(30)),
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A renewal whose delivery is uncertain may have reached the sidecar, so the
+/// engine must not revoke the new set (the pod may enforce it) nor the one it
+/// replaced (the pod may still enforce that one): both keys stay valid.
+#[tokio::test]
+async fn an_uncertain_renewal_delivery_revokes_no_grant_set() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(UncertainDelivery {
+        inner: Arc::new(FakeBackend::new()),
+        uncertain: std::sync::atomic::AtomicBool::new(false),
+    });
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.grant_handoff = Duration::from_millis(100);
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-1"]);
+
+    // The renewal is due, and its delivery reports uncertainty.
+    backend
+        .uncertain
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE sessions SET grants_expires_at = now() + interval '10 minutes' WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    eventually("the renewal minted a second set", || {
+        harness.keys.created() == 2
+    })
+    .await;
+    // Well past the handoff, so a revocation that was going to happen has.
+    tokio::time::sleep(deps.cfg.poll_interval * 50).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    assert_eq!(harness.keys.created(), 2, "the launch and one renewal");
+    assert!(
+        harness.keys.deleted().is_empty(),
+        "an uncertain delivery revokes nothing: {:?}",
+        harness.keys.deleted()
+    );
+    assert_eq!(
+        open_model_keys(&harness, &created.id).await,
+        vec!["key-1", "key-2"],
+        "both sets stay tracked and valid"
+    );
+    assert_eq!(
+        pod_model_token(&backend.inner, &created.id).as_deref(),
+        Some("sk-test-2"),
+        "the pod holds the set the failed delivery installed"
+    );
+}
+
 /// A renewal changes only credentials and expiry: the journal sink and the
 /// memory sync block the launch layered onto the pod's file survive it, with
 /// the sidecar's sequence and baseline as the pod had them (§8.7, §11c.3).

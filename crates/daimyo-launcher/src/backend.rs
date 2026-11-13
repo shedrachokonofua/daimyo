@@ -66,13 +66,18 @@ pub trait Backend: Send + Sync {
         }
         Ok(())
     }
-    /// The grants file the task's sidecar holds, read back from the cluster.
+
+    /// The grants file the task's sidecar enforces, read back from the cluster.
     ///
-    /// A durable task's resume relaunches with the same task id, token
+    /// The Kata backend execs `daimyo-sidecar read-grants`, which prints the
+    /// live copy a renewal installed or else the Secret mount, so the answer
+    /// is never staler than the running proxy. A durable task's resume
+    /// relaunches with the same task id, token
     /// lineage and grants (§8.7): the engine reads the minted file back
     /// instead of minting a second set, so the model key's budget and the
     /// task token's identity span every attempt. Backends that cannot read
-    /// it back answer an error, and the caller falls back to a fresh mint.
+    /// it back, or whose pod is gone, answer an error, and the caller falls
+    /// back to a fresh mint.
     async fn read_grants(&self, _handle: &Handle) -> Result<GrantsFile, LaunchError> {
         Err(LaunchError::Handle(
             "this backend cannot read the grants back".to_owned(),
@@ -112,12 +117,25 @@ pub trait Backend: Send + Sync {
         timeout: Duration,
     ) -> Result<std::process::Output, LaunchError>;
 
-    /// Rewrites the grants file the running task's sidecar reads (X5).
+    /// Delivers a renewed grants file to the running task's sidecar (X5).
     ///
-    /// The sidecar re-reads `/grants/grants.json` when its mtime changes, so
-    /// a renewed set reaches the running pod without a restart. A successful
-    /// return means the backend stored the new file; the pod sees it once
-    /// the runtime propagates it (the kubelet's Secret sync).
+    /// The sidecar re-reads its grants file on every proxied request, so a
+    /// renewed set reaches the running pod without a restart. The Kata backend
+    /// does not rely on the kubelet's Secret sync, which a Kata guest does not
+    /// reliably apply, and works as a compare-and-swap on the file the
+    /// sidecar enforces: it execs `daimyo-sidecar read-grants` for the exact
+    /// bytes in force, then `install-grants --expected-sha256 <hash of
+    /// those>` with the new file on stdin (credentials never in argv), and
+    /// patches the grants Secret (so a relaunch sees the file) only after the
+    /// install is confirmed. An install delayed behind a newer one finds a
+    /// different file in force and is refused, so it never overwrites it.
+    ///
+    /// Ok means the running sidecar holds the new file. Err means one of two
+    /// things the caller must tell apart: [`LaunchError::GrantsDeliveryUncertain`]
+    /// says the install may have taken effect (it failed or timed out after
+    /// the sidecar could have acted, or the Secret patch failed after it did),
+    /// so the file's credentials MUST stay valid; any other error says nothing
+    /// was installed and the caller keeps the set it replaces.
     async fn replace_grants(&self, handle: &Handle, grants: &GrantsFile)
     -> Result<(), LaunchError>;
 

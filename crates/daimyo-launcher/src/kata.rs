@@ -9,6 +9,7 @@ use k8s_openapi::api::core::v1::{ConfigMap, ContainerStateTerminated, Pod, Secre
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
 use kube::{Client, Resource, ResourceExt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use url::Url;
 
@@ -27,6 +28,13 @@ const DEFAULT_TERMINATION_GRACE: Duration = Duration::from_secs(30);
 /// How long past a deleted pod's grace period `finish` keeps waiting for the
 /// apiserver to drop it before force-deleting the object.
 const TERMINATION_MARGIN: Duration = Duration::from_secs(15);
+/// How long `replace_grants` waits for the sidecar to install a renewed
+/// grants file. The command only validates and writes a small file; a longer
+/// wait means the exec stream is wedged, and the engine retries the renewal.
+const INSTALL_GRANTS_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `read_grants` waits for the sidecar to print its effective
+/// grants file.
+const READ_GRANTS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Launches each task as a Kata pod with a native sidecar (§8.3, §22).
 ///
@@ -197,27 +205,11 @@ impl Backend for KataPodBackend {
     }
 
     async fn read_grants(&self, handle: &Handle) -> Result<GrantsFile, LaunchError> {
-        let handle = PodHandle::from_handle(handle)?;
-        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &handle.namespace);
-        let secret = secrets
-            .get(&handle.secret)
-            .await
-            .map_err(LaunchError::Kubernetes)?;
-        let bytes = secret
-            .data
-            .as_ref()
-            .and_then(|data| data.get(manifest::GRANTS_KEY))
-            .map(|encoded| encoded.0.clone())
-            .ok_or_else(|| {
-                LaunchError::Handle(format!(
-                    "secret {} carries no {}",
-                    handle.secret,
-                    manifest::GRANTS_KEY
-                ))
-            })?;
-        serde_json::from_slice(&bytes).map_err(|error| {
-            LaunchError::Handle(format!("the stored grants file does not parse: {error}"))
-        })
+        // The Secret goes stale the moment a renewal is installed live, so the
+        // file the proxy enforces is read from the sidecar itself.
+        let bytes = self.read_effective_grants(handle).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| LaunchError::Handle("the pod's grants file does not parse".to_owned()))
     }
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
         let handle = PodHandle::from_handle(handle)?;
@@ -270,27 +262,77 @@ impl Backend for KataPodBackend {
     ) -> Result<std::process::Output, LaunchError> {
         // Dropping the exec closes its stream; the pod's teardown ends a
         // command that keeps running inside it.
-        tokio::time::timeout(timeout, self.exec(handle, args))
+        tokio::time::timeout(timeout, self.exec(handle, args, None))
             .await
             .map_err(|_| LaunchError::ExecTimeout(timeout))?
     }
 
+    /// Delivers `grants` to the running sidecar, then records them in the
+    /// Secret, as a compare-and-swap on the file the sidecar enforces:
+    ///
+    /// 1. `read-grants` returns the exact bytes in force; their SHA-256 is
+    ///    the expected hash. A failure here changed nothing and is returned
+    ///    as is.
+    /// 2. `install-grants --expected-sha256 <hash>` gets the candidate on
+    ///    stdin and installs it only while the sidecar's file still hashes to
+    ///    `<hash>`, under the sidecar's install lock. An install that was
+    ///    delayed behind a newer one is refused there, so it can never put an
+    ///    older file over a newer one.
+    /// 3. Only after that is confirmed is the Secret patched with the same
+    ///    candidate bytes, so a relaunch sees them.
+    ///
+    /// Any failure from step 2 on may have left the candidate installed (the
+    /// exec can fail or time out after the sidecar acted), so it is
+    /// [`LaunchError::GrantsDeliveryUncertain`]; the live file is never
+    /// rolled back.
     async fn replace_grants(
         &self,
         handle: &Handle,
         grants: &GrantsFile,
     ) -> Result<(), LaunchError> {
-        let handle = PodHandle::from_handle(handle)?;
-        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &handle.namespace);
-        let patch = serde_json::json!({ "data": manifest::grants_data(grants) });
+        let pod = PodHandle::from_handle(handle)?;
+        // Errors before the install exec started are confirmed undelivered.
+        let current = self.read_effective_grants(handle).await?;
+        let expected = sha256_hex(&current);
+        // The same bytes go to the sidecar and the Secret. They travel over
+        // stdin: an exec argv is part of the apiserver request URI and
+        // reaches audit logs, and these are live credentials. The compact
+        // JSON holds no raw newline, so a trailing `\n` (transport framing
+        // only, never part of the installed bytes) ends the input without
+        // relying on the exec protocol to signal stdin close.
+        let mut data = manifest::grants_data(grants);
+        let candidate = data
+            .remove(manifest::GRANTS_KEY)
+            .expect("grants_data holds the grants file");
+        let mut line = candidate.0.clone();
+        line.push(b'\n');
+        let args = [
+            "install-grants".to_owned(),
+            "--expected-sha256".to_owned(),
+            expected,
+        ];
+        match tokio::time::timeout(
+            INSTALL_GRANTS_TIMEOUT,
+            self.exec(handle, &args, Some(&line)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => return Err(LaunchError::GrantsDeliveryUncertain(Box::new(error))),
+            Err(_) => {
+                return Err(LaunchError::GrantsDeliveryUncertain(Box::new(
+                    LaunchError::ExecTimeout(INSTALL_GRANTS_TIMEOUT),
+                )));
+            }
+        }
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &pod.namespace);
+        let patch = serde_json::json!({ "data": { manifest::GRANTS_KEY: candidate } });
         secrets
-            .patch(
-                &handle.secret,
-                &PatchParams::default(),
-                &Patch::Merge(&patch),
-            )
+            .patch(&pod.secret, &PatchParams::default(), &Patch::Merge(&patch))
             .await
-            .map_err(LaunchError::Kubernetes)?;
+            .map_err(|error| {
+                LaunchError::GrantsDeliveryUncertain(Box::new(LaunchError::Kubernetes(error)))
+            })?;
         Ok(())
     }
 
@@ -405,12 +447,22 @@ where
 
 impl KataPodBackend {
     /// One sidecar exec, read to the end, without a time bound.
+    ///
+    /// `stdin`, when given, is written to the command's standard input. It is
+    /// NOT closed: closing a `v4.channel.k8s.io` stdin makes kube-client shut
+    /// the whole WebSocket, which drops the status frame the exit code
+    /// arrives in. The writer stays open until the status was received, so
+    /// the command must stop reading on its own (`install-grants` ends at the
+    /// first newline). Credentials MUST travel this way, never in `args`: the
+    /// exec argv is part of the apiserver request URI and reaches audit logs.
     async fn exec(
         &self,
         handle: &Handle,
         args: &[String],
+        stdin: Option<&[u8]>,
     ) -> Result<std::process::Output, LaunchError> {
         use kube::api::AttachParams;
+        use tokio::io::AsyncWriteExt;
 
         let handle = PodHandle::from_handle(handle)?;
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &handle.namespace);
@@ -420,7 +472,7 @@ impl KataPodBackend {
                 manifest::sidecar_argv(args),
                 &AttachParams {
                     container: Some(SIDECAR_CONTAINER.to_owned()),
-                    stdin: false,
+                    stdin: stdin.is_some(),
                     stdout: true,
                     stderr: true,
                     tty: false,
@@ -429,12 +481,33 @@ impl KataPodBackend {
             )
             .await
             .map_err(LaunchError::Kubernetes)?;
-        // Both streams are drained together: the exec multiplexes them over
-        // one connection, so a full, unread stderr would stall stdout.
-        let (stdout, stderr) = tokio::try_join!(
-            drain(attached.stdout(), "stdout"),
-            drain(attached.stderr(), "stderr"),
-        )?;
+        let writer = attached.stdin();
+        let send = async {
+            let (Some(bytes), Some(mut writer)) = (stdin, writer) else {
+                return Ok(None);
+            };
+            writer
+                .write_all(bytes)
+                .await
+                .map_err(|err| LaunchError::Handle(format!("sidecar stdin: {err}")))?;
+            writer
+                .flush()
+                .await
+                .map_err(|err| LaunchError::Handle(format!("sidecar stdin: {err}")))?;
+            // Handed back, not dropped: it lives until the status arrived.
+            Ok::<_, LaunchError>(Some(writer))
+        };
+        // Both output streams are drained together with the stdin write: the
+        // exec multiplexes them over one connection, so a full, unread stderr
+        // would stall stdout, and a command that exits early must still have
+        // its stderr read.
+        let (sent, drained) = tokio::join!(send, async {
+            tokio::try_join!(
+                drain(attached.stdout(), "stdout"),
+                drain(attached.stderr(), "stderr"),
+            )
+        },);
+        let (stdout, stderr) = drained?;
         let status = attached
             .take_status()
             .ok_or_else(|| LaunchError::Handle("exec returned no status channel".to_owned()))?;
@@ -457,11 +530,25 @@ impl KataPodBackend {
                 )));
             }
         }
+        // The stdin writer is released only now that the status was read.
+        drop(sent?);
         Ok(std::process::Output {
             status: std::process::ExitStatus::default(),
             stdout,
             stderr,
         })
+    }
+
+    /// The exact bytes the sidecar enforces (`daimyo-sidecar read-grants`):
+    /// the live copy when a renewal installed one, else the Secret mount.
+    /// The Secret object itself lags behind a renewal and is never consulted.
+    /// The bytes are credentials; no error here quotes them.
+    async fn read_effective_grants(&self, handle: &Handle) -> Result<Vec<u8>, LaunchError> {
+        let args = ["read-grants".to_owned()];
+        let output = tokio::time::timeout(READ_GRANTS_TIMEOUT, self.exec(handle, &args, None))
+            .await
+            .map_err(|_| LaunchError::ExecTimeout(READ_GRANTS_TIMEOUT))??;
+        Ok(output.stdout)
     }
 
     /// Creates the Secret, the ConfigMap and the pod, then waits for readiness.
@@ -724,6 +811,15 @@ impl KataPodBackend {
             Err(error) => Err(LaunchError::Probe(error)),
         }
     }
+}
+
+/// Lowercase hex SHA-256: the compare-and-swap token `install-grants` checks
+/// against the exact bytes it finds in force.
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Reads one exec stream to its end; an absent stream reads empty.

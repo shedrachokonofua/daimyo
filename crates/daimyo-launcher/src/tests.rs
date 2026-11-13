@@ -187,7 +187,12 @@ fn kubernetes_grant_mounts_a_credential_free_kubeconfig() {
         })
     );
     let volumes = rendered["spec"]["volumes"].as_array().unwrap();
-    assert_eq!(volumes.len(), 3, "reuse the existing config volume");
+    let carriers: Vec<_> = volumes
+        .iter()
+        .filter(|volume| volume.to_string().contains("kubeconfig"))
+        .map(|volume| volume["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(carriers, vec!["config"], "reuse the existing config volume");
     let config = volumes
         .iter()
         .find(|volume| volume["name"] == "config")
@@ -307,6 +312,7 @@ fn the_agent_container_never_sees_the_grants() {
     assert_eq!(agent["name"], AGENT_CONTAINER);
     let mounts = agent["volumeMounts"].as_array().unwrap();
     assert!(mounts.iter().all(|mount| mount["name"] != "grants"));
+    assert!(mounts.iter().all(|mount| mount["name"] != "grants-live"));
     assert!(
         agent["env"]
             .as_array()
@@ -323,6 +329,48 @@ fn the_agent_container_never_sees_the_grants() {
     assert_eq!(sidecar["name"], SIDECAR_CONTAINER);
     assert_eq!(sidecar["restartPolicy"], "Always");
     assert_eq!(sidecar["volumeMounts"][0]["name"], "grants");
+}
+
+/// A renewed grants file is installed into an in-memory emptyDir only the
+/// sidecar mounts (`daimyo-sidecar install-grants`): the credentials never
+/// reach a disk and the agent never sees them.
+#[test]
+fn the_live_grants_volume_is_memory_backed_and_sidecar_only() {
+    for session in [false, true] {
+        let mut spec = spec();
+        spec.workspace_readonly_in_sidecar = session;
+        if session {
+            spec.restore =
+                Some(Url::parse("https://s3.example/sessions/workspace-3.tar.zst").unwrap());
+        }
+        let rendered = serde_json::to_value(manifest::task_objects(&spec, &config()).pod).unwrap();
+
+        let volumes = rendered["spec"]["volumes"].as_array().unwrap();
+        let live: Vec<_> = volumes
+            .iter()
+            .filter(|volume| volume["name"] == "grants-live")
+            .collect();
+        assert_eq!(live.len(), 1, "session={session}");
+        assert_eq!(live[0]["emptyDir"]["medium"], "Memory");
+        assert_eq!(live[0]["emptyDir"]["sizeLimit"], "1Mi");
+
+        let mut holders = Vec::new();
+        let containers = rendered["spec"]["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(rendered["spec"]["initContainers"].as_array().unwrap());
+        for container in containers {
+            for mount in container["volumeMounts"].as_array().into_iter().flatten() {
+                if mount["name"] == "grants-live" {
+                    holders.push(container["name"].as_str().unwrap().to_owned());
+                    assert_eq!(mount["mountPath"], "/grants-live");
+                    assert_ne!(mount["readOnly"], true, "install-grants writes here");
+                }
+            }
+        }
+        assert_eq!(holders, vec![SIDECAR_CONTAINER], "session={session}");
+    }
 }
 
 #[test]

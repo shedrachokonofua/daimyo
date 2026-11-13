@@ -44,8 +44,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result<(), Error> {
     let client = Clients::new(proxy::tls_config(config.extra_ca.as_deref())?);
     let (drain_tx, drain_rx) = watch::channel(false);
-    let grants = Arc::new(GrantsWatch::new(
+    let grants = Arc::new(GrantsWatch::with_live(
         config.grants_path.clone(),
+        config.live_path.clone(),
         config.grants.clone(),
     ));
     // The journal of a durable task or a session (section 8.7); absent otherwise.
@@ -369,9 +370,9 @@ async fn drive<Svc, B>(
 }
 /// Forwards one request through the listener's first matching route.
 ///
-/// The route is rebuilt from the grants file when that file's mtime changed,
-/// so a renewed Secret takes effect on the next request (X5). The call runs
-/// in its own span, continuing the task's trace (§15.4).
+/// The route is rebuilt from the grants file when its bytes changed, so a
+/// grants file installed by `install-grants` takes effect on the next request
+/// (X5). The call runs in its own span, continuing the task's trace (§15.4).
 async fn proxy_request(
     listener: Arc<Listener>,
     grants: Arc<GrantsWatch>,
