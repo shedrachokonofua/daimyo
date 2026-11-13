@@ -1,12 +1,14 @@
 //! Grants the proxy re-reads whenever their bytes change (X5).
 //!
 //! A renewal reaches a running pod through `daimyo-sidecar install-grants`,
-//! which the engine execs into the sidecar with the new file on stdin. The
-//! command writes it to `<live dir>/grants.json` on a `medium: Memory`
-//! emptyDir ([`crate::install_grants`]). The Secret mount at
-//! `/grants/grants.json` is still patched so a relaunch sees the current
-//! file, but a Kata guest does not reliably propagate Secret updates to a
-//! running pod, so the live copy wins whenever it exists. Each proxied request
+//! which the engine execs into the sidecar with the new file on stdin, once
+//! `read-grants` told it which bytes are in force. The command replaces
+//! `<live dir>/grants.json` only if those bytes are still current, under a
+//! lock ([`crate::install_grants`]), on a `medium: Memory` emptyDir. The
+//! Secret mount at `/grants/grants.json` is patched afterwards so a relaunch
+//! sees the current file, but a Kata guest does not reliably propagate Secret
+//! updates to a running pod, so the live copy wins whenever it exists. Each
+//! proxied request
 //! re-reads the file: it is tiny, and a rewrite that lands between requests
 //! is visible on the next one. A failed re-read keeps the last good copy so a
 //! half-written file does not drop every grant. Grants built in memory

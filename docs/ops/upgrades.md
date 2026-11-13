@@ -5,6 +5,30 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Live session grant delivery (no migrations)
+
+Deploy the server and sidecar together. New Kata pods mount a sidecar-only
+`medium: Memory` volume at `/grants-live`; recycle pre-upgrade session pods
+after their active turns finish so they acquire both the mount and new sidecar.
+A server rollout alone does not upgrade running session pods.
+
+Renewal reads the effective grants through `read-grants`, then sends compact
+JSON over exec stdin to `install-grants --expected-sha256 <digest>`. The
+installer holds a persistent file lock while comparing the current bytes and
+atomically replacing them. A delayed older installer cannot overwrite a later
+accepted renewal. The Secret is patched only after acknowledged installation;
+it is not the source of truth for a running pod.
+
+An uncertain delivery leaves the candidate keys valid and tracked until a
+successful renewal reconciles them or workload/expiry cleanup removes them.
+Revoking a candidate immediately after a lost exec connection is unsafe:
+the sidecar may already be using it. Exec argv and logs must never contain
+grant credentials.
+
+Verify renewal on a fresh pod: the sidecar logs `reloaded grants` with
+`source: live`, the old model key is revoked after the handoff, and a subsequent
+model request succeeds. Readiness alone does not exercise this path.
+
 ## Relaunch waits for the old pod; per-agent pre-pull (no migrations)
 
 Released on aether 2026-10-31 (helm revision 100): server 19ae53c, sidecar unchanged.

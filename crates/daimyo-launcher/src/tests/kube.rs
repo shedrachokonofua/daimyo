@@ -762,15 +762,16 @@ async fn finish_force_deletes_a_pod_that_outlives_its_grace() {
     assert!(tail[2].contains("/configmaps/"), "{requests:?}");
 }
 
-/// A renewal or policy refresh merge-patches the running task's grants Secret
-/// (§9.4), which the tasks Role has to grant (see the test below), and then
-/// hands the same file to the running sidecar through `pods/exec`, because a
-/// Kata guest does not apply Secret updates to a running pod. The credentials
-/// ride on stdin, never in the exec URI (apiserver audit logs record it), and
-/// a delivery the sidecar never got is an error, so the engine keeps the set
-/// it was replacing.
+/// A renewal or policy refresh is a compare-and-swap on the file the sidecar
+/// enforces: `read-grants` through `pods/exec` comes first, then
+/// `install-grants --expected-sha256` with the credentials on stdin, and only
+/// after that install is confirmed is the grants Secret patched (§9.4; the
+/// tasks Role has to grant `patch`, see the test below). The credentials
+/// never ride in the exec URI (apiserver audit logs record it). When the
+/// read is refused nothing was installed: the error is a plain one the
+/// engine treats as undelivered, and the Secret is never patched.
 #[tokio::test]
-async fn replacing_grants_patches_the_secret_then_installs_through_the_sidecar() {
+async fn replacing_grants_reads_through_the_sidecar_and_never_patches_when_the_read_is_refused() {
     let (client, mut seen) = recording(vec![Step::Body(
         StatusCode::OK,
         serde_json::to_string(&json!({
@@ -785,27 +786,54 @@ async fn replacing_grants_patches_the_secret_then_installs_through_the_sidecar()
         .replace_grants(&handle(), &spec().grants)
         .await
         .expect_err("the scripted apiserver refuses the exec upgrade");
-    assert!(!error.to_string().contains(super::GRANTS_TOKEN), "{error}");
-    let seen = paths(&mut seen, 2).await;
     assert!(
-        seen[0].starts_with("PATCH") && seen[0].contains("/secrets/task-"),
-        "{seen:?}"
+        !matches!(error, LaunchError::GrantsDeliveryUncertain(_)),
+        "a read before any install is confirmed undelivered: {error}"
     );
-    let exec = &seen[1];
+    assert!(!error.to_string().contains(super::GRANTS_TOKEN), "{error}");
+    let first = paths(&mut seen, 1).await;
+    let exec = &first[0];
     assert!(
         exec.contains("/pods/task-") && exec.contains("/exec?"),
-        "{seen:?}"
+        "{first:?}"
     );
     assert!(
         exec.contains(&format!("container={SIDECAR_CONTAINER}")),
         "{exec}"
     );
-    assert!(exec.contains("command=install-grants"), "{exec}");
-    assert!(exec.contains("stdin=true"), "{exec}");
+    assert!(exec.contains("command=read-grants"), "{exec}");
     assert!(
         !exec.contains(super::GRANTS_TOKEN),
         "credentials in the exec URI: {exec}"
     );
+    // Nothing else was attempted: no install exec, and above all no PATCH.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut rest = Vec::new();
+    while let Ok(request) = seen.try_recv() {
+        rest.push(request);
+    }
+    assert!(rest.is_empty(), "requests after the refused read: {rest:?}");
+}
+
+/// The pod's grants are read from the sidecar, never from the Secret object,
+/// which lags behind a renewal installed live.
+#[tokio::test]
+async fn reading_grants_execs_the_sidecar_instead_of_getting_the_secret() {
+    let (client, mut seen) = recording(vec![Step::Body(StatusCode::OK, String::new())]);
+    let backend = KataPodBackend::new(client, config());
+    backend
+        .read_grants(&handle())
+        .await
+        .expect_err("the scripted apiserver refuses the exec upgrade");
+    let first = paths(&mut seen, 1).await;
+    assert!(
+        first[0].starts_with("GET")
+            && first[0].contains("/pods/task-")
+            && first[0].contains("/exec?")
+            && first[0].contains("command=read-grants"),
+        "{first:?}"
+    );
+    assert!(!first[0].contains("/secrets/"), "{first:?}");
 }
 
 /// The verbs the chart's tasks-namespace Role grants on Secrets.
@@ -828,7 +856,7 @@ fn chart_secret_verbs() -> Vec<String> {
 
 /// Every Secret call the Kata backend makes needs a verb the tasks Role
 /// grants, or the call is refused with a 403 at runtime: `create` (start),
-/// `get` (`read_grants`), `patch` (`replace_grants`, the policy refresh of
+/// `get` (`grant_binding`), `patch` (`replace_grants`, the policy refresh of
 /// §9.4), `list` (the orphan reaper) and `delete` (finish). A missing
 /// `patch` silently stops org tool policies reaching running tasks.
 #[test]

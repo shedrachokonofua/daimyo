@@ -83,10 +83,12 @@ Connection: close\r
 /// `snapshot` and `restore` are one-shot: the engine runs `snapshot` through
 /// `pods/exec`, and `restore` is the session init container. `memory-sync` is
 /// one-shot too: the engine runs it at task and turn end and before a session
-/// snapshot (§11c.3). `install-grants` is the engine's renewal delivery: it
-/// execs it with the new grants file on stdin (never argv) and the command
-/// installs it where the running proxy reads it (X5). `inputs --live` forwards
-/// a live input list to the guest's loopback HTTP endpoint through exec.
+/// snapshot (§11c.3). `read-grants` and `install-grants` are the engine's
+/// renewal delivery: it reads the exact grants bytes the proxy enforces,
+/// then execs `install-grants --expected-sha256 <hash>` with the new grants
+/// file on stdin (never argv), and the command installs it where the running
+/// proxy reads it only if those bytes are still current (X5). `inputs --live`
+/// forwards a live input list to the guest's loopback HTTP endpoint through exec.
 /// `conformance` serves the conformance kit's fake upstreams behind in-memory
 /// grants (§13.7). With no subcommand the process is the native sidecar.
 async fn run() -> Result<(), Error> {
@@ -97,6 +99,7 @@ async fn run() -> Result<(), Error> {
         Some("restore-journal") => journal::restore_journal_command(&args[1..]).await,
         Some("inputs") => inputs::inputs_command(&args[1..]).await,
         Some("memory-sync") => memory::sync_command(&args[1..]).await,
+        Some("read-grants") => install_grants::read_grants_command(&args[1..]).await,
         Some("install-grants") => install_grants::install_grants_command(&args[1..]).await,
         Some("conformance") => serve(conformance::from_env().await?).await,
         _ => serve(SidecarConfig::load(grants_arg(&args).as_deref())?).await,

@@ -3226,10 +3226,17 @@ impl Guard {
     }
 
     /// Mints a new set, has the backend deliver it to the running pod
-    /// (`Backend::replace_grants` returns once the sidecar holds it) and
-    /// records its expiry. The set it replaces is revoked after
+    /// (`Backend::replace_grants` is a compare-and-swap on the file the pod
+    /// enforces and returns once the sidecar holds the new one) and records
+    /// its expiry. The set it replaces is revoked after
     /// [`EngineConfig::grant_handoff`], once requests in flight on the old key
     /// have finished.
+    ///
+    /// A delivery that fails with `GrantsDeliveryUncertain` may have
+    /// installed the new set, so nothing is revoked: both sets stay valid
+    /// until a later renewal succeeds over the file the pod really holds (it
+    /// then revokes every other set) or the session ends. Any other delivery
+    /// failure means the pod never saw the set and it is revoked at once.
     ///
     /// The launch layers the journal sink (§8.7) and the memory sync block
     /// (§11c.3) onto the minted file, and a fresh mint carries neither, so
@@ -3254,6 +3261,26 @@ impl Guard {
         set.file.journal = live.journal;
         set.file.memory = live.memory;
         if let Err(err) = self.deps.backend.replace_grants(&handle, &set.file).await {
+            if matches!(
+                err,
+                daimyo_launcher::LaunchError::GrantsDeliveryUncertain(_)
+            ) {
+                // The pod may enforce this set: revoking it could cut the
+                // running proxy off. It stays tracked and valid. A pending
+                // handoff revocation is cancelled too: it revokes every set
+                // but the one `grants_set` names, and that is not
+                // necessarily the one the pod holds now. The next renewal
+                // reads the file the pod really enforces and installs over
+                // it by compare-and-swap (a delayed install of this set is
+                // then refused); once that is confirmed, every other set is
+                // revoked as superseded. The sweep revokes everything at
+                // expiry or teardown. No grant bytes are logged.
+                self.revoke_superseded_at = None;
+                warn!(session = %self.row.id, error = %err, "delivering the renewed grants is uncertain; keeping every set valid until a later renewal or the sweep");
+                return Err(format!(
+                    "writing the renewed grants into the pod may have succeeded: {err}"
+                ));
+            }
             // The pod never saw this set: it goes now, the old one stays.
             if let Ok(mut conn) = self.deps.store.engine_conn().await
                 && let Err(revoke) = self
