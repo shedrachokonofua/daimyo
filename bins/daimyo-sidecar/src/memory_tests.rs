@@ -16,7 +16,9 @@ use bytes::Bytes;
 use daimyo_types::contract::ports;
 use daimyo_types::crd::{S3Access, S3Prefix};
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
-use daimyo_types::memory::{BaselineDoc, MAX_DOC_BYTES, MemoryAccess, MemorySync, SyncMount};
+use daimyo_types::memory::{
+    BaselineDoc, MAX_DOC_BYTES, MemoryAccess, MemoryStorage, MemorySync, SyncMount,
+};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
 use hyper_util::client::legacy::Client;
@@ -116,6 +118,8 @@ struct ApiUpstream {
     fail_syncs: AtomicBool,
     /// The next `:sync` never answers, as a wedged engine would not.
     hang_next_sync: AtomicBool,
+    /// `:search` answers the 422 problem of a store created with search off.
+    search_disabled: AtomicBool,
 }
 
 /// Records one request as the fake upstreams see it.
@@ -187,6 +191,16 @@ async fn api_route(
         );
     }
     if full.ends_with(":search") {
+        if upstream.search_disabled.load(Ordering::Acquire) {
+            return json_reply(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "title": "Invalid input",
+                    "status": 422,
+                    "detail": "search is disabled for memory store notes: it was created with search off, so memory_search cannot answer; list and read its documents instead",
+                }),
+            );
+        }
         return axum::response::Response::builder()
             .status(StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "application/json")
@@ -264,6 +278,7 @@ impl Rig {
             bucket: BUCKET.into(),
             token: SecretString::new(SYNC_TOKEN),
             interval_secs: 60,
+            storage: None,
             mounts: vec![SyncMount {
                 store: STORE.into(),
                 dir: self.mount.path().display().to_string(),
@@ -283,6 +298,7 @@ impl Rig {
             bucket: BUCKET.into(),
             token: SecretString::new(SYNC_TOKEN),
             interval_secs: 3600,
+            storage: None,
             mounts: vec![SyncMount {
                 store: STORE.into(),
                 dir: "/memory/notes".to_owned(),
@@ -442,6 +458,7 @@ async fn a_changed_file_is_uploaded_and_reported() {
             versions: 1,
             unchanged: 0,
             refused: 0,
+            failed: 0,
         }
     );
 
@@ -544,6 +561,7 @@ async fn a_write_in_a_live_session_is_synced_without_an_exec_or_a_close() {
         bucket: BUCKET.into(),
         token: SecretString::new(SYNC_TOKEN),
         interval_secs: 1,
+        storage: None,
         mounts: vec![SyncMount {
             store: STORE.into(),
             dir: mount.path().display().to_string(),
@@ -585,6 +603,7 @@ async fn a_renewed_session_grants_file_keeps_the_sync_running() {
         bucket: BUCKET.into(),
         token: SecretString::new(SYNC_TOKEN),
         interval_secs: 1,
+        storage: None,
         mounts: vec![SyncMount {
             store: STORE.into(),
             dir: mount.path().display().to_string(),
@@ -630,6 +649,7 @@ async fn a_report_that_never_answers_does_not_stop_the_sync_loop() {
         bucket: BUCKET.into(),
         token: SecretString::new(SYNC_TOKEN),
         interval_secs: 1,
+        storage: None,
         mounts: vec![SyncMount {
             store: STORE.into(),
             dir: mount.path().display().to_string(),
@@ -669,6 +689,7 @@ async fn a_per_user_mount_is_uploaded_under_the_callers_namespace() {
         bucket: BUCKET.into(),
         token: SecretString::new(SYNC_TOKEN),
         interval_secs: 60,
+        storage: None,
         mounts: vec![SyncMount {
             store: STORE.into(),
             dir: rig.mount.path().display().to_string(),
@@ -733,6 +754,7 @@ async fn a_removed_baseline_file_is_deleted_and_reported() {
             versions: 1,
             unchanged: 0,
             refused: 0,
+            failed: 0,
         }
     );
 
@@ -788,6 +810,7 @@ async fn an_oversized_file_is_refused_and_not_uploaded() {
             versions: 1,
             unchanged: 0,
             refused: 1,
+            failed: 0,
         }
     );
 
@@ -813,6 +836,7 @@ async fn a_failing_report_keeps_the_baseline_for_the_next_sync() {
     let first = syncer.sync_once().await;
     assert_eq!(first.uploaded, 1);
     assert_eq!(first.versions, 0);
+    assert_eq!(first.failed, 1);
 
     rig.api.fail_syncs.store(false, Ordering::Release);
     let second = syncer.sync_once().await;
@@ -825,12 +849,70 @@ async fn a_failing_report_keeps_the_baseline_for_the_next_sync() {
             versions: 1,
             unchanged: 0,
             refused: 0,
+            failed: 0,
         }
     );
     // The failed report left the baseline alone, so the retry re-uploaded
     // the body and reported it again.
     assert_eq!(rig.s3.requests.all().len(), 2);
     assert_eq!(rig.api.requests.ending_with(":sync").len(), 2);
+}
+
+/// The production shape: the agent declares no `s3` grant, so the pod's only
+/// way to the org bucket is the memory section's own storage credential.
+/// Before it, no listener ever bound the S3 port, every upload was refused
+/// at connect, and no document was ever recorded.
+#[tokio::test]
+async fn a_pod_without_an_s3_grant_syncs_through_the_memory_storage_credential() {
+    let s3 = Arc::new(S3Upstream::default());
+    let api = Arc::new(ApiUpstream::default());
+    let s3_base = spawn_s3(Arc::clone(&s3)).await;
+    let api_base = spawn_api(Arc::clone(&api)).await;
+    let mount = TempDir::new("mount");
+    let spool = TempDir::new("spool");
+    let memory = MemorySync {
+        storage: Some(MemoryStorage {
+            endpoint: s3_base.parse().unwrap(),
+            region: "us-east-1".into(),
+            access_key_id: "test-key".into(),
+            secret_access_key: SecretString::new("test-secret"),
+        }),
+        ..Rig::agent_memory()
+    };
+    let grants = GrantsFile::new(
+        daimyo_types::workload::Workload::Task(TASK.parse().unwrap()),
+        vec![IssuedGrant::DaimyoApi {
+            name: "api".into(),
+            upstream: api_base.parse().unwrap(),
+            token: SecretString::new("task-token"),
+        }],
+    )
+    .with_memory(memory);
+    let (shutdown, handle, server) = start_sidecar(grants).await;
+    let rig = Rig {
+        s3,
+        api,
+        s3_base,
+        api_base,
+        mount,
+        spool,
+        shutdown,
+        handle: Some(handle),
+        _server: server,
+    };
+    std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
+    let mut syncer = Syncer::new(rig.memory(MemoryAccess::Write, vec![]));
+
+    let result = syncer.sync_once().await;
+
+    assert_eq!(result.uploaded, 1, "{result:?}");
+    assert_eq!(result.versions, 1, "{result:?}");
+    assert_eq!(result.failed, 0, "{result:?}");
+    let seen = rig.s3.requests.all();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "PUT");
+    assert_eq!(seen[0].path, format!("/{BUCKET}/{PREFIX}a.md"));
+    assert_eq!(rig.api.requests.ending_with(":sync").len(), 1);
 }
 
 #[tokio::test]
@@ -842,11 +924,12 @@ async fn the_memory_sync_result_line_is_one_json_object() {
         versions: 4,
         unchanged: 5,
         refused: 6,
+        failed: 7,
     };
     let line = serde_json::to_string(&result).unwrap();
     assert_eq!(
         line,
-        r#"{"mounts":1,"uploaded":2,"deleted":3,"versions":4,"unchanged":5,"refused":6}"#
+        r#"{"mounts":1,"uploaded":2,"deleted":3,"versions":4,"unchanged":5,"refused":6,"failed":7}"#
     );
     let parsed: Value = serde_json::from_str(&line).unwrap();
     let mut keys: Vec<&str> = parsed
@@ -860,6 +943,7 @@ async fn the_memory_sync_result_line_is_one_json_object() {
         keys,
         [
             "deleted",
+            "failed",
             "mounts",
             "refused",
             "unchanged",
@@ -906,6 +990,7 @@ async fn the_built_in_mcp_endpoint_searches_the_mounted_store() {
         bucket: BUCKET.into(),
         token: SecretString::new(SYNC_TOKEN),
         interval_secs: 3600,
+        storage: None,
         mounts: vec![SyncMount {
             store: STORE.into(),
             dir: "/memory/notes".into(),
@@ -987,6 +1072,28 @@ async fn the_built_in_mcp_endpoint_searches_the_mounted_store() {
     assert!(rig.s3.requests.all().is_empty());
 }
 
+/// A store created with search off answers 422 with a problem document; the
+/// tool must carry its detail to the agent instead of a bare status.
+#[tokio::test]
+async fn a_search_on_a_store_with_search_off_says_why() {
+    let rig = rig(Some(Rig::agent_memory())).await;
+    rig.api.search_disabled.store(true, Ordering::Release);
+
+    let (status, _, body) = post_mcp(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": { "name": "memory_search", "arguments": { "query": "hello" } },
+    }))
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], true);
+    let text = body["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("422"), "{text}");
+    assert!(text.contains("search is disabled for memory store notes"), "{text}");
+}
+
 /// The path a grant route would take for this server must be the built-in
 /// endpoint's path: the compiler's reserved-name check and the dispatch
 /// interception both key off `daimyo_types::contract::BUILTIN_MCP_SERVER`.
@@ -1004,6 +1111,7 @@ async fn tools_list_advertises_memory_search_then_ask_user() {
         bucket: BUCKET.into(),
         token: SecretString::new(SYNC_TOKEN),
         interval_secs: 3600,
+        storage: None,
         mounts: vec![SyncMount {
             store: STORE.into(),
             dir: "/memory/notes".into(),

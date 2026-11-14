@@ -840,7 +840,8 @@ pub async fn search(
     .await?;
     if !row.search {
         return Err(invalid(format!(
-            "memory store {} has no search index; create it with search enabled",
+            "search is disabled for memory store {}: it was created with search off, \
+             so memory_search cannot answer; list and read its documents instead",
             row.name
         )));
     }
@@ -1138,6 +1139,7 @@ pub async fn resolve_mounts(
             token: SecretString::new(hex::encode(rand::random::<[u8; 32]>())),
             interval_secs: deps.cfg.memory_sync_interval.as_secs().max(1),
             mounts: sync_mounts,
+            storage: deps.broker.memory_storage(),
         }),
         pod,
     })
@@ -1383,8 +1385,20 @@ pub async fn sync_mount(deps: &EngineDeps, org: &OrgName, handle: &Handle) -> Op
         .await
     {
         Ok(output) => match sync_result(&output.stdout) {
-            Some(versions) => {
+            Some((versions, 0)) => {
                 deps.metrics.observe_memory_sync(org.as_str(), "synced");
+                Some(versions)
+            }
+            Some((versions, failed)) => {
+                // The sidecar catches its own transport failures and still
+                // exits 0, so the line's `failed` count is the only sign.
+                tracing::warn!(
+                    org = %org,
+                    failed,
+                    versions,
+                    "the memory sync failed for at least one mount"
+                );
+                deps.metrics.observe_memory_sync(org.as_str(), "failed");
                 Some(versions)
             }
             None => {
@@ -1404,12 +1418,14 @@ pub async fn sync_mount(deps: &EngineDeps, org: &OrgName, handle: &Handle) -> Op
     }
 }
 
-/// The version count of a `memory-sync` result line.
-fn sync_result(stdout: &[u8]) -> Option<u64> {
+/// The version and failed-mount counts of a `memory-sync` result line.
+fn sync_result(stdout: &[u8]) -> Option<(u64, u64)> {
     let text = String::from_utf8_lossy(stdout);
     text.lines().find_map(|line| {
         let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-        value.get("versions")?.as_u64()
+        let versions = value.get("versions")?.as_u64()?;
+        let failed = value.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+        Some((versions, failed))
     })
 }
 
@@ -2106,5 +2122,27 @@ pub fn scope_of(mount: &MemoryMount) -> &'static str {
     match mount.scope {
         memory::MemoryScope::Shared => "shared",
         memory::MemoryScope::PerUser => "perUser",
+    }
+}
+
+#[cfg(test)]
+mod sync_result_tests {
+    use super::sync_result;
+
+    #[test]
+    fn a_result_line_carries_versions_and_failed_mounts() {
+        let line = br#"{"mounts":1,"uploaded":0,"deleted":0,"versions":0,"unchanged":0,"refused":0,"failed":1}"#;
+        assert_eq!(sync_result(line), Some((0, 1)));
+    }
+
+    #[test]
+    fn a_line_from_before_the_failed_count_reads_as_no_failure() {
+        let line = br#"{"mounts":1,"uploaded":2,"deleted":0,"versions":2,"unchanged":0,"refused":0}"#;
+        assert_eq!(sync_result(line), Some((2, 0)));
+    }
+
+    #[test]
+    fn stdout_without_a_result_line_reads_as_none() {
+        assert_eq!(sync_result(b"warning: nothing\n"), None);
     }
 }

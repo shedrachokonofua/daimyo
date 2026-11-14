@@ -1377,6 +1377,31 @@ async fn a_search_ranks_a_note() {
     assert!(searches.is_some_and(|count| count >= 1), "{searches:?}");
 }
 
+/// A store created without search answers 422 and says search is disabled for
+/// it — the detail the `memory_search` tool carries to the agent.
+#[tokio::test]
+async fn a_search_on_a_store_without_search_says_it_is_disabled() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+
+    let refused = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:search?org={ORG}"),
+            Some(&token),
+            Some(json!({ "query": "deployment runbook" })),
+        ))
+        .await;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = json_body(refused).await;
+    let detail = body["detail"].as_str().expect("a detail");
+    assert!(
+        detail.contains("search is disabled for memory store notes"),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn a_dream_starts_a_dream() {
     let fixture = Fixture::new().await;
