@@ -1,3 +1,11 @@
 [patch."https://gitlab.home.shdr.ch/so/molecule.git"]
 molecule-host = { path = ".daimyo-sources/molecule/crates/molecule-host" }
 molecule-cli = { path = ".daimyo-sources/molecule/crates/molecule-cli" }
+
+# Test threads get 8 MiB. `#[tokio::test]` polls the whole engine on the test
+# thread, and in unoptimized builds the durable outcome-retry test needs
+# between 2 and 3 MiB (measured 2026-11-14 on main: overflow at the 2 MiB
+# default, pass at 3 MiB), so it sat on the edge and failed by environment.
+# Only cargo-run processes see this; release binaries are unaffected.
+[env]
+RUST_MIN_STACK = "8388608"
