@@ -18,6 +18,10 @@ pub const DEFAULT_GRANTS_FILE: &str = "/grants/grants.json";
 /// Environment variable overriding [`DEFAULT_GRANTS_FILE`].
 pub const GRANTS_FILE_ENV: &str = "DAIMYO_GRANTS_FILE";
 
+/// The name of the S3 route the memory section's own credential serves when
+/// the pod holds no `s3` grant (§11c.3).
+const MEMORY_ROUTE: &str = "memory-sync";
+
 /// Environment variable naming an optional PEM bundle of extra CA
 /// certificates trusted for https upstreams, in addition to the system roots.
 pub const CA_BUNDLE_ENV: &str = "DAIMYO_SIDECAR_CA_BUNDLE";
@@ -551,6 +555,29 @@ impl SidecarConfig {
             }
             routes.push(route);
         }
+        // A pod that mounts memory syncs through its own S3 endpoint; when no
+        // `s3` grant already serves that port, the memory section's storage
+        // credential does, with no prefix, so only the sync's `memory/` key
+        // passes and the agent still reaches nothing there (§11c.3).
+        if let Some(memory) = &grants.memory
+            && let Some(storage) = &memory.storage
+            && !routes.iter().any(|route| route.bind.port() == ports::S3)
+        {
+            routes.push(route(
+                ports::S3,
+                MEMORY_ROUTE,
+                &storage.endpoint,
+                Credential::none(),
+                PathRule::S3(crate::s3::S3Route {
+                    bucket: memory.bucket.clone(),
+                    region: storage.region.clone(),
+                    prefixes: Vec::new(),
+                    access_key_id: storage.access_key_id.clone(),
+                    secret_access_key: storage.secret_access_key.clone(),
+                }),
+                None,
+            )?);
+        }
         Ok(Self {
             grants_path: path,
             live_path: None,
@@ -732,6 +759,68 @@ mod tests {
             route_on(&config, ports::MODEL).upstream,
             "http://second.internal/"
         );
+    }
+
+    /// A grants file with memory and, when `storage` is set, its credential.
+    fn memory_grants(storage: bool, s3: bool) -> GrantsFile {
+        let mut listed = vec![serde_json::json!({
+            "kind": "daimyo_api", "name": "api",
+            "upstream": "http://daimyo.internal:8080", "token": "t",
+        })];
+        if s3 {
+            listed.push(serde_json::json!({
+                "kind": "s3", "name": "org", "endpoint": "http://own.internal:9000",
+                "bucket": "org-bucket", "region": "eu-west-1", "prefixes": [],
+                "access_key_id": "own-key", "secret_access_key": "own-secret",
+            }));
+        }
+        let mut file = grants(serde_json::Value::Array(listed));
+        let mut memory = serde_json::json!({
+            "bucket": "org-bucket", "token": "sync", "intervalSecs": 60,
+            "mounts": [{
+                "store": "notes", "dir": "/memory/notes", "access": "write",
+                "prefix": "memory/notes/", "baseline": [],
+            }],
+        });
+        if storage {
+            memory["storage"] = serde_json::json!({
+                "endpoint": "http://store.internal:9000", "region": "us-east-1",
+                "accessKeyId": "key", "secretAccessKey": "secret",
+            });
+        }
+        file.memory = Some(serde_json::from_value(memory).unwrap());
+        file
+    }
+
+    #[test]
+    fn memory_without_an_s3_grant_serves_the_s3_port_from_its_storage() {
+        let config = SidecarConfig::from_grants(memory_grants(true, false)).unwrap();
+        let route = route_on(&config, ports::S3);
+        assert_eq!(route.upstream, "http://store.internal:9000/");
+        let PathRule::S3(s3) = &route.rule else {
+            panic!("the S3 port serves an S3 rule");
+        };
+        assert_eq!(s3.bucket, "org-bucket");
+        assert_eq!(s3.region, "us-east-1");
+        assert!(s3.prefixes.is_empty(), "the agent reaches nothing through it");
+        assert!(config.listeners().iter().any(|l| l.bind.port() == ports::S3));
+    }
+
+    #[test]
+    fn an_s3_grant_keeps_serving_the_s3_port_beside_memory_storage() {
+        let config = SidecarConfig::from_grants(memory_grants(true, true)).unwrap();
+        let routes: Vec<_> = config
+            .routes()
+            .filter(|route| route.bind.port() == ports::S3)
+            .collect();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].upstream, "http://own.internal:9000/");
+    }
+
+    #[test]
+    fn memory_without_storage_serves_no_s3_port() {
+        let config = SidecarConfig::from_grants(memory_grants(false, false)).unwrap();
+        assert!(config.routes().all(|route| route.bind.port() != ports::S3));
     }
 
     #[test]

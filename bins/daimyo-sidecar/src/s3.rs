@@ -800,6 +800,7 @@ mod tests {
             bucket: "daimyo-qa".to_owned(),
             token: SecretString::new("sync-token"),
             interval_secs: 60,
+            storage: None,
             mounts: vec![SyncMount {
                 store: "notes".to_owned(),
                 dir: "/memory/notes".to_owned(),

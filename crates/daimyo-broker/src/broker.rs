@@ -1217,6 +1217,19 @@ impl Broker {
             resume_guard: guard,
         })
     }
+
+    /// The server-held credential a pod's memory sync signs with (§11c.3),
+    /// from the same source an `s3` grant and the journal sink re-sign with;
+    /// `None` when the server has none.
+    pub fn memory_storage(&self) -> Option<daimyo_types::memory::MemoryStorage> {
+        let storage = self.cfg.storage.as_ref()?;
+        Some(daimyo_types::memory::MemoryStorage {
+            endpoint: storage.endpoint.clone(),
+            region: storage.region.clone(),
+            access_key_id: storage.access_key_id.clone(),
+            secret_access_key: SecretString::new(storage.secret_access_key.clone()),
+        })
+    }
 }
 
 /// The refusal of the s3 grant `name`, named as the grant that failed.

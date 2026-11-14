@@ -111,6 +111,10 @@ pub struct SyncResult {
     /// Documents refused: over [`MAX_DOC_BYTES`] or unreadable locally, plus
     /// the ones the engine refused.
     pub refused: u64,
+    /// Mounts whose sync failed (an upload, the report, or the directory):
+    /// their changes are retried by the next sync, and the engine counts the
+    /// run as failed rather than synced.
+    pub failed: u64,
 }
 
 /// The pod's memory sync: its mounted stores and their live baselines (§11c.3).
@@ -181,6 +185,7 @@ impl Syncer {
         for mount in mounts {
             result.mounts += 1;
             if let Err(error) = self.sync_mount(&mount, &mut result).await {
+                result.failed += 1;
                 tracing::warn!(store = %mount.store, error = %error, "a memory sync failed; the next one retries");
             }
         }
@@ -836,8 +841,17 @@ async fn search_one(url: &str, body: &Value) -> Result<String, String> {
     if status.is_success() {
         response.text().await.map_err(|error| error.to_string())
     } else {
-        drop(response);
-        Err(format!("the search answered {status}"))
+        // The API's problem document says why (a store with search off, a
+        // bad query); a bare status would not.
+        let detail = response
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|problem| problem.get("detail")?.as_str().map(str::to_owned));
+        Err(match detail {
+            Some(detail) => format!("the search answered {status}: {detail}"),
+            None => format!("the search answered {status}"),
+        })
     }
 }
 

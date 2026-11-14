@@ -424,6 +424,30 @@ pub struct MemorySync {
     pub interval_secs: u64,
     /// The mounted stores.
     pub mounts: Vec<SyncMount>,
+    /// The server-held storage credential the sidecar's S3 endpoint signs
+    /// the sync with. Present on every pod launched by a server that holds
+    /// one: without it a pod that has no `s3` grant of its own serves no S3
+    /// endpoint, and the sync has nowhere to upload. A grants file written
+    /// before the field existed reads as `None` and syncs through its `s3`
+    /// grant, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<MemoryStorage>,
+}
+
+/// The org bucket's upstream and the credential the memory sync signs with
+/// (§11c.3): the same server-held credential an `s3` grant re-signs with,
+/// carried here so the sync does not depend on the agent holding such a grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryStorage {
+    /// Upstream S3 endpoint, path-style.
+    pub endpoint: url::Url,
+    /// Signing region.
+    pub region: String,
+    /// Access key id of the server-held credential.
+    pub access_key_id: String,
+    /// Secret access key of the server-held credential.
+    pub secret_access_key: SecretString,
 }
 
 /// One document a sync found changed (§11c.3).
