@@ -181,3 +181,11 @@ describe("omp model slots", () => {
   });
 });
 
+describe("omp MCP discovery", () => {
+  // Incident: omp's 250 ms default builds the first prompt from the servers that answered in time, so
+  // sessions listed a partial `xd://` roster and called devices that mounted seconds later.
+  test("config.yml gives omp 30 s to discover the granted MCP servers before the first prompt", () => {
+    prepare("omp");
+    expect(ompConfigYml()).toContain("mcp:\n  startupTimeoutMs: 30000\n");
+  });
+});
