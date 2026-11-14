@@ -802,8 +802,16 @@ mod tests {
         };
         assert_eq!(s3.bucket, "org-bucket");
         assert_eq!(s3.region, "us-east-1");
-        assert!(s3.prefixes.is_empty(), "the agent reaches nothing through it");
-        assert!(config.listeners().iter().any(|l| l.bind.port() == ports::S3));
+        assert!(
+            s3.prefixes.is_empty(),
+            "the agent reaches nothing through it"
+        );
+        assert!(
+            config
+                .listeners()
+                .iter()
+                .any(|l| l.bind.port() == ports::S3)
+        );
     }
 
     #[test]

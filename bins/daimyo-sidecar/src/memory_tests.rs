@@ -1091,7 +1091,10 @@ async fn a_search_on_a_store_with_search_off_says_why() {
     assert_eq!(body["result"]["isError"], true);
     let text = body["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("422"), "{text}");
-    assert!(text.contains("search is disabled for memory store notes"), "{text}");
+    assert!(
+        text.contains("search is disabled for memory store notes"),
+        "{text}"
+    );
 }
 
 /// The path a grant route would take for this server must be the built-in

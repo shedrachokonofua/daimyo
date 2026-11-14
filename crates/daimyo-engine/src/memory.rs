@@ -2137,7 +2137,8 @@ mod sync_result_tests {
 
     #[test]
     fn a_line_from_before_the_failed_count_reads_as_no_failure() {
-        let line = br#"{"mounts":1,"uploaded":2,"deleted":0,"versions":2,"unchanged":0,"refused":0}"#;
+        let line =
+            br#"{"mounts":1,"uploaded":2,"deleted":0,"versions":2,"unchanged":0,"refused":0}"#;
         assert_eq!(sync_result(line), Some((2, 0)));
     }
 
