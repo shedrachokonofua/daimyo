@@ -433,8 +433,13 @@ export const OMP_TOOL_GROUPS = {
 /** Output tokens omp asks of every granted alias (the Moira tier members accept 65,536). */
 export const OMP_MAX_OUTPUT_TOKENS = 65_536;
 
-/** How long omp waits for the granted MCP servers' tool lists before the first model prompt (omp's default is 250 ms). */
-export const OMP_MCP_STARTUP_TIMEOUT_MS = 30_000;
+/**
+ * How long omp waits for the granted MCP servers' tool lists before the first model prompt (omp's
+ * default is 250 ms). omp answers no RPC command until this wait ends, and the engine's pre-turn job
+ * reconcile asks the live CLI for its inventory under a 30 s unary timeout: the cap plus the CLI's
+ * boot has to stay under that, or a first turn dispatched as the pod starts times out and retries.
+ */
+export const OMP_MCP_STARTUP_TIMEOUT_MS = 20_000;
 
 /**
  * Tokens kept free below an alias's window beyond the output reservation, so omp's compaction
@@ -546,8 +551,9 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         "  speculativeLaunch: false",
         // omp waits 250 ms for MCP discovery by default and builds the first prompt from whatever
         // connected: the gateway needs ~20 s for the full roster (24 servers, 600+ tools), so a
-        // session's first turns saw a partial `xd://` list and guessed device names. Waiting here
-        // only delays the process's readiness, which prewarm spends before the first turn.
+        // session's first turns saw a partial `xd://` list and guessed device names. omp stops
+        // waiting as soon as every server has settled; a prewarmed pod spends the wait while idle,
+        // and a turn that arrives sooner waits for the rest of it.
         "mcp:",
         `  startupTimeoutMs: ${OMP_MCP_STARTUP_TIMEOUT_MS}`,
         // A fixed ("f") trigger: a plain number is only the base omp scales to 85% of the window.
