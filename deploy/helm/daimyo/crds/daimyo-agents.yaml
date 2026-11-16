@@ -378,6 +378,15 @@ spec:
                 description: A declarative agent compiled onto a harness image (§6.3).
                 nullable: true
                 properties:
+                  agents:
+                    description: |-
+                      omp task-agent definitions: each name is the file `agents/<name>.md`
+                      in the pinned ConfigBundle version, installed into omp's user agent
+                      directory so it overrides a bundled agent of the same name (§6.3).
+                      Only the `omp` kind consumes them.
+                    items:
+                      type: string
+                    type: array
                   image:
                     description: |-
                       Image to run instead of the built-in image for `kind` (§6.3), pinned

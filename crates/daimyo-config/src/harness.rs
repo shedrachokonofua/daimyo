@@ -27,7 +27,8 @@ pub type HarnessImages = BTreeMap<HarnessKind, String>;
 /// The bundle key holding config files, `path -> text` (§6.3).
 ///
 /// Skill `<name>` is every file under `skills/<name>/`, which must include
-/// `skills/<name>/SKILL.md`.
+/// `skills/<name>/SKILL.md`. Agent definition `<name>` is the file
+/// `agents/<name>.md`.
 pub const BUNDLE_FILES_KEY: &str = "files";
 
 /// Renders the harness config document for `agent` (§6.3).
@@ -81,10 +82,29 @@ pub(crate) async fn render(
         }
     }
 
+    let mut agents = Map::new();
+    for name in &harness.agents {
+        match agent_definition(agent.config.is_some(), bundle, name) {
+            Ok(text) => {
+                agents.insert(name.clone(), Value::String(text));
+            }
+            Err(message) => {
+                conditions.push(not_ready(ConditionReason::AgentDefinitionInvalid, message))
+            }
+        }
+    }
+
     if !conditions.is_empty() {
         return Err(conditions);
     }
-    Ok(document(agent, harness, operations, system_prompt, skills))
+    Ok(document(
+        agent,
+        harness,
+        operations,
+        system_prompt,
+        skills,
+        agents,
+    ))
 }
 
 /// Renders the harness config for a consumer that has the Agent CR alone —
@@ -119,6 +139,13 @@ pub fn render_harness_offline(
         ));
     }
 
+    for name in &harness.agents {
+        conditions.push(not_ready(
+            ConditionReason::AgentDefinitionInvalid,
+            format!("agent {name}: the config bundle is not available offline"),
+        ));
+    }
+
     if !conditions.is_empty() {
         return Err(conditions);
     }
@@ -127,6 +154,7 @@ pub fn render_harness_offline(
         harness,
         operations,
         system_prompt,
+        Map::new(),
         Map::new(),
     ))
 }
@@ -197,6 +225,17 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
                 ),
             ));
         }
+    }
+
+    // Only omp reads task-agent definitions from its agent directory (§6.3).
+    if !harness.agents.is_empty() && harness.kind != HarnessKind::Omp {
+        conditions.push(not_ready(
+            ConditionReason::HarnessUnsupported,
+            format!(
+                "harness.agents is not supported by the {} harness; only omp reads agent definitions",
+                harness.kind
+            ),
+        ));
     }
 
     if harness.kind.is_molecule() {
@@ -289,6 +328,7 @@ fn document(
     operations: &[CompiledOperation],
     system_prompt: Option<String>,
     skills: Map<String, Value>,
+    agents: Map<String, Value>,
 ) -> Value {
     let rendered_operations: Vec<Value> = operations
         .iter()
@@ -350,6 +390,9 @@ fn document(
     if !skills.is_empty() {
         document["skills"] = Value::Object(skills);
     }
+    if !agents.is_empty() {
+        document["agents"] = Value::Object(agents);
+    }
     if let Some(max_turns) = harness.max_turns {
         document["maxTurns"] = json!(max_turns);
     }
@@ -391,6 +434,31 @@ fn skill_files(bundle: &Value, name: &str) -> Result<Map<String, Value>, String>
     Ok(files)
 }
 
+/// The text of agent definition `name`: `files."agents/<name>.md"`.
+///
+/// `pinned` is whether the Agent references a ConfigBundle at all, which
+/// only decides how a missing file is explained.
+fn agent_definition(pinned: bool, bundle: &Value, name: &str) -> Result<String, String> {
+    if !is_path_segment(name) {
+        return Err(format!("agent {name:?} is not a single path segment"));
+    }
+    let path = format!("agents/{name}.md");
+    let entry = bundle
+        .get(BUNDLE_FILES_KEY)
+        .and_then(Value::as_object)
+        .and_then(|files| files.get(&path));
+    match entry {
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err(format!("agent {name}: file {path:?} is not a string")),
+        None if !pinned => Err(format!(
+            "agent {name}: harness.agents needs spec.config to pin a config bundle holding {BUNDLE_FILES_KEY}.\"{path}\""
+        )),
+        None => Err(format!(
+            "agent {name}: the config bundle has no {BUNDLE_FILES_KEY}.\"{path}\""
+        )),
+    }
+}
+
 /// A non-empty path segment that is neither `.` nor `..`.
 fn is_path_segment(segment: &str) -> bool {
     !segment.is_empty() && segment != "." && segment != ".." && !segment.contains(['/', '\\'])
@@ -414,6 +482,26 @@ mod tests {
         assert_eq!(
             Value::Object(files),
             json!({"SKILL.md": "# Deep research", "refs/sources.md": "- arxiv"})
+        );
+    }
+
+    #[test]
+    fn agent_definition_reads_the_bundle_file() {
+        let bundle = json!({"files": {"agents/scout.md": "---\nname: scout\n---\nRun it."}});
+        assert_eq!(
+            agent_definition(true, &bundle, "scout").unwrap(),
+            "---\nname: scout\n---\nRun it."
+        );
+        let missing = agent_definition(true, &bundle, "other").unwrap_err();
+        assert!(missing.contains("agents/other.md"), "{missing}");
+        let unpinned = agent_definition(false, &json!({}), "scout").unwrap_err();
+        assert!(unpinned.contains("spec.config"), "{unpinned}");
+        assert!(agent_definition(true, &bundle, "../scout").is_err());
+        let not_text = json!({"files": {"agents/scout.md": 3}});
+        assert!(
+            agent_definition(true, &not_text, "scout")
+                .unwrap_err()
+                .contains("not a string")
         );
     }
 

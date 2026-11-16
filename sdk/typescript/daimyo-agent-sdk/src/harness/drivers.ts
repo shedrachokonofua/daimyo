@@ -166,6 +166,19 @@ function writeTree(root: string, files: Record<string, string>): void {
   }
 }
 
+/**
+ * Writes the bundle's omp agent definitions as `<root>/<name>.md`. A user
+ * agent overrides a bundled one of the same name; omp 18.14.1 finds user
+ * agents under `$HOME/.omp/agent/agents` (not `PI_CODING_AGENT_DIR`).
+ * `root` is rebuilt, so an agent dropped from the spec disappears.
+ */
+export function installAgents(root: string, config: HarnessConfig): void {
+  rmSync(root, { recursive: true, force: true });
+  const agents = Object.entries(config.agents);
+  if (agents.length === 0) return;
+  writeTree(root, Object.fromEntries(agents.map(([name, text]) => [`${name}.md`, text])));
+}
+
 /** Where a harness image ships its own skills (§6.3). */
 export const IMAGE_SKILLS_DIR = "/opt/daimyo/skills";
 
@@ -470,11 +483,13 @@ export function ompCompactionTrigger(contextWindow: number, maxTokens: number): 
  * the agent's alias plus one entry per distinct model-slot alias and a
  * placeholder key), `config.yml` (the `modelRoles` for the slots: `smol`
  * is the `small` slot and `task` the `subagent` slot §6.3), `mcp.json`
- * (the granted servers), and `skills/`. `--tools` enables the declared
+ * (the granted servers), and `skills/`. The bundle's task-agent definitions
+ * go to `$HOME/.omp/agent/agents/<name>.md`, where omp finds user agents (they
+ * override bundled agents of the same name). `--tools` enables the declared
  * groups, `--append-system-prompt` names a file holding the system prompt
- * (kept off the command line, as for Claude Code), and
- * persisted sessions live in `--session-dir`; RPC discovers the transcript
- * file with `get_state` and resumes with `--resume <session file>`.
+ * (kept off the command line, as for Claude Code), and persisted sessions
+ * live in `--session-dir`; RPC discovers the transcript file with
+ * `get_state` and resumes with `--resume <session file>`.
  *
  * omp has no turn limit: the runner counts model calls (`turn_start`; a
  * failed call that omp retries is not a turn) and stops it past `maxTurns`.
@@ -482,6 +497,9 @@ export function ompCompactionTrigger(contextWindow: number, maxTokens: number): 
  */
 function ompDriver(ctx: DriverContext): HarnessDriver {
   const agentDir = join(ctx.stateDir, "omp");
+  // The runner points the CLI's HOME at `<stateDir>/home`; omp reads user
+  // task agents from `$HOME/.omp/agent/agents`.
+  const userAgentsDir = join(ctx.env?.["HOME"] ?? join(ctx.stateDir, "home"), ".omp", "agent", "agents");
   const systemPromptPath = join(ctx.stateDir, "omp-system-prompt.md");
   const sessionDir = join(agentDir, "sessions");
   // The extension ships with the SDK, so omp loads it straight from the
@@ -563,6 +581,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
       writeFileSync(join(agentDir, "config.yml"), config.join("\n"));
       writeFileSync(join(agentDir, "mcp.json"), piOmpMcpJson(ctx.mcpServers));
       installSkills(join(agentDir, "skills"), ctx.config);
+      installAgents(userAgentsDir, ctx.config);
     },
     invocation(turn) {
       const resolved = resolveTools(ctx.config.tools);

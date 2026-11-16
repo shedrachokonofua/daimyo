@@ -1510,6 +1510,12 @@ pub struct HarnessSpec {
     /// Skills: directories under `skills/` in the pinned ConfigBundle version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    /// omp task-agent definitions: each name is the file `agents/<name>.md`
+    /// in the pinned ConfigBundle version, installed into omp's user agent
+    /// directory so it overrides a bundled agent of the same name (§6.3).
+    /// Only the `omp` kind consumes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
     /// Built-in tool groups to enable.
     #[serde(default)]
     pub tools: HarnessTools,

@@ -58,6 +58,8 @@ pub mod reason {
     pub const PROMPT_REF_MISSING: &str = "PromptRefMissing";
     /// A harness skill is missing from the bundle or has an invalid path.
     pub const SKILL_INVALID: &str = "SkillInvalid";
+    /// A harness agent definition is missing from the bundle or has an invalid name.
+    pub const AGENT_DEFINITION_INVALID: &str = "AgentDefinitionInvalid";
     /// An image agent's operation sets `promptTemplate`, which only harness agents use.
     pub const PROMPT_TEMPLATE_WITHOUT_HARNESS: &str = "PromptTemplateWithoutHarness";
     /// A grant reads an OpenBao secret outside the org's `spec.secrets.openbaoPath` (§7.5).
@@ -151,6 +153,8 @@ pub enum ConditionReason {
     PromptRefMissing,
     /// A skill is missing from the bundle or has an invalid path.
     SkillInvalid,
+    /// An agent definition is missing from the bundle or has an invalid name.
+    AgentDefinitionInvalid,
     /// `promptTemplate` on an image agent.
     PromptTemplateWithoutHarness,
     /// A grant secret path is not normalized or not under the org's OpenBao path.
@@ -203,6 +207,7 @@ impl ConditionReason {
             Self::HarnessModelSlotUnsupported => reason::HARNESS_MODEL_SLOT_UNSUPPORTED,
             Self::PromptRefMissing => reason::PROMPT_REF_MISSING,
             Self::SkillInvalid => reason::SKILL_INVALID,
+            Self::AgentDefinitionInvalid => reason::AGENT_DEFINITION_INVALID,
             Self::PromptTemplateWithoutHarness => reason::PROMPT_TEMPLATE_WITHOUT_HARNESS,
             Self::SecretOutsideOrg => reason::SECRET_OUTSIDE_ORG,
             Self::DurabilityInvalid => reason::DURABILITY_INVALID,
@@ -1382,6 +1387,7 @@ mod tests {
                 "You research topics and write cited reports.".to_owned(),
             )),
             skills: Vec::new(),
+            agents: Vec::new(),
             tools: HarnessTools {
                 bash: daimyo_types::tool_policy::HarnessTool::Toggle(true),
                 files: daimyo_types::tool_policy::HarnessTool::Toggle(true),
@@ -1902,6 +1908,111 @@ mod tests {
         .await
         .expect_err("skill missing");
         assert!(has_reason(&failure, reason::SKILL_INVALID), "{failure:?}");
+    }
+
+    #[tokio::test]
+    async fn omp_agent_definitions_come_from_the_pinned_bundle() {
+        let omp_images = HarnessImages::from([(
+            HarnessKind::Omp,
+            format!("registry.example/daimyo-harness-omp@{DIGEST}"),
+        )]);
+        let mut spec = harness_agent();
+        spec.config = Some(ConfigRef {
+            bundle: "researcher".to_owned(),
+            version: 2,
+        });
+        let harness = spec.harness.as_mut().unwrap();
+        harness.kind = HarnessKind::Omp;
+        harness.agents = vec!["scout".to_owned()];
+        let text = "---\nname: scout\ndescription: runs code\n---\nUse bash.";
+        let bundle = json!({"files": {"agents/scout.md": text}});
+        let compiled = compile_revision(
+            &spec,
+            Some(&bundle),
+            &InMemorySchemas::new(),
+            &omp_images,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            compiled.config_contents["harness"]["agents"],
+            json!({"scout": text})
+        );
+
+        // The definition is part of the content hash: editing it is a new revision.
+        let edited = json!({"files": {"agents/scout.md": "changed"}});
+        let changed = compile_revision(
+            &spec,
+            Some(&edited),
+            &InMemorySchemas::new(),
+            &omp_images,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_ne!(compiled.content_hash, changed.content_hash);
+
+        // A missing file names the path it looked for.
+        let failure = compile_revision(
+            &spec,
+            Some(&json!({})),
+            &InMemorySchemas::new(),
+            &omp_images,
+            &[],
+        )
+        .await
+        .expect_err("agent definition missing");
+        assert!(
+            has_reason(&failure, reason::AGENT_DEFINITION_INVALID),
+            "{failure:?}"
+        );
+        assert!(
+            failure
+                .iter()
+                .any(|condition| condition.message.contains("agents/scout.md")),
+            "{failure:?}"
+        );
+
+        // Without a pinned bundle the reason says so.
+        spec.config = None;
+        let failure = compile_revision(&spec, None, &InMemorySchemas::new(), &omp_images, &[])
+            .await
+            .expect_err("agents without a bundle");
+        assert!(
+            has_reason(&failure, reason::AGENT_DEFINITION_INVALID),
+            "{failure:?}"
+        );
+        assert!(
+            failure
+                .iter()
+                .any(|condition| condition.message.contains("spec.config")),
+            "{failure:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_definitions_are_refused_for_other_harness_kinds() {
+        let mut spec = harness_agent();
+        spec.config = Some(ConfigRef {
+            bundle: "researcher".to_owned(),
+            version: 1,
+        });
+        spec.harness.as_mut().unwrap().agents = vec!["scout".to_owned()];
+        let bundle = json!({"files": {"agents/scout.md": "---\nname: scout\n---\nx"}});
+        let failure = compile_revision(
+            &spec,
+            Some(&bundle),
+            &InMemorySchemas::new(),
+            &harness_images(),
+            &[],
+        )
+        .await
+        .expect_err("claude-code has no agent definitions");
+        assert!(
+            has_reason(&failure, reason::HARNESS_UNSUPPORTED),
+            "{failure:?}"
+        );
     }
 
     #[tokio::test]

@@ -72,6 +72,8 @@ export type HarnessConfig = {
   systemPrompt?: string;
   /** Skill name → relative path → file text; each has a `SKILL.md`. */
   skills: Record<string, Record<string, string>>;
+  /** omp task-agent definition name → markdown (`agents/<name>.md` of the bundle); omp only. */
+  agents: Record<string, string>;
   tools: HarnessTools;
   maxTurns?: number;
   /** Session background jobs the revision enables (§11a.9); absent is off. */
@@ -158,6 +160,17 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     skills[name] = entries;
   }
 
+  const agents: Record<string, string> = {};
+  for (const [name, text] of Object.entries(object(harness["agents"] ?? {}, "agents"))) {
+    if (name === "" || name === "." || name === ".." || /[/\\]/.test(name)) {
+      throw new Error(`harness config: agents.${JSON.stringify(name)} is not a single path segment`);
+    }
+    agents[name] = string(text, `agents.${name}`);
+  }
+  if (kind !== "omp" && Object.keys(agents).length > 0) {
+    throw new Error(`harness config: agents are only supported by the omp harness, not ${kind}`);
+  }
+
   const operations = harness["operations"];
   if (!Array.isArray(operations) || operations.length === 0) {
     throw new Error("harness config: operations must be a non-empty list");
@@ -196,6 +209,7 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     models,
     systemPrompt: systemPrompt === undefined ? undefined : string(systemPrompt, "systemPrompt"),
     skills,
+    agents,
     backgroundJobs: parsedBackgroundJobs,
     tools: {
       bash: toolSetting(tools["bash"], "bash"),

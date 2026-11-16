@@ -78,7 +78,7 @@ COPY sdk/typescript/daimyo-agent-sdk/fixtures /opt/daimyo/sdk/fixtures
 COPY harness/omp/smoke-jobs.ts /tmp/smoke-jobs.ts
 COPY harness/omp/smoke-origin.ts /tmp/smoke-origin.ts
 WORKDIR /opt/daimyo/sdk
-RUN HOME=/tmp bun test tests/harness.test.ts tests/harness-omp.test.ts tests/session-jobs.test.ts tests/omp-driver.test.ts tests/permission-extension.test.ts \
+RUN HOME=/tmp bun test tests/harness.test.ts tests/harness-omp.test.ts tests/session-jobs.test.ts tests/omp-driver.test.ts tests/permission-extension.test.ts tests/harness-agents.test.ts \
     && HOME=/tmp bun /tmp/smoke-jobs.ts \
     && HOME=/tmp bun /tmp/smoke-origin.ts /opt/daimyo/omp/node_modules/@oh-my-pi/pi-coding-agent \
     && HOME=/tmp omp --version > /omp-verified
