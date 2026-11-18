@@ -100,6 +100,50 @@ async fn chain_links_across_appends() {
 }
 
 #[tokio::test]
+async fn an_orgs_chain_and_anchor_ignore_the_other_orgs_records() {
+    let (_db, owner_url) = fresh_database().await;
+    let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+
+    // Orgs that sort before and after the one under test already have records.
+    for other in ["alpha", "omega"] {
+        audit::append(&mut conn, &record(other, "agent::invoke"))
+            .await
+            .expect("append");
+    }
+    let first = audit::append(&mut conn, &record("middle", "agent::invoke"))
+        .await
+        .expect("first append");
+    assert_eq!(
+        first.prev_hash,
+        audit::GENESIS_PREV_HASH,
+        "an org's first record starts its own chain"
+    );
+
+    for other in ["alpha", "omega"] {
+        audit::append(&mut conn, &record(other, "task::cancel"))
+            .await
+            .expect("append");
+    }
+    let second = audit::append(&mut conn, &record("middle", "task::cancel"))
+        .await
+        .expect("second append");
+    assert_eq!(
+        second.prev_hash, first.hash,
+        "the next record follows the org's own newest one"
+    );
+
+    let org = OrgName::new("middle").unwrap();
+    let anchor = audit::last_hash_before(&mut conn, &org, second.ts)
+        .await
+        .expect("anchor");
+    assert_eq!(anchor.as_deref(), Some(first.hash.as_str()));
+    let before_any = audit::last_hash_before(&mut conn, &org, first.ts)
+        .await
+        .expect("anchor");
+    assert_eq!(before_any, None, "no other org's record anchors this org");
+}
+
+#[tokio::test]
 async fn concurrent_appends_produce_one_linear_chain() {
     let (_db, owner_url) = fresh_database().await;
     let url = Arc::new(owner_url);

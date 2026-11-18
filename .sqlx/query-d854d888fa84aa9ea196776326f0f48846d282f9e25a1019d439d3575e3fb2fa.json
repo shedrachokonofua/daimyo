@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT hash AS \"hash!\" FROM (\n            SELECT org_id, hash FROM audit\n            WHERE (org_id, id) <= ($1, 9223372036854775807)\n            ORDER BY org_id DESC, id DESC\n            LIMIT 1\n        ) AS newest\n        WHERE org_id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hash!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d854d888fa84aa9ea196776326f0f48846d282f9e25a1019d439d3575e3fb2fa"
+}

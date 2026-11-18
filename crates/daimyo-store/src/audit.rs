@@ -165,8 +165,24 @@ async fn append_locked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<Aud
     .execute(&mut *conn)
     .await?;
 
+    // The org's newest row by one descent of `audit_org_id_idx` (org_id, id):
+    // the row comparison and the two-column ordering fit no other index. The
+    // plain `WHERE org_id = $1 ORDER BY id DESC LIMIT 1` gets a generic plan
+    // that walks `audit_pkey` backwards and filters, which for an org idle
+    // for days read a million rows while holding the lock above, so every
+    // other request of that org timed out. The inner row is the newest at or
+    // before the org's range; the outer filter drops it when it belongs to
+    // an earlier org, which is an org with no records yet.
     let prev_hash: Option<String> = sqlx::query_scalar!(
-        r#"SELECT hash FROM audit WHERE org_id = $1 ORDER BY id DESC LIMIT 1"#,
+        r#"
+        SELECT hash AS "hash!" FROM (
+            SELECT org_id, hash FROM audit
+            WHERE (org_id, id) <= ($1, 9223372036854775807)
+            ORDER BY org_id DESC, id DESC
+            LIMIT 1
+        ) AS newest
+        WHERE org_id = $1
+        "#,
         rec.org.as_str()
     )
     .fetch_optional(&mut *conn)
@@ -334,12 +350,17 @@ pub async fn last_hash_before(
     org: &OrgName,
     before: DateTime<Utc>,
 ) -> Result<Option<String>> {
+    // Same single index descent as the append's lookup (see `append_locked`),
+    // skipping the org's rows at or after `before`.
     let hash = sqlx::query_scalar(
         r#"
-        SELECT hash FROM audit
-        WHERE org_id = $1 AND ts < $2
-        ORDER BY id DESC
-        LIMIT 1
+        SELECT hash FROM (
+            SELECT org_id, hash FROM audit
+            WHERE (org_id, id) <= ($1, 9223372036854775807) AND ts < $2
+            ORDER BY org_id DESC, id DESC
+            LIMIT 1
+        ) AS newest
+        WHERE org_id = $1
         "#,
     )
     .bind(org.as_str())
@@ -427,8 +448,18 @@ pub async fn rehash_legacy(conn: &mut PgConnection) -> Result<u64> {
     .await?;
     let mut rewritten = 0_u64;
     for (org, first) in starts {
+        // The org's newest row before `first`, by the same single index
+        // descent as the append's lookup (see `append_locked`).
         let anchor: Option<String> = sqlx::query_scalar(
-            "SELECT hash FROM audit WHERE org_id = $1 AND id < $2 ORDER BY id DESC LIMIT 1",
+            r#"
+            SELECT hash FROM (
+                SELECT org_id, hash FROM audit
+                WHERE (org_id, id) < ($1, $2)
+                ORDER BY org_id DESC, id DESC
+                LIMIT 1
+            ) AS newest
+            WHERE org_id = $1
+            "#,
         )
         .bind(&org)
         .bind(first)
