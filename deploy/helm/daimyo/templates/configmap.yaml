@@ -148,6 +148,11 @@ data:
     {{- with .Values.config.launcher.snapshotTimeoutSecs }}
     snapshotTimeoutSecs = {{ . }}
     {{- end }}
+    {{- with .Values.config.sandbox.runtimeClass }}
+
+    [sandbox]
+    runtimeClass = {{ . | quote }}
+    {{- end }}
     {{- /* `molecule.agentComponent` pins the molecule agent's wasm component
            (D-M4) as the `molecule` key. It is a component digest, not an OCI
            image, so it wins over (and must not duplicate) a
