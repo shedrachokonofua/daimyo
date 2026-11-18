@@ -1,10 +1,11 @@
-# Running the conformance kit in-cluster
+# Running the conformance kit
 
 `daimyoctl conformance <image>@sha256:…` (§13.7) checks an agent image against
 the contract. With `--runtime kubernetes` it runs the image as a pod beside
 `daimyo-sidecar conformance`. From a laptop the kit port-forwards to that pod.
 Inside the cluster it dials the pod IP instead, which is what a CI job or a
-Job needs. This page covers the in-cluster run.
+Job needs. This page covers the in-cluster run and, under "Run it from a
+laptop", the docker runtime that needs no cluster.
 
 `--agent agent.yaml` accepts the same Agent manifest as `agents apply` or
 `kubectl apply`, including map-form grant auth such as
@@ -59,6 +60,33 @@ kubectl -n seven30-tasks logs -f job/conformance-kit
 
 The kit exits 0 only when every check passes; the attestation is posted with
 `--attest` either way, so a failing run is recorded as `result: fail`.
+
+## Run it from a laptop
+
+`--runtime docker` (the default) starts the image with the local Docker
+daemon beside the kit's fake Daimyo, sidecar and model, so it needs no
+cluster access. It is how the `omp-dev` harness image was attested for org
+personal on 2026-11-18:
+
+```sh
+mkdir -p "$HOME/.cache/daimyo-conformance"
+TMPDIR="$HOME/.cache/daimyo-conformance" daimyoctl conformance \
+  registry.example/daimyo-harness-omp-dev@sha256:… \
+  --agent dev-agent.yaml \
+  --sample-input 'chat={"prompt":"Reply with one short sentence."}' \
+  --attest --org personal
+```
+
+- The kit bind-mounts files from `TMPDIR`. A Docker daemon that runs in a VM
+  (colima) shares only part of the filesystem, and macOS's default `TMPDIR`
+  under `/var/folders` is outside it: the run fails at `start` with `bind
+  source path does not exist`. Point `TMPDIR` at a shared directory.
+- A harness agent's operation needs `--sample-input`. The Agent CR carries
+  no sample, and `stream:<operation>` fails with `"prompt" is a required
+  property`.
+- The fake model answers once with text, so a harness turn cannot be held
+  open: `events` and `cancel` are skipped (7 passed, 0 failed, 2 skipped for
+  `omp-dev`), and the report still posts as a pass.
 
 ## Checking the policy
 

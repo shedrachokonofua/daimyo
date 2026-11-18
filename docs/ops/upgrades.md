@@ -5,6 +5,39 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Audit last-hash lookup (no migrations)
+
+Released on aether 2026-11-18, Helm revision 125: server
+`ae99644d61d0934dbff7bc67935d54924de8b101` (main pipeline 14343: fmt, clippy,
+rust-test, rust-test-engine and the server build green), image digest
+`sha256:6be01defbf42c5647a522bdb98a2698f6da9e6343b8c388fa5e032bcdd953cd3`.
+Aether pin commit: `93abc0b`. Sidecar and harnesses are unchanged; the
+sidecar's build in that pipeline failed on a full runner disk and is not part
+of this release.
+
+**Failure mode.** Every audited request reads the org's newest audit hash
+while holding the org's advisory lock. `SELECT hash FROM audit WHERE org_id =
+$1 ORDER BY id DESC LIMIT 1`, as a cached prepared statement, gets a generic
+plan that walks `audit_pkey` backwards and filters by org instead of using
+`audit_org_id_idx`. For an org whose newest audit row is far behind the table
+head the lookup reads every row in between: qa, about one million rows behind
+after four idle days, took about a minute, and every other request for qa
+waited on the lock and answered 503 `lock timeout`. Orgs that write
+constantly never show it. One request left to finish appends a fresh row and
+the org answers at once again, until it next goes quiet.
+
+**Fix.** The lookup reads `(org_id, id) <= ($1, max) ORDER BY org_id DESC, id
+DESC LIMIT 1` and checks the org outside the limit, a form only
+`audit_org_id_idx` fits whatever plan is cached. The time-bounded anchor of
+the daily export and the re-hash anchor use the same form.
+
+**Verification on aether.** Before the release the statement ran under a
+forced generic plan on the live database (4.66 million audit rows): an index
+scan on `audit_org_id_idx`, 3 ms for seven30 and for qa. After it, `agents
+ls` answered in under a second for qa, personal and cicada, and no session
+waited on a lock. An audited request for seven30, 4.6 million rows behind
+the head, was not made: the login at hand is not trusted for that org.
+
 ## omp 18.22.2 and `eval` (no migrations)
 
 Released on aether 2026-11-18, Helm revision 123: omp harness
@@ -13,9 +46,12 @@ Released on aether 2026-11-18, Helm revision 123: omp harness
 plus the job and origin smokes), image
 `daimyo-harness-omp@sha256:efdd2cb5b092d4ac3b389d8e6be462caa99ab14ca1e9ef1663c2d47f3708caff`.
 Aether pin commit: `67de4be`. Server, sidecar and the other harnesses are
-unchanged. `omp-dev` was not moved: the matching build
-(`sha256:5a92e1e757ea45c0b3ab506e10c357f14788b8e4815b0955b100f040e8ca317b`)
-is not attested in org personal, so `dev` stays on omp 18.14.1.
+unchanged. `omp-dev` moved the same day in Helm revision 124 (Aether pin
+commit `6f93b2e`), image
+`daimyo-harness-omp-dev@sha256:5a92e1e757ea45c0b3ab506e10c357f14788b8e4815b0955b100f040e8ca317b`,
+after the [conformance kit](conformance-kit.md) attested it for org personal
+from a laptop (7 checks passed, `events` and `cancel` skipped). A turn on
+`dev` then listed `eval` and ran `rustc` and `node` in a `kata` pod.
 
 **What changes for omp agents.** Applies to pods started after the release.
 
@@ -59,16 +95,8 @@ is not attested in org personal, so `dev` stays on omp 18.14.1.
   turn 1; turn 2 was the job-origin turn and answered with the job's output.
   The session was closed and the agent deleted.
 
-**Open defect seen during the smoke.** The first audited request in org qa
-answered 503 `lock timeout`. `SELECT hash FROM audit WHERE org_id = $1 ORDER
-BY id DESC LIMIT 1` (`crates/daimyo-store/src/audit.rs`) runs under the
-org's advisory lock; as a cached prepared statement it gets a generic plan
-that walks `audit_pkey` backwards and filters by org instead of using
-`audit_org_id_idx`. For an org whose newest audit row is far behind the
-table head (qa was about one million rows behind after four idle days) the
-lookup takes about a minute and every other request for that org times out
-behind the lock. One request left to finish (49 s) appends a fresh row and
-the org answers at once again. Not fixed in this release.
+The first audited request in org qa answered 503 `lock timeout` before this
+smoke could start; see **Audit last-hash lookup** above.
 
 ## Live session grant delivery (no migrations)
 
