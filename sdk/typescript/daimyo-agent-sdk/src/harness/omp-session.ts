@@ -1,7 +1,7 @@
 import type { Invocation, Turn } from "./drivers.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
 
-/** OMP 18.14.1's default RPC v1 is JSON-lines; do not negotiate chunked v2. */
+/** omp's default RPC v1 is JSON-lines (18.22.2 still reports `protocolVersion: 1` when ready); do not negotiate chunked v2. */
 export function createOmpSession(invocation: Invocation, initialTurn: Turn): SessionProtocol {
   const argv: string[] = [];
   for (let i = 0; i < invocation.argv.length; i += 1) {

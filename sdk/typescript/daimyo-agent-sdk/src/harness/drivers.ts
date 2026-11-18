@@ -168,9 +168,10 @@ function writeTree(root: string, files: Record<string, string>): void {
 
 /**
  * Writes the bundle's omp agent definitions as `<root>/<name>.md`. A user
- * agent overrides a bundled one of the same name; omp 18.14.1 finds user
- * agents under `$HOME/.omp/agent/agents` (not `PI_CODING_AGENT_DIR`).
- * `root` is rebuilt, so an agent dropped from the spec disappears.
+ * agent overrides a bundled one of the same name; omp finds user agents
+ * under `$PI_CODING_AGENT_DIR/agents` (since 18.18.8; 18.14.1 read
+ * `$HOME/.omp/agent/agents`). `root` is rebuilt, so an agent dropped from
+ * the spec disappears.
  */
 export function installAgents(root: string, config: HarnessConfig): void {
   rmSync(root, { recursive: true, force: true });
@@ -483,8 +484,8 @@ export function ompCompactionTrigger(contextWindow: number, maxTokens: number): 
  * the agent's alias plus one entry per distinct model-slot alias and a
  * placeholder key), `config.yml` (the `modelRoles` for the slots: `smol`
  * is the `small` slot and `task` the `subagent` slot §6.3), `mcp.json`
- * (the granted servers), and `skills/`. The bundle's task-agent definitions
- * go to `$HOME/.omp/agent/agents/<name>.md`, where omp finds user agents (they
+ * (the granted servers), `skills/` and `agents/<name>.md`, the bundle's
+ * task-agent definitions, where omp finds user agents (they
  * override bundled agents of the same name). `--tools` enables the declared
  * groups, `--append-system-prompt` names a file holding the system prompt
  * (kept off the command line, as for Claude Code), and persisted sessions
@@ -497,9 +498,7 @@ export function ompCompactionTrigger(contextWindow: number, maxTokens: number): 
  */
 function ompDriver(ctx: DriverContext): HarnessDriver {
   const agentDir = join(ctx.stateDir, "omp");
-  // The runner points the CLI's HOME at `<stateDir>/home`; omp reads user
-  // task agents from `$HOME/.omp/agent/agents`.
-  const userAgentsDir = join(ctx.env?.["HOME"] ?? join(ctx.stateDir, "home"), ".omp", "agent", "agents");
+  const userAgentsDir = join(agentDir, "agents");
   const systemPromptPath = join(ctx.stateDir, "omp-system-prompt.md");
   const sessionDir = join(agentDir, "sessions");
   // The extension ships with the SDK, so omp loads it straight from the
@@ -546,6 +545,11 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
           `      - id: ${JSON.stringify(alias)}`,
           `        name: ${JSON.stringify(alias)}`,
           "        input: [text, image]",
+          // An explicit capability replaces omp's "unverified" guess for a custom model. Unverified models are
+          // probed with real chat requests ("What is 17 times 23?", up to 45 s each) before the first reasoning
+          // request, which would add model calls to every new session. `false` sends no probe and no reasoning
+          // parameters, as omp 18.14.1 did for these models.
+          "        reasoning: false",
           ...(limits.get(alias)!.contextWindow === undefined ? [] : [`        contextWindow: ${limits.get(alias)!.contextWindow}`]),
           `        maxTokens: ${limits.get(alias)!.maxTokens}`,
           ...(alias === model ? [`        compactionModel: ${JSON.stringify(`daimyo/${compaction}`)}`] : []),
@@ -567,6 +571,10 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         "task:",
         "  structured: true",
         "  speculativeLaunch: false",
+        // Children stay on this process's main thread. Since 18.17 omp moves subagents onto worker threads
+        // once nine run at once; the job patch keeps each native job's origin in an AsyncLocalStorage here
+        // and the permission extension is bound here, and neither is proven to follow a child onto a worker.
+        "  workerThreads: 0",
         // omp waits 250 ms for MCP discovery by default and builds the first prompt from whatever
         // connected: the gateway needs ~20 s for the full roster (24 servers, 600+ tools), so a
         // session's first turns saw a partial `xd://` list and guessed device names. omp stops

@@ -42,11 +42,14 @@ writeFileSync(join(agentDir, "models.yml"), [
   '      - id: "smoke"',
   '        name: "smoke"',
   "        input: [text]",
+  // Declared so omp does not spend the scripted replies probing the model's thinking controls.
+  "        reasoning: false",
   "",
 ].join("\n"));
 
 const persist = process.argv[3] === "persist";
-const child = spawn(binary, ["--mode", "rpc", "--model", "smoke/smoke", ...(persist ? ["--session-dir", join(workdir, "sessions")] : ["--no-session"]), "--tools", "task,wait,bash,read,write,edit,glob,grep", "--extension", "/home/coder/src/daimyo-wt-native-subagents/sdk/typescript/daimyo-agent-sdk/src/harness/permission-extension.ts", "--no-title"], {
+const extension = new URL("../../sdk/typescript/daimyo-agent-sdk/src/harness/permission-extension.ts", import.meta.url).pathname;
+const child = spawn(binary, ["--mode", "rpc", "--model", "smoke/smoke", ...(persist ? ["--session-dir", join(workdir, "sessions")] : ["--no-session"]), "--tools", "task,wait,bash,read,write,edit,glob,grep", "--extension", extension, "--no-title"], {
   cwd: workdir,
   env: { ...process.env, HOME: workdir, PI_CODING_AGENT_DIR: agentDir, DAIMYO_JOB_GENERATION: "smoke-generation", DAIMYO_TOOL_POLICY: JSON.stringify({ bash: { enabled: true, policy: "allow" }, files: { enabled: true, policy: "allow" }, web: { enabled: false, policy: "deny" } }) },
   stdio: ["pipe", "pipe", "pipe"],

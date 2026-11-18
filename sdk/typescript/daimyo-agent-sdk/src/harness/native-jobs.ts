@@ -163,7 +163,7 @@ export type JobOrigin = { task: string; turn: number };
  */
 export type ParentJobResolver = (parentNativeId: string) => string | undefined;
 
-/** omp 18.14.1 jobs through the pinned RPC commands. */
+/** omp jobs through the RPC commands the Daimyo job patch adds (`harness/omp/patches`). */
 export function ompNativeJobs(process: SessionProcess, session: string, generation: string, origin: JobOrigin, parentJob: ParentJobResolver = () => undefined): NativeJobs {
   const stamp = (wire: Wire, parent = "native"): BackgroundJob => stampJob(wire, session, generation, origin.task, origin.turn, wire.parentToolCallId ?? parent, wire.parentNativeId === undefined ? undefined : parentJob(wire.parentNativeId));
   return {

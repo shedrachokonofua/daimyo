@@ -1,7 +1,7 @@
 /**
  * omp task-agent definitions (spec §6.3): `harness.agents` carries the text
  * of each bundle `agents/<name>.md`; the omp driver writes them where omp
- * discovers user agents (`$HOME/.omp/agent/agents`) so one overrides the
+ * discovers user agents (`$PI_CODING_AGENT_DIR/agents`) so one overrides the
  * bundled agent of the same name, and clears them when the spec drops them.
  */
 import { afterEach, describe, expect, test } from "bun:test";
@@ -54,30 +54,22 @@ describe("harness.agents config", () => {
 });
 
 describe("omp driver agents", () => {
-  test("prepare writes agents/<name>.md under the CLI's home and clears dropped ones", () => {
+  test("prepare writes agents/<name>.md into the CLI's agent dir and clears dropped ones", () => {
     const stateDir = mkdtempSync(join(tmpdir(), "daimyo-omp-agents-"));
     roots.push(stateDir);
-    // The runner points the CLI's HOME at `<stateDir>/home`.
-    const home = join(stateDir, "home");
-    const agentsDir = join(home, ".omp", "agent", "agents");
+    // The driver's `PI_CODING_AGENT_DIR` is `<stateDir>/omp`.
+    const agentsDir = join(stateDir, "omp", "agents");
 
-    prepare(stateDir, config("omp", { scout: SCOUT, reviewer: "---\nname: reviewer\n---\nx" }), { HOME: home });
+    prepare(stateDir, config("omp", { scout: SCOUT, reviewer: "---\nname: reviewer\n---\nx" }));
     expect(readFileSync(join(agentsDir, "scout.md"), "utf8")).toBe(SCOUT);
     expect(readdirSync(agentsDir).sort()).toEqual(["reviewer.md", "scout.md"]);
 
     // A second prepare with `reviewer` dropped removes its file.
-    prepare(stateDir, config("omp", { scout: SCOUT }), { HOME: home });
+    prepare(stateDir, config("omp", { scout: SCOUT }));
     expect(readdirSync(agentsDir)).toEqual(["scout.md"]);
 
     // No agents at all: nothing is left behind.
-    prepare(stateDir, config("omp"), { HOME: home });
+    prepare(stateDir, config("omp"));
     expect(existsSync(agentsDir)).toBe(false);
-  });
-
-  test("without a HOME in the driver env the agents go under the state dir's home", () => {
-    const stateDir = mkdtempSync(join(tmpdir(), "daimyo-omp-agents-"));
-    roots.push(stateDir);
-    prepare(stateDir, config("omp", { scout: SCOUT }));
-    expect(readFileSync(join(stateDir, "home", ".omp", "agent", "agents", "scout.md"), "utf8")).toBe(SCOUT);
   });
 });

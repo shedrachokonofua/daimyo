@@ -13,7 +13,7 @@
 
 FROM docker.io/oven/bun:1.4.4-slim AS runtime
 # Bump the package manifest, lock, source checksums and patches together deliberately.
-ARG OMP_VERSION=18.14.1
+ARG OMP_VERSION=18.22.2
 # The `kubernetes` grant (§ spec: gitlab identities and kubernetes grant)
 # hands the agent a kubeconfig for the sidecar's API-server proxy and
 # expects the real client: kubectl ships in the image, like git. Pinned to
@@ -33,7 +33,7 @@ WORKDIR /opt/daimyo/omp
 COPY harness/omp/package.json harness/omp/bun.lock ./
 RUN bun install --frozen-lockfile --production
 COPY harness/omp/upstream-source.sha256 /tmp/omp-upstream-source.sha256
-COPY harness/omp/patches/18.14.1 /tmp/omp-patch/18.14.1
+COPY harness/omp/patches/18.22.2 /tmp/omp-patch/18.22.2
 COPY harness/omp/patch.sha256 /tmp/omp-patch/patch.sha256
 # The lock pins the npm tarball and every transitive package. Independently
 # verify the installed metadata and all source files (not the unused bundle)

@@ -618,10 +618,11 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
         event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(resultContent(event["result"]), isError), ...fullToolResult(toolCalls.get(callId), resultContent(event["result"]), record(event["result"])?.["details"]) },
       };
     } else if (type === "agent_end") {
-      // omp 18.14.1 settles a reply at its terminal `agent_end`; a
+      // omp settles a reply at its terminal `agent_end`; a
       // non-terminal end only pauses scheduling (retries, async wakes), and
       // an end awaiting background work closes this reply while the session
-      // keeps its jobs. There is no `agent_settled` frame in 18.14.1.
+      // keeps its jobs. omp 18.21 split the session event into `agent_pause`
+      // and `agent_end` but kept this per-loop wire shape (`loop-end-wire.ts`).
       if (event["awaitingAsyncWork"] === true) break;
       if (event["isTerminal"] === false) continue;
       break;

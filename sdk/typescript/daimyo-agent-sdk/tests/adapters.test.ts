@@ -266,7 +266,7 @@ describe("native children", () => {
     for (const frame of frames) yield frame;
   }
 
-  // omp 18.14.1: rpc-types.ts subagent payloads and task executor AgentProgress.
+  // omp 18.22.2: rpc-types.ts subagent payloads and task executor AgentProgress.
   function lifecycle(id: string, status = "started", parentToolCallId = "launch") {
     return { type: "subagent_lifecycle", payload: {
       id, index: 0, agent: "scout", agentSource: "built-in", parentToolCallId, status,

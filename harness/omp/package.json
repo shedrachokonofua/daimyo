@@ -4,6 +4,6 @@
   "version": "1.0.0",
   "packageManager": "bun@1.4.4",
   "dependencies": {
-    "@oh-my-pi/pi-coding-agent": "https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/-/pi-coding-agent-18.14.1.tgz"
+    "@oh-my-pi/pi-coding-agent": "https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/-/pi-coding-agent-18.22.2.tgz"
   }
 }

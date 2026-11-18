@@ -120,7 +120,7 @@ receipt after prompt acceptance. Idle lifecycle frames update the session job
 registry and persist bounded output tails for reads after runtime loss.
 
 The omp image installs frozen dependencies, verifies source and patch checksums,
-and applies its pinned 18.14.1 patch without fuzz before executing the source
+and applies its pinned 18.22.2 patch without fuzz before executing the source
 entrypoint. Only opted-in root sessions defer native results; standalone tasks
 and default sessions keep native completion delivery. A native launch waits for
 durable registration before work starts. Immutable per-job context attributes

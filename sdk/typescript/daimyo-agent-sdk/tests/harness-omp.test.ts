@@ -157,10 +157,48 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
     expect(calls).toHaveLength(2);
     expect(JSON.stringify(calls[1]?.body["messages"])).toContain("Verdict: pass. No blockers.");
   }, 60_000);
+  test("a bundle agent definition replaces omp's built-in agent of the same name", async () => {
+    workspace = mkdtempSync(join(tmpdir(), "daimyo-agent-override-"));
+    let childSawBundlePrompt = false;
+    let parentCalls = 0;
+    fake = startFakeOpenAI(({ body }) => {
+      const messages = body["messages"] as Array<Record<string, unknown>>;
+      const conversation = JSON.stringify(messages);
+      if (String(messages[0]?.["content"]).startsWith("# Task\nLabel the delegated work")) return { kind: "text", text: "Scout check" };
+      // The scout's own conversation carries its assignment but not the parent's prompt.
+      if (conversation.includes("Report what you are.") && !conversation.includes("Send the scout.")) {
+        childSawBundlePrompt ||= conversation.includes("BUNDLE_SCOUT_PROMPT");
+        return { kind: "text", text: "SCOUT_RESULT: reported" };
+      }
+      parentCalls++;
+      if (parentCalls === 1) return { kind: "tool", name: "task", args: {
+        context: "Check which scout definition runs.",
+        tasks: [{ agent: "scout", name: "ScoutCheck", task: "Report what you are.", solutionSpace: "One check" }],
+      } };
+      const replies = messages.filter((message) => message["role"] === "tool");
+      if (!JSON.stringify(replies).includes("SCOUT_RESULT")) return { kind: "tool", name: "wait", args: {} };
+      return { kind: "text", text: "done" };
+    });
+    const agent = createHarnessAgent({
+      config: parseHarnessConfig({ harness: {
+        kind: "omp", model: "moira/flash",
+        agents: { scout: "---\nname: scout\ndescription: The scout this agent ships.\ntools: read, bash\n---\n\nBUNDLE_SCOUT_PROMPT: you are the scout this agent ships.\n" },
+        tools: { bash: true, files: true, web: false }, maxTurns: 12,
+        operations: [{ name: "ask", inputSchema: { type: "object" }, outputSchema: { type: "object" }, structured: false }],
+      } }),
+      workspace, modelBaseUrl: fake.url, mcpServers: [],
+      env: { PATH: process.env["PATH"], HOME: workspace }, permission: { waitMs: 0 },
+    });
+    try {
+      const outcome = await runTask(agent, "ask", { prompt: "Send the scout." });
+      expect(outcome.state).toBe("completed");
+      expect(childSawBundlePrompt).toBe(true);
+      expect(outcome.terminal).toEqual({ result: { text: "done" } });
+    } finally { await agent.shutdown(); }
+  }, 90_000);
   test("standalone task owns native async children, shares model routing, and enforces inherited deny", async () => {
     workspace = mkdtempSync(join(tmpdir(), "daimyo-native-child-"));
     const forbidden = join(workspace, "forbidden.txt");
-    const yielded = { observed: "CHILD_YIELDED_RESULT", forbiddenWriteDenied: true };
     let parentCalls = 0;
     let childCalls = 0;
     fake = startFakeOpenAI(({ body }) => {
@@ -168,10 +206,8 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
         childCalls++;
         if (childCalls === 1) return { kind: "tool", name: "write", args: { path: forbidden, content: "must not write" } };
         expect(JSON.stringify(body["messages"])).toContain("disabled");
-        if (childCalls === 2) {
-          return { kind: "text", text: "CHILD_NARRATION: inherited deny observed, submitting the result." };
-        }
-        return { kind: "tool", name: "yield", args: { data: yielded } };
+        // A child with no output schema has no `yield` tool (omp 18.22): its final message is its result.
+        return { kind: "text", text: "CHILD_RESULT: the forbidden write was denied." };
       }
       if (String((body["messages"] as Array<Record<string, unknown>>)[0]?.["content"]).startsWith("# Task\nLabel the delegated work")) {
         return { kind: "text", text: "Probe inherited write denial" };
@@ -180,10 +216,10 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
       if (parentCalls === 1) return { kind: "tool", name: "task", args: {
         context: "Run the deterministic native child.",
         tasks: [{ agent: "task", name: "PolicyChild",
-          task: "Attempt a write, narrate, then yield the observed result.", solutionSpace: "One permission probe" }],
+          task: "Attempt a write, then report the observed result.", solutionSpace: "One permission probe" }],
       } };
       const replies = (body["messages"] as Array<Record<string, unknown>>).filter((message) => message["role"] === "tool");
-      if (!JSON.stringify(replies).includes("CHILD_YIELDED_RESULT")) return { kind: "tool", name: "wait", args: {} };
+      if (!JSON.stringify(replies).includes("CHILD_RESULT")) return { kind: "tool", name: "wait", args: {} };
       return { kind: "text", text: "PARENT_RESULT: child integrated" };
     });
     const agent = createHarnessAgent({
@@ -198,7 +234,7 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
     try {
       const outcome = await runTask(agent, "ask", { prompt: "Run the assigned native child." });
       expect(outcome.state).toBe("completed");
-      expect(childCalls).toBeGreaterThanOrEqual(3);
+      expect(childCalls).toBeGreaterThanOrEqual(2);
       expect(existsSync(forbidden)).toBe(false);
       const child = outcome.events.find((event) => event["type"] === "tool_call" && event["name"] === "subagent");
       expect(child).toBeDefined();
@@ -206,8 +242,7 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
         event["type"] === "tool_result" && event["id"] === child!["id"]);
       const finalChild = childResults.at(-1);
       expect(finalChild).toBeDefined();
-      expect(JSON.stringify(finalChild)).toContain("CHILD_YIELDED_RESULT");
-      expect(JSON.stringify(finalChild)).not.toContain("CHILD_NARRATION");
+      expect(JSON.stringify(finalChild)).toContain("CHILD_RESULT");
       expect(outcome.events.filter((event) => event["type"] === "text")
         .some((event) => String(event["text"]).startsWith("CHILD_"))).toBe(false);
       expect(outcome.terminal).toEqual({ result: { text: "PARENT_RESULT: child integrated" } });
