@@ -5,6 +5,71 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## omp 18.22.2 and `eval` (no migrations)
+
+Released on aether 2026-11-18, Helm revision 123: omp harness
+`28499690a7565d1a5e574c282ec9607d57b7d307` (main pipeline 14169, whose
+`build:harness-omp` ran the image's verify stage on omp/18.22.2: 106 tests
+plus the job and origin smokes), image
+`daimyo-harness-omp@sha256:efdd2cb5b092d4ac3b389d8e6be462caa99ab14ca1e9ef1663c2d47f3708caff`.
+Aether pin commit: `67de4be`. Server, sidecar and the other harnesses are
+unchanged. `omp-dev` was not moved: the matching build
+(`sha256:5a92e1e757ea45c0b3ab506e10c357f14788b8e4815b0955b100f040e8ca317b`)
+is not attested in org personal, so `dev` stays on omp 18.14.1.
+
+**What changes for omp agents.** Applies to pods started after the release.
+
+- An agent with the `bash` group gets `eval`: JavaScript cells that can call
+  the agent's enabled tools as `tool.<name>(args)`. A cell is decided by the
+  permission hook as a `bash` call, and each tool a cell calls is decided
+  again on its own group. A cell's own `fetch`, `sh()` and Bun APIs are not
+  tool calls: the `files` and `web` groups do not bound a cell, as they do
+  not bound `bash`.
+- A subagent without an output schema has no `yield` tool; its final
+  message is its result.
+- Bundle agent definitions are written to `$PI_CODING_AGENT_DIR/agents`,
+  where omp reads user agents since 18.18.8.
+- Generated models declare `reasoning: false`. Without it omp 18.22 probes
+  each model with real chat requests before a session's first prompt.
+- `task.workerThreads: 0` keeps subagents on the main thread.
+
+**Bumping omp again.**
+
+1. Apply the previous patch to the new source, port the hunks that fail, and
+   keep the added and removed line counts equal to the previous patch.
+   Regenerate `patch.sha256`, `upstream-source.sha256` and `bun.lock` with
+   the image's Bun.
+2. Build the image's `verify` stage with only the bump first. A red real-CLI
+   test is the compatibility signal: this bump surfaced the thinking probe,
+   the moved user-agent directory and the `yield` change that way.
+3. Run `bun harness/omp/smoke-background.ts omp` and again with `persist`;
+   it is not part of the image gate.
+4. Resume a transcript written by the old image with the new one.
+
+**Smoke run on aether, org qa.**
+
+- `qa/e2e-omp.ask` before the release listed `task`, `wait`, `bash` and
+  `mcp__daimyo_ask_user`; after it, the same turn also listed `eval`.
+- An `eval` cell that called `tool.bash` printed `EVAL_PRODUCT=391
+  BRIDGE_OK`.
+- A `task` subagent returned `CHILD_BASH_OK` as its final message. The task
+  pod ran the image above under `kata` as uid 65534.
+- Background jobs: a throwaway omp session agent with
+  `sessions.backgroundJobs: true` started an async `bash` job and ended
+  turn 1; turn 2 was the job-origin turn and answered with the job's output.
+  The session was closed and the agent deleted.
+
+**Open defect seen during the smoke.** The first audited request in org qa
+answered 503 `lock timeout`. `SELECT hash FROM audit WHERE org_id = $1 ORDER
+BY id DESC LIMIT 1` (`crates/daimyo-store/src/audit.rs`) runs under the
+org's advisory lock; as a cached prepared statement it gets a generic plan
+that walks `audit_pkey` backwards and filters by org instead of using
+`audit_org_id_idx`. For an org whose newest audit row is far behind the
+table head (qa was about one million rows behind after four idle days) the
+lookup takes about a minute and every other request for that org times out
+behind the lock. One request left to finish (49 s) appends a fresh row and
+the org answers at once again. Not fixed in this release.
+
 ## Live session grant delivery (no migrations)
 
 Released on aether 2026-11-13, Helm revision 119: server and sidecar
