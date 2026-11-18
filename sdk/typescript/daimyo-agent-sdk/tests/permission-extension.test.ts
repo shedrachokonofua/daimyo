@@ -82,3 +82,48 @@ describe("inherited omp child tool guard", () => {
   });
 
 });
+
+function bashGuard(bash: { enabled: boolean; policy: string }, endpoint?: string) {
+  process.env["DAIMYO_TOOL_POLICY"] = JSON.stringify({ files: { enabled: false, policy: "allow" }, bash, web: { enabled: false, policy: "deny" } });
+  if (endpoint === undefined) delete process.env["DAIMYO_PERMISSION_URL"]; else process.env["DAIMYO_PERMISSION_URL"] = endpoint;
+  let handler!: (call: { toolName: string; input: unknown }) => Promise<{ block: boolean; reason: string } | undefined>;
+  permissionExtension({ on(_event, callback) { handler = callback; }, getAllTools: () => [{ name: "eval", sourceInfo: { source: "builtin" } }] });
+  return handler;
+}
+const evalCall = { toolName: "eval", input: { language: "js", code: "await tool.bash({ command: 'ls' })" } };
+describe("eval follows the bash group's policy", () => {
+  test("allow: runs locally without an endpoint; the sidecar is consulted as bash when there is one", async () => {
+    expect(await bashGuard({ enabled: true, policy: "allow" })(evalCall)).toBeUndefined();
+    const bodies: unknown[] = [];
+    const server = Bun.serve({ port: 0, async fetch(request) { bodies.push(await request.json()); return Response.json({ decision: "allow" }); } });
+    servers.push(server);
+    expect(await bashGuard({ enabled: true, policy: "allow" }, server.url.toString())(evalCall)).toBeUndefined();
+    expect(bodies).toEqual([{ tool: "bash", args: evalCall.input }]);
+  });
+  test("ask: fails closed without an endpoint and parks on the sidecar's human decision with one", async () => {
+    expect((await bashGuard({ enabled: true, policy: "ask" })(evalCall))?.block).toBe(true);
+    const entered = Promise.withResolvers<void>();
+    const decision = Promise.withResolvers<Response>();
+    const server = Bun.serve({ port: 0, async fetch(request) {
+      expect(await request.json()).toEqual({ tool: "bash", args: evalCall.input });
+      entered.resolve();
+      return decision.promise;
+    } });
+    servers.push(server);
+    let settled = false;
+    const result = bashGuard({ enabled: true, policy: "ask" }, server.url.toString())(evalCall).then((value) => { settled = true; return value; });
+    await entered.promise;
+    expect(settled).toBe(false);
+    decision.resolve(Response.json({ decision: "deny", reason: "human refused" }));
+    expect(await result).toEqual({ block: true, reason: "human refused" });
+  });
+  test("deny and a disabled bash group block eval locally, even before an allowing endpoint", async () => {
+    let requests = 0;
+    const server = Bun.serve({ port: 0, fetch() { requests++; return Response.json({ decision: "allow" }); } });
+    servers.push(server);
+    for (const bash of [{ enabled: true, policy: "deny" }, { enabled: false, policy: "allow" }]) {
+      expect((await bashGuard(bash, server.url.toString())(evalCall))?.block).toBe(true);
+    }
+    expect(requests).toBe(0);
+  });
+});

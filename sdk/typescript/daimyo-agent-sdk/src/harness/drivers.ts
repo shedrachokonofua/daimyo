@@ -437,9 +437,15 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
   };
 }
 
-/** omp built-in tools per declared group (§6.3), as omp 18.8 names them. */
+/**
+ * omp built-in tools per declared group (§6.3), as omp 18.22 names them in `--tools`.
+ * `eval` (persistent JavaScript cells that can call every enabled tool, MCP tools included, as
+ * `tool.<name>(args)`) is not a group of its own: a cell is arbitrary code in the same sandbox as
+ * `bash`, so it rides the `bash` group and the permission extension treats an `eval` call exactly
+ * like a `bash` call (`permission-extension.ts` GROUPS).
+ */
 export const OMP_TOOL_GROUPS = {
-  bash: ["bash"],
+  bash: ["bash", "eval"],
   files: ["read", "write", "edit", "glob", "grep"],
   web: ["web_search"],
 } as const;
@@ -575,6 +581,23 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         // once nine run at once; the job patch keeps each native job's origin in an AsyncLocalStorage here
         // and the permission extension is bound here, and neither is proven to follow a child onto a worker.
         "  workerThreads: 0",
+        // `eval` is JavaScript-only: the image has no Python, and with `eval.py` on omp would advertise a
+        // `py` backend until a cell failed its availability probe. The remaining switches close optional
+        // eval surface the agent does not need: cell-defined tools that subagents could call outside the
+        // parent's tool policy, and the preludes that launch a browser, read past session history,
+        // commit, or fetch a disassembler (Ghidra/JDK) on first use.
+        "eval:",
+        "  py: false",
+        "  tools:",
+        "    enabled: false",
+        "browser:",
+        "  enabled: false",
+        "archive:",
+        "  enabled: false",
+        "commit:",
+        "  enabled: false",
+        "disassembler:",
+        "  backend: none",
         // omp waits 250 ms for MCP discovery by default and builds the first prompt from whatever
         // connected: the gateway needs ~20 s for the full roster (24 servers, 600+ tools), so a
         // session's first turns saw a partial `xd://` list and guessed device names. omp stops

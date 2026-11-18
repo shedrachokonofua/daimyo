@@ -248,6 +248,46 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
       expect(outcome.terminal).toEqual({ result: { text: "PARENT_RESULT: child integrated" } });
     } finally { await agent.shutdown(); }
   }, 90_000);
+  test("an eval cell runs JavaScript, and a tool it calls from the cell is still decided by the tool policy", async () => {
+    workspace = mkdtempSync(join(tmpdir(), "daimyo-eval-"));
+    const forbidden = join(workspace, "forbidden.txt");
+    const code = [
+      "let write = 'WRITE_RAN';",
+      `try { await tool.write({ path: ${JSON.stringify(forbidden)}, content: "must not write" }); } catch (error) { write = "WRITE_REFUSED " + String(error); }`,
+      "print(`CELL_SUM=${[17, 23].reduce((a, b) => a + b, 0)} ${write}`);",
+    ].join("\n");
+    const decided: Array<{ tool: unknown; args: unknown }> = [];
+    const permission = Bun.serve({ port: 0, async fetch(request) {
+      if (new URL(request.url).pathname === "/readyz") return new Response("ok");
+      const body = await request.json() as { tool: unknown; args: unknown };
+      decided.push({ tool: body.tool, args: body.args });
+      return Response.json(body.tool === "bash" ? { decision: "allow" } : { decision: "deny", reason: "FILES_REFUSED_BY_POLICY" });
+    } });
+    fake = startFakeOpenAI(({ n }) => n === 1
+      ? { kind: "tool", name: "eval", args: { language: "js", code } }
+      : { kind: "text", text: "done" });
+    const agent = createHarnessAgent({
+      config: parseHarnessConfig({ harness: {
+        kind: "omp", model: "moira/flash",
+        tools: { bash: { policy: "ask" }, files: { policy: "ask" }, web: false }, maxTurns: 3,
+        operations: [{ name: "ask", inputSchema: { type: "object" }, outputSchema: { type: "object" }, structured: false }],
+      } }),
+      workspace, modelBaseUrl: fake.url, mcpServers: [],
+      env: { PATH: process.env["PATH"], HOME: workspace }, permission: { url: `http://127.0.0.1:${permission.port}` },
+    });
+    try {
+      const outcome = await runTask(agent, "ask", { prompt: "Add the numbers in a cell." });
+      expect(outcome.state).toBe("completed");
+      const afterCell = JSON.stringify((fake as FakeOpenAI).calls()[1]?.body["messages"]);
+      expect(afterCell).toContain("CELL_SUM=40");
+      expect(afterCell).toContain("WRITE_REFUSED");
+      expect(afterCell).toContain("FILES_REFUSED_BY_POLICY");
+      expect(existsSync(forbidden)).toBe(false);
+      // The cell is decided as a bash call, and the write it attempts as a files call of its own.
+      expect(decided.map((entry) => entry.tool)).toEqual(["bash", "files"]);
+      expect(decided[0]?.args).toMatchObject({ code });
+    } finally { await agent.shutdown(); await permission.stop(true); }
+  }, 90_000);
 });
 
 /** A 1x1 JPEG: the image block a screenshot tool sends (R3-01). */

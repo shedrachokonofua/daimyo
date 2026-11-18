@@ -1159,7 +1159,7 @@ describe("tool permission policies (§9.4)", () => {
       { prompt: "Review this repository" },
     );
     const [call] = recorded();
-    expect(flag(call?.argv ?? [], "--tools")).toBe("task,wait,bash,read,write,edit,glob,grep");
+    expect(flag(call?.argv ?? [], "--tools")).toBe("task,wait,bash,eval,read,write,edit,glob,grep");
     expect(call?.argv).toContain("--extension");
     expect(call?.env["DAIMYO_PERMISSION_URL"]).toBe(url);
     expect(call?.argv).not.toContain("--auto-approve");

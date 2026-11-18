@@ -11,8 +11,16 @@ type PermissionExtensionApi = {
   getAllTools(): Array<{ name: string; sourceInfo?: { source: string } }>;
 };
 
+// `eval` is a cell of arbitrary JavaScript in the same sandbox as `bash`, so it is governed by the
+// bash group: disabled, denied, asked or auto-decided exactly as a `bash` call. Its input is
+// `{language, code}`, not `{command}`; it goes to the sidecar unchanged, so an `auto` rule that
+// reads `args.command` fails to evaluate and denies (fail-closed) instead of matching cell code.
+// Tools a cell calls through omp's bridge (`tool.bash(...)`, `tool.write(...)`, MCP tools) are
+// dispatched through the same wrapped registry and raise their own `tool_call`, so each is
+// checked here again on its own group (a nested `tool.eval(...)` is checked as bash too).
 const GROUPS: Record<string, string> = {
   bash: "bash",
+  eval: "bash",
   read: "files",
   write: "files",
   edit: "files",
@@ -46,7 +54,7 @@ export default function permissionExtension(pi: PermissionExtensionApi): void {
       if (Object.hasOwn(NATIVE_TOOLS, event.toolName)) return undefined;
       // Native MCP transport carries the same immutable job origin in its
       // per-request header to the grant-enforcing sidecar.
-      // Do not let child-only builtins (eval, exec, etc.) bypass group policy.
+      // Do not let child-only builtins (exec, etc.) bypass group policy.
       if (pi.getAllTools().some((tool) => tool.name === event.toolName && tool.sourceInfo?.source === "mcp")) return undefined;
       return { block: true, reason: "tool is outside the parent's declared tool policy" };
     }
