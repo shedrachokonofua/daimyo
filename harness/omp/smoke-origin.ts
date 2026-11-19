@@ -5,6 +5,8 @@ const root = resolve(process.argv[2] ?? ".");
 const { AsyncJobManager } = await import(resolve(root, "src/async/job-manager.ts"));
 const { daimyoJobOrigin } = await import(resolve(root, "src/async/daimyo-origin.ts"));
 const { mcpFetch } = await import(resolve(root, "src/mcp/transports/header-policy.ts"));
+const { MCPTool } = await import(resolve(root, "src/mcp/tool-bridge.ts"));
+const { validateAgentToolArguments } = await import(resolve(root, "../pi-agent-core/src/tool-arguments.ts"));
 function check(value: unknown, message: string): asserts value { if (!value) throw new Error(message); }
 const requests: Array<string | null> = [];
 const server = Bun.serve({ port: 0, fetch(request) { requests.push(request.headers.get("x-daimyo-background-job")); return new Response("ok"); } });
@@ -36,3 +38,12 @@ try {
   check(requests.slice(1).sort().join("|") === "original-generation native-one|original-generation native-two", "MCP calls lost independent origins");
   console.log("ok native registration-before-work, immutable concurrent job origins, foreground isolation, MCP headers");
 } finally { server.stop(true); await manager.dispose(); }
+const schema = { type: "object", properties: { name: { type: "string" } }, additionalProperties: false };
+const [input, unannotated] = MCPTool.fromTools({ name: "web" } as never, [
+  { name: "click", inputSchema: schema, annotations: { readOnlyHint: false } },
+  { name: "scrape", inputSchema: schema },
+]);
+check(input.concurrency === "exclusive" && unannotated.concurrency === "shared", "MCP input tools still run in parallel");
+const args = validateAgentToolArguments(input, { type: "toolCall", id: "c1", name: input.name, arguments: { session: "s1" } });
+check((args as Record<string, unknown>).session === "s1", "omp dropped an unknown MCP argument before the server saw it");
+console.log("ok MCP readOnlyHint:false tools exclusive, unknown arguments reach the server");

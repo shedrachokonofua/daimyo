@@ -95,6 +95,55 @@
  	type: "tool_call";
  	toolCallId: string;
  }
+--- a/src/mcp/tool-bridge.ts
++++ b/src/mcp/tool-bridge.ts
+@@ -774,6 +774,19 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
+ 	 * explicit `false`; an omitted flag would leave nothing to preserve.
+ 	 */
+ 	readonly strict = false as const;
++	/**
++	 * Unknown keys reach the server instead of being dropped here, so a server
++	 * with a closed schema refuses a misnamed argument rather than running
++	 * without it (a dropped `session` sent browser input to the wrong browser).
++	 */
++	readonly lenientArgValidation = true;
++	/**
++	 * A tool its server marks as not read-only (`readOnlyHint: false`) runs
++	 * alone, in the order the model wrote the batch: parallel calls otherwise
++	 * reach the server reordered (typing landing before the click meant to
++	 * focus its field). Unannotated tools stay shared.
++	 */
++	readonly concurrency: "shared" | "exclusive";
+ 	readonly formatApprovalDetails = formatApprovalArguments;
+ 
+ 	/** Create MCPTool instances for all tools from an MCP server connection */
+@@ -800,6 +813,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
+ 		this.mcpToolName = tool.name;
+ 		this.mcpServerName = connection.name;
+ 		this.mcpReadOnlyHint = tool.annotations?.readOnlyHint;
++		this.concurrency = tool.annotations?.readOnlyHint === false ? "exclusive" : "shared";
+ 	}
+ 
+ 	renderCall(args: unknown, _options: RenderResultOptions, theme: Theme) {
+@@ -927,6 +941,10 @@ export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
+ 	readonly mergeCallAndResult = true;
+ 	/** See {@link MCPTool.strict}: MCP servers own validation, so stay non-strict. */
+ 	readonly strict = false as const;
++	/** See {@link MCPTool.lenientArgValidation}. */
++	readonly lenientArgValidation = true;
++	/** See {@link MCPTool.concurrency}. */
++	readonly concurrency: "shared" | "exclusive";
+ 	readonly formatApprovalDetails = formatApprovalArguments;
+ 
+ 	readonly #fallbackProvider: string | undefined;
+@@ -960,6 +978,7 @@ export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
+ 		this.mcpToolName = tool.name;
+ 		this.mcpServerName = serverName;
+ 		this.mcpReadOnlyHint = tool.annotations?.readOnlyHint;
++		this.concurrency = tool.annotations?.readOnlyHint === false ? "exclusive" : "shared";
+ 		this.#fallbackProvider = source?.provider;
+ 		this.#fallbackProviderName = source?.providerName;
+ 	}
 --- a/src/mcp/transports/header-policy.ts
 +++ b/src/mcp/transports/header-policy.ts
 @@ -1,3 +1,4 @@
