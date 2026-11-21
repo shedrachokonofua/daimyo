@@ -33,8 +33,14 @@ model calls reported exactly 37,888 cached tokens and re-sent up to 86,416.
 
 **Verification on aether.** The first task pod started after the release
 (`cicada-tasks/task-01m7z9k6nj9sfvc3g7xpr6zqe6`, 14:54:02Z) ran the new
-image. The cache counters of a screenshot-heavy session on the new image
-have not been read yet.
+image. A throwaway omp agent in org `qa` (`moira/flash`, `bash` and `files`)
+read twelve PNG files one per step (task `01M7ZDXBWNG7ZCMVRQ6N1ZTQT5`). The
+gateway's logged requests carried 1, 2, … 10 images, then 6 when the
+eleventh arrived, then 7; the agent's last message counted 7. The old
+harness would have stopped at 5. The agent was deleted afterwards. The
+requests were under 9,000 tokens and reported no cached tokens either way,
+so this shows which images are sent, not the cache hit rate: the counters
+of a long screenshot session on the new image have not been read yet.
 
 **Bumping omp again.** The patch gained one hunk, in
 `src/session/provider-image-budget.ts` (10 lines added, 2 removed). The
