@@ -808,6 +808,27 @@
  	}
  
  	/**
+--- a/src/session/provider-image-budget.ts
++++ b/src/session/provider-image-budget.ts
+@@ -232,8 +232,16 @@
+ 	if (!model.input.includes("image")) return context;
+ 	const metadataWire = sendsComputerScreenshotMetadata(model);
+ 	const totalImages = countImages(context, metadataWire);
+-	const remainingDrops = totalImages - providerImageBudget(model);
+-	if (remainingDrops <= 0) return context;
++	const budget = providerImageBudget(model);
++	const overflow = totalImages - budget;
++	if (overflow <= 0) return context;
++	// Daimyo: evict in chunks of half the budget. Dropping exactly the overflow
++	// rewrites the transcript on every new image (each screenshot evicts the
++	// oldest one), and the provider's prompt cache then falls back to the system
++	// prompt on every browser step. A chunk leaves the dropped set, and so the
++	// request prefix, unchanged until the next chunk fills.
++	const chunk = Math.max(1, Math.floor(budget / 2));
++	const remainingDrops = Math.ceil(overflow / chunk) * chunk;
+ 	return clampImages(context, {
+ 		remainingDrops,
+ 		inlineBytes: 0,
 --- a/src/session/yield-queue.ts
 +++ b/src/session/yield-queue.ts
 @@ -8,6 +8,13 @@

@@ -103,6 +103,8 @@ describe("omp model slots", () => {
     expect(models).toContain('compactionModel: "daimyo/moira/strong"');
     // omp's 16,384 default for undeclared models truncated long answers.
     expect(models).toContain("maxTokens: 65536");
+    // omp's default of 5 for an unlisted provider evicted an image on every screenshot.
+    expect(models).toContain("imageCountBudget: 10");
     const roles = readFileSync(join(dir, "omp", "config.yml"), "utf-8");
     expect(roles).toContain('smol: "daimyo/moira/strong"');
     expect(roles).toContain('task: "daimyo/moira/strong"');

@@ -454,6 +454,16 @@ export const OMP_TOOL_GROUPS = {
 export const OMP_MAX_OUTPUT_TOKENS = 65_536;
 
 /**
+ * Images omp keeps in one request to a granted alias. omp has no catalog rule for the `daimyo`
+ * provider, so it fell back to 5 and evicted the oldest image on every new screenshot: each
+ * browser step rewrote the transcript about 20 messages back and the gateway's prompt cache fell
+ * back to the system prompt (Orion 2026-11-18: 131 of 470 calls rewrote ~63,000 tokens each).
+ * The patched omp evicts in chunks of half this budget, so the request prefix changes once per
+ * 5 screenshots and 6 to 10 stay in view.
+ */
+export const OMP_IMAGE_COUNT_BUDGET = 10;
+
+/**
  * How long omp waits for the granted MCP servers' tool lists before the first model prompt (omp's
  * default is 250 ms). omp answers no RPC command until this wait ends, and the engine's pre-turn job
  * reconcile asks the live CLI for its inventory under a 30 s unary timeout: the cap plus the CLI's
@@ -551,6 +561,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
           `      - id: ${JSON.stringify(alias)}`,
           `        name: ${JSON.stringify(alias)}`,
           "        input: [text, image]",
+          `        imageCountBudget: ${OMP_IMAGE_COUNT_BUDGET}`,
           // An explicit capability replaces omp's "unverified" guess for a custom model. Unverified models are
           // probed with real chat requests ("What is 17 times 23?", up to 45 s each) before the first reasoning
           // request, which would add model calls to every new session. `false` sends no probe and no reasoning
