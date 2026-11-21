@@ -5,6 +5,42 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## omp image eviction in chunks (no migrations)
+
+Released on aether 2026-11-21, Helm revision 130: omp harness
+`419777cc7c0a1d5a85a350c061696a3c47ee1bc7` (main pipeline 15504, whose
+`build:harness-omp` ran the image's verify stage on omp/18.22.2: 106 tests
+plus the job, origin and image-eviction smokes), image
+`daimyo-harness-omp@sha256:eafdd702d3d6c0f6108a95dc022af5fc4a2198b0576b96a8f817e0453bac086a`.
+Aether pin commit: `b688c41`. Server, sidecar and the other harnesses are
+unchanged; `omp-dev` is not moved.
+
+**Symptom.** A session that took screenshots lost the gateway's prompt cache
+on every screenshot. omp has no catalog rule for the `daimyo` provider, so it
+kept 5 images per request and dropped the oldest when a sixth arrived. That
+removed a message about 20 messages back, and both Claude and GPT then
+cached only the system prompt and tools. In Orion thread
+`01M7XZSMSN88A9BTP6Q6FZ1DYD` (2026-11-21, `chatgpt/gpt-6.1-terra`), 68 of 203
+model calls reported exactly 37,888 cached tokens and re-sent up to 86,416.
+
+**What changes for omp agents.** Applies to pods started after the release.
+
+- Generated models declare `imageCountBudget: 10`.
+- The patch evicts images in chunks of half the budget. Once a request would
+  carry an eleventh image, the five oldest go at once, so the images a
+  request carries change once per five screenshots and six to ten stay in
+  view.
+
+**Verification on aether.** The first task pod started after the release
+(`cicada-tasks/task-01m7z9k6nj9sfvc3g7xpr6zqe6`, 14:54:02Z) ran the new
+image. The cache counters of a screenshot-heavy session on the new image
+have not been read yet.
+
+**Bumping omp again.** The patch gained one hunk, in
+`src/session/provider-image-budget.ts` (10 lines added, 2 removed). The
+ordered MCP tools, the unknown-argument passthrough and this hunk are not
+Daimyo-specific and could go upstream.
+
 ## Audit last-hash lookup (no migrations)
 
 Released on aether 2026-11-18, Helm revision 125: server
