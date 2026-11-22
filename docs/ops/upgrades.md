@@ -5,6 +5,39 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Per-user memory dreams (no migrations)
+
+Released on aether 2026-11-22, Helm revision 131: server
+`0304c772ca9061ac9a964038d8ecacdacfd09319` (merge request !26 pipeline 15956
+and main pipeline 15970: fmt, clippy, rust-test, rust-test-engine and the
+server build green), image digest
+`sha256:12476d30144409d0c12225e1300510fd2d95bb7ff54489fbaad3dbecef33428f`.
+Aether pin commit: `dff775d`. Sidecar and harnesses are unchanged.
+
+**What changes.** `POST /v1/memory-stores/{store}:dream`, MCP `memory_dream`
+and `daimyoctl memory dream --user <person>` take a person. The dream then
+consolidates `users/<person>` and nothing else: the dreamer is given that
+namespace's documents, and of the archived transcripts only that person's
+sessions and the tasks that person started. Approval writes that namespace
+only. A dream without `user` behaves as before. Until this release no dream
+could reach a `perUser` store's documents, and `memory_dreams` was empty in
+production.
+
+**Verification on aether.** A dream for one person of the `personal` store
+(37 documents, 52 KB, `since: 14d`, built-in dreamer on `moira/balanced`) ran
+for about 17 minutes and recorded a candidate set of 8 writes and no deletes
+in `users/<person>`; the dream view reports that namespace. The candidate set
+was read by hand before any approval. It was not approved as produced: it
+merged the documents correctly where checked, but carried into a health file
+values from a document the person had called an example in the conversation
+where it came up, and it left the files it was asked to fold in undeleted
+while omitting part of their content. Approval and denial of a per-user dream
+are covered by the test, not yet exercised on aether.
+
+**Not covered by a test.** The transcript filter (owner of a session,
+`trigger.by` of a task) is exercised only by the run above; the test fixture
+has no archived transcripts.
+
 ## omp image eviction in chunks (no migrations)
 
 Released on aether 2026-11-21, Helm revision 130: omp harness
