@@ -7,9 +7,11 @@
 //!
 //! - [`run`] syncs every `intervalSecs` while the pod lives and once more
 //!   after SIGTERM, exactly like the journal loop (§8.7).
-//! - `daimyo-sidecar memory-sync` ([`sync_command`]) syncs once and prints
+//! - `daimyo-sidecar memory-sync` ([`sync_command`]) asks that loop's syncer
+//!   to sync now through `POST /memory/sync` on the readiness port and prints
 //!   one JSON result line on stdout; the engine execs it at task and turn end
-//!   and before a session snapshot.
+//!   and before a session snapshot. Without a running syncer it syncs once
+//!   from the launch baseline, replacing stored versions as before merging.
 //!
 //! A sync walks every `write` mount, sha256s each regular file within the
 //! document cap, streams changed and new bodies with their current length and
@@ -18,12 +20,18 @@
 //! grants `memory/` to the agent and opens it for the sync alone under the
 //! internal credential the grants file carries — then reports the changes as
 //! a [`SyncRequest`] to `POST /v1/memory-stores/<store>:sync` through the API
-//! proxy on port [`ports::API`], which adds the task token. Reports are split
-//! at [`MAX_SYNC_CHANGES`]; a successful report replaces the in-memory
-//! baseline, so the next tick reports only new changes. Failures are per
-//! mount and never fatal: a failed upload or report leaves the baseline
-//! alone and the next sync retries it. A request that gets no answer within
-//! [`SYNC_REQUEST_TIMEOUT`] is a failure too, so the loop is never held.
+//! proxy on port [`ports::API`], which adds the task token. Each change names
+//! the version its copy started from and the report names every document the
+//! mount knows, so the engine merges an edit of a document another writer
+//! changed meanwhile rather than replacing it, and answers the store's
+//! current documents. The sync then brings the mount up to date with them
+//! (a newer document is fetched over an untouched local copy, with the time
+//! it was written as its modification time) and they become the baseline, so
+//! the next tick reports only new changes. Reports are split at
+//! [`MAX_SYNC_CHANGES`]. Failures are per mount and never fatal: a failed
+//! upload or report leaves the baseline alone and the next sync retries it.
+//! A request that gets no answer within [`SYNC_REQUEST_TIMEOUT`] is a failure
+//! too, so the loop is never held.
 //!
 //! The module also answers `POST` [`MCP_PATH`] on the `mcp` proxy port: a
 //! stateless Streamable-HTTP MCP server named `daimyo` that exposes
@@ -39,8 +47,8 @@ use bytes::Bytes;
 use daimyo_types::contract::ports;
 use daimyo_types::grants::GrantsFile;
 use daimyo_types::memory::{
-    BaselineDoc, MAX_DOC_BYTES, MAX_SYNC_CHANGES, MemorySync, SyncChange, SyncMount, SyncRequest,
-    SyncSummary, validate_path, validate_store,
+    BaselineDoc, CurrentDoc, MAX_DOC_BYTES, MAX_SYNC_CHANGES, MemorySync, SyncChange, SyncMount,
+    SyncRequest, SyncSummary, validate_path, validate_store,
 };
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
@@ -115,14 +123,30 @@ pub struct SyncResult {
     /// their changes are retried by the next sync, and the engine counts the
     /// run as failed rather than synced.
     pub failed: u64,
+    /// Reported documents the store had changed since the mount's copy
+    /// started: recorded as a merge of both, or, for a deletion, kept.
+    #[serde(default)]
+    pub merged: u64,
+    /// Documents brought into the mount from the store: written there by
+    /// another writer, or the merge of the mount's own edit. Deleted
+    /// documents removed from the mount count too.
+    #[serde(default)]
+    pub pulled: u64,
 }
 
 /// The pod's memory sync: its mounted stores and their live baselines (§11c.3).
 pub struct Syncer {
     config: MemorySync,
-    /// Per store, the documents the last successful report covered; starts
-    /// as the fetched mounts' baseline.
+    /// Per store, the documents the mount last agreed with the store on:
+    /// the version each local copy started from. Starts as the fetched
+    /// mounts' baseline.
     baselines: HashMap<String, HashMap<String, BaselineDoc>>,
+    /// Whether reports carry each change's base version and what the mount
+    /// knows, so the engine merges rather than replaces a document the store
+    /// changed meanwhile, and the mount is brought up to date afterwards.
+    /// Only the pod's long-lived syncer tracks the baseline as it moves; a
+    /// one-shot syncer starting from the launch baseline must not claim it.
+    merge_aware: bool,
 }
 
 /// One [`Syncer`], shared like the journal handle.
@@ -139,8 +163,20 @@ pub fn open(memory: Option<MemorySync>) -> Option<MemoryHandle> {
 }
 
 impl Syncer {
-    /// A syncer for `config`, holding every `write` mount's fetched baseline.
+    /// The pod's long-lived syncer for `config`, holding every `write`
+    /// mount's fetched baseline and merging against the store (§11c.3).
     pub fn new(config: MemorySync) -> Self {
+        Self::with_merge(config, true)
+    }
+
+    /// A syncer that replaces stored versions as every sync did before
+    /// merging: for a one-shot sync that cannot reach the pod's own syncer
+    /// and so only knows the launch baseline.
+    pub fn one_shot(config: MemorySync) -> Self {
+        Self::with_merge(config, false)
+    }
+
+    fn with_merge(config: MemorySync, merge_aware: bool) -> Self {
         let mut baselines = HashMap::new();
         for mount in &config.mounts {
             if !mount.access.is_write() {
@@ -155,7 +191,11 @@ impl Syncer {
                     .collect(),
             );
         }
-        Self { config, baselines }
+        Self {
+            config,
+            baselines,
+            merge_aware,
+        }
     }
 
     /// The sync interval: `intervalSecs`, or [`DEFAULT_INTERVAL_SECS`] when
@@ -194,10 +234,14 @@ impl Syncer {
 
     /// Syncs one `write` mount and folds its counts into `result` (§11c.3).
     ///
-    /// On success the walked state becomes the mount's baseline; any failure
-    /// leaves the baseline alone, so the next sync retries the whole mount.
-    /// Uploads the engine never saw a report for are idempotent: the engine
-    /// hashes the live body itself and counts an unchanged document.
+    /// Each changed document is reported with the version its copy started
+    /// from, so the engine merges a document another writer changed
+    /// meanwhile instead of replacing it. The answer names the store's
+    /// current documents; [`reconcile`] brings the mount up to date with
+    /// them and makes them the next baseline. Any failure leaves the
+    /// baseline alone, so the next sync retries the whole mount. Uploads the
+    /// engine never saw a report for are idempotent: the engine hashes the
+    /// live body itself and counts an unchanged document.
     async fn sync_mount(
         &mut self,
         mount: &SyncMount,
@@ -212,35 +256,15 @@ impl Syncer {
         }
         let scan = scan_mount(dir)?;
         result.refused += scan.refused.len() as u64;
-        let empty = HashMap::new();
-        let baseline = self.baselines.get(&mount.store).unwrap_or(&empty);
-        let mut changes: Vec<SyncChange> = Vec::new();
-        for (path, state) in &scan.files {
-            let unchanged = baseline.get(path).is_some_and(|doc| {
-                doc.sha256 == state.sha256 && doc.size_bytes == state.size_bytes
-            });
-            if !unchanged {
-                changes.push(SyncChange {
-                    path: path.clone(),
-                    sha256: Some(state.sha256.clone()),
-                    size_bytes: state.size_bytes,
-                    deleted: false,
-                });
-            }
-        }
-        for path in baseline.keys() {
-            // A refused file is still there: skipping it must not delete its
-            // live document.
-            if !scan.files.contains_key(path) && !scan.refused.contains(path) {
-                changes.push(SyncChange {
-                    path: path.clone(),
-                    sha256: None,
-                    size_bytes: 0,
-                    deleted: true,
-                });
-            }
-        }
-        if changes.is_empty() {
+        let baseline = self
+            .baselines
+            .get(&mount.store)
+            .cloned()
+            .unwrap_or_default();
+        let changes = changes_of(&scan, &baseline, self.merge_aware);
+        // A merge-aware sync reports even without changes: the answer says
+        // what other writers recorded since.
+        if changes.is_empty() && !self.merge_aware {
             return Ok(());
         }
         let token = self.config.token.expose();
@@ -256,36 +280,228 @@ impl Syncer {
                 result.uploaded += 1;
             }
         }
-        for chunk in changes.chunks(MAX_SYNC_CHANGES) {
-            let summary = report(&mount.store, chunk).await?;
+        let known: Option<Vec<BaselineDoc>> = self
+            .merge_aware
+            .then(|| baseline.values().cloned().collect());
+        let mut current = None;
+        let chunks: Vec<&[SyncChange]> = if changes.is_empty() {
+            vec![&[]]
+        } else {
+            changes.chunks(MAX_SYNC_CHANGES).collect()
+        };
+        for chunk in chunks {
+            let summary = report(&mount.store, chunk, known.clone()).await?;
             result.versions += summary.versions;
             result.unchanged += summary.unchanged;
             result.refused += summary.refused;
+            result.merged += summary.merged;
+            current = summary.current;
         }
-        let mut next: HashMap<String, BaselineDoc> = scan
-            .files
-            .iter()
-            .map(|(path, state)| {
-                (
-                    path.clone(),
-                    BaselineDoc {
-                        path: path.clone(),
-                        sha256: state.sha256.clone(),
-                        size_bytes: state.size_bytes,
-                    },
-                )
-            })
-            .collect();
-        for path in &scan.refused {
-            // A refused document keeps its last known live state, so the
-            // next sync neither re-uploads nor deletes it.
-            if let Some(doc) = baseline.get(path) {
-                next.insert(path.clone(), doc.clone());
-            }
-        }
+        let next = match current {
+            Some(current) => reconcile(dir, &scan, &baseline, current, result).await,
+            None => scanned_baseline(&scan, &baseline),
+        };
         self.baselines.insert(mount.store.clone(), next);
         Ok(())
     }
+}
+
+/// The changes a walk found against the mount's baseline (§11c.3), each
+/// carrying the version its copy started from when `merge_aware`.
+fn changes_of(
+    scan: &Scan,
+    baseline: &HashMap<String, BaselineDoc>,
+    merge_aware: bool,
+) -> Vec<SyncChange> {
+    let base_of = |path: &str| {
+        merge_aware
+            .then(|| baseline.get(path).map(|doc| doc.sha256.clone()))
+            .flatten()
+    };
+    let mut changes: Vec<SyncChange> = Vec::new();
+    for (path, state) in &scan.files {
+        let unchanged = baseline
+            .get(path)
+            .is_some_and(|doc| doc.sha256 == state.sha256 && doc.size_bytes == state.size_bytes);
+        if !unchanged {
+            changes.push(SyncChange {
+                path: path.clone(),
+                sha256: Some(state.sha256.clone()),
+                size_bytes: state.size_bytes,
+                deleted: false,
+                base_sha256: base_of(path),
+            });
+        }
+    }
+    for path in baseline.keys() {
+        // A refused file is still there: skipping it must not delete its
+        // live document.
+        if !scan.files.contains_key(path) && !scan.refused.contains(path) {
+            changes.push(SyncChange {
+                path: path.clone(),
+                sha256: None,
+                size_bytes: 0,
+                deleted: true,
+                base_sha256: base_of(path),
+            });
+        }
+    }
+    changes
+}
+
+/// The next baseline when the engine answers no current state (an engine
+/// older than merging): the walked state, refused documents keeping their
+/// last known live state so the next sync neither re-uploads nor deletes them.
+fn scanned_baseline(
+    scan: &Scan,
+    baseline: &HashMap<String, BaselineDoc>,
+) -> HashMap<String, BaselineDoc> {
+    let mut next: HashMap<String, BaselineDoc> = scan
+        .files
+        .iter()
+        .map(|(path, state)| (path.clone(), state.baseline(path)))
+        .collect();
+    for path in &scan.refused {
+        if let Some(doc) = baseline.get(path) {
+            next.insert(path.clone(), doc.clone());
+        }
+    }
+    next
+}
+
+/// Brings the mount up to date with the store's `current` documents after a
+/// report, and returns the next baseline (§11c.3).
+///
+/// A document the store holds differently from the mount — written by
+/// another writer, or the merge of this mount's own edit — is fetched over
+/// the local file, and one the store deleted is removed, but only while the
+/// file still holds what the walk saw: an edit the agent made during the
+/// sync is never overwritten, and its baseline stays the version it grew
+/// from so the next sync merges it. A change the store did not take (the
+/// engine refused it) keeps the old baseline, so the next sync retries it
+/// rather than fetching the store's version over it.
+async fn reconcile(
+    dir: &Path,
+    scan: &Scan,
+    baseline: &HashMap<String, BaselineDoc>,
+    current: Vec<CurrentDoc>,
+    result: &mut SyncResult,
+) -> HashMap<String, BaselineDoc> {
+    let mut next: HashMap<String, BaselineDoc> = HashMap::new();
+    let mut live: BTreeSet<String> = BTreeSet::new();
+    for doc in current {
+        live.insert(doc.path.clone());
+        let local = scan.files.get(&doc.path);
+        let base = baseline.get(&doc.path);
+        let agreed = BaselineDoc {
+            path: doc.path.clone(),
+            sha256: doc.sha256.clone(),
+            size_bytes: doc.size_bytes,
+        };
+        if local.is_some_and(|local| local.sha256 == doc.sha256) {
+            next.insert(doc.path.clone(), agreed);
+            continue;
+        }
+        if scan.refused.contains(&doc.path) {
+            if let Some(base) = base {
+                next.insert(doc.path.clone(), base.clone());
+            }
+            continue;
+        }
+        let edited = local.map(|local| &local.sha256) != base.map(|base| &base.sha256);
+        if edited && base.is_some_and(|base| base.sha256 == doc.sha256) {
+            // The store still holds the version this copy started from: the
+            // edit did not land, and the next sync retries it.
+            if let Some(base) = base {
+                next.insert(doc.path.clone(), base.clone());
+            }
+            continue;
+        }
+        if untouched(dir, &doc.path, local) {
+            match pull(dir, &doc).await {
+                Ok(()) => {
+                    result.pulled += 1;
+                    next.insert(doc.path.clone(), agreed);
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(path = %doc.path, %error, "a newer memory document was not fetched; the next sync retries");
+                }
+            }
+        }
+        // The local copy stays: its baseline is the version it grew from,
+        // which the store holds (its own body is kept by a merge).
+        if let Some(local) = local {
+            next.insert(doc.path.clone(), local.baseline(&doc.path));
+        }
+    }
+    for (path, local) in &scan.files {
+        if live.contains(path) {
+            continue;
+        }
+        let Some(base) = baseline.get(path) else {
+            // New here and not in the store: the engine refused it, and the
+            // next sync offers it again.
+            continue;
+        };
+        if base.sha256 != local.sha256 {
+            // Edited here but not in the store: retried by the next sync.
+            next.insert(path.clone(), base.clone());
+            continue;
+        }
+        // Deleted in the store since the mount had it, untouched here.
+        if untouched(dir, path, Some(local)) {
+            match std::fs::remove_file(dir.join(path)) {
+                Ok(()) => result.pulled += 1,
+                Err(error) => {
+                    tracing::warn!(%path, %error, "a deleted memory document stayed in the mount");
+                    next.insert(path.clone(), base.clone());
+                }
+            }
+        } else {
+            next.insert(path.clone(), base.clone());
+        }
+    }
+    for path in &scan.refused {
+        if !live.contains(path)
+            && let Some(base) = baseline.get(path)
+        {
+            next.insert(path.clone(), base.clone());
+        }
+    }
+    next
+}
+
+/// Whether the mount's file at `path` still holds what the walk saw:
+/// `scanned`'s content, or no file when the walk found none.
+fn untouched(dir: &Path, path: &str, scanned: Option<&DocState>) -> bool {
+    let file = dir.join(path);
+    match scanned {
+        None => !file.exists(),
+        Some(scanned) => hash_file(&file).is_ok_and(|(sha256, _)| sha256 == scanned.sha256),
+    }
+}
+
+/// Fetches the store's current version of a document over the mount's copy,
+/// with the time it was written as the file's modification time.
+async fn pull(dir: &Path, doc: &CurrentDoc) -> Result<(), String> {
+    let path = validate_path(&doc.path).map_err(|error| error.to_string())?;
+    let url = doc
+        .url
+        .as_deref()
+        .ok_or("the store answered no URL for it")?;
+    let url = url::Url::parse(url).map_err(|error| error.to_string())?;
+    let target = dir.join(&path);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut remaining = MAX_DOC_BYTES as u64;
+    let deadline = tokio::time::Instant::now() + SYNC_REQUEST_TIMEOUT;
+    crate::inputs::download(sync_client(), &url, &target, &mut remaining, deadline)
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::inputs::set_modified(&target, doc.modified);
+    Ok(())
 }
 
 /// Syncs the memory stores every `intervalSecs` and once more on shutdown (§11c.3).
@@ -329,7 +545,12 @@ pub async fn run(syncer: MemoryHandle, shutdown: CancellationToken) {
 pub async fn sync_command(args: &[String]) -> Result<(), Error> {
     let config = SidecarConfig::load(parse_grants_arg(args)?.as_deref())?;
     let result = match config.grants.memory {
-        Some(memory) => Syncer::new(memory).sync_once().await,
+        // The pod's own syncer holds the baseline as it moved; a one-shot
+        // syncer only knows the launch baseline and replaces as before.
+        Some(memory) => match sync_through_pod().await {
+            Some(result) => result,
+            None => Syncer::one_shot(memory).sync_once().await,
+        },
         None => SyncResult::default(),
     };
     println!(
@@ -340,6 +561,48 @@ pub async fn sync_command(args: &[String]) -> Result<(), Error> {
         })?
     );
     Ok(())
+}
+
+/// Asks the pod's running sidecar to sync now through its local port
+/// ([`serve_sync`]); `None` when it cannot answer.
+async fn sync_through_pod() -> Option<SyncResult> {
+    let port = ports::READINESS;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/memory/sync"))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<SyncResult>().await.ok()
+}
+
+/// Answers `POST /memory/sync` on the readiness port: one sync by the pod's
+/// syncer, as the `memory-sync` command prints it (§11c.3).
+pub async fn serve_sync(memory: Option<&MemoryHandle>) -> Response<http_body_util::Full<Bytes>> {
+    let (status, body) = match memory {
+        Some(memory) => {
+            let result = memory.lock().await.sync_once().await;
+            (
+                StatusCode::OK,
+                serde_json::to_vec(&result).expect("a sync result encodes"),
+            )
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            b"{\"error\":\"no memory mounts\"}".to_vec(),
+        ),
+    };
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(Bytes::from(body)))
+        .expect("a static response is valid")
 }
 
 /// `--grants <path>`, else the default grants path; anything else is refused.
@@ -370,6 +633,17 @@ struct DocState {
     sha256: String,
     /// The body's size, in bytes.
     size_bytes: i64,
+}
+
+impl DocState {
+    /// This content as the baseline entry of `path`.
+    fn baseline(&self, path: &str) -> BaselineDoc {
+        BaselineDoc {
+            path: path.to_owned(),
+            sha256: self.sha256.clone(),
+            size_bytes: self.size_bytes,
+        }
+    }
 }
 
 /// What one walk of a mount directory found (§11c.3).
@@ -533,11 +807,16 @@ async fn delete_object(url: url::Url, token: &str) -> Result<(), String> {
 
 /// `POST`s one split of a mount's sync report through the API proxy, which
 /// adds the task token, and reads the [`SyncSummary`] answer (§11c.3).
-async fn report(store: &str, changes: &[SyncChange]) -> Result<SyncSummary, String> {
+async fn report(
+    store: &str,
+    changes: &[SyncChange],
+    known: Option<Vec<BaselineDoc>>,
+) -> Result<SyncSummary, String> {
     let port = ports::API;
     let url = format!("http://127.0.0.1:{port}/v1/memory-stores/{store}:sync");
     let body = SyncRequest {
         changes: changes.to_vec(),
+        known,
     };
     let response = sync_client()
         .post(url.as_str())

@@ -44,6 +44,7 @@ daimyo-archive.workspace = true
 opentelemetry.workspace = true
 tracing-opentelemetry.workspace = true
 sha2.workspace = true
+similar.workspace = true
 daimyo-telemetry.workspace = true
 object_store.workspace = true
 base64.workspace = true

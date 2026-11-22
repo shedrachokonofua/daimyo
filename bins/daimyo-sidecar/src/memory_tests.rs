@@ -6,6 +6,7 @@
 //! the granted prefix and the injected task token are exercised too. Every
 //! test here holds [`SERVER`].
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,6 +121,11 @@ struct ApiUpstream {
     hang_next_sync: AtomicBool,
     /// `:search` answers the 422 problem of a store created with search off.
     search_disabled: AtomicBool,
+    /// The store's current documents a `:sync` answers, as a merging engine
+    /// does; unset, it answers as an engine older than merging.
+    current: std::sync::Mutex<Option<Value>>,
+    /// Bodies served at `GET /bodies/<name>`, standing in for presigned GETs.
+    bodies: std::sync::Mutex<HashMap<String, String>>,
 }
 
 /// Records one request as the fake upstreams see it.
@@ -170,6 +176,18 @@ async fn api_route(
 ) -> axum::response::Response {
     upstream.requests.push(see(&method, &headers, &path, &body));
     let full = format!("/{path}");
+    if method == http::Method::GET
+        && let Some(name) = full.strip_prefix("/bodies/")
+    {
+        let body = upstream.bodies.lock().unwrap().get(name).cloned();
+        return match body {
+            Some(body) => axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .body(axum::body::Body::from(body))
+                .unwrap(),
+            None => json_reply(StatusCode::NOT_FOUND, json!({"error": "no body"})),
+        };
+    }
     if full.ends_with(":sync") {
         if upstream.hang_next_sync.swap(false, Ordering::AcqRel) {
             // Longer than any test waits; the sidecar must give up before this.
@@ -185,10 +203,11 @@ async fn api_route(
             .ok()
             .and_then(|value| value.get("changes").and_then(Value::as_array).map(Vec::len))
             .unwrap_or(0);
-        return json_reply(
-            StatusCode::OK,
-            json!({"versions": versions, "unchanged": 0, "refused": 0}),
-        );
+        let mut summary = json!({"versions": versions, "unchanged": 0, "refused": 0});
+        if let Some(current) = upstream.current.lock().unwrap().clone() {
+            summary["current"] = current;
+        }
+        return json_reply(StatusCode::OK, summary);
     }
     if full.ends_with(":search") {
         if upstream.search_disabled.load(Ordering::Acquire) {
@@ -442,6 +461,25 @@ fn sha256_of(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// The `:sync` reports that carried changes: a merge-aware sync also reports
+/// on ticks with none, to learn what other writers recorded.
+fn change_reports(api: &ApiUpstream) -> Vec<Seen> {
+    api.requests
+        .ending_with(":sync")
+        .into_iter()
+        .filter(|seen| {
+            serde_json::from_slice::<Value>(&seen.body)
+                .ok()
+                .and_then(|report| {
+                    report["changes"]
+                        .as_array()
+                        .map(|changes| !changes.is_empty())
+                })
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn a_changed_file_is_uploaded_and_reported() {
     let rig = rig(Some(Rig::agent_memory())).await;
@@ -454,11 +492,8 @@ async fn a_changed_file_is_uploaded_and_reported() {
         SyncResult {
             mounts: 1,
             uploaded: 1,
-            deleted: 0,
             versions: 1,
-            unchanged: 0,
-            refused: 0,
-            failed: 0,
+            ..SyncResult::default()
         }
     );
 
@@ -489,8 +524,13 @@ async fn a_changed_file_is_uploaded_and_reported() {
         report["changes"][0].get("deleted").is_none(),
         "a live change omits deleted"
     );
+    // A new document starts from no stored version, and the report says
+    // what the mount knows of the store: nothing yet.
+    assert!(report["changes"][0].get("baseSha256").is_none());
+    assert_eq!(report["known"], json!([]));
 
-    // The successful report moved the baseline: the next sync is a no-op.
+    // The successful report moved the baseline: the next sync uploads
+    // nothing and reports no change, only what the mount now knows.
     let second = syncer.sync_once().await;
     assert_eq!(
         second,
@@ -500,7 +540,12 @@ async fn a_changed_file_is_uploaded_and_reported() {
         }
     );
     assert_eq!(rig.s3.requests.all().len(), 1);
-    assert_eq!(rig.api.requests.ending_with(":sync").len(), 1);
+    let syncs = rig.api.requests.ending_with(":sync");
+    assert_eq!(syncs.len(), 2);
+    let report: Value = serde_json::from_slice(&syncs[1].body).unwrap();
+    assert_eq!(report["changes"], json!([]));
+    assert_eq!(report["known"][0]["path"], "a.md");
+    assert_eq!(report["known"][0]["sha256"], sha256_of(b"# hello"));
 }
 
 /// The agent-facing S3 endpoint never opens `memory/`, read or write: a
@@ -576,14 +621,14 @@ async fn a_write_in_a_live_session_is_synced_without_an_exec_or_a_close() {
     assert!(rig.s3.requests.all().is_empty());
     std::fs::write(mount.path().join("session.md"), "# mid-session").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline && rig.api.requests.ending_with(":sync").is_empty() {
+    while std::time::Instant::now() < deadline && change_reports(&rig.api).is_empty() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let uploads = rig.s3.requests.all();
     assert_eq!(uploads.len(), 1, "{uploads:?}");
     assert_eq!(uploads[0].method, "PUT");
     assert_eq!(uploads[0].path, format!("/{BUCKET}/{PREFIX}session.md"));
-    let syncs = rig.api.requests.ending_with(":sync");
+    let syncs = change_reports(&rig.api);
     assert_eq!(syncs.len(), 1, "{syncs:?}");
     let report: Value = serde_json::from_slice(&syncs[0].body).unwrap();
     assert_eq!(report["changes"][0]["path"], "session.md");
@@ -625,12 +670,12 @@ async fn a_renewed_session_grants_file_keeps_the_sync_running() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     std::fs::write(mount.path().join("session.md"), "# renewed").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline && api.requests.ending_with(":sync").is_empty() {
+    while std::time::Instant::now() < deadline && change_reports(&api).is_empty() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     shutdown.cancel();
     let _ = handle.join();
-    let syncs = api.requests.ending_with(":sync");
+    let syncs = change_reports(&api);
     assert_eq!(syncs.len(), 1, "{syncs:?}");
     assert_eq!(
         syncs[0].authorization.as_deref(),
@@ -668,11 +713,11 @@ async fn a_report_that_never_answers_does_not_stop_the_sync_loop() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let syncs = rig.api.requests.ending_with(":sync");
-    assert_eq!(
-        syncs.len(),
-        2,
+    assert!(
+        syncs.len() >= 2,
         "the loop retried after the hung report: {syncs:?}"
     );
+    // Whichever report hung, the one after it carries the document.
     let report: Value = serde_json::from_slice(&syncs[1].body).unwrap();
     assert_eq!(report["changes"][0]["path"], "session.md");
 }
@@ -714,7 +759,7 @@ async fn a_per_user_mount_is_uploaded_under_the_callers_namespace() {
 }
 
 #[tokio::test]
-async fn an_unchanged_file_is_not_uploaded_or_reported() {
+async fn an_unchanged_file_is_not_uploaded_and_reports_no_change() {
     let rig = rig(Some(Rig::agent_memory())).await;
     std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
     let mut syncer =
@@ -729,7 +774,11 @@ async fn an_unchanged_file_is_not_uploaded_or_reported() {
         }
     );
     assert!(rig.s3.requests.all().is_empty());
-    assert!(rig.api.requests.all().is_empty());
+    let syncs = rig.api.requests.ending_with(":sync");
+    assert_eq!(syncs.len(), 1);
+    let report: Value = serde_json::from_slice(&syncs[0].body).unwrap();
+    assert_eq!(report["changes"], json!([]));
+    assert_eq!(report["known"][0]["path"], "a.md");
 }
 
 #[tokio::test]
@@ -755,6 +804,8 @@ async fn a_removed_baseline_file_is_deleted_and_reported() {
             unchanged: 0,
             refused: 0,
             failed: 0,
+            merged: 0,
+            pulled: 0,
         }
     );
 
@@ -811,6 +862,8 @@ async fn an_oversized_file_is_refused_and_not_uploaded() {
             unchanged: 0,
             refused: 1,
             failed: 0,
+            merged: 0,
+            pulled: 0,
         }
     );
 
@@ -850,6 +903,8 @@ async fn a_failing_report_keeps_the_baseline_for_the_next_sync() {
             unchanged: 0,
             refused: 0,
             failed: 0,
+            merged: 0,
+            pulled: 0,
         }
     );
     // The failed report left the baseline alone, so the retry re-uploaded
@@ -925,11 +980,13 @@ async fn the_memory_sync_result_line_is_one_json_object() {
         unchanged: 5,
         refused: 6,
         failed: 7,
+        merged: 8,
+        pulled: 9,
     };
     let line = serde_json::to_string(&result).unwrap();
     assert_eq!(
         line,
-        r#"{"mounts":1,"uploaded":2,"deleted":3,"versions":4,"unchanged":5,"refused":6,"failed":7}"#
+        r#"{"mounts":1,"uploaded":2,"deleted":3,"versions":4,"unchanged":5,"refused":6,"failed":7,"merged":8,"pulled":9}"#
     );
     let parsed: Value = serde_json::from_str(&line).unwrap();
     let mut keys: Vec<&str> = parsed
@@ -944,7 +1001,9 @@ async fn the_memory_sync_result_line_is_one_json_object() {
         [
             "deleted",
             "failed",
+            "merged",
             "mounts",
+            "pulled",
             "refused",
             "unchanged",
             "uploaded",
@@ -958,8 +1017,10 @@ async fn the_memory_sync_result_line_is_one_json_object() {
 }
 
 #[tokio::test]
-async fn the_memory_sync_subcommand_syncs_once_through_the_proxies() {
-    let rig = rig(Some(Rig::agent_memory())).await;
+async fn the_memory_sync_subcommand_syncs_once_without_a_running_syncer() {
+    // The running sidecar mounts no memory, so `/memory/sync` cannot answer:
+    // the command syncs its grants itself, replacing as before merging.
+    let rig = rig(None).await;
     std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
     let file = rig.grants_file(&rig.grants(Some(rig.memory(MemoryAccess::Write, vec![]))));
 
@@ -974,12 +1035,139 @@ async fn the_memory_sync_subcommand_syncs_once_through_the_proxies() {
     let syncs = rig.api.requests.ending_with(":sync");
     assert_eq!(syncs.len(), 1);
     assert_eq!(syncs[0].path, "/v1/memory-stores/notes:sync");
+    let report: Value = serde_json::from_slice(&syncs[0].body).unwrap();
+    assert!(report.get("known").is_none(), "{report}");
 
     // An unknown argument is refused.
     let error = memory::sync_command(&["--nonsense".into()])
         .await
         .unwrap_err();
     assert!(matches!(error, crate::error::Error::MemoryRequest(_)));
+}
+
+#[tokio::test]
+async fn the_memory_sync_subcommand_asks_the_running_syncer() {
+    // The engine execs `memory-sync` at turn end. The pod's own syncer holds
+    // the baseline as it moved; a one-shot sync from the launch baseline
+    // would name a stale base and merge the session's edit with its own
+    // earlier version (§11c.3).
+    let mount = TempDir::new("exec-mount");
+    let memory = MemorySync {
+        bucket: BUCKET.into(),
+        token: SecretString::new(SYNC_TOKEN),
+        interval_secs: 3600,
+        storage: None,
+        mounts: vec![SyncMount {
+            store: STORE.into(),
+            dir: mount.path().display().to_string(),
+            access: MemoryAccess::Write,
+            prefix: PREFIX.into(),
+            baseline: vec![baseline_doc("a.md", "v1")],
+        }],
+    };
+    std::fs::write(mount.path().join("a.md"), "v1").unwrap();
+    let rig = rig(Some(memory.clone())).await;
+    std::fs::write(mount.path().join("a.md"), "v2").unwrap();
+    let file = rig.grants_file(&rig.grants(Some(memory)));
+    memory::sync_command(&["--grants".into(), file.display().to_string()])
+        .await
+        .unwrap();
+    std::fs::write(mount.path().join("a.md"), "v3").unwrap();
+    memory::sync_command(&["--grants".into(), file.display().to_string()])
+        .await
+        .unwrap();
+
+    // The second exec's change starts from the version the first one
+    // recorded, not from the launch baseline.
+    let reports = change_reports(&rig.api);
+    let last: Value = serde_json::from_slice(&reports.last().unwrap().body).unwrap();
+    assert_eq!(last["changes"][0]["path"], "a.md");
+    assert_eq!(last["changes"][0]["baseSha256"], sha256_of(b"v2"));
+    assert!(last.get("known").is_some(), "{last}");
+}
+
+#[tokio::test]
+async fn a_newer_store_version_replaces_an_untouched_copy_and_becomes_the_base() {
+    // Another session recorded a newer `a.md`, and the engine merged this
+    // mount's edit of `b.md` with a newer `b.md`. The sync brings both into
+    // the mount with their write times; the agent's next edit of `a.md`
+    // starts from the version it now holds (§11c.3).
+    let rig = rig(Some(Rig::agent_memory())).await;
+    std::fs::write(rig.mount.path().join("a.md"), "old").unwrap();
+    std::fs::write(rig.mount.path().join("b.md"), "mine").unwrap();
+    let mut syncer = Syncer::new(rig.memory(
+        MemoryAccess::Write,
+        vec![baseline_doc("a.md", "old"), baseline_doc("b.md", "base")],
+    ));
+    let api = &rig.api_base;
+    rig.api.bodies.lock().unwrap().extend([
+        ("a".to_owned(), "new".to_owned()),
+        ("b".to_owned(), "theirs\nmine".to_owned()),
+    ]);
+    let current = json!([
+        {"path": "a.md", "sha256": sha256_of(b"new"), "sizeBytes": 3,
+         "modified": 1_763_000_000, "url": format!("{api}/bodies/a")},
+        {"path": "b.md", "sha256": sha256_of(b"theirs\nmine"), "sizeBytes": 11,
+         "modified": 1_763_000_100, "url": format!("{api}/bodies/b")},
+    ]);
+    *rig.api.current.lock().unwrap() = Some(current);
+
+    let result = syncer.sync_once().await;
+    assert_eq!(result.pulled, 2, "{result:?}");
+    assert_eq!(result.failed, 0, "{result:?}");
+    let report: Value = serde_json::from_slice(&change_reports(&rig.api)[0].body).unwrap();
+    assert_eq!(report["changes"][0]["path"], "b.md");
+    assert_eq!(report["changes"][0]["baseSha256"], sha256_of(b"base"));
+    let a = rig.mount.path().join("a.md");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "new");
+    assert_eq!(
+        std::fs::read_to_string(rig.mount.path().join("b.md")).unwrap(),
+        "theirs\nmine"
+    );
+    let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+    assert_eq!(
+        modified,
+        std::time::UNIX_EPOCH + Duration::from_secs(1_763_000_000)
+    );
+
+    std::fs::write(&a, "new\nmore").unwrap();
+    syncer.sync_once().await;
+    let reports = change_reports(&rig.api);
+    let report: Value = serde_json::from_slice(&reports.last().unwrap().body).unwrap();
+    assert_eq!(report["changes"][0]["path"], "a.md");
+    assert_eq!(report["changes"][0]["baseSha256"], sha256_of(b"new"));
+}
+
+#[tokio::test]
+async fn an_edit_the_store_did_not_take_is_kept_and_retried() {
+    // The engine refused the edit: the store still holds the version the
+    // copy started from. Fetching it over the copy would lose the edit.
+    let rig = rig(Some(Rig::agent_memory())).await;
+    std::fs::write(rig.mount.path().join("a.md"), "edited").unwrap();
+    let mut syncer =
+        Syncer::new(rig.memory(MemoryAccess::Write, vec![baseline_doc("a.md", "old")]));
+    rig.api
+        .bodies
+        .lock()
+        .unwrap()
+        .insert("a".to_owned(), "old".to_owned());
+    *rig.api.current.lock().unwrap() = Some(json!([
+        {"path": "a.md", "sha256": sha256_of(b"old"), "sizeBytes": 3,
+         "modified": 1_763_000_000, "url": format!("{}/bodies/a", rig.api_base)},
+    ]));
+
+    let result = syncer.sync_once().await;
+    assert_eq!(result.pulled, 0, "{result:?}");
+    assert_eq!(
+        std::fs::read_to_string(rig.mount.path().join("a.md")).unwrap(),
+        "edited"
+    );
+    syncer.sync_once().await;
+    assert_eq!(
+        change_reports(&rig.api).len(),
+        2,
+        "the edit is offered again"
+    );
 }
 
 #[tokio::test]

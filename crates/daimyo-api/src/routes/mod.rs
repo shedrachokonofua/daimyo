@@ -254,6 +254,7 @@ fn authenticated_routes(
             "/v1/memory-stores/{store}/versions",
             get(memory::list_versions),
         )
+        .route("/v1/memory-stores/{store}/dreams", get(memory::list_dreams))
         // Restore is `POST .../restore` with the document in its body: a
         // `:verb` cannot follow a `{*path}` segment in the router.
         .route(

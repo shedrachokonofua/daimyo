@@ -55,6 +55,7 @@ import { askAccepted, askArgs, type AskDetails } from "./ask.ts";
 import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type HarnessOperation } from "./config.ts";
 import type { AdapterOutput } from "../adapters.ts";
 import { CLAUDE_SUBAGENT_MODEL_ALIAS, PLACEHOLDER_KEY, createDriver, newObservation, type HarnessDriver, type ModelLimits, type Observation, type Turn } from "./drivers.ts";
+import { memoryBrief } from "./memory-brief.ts";
 import { parseStructured, renderPrompt, schemaRepairPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
@@ -790,6 +791,9 @@ async function runCli(
     notice,
     completion,
     jobOrigin: ctx.task.trigger.kind === "job",
+    // Every turn lists the memory as it stands now: the sidecar brings in
+    // other writers' versions between turns (§11c.3).
+    memory: memoryBrief(ctx.memory),
   });
   const turn: Turn = {
     prompt,

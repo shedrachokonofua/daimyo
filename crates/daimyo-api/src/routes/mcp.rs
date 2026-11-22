@@ -89,6 +89,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "memory_restore",
     "memory_search",
     "memory_dream",
+    "memory_dream_get",
     "memory_dream_resolve",
 ];
 
@@ -720,6 +721,9 @@ fn handler_for(name: &str) -> Handler {
         "memory_dream" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_dream(ctx)) as _)
         }
+        "memory_dream_get" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(memory_dream_get(ctx)) as _
+        }),
         "memory_dream_resolve" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
             Box::pin(memory_dream_resolve(ctx)) as _
         }),
@@ -1402,6 +1406,16 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     },
                 },
                 "required": ["store"],
+            }),
+        ),
+        "memory_dream_get" => (
+            "Reads one dream with its candidate set: for each document it would change, the path, the action (write or delete), the whole new content and why. Review it against the current documents before resolving it (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "dreamId": { "type": "string" },
+                },
+                "required": ["dreamId"],
             }),
         ),
         "memory_dream_resolve" => (
@@ -2735,6 +2749,7 @@ mod tests {
             "memory_restore" => MemoryRestoreArgs,
             "memory_search" => MemorySearchArgs,
             "memory_dream" => MemoryDreamArgs,
+            "memory_dream_get" => MemoryDreamGetArgs,
             "memory_dream_resolve" => MemoryDreamResolveArgs,
         )
     }
@@ -3310,6 +3325,24 @@ async fn memory_dream(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
         "createdAt": dream.created_at,
         "task": dream.task.map(|task| task.to_string()),
     }))
+}
+/// Arguments of `memory_dream_get` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemoryDreamGetArgs {
+    dream_id: String,
+}
+/// `memory_dream_get {dreamId}` — one dream with its candidate set, so a
+/// reviewer can see what approving it would write (§11c.3).
+async fn memory_dream_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemoryDreamGetArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let dream = daimyo_engine::memory_dream::read(&state.engine, principal, &args.dream_id).await?;
+    serde_json::to_value(&dream).map_err(|error| {
+        Problem::new(ProblemKind::Internal)
+            .with_detail(format!("the dream could not be rendered: {error}"))
+    })
 }
 /// Arguments of `memory_dream_resolve` (advertised by [`tool_shape`]).
 #[derive(serde::Deserialize)]

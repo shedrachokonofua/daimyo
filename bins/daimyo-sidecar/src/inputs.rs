@@ -118,6 +118,10 @@ pub struct InputFile {
     pub url: Url,
     /// Where it lands, relative to the inputs directory.
     pub path: String,
+    /// When the object's content was written, in Unix seconds: the file's
+    /// modification time, so a memory mount shows how old each document is.
+    #[serde(default)]
+    pub modified: Option<i64>,
 }
 
 /// Runs initial `inputs --list <json> --dir <path>` or live `inputs --live --list <json>`.
@@ -244,14 +248,34 @@ async fn fetch(
     deadline: Instant,
 ) -> Result<u64, Error> {
     let target = safe_join(dir, &file.path)?;
-    match tokio::time::timeout_at(
+    let bytes = match tokio::time::timeout_at(
         deadline,
         download(client, &file.url, &target, remaining, deadline),
     )
     .await
     {
-        Ok(result) => result,
-        Err(_) => Err(Error::SnapshotRequest("input request timed out".to_owned())),
+        Ok(result) => result?,
+        Err(_) => return Err(Error::SnapshotRequest("input request timed out".to_owned())),
+    };
+    if let Some(modified) = file.modified {
+        set_modified(&target, modified);
+    }
+    Ok(bytes)
+}
+
+/// Sets a file's modification time to `unix_secs`, best effort: a file
+/// whose time cannot be set still holds the right content.
+pub(crate) fn set_modified(target: &Path, unix_secs: i64) {
+    let Ok(secs) = u64::try_from(unix_secs) else {
+        return;
+    };
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+    let result = std::fs::File::options()
+        .write(true)
+        .open(target)
+        .and_then(|file| file.set_modified(time));
+    if let Err(error) = result {
+        tracing::warn!(%error, path = %target.display(), "a fetched file kept its download time");
     }
 }
 
@@ -265,7 +289,7 @@ impl Drop for Temporary {
 }
 
 /// Streams into a private sibling, then replaces the destination in one rename.
-async fn download(
+pub(crate) async fn download(
     client: &reqwest::Client,
     url: &Url,
     target: &Path,

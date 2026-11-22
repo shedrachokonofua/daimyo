@@ -1284,10 +1284,22 @@ impl Guard {
         {
             return Ok(());
         }
-        if turn.state == TaskState::Admitted && !self.background_budget_available().await? {
+        let gate = if turn.state == TaskState::Admitted {
+            self.background_budget_gate(turn.created_at).await?
+        } else {
+            BudgetGate::Open
+        };
+        if let BudgetGate::Retry(error) = gate {
+            // The spend could not be read (the model gateway restarting, say):
+            // supervision retries the admitted turn after its backoff rather
+            // than fail it as over budget.
+            return Err(format!("the session spend could not be read yet: {error}"));
+        }
+        if let Some((message, reason)) = gate.refusal() {
             // Both a turn admitted from `pending` and one adopted in
             // `admitted` state start new model work only inside the session
-            // budget. A missing spend reading fails closed.
+            // budget. A spend reading still missing after the grace fails
+            // closed, saying so rather than calling the budget spent.
             if crate::session::jobs::opted_in(&self.compiled.config_contents) {
                 // The refusal is recorded on the deliveries themselves:
                 // refused rows stop pinning the session and stop waking
@@ -1298,7 +1310,7 @@ impl Guard {
                         &mut conn,
                         &session,
                         task.as_str(),
-                        "the session background budget is spent",
+                        &message,
                     )
                     .await;
                 }
@@ -1310,8 +1322,8 @@ impl Guard {
                     &mut turn,
                     &events,
                     Terminal::Failed {
-                        message: "the session background budget is spent".to_owned(),
-                        reason: Some(daimyo_types::task::FailureReason::Budget),
+                        message,
+                        reason: Some(reason),
                     },
                 )
                 .await
@@ -2090,24 +2102,25 @@ impl Guard {
         spent
     }
 
-    /// Whether new parent model work may start inside the session budget.
+    /// Whether new parent model work may start inside the session budget,
+    /// for a turn admitted at `admitted`.
     ///
-    /// Native children are capped by the provider identity. A missing spend
-    /// reading fails closed for enabled sessions.
-    async fn background_budget_available(&self) -> Result<bool, String> {
+    /// Native children are capped by the provider identity. A spend reading
+    /// that fails is retried for [`SPEND_READING_GRACE`] after admission and
+    /// fails closed after that ([`budget_gate`]).
+    async fn background_budget_gate(&self, admitted: DateTime<Utc>) -> Result<BudgetGate, String> {
         if !crate::session::jobs::opted_in(&self.compiled.config_contents) {
-            return Ok(true);
+            return Ok(BudgetGate::Open);
         }
         let session = self.session()?;
         let Some(budget) =
             crate::completion::background_session_budget(&self.deps, &session).await?
         else {
-            return Ok(true);
+            return Ok(BudgetGate::Open);
         };
-        match crate::completion::refresh_background_session_spend(&self.deps, &session).await {
-            Ok(spent) => Ok(spent < budget),
-            Err(_) => Ok(false),
-        }
+        let reading =
+            crate::completion::refresh_background_session_spend(&self.deps, &session).await;
+        Ok(budget_gate(reading, budget, Utc::now() - admitted))
     }
 
     /// The model grant's `budgetUsd`, the per-turn cap (X5).
@@ -4408,9 +4421,63 @@ fn delivery_unreachable(error: &str) -> bool {
     MARKERS.iter().any(|marker| error.contains(marker))
 }
 
+/// How long after a turn's admission an unreadable session spend is retried
+/// before the turn fails closed: longer than a model gateway restart.
+const SPEND_READING_GRACE: chrono::Duration = chrono::Duration::minutes(5);
+
+/// What the background-budget gate decides for one admitted turn (§11a.9).
+#[derive(Debug, PartialEq)]
+enum BudgetGate {
+    /// The turn may start.
+    Open,
+    /// The session's background budget is spent.
+    Spent,
+    /// The spend could not be read; supervision retries the turn.
+    Retry(String),
+    /// The spend stayed unreadable past [`SPEND_READING_GRACE`].
+    Unreadable(String),
+}
+
+impl BudgetGate {
+    /// The failure a refused turn ends with, `None` for a turn that starts or
+    /// is retried.
+    fn refusal(&self) -> Option<(String, daimyo_types::task::FailureReason)> {
+        use daimyo_types::task::FailureReason;
+        match self {
+            BudgetGate::Open | BudgetGate::Retry(_) => None,
+            BudgetGate::Spent => Some((
+                "the session background budget is spent".to_owned(),
+                FailureReason::Budget,
+            )),
+            BudgetGate::Unreadable(error) => Some((
+                format!(
+                    "the session spend could not be read for {} minutes, so the turn did not start: {error}",
+                    SPEND_READING_GRACE.num_minutes()
+                ),
+                FailureReason::Start,
+            )),
+        }
+    }
+}
+
+/// Decides the gate from a spend `reading` against `budget`, `waited` after
+/// the turn's admission: a reading that fails is retried within the grace
+/// and fails closed after it, never as a spent budget.
+fn budget_gate(reading: Result<f64, String>, budget: f64, waited: chrono::Duration) -> BudgetGate {
+    match reading {
+        Ok(spent) if spent < budget => BudgetGate::Open,
+        Ok(_) => BudgetGate::Spent,
+        Err(error) if waited < SPEND_READING_GRACE => BudgetGate::Retry(error),
+        Err(error) => BudgetGate::Unreadable(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{RETRY_BACKOFF_CAP, grant_expiry, renewal_due, retry_backoff};
+    use super::{
+        BudgetGate, RETRY_BACKOFF_CAP, SPEND_READING_GRACE, budget_gate, grant_expiry, renewal_due,
+        retry_backoff,
+    };
     use chrono::{Duration as Span, Utc};
     use std::time::Duration;
 
@@ -4596,6 +4663,27 @@ mod tests {
         assert_eq!(retry_backoff(base, 4), Duration::from_secs(8));
         assert_eq!(retry_backoff(base, 30), RETRY_BACKOFF_CAP);
         assert_eq!(retry_backoff(base, u32::MAX), RETRY_BACKOFF_CAP);
+    }
+
+    #[test]
+    fn an_unreadable_spend_is_retried_then_fails_as_unreadable_not_spent() {
+        use daimyo_types::task::FailureReason;
+        assert_eq!(budget_gate(Ok(1.0), 5.0, Span::zero()), BudgetGate::Open);
+        assert_eq!(budget_gate(Ok(5.0), 5.0, Span::zero()), BudgetGate::Spent);
+        // The model gateway restarting: the reading fails for a while.
+        let down = || Err("connection refused".to_owned());
+        assert_eq!(
+            budget_gate(down(), 5.0, Span::seconds(30)),
+            BudgetGate::Retry("connection refused".to_owned())
+        );
+        let late = budget_gate(down(), 5.0, SPEND_READING_GRACE);
+        let (message, reason) = late.refusal().expect("it fails closed");
+        assert_eq!(reason, FailureReason::Start);
+        assert!(!message.contains("budget is spent"), "{message}");
+        assert_eq!(
+            BudgetGate::Spent.refusal().map(|(_, reason)| reason),
+            Some(FailureReason::Budget)
+        );
     }
 
     /// The prod mint loop: a 30-minute session's grants expire with the

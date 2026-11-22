@@ -29,11 +29,13 @@ const JOB_ORIGIN_PROMPT =
  * - `jobOrigin` marks a turn the engine started to deliver completions: its
  *   input is the delivery envelope, not a request, so no template or
  *   `input.prompt` applies and the prompt says no user message arrived.
+ * - `memory` is the mounted stores' file list with write times (§11c.3),
+ *   placed first: what the agent remembers frames everything after it.
  */
 export function renderPrompt(
   operation: HarnessOperation,
   input: unknown,
-  opts: { history?: SessionHistoryEntry[]; schemaInstructions?: boolean; notice?: string; completion?: string; jobOrigin?: boolean } = {},
+  opts: { history?: SessionHistoryEntry[]; schemaInstructions?: boolean; notice?: string; completion?: string; jobOrigin?: boolean; memory?: string } = {},
 ): string {
   const record = typeof input === "object" && input !== null && !Array.isArray(input)
     ? (input as Record<string, unknown>)
@@ -60,6 +62,9 @@ export function renderPrompt(
   }
   if (opts.notice !== undefined) {
     prompt = `${opts.notice}\n\n${prompt}`;
+  }
+  if (opts.memory !== undefined) {
+    prompt = `${opts.memory}\n\n${prompt}`;
   }
 
   const files = Array.isArray(record["files"]) ? record["files"] : [];

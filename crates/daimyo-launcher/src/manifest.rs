@@ -336,10 +336,11 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec, memory: &[MemoryVol
         mounts.push(VolumeMount {
             name: volume.name.clone(),
             mount_path: volume.dir.clone(),
-            // The sidecar only reads a writable mount, to diff it against the
-            // fetch baseline and sync it back; a read-access store never
-            // syncs, so the sidecar does not mount it at all (§11c.3).
-            read_only: Some(true),
+            // The sidecar diffs a writable mount against its baseline, syncs
+            // it back, and writes into it what other writers recorded since;
+            // a read-access store never syncs, so the sidecar does not mount
+            // it at all (§11c.3).
+            read_only: Some(false),
             ..VolumeMount::default()
         });
     }

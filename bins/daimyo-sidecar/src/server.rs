@@ -13,7 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use daimyo_types::contract::ports;
 use daimyo_types::grants::GrantsFile;
-use http::{Request, Response, StatusCode};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -77,7 +77,8 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     }
     // The memory sync loop (§11c.3): it writes every `write` mount's changes
     // back through the S3 proxy on its interval, even while the agent is idle.
-    if let Some(handle) = memory::open(config.grants.memory.clone()) {
+    let memory = memory::open(config.grants.memory.clone());
+    if let Some(handle) = memory.clone() {
         let memory_shutdown = shutdown.clone();
         local.spawn_local(memory::run(handle, memory_shutdown));
     }
@@ -125,11 +126,17 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
             move |stream| {
                 let ready = Arc::clone(&readiness_flag);
                 let journal = journal.clone();
+                let memory = memory.clone();
                 builder
                     .serve_connection(
                         TokioIo::new(stream),
                         service_fn(move |request| {
-                            readiness_response(Arc::clone(&ready), journal.clone(), request)
+                            readiness_response(
+                                Arc::clone(&ready),
+                                journal.clone(),
+                                memory.clone(),
+                                request,
+                            )
                         }),
                     )
                     .into_owned()
@@ -421,6 +428,7 @@ fn refreshed(listener: &Listener, grants: &GrantsWatch, current: &GrantsFile) ->
 async fn readiness_response(
     ready: Arc<AtomicBool>,
     journal: Option<JournalHandle>,
+    memory: Option<memory::MemoryHandle>,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     // The journal shares the readiness port (section 8.7): the agent reaches it
@@ -430,6 +438,11 @@ async fn readiness_response(
     }
     if request.uri().path().starts_with("/journal/") {
         return Ok(journal::serve(&journal, request).await);
+    }
+    // `memory-sync` asks the pod's own syncer, which holds the baseline as it
+    // moved (§11c.3).
+    if request.uri().path() == "/memory/sync" && request.method() == Method::POST {
+        return Ok(memory::serve_sync(memory.as_ref()).await);
     }
     let response = if request.uri().path() == "/readyz" {
         if ready.load(Ordering::Acquire) {

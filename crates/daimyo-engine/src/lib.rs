@@ -21,6 +21,7 @@ mod machine;
 pub mod memory;
 pub mod memory_dream;
 pub mod memory_index;
+pub mod memory_merge;
 mod metrics;
 mod outcome;
 mod redact;

@@ -1,9 +1,13 @@
 /** Mounted memory stores (§11c.3): the `DAIMYO_MEMORY` reader and `ctx.memory`. */
 
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { TaskContext, parseTaskScope } from "../src/context.ts";
 import { memory } from "../src/env.ts";
 import type { MemoryMount } from "../src/env.ts";
+import { memoryBrief } from "../src/harness/memory-brief.ts";
 
 const SHARED: MemoryMount = {
   store: "notes",
@@ -86,5 +90,45 @@ describe("memory context", () => {
     expect(ctx.memory).toEqual(MOUNTS);
     delete process.env["DAIMYO_MEMORY"];
     expect(ctx.memory).toBeUndefined();
+  });
+});
+
+describe("memory brief", () => {
+  test("lists each store's files newest first with their write times, folders as one line", () => {
+    const root = mkdtempSync(join(tmpdir(), "memory-brief-"));
+    try {
+      const notes = join(root, "notes");
+      mkdirSync(join(notes, "health"), { recursive: true });
+      const written = (path: string, iso: string) => {
+        writeFileSync(join(notes, path), "x");
+        const at = new Date(iso);
+        utimesSync(join(notes, path), at, at);
+      };
+      written("profile.md", "2026-11-02T09:15:00Z");
+      written("plans.md", "2026-11-20T18:40:00Z");
+      written("health/labs.md", "2026-10-01T00:00:00Z");
+      written("health/meds.md", "2026-11-19T07:05:00Z");
+      writeFileSync(join(notes, ".hidden"), "x");
+      const empty = join(root, "policy");
+      mkdirSync(empty);
+      const brief = memoryBrief([
+        { ...SHARED, path: notes },
+        { ...PER_USER, path: empty },
+      ]);
+      expect(brief?.split("\n").slice(1)).toEqual([
+        `${notes}/ (you can write it):`,
+        "- plans.md, written 2026-11-20 18:40 UTC",
+        "- profile.md, written 2026-11-02 09:15 UTC",
+        "- health/: 2 files, last written 2026-11-19 07:05 UTC",
+        `${empty}/ (read-only): empty`,
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("is absent without mounts", () => {
+    expect(memoryBrief(undefined)).toBeUndefined();
+    expect(memoryBrief([])).toBeUndefined();
   });
 });
