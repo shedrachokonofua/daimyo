@@ -19,7 +19,7 @@ use daimyo_engine::memory::{
     CreateStore, ListMemories, ListVersions, Matched, MemoryView, SearchHit, SearchQuery, StoreView,
 };
 use daimyo_types::ids::{OrgName, ProjectName};
-use daimyo_types::memory::{SyncChange, SyncRequest};
+use daimyo_types::memory::{BaselineDoc, SyncChange, SyncRequest};
 use daimyo_types::problem::{Problem, ProblemKind};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -278,6 +278,23 @@ pub struct SyncChangeDoc {
     /// Whether the document was removed from the mount.
     #[serde(default)]
     pub deleted: bool,
+    /// The sha256 of the stored version the mount's copy started from,
+    /// absent for a document the mount created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha256: Option<String>,
+}
+
+/// One document a mount believes the store holds.
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownDocDoc {
+    /// The document's path inside the store.
+    pub path: String,
+    /// The sha256 of the version the mount holds.
+    pub sha256: String,
+    /// Its size, in bytes.
+    #[serde(default)]
+    pub size_bytes: i64,
 }
 
 /// A sync report: what one mount's sync changed (§11c.3).
@@ -286,6 +303,28 @@ pub struct SyncChangeDoc {
 pub struct SyncReportDoc {
     /// The changed documents, at most 256 of them.
     pub changes: Vec<SyncChangeDoc>,
+    /// What the mount believes the store holds. Present, the answer carries
+    /// the store's current documents and a change whose copy started from an
+    /// older version than the store's is merged rather than replacing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<Vec<KnownDocDoc>>,
+}
+
+/// One live document of the mounted namespace after a sync.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentDocDoc {
+    /// The document's path inside the store.
+    pub path: String,
+    /// The current version's sha256.
+    pub sha256: String,
+    /// The current version's size, in bytes.
+    pub size_bytes: i64,
+    /// When the current version was written, in Unix seconds.
+    pub modified: i64,
+    /// A presigned GET of the current body, when the mount's copy differs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// What a sync recorded (§11c.3).
@@ -299,6 +338,12 @@ pub struct SyncSummaryDoc {
     /// Reported documents the engine refused: too large, unreadable, or a
     /// path the mount may not write.
     pub refused: u64,
+    /// Reported documents the store had changed since the mount's copy
+    /// started: merged, or, for a deletion, kept.
+    pub merged: u64,
+    /// The namespace's live documents, when the report carried `known`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<Vec<CurrentDocDoc>>,
 }
 
 /// A search request (§11c.3).
@@ -895,14 +940,37 @@ pub async fn sync_memory(
                 sha256: change.sha256,
                 size_bytes: change.size_bytes,
                 deleted: change.deleted,
+                base_sha256: change.base_sha256,
             })
             .collect(),
+        known: report.known.map(|known| {
+            known
+                .into_iter()
+                .map(|doc| BaselineDoc {
+                    path: doc.path,
+                    sha256: doc.sha256,
+                    size_bytes: doc.size_bytes,
+                })
+                .collect()
+        }),
     };
     match daimyo_engine::memory::sync(&state.engine, &principal, &store, request).await {
         Ok(summary) => Json(SyncSummaryDoc {
             versions: summary.versions,
             unchanged: summary.unchanged,
             refused: summary.refused,
+            merged: summary.merged,
+            current: summary.current.map(|docs| {
+                docs.into_iter()
+                    .map(|doc| CurrentDocDoc {
+                        path: doc.path,
+                        sha256: doc.sha256,
+                        size_bytes: doc.size_bytes,
+                        modified: doc.modified,
+                        url: doc.url,
+                    })
+                    .collect()
+            }),
         })
         .into_response(),
         Err(problem) => crate::problem_response(problem),
@@ -1025,6 +1093,57 @@ pub async fn dream_memory(
     .await
     {
         Ok(dream) => dream_response(StatusCode::ACCEPTED, &dream),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Query of a store's dream listing.
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DreamsQuery {
+    /// The per-user namespace to address, as the person's `sub` or bare
+    /// name; absent, the shared namespace.
+    pub user: Option<String>,
+    /// How many dreams, newest first, at most 50.
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+}
+
+/// `GET /v1/memory-stores/{store}/dreams` — the newest dreams of one
+/// namespace of a store, without their candidate sets (§11c.3).
+#[utoipa::path(
+    get,
+    path = "/v1/memory-stores/{store}/dreams",
+    tag = "memory",
+    params(
+        DreamsQuery,
+        ("org" = Option<String>, Query, description = "The org to act in; a user token names none of its own."),
+    ),
+    responses(
+        (status = 200, description = "The namespace's dreams, newest first, under `items`.", body = crate::dto::JsonDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such store.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_dreams(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<StorePath>,
+    Query(query): Query<DreamsQuery>,
+) -> Response {
+    let limit = usize::try_from(query.limit.max(1)).unwrap_or(1);
+    match daimyo_engine::memory_dream::list(
+        &state.engine,
+        &principal,
+        &path.store,
+        query.user.as_deref(),
+        limit,
+    )
+    .await
+    {
+        Ok(dreams) => Json(serde_json::json!({ "items": dreams })).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }

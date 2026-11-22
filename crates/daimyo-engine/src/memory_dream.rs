@@ -379,6 +379,62 @@ pub async fn read(
     Ok(view_of(&dream))
 }
 
+/// Most dreams [`list`] answers.
+pub const MAX_LISTED_DREAMS: usize = 50;
+
+/// Lists the newest dreams of one namespace of `store`, newest first: the
+/// shared namespace, or one person's when `user` is given as [`start`] takes
+/// it. At most `limit` (capped at [`MAX_LISTED_DREAMS`]) are answered, each
+/// without its candidate set; [`read`] gives that. A scheduler uses it to see
+/// whether a namespace was already dreamed and which dream awaits review.
+///
+/// # Errors
+///
+/// `not-found` for an unknown store, `policy-denied` when the caller may not
+/// dream over the namespace, `invalid-input` for a malformed store or `user`.
+pub async fn list(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    user: Option<&str>,
+    limit: usize,
+) -> Result<Vec<DreamView>, Problem> {
+    let org = principal.org().clone();
+    let name =
+        daimyo_types::memory::validate_store(store).map_err(|err| invalid(err.to_string()))?;
+    let namespace = requested_namespace(user)?;
+    let row = load_store(deps, &org, &name).await?;
+    authorize_dream(deps, principal, &org, &row, &namespace).await?;
+    let limit = limit.clamp(1, MAX_LISTED_DREAMS);
+    let mut found = Vec::new();
+    let mut cursor: Option<String> = None;
+    // The store's dreams of every namespace share one list: page through it
+    // until this namespace has `limit` or the list ends, a bounded number of
+    // pages so a store with many namespaces cannot hold the request.
+    for _ in 0..10 {
+        let page = {
+            let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+            rows::list_dreams(&mut tx, org.as_str(), &name, cursor.as_deref(), 200)
+                .await
+                .map_err(unavailable)?
+        };
+        let last = page.last().map(|dream| dream.id.clone());
+        let full = page.len() == 200;
+        for dream in page {
+            if dream.namespace == namespace && found.len() < limit {
+                let mut view = view_of(&dream);
+                view.candidate = Value::Null;
+                found.push(view);
+            }
+        }
+        if found.len() >= limit || !full {
+            break;
+        }
+        cursor = last;
+    }
+    Ok(found)
+}
+
 /// How long a dream may stay in `applying` before the sweep treats its apply
 /// as crashed. An apply writes a handful of entries, so a live one finishes
 /// far sooner.
@@ -765,6 +821,8 @@ async fn dream_input(
     let mut input = Map::new();
     input.insert("store".to_owned(), json!(store.name));
     input.insert("project".to_owned(), json!(store.project));
+    // What is past and what is still ahead is judged against this.
+    input.insert("now".to_owned(), json!(Utc::now().to_rfc3339()));
     if let Some(since) = since {
         input.insert("since".to_owned(), json!(since.to_rfc3339()));
     }
@@ -780,8 +838,8 @@ async fn dream_input(
 }
 
 /// The live documents of one namespace of the store as the dreamer reads
-/// them: path and body, capped at the mount total, and whether the cap cut one
-/// off.
+/// them: path, body and when the current version was written, capped at the
+/// mount total, and whether the cap cut one off.
 async fn documents_of(
     deps: &EngineDeps,
     org: &OrgName,
@@ -804,7 +862,11 @@ async fn documents_of(
         }
         let body = version_body(deps, org, &store.name, &entry.sha256).await?;
         total += entry.size_bytes;
-        entries.push(json!({"path": entry.path, "content": String::from_utf8_lossy(&body)}));
+        entries.push(json!({
+            "path": entry.path,
+            "updatedAt": entry.updated_at.to_rfc3339(),
+            "content": String::from_utf8_lossy(&body),
+        }));
     }
     Ok((entries, truncated))
 }

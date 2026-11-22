@@ -375,7 +375,8 @@ pub async fn list_documents(
         .collect())
 }
 
-/// One live document a mount fetches: its path, hash and size (§11c.3).
+/// One live document a mount fetches: its path, hash, size and when its
+/// current version was written (§11c.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestEntry {
     /// The document's path inside the store.
@@ -384,6 +385,8 @@ pub struct ManifestEntry {
     pub sha256: String,
     /// The current version's size in bytes.
     pub size_bytes: i64,
+    /// When the current version was written.
+    pub updated_at: DateTime<Utc>,
 }
 
 /// A namespace's live documents, by path (§11c.3 mount fetch and baseline).
@@ -395,7 +398,7 @@ pub async fn manifest(
 ) -> Result<Vec<ManifestEntry>> {
     let rows = sqlx::query!(
         r#"
-        SELECT path, sha256, size_bytes
+        SELECT path, sha256, size_bytes, updated_at
         FROM memory_documents
         WHERE org_id = $1 AND store = $2 AND namespace = $3 AND NOT deleted
         ORDER BY path
@@ -413,6 +416,7 @@ pub async fn manifest(
                 path: row.path,
                 sha256: row.sha256?,
                 size_bytes: row.size_bytes,
+                updated_at: row.updated_at,
             })
         })
         .collect())

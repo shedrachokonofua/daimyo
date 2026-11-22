@@ -2281,11 +2281,14 @@ async fn a_per_user_dream_reads_and_writes_only_that_persons_namespace() {
         .expect("the task reads")
         .expect("the dreamer task exists")
         .input;
-    assert_eq!(
-        input["documents"],
-        json!([{ "path": "todo.md", "content": "alice v1" }]),
-        "{input}"
-    );
+    let documents = input["documents"].as_array().expect("documents");
+    assert_eq!(documents.len(), 1, "{input}");
+    assert_eq!(documents[0]["path"], json!("todo.md"), "{input}");
+    assert_eq!(documents[0]["content"], json!("alice v1"), "{input}");
+    // The dreamer reads by date: each document carries when it was written,
+    // and the input says when now is.
+    assert!(documents[0]["updatedAt"].is_string(), "{input}");
+    assert!(input["now"].is_string(), "{input}");
     let candidate = json!([
         { "path": "todo.md", "action": "write", "sizeBytes": 8, "content": "alice v2", "note": "merged" },
         { "path": "runbook.md", "action": "delete", "note": "not hers to delete" },

@@ -1050,8 +1050,8 @@ fn a_pod_with_memory_mounts_fetches_and_mounts_the_stores() {
         ]
     );
 
-    // The sidecar mounts only the writable store, read-only: it diffs that
-    // mount against the baseline and syncs it back (§11c.3).
+    // The sidecar mounts only the writable store: it diffs that mount
+    // against the baseline, syncs it back and brings it up to date (§11c.3).
     let sidecar = init
         .iter()
         .find(|container| container.name == SIDECAR_CONTAINER)
@@ -1072,7 +1072,7 @@ fn a_pod_with_memory_mounts_fetches_and_mounts_the_stores() {
         .collect::<Vec<_>>();
     assert_eq!(
         memory_mounts,
-        vec![(NOTES_VOLUME, "/memory/notes", Some(true))]
+        vec![(NOTES_VOLUME, "/memory/notes", Some(false))]
     );
 
     // The agent writes the write store and only reads the read store.

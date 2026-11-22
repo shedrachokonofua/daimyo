@@ -469,6 +469,12 @@ pub struct SyncChange {
     /// Whether the document was removed from the mount.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deleted: bool,
+    /// The version the mount's copy started from: the sha256 the store held
+    /// when the mount last agreed with it, absent for a document the mount
+    /// created. Only a report that also carries `known` sets it. When the
+    /// store has moved past it, the engine merges instead of replacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha256: Option<String>,
 }
 
 fn is_zero(value: &i64) -> bool {
@@ -485,6 +491,30 @@ fn is_false(value: &bool) -> bool {
 pub struct SyncRequest {
     /// The changed documents, at most [`MAX_SYNC_CHANGES`] of them.
     pub changes: Vec<SyncChange>,
+    /// The documents the mount believes the store holds. Present, it asks
+    /// for the store's current state back ([`SyncSummary::current`]) and
+    /// makes the report's `base_sha256` meaningful; absent (an older
+    /// sidecar), every change replaces the stored version as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<Vec<BaselineDoc>>,
+}
+
+/// One live document of the mounted namespace, as a sync answers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentDoc {
+    /// The document's path inside the store.
+    pub path: String,
+    /// The current version's sha256.
+    pub sha256: String,
+    /// The current version's size, in bytes.
+    pub size_bytes: i64,
+    /// When the current version was written, in Unix seconds.
+    pub modified: i64,
+    /// A presigned GET of the current body, present when the mount's known
+    /// copy differs from it, so the sidecar can bring the mount up to date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// What a sync recorded (§11c.3).
@@ -498,6 +528,14 @@ pub struct SyncSummary {
     /// Reported documents the engine refused: too large, unreadable, or a
     /// path the mount may not write.
     pub refused: u64,
+    /// Reported documents the store had changed since the mount's copy
+    /// started: written as a merge of both, or, for a deletion, kept.
+    #[serde(default)]
+    pub merged: u64,
+    /// The namespace's live documents after the report, when it carried
+    /// `known`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<Vec<CurrentDoc>>,
 }
 
 #[cfg(test)]
@@ -680,14 +718,17 @@ mod tests {
                     sha256: Some("ab12".to_owned()),
                     size_bytes: 12,
                     deleted: false,
+                    base_sha256: None,
                 },
                 SyncChange {
                     path: "gone.md".to_owned(),
                     sha256: None,
                     size_bytes: 0,
                     deleted: true,
+                    base_sha256: None,
                 },
             ],
+            known: None,
         };
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(

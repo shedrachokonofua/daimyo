@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT path, sha256, size_bytes\n        FROM memory_documents\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND NOT deleted\n        ORDER BY path\n        ",
+  "query": "\n        SELECT path, sha256, size_bytes, updated_at\n        FROM memory_documents\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND NOT deleted\n        ORDER BY path\n        ",
   "describe": {
     "columns": [
       {
@@ -35,6 +35,17 @@
             "name": "size_bytes"
           }
         }
+      },
+      {
+        "ordinal": 3,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "updated_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -47,8 +58,9 @@
     "nullable": [
       false,
       true,
+      false,
       false
     ]
   },
-  "hash": "9a335460430b308e6a51d970327959d7f88fdb84641eebc53d82712e90ba132b"
+  "hash": "de186235c5594ab25a84cbf3e763a4107e03639ab8671a458461dfc69ee8a1ab"
 }

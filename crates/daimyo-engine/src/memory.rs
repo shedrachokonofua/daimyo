@@ -26,6 +26,7 @@
 // module: boxing it would churn every signature for no runtime gain.
 #![allow(clippy::result_large_err)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -38,7 +39,8 @@ use daimyo_store::sessions;
 use daimyo_types::grants::SecretString;
 use daimyo_types::ids::{OrgName, ProjectName};
 use daimyo_types::memory::{
-    self, BaselineDoc, MemoryMount, PodMount, SyncChange, SyncMount, SyncRequest, SyncSummary,
+    self, BaselineDoc, CurrentDoc, MemoryMount, PodMount, SyncChange, SyncMount, SyncRequest,
+    SyncSummary,
 };
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
@@ -1144,6 +1146,9 @@ pub async fn resolve_mounts(
             fetch.push(json!({
                 "url": url.as_str(),
                 "path": format!("{}/{}", mount.store, entry.path),
+                // The file keeps the time its version was written, so the
+                // agent can tell how old what it remembers is.
+                "modified": entry.updated_at.timestamp(),
             }));
             baseline.push(BaselineDoc {
                 path: entry.path.clone(),
@@ -1220,6 +1225,9 @@ pub async fn sync(
         )));
     }
     let (task_id, session_id) = attribution(deps, principal).await?;
+    // Only a sidecar that reports what it knows of the store sends the
+    // version each change started from; an older one replaces as before.
+    let merge_aware = request.known.is_some();
     let mut summary = SyncSummary::default();
     let mut recorded: Vec<String> = Vec::new();
     for change in &request.changes {
@@ -1229,6 +1237,7 @@ pub async fn sync(
             &name,
             &namespace,
             change,
+            merge_aware,
             principal,
             task_id.clone(),
             session_id.clone(),
@@ -1241,6 +1250,14 @@ pub async fn sync(
                     recorded.push(format!("{}@{}", view.path, view.version));
                 }
             }
+            Ok(Synced::Merged(view)) => {
+                summary.versions += 1;
+                summary.merged += 1;
+                if recorded.len() < 32 {
+                    recorded.push(format!("{}@{} (merged)", view.path, view.version));
+                }
+            }
+            Ok(Synced::Kept) => summary.merged += 1,
             Ok(Synced::Unchanged) => summary.unchanged += 1,
             Ok(Synced::Refused) => summary.refused += 1,
             Err(err) => {
@@ -1248,6 +1265,9 @@ pub async fn sync(
                 summary.refused += 1;
             }
         }
+    }
+    if let Some(known) = &request.known {
+        summary.current = Some(current_docs(deps, &org, &name, &namespace, known).await?);
     }
     if summary.versions > 0 {
         let mut tx = deps
@@ -1280,13 +1300,69 @@ pub async fn sync(
 enum Synced {
     /// A version was recorded.
     Version(MemoryView),
+    /// The store had a newer version than the mount's copy started from: the
+    /// recorded version merges both.
+    Merged(MemoryView),
+    /// The mount deleted a document the store had written again since: the
+    /// store's version stays.
+    Kept,
     /// The document had not changed.
     Unchanged,
     /// The document was refused and nothing was recorded.
     Refused,
 }
 
+/// The namespace's live documents after a sync, each with a presigned GET
+/// where the mount's `known` copy differs, so the sidecar can bring the
+/// mount up to date with what other writers recorded (§11c.3).
+async fn current_docs(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &str,
+    namespace: &str,
+    known: &[BaselineDoc],
+) -> Result<Vec<CurrentDoc>, Problem> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let manifest = rows::manifest(&mut tx, org.as_str(), store, namespace)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    drop(tx);
+    let known: HashMap<&str, &str> = known
+        .iter()
+        .map(|doc| (doc.path.as_str(), doc.sha256.as_str()))
+        .collect();
+    let mut docs = Vec::with_capacity(manifest.len());
+    for entry in manifest {
+        let url = if known.get(entry.path.as_str()) == Some(&entry.sha256.as_str()) {
+            None
+        } else {
+            Some(
+                sign(deps, org, &memory::version_key(store, &entry.sha256), "GET")
+                    .await?
+                    .to_string(),
+            )
+        };
+        docs.push(CurrentDoc {
+            path: entry.path,
+            sha256: entry.sha256,
+            size_bytes: entry.size_bytes,
+            modified: entry.updated_at.timestamp(),
+            url,
+        });
+    }
+    Ok(docs)
+}
+
 /// Records one reported change, reading the uploaded object back.
+///
+/// With `merge_aware`, a change whose copy started from an older version than
+/// the store now holds is merged with that version ([`crate::memory_merge`])
+/// rather than replacing it, and a deletion of a document written again
+/// since is refused; the live key then holds what the store kept.
 #[allow(clippy::too_many_arguments)]
 async fn sync_change(
     deps: &EngineDeps,
@@ -1294,6 +1370,7 @@ async fn sync_change(
     store: &str,
     namespace: &str,
     change: &SyncChange,
+    merge_aware: bool,
     principal: &Principal,
     task_id: Option<String>,
     session_id: Option<String>,
@@ -1305,6 +1382,26 @@ async fn sync_change(
             return Ok(Synced::Refused);
         }
     };
+    if change.deleted && merge_aware {
+        let mut tx = deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| *unavailable(err))?;
+        let current = rows::get_document(&mut tx, org.as_str(), store, namespace, &path)
+            .await
+            .map_err(|err| *unavailable(err))?;
+        drop(tx);
+        if let Some(current) = current
+            && !current.deleted
+            && current.sha256 != change.base_sha256
+            && let Some(sha) = current.sha256
+        {
+            let body = read_body(deps, org, store, &sha).await?;
+            put_live(deps, org, store, namespace, &path, &body).await?;
+            return Ok(Synced::Kept);
+        }
+    }
     if change.deleted {
         let version = record_version(
             deps,
@@ -1364,6 +1461,26 @@ async fn sync_change(
     {
         return Ok(Synced::Unchanged);
     }
+    if merge_aware
+        && let Some(current) = &current
+        && !current.deleted
+        && current.sha256 != change.base_sha256
+        && let Some(theirs_sha) = &current.sha256
+    {
+        return merge_change(
+            deps,
+            org,
+            store,
+            namespace,
+            path,
+            change.base_sha256.as_deref(),
+            theirs_sha,
+            (&sha, &body),
+            principal,
+            (task_id, session_id),
+        )
+        .await;
+    }
     if current.is_none() {
         let mut tx = deps
             .store
@@ -1400,6 +1517,94 @@ async fn sync_change(
     )
     .await?;
     Ok(Synced::Version(version))
+}
+
+/// Records the merge of a mount's copy (`ours`) with the store's newer
+/// version (`theirs`), both edits of `base` (§11c.3). The copy's own body is
+/// kept too, so a later sync whose copy grew from it can merge from it. A
+/// body that is not UTF-8 cannot be merged by line and replaces the store's,
+/// as every sync did before merging; a merge over the document cap is
+/// refused and the store's version stays.
+#[allow(clippy::too_many_arguments)]
+async fn merge_change(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &str,
+    namespace: &str,
+    path: String,
+    base_sha: Option<&str>,
+    theirs_sha: &str,
+    ours: (&str, &Bytes),
+    principal: &Principal,
+    (task_id, session_id): (Option<String>, Option<String>),
+) -> Result<Synced, Problem> {
+    let (ours_sha, ours_body) = ours;
+    let theirs = read_body(deps, org, store, theirs_sha).await?;
+    let base = match base_sha {
+        Some(sha) => read_body(deps, org, store, sha).await?,
+        None => Bytes::new(),
+    };
+    let (merged, op) = match (
+        std::str::from_utf8(&base),
+        std::str::from_utf8(&theirs),
+        std::str::from_utf8(ours_body),
+    ) {
+        (Ok(base), Ok(theirs), Ok(ours)) => (
+            Bytes::from(crate::memory_merge::merge(base, theirs, ours)),
+            "sync-merge",
+        ),
+        _ => (ours_body.clone(), "sync"),
+    };
+    if merged.len() > memory::MAX_DOC_BYTES {
+        tracing::warn!(store, %path, bytes = merged.len(), "a merged document is over the cap; the store's version stays");
+        put_live(deps, org, store, namespace, &path, &theirs).await?;
+        return Ok(Synced::Refused);
+    }
+    write_body(deps, org, store, ours_sha, ours_body).await?;
+    let merged_sha = sha256_hex(&merged);
+    write_body(deps, org, store, &merged_sha, &merged).await?;
+    put_live(deps, org, store, namespace, &path, &merged).await?;
+    let version = record_version(
+        deps,
+        principal,
+        org,
+        store,
+        rows::NewVersion {
+            path,
+            namespace: namespace.to_owned(),
+            sha256: Some(merged_sha),
+            size_bytes: merged.len() as i64,
+            deleted: false,
+            task_id,
+            session_id,
+            author: principal.sub(),
+        },
+        None,
+        json!({"op": op, "base": base_sha, "theirs": theirs_sha, "ours": ours_sha}),
+    )
+    .await?;
+    Ok(Synced::Merged(version))
+}
+
+/// Writes the body the store kept to a document's live key, which a sync
+/// upload had overwritten with the mount's copy.
+async fn put_live(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &str,
+    namespace: &str,
+    path: &str,
+    body: &Bytes,
+) -> Result<(), Problem> {
+    let (_, objects) = object_store(deps, org).await?;
+    objects
+        .put(
+            &ObjectPath::from(memory::live_key(store, namespace, path)),
+            body.clone().into(),
+        )
+        .await
+        .map_err(|err| *unavailable(err))?;
+    Ok(())
 }
 
 /// Asks a running pod's sidecar to sync its memory mounts now (§11c.3).
