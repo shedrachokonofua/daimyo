@@ -571,18 +571,36 @@ pub async fn write_memory(
     user: Option<&str>,
     request_id: Option<&str>,
 ) -> Result<MemoryView, Problem> {
+    let namespace = requested_namespace(user)?;
+    write_in_namespace(
+        deps, principal, store, path, content, &namespace, request_id,
+    )
+    .await
+}
+
+/// [`write_memory`] into a namespace already resolved by
+/// [`requested_namespace`]: a dream's approval writes the namespace its row
+/// recorded rather than naming a user again.
+pub(crate) async fn write_in_namespace(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+    content: &[u8],
+    namespace: &str,
+    request_id: Option<&str>,
+) -> Result<MemoryView, Problem> {
     let org = principal.org().clone();
-    let row = authorize_request(
+    let row = authorize_namespace(
         deps,
         principal,
         &org,
         store,
-        user,
+        namespace,
         Action::MemoryWrite,
         request_id,
     )
     .await?;
-    let namespace = requested_namespace(user)?;
     let path = memory::validate_path(path).map_err(|err| invalid(err.to_string()))?;
     if content.len() > memory::MAX_DOC_BYTES {
         return Err(Problem::new(ProblemKind::QuotaExceeded)
@@ -639,7 +657,7 @@ pub async fn write_memory(
         &row.name,
         rows::NewVersion {
             path: path.clone(),
-            namespace: namespace.clone(),
+            namespace: namespace.to_owned(),
             sha256: Some(sha.clone()),
             size_bytes: content.len() as i64,
             deleted: false,
@@ -662,18 +680,31 @@ pub async fn delete_memory(
     user: Option<&str>,
     request_id: Option<&str>,
 ) -> Result<MemoryView, Problem> {
+    let namespace = requested_namespace(user)?;
+    delete_in_namespace(deps, principal, store, path, &namespace, request_id).await
+}
+
+/// [`delete_memory`] in a namespace already resolved by
+/// [`requested_namespace`] (see [`write_in_namespace`]).
+pub(crate) async fn delete_in_namespace(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+    namespace: &str,
+    request_id: Option<&str>,
+) -> Result<MemoryView, Problem> {
     let org = principal.org().clone();
-    let row = authorize_request(
+    let row = authorize_namespace(
         deps,
         principal,
         &org,
         store,
-        user,
+        namespace,
         Action::MemoryDelete,
         request_id,
     )
     .await?;
-    let namespace = requested_namespace(user)?;
     let path = memory::validate_path(path).map_err(|err| invalid(err.to_string()))?;
     let (task_id, session_id) = attribution(deps, principal).await?;
     record_version(
@@ -683,7 +714,7 @@ pub async fn delete_memory(
         &row.name,
         rows::NewVersion {
             path: path.clone(),
-            namespace: namespace.clone(),
+            namespace: namespace.to_owned(),
             sha256: None,
             size_bytes: 0,
             deleted: true,
@@ -1505,15 +1536,29 @@ async fn authorize_request(
     action: Action,
     request_id: Option<&str>,
 ) -> Result<rows::StoreRow, Problem> {
+    let namespace = requested_namespace(user)?;
+    authorize_namespace(deps, principal, org, store, &namespace, action, request_id).await
+}
+
+/// Authorizes one action on a store's `namespace`, reading the store's project
+/// first.
+async fn authorize_namespace(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    store: &str,
+    namespace: &str,
+    action: Action,
+    request_id: Option<&str>,
+) -> Result<rows::StoreRow, Problem> {
     let name = memory::validate_store(store).map_err(|err| invalid(err.to_string()))?;
     let row = load_store(deps, org, &name).await?;
-    let namespace = requested_namespace(user)?;
     let context = match principal {
         Principal::Workload { .. } => task_context(deps, principal).await,
         _ => AuthzContext::default(),
     };
     authorize(
-        deps, principal, &row, &namespace, action, &context, request_id,
+        deps, principal, &row, namespace, action, &context, request_id,
     )
     .await?;
     Ok(row)
@@ -1861,7 +1906,7 @@ fn audit_resource(org: &OrgName, store: &str, namespace: &str, path: Option<&str
 /// `users/<person>` directory, the one `users/<person>/` files use (§11c.2).
 /// The baseline `forbid` keeps it out of anyone else's, so the namespace is
 /// checked by policy rather than by this function.
-fn requested_namespace(user: Option<&str>) -> Result<String, Problem> {
+pub(crate) fn requested_namespace(user: Option<&str>) -> Result<String, Problem> {
     let Some(sub) = user else {
         return Ok(String::new());
     };

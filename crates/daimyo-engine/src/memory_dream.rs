@@ -760,8 +760,8 @@ async fn dream_input(
     since: Option<DateTime<Utc>>,
     instructions: Option<&str>,
 ) -> Result<Value, Problem> {
-    let (documents, documents_cut) = documents_of(deps, org, store).await?;
-    let (transcripts, transcripts_cut) = transcripts_of(deps, org, store, since).await?;
+    let (documents, documents_cut) = documents_of(deps, org, store, namespace).await?;
+    let (transcripts, transcripts_cut) = transcripts_of(deps, org, store, namespace, since).await?;
     let mut input = Map::new();
     input.insert("store".to_owned(), json!(store.name));
     input.insert("project".to_owned(), json!(store.project));
@@ -893,6 +893,34 @@ async fn transcripts_of(
         entries.push(Value::Object(entry));
     }
     Ok((entries, truncated))
+}
+
+/// The `sub` a transcript belongs to: the owner of a session, or the
+/// principal that started a task. `None` when the row no longer exists or its
+/// id is not one.
+async fn transcript_owner(
+    deps: &EngineDeps,
+    kind: &str,
+    id: &str,
+) -> Result<Option<String>, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    if kind == "session" {
+        let Ok(id) = id.parse() else { return Ok(None) };
+        let row = daimyo_store::sessions::get(&mut tx, &id)
+            .await
+            .map_err(unavailable)?;
+        return Ok(row.map(|session| session.owner));
+    }
+    let Ok(id) = id.parse::<TaskId>() else {
+        return Ok(None);
+    };
+    let row = tasks::get(&mut tx, &id).await.map_err(unavailable)?;
+    Ok(row.and_then(|task| {
+        task.trigger
+            .get("by")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }))
 }
 
 /// The agents of the store's project whose spec mounts the store (§11c.3).

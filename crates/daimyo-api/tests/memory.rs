@@ -2210,3 +2210,143 @@ async fn memory_audit_rows_name_their_store_in_the_spec_form() {
         );
     }
 }
+
+/// The body of the document `path` of `store` in the namespace `query`
+/// selects (`""` for the shared one, `&user=alice` for hers), as `token`.
+async fn doc_text(fixture: &Fixture, token: &str, store: &str, path: &str, query: &str) -> String {
+    let read = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/{store}/memories/{path}?org={ORG}{query}"),
+            Some(token),
+            None,
+        ))
+        .await;
+    assert_eq!(read.status(), StatusCode::OK, "{path}{query}");
+    String::from_utf8(raw_body(read).await).expect("the document is text")
+}
+
+/// A dream that names a person consolidates that person's namespace and
+/// nothing else (§11c.3): the dreamer is given only her documents, approval
+/// writes only into her directory, and nobody else may start one over it.
+#[tokio::test]
+async fn a_per_user_dream_reads_and_writes_only_that_persons_namespace() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    let bob = fixture.token("bob");
+    create_store(&fixture, &alice, "notes").await;
+    write_doc(&fixture, &alice, "notes", "runbook.md", "shared text").await;
+    for (token, person, text) in [(&alice, "alice", "alice v1"), (&bob, "bob", "bob v1")] {
+        let written = fixture
+            .call(raw_request(
+                "PUT",
+                &user_memory_url("notes", "todo.md", person),
+                token,
+                text.as_bytes().to_vec(),
+            ))
+            .await;
+        assert_eq!(written.status(), StatusCode::OK);
+    }
+
+    // Bob may not dream over alice's directory.
+    let refused = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            Some(&bob),
+            Some(json!({ "user": "alice" })),
+        ))
+        .await;
+    assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
+
+    let started = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            Some(&alice),
+            Some(json!({ "user": "user:alice" })),
+        ))
+        .await;
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    let body = json_body(started).await;
+    assert_eq!(body["namespace"], json!("users/alice"), "{body}");
+    let id = body["id"].as_str().expect("the dream has an id").to_owned();
+
+    // The dreamer was handed her documents only: not the shared one, not bob's.
+    let task =
+        TaskId::new(body["task"].as_str().expect("the dream has a task")).expect("a task id");
+    let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+    let input = daimyo_store::tasks::get(&mut tx, &task)
+        .await
+        .expect("the task reads")
+        .expect("the dreamer task exists")
+        .input;
+    assert_eq!(
+        input["documents"],
+        json!([{ "path": "todo.md", "content": "alice v1" }]),
+        "{input}"
+    );
+    let candidate = json!([
+        { "path": "todo.md", "action": "write", "sizeBytes": 8, "content": "alice v2", "note": "merged" },
+        { "path": "runbook.md", "action": "delete", "note": "not hers to delete" },
+    ]);
+    let recorded =
+        daimyo_store::memory::set_dream_candidate(&mut tx, ORG, &id, &candidate, None, "candidate")
+            .await
+            .expect("the candidate set is recorded");
+    assert!(recorded, "the dream was still running");
+    tx.commit().await.expect("the transaction commits");
+
+    // Bob may not decide it either.
+    let decided = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-dreams/{id}:approve?org={ORG}"),
+            Some(&bob),
+            Some(json!({})),
+        ))
+        .await;
+    assert_problem(decided, StatusCode::FORBIDDEN, "policy-denied").await;
+    let approved = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-dreams/{id}:approve?org={ORG}"),
+            Some(&alice),
+            Some(json!({})),
+        ))
+        .await;
+    let status = approved.status();
+    let raw = raw_body(approved).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+
+    // Her document changed; the shared runbook the candidate named for
+    // deletion is a path of another namespace and stays; bob's is untouched.
+    assert_eq!(
+        doc_text(&fixture, &alice, "notes", "todo.md", "&user=alice").await,
+        "alice v2"
+    );
+    assert_eq!(
+        doc_text(&fixture, &alice, "notes", "runbook.md", "").await,
+        "shared text"
+    );
+    assert_eq!(
+        doc_text(&fixture, &bob, "notes", "todo.md", "&user=bob").await,
+        "bob v1"
+    );
+    let shared = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    let listed = json_body(shared).await;
+    let paths: Vec<&str> = listed["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|item| item["path"].as_str())
+        .collect();
+    assert_eq!(paths, ["runbook.md"], "{listed}");
+}
