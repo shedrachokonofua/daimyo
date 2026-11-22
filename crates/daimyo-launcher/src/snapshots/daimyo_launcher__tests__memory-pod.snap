@@ -231,7 +231,7 @@ spec:
           readOnly: false
         - mountPath: /memory/notes
           name: mem-notes-ab5a
-          readOnly: true
+          readOnly: false
   restartPolicy: Never
   runtimeClassName: kata
   securityContext:

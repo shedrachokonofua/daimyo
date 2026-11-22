@@ -1017,26 +1017,23 @@ async fn the_memory_sync_result_line_is_one_json_object() {
 }
 
 #[tokio::test]
-async fn the_memory_sync_subcommand_syncs_once_without_a_running_syncer() {
-    // The running sidecar mounts no memory, so `/memory/sync` cannot answer:
-    // the command syncs its grants itself, replacing as before merging.
-    let rig = rig(None).await;
+async fn a_one_shot_sync_replaces_as_before_merging() {
+    // `memory-sync` falls back to this when the pod's syncer cannot answer:
+    // it only knows the launch baseline, so it claims no base version and
+    // the engine replaces rather than merges.
+    let rig = rig(Some(Rig::agent_memory())).await;
     std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
-    let file = rig.grants_file(&rig.grants(Some(rig.memory(MemoryAccess::Write, vec![]))));
+    let mut syncer =
+        Syncer::one_shot(rig.memory(MemoryAccess::Write, vec![baseline_doc("a.md", "old")]));
 
-    memory::sync_command(&["--grants".into(), file.display().to_string()])
-        .await
-        .unwrap();
+    let result = syncer.sync_once().await;
 
-    let seen = rig.s3.requests.all();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].method, "PUT");
-    assert_eq!(seen[0].path, format!("/{BUCKET}/{PREFIX}a.md"));
+    assert_eq!(result.uploaded, 1, "{result:?}");
     let syncs = rig.api.requests.ending_with(":sync");
     assert_eq!(syncs.len(), 1);
-    assert_eq!(syncs[0].path, "/v1/memory-stores/notes:sync");
     let report: Value = serde_json::from_slice(&syncs[0].body).unwrap();
     assert!(report.get("known").is_none(), "{report}");
+    assert!(report["changes"][0].get("baseSha256").is_none(), "{report}");
 
     // An unknown argument is refused.
     let error = memory::sync_command(&["--nonsense".into()])
