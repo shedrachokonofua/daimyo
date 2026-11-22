@@ -598,7 +598,7 @@ pub async fn write_memory(
         .engine_tx()
         .await
         .map_err(|err| *unavailable(err))?;
-    let current = rows::get_document(&mut tx, org.as_str(), &row.name, &namespace, &path)
+    let current = rows::get_document(&mut tx, org.as_str(), &row.name, namespace, &path)
         .await
         .map_err(|err| *unavailable(err))?;
     if let Some(current) = &current

@@ -367,6 +367,10 @@ pub struct DreamDoc {
     /// The dreamer to run, as `<project>/<agent>.<operation>`. Absent, the
     /// built-in `dreamer` runs on the server's `[memory] dreamerModel` (§11c.3).
     pub agent: Option<String>,
+    /// The person whose namespace of the store the dream consolidates, as
+    /// their `sub` or bare name, the way the other memory requests name it.
+    /// Absent, the dream consolidates the shared namespace.
+    pub user: Option<String>,
 }
 
 /// `POST /v1/orgs/{org}/memory-stores` — create a store (§11c.3).
@@ -996,6 +1000,7 @@ pub async fn dream_memory(
             instructions: None,
             auto_apply: None,
             agent: None,
+            user: None,
         }
     } else {
         match parse_body(&body) {
@@ -1011,6 +1016,7 @@ pub async fn dream_memory(
         &state.engine,
         &principal,
         &store,
+        request.user.as_deref(),
         since,
         request.instructions.as_deref(),
         request.auto_apply.unwrap_or(false),

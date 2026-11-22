@@ -12,9 +12,10 @@
 //! the store until [`approve`] writes the entries as new memory versions
 //! (state `applied`), or [`deny`] refuses them (state `denied`).
 //!
-//! A dream consolidates the store's shared namespace (`""`); per-user
-//! namespaces are outside what one dream names, so a candidate set carries no
-//! namespace and applies to the shared one (§11c.3).
+//! A dream consolidates one namespace of the store: the shared one (`""`) by
+//! default, or one person's `users/<person>` when the request names a `user`
+//! (§11c.3). The dream row and its candidate set record that namespace, so
+//! [`approve`] writes the new versions into it and nowhere else.
 #![allow(clippy::result_large_err)]
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -36,7 +37,7 @@ use tracing::warn;
 
 use crate::admission::Admission;
 use crate::deps::EngineDeps;
-use crate::memory::{delete_memory, write_memory};
+use crate::memory::{delete_in_namespace, requested_namespace, write_in_namespace};
 use crate::memory_index::{org_objects, read_object_in, version_body};
 use crate::view::CreateTask;
 
@@ -53,6 +54,9 @@ pub struct DreamView {
     pub id: String,
     /// The store it consolidates.
     pub store: String,
+    /// The namespace it consolidates: empty for the store's shared namespace,
+    /// `users/<person>` for one person's.
+    pub namespace: String,
     /// `pending`, `running`, `candidate`, `applying`, `applied`, `denied`,
     /// `failed` or `canceled`.
     pub state: String,
@@ -76,27 +80,36 @@ pub struct DreamView {
 /// only through [`approve`], or as soon as it is recorded when `auto_apply` is
 /// set (§11c.3).
 ///
+/// `user` names a per-user namespace the way the other memory requests do: the
+/// caller's `sub`, or that person's bare name, both addressing
+/// `users/<person>`. The dream then reads that namespace's documents, and only
+/// the transcripts of tasks that person started and sessions that person owns.
+/// Absent, the dream consolidates the shared namespace.
+///
 /// `since` opens the transcript window that far back; `instructions` is what
 /// the requester asks the dreamer to look for. `agent` names the dreamer as
 /// `<project>/<agent>.<operation>`; without it the built-in `dreamer` runs on
 /// the server's `[memory] dreamerModel` (§11c.3). The caller must be permitted
-/// `memory::dream` on the store, which this audits like every other memory
-/// decision. The dreamer task runs as the caller, so admission authorizes and
-/// accounts it like any other task.
+/// `memory::dream` on the namespace, which this audits like every other memory
+/// decision; the baseline policy keeps a per-user namespace to its person. The
+/// dreamer task runs as the caller, so admission authorizes and accounts it
+/// like any other task.
 ///
 /// # Errors
 ///
 /// Returns `not-found` for an unknown store, `policy-denied` when the caller
-/// may not dream, `invalid-input` for a malformed `agent`, a store name that
-/// is no store name, or the built-in dreamer when the server names no
-/// `[memory] dreamerModel` (`no dreamer model configured`), and `unavailable`
-/// when the bucket or database cannot be read. A dream whose input could not
-/// be built or whose task could not be started is recorded `failed`, and the
-/// cause is returned.
+/// may not dream over the namespace, `invalid-input` for a malformed `agent`
+/// or `user`, a store name that is no store name, or the built-in dreamer when
+/// the server names no `[memory] dreamerModel` (`no dreamer model
+/// configured`), and `unavailable` when the bucket or database cannot be read.
+/// A dream whose input could not be built or whose task could not be started
+/// is recorded `failed`, and the cause is returned.
+#[allow(clippy::too_many_arguments)]
 pub async fn start(
     deps: &EngineDeps,
     principal: &Principal,
     store: &str,
+    user: Option<&str>,
     since: Option<ChronoDuration>,
     instructions: Option<&str>,
     auto_apply: bool,
@@ -105,8 +118,9 @@ pub async fn start(
     let org = principal.org().clone();
     let name =
         daimyo_types::memory::validate_store(store).map_err(|err| invalid(err.to_string()))?;
+    let namespace = requested_namespace(user)?;
     let row = load_store(deps, &org, &name).await?;
-    authorize_dream(deps, principal, &org, &row, "").await?;
+    authorize_dream(deps, principal, &org, &row, &namespace).await?;
     let (project, agent, operation) = match agent {
         Some(spec) => parse_dreamer(spec)?,
         None => builtin_dreamer(deps, &row)?,
@@ -124,7 +138,7 @@ pub async fn start(
                 org_id: org.as_str().to_owned(),
                 store: name.clone(),
                 project: row.project.clone(),
-                namespace: String::new(),
+                namespace: namespace.clone(),
                 since: since_at,
                 instructions: instructions.map(str::to_owned),
                 auto_apply,
@@ -135,7 +149,7 @@ pub async fn start(
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
     }
-    let input = match dream_input(deps, &org, &row, since_at, instructions).await {
+    let input = match dream_input(deps, &org, &row, &namespace, since_at, instructions).await {
         Ok(input) => input,
         Err(problem) => return Err(fail(deps, &org, &id, problem).await),
     };
@@ -179,6 +193,7 @@ pub async fn start(
     Ok(DreamView {
         id,
         store: name,
+        namespace,
         state: "running".to_owned(),
         created_at,
         task: Some(task.id),
@@ -278,19 +293,19 @@ pub async fn approve(
                     .get("content")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                write_memory(
+                write_in_namespace(
                     deps,
                     principal,
                     &dream.store,
                     path,
                     content.as_bytes(),
-                    None,
+                    &dream.namespace,
                     None,
                 )
                 .await
                 .map(|_| ())
             }
-            _ => delete_entry(deps, principal, &dream.store, path).await,
+            _ => delete_entry(deps, principal, &dream.store, &dream.namespace, path).await,
         };
         match done {
             Ok(()) => applied += 1,
@@ -378,19 +393,22 @@ async fn delete_entry(
     deps: &EngineDeps,
     principal: &Principal,
     store: &str,
+    namespace: &str,
     path: &str,
 ) -> Result<(), Problem> {
     let org = principal.org().clone();
     let live = {
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-        rows::get_document(&mut tx, org.as_str(), store, "", path)
+        rows::get_document(&mut tx, org.as_str(), store, namespace, path)
             .await
             .map_err(unavailable)?
     };
     match live {
-        Some(doc) if !doc.deleted => delete_memory(deps, principal, store, path, None, None)
-            .await
-            .map(|_| ()),
+        Some(doc) if !doc.deleted => {
+            delete_in_namespace(deps, principal, store, path, namespace, None)
+                .await
+                .map(|_| ())
+        }
         _ => Ok(()),
     }
 }
@@ -738,6 +756,7 @@ async fn dream_input(
     deps: &EngineDeps,
     org: &OrgName,
     store: &rows::StoreRow,
+    namespace: &str,
     since: Option<DateTime<Utc>>,
     instructions: Option<&str>,
 ) -> Result<Value, Problem> {
@@ -760,16 +779,18 @@ async fn dream_input(
     Ok(Value::Object(input))
 }
 
-/// The store's live documents as the dreamer reads them: path and body,
-/// capped at the mount total, and whether the cap cut one off.
+/// The live documents of one namespace of the store as the dreamer reads
+/// them: path and body, capped at the mount total, and whether the cap cut one
+/// off.
 async fn documents_of(
     deps: &EngineDeps,
     org: &OrgName,
     store: &rows::StoreRow,
+    namespace: &str,
 ) -> Result<(Vec<Value>, bool), Problem> {
     let manifest = {
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-        rows::manifest(&mut tx, org.as_str(), &store.name, "")
+        rows::manifest(&mut tx, org.as_str(), &store.name, namespace)
             .await
             .map_err(unavailable)?
     };
@@ -790,11 +811,16 @@ async fn documents_of(
 
 /// The archived transcripts the dream reads: the tasks and sessions of the
 /// agents that mount the store, newest first, at most
-/// `memory_dream_transcripts` of them (§11c.3).
+/// `memory_dream_transcripts` of them (§11c.3). A dream over one person's
+/// namespace reads only the sessions that person owns and the tasks that
+/// person started, so nobody else's conversation reaches their memory; a
+/// transcript whose task or session row is gone cannot be attributed and is
+/// left out.
 async fn transcripts_of(
     deps: &EngineDeps,
     org: &OrgName,
     store: &rows::StoreRow,
+    namespace: &str,
     since: Option<DateTime<Utc>>,
 ) -> Result<(Vec<Value>, bool), Problem> {
     let agents = mounting_agents(deps, org, store).await?;
@@ -835,6 +861,16 @@ async fn transcripts_of(
         }
     }
     found.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+    if let Some(person) = namespace.strip_prefix("users/") {
+        let owner = format!("user:{person}");
+        let mut owned = Vec::with_capacity(found.len());
+        for entry in found {
+            if transcript_owner(deps, entry.2, &entry.3).await?.as_deref() == Some(owner.as_str()) {
+                owned.push(entry);
+            }
+        }
+        found = owned;
+    }
     let limit = deps.cfg.memory_dream_transcripts.max(0) as usize;
     let truncated = found.len() > limit;
     found.truncate(limit);
@@ -1043,6 +1079,7 @@ fn view_of(dream: &rows::DreamRow) -> DreamView {
     DreamView {
         id: dream.id.clone(),
         store: dream.store.clone(),
+        namespace: dream.namespace.clone(),
         state: dream.state.clone(),
         created_at: dream.created_at,
         task: dream

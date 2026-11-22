@@ -2205,6 +2205,10 @@ pub struct DreamDoc {
     pub id: String,
     /// The store it dreams over.
     pub store: String,
+    /// The namespace it consolidates: empty for the shared one,
+    /// `users/<person>` for one person's.
+    #[serde(default)]
+    pub namespace: String,
     /// The dream's state: pending, running, candidate, applied, denied or
     /// failed.
     pub state: String,
@@ -2420,6 +2424,7 @@ pub async fn memory(
             action: None,
             org: action_org,
             store,
+            user,
             since,
             apply,
         } => {
@@ -2430,6 +2435,9 @@ pub async fn memory(
             let mut body = json!({});
             if let Some(since) = &since {
                 body["since"] = json!(since);
+            }
+            if let Some(user) = &user {
+                body["user"] = json!(user);
             }
             if apply {
                 body["autoApply"] = json!(true);

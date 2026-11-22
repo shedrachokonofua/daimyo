@@ -1375,11 +1375,15 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
             }),
         ),
         "memory_dream" => (
-            "Dreams a memory store: consolidates its documents and recent transcripts into a candidate version set (§11c.3).",
+            "Dreams a memory store: consolidates the documents of its shared namespace, or of one person's when `user` is given, and recent transcripts into a candidate version set (§11c.3).",
             json!({
                 "type": "object",
                 "properties": {
                     "store": { "type": "string" },
+                    "user": {
+                        "type": "string",
+                        "description": "dream over this person's namespace of the store instead of the shared one: their `sub` or bare name. Only their own sessions and tasks are read.",
+                    },
                     "since": {
                         "type": "string",
                         "description": "how far back to read transcripts: one unit like 7d, 24h, 30m",
@@ -3121,6 +3125,7 @@ struct MemorySearchArgs {
 #[serde(rename_all = "camelCase")]
 struct MemoryDreamArgs {
     store: String,
+    user: Option<String>,
     since: Option<String>,
     instructions: Option<String>,
     auto_apply: Option<bool>,
@@ -3290,6 +3295,7 @@ async fn memory_dream(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
         &state.engine,
         principal,
         &args.store,
+        args.user.as_deref(),
         since,
         args.instructions.as_deref(),
         args.auto_apply.unwrap_or(false),
@@ -3299,6 +3305,7 @@ async fn memory_dream(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
     Ok(json!({
         "id": dream.id,
         "store": dream.store,
+        "namespace": dream.namespace,
         "state": dream.state,
         "createdAt": dream.created_at,
         "task": dream.task.map(|task| task.to_string()),

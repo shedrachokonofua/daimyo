@@ -877,6 +877,11 @@ pub enum MemoryAction {
         org: Option<String>,
         /// The store to dream over.
         store: Option<String>,
+        /// Dream over this person's namespace of the store instead of the
+        /// shared one: their `sub` or bare name, e.g. `shdrch`. Only that
+        /// person's sessions and tasks are read.
+        #[arg(long)]
+        user: Option<String>,
         /// How far back to read transcripts, e.g. `7d`.
         #[arg(long)]
         since: Option<String>,
