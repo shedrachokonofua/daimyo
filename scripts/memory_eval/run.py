@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 from . import judge
@@ -55,6 +56,14 @@ def run_case(case: Case, arm, judge_llm: Llm, judge_model: str) -> list[dict]:
             rows.append(row)
     finally:
         arm.cleanup(case, prepared)
+    # A run of long cases is silent for hours otherwise.
+    graded = [row for row in rows if row["error"] is None]
+    print(
+        f"{arm.name} {case.id}: {sum(1 for row in graded if row['correct'])}/{len(graded)} correct, "
+        f"{len(rows) - len(graded)} errored",
+        file=sys.stderr,
+        flush=True,
+    )
     return rows
 
 

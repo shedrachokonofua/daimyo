@@ -88,6 +88,18 @@ stay on the harness `[harness.images]` pins. A dreamer on a harness older
 than `be1a00c` returns the file value unread, which `candidates_of` refuses
 (`candidate <path> has no content`) and the dream fails, so `dreamerImage`
 and the server move together.
+On it the same namespace's dream ran 22 minutes and its check 3: ten
+documents written through file values (92 KB, the largest 23.7 KB), 32
+deleted, six lines kept in `kept.md`. Read against the 42 old documents by a
+model (`moira/balanced`, one call per old document), 36 of them had one
+clause the new set no longer held and six calls returned no answer. For
+those six, each of their 352 tokens that carry a number was looked for in
+the new set: 340 stand there word for word, five reworded (`#104` as
+`Suite 104`), and seven are gone with the line otherwise kept: four times of
+day on dated quotes, the hours of a past event, an approximate date beside
+the reminder date that was kept, and the heading of a shortlist a later
+conversation replaced. The set was applied at 17:37 UTC on 2026-11-23: 42
+documents and 81 KB became 11 and 92 KB.
 
 Rollback of 137 to 136 needs the sidecar and server together: server 137
 passes `--list-file` to the sidecar for a long list, which sidecar `0143d79`

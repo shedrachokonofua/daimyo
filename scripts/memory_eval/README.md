@@ -20,7 +20,8 @@ Every arm answers the same probes with the same answering model, and one judge m
 |---|---|---|
 | `full-context` | The answering model, given the whole history. | What the model does with everything in front of it, and what that costs. |
 | `raw-search` | The answering model, given the 20 turns BM25 ranks best for the question. | What plain search over the raw conversation gets. |
-| `memory` | Daimyo: the history is filed as past sessions of a throwaway person (`POST .../sessions:import`), a dream of that person's namespace consolidates it and applies itself, and the test agent answers in a fresh session with its memory mount. | What the product does. |
+| `memory` | Daimyo: the history is filed as past sessions of a throwaway person (`POST .../sessions:import`), a dream of that person's namespace consolidates it and applies itself, and the test agent answers in a fresh session with its memory mount. | What the product does once a night has passed. |
+| `observed` | The same, with an observation in place of the dream: the observer notes what the history adds in the person's journal, and the agent answers from that. Its persons are named `eval-<run>-o-…`, so it runs beside `memory` in one run. | What the product does the same day, before any dream. |
 
 A memory score means something only beside the other two on the same cases.
 

@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import bm25, canary, judge, longmemeval, private, report
-from .arms import FullContext, Memory, RawSearch
+from .arms import FullContext, Memory, Observed, RawSearch
 from .cases import Case, Probe, Session, Turn, render_history
 from .daimyo import DaimyoError, Venue
 from .llm import Reply
@@ -188,8 +188,8 @@ class FakeDaimyo:
         FakeDaimyo.calls.append(("import", self.person, len(sessions)))
         return len(sessions)
 
-    def dream(self) -> dict:
-        FakeDaimyo.calls.append(("dream", self.person))
+    def dream(self, kind: str = "dream") -> dict:
+        FakeDaimyo.calls.append((kind, self.person))
         if FakeDaimyo.dream_state == "raise":
             raise DaimyoError("POST :dream: HTTP 503")
         return {"id": "d1", "state": FakeDaimyo.dream_state, "applied": 2, "error": None, "candidate": [{"path": "a"}]}
@@ -223,6 +223,14 @@ class MemoryArmTest(unittest.TestCase):
         person = "eval-r1-q-1"
         self.assertEqual(FakeDaimyo.calls[:2], [("import", person, 2), ("dream", person)])
         self.assertEqual(FakeDaimyo.calls[2], ("ask", person, "Assume today's date is 2023-06-01. Where do I live?"))
+
+    def test_the_observed_arm_observes_the_history_as_a_person_of_its_own(self) -> None:
+        arm = Observed(VENUE, "r1", client=FakeDaimyo)
+        prepared = arm.prepare(self.case)
+        self.assertIsNone(prepared["error"])
+        # Not the memory arm's person: both arms can run in one run.
+        person = "eval-r1-o-q-1"
+        self.assertEqual(FakeDaimyo.calls, [("import", person, 2), ("observation", person)])
 
     def test_a_dream_that_fails_makes_the_case_errored_and_nothing_is_asked(self) -> None:
         for state in ("failed", "raise"):

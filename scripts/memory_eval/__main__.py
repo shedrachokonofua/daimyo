@@ -9,13 +9,13 @@ import time
 from pathlib import Path
 
 from . import canary, longmemeval, otlp, private, report
-from .arms import FullContext, Memory, RawSearch
+from .arms import FullContext, Memory, Observed, RawSearch
 from .daimyo import PERSON_PREFIX, Daimyo, Venue
 from .llm import Llm
 from .run import run
 
 SUITES = ("longmemeval-s", "private", "canary")
-ARMS = ("full-context", "raw-search", "memory")
+ARMS = ("full-context", "raw-search", "memory", "observed")
 CACHE = Path(os.environ.get("MEMORY_EVAL_CACHE", Path.home() / ".cache" / "daimyo-memory-eval"))
 
 
@@ -64,8 +64,8 @@ def _run(args) -> int:
     unknown = [name for name in names if name not in ARMS]
     if unknown:
         sys.exit(f"unknown arm: {', '.join(unknown)}")
-    if args.suite == "canary" and names != ["memory"]:
-        sys.exit("the canary suite runs the memory arm only: the other arms never see the planted history")
+    if args.suite == "canary" and any(name not in ("memory", "observed") for name in names):
+        sys.exit("the canary suite runs the memory arms only: the other arms never see the planted history")
     llm = Llm(_env("LITELLM_BASE_URL"), _env("LITELLM_API_KEY"))
     run_id = args.run or time.strftime("%Y%m%d%H%M%S")
     arms = []
@@ -79,7 +79,7 @@ def _run(args) -> int:
             # The store has to exist before a dream of it can start, and the
             # first run is what creates it.
             Daimyo(venue, f"{PERSON_PREFIX}{run_id}-setup").ensure_store()
-            arms.append(Memory(venue, run_id))
+            arms.append(Observed(venue, run_id) if name == "observed" else Memory(venue, run_id))
     cases = _cases(args)
     rows = run(cases, arms, llm, args.judge_model, args.concurrency)
     meta = {

@@ -80,13 +80,18 @@ class RawSearch(FullContext):
 
 class Memory:
     name = "memory"
+    # What upkeep run stands between the history and the question: the
+    # nightly dream here, the observation in `Observed`.
+    kind = "dream"
+    # Keeps the persons of two memory arms of one run apart.
+    tag = ""
 
     def __init__(self, venue: Venue, run: str, client=Daimyo) -> None:
         self.venue, self.run, self.client = venue, run, client
 
     def person(self, case: Case, role: str = "") -> str:
         slug = "".join(ch if ch.isalnum() else "-" for ch in case.id.lower())
-        return f"eval-{self.run}-{slug}{role}"
+        return f"eval-{self.run}-{self.tag}{slug}{role}"
 
     def prepare(self, case: Case) -> dict:
         """Files the history and dreams it. A failure is kept, and every probe of the case errors."""
@@ -96,11 +101,11 @@ class Memory:
             if case.planted:
                 other = self.client(self.venue, self.person(case, "-other"))
                 other.import_sessions(list(case.planted))
-                prepared["planted_dream"] = other.dream().get("state")
+                prepared["planted_dream"] = other.dream(self.kind).get("state")
             me = self.client(self.venue, self.person(case))
             prepared["client"] = me
             prepared["imported"] = me.import_sessions(list(case.sessions))
-            dream = me.dream()
+            dream = me.dream(self.kind)
             prepared["dream"] = {key: dream.get(key) for key in ("id", "state", "applied", "error")}
             # A dream that proposes nothing stays a candidate with an empty set.
             nothing_proposed = dream.get("state") == "candidate" and not dream.get("candidate")
@@ -137,3 +142,13 @@ class Memory:
                 client.delete(path)
         except DaimyoError:
             pass
+
+
+class Observed(Memory):
+    """The history is observed, not dreamed: what a person said reaches the
+    agent as the journal lines the observer noted, as it does on the day it
+    is said, before any dream has filed them."""
+
+    name = "observed"
+    kind = "observation"
+    tag = "o-"

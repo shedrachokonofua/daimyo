@@ -128,12 +128,14 @@ class Daimyo:
                 raise
             self._call("PATCH", f"/v1/memory-stores/{v.store}?org={v.org}", {"upkeep": upkeep})
 
-    def dream(self, timeout: float = 5 * 3600.0) -> dict:
-        """Starts a dream of this person's namespace that applies itself; waits until it settles."""
+    def dream(self, kind: str = "dream", timeout: float = 5 * 3600.0) -> dict:
+        """Starts a dream, or with `kind` "observation" an observation, of this
+        person's namespace that applies itself; waits until it settles."""
         v = self.venue
-        started = self._call(
-            "POST", f"/v1/memory-stores/{v.store}:dream?org={v.org}", {"user": self.person, "autoApply": True}
-        )
+        body = {"user": self.person, "autoApply": True}
+        if kind != "dream":
+            body["kind"] = kind
+        started = self._call("POST", f"/v1/memory-stores/{v.store}:dream?org={v.org}", body)
         deadline = time.monotonic() + timeout
         dream = started
         waited_for_apply = 0
