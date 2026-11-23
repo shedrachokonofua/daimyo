@@ -19,7 +19,7 @@ use daimyo_engine::memory::{
     CreateStore, ListMemories, ListVersions, Matched, MemoryView, SearchHit, SearchQuery, StoreView,
 };
 use daimyo_types::ids::{OrgName, ProjectName};
-use daimyo_types::memory::{BaselineDoc, SyncChange, SyncRequest};
+use daimyo_types::memory::{BaselineDoc, DreamKind, SyncChange, SyncRequest};
 use daimyo_types::problem::{Problem, ProblemKind};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -190,6 +190,13 @@ pub struct UpkeepDoc {
     /// The IANA time zone `dreamAt` is read in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// Whether quiet conversations are observed: what they add is appended
+    /// to the namespace's journal the same day. Left out, it follows `dream`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observe: Option<bool>,
+    /// How many minutes a conversation has to be quiet before it is observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observe_after_minutes: Option<u32>,
 }
 
 impl From<UpkeepDoc> for daimyo_types::memory::Upkeep {
@@ -198,6 +205,8 @@ impl From<UpkeepDoc> for daimyo_types::memory::Upkeep {
             dream: doc.dream,
             dream_at: doc.dream_at,
             timezone: doc.timezone,
+            observe: doc.observe,
+            observe_after_minutes: doc.observe_after_minutes,
         }
     }
 }
@@ -208,6 +217,8 @@ impl From<daimyo_types::memory::Upkeep> for UpkeepDoc {
             dream: upkeep.dream,
             dream_at: upkeep.dream_at,
             timezone: upkeep.timezone,
+            observe: upkeep.observe,
+            observe_after_minutes: upkeep.observe_after_minutes,
         }
     }
 }
@@ -465,6 +476,10 @@ pub struct DreamDoc {
     /// their `sub` or bare name, the way the other memory requests name it.
     /// Absent, the dream consolidates the shared namespace.
     pub user: Option<String>,
+    /// `dream`, the default, or `observation`: the built-in observer notes
+    /// what the conversations since `since` add, in the namespace's journal
+    /// (§11c.3). An observation takes no `agent` and no `instructions`.
+    pub kind: Option<String>,
 }
 
 /// `POST /v1/orgs/{org}/memory-stores` — create a store (§11c.3).
@@ -1160,6 +1175,7 @@ pub async fn dream_memory(
             auto_apply: None,
             agent: None,
             user: None,
+            kind: None,
         }
     } else {
         match parse_body(&body) {
@@ -1171,20 +1187,53 @@ pub async fn dream_memory(
         Ok(since) => since,
         Err(problem) => return crate::problem_response(problem),
     };
-    match daimyo_engine::memory_dream::start(
-        &state.engine,
-        &principal,
-        &store,
-        request.user.as_deref(),
-        since,
-        request.instructions.as_deref(),
-        request.auto_apply.unwrap_or(false),
-        request.agent.as_deref(),
-    )
-    .await
-    {
+    let kind = match dream_kind(request.kind.as_deref()) {
+        Ok(kind) => kind,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    let started = match kind {
+        DreamKind::Dream => {
+            daimyo_engine::memory_dream::start(
+                &state.engine,
+                &principal,
+                &store,
+                request.user.as_deref(),
+                since,
+                request.instructions.as_deref(),
+                request.auto_apply.unwrap_or(false),
+                request.agent.as_deref(),
+            )
+            .await
+        }
+        DreamKind::Observation if request.agent.is_some() || request.instructions.is_some() => {
+            Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("an observation takes no agent and no instructions"))
+        }
+        DreamKind::Observation => {
+            daimyo_engine::memory_dream::observe(
+                &state.engine,
+                &principal,
+                &store,
+                request.user.as_deref(),
+                since,
+                request.auto_apply.unwrap_or(false),
+            )
+            .await
+        }
+    };
+    match started {
         Ok(dream) => dream_response(StatusCode::ACCEPTED, &dream),
         Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// The kind a request names: `dream` when it names none.
+fn dream_kind(kind: Option<&str>) -> Result<DreamKind, Problem> {
+    match kind {
+        None | Some("dream") => Ok(DreamKind::Dream),
+        Some("observation") => Ok(DreamKind::Observation),
+        Some(other) => Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail(format!("kind {other:?} is neither dream nor observation"))),
     }
 }
 
@@ -1198,6 +1247,8 @@ pub struct DreamsQuery {
     /// How many dreams, newest first, at most 50.
     #[serde(default = "default_limit")]
     pub limit: i64,
+    /// `dream`, the default, or `observation`: which runs to list.
+    pub kind: Option<String>,
 }
 
 /// `GET /v1/memory-stores/{store}/dreams` — the newest dreams of one
@@ -1225,11 +1276,16 @@ pub async fn list_dreams(
     Query(query): Query<DreamsQuery>,
 ) -> Response {
     let limit = usize::try_from(query.limit.max(1)).unwrap_or(1);
+    let kind = match dream_kind(query.kind.as_deref()) {
+        Ok(kind) => kind,
+        Err(problem) => return crate::problem_response(problem),
+    };
     match daimyo_engine::memory_dream::list(
         &state.engine,
         &principal,
         &path.store,
         query.user.as_deref(),
+        kind,
         limit,
     )
     .await

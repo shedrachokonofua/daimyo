@@ -38,6 +38,10 @@ pub const DREAMER_AGENT: &str = "dreamer";
 /// lost facts before it can be applied (§11c.3).
 pub const CHECKER_AGENT: &str = "memory-checker";
 
+/// The name of the built-in agent that notes what a namespace's new
+/// conversations add, for its journal (§11c.3).
+pub const OBSERVER_AGENT: &str = "memory-observer";
+
 /// The runner's operation: the script job.
 const RUNNER_OPERATION: &str = "job";
 
@@ -46,6 +50,9 @@ pub const DREAMER_OPERATION: &str = "dream";
 
 /// The checker's operation: find what a candidate set loses.
 pub const CHECKER_OPERATION: &str = "check";
+
+/// The observer's operation: note what conversations add.
+pub const OBSERVER_OPERATION: &str = "observe";
 
 /// The project the built-in agents' rows are filed under. They belong to no
 /// project: a run or dream in any project resolves to them.
@@ -56,6 +63,9 @@ const DREAMER_PROMPT: &str = include_str!("dreamer_prompt.txt");
 
 /// The checker's system prompt, shipped with the server (§11c.3).
 const CHECKER_PROMPT: &str = include_str!("checker_prompt.txt");
+
+/// The observer's system prompt, shipped with the server (§11c.3).
+const OBSERVER_PROMPT: &str = include_str!("observer_prompt.txt");
 
 /// The turns a dreamer may take. It reads every document and conversation
 /// file, a long one in several reads, keeps notes and writes each changed
@@ -69,7 +79,7 @@ const DREAMER_DEADLINE: &str = "4h";
 /// Whether `name` is the name of a platform agent. Such names are reserved:
 /// an `Agent` cannot use them.
 pub fn is_platform_agent(name: &str) -> bool {
-    name == RUNNER_AGENT || name == DREAMER_AGENT || name == CHECKER_AGENT
+    name == RUNNER_AGENT || name == DREAMER_AGENT || name == CHECKER_AGENT || name == OBSERVER_AGENT
 }
 
 /// The spec of the built-in runner compiled onto `image` (§11.5).
@@ -148,6 +158,25 @@ pub fn checker_spec(model: &str, budget_usd: f64) -> AgentSpec {
         CHECKER_OPERATION,
         check_input_schema(),
         check_output_schema(),
+        model,
+        budget_usd,
+    )
+}
+
+/// The spec of the built-in observer (§11c.3).
+///
+/// The same harness, tools and limits as the dreamer, on its own `model`
+/// (`[memory] observerModel`) and budget: it runs after every conversation,
+/// so it is given a faster model than the nightly dream. Its one operation
+/// takes the index a dream takes (`dream_input_schema`) and answers with
+/// journal entries (`observe_output_schema`).
+pub fn observer_spec(model: &str, budget_usd: f64) -> AgentSpec {
+    memory_agent_spec(
+        "Notes what a memory store's new conversations add (spec §11c.3).",
+        OBSERVER_PROMPT,
+        OBSERVER_OPERATION,
+        dream_input_schema(),
+        observe_output_schema(),
         model,
         budget_usd,
     )
@@ -267,6 +296,33 @@ fn check_input_schema() -> Value {
                 }
             },
             "conversations": {"type": "array"}
+        }
+    })
+}
+
+/// The JSON Schema of the observer's answer: `{entries: [{text, date, kind,
+/// about, conversation, unverified}], error?}`.
+fn observe_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["entries"],
+        "properties": {
+            "entries": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                        "text": {"type": "string", "minLength": 1},
+                        "date": {"type": "string"},
+                        "kind": {"type": "string"},
+                        "about": {"type": "array", "items": {"type": "string"}},
+                        "conversation": {"type": "string"},
+                        "unverified": {"type": "boolean"}
+                    }
+                }
+            },
+            "error": {"type": "string"}
         }
     })
 }

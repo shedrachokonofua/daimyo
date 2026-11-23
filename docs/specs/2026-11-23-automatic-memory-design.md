@@ -40,14 +40,15 @@ Archived transcripts (`sessions/<project>/<agent>/<yyyy>/<mm>/<id>/transcript.js
 
 ### 3.2 Observer
 
-After a session turn or a task ends, `completion.rs` already calls `memory_dream::on_terminal`. A sibling hook marks the session's stores as having unobserved transcript. The upkeep loop starts an observation for a `(store, namespace, session)` when its unobserved events pass `observeAfterTokens` (default 8,000) or the session has been idle `observeAfterIdle` (default 10 minutes), or it closed.
+As built (SPEC-0001 §11c.3, Upkeep): an observation is a run of the namespace recorded beside its dreams (`memory_dreams.kind = 'observation'`), so it is started, applied, reverted and retried by the code that does those for a dream, and it holds the namespace the way a dream does. The upkeep loop starts one for a namespace whose last conversation has been quiet for `observeAfterMinutes` (default 10) and ended after the last applied run of either kind started.
 
-- Input: the events since the session's cursor, `MEMORY.md`, today's journal, and `now`.
-- Output: `{entries: [{text, date, validFrom?, validUntil?, supersedes?, about?: [name], kind: fact|preference|plan|event|episode, turn}]}`. Dates are absolute; a relative date in the conversation is resolved against the turn's time. `about` names the people, organisations, projects or systems the entry concerns, as the conversation spells them.
-- The engine appends them to `journal/<yyyy-mm-dd>.md` in the namespace, one line each ending in its source (`session/turn`), through `write_in_namespace`. Appends from two sessions merge by line.
-- State: `memory_observations (org, store, namespace, session, through_seq)`.
-- An `episode` entry (goal, steps, outcome) is written for a task that ends; these go to the agent's `shared` mount when it has one (R§2.1 piece 12).
-- Events that are tool results or fetched content are passed marked as such; an entry drawn only from them carries `unverified` and is not promoted to `MEMORY.md` (R§1.9).
+- Input: the index a dreamer gets (the documents, among them `MEMORY.md` and the journal, and the conversations' turns since the last applied run), as files, and `now`.
+- Output: `{entries: [{text, date, kind: fact|preference|plan|event|decision|correction|result, about?: [name], conversation, unverified?}]}`. Dates are absolute; a relative date in the conversation is resolved against the turn's time. `about` names the people, organisations, projects or things the entry concerns, as the conversation spells them.
+- The engine appends them to `journal/<yyyy-mm-dd>.md` in the namespace, one line each ending in its source, as the observation's one candidate write.
+- State: none of its own. The cursor is the start of the last applied run, as for a dream.
+- An entry drawn only from tool results or fetched content carries `unverified`; the dreamer keeps the word with the fact (R§1.9).
+
+Differences from the first sketch, each for a reason: the trigger is quiet time only and not a token count, because a turn's archive is written when the turn ends and a long session is observed between its quiet spells anyway; the unit is the namespace and not the session, so two sessions that end together are noted in one run and never write the journal at once; `validFrom`, `validUntil` and `supersedes` wait for §3.6, which is what reads them; `episode` entries and the `shared` mount for them wait for §3.4's rules.
 
 ### 3.3 Index in the prompt
 

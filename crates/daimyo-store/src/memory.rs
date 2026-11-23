@@ -41,6 +41,7 @@ macro_rules! dream_row {
             applied: row.applied,
             error: row.error,
             created_by: row.created_by,
+            kind: row.kind,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -281,18 +282,29 @@ pub async fn conversation_ends(
     Ok(rows.into_iter().map(|row| (row.who, row.last)).collect())
 }
 
-/// The dreams of one namespace of a store created at or after `since`, as
-/// (state, when created), newest first.
+/// One dream of a namespace as the upkeep loop weighs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DreamSince {
+    /// `dream` or `observation`.
+    pub kind: String,
+    /// Its state.
+    pub state: String,
+    /// When it was started.
+    pub created_at: DateTime<Utc>,
+}
+
+/// The dreams and observations of one namespace of a store created at or
+/// after `since`, newest first.
 pub async fn dreams_since(
     conn: &mut PgConnection,
     org_id: &str,
     store: &str,
     namespace: &str,
     since: DateTime<Utc>,
-) -> Result<Vec<(String, DateTime<Utc>)>> {
+) -> Result<Vec<DreamSince>> {
     let rows = sqlx::query!(
         r#"
-        SELECT state, created_at
+        SELECT kind, state, created_at
         FROM memory_dreams
         WHERE org_id = $1 AND store = $2 AND namespace = $3 AND created_at >= $4
         ORDER BY created_at DESC
@@ -306,27 +318,35 @@ pub async fn dreams_since(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|row| (row.state, row.created_at))
+        .map(|row| DreamSince {
+            kind: row.kind,
+            state: row.state,
+            created_at: row.created_at,
+        })
         .collect())
 }
 
-/// When the newest applied dream of one namespace of a store was started;
-/// `None` when none was applied.
+/// When the newest applied run of one namespace of a store was started:
+/// of `kind` when one is named, else of either kind. `None` when none was
+/// applied.
 pub async fn last_applied_dream(
     conn: &mut PgConnection,
     org_id: &str,
     store: &str,
     namespace: &str,
+    kind: Option<&str>,
 ) -> Result<Option<DateTime<Utc>>> {
     let at = sqlx::query_scalar!(
         r#"
         SELECT MAX(created_at)
         FROM memory_dreams
         WHERE org_id = $1 AND store = $2 AND namespace = $3 AND state = 'applied'
+          AND ($4::text IS NULL OR kind = $4)
         "#,
         org_id,
         store,
         namespace,
+        kind,
     )
     .fetch_one(conn)
     .await?;
@@ -1098,6 +1118,9 @@ pub struct DreamRow {
     pub error: Option<String>,
     /// The principal that started it.
     pub created_by: String,
+    /// What it does: `dream` rewrites the namespace's documents,
+    /// `observation` appends to its journal.
+    pub kind: String,
     /// When it was started.
     pub created_at: DateTime<Utc>,
     /// When it last changed.
@@ -1125,6 +1148,8 @@ pub struct NewDream {
     pub auto_apply: bool,
     /// The principal starting it.
     pub created_by: String,
+    /// `dream` or `observation`.
+    pub kind: String,
 }
 
 /// Records a new dream.
@@ -1132,8 +1157,8 @@ pub async fn insert_dream(conn: &mut PgConnection, dream: &NewDream) -> Result<(
     sqlx::query!(
         r#"
         INSERT INTO memory_dreams
-            (id, org_id, store, project, namespace, since, instructions, auto_apply, created_by)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            (id, org_id, store, project, namespace, since, instructions, auto_apply, created_by, kind)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         "#,
         dream.id,
         dream.org_id,
@@ -1144,6 +1169,7 @@ pub async fn insert_dream(conn: &mut PgConnection, dream: &NewDream) -> Result<(
         dream.instructions,
         dream.auto_apply,
         dream.created_by,
+        dream.kind,
     )
     .execute(conn)
     .await?;
@@ -1159,7 +1185,7 @@ pub async fn get_dream(
     let row = sqlx::query!(
         r#"
         SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
-               since, instructions, auto_apply, candidate, applied, error, created_by,
+               since, instructions, auto_apply, candidate, applied, error, created_by, kind,
                created_at, updated_at
         FROM memory_dreams
         WHERE org_id = $1 AND id = $2
@@ -1177,7 +1203,7 @@ pub async fn get_dream_by_id(conn: &mut PgConnection, id: &str) -> Result<Option
     let row = sqlx::query!(
         r#"
         SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
-               since, instructions, auto_apply, candidate, applied, error, created_by,
+               since, instructions, auto_apply, candidate, applied, error, created_by, kind,
                created_at, updated_at
         FROM memory_dreams
         WHERE id = $1
@@ -1189,26 +1215,29 @@ pub async fn get_dream_by_id(conn: &mut PgConnection, id: &str) -> Result<Option
     Ok(row.map(|row| dream_row!(row)))
 }
 
-/// Lists a store's dreams, newest first, after `cursor`.
+/// Lists a store's runs of one `kind` (`dream` or `observation`), newest
+/// first, after `cursor`.
 pub async fn list_dreams(
     conn: &mut PgConnection,
     org_id: &str,
     store: &str,
+    kind: &str,
     cursor: Option<&str>,
     limit: i64,
 ) -> Result<Vec<DreamRow>> {
     let rows = sqlx::query!(
         r#"
         SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
-               since, instructions, auto_apply, candidate, applied, error, created_by,
+               since, instructions, auto_apply, candidate, applied, error, created_by, kind,
                created_at, updated_at
         FROM memory_dreams
-        WHERE org_id = $1 AND store = $2 AND ($3::text IS NULL OR id < $3)
+        WHERE org_id = $1 AND store = $2 AND kind = $3 AND ($4::text IS NULL OR id < $4)
         ORDER BY id DESC
-        LIMIT $4
+        LIMIT $5
         "#,
         org_id,
         store,
+        kind,
         cursor,
         limit,
     )
@@ -1360,7 +1389,7 @@ pub async fn dream_versions(conn: &mut PgConnection, org_id: &str, id: &str) -> 
 pub async fn dreams_of_task(conn: &mut PgConnection, task_id: &str) -> Result<Vec<DreamTask>> {
     let rows = sqlx::query!(
         r#"
-        SELECT org_id, id, auto_apply, created_by,
+        SELECT org_id, id, auto_apply, created_by, kind,
                (check_task_id IS NOT DISTINCT FROM $1) AS "check!"
         FROM memory_dreams
         WHERE task_id = $1 OR check_task_id = $1
@@ -1376,6 +1405,7 @@ pub async fn dreams_of_task(conn: &mut PgConnection, task_id: &str) -> Result<Ve
             id: row.id,
             auto_apply: row.auto_apply,
             created_by: row.created_by,
+            kind: row.kind,
             check: row.check,
         })
         .collect())
@@ -1393,6 +1423,8 @@ pub struct DreamTask {
     pub auto_apply: bool,
     /// The principal that started it.
     pub created_by: String,
+    /// `dream` or `observation`.
+    pub kind: String,
     /// Whether the task is the dream's checker, not its dreamer.
     pub check: bool,
 }
@@ -1421,7 +1453,7 @@ pub async fn list_running_dreams(conn: &mut PgConnection, limit: i64) -> Result<
     let rows = sqlx::query!(
         r#"
         SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
-               since, instructions, auto_apply, candidate, applied, error, created_by,
+               since, instructions, auto_apply, candidate, applied, error, created_by, kind,
                created_at, updated_at
         FROM memory_dreams
         WHERE state = 'running'
@@ -1446,7 +1478,7 @@ pub async fn list_stale_applying(
     let rows = sqlx::query!(
         r#"
         SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
-               since, instructions, auto_apply, candidate, applied, error, created_by,
+               since, instructions, auto_apply, candidate, applied, error, created_by, kind,
                created_at, updated_at
         FROM memory_dreams
         WHERE state = 'applying' AND updated_at < $1

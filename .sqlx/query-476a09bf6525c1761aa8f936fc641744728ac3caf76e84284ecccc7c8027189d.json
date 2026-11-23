@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT org_id, id, auto_apply, created_by,\n               (check_task_id IS NOT DISTINCT FROM $1) AS \"check!\"\n        FROM memory_dreams\n        WHERE task_id = $1 OR check_task_id = $1\n        ",
+  "query": "\n        SELECT org_id, id, auto_apply, created_by, kind,\n               (check_task_id IS NOT DISTINCT FROM $1) AS \"check!\"\n        FROM memory_dreams\n        WHERE task_id = $1 OR check_task_id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -49,6 +49,17 @@
       },
       {
         "ordinal": 4,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_dreams",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
         "name": "check!",
         "type_info": "Bool",
         "origin": "Expression"
@@ -64,8 +75,9 @@
       false,
       false,
       false,
+      false,
       null
     ]
   },
-  "hash": "e91b022ff8111f97f0b84bf1b97c65e1b513a405e2bd483fcd664b1bf9271f3b"
+  "hash": "476a09bf6525c1761aa8f936fc641744728ac3caf76e84284ecccc7c8027189d"
 }

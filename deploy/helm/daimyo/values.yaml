@@ -375,12 +375,16 @@ config:
     # dreamerModel: moira/strong
     # dreamerBudgetUsd: 0.25
     # dreamerImage: registry.example/daimyo-harness-claude-code@sha256:...  # default: harness.images.claude-code
+    # observerModel: moira/balanced   # unset: conversations are not observed
+    # observerBudgetUsd: 1
     # maxMountBytes: 1073741824
     # upkeepIntervalSecs: 300
     # upkeep:
     #   dream: true
     #   dreamAt: "04:00"
     #   timezone: UTC
+    #   observe: true            # default: as `dream`
+    #   observeAfterMinutes: 10
   # -- `roles.*` is intentionally not set here: roles come from `--roles`
   # (`.Values.roles`), so CLI and config cannot disagree.
 

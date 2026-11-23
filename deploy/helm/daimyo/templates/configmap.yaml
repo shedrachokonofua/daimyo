@@ -205,6 +205,12 @@ data:
     {{- with .dreamerImage }}
     dreamerImage = {{ . | quote }}
     {{- end }}
+    {{- with .observerModel }}
+    observerModel = {{ . | quote }}
+    {{- end }}
+    {{- with .observerBudgetUsd }}
+    observerBudgetUsd = {{ . }}
+    {{- end }}
     {{- with .maxMountBytes }}
     maxMountBytes = {{ . | int64 }}
     {{- end }}
@@ -221,6 +227,12 @@ data:
     {{- end }}
     {{- with .timezone }}
     timezone = {{ . | quote }}
+    {{- end }}
+    {{- if hasKey . "observe" }}
+    observe = {{ .observe }}
+    {{- end }}
+    {{- with .observeAfterMinutes }}
+    observeAfterMinutes = {{ . }}
     {{- end }}
     {{- end }}
     {{- end }}

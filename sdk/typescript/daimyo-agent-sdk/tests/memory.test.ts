@@ -181,7 +181,46 @@ describe("memory brief", () => {
       const lines = (memoryBrief([{ ...SHARED, path: root }]) ?? "").split("\n");
       expect(lines).toContain("- line 200");
       expect(lines).not.toContain("- line 201");
-      expect(lines).toContain("[60 more lines of MEMORY.md are not shown; open the file for them]");
+      expect(lines).toContain("[60 more lines are not shown; open the file for them]");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("gives the newest journal files after the index, each once per version", () => {
+    const root = mkdtempSync(join(tmpdir(), "memory-brief-"));
+    try {
+      mkdirSync(join(root, "journal"));
+      const written = (path: string, text: string, iso: string) => {
+        writeFileSync(join(root, path), text);
+        const at = new Date(iso);
+        utimesSync(join(root, path), at, at);
+      };
+      written("MEMORY.md", "# Ada\n", "2026-11-22T09:00:00Z");
+      for (const day of ["19", "20", "21", "22"]) {
+        written(`journal/2026-11-${day}.md`, `- 2026-11-${day} [fact] Noted on the ${day}th.\n`, `2026-11-${day}T20:00:00Z`);
+      }
+      const mounts = [{ ...PER_USER, path: root }];
+      const shown: IndexShown = new Map();
+      const first = memoryBrief(mounts, shown) ?? "";
+      // The index comes first, then the three newest journal files in order.
+      const headings = first.split("\n").filter((line) => line.startsWith("--- /") || line.startsWith(`--- ${root}`));
+      expect(headings.filter((line) => !line.startsWith("--- end"))).toEqual([
+        `--- ${root}/MEMORY.md, written 2026-11-22 09:00 UTC ---`,
+        `--- ${root}/journal/2026-11-20.md, written 2026-11-20 20:00 UTC ---`,
+        `--- ${root}/journal/2026-11-21.md, written 2026-11-21 20:00 UTC ---`,
+        `--- ${root}/journal/2026-11-22.md, written 2026-11-22 20:00 UTC ---`,
+      ]);
+      expect(first).not.toContain("Noted on the 19th");
+      expect(first).toContain("- journal/: 4 files, last written 2026-11-22 20:00 UTC");
+      // Nothing changed: nothing is given again.
+      expect(memoryBrief(mounts, shown)).not.toContain("Noted on the");
+      // Another conversation ended and was noted: only that journal comes again.
+      written("journal/2026-11-22.md", "- 2026-11-22 [fact] Noted on the 22th.\n- 2026-11-22 [plan] Lisbon in March.\n", "2026-11-22T21:00:00Z");
+      const next = memoryBrief(mounts, shown) ?? "";
+      expect(next).toContain("Lisbon in March");
+      expect(next).not.toContain("Noted on the 21th");
+      expect(next).not.toContain("# Ada");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

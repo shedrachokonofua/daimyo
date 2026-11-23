@@ -147,6 +147,8 @@ impl Admission {
                 self.ensure_dreamer(&req.org).await?;
             } else if req.agent.as_str() == daimyo_config::CHECKER_AGENT {
                 self.ensure_checker(&req.org).await?;
+            } else if req.agent.as_str() == daimyo_config::OBSERVER_AGENT {
+                self.ensure_observer(&req.org).await?;
             } else {
                 self.ensure_runner(&req.org).await?;
             }
@@ -523,6 +525,15 @@ impl Admission {
         daimyo_config::ensure_checker(&self.deps.store, org, image, model, budget_usd)
             .await
             .map_err(|err| platform_problem(err, daimyo_config::CHECKER_AGENT))
+    }
+
+    /// Mirrors the built-in observer for `org`, on the memory agents' image
+    /// and `[memory] observerModel` (§11c.3).
+    async fn ensure_observer(&self, org: &OrgName) -> Result<(), Problem> {
+        let (image, model, budget_usd) = observer_config(&self.deps.cfg)?;
+        daimyo_config::ensure_observer(&self.deps.store, org, image, model, budget_usd)
+            .await
+            .map_err(|err| platform_problem(err, daimyo_config::OBSERVER_AGENT))
     }
 
     /// Cancels a task (§8.5).
@@ -1661,6 +1672,24 @@ pub(crate) fn dreamer_config(
             .with_detail("no claude-code harness image configured for the dreamer"));
     };
     Ok((image, model, cfg.memory_dreamer_budget_usd))
+}
+
+/// The built-in observer's settings: the memory agents' image, the `[memory]
+/// observerModel` and its budget (§11c.3). Without a model or an image
+/// nothing is observed, and asking for an observation is `invalid-input`.
+pub(crate) fn observer_config(
+    cfg: &crate::config::EngineConfig,
+) -> Result<(&str, &str, f64), Problem> {
+    let Some(model) = cfg.memory_observer_model.as_deref() else {
+        return Err(
+            Problem::new(ProblemKind::InvalidInput).with_detail("no observer model configured")
+        );
+    };
+    let Some(image) = cfg.dreamer_image.as_deref() else {
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail("no claude-code harness image configured for the observer"));
+    };
+    Ok((image, model, cfg.memory_observer_budget_usd))
 }
 
 /// The refusal of a built-in agent the engine cannot mirror: a revision that

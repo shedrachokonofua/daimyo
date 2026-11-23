@@ -1,7 +1,8 @@
 /**
  * The memory block at the head of every turn (spec §11c.3): each mounted
- * store's files with when each was last written, and the store's index,
- * `MEMORY.md`, in full when it is new to the conversation.
+ * store's files with when each was last written, and in full, when they are
+ * new to the conversation, the store's index (`MEMORY.md`) and the newest
+ * files of its journal (`journal/<date>.md`).
  *
  * A harness agent's memory is a directory; without a listing it has to guess
  * a word to search for, and a miss reads as "nothing is known". The dates let
@@ -10,9 +11,11 @@
  * when the mount is fetched and when it brings in another writer's version.
  *
  * The index is what the dreamer keeps for exactly this place: what is worth
- * knowing before any file is opened, and what each other file holds. It is
- * shown once per version, not every turn: a block repeated on every turn of
- * a long conversation would fill the context with copies of itself.
+ * knowing before any file is opened, and what each other file holds. The
+ * journal is what the observer noted from conversations since: the newest
+ * things known, which no document holds yet. Both are given once per
+ * version, not every turn: a block repeated on every turn of a long
+ * conversation would fill the context with copies of itself.
  */
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -23,23 +26,29 @@ import type { MemoryMount } from "../env.ts";
 const MAX_LISTED = 40;
 /** Files a walk reads at most, so a store of thousands of files is not walked whole. */
 const MAX_WALKED = 5000;
-/** A store's index: the one file shown whole (§11c.3). */
+/** A store's index: the document the dreamer keeps to be read first (§11c.3). */
 export const INDEX_FILE = "MEMORY.md";
-/** How much of an index is shown; a longer one is cut and said to be. */
+/** How much of an index is given; a longer one is cut and said to be. */
 const INDEX_MAX_LINES = 200;
 const INDEX_MAX_BYTES = 25 * 1024;
+/** A store's journal: one file a day of what conversations added, not yet filed (§11c.3). */
+export const JOURNAL_DIR = "journal";
+/** How many of the newest journal files are given, and how much of each. */
+const JOURNALS_GIVEN = 3;
+const JOURNAL_MAX_LINES = 150;
+const JOURNAL_MAX_BYTES = 12 * 1024;
 /**
- * Turns after which an unchanged index is shown again: a CLI that summarizes
+ * Turns after which an unchanged file is given again: a CLI that summarizes
  * its context when it fills may have dropped the earlier copy.
  */
-const INDEX_AGAIN_AFTER_TURNS = 30;
+const GIVEN_AGAIN_AFTER_TURNS = 30;
 
 /** One file of a mounted store, by its path inside the store. */
 export type MemoryFile = { path: string; modified: Date };
 
 /**
- * Which version of each mount's index one conversation was last shown, by
- * mount path, and how many turns ago.
+ * Which version of each file one conversation was last given in full, by
+ * the file's path in the pod, and how many turns ago.
  */
 export type IndexShown = Map<string, { modified: number; turnsAgo: number }>;
 
@@ -102,13 +111,13 @@ function storeLines(files: readonly MemoryFile[]): string[] {
 }
 
 /**
- * The index of the store at `dir`, cut to what is shown, or `undefined` when
- * it cannot be read.
+ * The text of `file` cut to `maxLines` and `maxBytes`, saying how many lines
+ * were left out, or `undefined` when it cannot be read.
  */
-export function indexText(dir: string): string | undefined {
+export function fileText(file: string, maxLines: number, maxBytes: number): string | undefined {
   let text: string;
   try {
-    text = readFileSync(join(dir, INDEX_FILE), "utf8");
+    text = readFileSync(file, "utf8");
   } catch {
     return undefined;
   }
@@ -117,71 +126,91 @@ export function indexText(dir: string): string | undefined {
   let bytes = 0;
   for (const line of lines) {
     bytes += Buffer.byteLength(line, "utf8") + 1;
-    if (kept.length === INDEX_MAX_LINES || bytes > INDEX_MAX_BYTES) break;
+    if (kept.length === maxLines || bytes > maxBytes) break;
     kept.push(line);
   }
   if (kept.length < lines.length) {
-    kept.push(`[${lines.length - kept.length} more lines of ${INDEX_FILE} are not shown; open the file for them]`);
+    kept.push(`[${lines.length - kept.length} more lines are not shown; open the file for them]`);
   }
   return kept.join("\n");
 }
 
 /**
- * The index of one mount when this turn shows it: on the conversation's
- * first turn, when the file changed since it was shown, and again after
- * `INDEX_AGAIN_AFTER_TURNS`. Without `shown` nothing is remembered and every
- * turn shows it.
+ * The files of one mount that are given in full: its index, then the newest
+ * files of its journal, oldest of them first so they read in order.
  */
-function indexSection(
+function givenFiles(files: readonly MemoryFile[]): { file: MemoryFile; maxLines: number; maxBytes: number }[] {
+  const given = files
+    .filter((file) => file.path === INDEX_FILE)
+    .map((file) => ({ file, maxLines: INDEX_MAX_LINES, maxBytes: INDEX_MAX_BYTES }));
+  const journals = files
+    .filter((file) => file.path.startsWith(`${JOURNAL_DIR}/`) && file.path.endsWith(".md"))
+    .sort((a, b) => b.path.localeCompare(a.path))
+    .slice(0, JOURNALS_GIVEN)
+    .reverse();
+  for (const file of journals) given.push({ file, maxLines: JOURNAL_MAX_LINES, maxBytes: JOURNAL_MAX_BYTES });
+  return given;
+}
+
+/**
+ * The given files of one mount that this turn shows: each on the
+ * conversation's first turn, when it changed since it was shown, and again
+ * after `GIVEN_AGAIN_AFTER_TURNS`. Without `shown` nothing is remembered and
+ * every turn shows them.
+ */
+function givenSections(
   mount: MemoryMount,
   files: readonly MemoryFile[],
   shown: IndexShown | undefined,
-  read: (dir: string) => string | undefined,
-): string | undefined {
-  const index = files.find((file) => file.path === INDEX_FILE);
-  if (index === undefined) return undefined;
-  const modified = index.modified.getTime();
-  const before = shown?.get(mount.path);
-  if (before !== undefined && before.modified === modified && before.turnsAgo + 1 < INDEX_AGAIN_AFTER_TURNS) {
-    before.turnsAgo += 1;
-    return undefined;
+  read: (file: string, maxLines: number, maxBytes: number) => string | undefined,
+): string[] {
+  const sections: string[] = [];
+  for (const { file, maxLines, maxBytes } of givenFiles(files)) {
+    const path = `${mount.path}/${file.path}`;
+    const modified = file.modified.getTime();
+    const before = shown?.get(path);
+    if (before !== undefined && before.modified === modified && before.turnsAgo + 1 < GIVEN_AGAIN_AFTER_TURNS) {
+      before.turnsAgo += 1;
+      continue;
+    }
+    const text = read(path, maxLines, maxBytes);
+    if (text === undefined) continue;
+    shown?.set(path, { modified, turnsAgo: 0 });
+    sections.push([`--- ${path}, written ${stamp(file.modified)} ---`, text, `--- end of ${path} ---`].join("\n"));
   }
-  const text = read(mount.path);
-  if (text === undefined) return undefined;
-  shown?.set(mount.path, { modified, turnsAgo: 0 });
-  return [`--- ${mount.path}/${INDEX_FILE}, written ${stamp(index.modified)} ---`, text, `--- end of ${mount.path}/${INDEX_FILE} ---`].join("\n");
+  return sections;
 }
 
 /**
  * The block for the head of a turn, or `undefined` when no store is mounted.
  * An empty store is still named, so the agent knows where to write. `shown`
- * is the conversation's record of the indexes it has seen, updated here.
+ * is the conversation's record of the files it has been given, updated here.
  */
 export function memoryBrief(
   mounts: readonly MemoryMount[] | undefined,
   shown?: IndexShown,
   list: (dir: string) => MemoryFile[] = memoryFiles,
-  read: (dir: string) => string | undefined = indexText,
+  read: (file: string, maxLines: number, maxBytes: number) => string | undefined = fileText,
 ): string | undefined {
   if (mounts === undefined || mounts.length === 0) return undefined;
-  const indexes: string[] = [];
+  const given: string[] = [];
   const sections = mounts.map((mount) => {
     const heading = `${mount.path}/ (${mount.access === "write" ? "you can write it" : "read-only"})`;
     const files = list(mount.path);
-    const index = indexSection(mount, files, shown, read);
-    if (index !== undefined) indexes.push(index);
+    given.push(...givenSections(mount, files, shown, read));
     const lines = storeLines(files);
     return lines.length === 0 ? `${heading}: empty` : [`${heading}:`, ...lines].join("\n");
   });
   return [
     "[Your memory: the files in your memory stores, each with when it was last written. " +
       `A store's ${INDEX_FILE} is its index: what is worth knowing before any file is opened and what each file holds. ` +
-      "It is given in full below when it is new to this conversation. " +
+      `Its ${JOURNAL_DIR}/ files hold what recent conversations added and no other file holds yet, the newest things known. ` +
+      "Both are given in full below when they are new to this conversation. " +
       "Open the files a request touches before you answer; searching them for its words misses what they hold. " +
       "A line of memory is a claim with a date: what it says was true when it was written, which is not always now, " +
       "and a newer conversation beats an older line. Before you act on a line where a mistake would be costly, " +
       "open the file it comes from and check it, and when you find a line wrong, correct it in the same turn where you can write.]",
     ...sections,
-    ...indexes,
+    ...given,
   ].join("\n");
 }

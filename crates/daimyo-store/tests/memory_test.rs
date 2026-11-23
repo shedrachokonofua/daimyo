@@ -508,6 +508,7 @@ async fn a_dream_moves_from_running_to_applied() {
             instructions: Some("merge the duplicates".to_owned()),
             auto_apply: false,
             created_by: "user:ada".to_owned(),
+            kind: "dream".to_owned(),
         },
     )
     .await
@@ -579,14 +580,34 @@ async fn a_dream_moves_from_running_to_applied() {
     assert!(!of_task[0].auto_apply);
     assert_eq!(of_task[0].created_by, "user:ada");
 
-    let page = memory::list_dreams(&mut tx, "seven30", "notes", None, 10)
+    let page = memory::list_dreams(&mut tx, "seven30", "notes", "dream", None, 10)
         .await
         .expect("list");
     assert_eq!(page.len(), 1);
-    let after = memory::list_dreams(&mut tx, "seven30", "notes", Some("dream-1"), 10)
+    assert_eq!(page[0].kind, "dream");
+    let after = memory::list_dreams(&mut tx, "seven30", "notes", "dream", Some("dream-1"), 10)
         .await
         .expect("page");
     assert!(after.is_empty());
+    // A dream is not listed among the observations, and only an applied run
+    // of the kind asked for counts as the last one.
+    let observations = memory::list_dreams(&mut tx, "seven30", "notes", "observation", None, 10)
+        .await
+        .expect("observations");
+    assert!(observations.is_empty());
+    let last_dream = memory::last_applied_dream(&mut tx, "seven30", "notes", "", Some("dream"))
+        .await
+        .expect("the last dream");
+    let last_any = memory::last_applied_dream(&mut tx, "seven30", "notes", "", None)
+        .await
+        .expect("the last run");
+    let last_observation =
+        memory::last_applied_dream(&mut tx, "seven30", "notes", "", Some("observation"))
+            .await
+            .expect("the last observation");
+    assert!(last_dream.is_some());
+    assert_eq!(last_dream, last_any);
+    assert_eq!(last_observation, None);
 }
 
 /// Claims a candidate set for apply in its own transaction, as an approval
@@ -632,6 +653,7 @@ async fn two_approvals_of_one_candidate_cannot_both_apply_it() {
             instructions: None,
             auto_apply: false,
             created_by: "user:ada".to_owned(),
+            kind: "dream".to_owned(),
         },
     )
     .await
@@ -868,6 +890,7 @@ async fn a_stale_applying_dream_is_listed_and_returns_to_candidate() {
             instructions: None,
             auto_apply: true,
             created_by: "user:ada".to_owned(),
+            kind: "dream".to_owned(),
         },
     )
     .await

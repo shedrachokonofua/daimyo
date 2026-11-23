@@ -151,6 +151,9 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         memory_dreamer_model: Some(config.memory.dreamer_model.clone())
             .filter(|model| !model.is_empty()),
         memory_dreamer_budget_usd: config.memory.dreamer_budget_usd,
+        memory_observer_model: Some(config.memory.observer_model.clone())
+            .filter(|model| !model.is_empty()),
+        memory_observer_budget_usd: config.memory.observer_budget_usd,
         dreamer_image: Some(config.memory.dreamer_image.clone())
             .filter(|image| !image.is_empty())
             .or_else(|| {

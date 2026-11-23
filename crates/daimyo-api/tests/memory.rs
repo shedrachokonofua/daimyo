@@ -53,12 +53,14 @@ const DREAM_OPERATION: &str = "dream";
 /// The public base URL the API believes it serves.
 const BASE_URL: &str = "http://127.0.0.1:8080";
 
-/// The engine's config for the fixture: the built-in dreamer runs `dreamer_model`
-/// through a pinned claude-code harness image (§11c.3).
-fn engine_config(dreamer_model: Option<&str>) -> EngineConfig {
+/// The engine's config for the fixture: the built-in dreamer runs
+/// `dreamer_model`, and the built-in observer `observer_model`, through a
+/// pinned claude-code harness image (§11c.3).
+fn engine_config(dreamer_model: Option<&str>, observer_model: Option<&str>) -> EngineConfig {
     EngineConfig {
         memory_dreamer_model: dreamer_model.map(str::to_owned),
         memory_dreamer_budget_usd: 0.25,
+        memory_observer_model: observer_model.map(str::to_owned),
         dreamer_image: Some(format!(
             "registry.example/daimyo-harness-claude-code@sha256:{}",
             "a".repeat(64)
@@ -287,25 +289,38 @@ impl daimyo_broker::Embedder for KeywordEmbedder {
 impl Fixture {
     /// Builds a fixture over a fresh database, authorizing with the baseline.
     async fn new() -> Self {
-        Self::build(Arc::new(BaselineAuthz), Some(DREAMER_MODEL)).await
+        Self::build(Arc::new(BaselineAuthz), Some(DREAMER_MODEL), None).await
     }
 
     /// Builds a fixture over a fresh database with no `[memory] dreamerModel`.
     async fn without_dreamer_model() -> Self {
-        Self::build(Arc::new(BaselineAuthz), None).await
+        Self::build(Arc::new(BaselineAuthz), None, None).await
+    }
+
+    /// Builds a fixture over a fresh database whose server also names a
+    /// `[memory] observerModel`.
+    async fn with_observer() -> Self {
+        Self::build(
+            Arc::new(BaselineAuthz),
+            Some(DREAMER_MODEL),
+            Some(DREAMER_MODEL),
+        )
+        .await
     }
 
     /// Builds a fixture over a fresh database whose engine authorizes with
     /// `authz`.
     async fn with_authz(authz: Arc<dyn daimyo_engine::AuthzSource>) -> Self {
-        Self::build(authz, Some(DREAMER_MODEL)).await
+        Self::build(authz, Some(DREAMER_MODEL), None).await
     }
 
     /// Builds a fixture over a fresh database whose dreamer runs on
-    /// `dreamer_model` (`None` leaves the built-in dreamer unconfigured).
+    /// `dreamer_model` and whose observer on `observer_model` (`None` leaves
+    /// the built-in agent unconfigured).
     async fn build(
         authz: Arc<dyn daimyo_engine::AuthzSource>,
         dreamer_model: Option<&str>,
+        observer_model: Option<&str>,
     ) -> Self {
         let admin = database_url();
         let database = daimyo_store::create_test_database(&admin)
@@ -358,7 +373,7 @@ impl Fixture {
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz,
-            cfg: engine_config(dreamer_model),
+            cfg: engine_config(dreamer_model, observer_model),
             sandbox: None,
             workflow: None,
         });
@@ -2714,16 +2729,27 @@ async fn import_conversation(
 
 /// The dreams of `notes`, newest first.
 async fn notes_dreams(fixture: &Fixture) -> Vec<daimyo_store::memory::DreamRow> {
+    notes_runs(fixture, "dream").await
+}
+
+/// The runs of one kind over `notes`, newest first.
+async fn notes_runs(fixture: &Fixture, kind: &str) -> Vec<daimyo_store::memory::DreamRow> {
     let mut tx = fixture.store.engine_tx().await.expect("a transaction");
-    daimyo_store::memory::list_dreams(&mut tx, ORG, "notes", None, 20)
+    daimyo_store::memory::list_dreams(&mut tx, ORG, "notes", kind, None, 20)
         .await
-        .expect("the dreams list")
+        .expect("the runs list")
 }
 
 /// Has the dreamer of every running dream of `notes` answer with no change,
 /// and has `token`'s person apply it.
 async fn settle_dreams(fixture: &Fixture, token: &str) {
-    for dream in notes_dreams(fixture).await {
+    settle_runs(fixture, token, "dream", &json!([])).await;
+}
+
+/// Records `candidate` as the answer of every running run of one kind over
+/// `notes`, and has `token`'s person apply it.
+async fn settle_runs(fixture: &Fixture, token: &str, kind: &str, candidate: &Value) {
+    for dream in notes_runs(fixture, kind).await {
         if dream.state != "running" {
             continue;
         }
@@ -2732,7 +2758,7 @@ async fn settle_dreams(fixture: &Fixture, token: &str) {
             &mut tx,
             ORG,
             &dream.id,
-            &json!([]),
+            candidate,
             None,
             "candidate",
         )
@@ -2847,6 +2873,175 @@ async fn upkeep_dreams_a_namespace_once_a_day_when_it_has_new_conversations() {
         ))
         .await;
     assert_problem(refused, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+}
+
+/// Upkeep observes a namespace once its conversations have gone quiet
+/// (§11c.3). While a namespace's first dream is due the dream is started and
+/// nothing is observed, since the dream reads the same conversations. After
+/// it, a conversation that has been quiet for ten minutes is observed, from
+/// the last applied run on, and applied when the observer answers. An
+/// observation does not settle the upkeep day: the next day's dream is still
+/// due and reads from the last applied dream on. A server with no observer
+/// model observes nothing.
+#[tokio::test]
+async fn upkeep_observes_a_namespace_once_its_conversations_are_quiet() {
+    let fixture = Fixture::with_observer().await;
+    let alice = fixture.token("alice");
+    create_store(&fixture, &alice, "notes").await;
+    let now = chrono::Utc::now();
+    upkeep_day_began(&fixture, &alice, now - chrono::Duration::hours(3)).await;
+    import_conversation(
+        &fixture,
+        &alice,
+        now - chrono::Duration::hours(2),
+        "I live in Lisbon.",
+    )
+    .await;
+    assert_eq!(
+        daimyo_engine::memory_upkeep::dream_due(&fixture.engine, now).await,
+        2,
+        "the first dreams are due"
+    );
+    assert!(notes_runs(&fixture, "observation").await.is_empty());
+    settle_dreams(&fixture, &alice).await;
+
+    // She says something new. While she may still be talking nothing starts.
+    import_conversation(&fixture, &alice, chrono::Utc::now(), "I moved to Porto.").await;
+    assert_eq!(
+        daimyo_engine::memory_upkeep::dream_due(&fixture.engine, chrono::Utc::now()).await,
+        0
+    );
+    // Eleven minutes on it is quiet: her namespace and the shared one are
+    // observed, from the applied dreams on.
+    let quiet = chrono::Utc::now() + chrono::Duration::minutes(11);
+    assert_eq!(
+        daimyo_engine::memory_upkeep::dream_due(&fixture.engine, quiet).await,
+        2
+    );
+    let mut observations = notes_runs(&fixture, "observation").await;
+    observations.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+    let who: Vec<(&str, &str)> = observations
+        .iter()
+        .map(|run| (run.namespace.as_str(), run.created_by.as_str()))
+        .collect();
+    assert_eq!(
+        who,
+        [("", "service:memory-upkeep"), ("users/alice", "user:alice")]
+    );
+    for run in &observations {
+        assert_eq!(run.state, "running", "{run:?}");
+        assert_eq!(run.agent.as_deref(), Some("memory-observer"), "{run:?}");
+        assert!(run.auto_apply, "an upkeep observation applies itself");
+        assert!(run.since.is_some(), "{run:?}");
+    }
+    assert_eq!(
+        notes_dreams(&fixture).await.len(),
+        2,
+        "no dream was started"
+    );
+    // An open observation holds the namespace.
+    assert_eq!(
+        daimyo_engine::memory_upkeep::dream_due(&fixture.engine, quiet).await,
+        0
+    );
+
+    // The observer answers and the journal is written. Nothing is new after
+    // that, so nothing more is observed.
+    let journal = "# Journal\n\n- 2026-11-23 [fact] Alice moved to Porto.\n";
+    let candidate = json!([{
+        "path": "journal/2026-11-23.md",
+        "action": "write",
+        "sizeBytes": journal.len(),
+        "content": journal,
+    }]);
+    settle_runs(&fixture, &alice, "observation", &candidate).await;
+    for run in notes_runs(&fixture, "observation").await {
+        assert_eq!(run.state, "applied", "{run:?}");
+        assert_eq!(run.applied, 1, "{run:?}");
+    }
+    assert_eq!(
+        daimyo_engine::memory_upkeep::dream_due(&fixture.engine, quiet).await,
+        0
+    );
+    // The listing of dreams leaves observations out unless they are asked for.
+    let listed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/dreams?org={ORG}&user=alice&kind=observation"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let body = json_body(listed).await;
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["kind"], json!("observation"), "{body}");
+    let dreams = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/dreams?org={ORG}&user=alice"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    let body = json_body(dreams).await;
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["kind"], json!("dream"), "{body}");
+
+    // The next day's dream is still due: the observation did not settle it,
+    // and it reads from the last applied dream on.
+    let tomorrow = chrono::Utc::now() + chrono::Duration::days(1);
+    assert_eq!(
+        daimyo_engine::memory_upkeep::dream_due(&fixture.engine, tomorrow).await,
+        2
+    );
+    let dreams = notes_dreams(&fixture).await;
+    assert_eq!(dreams.len(), 4, "{dreams:?}");
+    for dream in &dreams[..2] {
+        assert_eq!(dream.state, "running", "{dream:?}");
+        assert!(dream.since.is_some(), "{dream:?}");
+    }
+
+    // With no observer model the same quiet conversation is left to the dream.
+    let plain = Fixture::new().await;
+    let alice = plain.token("alice");
+    create_store(&plain, &alice, "notes").await;
+    upkeep_day_began(
+        &plain,
+        &alice,
+        chrono::Utc::now() - chrono::Duration::hours(3),
+    )
+    .await;
+    import_conversation(&plain, &alice, chrono::Utc::now(), "I live in Lisbon.").await;
+    assert_eq!(
+        daimyo_engine::memory_upkeep::dream_due(&plain.engine, chrono::Utc::now()).await,
+        2
+    );
+    settle_dreams(&plain, &alice).await;
+    import_conversation(&plain, &alice, chrono::Utc::now(), "I moved to Porto.").await;
+    let quiet = chrono::Utc::now() + chrono::Duration::minutes(11);
+    assert_eq!(
+        daimyo_engine::memory_upkeep::dream_due(&plain.engine, quiet).await,
+        0
+    );
+    assert!(notes_runs(&plain, "observation").await.is_empty());
+}
+
+/// Sets the daily dream time of `notes` to the time of day of `began`, so
+/// the upkeep day began then and a test's next minutes stay inside it
+/// whenever it runs.
+async fn upkeep_day_began(fixture: &Fixture, token: &str, began: chrono::DateTime<chrono::Utc>) {
+    let patched = fixture
+        .call(request(
+            "PATCH",
+            &format!("/v1/memory-stores/notes?org={ORG}"),
+            Some(token),
+            Some(json!({ "upkeep": { "dreamAt": began.format("%H:%M").to_string() } })),
+        ))
+        .await;
+    assert_eq!(patched.status(), StatusCode::OK);
 }
 
 /// Posts a dream action and returns the answer.

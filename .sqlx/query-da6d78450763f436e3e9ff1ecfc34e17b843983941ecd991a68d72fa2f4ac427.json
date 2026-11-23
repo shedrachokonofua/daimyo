@@ -1,10 +1,21 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT state, created_at\n        FROM memory_dreams\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND created_at >= $4\n        ORDER BY created_at DESC\n        ",
+  "query": "\n        SELECT kind, state, created_at\n        FROM memory_dreams\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND created_at >= $4\n        ORDER BY created_at DESC\n        ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_dreams",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
         "name": "state",
         "type_info": "Text",
         "origin": {
@@ -15,7 +26,7 @@
         }
       },
       {
-        "ordinal": 1,
+        "ordinal": 2,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -36,8 +47,9 @@
     },
     "nullable": [
       false,
+      false,
       false
     ]
   },
-  "hash": "423c86281e3a8824ad96e625242f310f887ac05378927f84aac41be458c3b5a4"
+  "hash": "da6d78450763f436e3e9ff1ecfc34e17b843983941ecd991a68d72fa2f4ac427"
 }

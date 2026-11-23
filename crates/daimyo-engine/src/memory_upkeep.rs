@@ -5,12 +5,15 @@
 //! [`LockKey::MemoryUpkeep`] looks at every store and starts what is due, so
 //! no application has to schedule anything.
 //!
-//! What is due today is the daily dream: each namespace that has had a
+//! Two things are due. The daily dream: each namespace that has had a
 //! conversation since its last applied dream is dreamed once per upkeep day,
-//! which starts at the store's `dreamAt` in its `timezone`. A person's
-//! namespace is dreamed as that person, the shared one as the service
-//! principal [`UPKEEP_SERVICE`], and the candidate set is applied when it is
-//! recorded; the dream records the versions it wrote, so it can be reverted.
+//! which starts at the store's `dreamAt` in its `timezone`. And the
+//! observation: a namespace whose conversations have been quiet for
+//! `observeAfterMinutes` and that has one newer than its last applied run is
+//! observed, so what was said reaches its journal the same day. A person's
+//! namespace is run as that person, the shared one as the service principal
+//! [`UPKEEP_SERVICE`], and the candidate set is applied when it is recorded;
+//! the run records the versions it wrote, so it can be reverted.
 #![allow(clippy::result_large_err)]
 
 use std::sync::Arc;
@@ -28,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::deps::EngineDeps;
-use crate::memory_dream::{UPKEEP_SERVICE, mounts_of, start};
+use crate::memory_dream::{UPKEEP_SERVICE, mounts_of, observe, start};
 
 /// How long a replica waits when another one holds the lock.
 const RETRY: StdDuration = StdDuration::from_secs(5);
@@ -57,10 +60,15 @@ pub struct Settings {
     pub dream_at: NaiveTime,
     /// The time zone `dream_at` is read in.
     pub timezone: Tz,
+    /// Whether quiet conversations are observed.
+    pub observe: bool,
+    /// How long a namespace's conversations have to be quiet first.
+    pub observe_after: ChronoDuration,
 }
 
 /// Decides every field of `upkeep`: what it sets, and the built-in default
-/// for the rest (dream on, at 04:00 UTC).
+/// for the rest (dream on, at 04:00 UTC; observe as dream, after 10 quiet
+/// minutes).
 ///
 /// # Errors
 ///
@@ -78,10 +86,15 @@ pub fn settings(upkeep: &Upkeep) -> Result<Settings, String> {
             .parse::<Tz>()
             .map_err(|_| format!("timezone {name:?} is not an IANA time zone"))?,
     };
+    let dream = upkeep.dream.unwrap_or(true);
     Ok(Settings {
-        dream: upkeep.dream.unwrap_or(true),
+        dream,
         dream_at,
         timezone,
+        observe: upkeep.observe.unwrap_or(dream),
+        observe_after: ChronoDuration::minutes(i64::from(
+            upkeep.observe_after_minutes.unwrap_or(10),
+        )),
     })
 }
 
@@ -158,13 +171,17 @@ pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
     }
 }
 
-/// Starts the daily dream of every namespace that is due at `now`, one
-/// round. Returns how many it started.
+/// Starts what is due at `now` for every namespace, one round: its daily
+/// dream, or else an observation of its quiet conversations. Returns how
+/// many runs it started.
 ///
-/// With no built-in dreamer configured nothing is due. A store or namespace
-/// that fails is logged and left for the next round.
+/// A dream needs the built-in dreamer configured and an observation the
+/// built-in observer; with neither nothing is due. A store or namespace that
+/// fails is logged and left for the next round.
 pub async fn dream_due(deps: &EngineDeps, now: DateTime<Utc>) -> u64 {
-    if crate::admission::dreamer_config(&deps.cfg).is_err() {
+    let dreamer = crate::admission::dreamer_config(&deps.cfg).is_ok();
+    let observer = crate::admission::observer_config(&deps.cfg).is_ok();
+    if !dreamer && !observer {
         return 0;
     }
     let stores = {
@@ -185,7 +202,7 @@ pub async fn dream_due(deps: &EngineDeps, now: DateTime<Utc>) -> u64 {
     };
     let mut started = 0;
     for (org, store) in stores {
-        match dream_store(deps, &org, &store, now).await {
+        match dream_store(deps, &org, &store, now, dreamer, observer).await {
             Ok(count) => started += count,
             Err(problem) => {
                 let error = problem.detail.clone().unwrap_or_default();
@@ -196,18 +213,23 @@ pub async fn dream_due(deps: &EngineDeps, now: DateTime<Utc>) -> u64 {
     started
 }
 
-/// Starts the dreams of one store that are due at `now`.
+/// Starts the runs of one store that are due at `now`. `dreamer` and
+/// `observer` say which built-in agents the server has configured.
 async fn dream_store(
     deps: &EngineDeps,
     org_id: &str,
     store: &rows::StoreRow,
     now: DateTime<Utc>,
+    dreamer: bool,
+    observer: bool,
 ) -> Result<u64, Problem> {
     let org = OrgName::new(org_id).map_err(|err| invalid(err.to_string()))?;
     let own: Upkeep = serde_json::from_value(store.upkeep.clone())
         .map_err(|err| invalid(format!("the store's upkeep settings do not read: {err}")))?;
     let settings = settings(&own.over(&deps.cfg.memory_upkeep)).map_err(invalid)?;
-    if !settings.dream {
+    let dream = settings.dream && dreamer;
+    let observation = settings.observe && observer;
+    if !dream && !observation {
         return Ok(0);
     }
     let mounted = mounts_of(deps, &org, store).await?;
@@ -259,32 +281,76 @@ async fn dream_store(
     let day = day_start(&settings, now);
     let mut started = 0;
     for (namespace, principal, last) in namespaces {
-        let since = match due_since(deps, org_id, &store.name, &namespace, day, last, now).await? {
+        let user = namespace.strip_prefix("users/");
+        let dream_since = if dream {
+            due_since(deps, org_id, &store.name, &namespace, day, last, now).await?
+        } else {
+            Due::No
+        };
+        if let Due::Since(since) = dream_since {
+            match start(deps, &principal, &store.name, user, since, None, true, None).await {
+                Ok(dream) => {
+                    info!(org = org_id, store = %store.name, namespace, dream = %dream.id, "memory upkeep started a dream");
+                    started += 1;
+                }
+                Err(problem) => {
+                    let error = problem.detail.clone().unwrap_or_default();
+                    warn!(org = org_id, store = %store.name, namespace, error, "memory upkeep could not start a dream");
+                }
+            }
+            // The dream reads the same conversations, so nothing is left to
+            // observe this round.
+            continue;
+        }
+        if !observation {
+            continue;
+        }
+        let since = match observation_due(
+            deps,
+            org_id,
+            &store.name,
+            &namespace,
+            &settings,
+            day,
+            last,
+            now,
+        )
+        .await?
+        {
             Due::No => continue,
             Due::Since(since) => since,
         };
-        let user = namespace.strip_prefix("users/");
-        match start(deps, &principal, &store.name, user, since, None, true, None).await {
-            Ok(dream) => {
-                info!(org = org_id, store = %store.name, namespace, dream = %dream.id, "memory upkeep started a dream");
+        match observe(deps, &principal, &store.name, user, since, true).await {
+            Ok(observation) => {
+                info!(org = org_id, store = %store.name, namespace, observation = %observation.id, "memory upkeep started an observation");
                 started += 1;
             }
             Err(problem) => {
                 let error = problem.detail.clone().unwrap_or_default();
-                warn!(org = org_id, store = %store.name, namespace, error, "memory upkeep could not start a dream");
+                warn!(org = org_id, store = %store.name, namespace, error, "memory upkeep could not start an observation");
             }
         }
     }
     Ok(started)
 }
 
-/// Whether a namespace's daily dream is due.
+/// Whether a namespace's daily dream, or its observation, is due.
 enum Due {
-    /// Not now: it was dreamed this upkeep day, or nothing is new.
+    /// Not now.
     No,
     /// Yes, reading the conversations of this window; `None` reads them all,
     /// for a namespace no dream was applied to yet.
     Since(Option<ChronoDuration>),
+}
+
+/// How far back a namespace's first observation reads when no run was ever
+/// applied to it: its first dream reads everything, an observation only
+/// what is recent.
+const FIRST_OBSERVATION_HOURS: i64 = 24;
+
+/// Whether the run still holds its namespace: it has not finished.
+fn open(state: &str) -> bool {
+    matches!(state, "pending" | "running" | "checking" | "applying")
 }
 
 /// Decides whether the namespace is due at `now`, in the upkeep day that
@@ -292,9 +358,11 @@ enum Due {
 ///
 /// One dream per day: any dream of the day that did not fail settles it,
 /// whoever started it. A failed one is tried again after a wait, a few times.
-/// A dream of the days before that is still to finish holds the next one
-/// back, so two never rewrite one namespace at once. Nothing is due when no
-/// conversation ended after the last applied dream started.
+/// A dream or observation that is still to finish holds the next one back,
+/// so two never write one namespace at once. Nothing is due when no
+/// conversation ended after the last applied dream started. Observations do
+/// not settle the day: the dream reads the day's conversations again and
+/// files what they noted.
 async fn due_since(
     deps: &EngineDeps,
     org: &str,
@@ -316,33 +384,90 @@ async fn due_since(
     )
     .await
     .map_err(unavailable)?;
-    if recent.iter().any(|(state, _)| {
-        matches!(
-            state.as_str(),
-            "pending" | "running" | "checking" | "applying"
-        )
-    }) {
+    if recent.iter().any(|run| open(&run.state)) {
         return Ok(Due::No);
     }
-    let today: Vec<_> = recent.into_iter().filter(|(_, at)| *at >= day).collect();
-    if today.iter().any(|(state, _)| state != "failed") {
+    let today: Vec<_> = recent
+        .into_iter()
+        .filter(|run| run.kind == "dream" && run.created_at >= day)
+        .collect();
+    if today.iter().any(|run| run.state != "failed") {
         return Ok(Due::No);
     }
     if today.len() >= MAX_FAILED_PER_DAY {
         return Ok(Due::No);
     }
-    if let Some((_, failed_at)) = today.first()
-        && now - *failed_at < ChronoDuration::minutes(RETRY_FAILED_AFTER_MINUTES)
+    if let Some(failed) = today.first()
+        && now - failed.created_at < ChronoDuration::minutes(RETRY_FAILED_AFTER_MINUTES)
     {
         return Ok(Due::No);
     }
-    let applied = rows::last_applied_dream(&mut tx, org, store, namespace)
+    let applied = rows::last_applied_dream(&mut tx, org, store, namespace, Some("dream"))
         .await
         .map_err(unavailable)?;
     match applied {
         Some(applied) if last <= applied => Ok(Due::No),
         Some(applied) => Ok(Due::Since(Some(now - applied))),
         None => Ok(Due::Since(None)),
+    }
+}
+
+/// Decides whether the namespace is to be observed at `now`, given that its
+/// last conversation ended at `last`.
+///
+/// It is when that conversation has been quiet for the store's
+/// `observeAfterMinutes`, ended after the last applied run of either kind
+/// started (that run read everything before it), and no run is open. A
+/// failed observation is tried again after a wait, a few times in the upkeep
+/// day that started at `day`; what it missed the daily dream still reads.
+#[allow(clippy::too_many_arguments)]
+async fn observation_due(
+    deps: &EngineDeps,
+    org: &str,
+    store: &str,
+    namespace: &str,
+    settings: &Settings,
+    day: DateTime<Utc>,
+    last: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Due, Problem> {
+    if now - last < settings.observe_after {
+        return Ok(Due::No);
+    }
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let recent = rows::dreams_since(
+        &mut tx,
+        org,
+        store,
+        namespace,
+        day - ChronoDuration::days(OPEN_HOLDS_DAYS),
+    )
+    .await
+    .map_err(unavailable)?;
+    if recent.iter().any(|run| open(&run.state)) {
+        return Ok(Due::No);
+    }
+    let failed: Vec<_> = recent
+        .iter()
+        .filter(|run| run.kind == "observation" && run.state == "failed" && run.created_at >= day)
+        .collect();
+    if failed.len() >= MAX_FAILED_PER_DAY {
+        return Ok(Due::No);
+    }
+    if let Some(newest) = failed.first()
+        && now - newest.created_at < ChronoDuration::minutes(RETRY_FAILED_AFTER_MINUTES)
+    {
+        return Ok(Due::No);
+    }
+    let applied = rows::last_applied_dream(&mut tx, org, store, namespace, None)
+        .await
+        .map_err(unavailable)?;
+    match applied {
+        Some(applied) if last <= applied => Ok(Due::No),
+        Some(applied) => Ok(Due::Since(Some(now - applied))),
+        None => Ok(Due::Since(Some(ChronoDuration::hours(
+            FIRST_OBSERVATION_HOURS,
+        )))),
     }
 }
 
@@ -380,6 +505,8 @@ mod tests {
         assert!(decided.dream);
         assert_eq!(decided.dream_at, NaiveTime::from_hms_opt(4, 0, 0).unwrap());
         assert_eq!(decided.timezone, Tz::UTC);
+        assert!(decided.observe);
+        assert_eq!(decided.observe_after, ChronoDuration::minutes(10));
 
         let store = Upkeep {
             dream_at: Some("23:30".to_owned()),
@@ -389,6 +516,7 @@ mod tests {
             dream: Some(false),
             dream_at: Some("02:00".to_owned()),
             timezone: Some("America/Toronto".to_owned()),
+            ..Upkeep::default()
         };
         // The store's own field wins; the server's fill the rest.
         let decided = settings(&store.over(&server)).expect("they decide");
@@ -398,6 +526,18 @@ mod tests {
             NaiveTime::from_hms_opt(23, 30, 0).unwrap()
         );
         assert_eq!(decided.timezone, chrono_tz::America::Toronto);
+        // A store that is not dreamed is not observed either, unless it
+        // asks to be.
+        assert!(!decided.observe);
+        let asked = Upkeep {
+            observe: Some(true),
+            observe_after_minutes: Some(3),
+            ..Upkeep::default()
+        };
+        let decided = settings(&asked.over(&server)).expect("they decide");
+        assert!(!decided.dream);
+        assert!(decided.observe);
+        assert_eq!(decided.observe_after, ChronoDuration::minutes(3));
 
         let bad_time = Upkeep {
             dream_at: Some("4am".to_owned()),

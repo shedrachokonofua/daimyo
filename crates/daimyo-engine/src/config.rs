@@ -90,6 +90,11 @@ pub struct EngineConfig {
     pub memory_dreamer_model: Option<String>,
     /// The dollar budget of the built-in dreamer's model grant (§11c.3).
     pub memory_dreamer_budget_usd: f64,
+    /// The model alias the built-in observer runs on (`[memory]
+    /// observerModel`, §11c.3). `None` leaves observation off.
+    pub memory_observer_model: Option<String>,
+    /// The dollar budget of the built-in observer's model grant (§11c.3).
+    pub memory_observer_budget_usd: f64,
     /// Image of the claude-code harness the built-in dreamer runs, pinned by
     /// digest (`[harness.images].claude-code`); `None` when none is configured.
     pub dreamer_image: Option<String>,
@@ -132,6 +137,8 @@ impl Default for EngineConfig {
             memory_index_batch: 32,
             memory_dreamer_model: None,
             memory_dreamer_budget_usd: 0.25,
+            memory_observer_model: None,
+            memory_observer_budget_usd: 1.0,
             dreamer_image: None,
             memory_dream_transcripts: 1000,
             memory_upkeep: daimyo_types::memory::Upkeep::default(),

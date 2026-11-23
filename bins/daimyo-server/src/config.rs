@@ -641,6 +641,13 @@ pub struct MemorySection {
     /// harness build without every other claude-code agent moving with them.
     #[serde(default)]
     pub dreamer_image: String,
+    /// The LiteLLM model alias the built-in observer notes conversations on
+    /// (§11c.3). Empty, the default, leaves observation off.
+    #[serde(default)]
+    pub observer_model: String,
+    /// The dollar budget of the built-in observer's model grant (§11c.3).
+    #[serde(default = "default_observer_budget_usd")]
+    pub observer_budget_usd: f64,
     /// The largest total of documents one mount fetches into `/memory` (§17).
     #[serde(default = "default_max_mount_bytes")]
     pub max_mount_bytes: i64,
@@ -661,6 +668,8 @@ impl Default for MemorySection {
             dreamer_model: String::new(),
             dreamer_budget_usd: default_dreamer_budget_usd(),
             dreamer_image: String::new(),
+            observer_model: String::new(),
+            observer_budget_usd: default_observer_budget_usd(),
             max_mount_bytes: default_max_mount_bytes(),
             upkeep: daimyo_types::memory::Upkeep::default(),
             upkeep_interval_secs: default_upkeep_interval_secs(),
@@ -681,6 +690,11 @@ fn default_index_interval_secs() -> u64 {
 /// The engine's default dreamer budget, in dollars.
 fn default_dreamer_budget_usd() -> f64 {
     EngineConfig::default().memory_dreamer_budget_usd
+}
+
+/// The engine's default observer budget, in dollars.
+fn default_observer_budget_usd() -> f64 {
+    EngineConfig::default().memory_observer_budget_usd
 }
 
 /// The engine's default mount size cap.

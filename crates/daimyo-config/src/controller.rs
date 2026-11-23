@@ -600,6 +600,25 @@ pub async fn ensure_checker(
     .await
 }
 
+/// Mirrors the built-in observer for `org` (§11c.3), on the memory agents'
+/// image with its own model and budget.
+pub async fn ensure_observer(
+    store: &Store,
+    org: &OrgName,
+    image: &str,
+    model: &str,
+    budget_usd: f64,
+) -> Result<(), ControllerError> {
+    ensure_memory_agent(
+        store,
+        org,
+        image,
+        platform::OBSERVER_AGENT,
+        &platform::observer_spec(model, budget_usd),
+    )
+    .await
+}
+
 /// Mirrors one of the built-in memory agents for `org` on `image`.
 async fn ensure_memory_agent(
     store: &Store,

@@ -557,6 +557,16 @@ pub struct Upkeep {
     /// The IANA time zone `dreamAt` is read in. Default `UTC`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// Whether a namespace's new conversations are observed once they have
+    /// gone quiet: what they add is appended to the namespace's journal, the
+    /// same day. Default: as `dream`, so a store that keeps itself gets
+    /// neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observe: Option<bool>,
+    /// How many minutes a conversation has to be quiet before it is
+    /// observed. Default `10`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observe_after_minutes: Option<u32>,
 }
 
 impl Upkeep {
@@ -568,9 +578,52 @@ impl Upkeep {
             dream: self.dream.or(under.dream),
             dream_at: self.dream_at.clone().or_else(|| under.dream_at.clone()),
             timezone: self.timezone.clone().or_else(|| under.timezone.clone()),
+            observe: self.observe.or(under.observe),
+            observe_after_minutes: self.observe_after_minutes.or(under.observe_after_minutes),
         }
     }
 }
+
+/// What one run of the memory agents over a namespace does (§11c.3).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum DreamKind {
+    /// Rewrites the namespace's documents from what they and the
+    /// conversations say; checked for lost facts before it is applied.
+    #[default]
+    Dream,
+    /// Appends what the conversations since the last run add to the
+    /// namespace's journal, and changes nothing else.
+    Observation,
+}
+
+impl DreamKind {
+    /// The kind as it is stored and shown.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DreamKind::Dream => "dream",
+            DreamKind::Observation => "observation",
+        }
+    }
+
+    /// The kind a stored value names; anything else is a dream, the kind
+    /// every row had before observations.
+    #[must_use]
+    pub fn of(stored: &str) -> Self {
+        if stored == "observation" {
+            DreamKind::Observation
+        } else {
+            DreamKind::Dream
+        }
+    }
+}
+
+/// Where a namespace's journal lives (§11c.3): one document a day,
+/// `journal/<yyyy-mm-dd>.md`.
+pub const JOURNAL_DIR: &str = "journal";
 
 #[cfg(test)]
 mod tests {

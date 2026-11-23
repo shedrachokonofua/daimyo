@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,\n               since, instructions, auto_apply, candidate, applied, error, created_by,\n               created_at, updated_at\n        FROM memory_dreams\n        WHERE id = $1\n        ",
+  "query": "\n        SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,\n               since, instructions, auto_apply, candidate, applied, error, created_by, kind,\n               created_at, updated_at\n        FROM memory_dreams\n        WHERE org_id = $1 AND store = $2 AND kind = $3 AND ($4::text IS NULL OR id < $4)\n        ORDER BY id DESC\n        LIMIT $5\n        ",
   "describe": {
     "columns": [
       {
@@ -181,6 +181,17 @@
       },
       {
         "ordinal": 16,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_dreams",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -191,7 +202,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -204,7 +215,11 @@
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
       ]
     },
     "nullable": [
@@ -225,8 +240,9 @@
       true,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "7986acaba3897162518982b529616491d6693b7d57d6322a79bbcad7deec3082"
+  "hash": "0237e9da1017a22e6e530c815642c1b31cd25df75e006ac8997e659e69c019b2"
 }

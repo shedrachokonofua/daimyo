@@ -26,7 +26,7 @@ use daimyo_store::memory as rows;
 use daimyo_store::tasks;
 use daimyo_types::contract::TaskContext;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
-use daimyo_types::memory::MemoryScope;
+use daimyo_types::memory::{DreamKind, JOURNAL_DIR, MemoryScope};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
@@ -62,6 +62,9 @@ pub struct DreamView {
     /// The namespace it consolidates: empty for the store's shared namespace,
     /// `users/<person>` for one person's.
     pub namespace: String,
+    /// What it does: a `dream` rewrites the namespace's documents, an
+    /// `observation` appends to its journal.
+    pub kind: DreamKind,
     /// `pending`, `running`, `candidate`, `applying`, `applied`, `denied`,
     /// `failed` or `canceled`.
     pub state: String,
@@ -120,6 +123,66 @@ pub async fn start(
     auto_apply: bool,
     agent: Option<&str>,
 ) -> Result<DreamView, Problem> {
+    start_kind(
+        deps,
+        principal,
+        store,
+        user,
+        since,
+        instructions,
+        auto_apply,
+        agent,
+        DreamKind::Dream,
+    )
+    .await
+}
+
+/// Starts an observation of `store` (§11c.3): the built-in observer reads
+/// the conversations of the namespace since `since` and answers with what
+/// they add, which is appended to the namespace's journal, today's
+/// `journal/<yyyy-mm-dd>.md`. It is recorded, applied and reverted as a
+/// dream is ([`start`]), and is never checked for lost facts, since it
+/// removes nothing.
+///
+/// # Errors
+///
+/// As [`start`]; `invalid-input` (`no observer model configured`) when the
+/// server names no `[memory] observerModel`.
+pub async fn observe(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    user: Option<&str>,
+    since: Option<ChronoDuration>,
+    auto_apply: bool,
+) -> Result<DreamView, Problem> {
+    start_kind(
+        deps,
+        principal,
+        store,
+        user,
+        since,
+        None,
+        auto_apply,
+        None,
+        DreamKind::Observation,
+    )
+    .await
+}
+
+/// Starts a run of one kind: [`start`] and [`observe`].
+#[allow(clippy::too_many_arguments)]
+async fn start_kind(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    user: Option<&str>,
+    since: Option<ChronoDuration>,
+    instructions: Option<&str>,
+    auto_apply: bool,
+    agent: Option<&str>,
+    kind: DreamKind,
+) -> Result<DreamView, Problem> {
     if matches!(principal, Principal::Workload { .. }) {
         return Err(denied(
             "a task or session reviews dreams but cannot start one".to_owned(),
@@ -131,9 +194,10 @@ pub async fn start(
     let namespace = requested_namespace(user)?;
     let row = load_store(deps, &org, &name).await?;
     authorize_dream(deps, principal, &org, &row, &namespace).await?;
-    let (project, agent, operation) = match agent {
-        Some(spec) => parse_dreamer(spec)?,
-        None => builtin_dreamer(deps, &row)?,
+    let (project, agent, operation) = match (kind, agent) {
+        (DreamKind::Dream, Some(spec)) => parse_dreamer(spec)?,
+        (DreamKind::Dream, None) => builtin_dreamer(deps, &row)?,
+        (DreamKind::Observation, _) => builtin_observer(deps, &row)?,
     };
     let agent_name = agent.as_str().to_owned();
     let id = ulid::Ulid::generate().to_string();
@@ -153,6 +217,7 @@ pub async fn start(
                 instructions: instructions.map(str::to_owned),
                 auto_apply,
                 created_by: principal.sub(),
+                kind: kind.as_str().to_owned(),
             },
         )
         .await
@@ -215,6 +280,7 @@ pub async fn start(
         id,
         store: name,
         namespace,
+        kind,
         state: "running".to_owned(),
         created_at,
         task: Some(task.id),
@@ -576,11 +642,12 @@ pub async fn read(
 /// Most dreams [`list`] answers.
 pub const MAX_LISTED_DREAMS: usize = 50;
 
-/// Lists the newest dreams of one namespace of `store`, newest first: the
-/// shared namespace, or one person's when `user` is given as [`start`] takes
-/// it. At most `limit` (capped at [`MAX_LISTED_DREAMS`]) are answered, each
-/// without its candidate set; [`read`] gives that. A scheduler uses it to see
-/// whether a namespace was already dreamed and which dream awaits review.
+/// Lists the newest runs of one `kind` over one namespace of `store`, newest
+/// first: the shared namespace, or one person's when `user` is given as
+/// [`start`] takes it. At most `limit` (capped at [`MAX_LISTED_DREAMS`]) are
+/// answered, each without its candidate set; [`read`] gives that. A scheduler
+/// uses it to see whether a namespace was already dreamed and which dream
+/// awaits review.
 ///
 /// # Errors
 ///
@@ -591,6 +658,7 @@ pub async fn list(
     principal: &Principal,
     store: &str,
     user: Option<&str>,
+    kind: DreamKind,
     limit: usize,
 ) -> Result<Vec<DreamView>, Problem> {
     let org = principal.org().clone();
@@ -608,9 +676,16 @@ pub async fn list(
     for _ in 0..10 {
         let page = {
             let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-            rows::list_dreams(&mut tx, org.as_str(), &name, cursor.as_deref(), 200)
-                .await
-                .map_err(unavailable)?
+            rows::list_dreams(
+                &mut tx,
+                org.as_str(),
+                &name,
+                kind.as_str(),
+                cursor.as_deref(),
+                200,
+            )
+            .await
+            .map_err(unavailable)?
         };
         let last = page.last().map(|dream| dream.id.clone());
         let full = page.len() == 200;
@@ -714,6 +789,7 @@ pub(crate) async fn reconcile_applying(deps: &EngineDeps) -> u64 {
                         id: dream.id.clone(),
                         auto_apply: true,
                         created_by: dream.created_by.clone(),
+                        kind: dream.kind.clone(),
                         check: false,
                     };
                     apply_on_record(deps, &task).await;
@@ -1164,6 +1240,204 @@ fn keep_lines(
     }
 }
 
+/// The kinds an observer's entry may name; anything else is a `fact`.
+const ENTRY_KINDS: [&str; 7] = [
+    "fact",
+    "preference",
+    "plan",
+    "event",
+    "decision",
+    "correction",
+    "result",
+];
+
+/// The head of a day's journal when an observation creates it.
+fn journal_head(day: &str) -> String {
+    format!(
+        "# Journal, {day}\n\nWhat conversations added on this day, noted when each went quiet. \
+         A consolidation files these lines in the documents they belong in.\n"
+    )
+}
+
+/// The journal line of one observer entry (§11c.3): the day it happened, its
+/// kind, the text on one line, and in brackets what it is about, the
+/// conversation it comes from and whether it rests on a tool's word alone.
+/// `None` for an entry with no text. `day` stands in for a date that is not
+/// a calendar date.
+fn journal_line(entry: &Value, day: &str) -> Option<String> {
+    let text = entry
+        .get("text")
+        .and_then(Value::as_str)?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    let date = entry
+        .get("date")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok())
+        .unwrap_or(day);
+    let kind = entry
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| ENTRY_KINDS.contains(kind))
+        .unwrap_or("fact");
+    let mut notes: Vec<String> = Vec::new();
+    let about: Vec<&str> = entry
+        .get("about")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if !about.is_empty() {
+        notes.push(format!("about {}", about.join(", ")));
+    }
+    // `003-session-01M8….md` names the conversation as `session 01M8…`.
+    let source = entry
+        .get("conversation")
+        .and_then(Value::as_str)
+        .map(|file| file.trim().trim_end_matches(".md"))
+        .and_then(|file| file.split_once('-'))
+        .and_then(|(_, rest)| rest.split_once('-'))
+        .filter(|(kind, id)| !kind.is_empty() && !id.is_empty());
+    if let Some((kind, id)) = source {
+        notes.push(format!("from {kind} {id}"));
+    }
+    if entry.get("unverified").and_then(Value::as_bool) == Some(true) {
+        notes.push("unverified".to_owned());
+    }
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join("; "))
+    };
+    Some(format!("- {date} [{kind}] {text}{notes}"))
+}
+
+/// A day's journal with `lines` appended: to `current`, the journal as it
+/// is, or to a new one. A line the journal already has is not added again.
+/// `None` when nothing was added.
+fn journal_with(current: Option<&str>, lines: &[String], day: &str) -> Option<String> {
+    let mut body = current
+        .map(|body| body.trim_end().to_owned())
+        .filter(|body| !body.is_empty())
+        .unwrap_or_else(|| journal_head(day).trim_end().to_owned());
+    let mut added = false;
+    for line in lines {
+        if body.lines().any(|existing| existing == line) {
+            continue;
+        }
+        // The first line of a run stands apart from the head or from the
+        // lines of the run before it.
+        body.push_str(if added { "\n" } else { "\n\n" });
+        body.push_str(line);
+        added = true;
+    }
+    added.then(|| format!("{body}\n"))
+}
+
+/// The body of the live document at `path` of one namespace of a store, or
+/// `None` when there is none.
+async fn live_body(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &str,
+    namespace: &str,
+    path: &str,
+) -> Result<Option<String>, Problem> {
+    let entry = {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        rows::manifest(&mut tx, org.as_str(), store, namespace)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .find(|entry| entry.path == path)
+    };
+    let Some(entry) = entry else {
+        return Ok(None);
+    };
+    let body = version_body(deps, org, store, &entry.sha256).await?;
+    Ok(Some(String::from_utf8_lossy(&body).into_owned()))
+}
+
+/// The candidate set of an observation (§11c.3): one write of today's
+/// journal, `journal/<yyyy-mm-dd>.md` by the store's upkeep time zone, with
+/// the observer's entries appended as lines. Empty when the observer noted
+/// nothing the journal does not already have.
+async fn observed_candidates(
+    deps: &EngineDeps,
+    dream: &rows::DreamRow,
+    result: &Value,
+) -> Result<Vec<Value>, String> {
+    if let Some(error) = result.get("error").and_then(Value::as_str)
+        && !error.trim().is_empty()
+    {
+        return Err(format!(
+            "the observer could not note the conversations: {error}"
+        ));
+    }
+    let entries = result
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "the observer result has no entries".to_owned())?;
+    let org = OrgName::new(dream.org_id.as_str()).map_err(|err| err.to_string())?;
+    let store = load_store(deps, &org, &dream.store)
+        .await
+        .map_err(|problem| problem_text(&problem))?;
+    let own: daimyo_types::memory::Upkeep =
+        serde_json::from_value(store.upkeep.clone()).unwrap_or_default();
+    let timezone = crate::memory_upkeep::settings(&own.over(&deps.cfg.memory_upkeep))
+        .map(|settings| settings.timezone)
+        .unwrap_or(chrono_tz::Tz::UTC);
+    let day = Utc::now()
+        .with_timezone(&timezone)
+        .format("%Y-%m-%d")
+        .to_string();
+    let mut lines: Vec<String> = Vec::new();
+    for entry in entries {
+        if let Some(line) = journal_line(entry, &day)
+            && !lines.contains(&line)
+        {
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = format!("{JOURNAL_DIR}/{day}.md");
+    let current = live_body(deps, &org, &dream.store, &dream.namespace, &path)
+        .await
+        .map_err(|problem| problem_text(&problem))?;
+    let Some(body) = journal_with(current.as_deref(), &lines, &day) else {
+        return Ok(Vec::new());
+    };
+    if body.len() > daimyo_types::memory::MAX_DOC_BYTES {
+        return Err(format!(
+            "the journal {path} would be {} bytes, over the limit of {}",
+            body.len(),
+            daimyo_types::memory::MAX_DOC_BYTES
+        ));
+    }
+    Ok(vec![json!({
+        "path": path,
+        "action": "write",
+        "sizeBytes": body.len(),
+        "content": body,
+        "note": format!(
+            "{} {} noted from the conversations.",
+            lines.len(),
+            if lines.len() == 1 { "line" } else { "lines" }
+        ),
+    })])
+}
+
 /// Records one dream's outcome from its dreamer task's terminal state.
 async fn record_result(
     deps: &EngineDeps,
@@ -1189,17 +1463,24 @@ async fn record_result(
                 .await
                 .map_err(unavailable)?;
             let result = task.and_then(|task| task.result);
-            match result
-                .as_ref()
-                .map(candidates_of)
-                .unwrap_or_else(|| Err("the dreamer returned no result".to_owned()))
-            {
+            let kind = DreamKind::of(&dream.kind);
+            let candidates = match (kind, result.as_ref()) {
+                (DreamKind::Dream, Some(result)) => candidates_of(result),
+                (DreamKind::Dream, None) => Err("the dreamer returned no result".to_owned()),
+                (DreamKind::Observation, Some(result)) => {
+                    observed_candidates(deps, &dream, result).await
+                }
+                (DreamKind::Observation, None) => Err("the observer returned no result".to_owned()),
+            };
+            match candidates {
                 Ok(candidates) => {
-                    // A set that changes something is checked for lost facts
-                    // before it can be applied; the check needs the built-in
-                    // memory agents, which a dream by another agent may run
-                    // without.
-                    let check = !candidates.is_empty()
+                    // A dream's set that changes something is checked for
+                    // lost facts before it can be applied; the check needs
+                    // the built-in memory agents, which a dream by another
+                    // agent may run without. An observation only appends,
+                    // so it has nothing to lose.
+                    let check = kind == DreamKind::Dream
+                        && !candidates.is_empty()
                         && crate::admission::dreamer_config(&deps.cfg).is_ok();
                     let to = if check { "checking" } else { "candidate" };
                     rows::set_dream_candidate(
@@ -1422,6 +1703,23 @@ fn builtin_dreamer(
             .expect("the dreamer name is a valid agent name"),
         OperationName::new(daimyo_config::DREAMER_OPERATION)
             .expect("dream is a valid operation name"),
+    ))
+}
+
+/// The built-in observer an observation of `store` runs (§11c.3), filed
+/// under the store's project as the dreamer's task is. Refused when the
+/// server names no observer model or image.
+fn builtin_observer(
+    deps: &EngineDeps,
+    store: &rows::StoreRow,
+) -> Result<(ProjectName, AgentName, OperationName), Problem> {
+    crate::admission::observer_config(&deps.cfg)?;
+    Ok((
+        ProjectName::new(&store.project).map_err(|err| invalid(err.to_string()))?,
+        AgentName::new(daimyo_config::OBSERVER_AGENT)
+            .expect("the observer name is a valid agent name"),
+        OperationName::new(daimyo_config::OBSERVER_OPERATION)
+            .expect("observe is a valid operation name"),
     ))
 }
 
@@ -2047,6 +2345,7 @@ fn view_of(dream: &rows::DreamRow) -> DreamView {
         id: dream.id.clone(),
         store: dream.store.clone(),
         namespace: dream.namespace.clone(),
+        kind: DreamKind::of(&dream.kind),
         state: dream.state.clone(),
         created_at: dream.created_at,
         task: dream
@@ -2295,5 +2594,62 @@ mod tests {
             now,
         );
         assert!(unchanged.is_empty());
+    }
+
+    #[test]
+    fn an_observers_entry_becomes_one_dated_journal_line() {
+        let day = "2026-11-23";
+        let entry = json!({
+            "text": "Ada started Mounjaro 2.5 mg\n  on Friday.",
+            "date": "2026-11-20",
+            "kind": "event",
+            "about": ["Mounjaro", " Ada "],
+            "conversation": "003-session-01M84EXAMPLE.md",
+            "unverified": true,
+        });
+        assert_eq!(
+            journal_line(&entry, day).as_deref(),
+            Some(
+                "- 2026-11-20 [event] Ada started Mounjaro 2.5 mg on Friday. \
+                 (about Mounjaro, Ada; from session 01M84EXAMPLE; unverified)"
+            )
+        );
+        // What the observer left out or got wrong takes the plain form: the
+        // day of the observation, a fact, no brackets.
+        let bare = json!({"text": "Prefers aisle seats.", "date": "last Friday", "kind": "seat"});
+        assert_eq!(
+            journal_line(&bare, day).as_deref(),
+            Some("- 2026-11-23 [fact] Prefers aisle seats.")
+        );
+        assert_eq!(journal_line(&json!({"text": "  "}), day), None);
+        assert_eq!(journal_line(&json!({"date": day}), day), None);
+    }
+
+    #[test]
+    fn journal_lines_are_appended_once_and_a_new_day_gets_a_head() {
+        let day = "2026-11-23";
+        let lines = vec![
+            "- 2026-11-23 [fact] One.".to_owned(),
+            "- 2026-11-23 [plan] Two.".to_owned(),
+        ];
+        let fresh = journal_with(None, &lines, day).expect("a new journal");
+        assert!(fresh.starts_with("# Journal, 2026-11-23\n\n"), "{fresh}");
+        assert!(
+            fresh.ends_with("\n\n- 2026-11-23 [fact] One.\n- 2026-11-23 [plan] Two.\n"),
+            "{fresh}"
+        );
+        // A later observation adds only what the journal lacks, after what
+        // is there; what another session wrote meanwhile stays.
+        let later = vec![
+            "- 2026-11-23 [plan] Two.".to_owned(),
+            "- 2026-11-23 [decision] Three.".to_owned(),
+        ];
+        let grown = journal_with(Some(&fresh), &later, day).expect("a longer journal");
+        assert_eq!(
+            grown,
+            format!("{}\n\n- 2026-11-23 [decision] Three.\n", fresh.trim_end())
+        );
+        assert_eq!(journal_with(Some(&grown), &later, day), None);
+        assert_eq!(journal_with(Some(&grown), &[], day), None);
     }
 }
