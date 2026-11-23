@@ -1,6 +1,6 @@
 # Automatic memory
 
-Status: proposed 2026-11-23, not implemented. Direction from Shedrach: memory must maintain itself for every agent, with nobody driving it. Evidence and sources are in `docs/research/2026-11-23-agent-memory-state-of-the-art.md` (cited below as R§n).
+Status: approved by Shedrach 2026-11-23, not implemented. Direction: memory must maintain itself for every agent, with nobody driving it, and take the advanced techniques the field has. Evidence and sources are in `docs/research/2026-11-23-agent-memory-state-of-the-art.md` (cited below as R§n).
 
 Extends SPEC-0001 §11c.3 (memory). On implementation, update that section and §11.5, §12.6 and §15 in the same change.
 
@@ -43,7 +43,7 @@ Archived transcripts (`sessions/<project>/<agent>/<yyyy>/<mm>/<id>/transcript.js
 After a session turn or a task ends, `completion.rs` already calls `memory_dream::on_terminal`. A sibling hook marks the session's stores as having unobserved transcript. The upkeep loop starts an observation for a `(store, namespace, session)` when its unobserved events pass `observeAfterTokens` (default 8,000) or the session has been idle `observeAfterIdle` (default 10 minutes), or it closed.
 
 - Input: the events since the session's cursor, `MEMORY.md`, today's journal, and `now`.
-- Output: `{entries: [{text, date, validFrom?, validUntil?, supersedes?, kind: fact|preference|plan|event|episode, turn}]}`. Dates are absolute; a relative date in the conversation is resolved against the turn's time.
+- Output: `{entries: [{text, date, validFrom?, validUntil?, supersedes?, about?: [name], kind: fact|preference|plan|event|episode, turn}]}`. Dates are absolute; a relative date in the conversation is resolved against the turn's time. `about` names the people, organisations, projects or systems the entry concerns, as the conversation spells them.
 - The engine appends them to `journal/<yyyy-mm-dd>.md` in the namespace, one line each ending in its source (`session/turn`), through `write_in_namespace`. Appends from two sessions merge by line.
 - State: `memory_observations (org, store, namespace, session, through_seq)`.
 - An `episode` entry (goal, steps, outcome) is written for a task that ends; these go to the agent's `shared` mount when it has one (R§2.1 piece 12).
@@ -53,11 +53,18 @@ After a session turn or a task ends, `completion.rs` already calls `memory_dream
 
 `memoryBrief` gives, per mount: the content of `MEMORY.md` when present (cut at the cap), then the dated list of files it does not mention, newest first. Both harness kinds share the runner, so both get it. The block is rendered once per turn where the list is today.
 
+The block ends with the contract for using it: an entry is a claim with a date and a source; before acting on one that a mistake would make costly, open its source (the file, or `recall_search` for the conversation) and check it; when it is wrong, correct the file in the same turn (R§2.1 piece 11). An entry the observer sees confirmed in a later conversation gets its `confirmed` date refreshed, which §3.7 reads.
+
 ### 3.4 Nightly dream
 
 The upkeep loop starts one dream per namespace per day at the store's `dreamAt` (default 04:00 in `timezone`), when the namespace has journal entries or transcripts newer than its last dream.
 
-The dreamer's prompt gains: promote journal entries into topic files; keep `MEMORY.md` within its cap by moving detail down and leaving links; mark a superseded line `(superseded <date> by …)` and keep it; rewrite relative time that has passed; check an entry against the transcript it cites and correct it; build and maintain one page per person, organisation, project or system under `subjects/` when three or more documents mention it, capped at the size of what it summarises (R§2.1 piece 8). Journals older than `journalDays` (default 30) whose entries are all promoted are deleted.
+The dreamer's prompt gains: promote journal entries into topic files; keep `MEMORY.md` within its cap by moving detail down and leaving links; mark a superseded line `(superseded <date> by …)` and keep it; rewrite relative time that has passed; check an entry against the transcript it cites and correct it. Journals older than `journalDays` (default 30) whose entries are all promoted are deleted.
+
+It also builds two kinds of page, with no list or setting from anyone:
+
+- **Subject pages** under `subjects/`: one per person, organisation, project or system that three or more documents mention, gathering what the notes and transcripts say about it with links back, capped at the size of what it summarises. The dreamer creates, merges and removes them itself (R§2.1 piece 8).
+- **Rules** under `rules/`: from `episode` entries of the same kind of task, what works, each rule with how it was verified and the traps met. A rule that a later episode contradicts is marked superseded like any other line (R§2.1 piece 12).
 
 Applied dreams record `{path, before, after}` versions. After applying, the loop runs the consolidation check on the namespace's own promoted entries: each journal entry promoted in this run must be answerable from the files. A run that fails is reverted and recorded `failed`.
 
@@ -67,17 +74,23 @@ Archived transcripts are chunked into `transcript_chunks (org, project, agent, o
 
 ### 3.6 Search that knows time and source
 
-`memory_chunks` gains `written_at`, `valid_from`, `valid_until`, `superseded` and `source`, parsed from the entry lines. `memory_search` hits return them; superseded lines rank last unless the query names a past date; a query with a date expression is expanded with the dates it implies (R§2.1 piece 9). A cross-encoder rerank is added only if the eval shows a gain.
+`memory_chunks` gains `written_at`, `valid_from`, `valid_until`, `superseded`, `subjects` and `source`, parsed from the entry lines. Each journal and topic entry line is also indexed as its own chunk, so a fact is a search key beside the passage that holds it. `memory_search` hits return the new fields; superseded lines rank last unless the query names a past date; a query with a date expression is expanded with the dates it implies; a name in the query that matches a chunk's `subjects` adds to its rank beside BM25 and the vector score (R§2.1 piece 9). The fused list is reranked by a cross-encoder (`[memory] rerankModel`, a gateway alias) inside a token budget; the rerank stays on only if the eval shows a gain.
 
 ### 3.7 Expiry and deletion
 
 An entry in `MEMORY.md` that no observation or dream has confirmed for `confirmDays` (default 90) is moved out of the index, not deleted. Deleting a document deletes the chunks, the index lines and the journal lines that cite it.
 
-### 3.8 Later
+### 3.8 Observation log in the session
 
-- The observation log as the session's own context, replacing harness compaction (R§2.1 piece 7). The harness transcripts are CLI-internal today, so this is a change to both drivers and is specified separately.
-- The dreamer proposing changes to an agent's prompt and skills as a merge request (R§2.1 piece 13). The one output that stays reviewed.
-- Inferred entries with a confidence; idle-time precomputation; connectors.
+A long session keeps what happened in a block that does not change. When a session's unobserved turns pass the harness's compaction trigger, the runner replaces them in the context with the observer's entries for those turns, in place of the harness's own summary; the block is append-only until the next dream, so the prefix stays prompt-cached (R§2.1 piece 7). This changes both drivers: omp's compaction is provisioned by the runner (`drivers.ts`), claude-code's is native to the CLI, so each needs its own seam. Specified in detail when step 7 starts, from what steps 3 and 5 measured.
+
+### 3.9 Instructions that improve themselves
+
+Once a week the upkeep loop gives the dreamer an agent's rules, its failed and corrected turns, and its current prompt and skills, and asks for changes to the prompt and skills. The output is a merge request against the repository that defines the agent, with the evidence for each change, and the eval run on the changed agent. This is the one output that is reviewed: it changes what an agent does, not what it remembers (R§2.1 piece 13).
+
+### 3.10 Later
+
+Inferred entries with a confidence; idle-time precomputation; connectors.
 
 ## 4. Settings
 
@@ -97,9 +110,11 @@ Server: `[memory] observerModel`, `observerBudgetUsd`, `upkeep` (the defaults ab
 | 1 | §3.1 with arms (b) and (c), and arm (a) on today's memory | the first baseline numbers |
 | 2 | §3.4's loop, revert and store setting, with today's dreamer prompt | private suite before and after a dream |
 | 3 | §3.2 and §3.3 | LongMemEval-S arm (a) against step 1 |
-| 4 | §3.4's prompt, subject pages and the fidelity check | multi-session and update types |
+| 4 | §3.4's prompt, subject pages, rules and the fidelity check | multi-session and update types |
 | 5 | §3.5, §3.6 | temporal type; arm (a) against arm (c) |
 | 6 | §3.7 | canary suite |
+| 7 | §3.8 | long-session probes: recall of an early turn after the trigger; cached-token share |
+| 8 | §3.9 | the eval on the agent before and after each proposed change |
 
 After step 2 an application's own dream timer (Orion's `memory/review.ts`) is removed.
 
