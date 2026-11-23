@@ -25,6 +25,7 @@ use daimyo_types::crd::{
     HarnessTools, ModelGrant, OperationSpec, PromptSource, Resources, RevisionRef, SchemaRef,
 };
 use daimyo_types::ids::{OperationName, ProjectName};
+use daimyo_types::tool_policy::HarnessTool;
 
 /// The name of the built-in runner agent (§11.5).
 pub const RUNNER_AGENT: &str = "workflow-runner";

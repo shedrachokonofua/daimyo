@@ -31,6 +31,7 @@ use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use futures::StreamExt;
 use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tracing::warn;
