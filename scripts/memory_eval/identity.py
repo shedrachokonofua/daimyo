@@ -6,8 +6,11 @@ P-256 private key (a PEM file named by `MEMORY_EVAL_ISSUER_KEY`): `token`
 signs a token for a person with it, and `serve` answers the discovery and
 JWKS requests with its public half. Nothing mints tokens over the network.
 
-The org entry should map `sub` with the prefix `user:eval-`, so whatever this
-key signs, the principal it yields is an `eval-…` person and nobody else.
+The org entry maps `sub` with the prefix `user:` and requires `sub` to match
+`eval-*`, so whatever this key signs, the principal it yields is the user
+`eval-…` and nobody else. Only the exact prefix `user:` makes a user: any other
+prefix, `user:eval-` included, yields a service, whose own memory namespace is
+not the one `users/eval-…` names.
 
 This module needs the `cryptography` package; the rest of the harness does not.
 """

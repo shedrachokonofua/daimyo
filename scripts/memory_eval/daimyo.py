@@ -45,8 +45,8 @@ class Venue:
     def token(self, person: str) -> str:
         """A bearer token for `person`."""
         if self.issuer is not None:
-            # The org maps the token's `sub` with the prefix `user:eval-`.
-            return self.issuer.token(person[len(PERSON_PREFIX) :] if person.startswith(PERSON_PREFIX) else person)
+            # The org takes the token's `sub` as the user and accepts only `eval-*`.
+            return self.issuer.token(person)
         if not self.token_cmd:
             raise DaimyoError("neither MEMORY_EVAL_ISSUER_KEY nor MEMORY_EVAL_TOKEN_CMD is set")
         done = subprocess.run(f"{self.token_cmd} {person}", shell=True, capture_output=True, text=True, timeout=60)

@@ -272,13 +272,13 @@ class RunTest(unittest.TestCase):
 
 
 class VenueTokenTest(unittest.TestCase):
-    def test_the_issuer_signs_for_the_person_without_the_prefix_the_org_adds(self) -> None:
+    def test_the_issuer_signs_for_the_person_by_name(self) -> None:
         class Signer:
             def token(self, sub: str) -> str:
                 return f"signed:{sub}"
 
         venue = Venue("http://daimyo", "qa", "eval", "keeper", "chat", "mem", issuer=Signer())
-        self.assertEqual(venue.token("eval-r1-q-1"), "signed:r1-q-1")
+        self.assertEqual(venue.token("eval-r1-q-1"), "signed:eval-r1-q-1")
         with self.assertRaises(DaimyoError):
             Venue("http://daimyo", "qa", "eval", "keeper", "chat", "mem").token("eval-x")
 
