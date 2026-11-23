@@ -22,7 +22,8 @@ use serde_json::{Value, json};
 
 use daimyo_types::crd::{
     AgentSpec, Duration, EndpointSpec, FreeformJson, GrantSpec, HarnessKind, HarnessSpec,
-    HarnessTools, ModelGrant, OperationSpec, PromptSource, Resources, RevisionRef, SchemaRef,
+    HarnessTools, ModelGrant, OperationSpec, PromptSource, ResourceRequests, Resources,
+    RevisionRef, SchemaRef,
 };
 use daimyo_types::ids::{OperationName, ProjectName};
 use daimyo_types::tool_policy::HarnessTool;
@@ -133,7 +134,17 @@ pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
             max_turns: Some(DREAMER_MAX_TURNS),
             models: Default::default(),
         }),
-        resources: Resources::default(),
+        // The dreamer reads files and waits on its model: it asks the
+        // scheduler for little and keeps the default limits. Asking for the
+        // whole limit left a nightly dream unschedulable on a full cluster,
+        // where it failed to start.
+        resources: Resources {
+            requests: Some(ResourceRequests {
+                cpu: Some("100m".to_owned()),
+                memory: Some("512Mi".to_owned()),
+            }),
+            ..Resources::default()
+        },
         operations: vec![OperationSpec {
             name: OperationName::new(DREAMER_OPERATION).expect("dream is a valid operation name"),
             input_schema: Some(SchemaRef::Inline(FreeformJson(dream_input_schema()))),

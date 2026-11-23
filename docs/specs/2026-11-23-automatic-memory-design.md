@@ -20,7 +20,7 @@ Archived transcripts (`sessions/<project>/<agent>/<yyyy>/<mm>/<id>/transcript.js
 1. **Files stay the store.** Everything below writes markdown documents through the existing write path, so versions, the line merge, per-person namespaces and policy apply unchanged (R§1.1).
 2. **Upkeep is a property of the store, on by default.** `memory_stores.upkeep` (jsonb) holds the settings; a store created without it takes the server's `[memory].upkeep` defaults. An agent gets all of it by mounting a store. An application schedules nothing.
 3. **The engine runs upkeep, not a schedule.** A new loop under its own lock, shaped like the indexer loop (`memory_index.rs:60-101`), decides what is due. It acts for a `users/<person>` namespace as that person with no group claims, as `apply_on_record` already does, and for the shared namespace as a platform service principal `service:memory-upkeep`, with a baseline rule added for it that permits the shared namespace only.
-4. **Two platform agents, not one.** An `observer` (small fast model, runs often, appends) and the existing `dreamer` (strong model, runs nightly, restructures). Both are mirrored platform agents with no tools: their input carries everything (R§1.3).
+4. **Two platform agents, not one.** An `observer` (small fast model, runs often, appends) and the existing `dreamer` (strong model, runs nightly, restructures). Both are mirrored platform agents. The dreamer reads its input from files with file tools and nothing else: a day of one person's conversations does not fit one prompt (SPEC-0001 §11c.3, changed 2026-11-23 after a 635 KB prompt was summarized and the dream answered nothing). The observer's input is one conversation's new turns and stays in its prompt (R§1.3).
 5. **Nothing is approved per change. Every run can be undone as one.** A dream records the versions it wrote; `POST /v1/memory-dreams/{id}:revert` restores each path to the version before it. `autoApply` is the default for upkeep dreams (R§1.7).
 6. **Appended, dated, sourced entries are the unit.** The observer never rewrites. The dreamer marks a superseded line and keeps it; it deletes only what it can show is duplicated (R§1.4, R§1.5).
 7. **The injected layer is one small file.** `MEMORY.md` at the namespace root, at most 200 lines or 25 KB, written by the dreamer. Nothing is injected per turn ahead of the conversation (R§1.6).
@@ -117,6 +117,8 @@ Server: `[memory] observerModel`, `observerBudgetUsd`, `upkeep` (the defaults ab
 | 8 | §3.9 | the eval on the agent before and after each proposed change |
 
 After step 2 an application's own dream timer (Orion's `memory/review.ts`) is removed.
+
+Status, 2026-11-23: step 1 is built with arms (b) and (c) measured (24/24 and 21/24 on the private suite) and arm (a) not yet run. Step 2 is built: revert, the loop and the store setting (SPEC-0001 §11c.3, Upkeep). Steps 3 to 8 are not started.
 
 ## 6. Not doing
 
