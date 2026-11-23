@@ -23,6 +23,7 @@ pub mod memory_dream;
 pub mod memory_index;
 pub mod memory_merge;
 mod memory_transcript;
+pub mod memory_upkeep;
 mod metrics;
 mod outcome;
 mod redact;

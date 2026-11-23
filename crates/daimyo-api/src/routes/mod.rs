@@ -238,6 +238,7 @@ fn authenticated_routes(
         .route(
             "/v1/memory-stores/{store}",
             get(memory::get_store)
+                .patch(memory::update_store)
                 .delete(memory::delete_store)
                 .post(memory::store_action),
         )

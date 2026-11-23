@@ -110,7 +110,25 @@ class Daimyo:
             done += len((answer or {}).get("sessions") or [])
         return done
 
-    def dream(self, timeout: float = 3600.0) -> dict:
+    def ensure_store(self) -> None:
+        """Makes sure the venue's store exists and that only the eval dreams it.
+
+        The daily upkeep dream is turned off for the store: the eval starts each person's
+        dream itself, and a throwaway person whose dream failed should not be dreamed again
+        every day for a month.
+        """
+        v = self.venue
+        upkeep = {"dream": False}
+        try:
+            self._call(
+                "POST", f"/v1/orgs/{v.org}/memory-stores", {"name": v.store, "project": v.project, "upkeep": upkeep}
+            )
+        except DaimyoError as err:
+            if "HTTP 409" not in str(err):
+                raise
+            self._call("PATCH", f"/v1/memory-stores/{v.store}?org={v.org}", {"upkeep": upkeep})
+
+    def dream(self, timeout: float = 5 * 3600.0) -> dict:
         """Starts a dream of this person's namespace that applies itself; waits until it settles."""
         v = self.venue
         started = self._call(

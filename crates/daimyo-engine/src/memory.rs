@@ -75,6 +75,8 @@ pub struct CreateStore {
     pub description: Option<String>,
     /// Whether changed documents are indexed for search.
     pub search: bool,
+    /// The store's own upkeep settings; unset fields take the server's.
+    pub upkeep: memory::Upkeep,
 }
 
 /// One memory store as the API shows it.
@@ -92,10 +94,18 @@ pub struct StoreView {
     pub search: bool,
     /// How many live documents it holds.
     pub documents: i64,
+    /// The store's own upkeep settings; unset fields take the server's.
+    pub upkeep: memory::Upkeep,
     /// The principal that created it.
     pub created_by: String,
     /// When it was created.
     pub created_at: DateTime<Utc>,
+}
+
+/// The store's own upkeep settings as they were stored. Settings that no
+/// longer read count as none set, so the store falls back to the server's.
+fn own_upkeep(stored: &serde_json::Value) -> memory::Upkeep {
+    serde_json::from_value(stored.clone()).unwrap_or_default()
 }
 
 /// One document, or one directory of a folded listing.
@@ -244,6 +254,7 @@ pub async fn create_store(
             request.project
         )));
     }
+    crate::memory_upkeep::settings(&request.upkeep).map_err(invalid)?;
     let created = rows::insert_store(
         &mut tx,
         org.as_str(),
@@ -252,6 +263,7 @@ pub async fn create_store(
             project: request.project.as_str().to_owned(),
             description: request.description.clone(),
             search: request.search,
+            upkeep: serde_json::to_value(&request.upkeep).expect("upkeep settings serialize"),
             created_by: principal.sub(),
         },
     )
@@ -336,6 +348,7 @@ pub async fn list_stores(
             description: row.description,
             search: row.search,
             documents,
+            upkeep: own_upkeep(&row.upkeep),
             created_by: row.created_by,
             created_at: row.created_at,
         });
@@ -388,9 +401,61 @@ pub async fn get_store(
         description: row.description,
         search: row.search,
         documents: count_documents(deps, &principal.org().clone(), store).await?,
+        upkeep: own_upkeep(&row.upkeep),
         created_by: row.created_by,
         created_at: row.created_at,
     })
+}
+
+/// Sets a store's own upkeep settings, replacing the ones it had (§11c.3).
+///
+/// # Errors
+///
+/// `not-found` for a store the org does not have, `policy-denied` when the
+/// caller may not write it, and `invalid-input` for a `dreamAt` that is not
+/// `HH:MM` or a `timezone` that is not an IANA time zone.
+pub async fn set_upkeep(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    upkeep: &memory::Upkeep,
+    request_id: Option<&str>,
+) -> Result<StoreView, Problem> {
+    let org = principal.org().clone();
+    let name = memory::validate_store(store).map_err(|err| invalid(err.to_string()))?;
+    let row = load_store(deps, &org, &name).await?;
+    authorize(
+        deps,
+        principal,
+        &row,
+        "",
+        Action::MemoryWrite,
+        &AuthzContext::default(),
+        request_id,
+    )
+    .await?;
+    crate::memory_upkeep::settings(upkeep).map_err(invalid)?;
+    let stored = serde_json::to_value(upkeep).expect("upkeep settings serialize");
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    rows::set_store_upkeep(&mut tx, org.as_str(), &name, &stored)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    audit(
+        &mut tx,
+        principal,
+        &org,
+        "memory::write",
+        &audit_resource(&org, &name, "", None),
+        request_id,
+        json!({"op": "set-upkeep", "upkeep": stored}),
+    )
+    .await?;
+    tx.commit().await.map_err(|err| *unavailable(err))?;
+    view_store(deps, &org, &name).await
 }
 
 /// Deletes a store, every document and version in it, and its objects (§11c.3).
@@ -1912,6 +1977,7 @@ async fn view_store(deps: &EngineDeps, org: &OrgName, name: &str) -> Result<Stor
         description: row.description,
         search: row.search,
         documents,
+        upkeep: own_upkeep(&row.upkeep),
         created_by: row.created_by,
         created_at: row.created_at,
     })

@@ -176,6 +176,42 @@ pub struct VersionsQuery {
     pub user: Option<String>,
 }
 
+/// A store's own upkeep settings (§11c.3): what the engine does to keep the
+/// store with nobody asking. A field left out takes the server's.
+#[derive(Clone, Default, Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpkeepDoc {
+    /// Whether each namespace with new conversations is dreamed once a day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dream: Option<bool>,
+    /// The time of day the daily dream is due, `HH:MM` in `timezone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dream_at: Option<String>,
+    /// The IANA time zone `dreamAt` is read in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+}
+
+impl From<UpkeepDoc> for daimyo_types::memory::Upkeep {
+    fn from(doc: UpkeepDoc) -> Self {
+        Self {
+            dream: doc.dream,
+            dream_at: doc.dream_at,
+            timezone: doc.timezone,
+        }
+    }
+}
+
+impl From<daimyo_types::memory::Upkeep> for UpkeepDoc {
+    fn from(upkeep: daimyo_types::memory::Upkeep) -> Self {
+        Self {
+            dream: upkeep.dream,
+            dream_at: upkeep.dream_at,
+            timezone: upkeep.timezone,
+        }
+    }
+}
+
 /// A store to create (§11c.3).
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -190,6 +226,17 @@ pub struct CreateStoreDoc {
     /// Whether changed documents are indexed for search.
     #[serde(default)]
     pub search: bool,
+    /// The store's own upkeep settings.
+    #[serde(default)]
+    pub upkeep: UpkeepDoc,
+}
+
+/// What to change on a store (§11c.3).
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateStoreDoc {
+    /// The store's own upkeep settings, replacing the ones it had.
+    pub upkeep: UpkeepDoc,
 }
 
 /// One memory store as the API shows it.
@@ -210,6 +257,8 @@ pub struct StoreDoc {
     pub search: bool,
     /// How many live documents it holds.
     pub documents: i64,
+    /// The store's own upkeep settings; a field left out takes the server's.
+    pub upkeep: UpkeepDoc,
     /// The principal that created it.
     pub created_by: String,
     /// When it was created.
@@ -451,6 +500,7 @@ pub async fn create_store(
             project: body.project,
             description: body.description,
             search: body.search,
+            upkeep: body.upkeep.into(),
         },
         Some(&request_id),
     )
@@ -527,6 +577,47 @@ pub async fn get_store(
     Path(path): Path<StorePath>,
 ) -> Response {
     match daimyo_engine::memory::get_store(&state.engine, &principal, &path.store).await {
+        Ok(view) => Json(store_doc(view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `PATCH /v1/memory-stores/{store}` — set the store's own upkeep settings (§11c.3).
+#[utoipa::path(
+    patch,
+    path = "/v1/memory-stores/{store}",
+    tag = "memory",
+    params(
+        StorePath,
+        ("org" = Option<String>, Query, description = "The org to act in; a user token names none of its own."),
+    ),
+    request_body = UpdateStoreDoc,
+    responses(
+        (status = 200, description = "The store as changed.", body = StoreDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such store.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "A setting is invalid.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn update_store(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<StorePath>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateStoreDoc>,
+) -> Response {
+    let request_id = crate::request_id(&headers);
+    match daimyo_engine::memory::set_upkeep(
+        &state.engine,
+        &principal,
+        &path.store,
+        &body.upkeep.into(),
+        Some(&request_id),
+    )
+    .await
+    {
         Ok(view) => Json(store_doc(view)).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
@@ -1342,6 +1433,7 @@ fn store_doc(view: StoreView) -> StoreDoc {
         description: view.description,
         search: view.search,
         documents: view.documents,
+        upkeep: view.upkeep.into(),
         created_by: view.created_by,
         created_at: view.created_at,
     }

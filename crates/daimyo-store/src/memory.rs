@@ -58,6 +58,8 @@ pub struct StoreRow {
     pub description: Option<String>,
     /// Whether changed documents are embedded and made searchable.
     pub search: bool,
+    /// The store's own upkeep settings (§11c.3): `{}` takes the server's.
+    pub upkeep: Value,
     /// The principal that created the store.
     pub created_by: String,
     /// When the store was created.
@@ -75,6 +77,8 @@ pub struct NewStore {
     pub description: Option<String>,
     /// Whether the store is searchable.
     pub search: bool,
+    /// The store's own upkeep settings; `{}` takes the server's.
+    pub upkeep: Value,
     /// The principal creating the store.
     pub created_by: String,
 }
@@ -85,8 +89,8 @@ pub struct NewStore {
 pub async fn insert_store(conn: &mut PgConnection, org_id: &str, store: &NewStore) -> Result<bool> {
     let inserted = sqlx::query_scalar!(
         r#"
-        INSERT INTO memory_stores (org_id, name, project, description, search, created_by)
-        VALUES ($1, $2, $3, $4, $5, $6)
+        INSERT INTO memory_stores (org_id, name, project, description, search, upkeep, created_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT (org_id, name) DO NOTHING
         RETURNING name
         "#,
@@ -95,6 +99,7 @@ pub async fn insert_store(conn: &mut PgConnection, org_id: &str, store: &NewStor
         store.project,
         store.description,
         store.search,
+        store.upkeep,
         store.created_by,
     )
     .fetch_optional(conn)
@@ -138,7 +143,7 @@ pub async fn get_store(
 ) -> Result<Option<StoreRow>> {
     let row = sqlx::query!(
         r#"
-        SELECT name, project, description, search, created_by, created_at
+        SELECT name, project, description, search, upkeep, created_by, created_at
         FROM memory_stores
         WHERE org_id = $1 AND name = $2
         "#,
@@ -152,6 +157,7 @@ pub async fn get_store(
         project: row.project,
         description: row.description,
         search: row.search,
+        upkeep: row.upkeep,
         created_by: row.created_by,
         created_at: row.created_at,
     }))
@@ -167,7 +173,7 @@ pub async fn list_stores(
 ) -> Result<Vec<StoreRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT name, project, description, search, created_by, created_at
+        SELECT name, project, description, search, upkeep, created_by, created_at
         FROM memory_stores
         WHERE org_id = $1
           AND ($2::text IS NULL OR project = $2)
@@ -189,10 +195,142 @@ pub async fn list_stores(
             project: row.project,
             description: row.description,
             search: row.search,
+            upkeep: row.upkeep,
             created_by: row.created_by,
             created_at: row.created_at,
         })
         .collect())
+}
+
+/// Sets a store's own upkeep settings. Returns whether the store exists.
+pub async fn set_store_upkeep(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+    upkeep: &Value,
+) -> Result<bool> {
+    let updated = sqlx::query!(
+        "UPDATE memory_stores SET upkeep = $3 WHERE org_id = $1 AND name = $2",
+        org_id,
+        name,
+        upkeep,
+    )
+    .execute(conn)
+    .await?;
+    Ok(updated.rows_affected() > 0)
+}
+
+/// Every store of every org with its org, for the upkeep loop (§11c.3).
+pub async fn list_all_stores(conn: &mut PgConnection) -> Result<Vec<(String, StoreRow)>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT org_id, name, project, description, search, upkeep, created_by, created_at
+        FROM memory_stores
+        ORDER BY org_id, name
+        "#,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.org_id,
+                StoreRow {
+                    name: row.name,
+                    project: row.project,
+                    description: row.description,
+                    search: row.search,
+                    upkeep: row.upkeep,
+                    created_by: row.created_by,
+                    created_at: row.created_at,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Who talked to `agents` of a project since `since`, and when each one's
+/// last turn ended: the owner of a session's turns, or whoever started a task
+/// outside a session (§11c.3). A turn that has not ended is not counted.
+pub async fn conversation_ends(
+    conn: &mut PgConnection,
+    org_id: &str,
+    project: &str,
+    agents: &[String],
+    since: DateTime<Utc>,
+) -> Result<Vec<(String, DateTime<Utc>)>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT COALESCE(s.owner, t.trigger->>'by') AS "who!", MAX(t.ended_at) AS "last!"
+        FROM tasks t
+        LEFT JOIN sessions s ON s.id = t.session_id
+        WHERE t.org_id = $1 AND t.project = $2 AND t.agent = ANY($3)
+          AND t.ended_at > $4
+          AND COALESCE(s.owner, t.trigger->>'by') IS NOT NULL
+        GROUP BY 1
+        ORDER BY 1
+        "#,
+        org_id,
+        project,
+        agents,
+        since,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|row| (row.who, row.last)).collect())
+}
+
+/// The dreams of one namespace of a store created at or after `since`, as
+/// (state, when created), newest first.
+pub async fn dreams_since(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+    since: DateTime<Utc>,
+) -> Result<Vec<(String, DateTime<Utc>)>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT state, created_at
+        FROM memory_dreams
+        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND created_at >= $4
+        ORDER BY created_at DESC
+        "#,
+        org_id,
+        store,
+        namespace,
+        since,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.state, row.created_at))
+        .collect())
+}
+
+/// When the newest applied dream of one namespace of a store was started;
+/// `None` when none was applied.
+pub async fn last_applied_dream(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+) -> Result<Option<DateTime<Utc>>> {
+    let at = sqlx::query_scalar!(
+        r#"
+        SELECT MAX(created_at)
+        FROM memory_dreams
+        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND state = 'applied'
+        "#,
+        org_id,
+        store,
+        namespace,
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(at)
 }
 
 /// Deletes a store and every row of its documents, versions, chunks and

@@ -157,6 +157,10 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             .get(&HarnessKind::ClaudeCode)
             .cloned(),
         memory_max_mount_bytes: config.memory.max_mount_bytes,
+        memory_upkeep: config.memory.upkeep.clone(),
+        memory_upkeep_interval: std::time::Duration::from_secs(
+            config.memory.upkeep_interval_secs.max(1),
+        ),
         ..EngineConfig::default()
     };
     // The sandbox service the API routes call (§10): placement from
@@ -384,6 +388,16 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             let index_deps = index_deps.clone();
             async move {
                 daimyo_engine::memory_index::run(index_deps, shutdown).await;
+                Ok(())
+            }
+        });
+        // Memory upkeep (§11c.3) under `LockKey::MemoryUpkeep`: one replica
+        // starts what is due for each store, such as the daily dream.
+        let upkeep_deps = deps.clone();
+        spawn_supervised(&mut tasks, "memory upkeep", &shutdown, move |shutdown| {
+            let upkeep_deps = upkeep_deps.clone();
+            async move {
+                daimyo_engine::memory_upkeep::run(upkeep_deps, shutdown).await;
                 Ok(())
             }
         });

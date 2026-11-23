@@ -1215,6 +1215,7 @@ async fn a_cross_project_store_is_policy_denied() {
             project: "harbor".to_owned(),
             description: Some("another project's board".to_owned()),
             search: false,
+            upkeep: serde_json::json!({}),
             created_by: "user:bob".to_owned(),
         },
     )
@@ -1839,6 +1840,7 @@ async fn a_task_reaches_no_store_of_another_project() {
             project: "harbor".to_owned(),
             description: None,
             search: false,
+            upkeep: serde_json::json!({}),
             created_by: "user:bob".to_owned(),
         },
     )
@@ -2684,6 +2686,167 @@ async fn an_import_files_past_conversations_the_persons_dream_reads() {
     // Bob's dream of his own namespace reads none of hers.
     let his = dream_transcripts(&fixture, &bob, json!({ "user": "bob" })).await;
     assert!(his.is_empty(), "{his:?}");
+}
+
+/// Files one finished conversation of the token's person with the keeper,
+/// which ended at `ended`.
+async fn import_conversation(
+    fixture: &Fixture,
+    token: &str,
+    ended: chrono::DateTime<chrono::Utc>,
+    said: &str,
+) {
+    let started = ended - chrono::Duration::minutes(5);
+    let filed = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
+            Some(token),
+            Some(json!({ "operation": OPERATION, "sessions": [{
+                "createdAt": started.to_rfc3339(),
+                "endedAt": ended.to_rfc3339(),
+                "turns": [{ "at": started.to_rfc3339(), "prompt": said, "reply": "Noted." }],
+            }] })),
+        ))
+        .await;
+    assert_eq!(filed.status(), StatusCode::CREATED);
+}
+
+/// The dreams of `notes`, newest first.
+async fn notes_dreams(fixture: &Fixture) -> Vec<daimyo_store::memory::DreamRow> {
+    let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+    daimyo_store::memory::list_dreams(&mut tx, ORG, "notes", None, 20)
+        .await
+        .expect("the dreams list")
+}
+
+/// Has the dreamer of every running dream of `notes` answer with no change,
+/// and has `token`'s person apply it.
+async fn settle_dreams(fixture: &Fixture, token: &str) {
+    for dream in notes_dreams(fixture).await {
+        if dream.state != "running" {
+            continue;
+        }
+        let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+        daimyo_store::memory::set_dream_candidate(
+            &mut tx,
+            ORG,
+            &dream.id,
+            &json!([]),
+            None,
+            "candidate",
+        )
+        .await
+        .expect("the candidate set is recorded");
+        tx.commit().await.expect("the transaction commits");
+        let approved = dream_post(fixture, token, &dream.id, "approve").await;
+        assert_eq!(approved.status(), StatusCode::OK);
+    }
+}
+
+/// Upkeep dreams a namespace with nobody asking (§11c.3). A person who
+/// talked to an agent that mounts the store per user is dreamed as that
+/// person, and the shared namespace an agent mounts as the upkeep service,
+/// each to be applied when the dreamer answers. Nothing more starts in the
+/// same upkeep day, nor while a dream is still running, nor on a later day
+/// while nothing is new; when something is, the dream reads from the last
+/// applied dream on. Someone who said nothing is not dreamed.
+#[tokio::test]
+async fn upkeep_dreams_a_namespace_once_a_day_when_it_has_new_conversations() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    create_store(&fixture, &alice, "notes").await;
+    let now = chrono::Utc::now();
+    import_conversation(
+        &fixture,
+        &alice,
+        now - chrono::Duration::hours(2),
+        "I live in Lisbon.",
+    )
+    .await;
+
+    let started = daimyo_engine::memory_upkeep::dream_due(&fixture.engine, now).await;
+    assert_eq!(started, 2, "alice's namespace and the shared one are due");
+    let mut dreams = notes_dreams(&fixture).await;
+    dreams.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+    let who: Vec<(&str, &str)> = dreams
+        .iter()
+        .map(|dream| (dream.namespace.as_str(), dream.created_by.as_str()))
+        .collect();
+    assert_eq!(
+        who,
+        [("", "service:memory-upkeep"), ("users/alice", "user:alice")],
+        "nobody else's namespace is dreamed"
+    );
+    for dream in &dreams {
+        assert_eq!(dream.state, "running", "{dream:?}");
+        assert!(dream.auto_apply, "an upkeep dream applies itself");
+        assert_eq!(dream.since, None, "a first dream reads everything");
+    }
+
+    // The day's dreams exist, so the next round starts nothing; nor does the
+    // next day's while they are still running.
+    let tomorrow = now + chrono::Duration::days(1);
+    for at in [now, tomorrow] {
+        assert_eq!(
+            daimyo_engine::memory_upkeep::dream_due(&fixture.engine, at).await,
+            0
+        );
+    }
+
+    // The dreamer answers and the dreams are applied. The next day nothing
+    // is new: the last conversation ended before the applied dreams started.
+    settle_dreams(&fixture, &alice).await;
+    assert_eq!(
+        daimyo_engine::memory_upkeep::dream_due(&fixture.engine, tomorrow).await,
+        0
+    );
+
+    // She says something new, and the next day's dreams read from the last
+    // applied dream on.
+    import_conversation(&fixture, &alice, chrono::Utc::now(), "I moved to Porto.").await;
+    assert_eq!(
+        daimyo_engine::memory_upkeep::dream_due(&fixture.engine, tomorrow).await,
+        2
+    );
+    let dreams = notes_dreams(&fixture).await;
+    assert_eq!(dreams.len(), 4, "{dreams:?}");
+    for dream in &dreams[..2] {
+        assert!(dream.since.is_some(), "{dream:?}");
+    }
+    settle_dreams(&fixture, &alice).await;
+
+    // A store that turns its dream off is left alone.
+    let patched = fixture
+        .call(request(
+            "PATCH",
+            &format!("/v1/memory-stores/notes?org={ORG}"),
+            Some(&alice),
+            Some(json!({ "upkeep": { "dream": false, "timezone": "America/Toronto" } })),
+        ))
+        .await;
+    assert_eq!(patched.status(), StatusCode::OK);
+    let body = json_body(patched).await;
+    assert_eq!(
+        body["upkeep"],
+        json!({ "dream": false, "timezone": "America/Toronto" }),
+        "{body}"
+    );
+    import_conversation(&fixture, &alice, chrono::Utc::now(), "And a cat.").await;
+    let later = tomorrow + chrono::Duration::days(1);
+    assert_eq!(
+        daimyo_engine::memory_upkeep::dream_due(&fixture.engine, later).await,
+        0
+    );
+    let refused = fixture
+        .call(request(
+            "PATCH",
+            &format!("/v1/memory-stores/notes?org={ORG}"),
+            Some(&alice),
+            Some(json!({ "upkeep": { "timezone": "Toronto" } })),
+        ))
+        .await;
+    assert_problem(refused, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
 }
 
 /// Posts a dream action and returns the answer.

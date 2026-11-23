@@ -97,6 +97,11 @@ pub struct EngineConfig {
     /// guard against a store with years of them and no `since`, not a size
     /// the dreamer has to fit.
     pub memory_dream_transcripts: i64,
+    /// The upkeep settings a store takes for what it does not set itself
+    /// (`[memory.upkeep]`, §11c.3).
+    pub memory_upkeep: daimyo_types::memory::Upkeep,
+    /// How often the upkeep loop looks for what is due.
+    pub memory_upkeep_interval: Duration,
 }
 
 impl Default for EngineConfig {
@@ -129,6 +134,8 @@ impl Default for EngineConfig {
             memory_dreamer_budget_usd: 0.25,
             dreamer_image: None,
             memory_dream_transcripts: 1000,
+            memory_upkeep: daimyo_types::memory::Upkeep::default(),
+            memory_upkeep_interval: Duration::from_secs(5 * 60),
         }
     }
 }

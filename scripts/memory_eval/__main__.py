@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import canary, longmemeval, otlp, private, report
 from .arms import FullContext, Memory, RawSearch
-from .daimyo import Venue
+from .daimyo import PERSON_PREFIX, Daimyo, Venue
 from .llm import Llm
 from .run import run
 
@@ -75,7 +75,11 @@ def _run(args) -> int:
         elif name == "raw-search":
             arms.append(RawSearch(llm, args.answer_model))
         else:
-            arms.append(Memory(_venue(), run_id))
+            venue = _venue()
+            # The store has to exist before a dream of it can start, and the
+            # first run is what creates it.
+            Daimyo(venue, f"{PERSON_PREFIX}{run_id}-setup").ensure_store()
+            arms.append(Memory(venue, run_id))
     cases = _cases(args)
     rows = run(cases, arms, llm, args.judge_model, args.concurrency)
     meta = {

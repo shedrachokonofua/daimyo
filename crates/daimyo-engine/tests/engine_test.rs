@@ -6037,6 +6037,7 @@ async fn a_mount_of_another_projects_store_fails_the_launch() {
             project: "harbor".to_owned(),
             description: None,
             search: false,
+            upkeep: serde_json::json!({}),
             created_by: "user:ada".to_owned(),
         },
     )

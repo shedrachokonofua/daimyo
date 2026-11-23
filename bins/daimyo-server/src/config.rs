@@ -638,6 +638,13 @@ pub struct MemorySection {
     /// The largest total of documents one mount fetches into `/memory` (§17).
     #[serde(default = "default_max_mount_bytes")]
     pub max_mount_bytes: i64,
+    /// The upkeep settings a store takes for what it does not set itself
+    /// (§11c.3): `[memory.upkeep] dream`, `dreamAt`, `timezone`.
+    #[serde(default)]
+    pub upkeep: daimyo_types::memory::Upkeep,
+    /// How often the upkeep loop looks for what is due, in seconds.
+    #[serde(default = "default_upkeep_interval_secs")]
+    pub upkeep_interval_secs: u64,
 }
 
 impl Default for MemorySection {
@@ -648,6 +655,8 @@ impl Default for MemorySection {
             dreamer_model: String::new(),
             dreamer_budget_usd: default_dreamer_budget_usd(),
             max_mount_bytes: default_max_mount_bytes(),
+            upkeep: daimyo_types::memory::Upkeep::default(),
+            upkeep_interval_secs: default_upkeep_interval_secs(),
         }
     }
 }
@@ -670,6 +679,11 @@ fn default_dreamer_budget_usd() -> f64 {
 /// The engine's default mount size cap.
 fn default_max_mount_bytes() -> i64 {
     EngineConfig::default().memory_max_mount_bytes
+}
+
+/// The engine's default upkeep interval, in seconds.
+fn default_upkeep_interval_secs() -> u64 {
+    EngineConfig::default().memory_upkeep_interval.as_secs()
 }
 
 /// Which launcher the config selects.

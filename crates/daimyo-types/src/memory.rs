@@ -538,6 +538,40 @@ pub struct SyncSummary {
     pub current: Option<Vec<CurrentDoc>>,
 }
 
+/// Upkeep settings (§11c.3): what the engine does to keep a store with
+/// nobody asking.
+///
+/// A store holds the fields it sets itself and the server's `[memory.upkeep]`
+/// the rest; a field neither sets takes the built-in default named on it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Upkeep {
+    /// Whether each namespace is dreamed once a day when it has new
+    /// conversations. Default `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dream: Option<bool>,
+    /// The time of day the daily dream is due, `HH:MM` in `timezone`.
+    /// Default `04:00`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dream_at: Option<String>,
+    /// The IANA time zone `dreamAt` is read in. Default `UTC`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+}
+
+impl Upkeep {
+    /// These settings over `under`: each field this one sets, and `under`'s
+    /// for the rest.
+    #[must_use]
+    pub fn over(&self, under: &Upkeep) -> Upkeep {
+        Upkeep {
+            dream: self.dream.or(under.dream),
+            dream_at: self.dream_at.clone().or_else(|| under.dream_at.clone()),
+            timezone: self.timezone.clone().or_else(|| under.timezone.clone()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

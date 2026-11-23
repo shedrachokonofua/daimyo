@@ -205,4 +205,19 @@ data:
     {{- with .maxMountBytes }}
     maxMountBytes = {{ . | int64 }}
     {{- end }}
+    {{- with .upkeepIntervalSecs }}
+    upkeepIntervalSecs = {{ . }}
+    {{- end }}
+    {{- with .upkeep }}
+    [memory.upkeep]
+    {{- if hasKey . "dream" }}
+    dream = {{ .dream }}
+    {{- end }}
+    {{- with .dreamAt }}
+    dreamAt = {{ . | quote }}
+    {{- end }}
+    {{- with .timezone }}
+    timezone = {{ . | quote }}
+    {{- end }}
+    {{- end }}
     {{- end }}

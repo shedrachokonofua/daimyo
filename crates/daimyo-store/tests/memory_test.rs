@@ -77,6 +77,7 @@ async fn a_store_is_created_once_and_listed_by_project() {
             project: "marrow".to_owned(),
             description: Some("What the team learned".to_owned()),
             search: true,
+            upkeep: serde_json::json!({}),
             created_by: "user:ada".to_owned(),
         },
     )
@@ -91,6 +92,7 @@ async fn a_store_is_created_once_and_listed_by_project() {
             project: "other".to_owned(),
             description: None,
             search: false,
+            upkeep: serde_json::json!({}),
             created_by: "user:bea".to_owned(),
         },
     )

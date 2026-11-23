@@ -1996,6 +1996,7 @@ async fn a_mount_of_another_projects_store_is_not_ready() {
                 project: project.to_owned(),
                 description: None,
                 search: false,
+                upkeep: serde_json::json!({}),
                 created_by: "user:ada".to_owned(),
             },
         )

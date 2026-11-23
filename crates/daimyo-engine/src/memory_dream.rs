@@ -26,6 +26,7 @@ use daimyo_store::memory as rows;
 use daimyo_store::tasks;
 use daimyo_types::contract::TaskContext;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
+use daimyo_types::memory::MemoryScope;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
@@ -718,30 +719,43 @@ pub(crate) async fn reconcile_applying(deps: &EngineDeps) -> u64 {
     moved
 }
 
+/// The principal the upkeep loop dreams a store's shared namespace as
+/// (§11c.3). The baseline lets a service dream and write the shared
+/// namespace and no person's.
+pub(crate) const UPKEEP_SERVICE: &str = "service:memory-upkeep";
+
 /// Applies a candidate set of a dream started with `auto_apply`, as the
 /// requester who started it (§11c.3).
 ///
-/// Only a `user:` requester is applied this way, and it is re-authorized as a
-/// user principal with no group claims, because the engine does not keep the
-/// requester's groups. A grant that comes from a group therefore refuses, and
-/// the candidate set stays recorded for an approval. Refusals are logged and
-/// never change how the dreamer task ended.
+/// A `user:` requester is re-authorized as a user principal with no group
+/// claims, because the engine does not keep the requester's groups. A grant
+/// that comes from a group therefore refuses, and the candidate set stays
+/// recorded for an approval. The upkeep loop's own dream of a shared
+/// namespace is applied as [`UPKEEP_SERVICE`]. Any other requester's waits
+/// for an approval. Refusals are logged and never change how the dreamer
+/// task ended.
 async fn apply_on_record(deps: &EngineDeps, dream: &rows::DreamTask) {
-    let Some(user) = dream.created_by.strip_prefix("user:") else {
-        warn!(
-            dream = %dream.id,
-            requester = %dream.created_by,
-            "an auto-applied dream waits for an approval: its requester is not a user"
-        );
-        return;
-    };
     let Ok(org) = OrgName::new(dream.org_id.as_str()) else {
         return;
     };
-    let principal = Principal::User {
-        org,
-        id: user.to_owned(),
-        groups: Vec::new(),
+    let principal = match dream.created_by.strip_prefix("user:") {
+        Some(user) => Principal::User {
+            org,
+            id: user.to_owned(),
+            groups: Vec::new(),
+        },
+        None if dream.created_by == UPKEEP_SERVICE => Principal::Service {
+            org,
+            id: UPKEEP_SERVICE.to_owned(),
+        },
+        None => {
+            warn!(
+                dream = %dream.id,
+                requester = %dream.created_by,
+                "an auto-applied dream waits for an approval: its requester is not a user"
+            );
+            return;
+        }
     };
     match approve(deps, &principal, &dream.id).await {
         Err(problem) if !matches!(problem.kind, ProblemKind::Conflict) => {
@@ -1369,27 +1383,66 @@ async fn mounting_agents(
     org: &OrgName,
     store: &rows::StoreRow,
 ) -> Result<Vec<String>, Problem> {
+    Ok(mounts_of(deps, org, store).await?.agents)
+}
+
+/// How the agents of a store's project mount it.
+pub(crate) struct Mounted {
+    /// The agents whose spec mounts the store.
+    pub agents: Vec<String>,
+    /// Whether one of them mounts it `shared`.
+    pub shared: bool,
+    /// Whether one of them mounts it `perUser`.
+    pub per_user: bool,
+}
+
+/// The agents of the store's project whose spec mounts the store, and the
+/// scopes they mount it with (§11c.3).
+pub(crate) async fn mounts_of(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &rows::StoreRow,
+) -> Result<Mounted, Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     let agents = agent_rows::list(&mut tx, org.as_str())
         .await
         .map_err(unavailable)?;
-    Ok(agents
-        .into_iter()
-        .filter(|agent| agent.project == store.project)
-        .filter(|agent| mounts_store(&agent.spec, &store.name))
-        .map(|agent| agent.name)
-        .collect())
+    let mut mounted = Mounted {
+        agents: Vec::new(),
+        shared: false,
+        per_user: false,
+    };
+    for agent in agents {
+        if agent.project != store.project {
+            continue;
+        }
+        let scopes = mount_scopes(&agent.spec, &store.name);
+        if scopes.is_empty() {
+            continue;
+        }
+        mounted.agents.push(agent.name);
+        mounted.shared |= scopes.contains(&MemoryScope::Shared);
+        mounted.per_user |= scopes.contains(&MemoryScope::PerUser);
+    }
+    Ok(mounted)
 }
 
-/// Whether a mirrored `Agent` spec mounts `store` (§11c.3).
-fn mounts_store(spec: &Value, store: &str) -> bool {
+/// The scopes a mirrored `Agent` spec mounts `store` with; empty when it
+/// does not mount it (§11c.3). A mount that does not read as one counts as
+/// `shared`, the default.
+fn mount_scopes(spec: &Value, store: &str) -> Vec<MemoryScope> {
     spec.get("memory")
         .and_then(Value::as_array)
-        .is_some_and(|mounts| {
-            mounts
-                .iter()
-                .any(|mount| mount.get("store").and_then(Value::as_str) == Some(store))
+        .into_iter()
+        .flatten()
+        .filter(|mount| mount.get("store").and_then(Value::as_str) == Some(store))
+        .map(|mount| {
+            mount
+                .get("scope")
+                .and_then(|scope| serde_json::from_value(scope.clone()).ok())
+                .unwrap_or_default()
         })
+        .collect()
 }
 
 /// The candidate version set of a dreamer result, normalized (§11c.3).

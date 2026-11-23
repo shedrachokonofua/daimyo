@@ -61,6 +61,9 @@ pub enum LockKey {
     Memory,
     /// Authenticated Deskplane cleanup, independent of grant/backend sweeps.
     DeskplaneCleanup,
+    /// The memory upkeep loop: what is due for a store, with nobody asking
+    /// (§11c.3). Its own key, so a long round never holds up the indexer.
+    MemoryUpkeep,
 }
 
 impl LockKey {
@@ -77,6 +80,7 @@ impl LockKey {
             LockKey::ToolApprovals => 8,
             LockKey::Memory => 9,
             LockKey::DeskplaneCleanup => 10,
+            LockKey::MemoryUpkeep => 11,
         }
     }
 }
