@@ -289,15 +289,17 @@ helm-test:
     - sh deploy/helm/molecule-test.sh
 
 # Operations script tests, no cluster: the NATS restart gate against a fake
-# kubectl (campaign 2 S3-01), and e2e-aether.sh's helpers (short-SHA tag
+# kubectl (campaign 2 S3-01), e2e-aether.sh's helpers (short-SHA tag
 # resolution S3-02, Org-before-namespaces teardown S3-04, this run's sandbox
-# G-N5) against a fake kubectl and a scratch git repository. Needs bash, git
-# and python3, as the operator's machine does.
+# G-N5) against a fake kubectl and a scratch git repository, and the memory
+# eval harness against a fake model and a fake Daimyo. Needs bash, git and
+# python3, as the operator's machine does.
 scripts-test:
   stage: check
   script:
     - bash scripts/tests/nats-coordinated-restart-test.sh
     - bash scripts/tests/e2e-aether-test.sh
+    - bash scripts/tests/memory-eval-test.sh
 
 # Everything `cargo test --workspace` runs except the engine_test integration
 # binary, which is slow enough to deserve its own job. Cargo 1.97 has no

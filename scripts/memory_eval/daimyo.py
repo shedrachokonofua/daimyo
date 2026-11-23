@@ -1,0 +1,160 @@
+"""The Daimyo API calls the memory arm makes, as one person."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass
+
+from .cases import Session
+
+SETTLED = {"candidate", "applied", "denied", "failed", "canceled"}
+ENDED = {"succeeded", "failed", "canceled", "expired"}
+IMPORT_BATCH = 50
+
+
+class DaimyoError(RuntimeError):
+    """A Daimyo request failed, or something did not finish in time."""
+
+
+@dataclass(frozen=True)
+class Venue:
+    """Where the eval runs: the org, the test agent and the store it mounts per user."""
+
+    server: str
+    org: str
+    project: str
+    agent: str
+    operation: str
+    store: str
+    token_cmd: str
+
+    def token(self, person: str) -> str:
+        """A bearer token for `person`: the token command's output for that name."""
+        done = subprocess.run(f"{self.token_cmd} {person}", shell=True, capture_output=True, text=True, timeout=60)
+        if done.returncode != 0 or not done.stdout.strip():
+            raise DaimyoError(f"the token command failed for {person}: {done.stderr.strip()[:200]}")
+        return done.stdout.strip()
+
+
+class Daimyo:
+    """One person's calls. Every request carries that person's token."""
+
+    def __init__(self, venue: Venue, person: str, token: str | None = None) -> None:
+        self.venue = venue
+        self.person = person
+        self._token = token or venue.token(person)
+
+    def _call(self, method: str, path: str, body: object | None = None, headers: dict | None = None, raw: bytes | None = None):
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        request = urllib.request.Request(self.venue.server.rstrip("/") + path, data=data, method=method)
+        request.add_header("Authorization", f"Bearer {self._token}")
+        if data is not None:
+            request.add_header("Content-Type", "text/markdown" if raw is not None else "application/json")
+        for name, value in (headers or {}).items():
+            request.add_header(name, value)
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                payload = response.read()
+        except urllib.error.HTTPError as err:
+            raise DaimyoError(f"{method} {path}: HTTP {err.code}: {err.read()[:300]!r}") from err
+        except (urllib.error.URLError, TimeoutError) as err:
+            raise DaimyoError(f"{method} {path}: {err}") from err
+        if not payload:
+            return None
+        try:
+            return json.loads(payload)
+        except json.JSONDecodeError:
+            return payload.decode(errors="replace")
+
+    def import_sessions(self, sessions: list[Session]) -> int:
+        """Files `sessions` as closed sessions of this person; returns how many."""
+        v = self.venue
+        path = f"/v1/orgs/{v.org}/projects/{v.project}/agents/{v.agent}/sessions:import"
+        done = 0
+        for start in range(0, len(sessions), IMPORT_BATCH):
+            batch = sessions[start : start + IMPORT_BATCH]
+            body = {
+                "sessions": [
+                    {
+                        "createdAt": _rfc3339(session.at),
+                        "endedAt": _rfc3339(session.ended),
+                        "turns": [
+                            {"at": _rfc3339(session.turn_time(index)), "prompt": turn.prompt, "reply": turn.reply}
+                            for index, turn in enumerate(session.turns)
+                        ],
+                    }
+                    for session in batch
+                ]
+            }
+            answer = self._call("POST", path, body)
+            done += len((answer or {}).get("sessions") or [])
+        return done
+
+    def dream(self, timeout: float = 3600.0) -> dict:
+        """Starts a dream of this person's namespace that applies itself; waits until it settles."""
+        v = self.venue
+        started = self._call(
+            "POST", f"/v1/memory-stores/{v.store}:dream?org={v.org}", {"user": self.person, "autoApply": True}
+        )
+        deadline = time.monotonic() + timeout
+        dream = started
+        while dream.get("state") not in SETTLED:
+            if time.monotonic() > deadline:
+                raise DaimyoError(f"dream {started.get('id')} did not settle in {timeout:.0f}s")
+            time.sleep(10)
+            dream = self._call("GET", f"/v1/memory-dreams/{started['id']}?org={v.org}")
+        return dream
+
+    def ask(self, prompt: str, timeout: float = 900.0) -> str:
+        """Asks in a fresh session and returns the answer text; closes the session."""
+        v = self.venue
+        created = self._call(
+            "POST",
+            f"/v1/orgs/{v.org}/projects/{v.project}/agents/{v.agent}/sessions",
+            {"operation": v.operation, "idleTtl": "15m", "message": {"prompt": prompt}},
+            headers={"Idempotency-Key": f"memory-eval-{uuid.uuid4()}"},
+        )
+        session = created["id"]
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                tasks = self._call("GET", f"/v1/tasks?session={session}&org={v.org}")
+                turn = ((tasks or {}).get("items") or [None])[0]
+                if turn and turn.get("state") in ENDED:
+                    if turn["state"] != "succeeded":
+                        raise DaimyoError(f"the turn of session {session} ended {turn['state']}")
+                    result = turn.get("result")
+                    return (result.get("text") if isinstance(result, dict) else result) or ""
+                if time.monotonic() > deadline:
+                    raise DaimyoError(f"session {session} did not answer in {timeout:.0f}s")
+                time.sleep(5)
+        finally:
+            try:
+                self._call("POST", f"/v1/sessions/{session}:close")
+            except DaimyoError:
+                pass
+
+    def documents(self) -> list[str]:
+        v = self.venue
+        listed = self._call("GET", f"/v1/memory-stores/{v.store}/memories?org={v.org}&user={self.person}")
+        return [item["path"] for item in (listed or {}).get("items") or []]
+
+    def read(self, path: str) -> str:
+        v = self.venue
+        quoted = urllib.parse.quote(path)
+        return str(self._call("GET", f"/v1/memory-stores/{v.store}/memories/{quoted}?org={v.org}&user={self.person}"))
+
+    def delete(self, path: str) -> None:
+        v = self.venue
+        quoted = urllib.parse.quote(path)
+        self._call("DELETE", f"/v1/memory-stores/{v.store}/memories/{quoted}?org={v.org}&user={self.person}")
+
+
+def _rfc3339(at) -> str:
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")

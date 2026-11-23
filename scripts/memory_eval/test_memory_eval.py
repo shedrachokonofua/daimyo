@@ -1,0 +1,275 @@
+"""Unit tests of the memory eval. No network: the model and Daimyo are faked.
+
+Run from `scripts/`: `python3 -m unittest memory_eval.test_memory_eval`.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+from . import bm25, canary, judge, longmemeval, private, report
+from .arms import FullContext, Memory, RawSearch
+from .cases import Case, Probe, Session, Turn, render_history
+from .daimyo import DaimyoError, Venue
+from .llm import Reply
+from .run import run
+
+VENUE = Venue("http://daimyo", "qa", "eval", "keeper", "chat", "mem", "true")
+
+
+class FakeLlm:
+    """Answers from a function of the prompt and remembers what it was asked."""
+
+    def __init__(self, answer) -> None:
+        self.answer, self.prompts = answer, []
+
+    def chat(self, model: str, prompt: str, max_tokens: int = 1024) -> Reply:
+        self.prompts.append(prompt)
+        return Reply(self.answer(prompt), tokens_in=len(prompt.split()), tokens_out=3, seconds=0.5)
+
+
+def entry(qid: str, kind: str) -> dict:
+    return {
+        "question_id": qid,
+        "question_type": kind,
+        "question": "Where do I live?",
+        "answer": "Lisbon",
+        "question_date": "2023/06/01 (Thu) 09:00",
+        "haystack_session_ids": ["s1", "s2"],
+        "haystack_dates": ["2023/05/20 (Sat) 02:21", "2023/05/21 (Sun) 10:00"],
+        "haystack_sessions": [
+            [{"role": "user", "content": "I live in Lisbon."}, {"role": "assistant", "content": "Nice."}],
+            [{"role": "assistant", "content": "Hello again."}, {"role": "user", "content": "Any news?"}],
+        ],
+    }
+
+
+class Bm25Test(unittest.TestCase):
+    def test_the_document_with_the_rare_query_word_ranks_first(self) -> None:
+        documents = ["the cat sat on the mat", "the dog chased the cat", "a heron stood in the reeds"]
+        self.assertEqual(bm25.rank("heron", documents, 2), [2])
+        self.assertEqual(bm25.rank("dog cat", documents, 3)[0], 1)
+        self.assertEqual(bm25.rank("zebra", documents, 3), [])
+
+
+class LongMemEvalTest(unittest.TestCase):
+    def test_an_entry_becomes_dated_sessions_of_paired_turns(self) -> None:
+        case = longmemeval.case_of(entry("q1", "single-session-user"))
+        self.assertEqual(case.sessions[0].at, datetime(2023, 5, 20, 2, 21))
+        self.assertEqual(case.sessions[0].turns, (Turn("I live in Lisbon.", "Nice."),))
+        # A reply with no question before it and a question with no reply are both kept.
+        self.assertEqual(case.sessions[1].turns, (Turn("", "Hello again."), Turn("Any news?", "")))
+        self.assertFalse(case.probes[0].abstain)
+        self.assertTrue(longmemeval.case_of(entry("q2_abs", "multi-session")).probes[0].abstain)
+
+    def test_a_sample_is_spread_over_the_types_and_repeats_for_a_seed(self) -> None:
+        cases = [
+            longmemeval.case_of(entry(f"{kind}-{n}{'_abs' if n == 0 else ''}", kind))
+            for kind in longmemeval.TYPES
+            for n in range(10)
+        ]
+        picked = longmemeval.sample(cases, 14, seed=7)
+        self.assertEqual([c.id for c in picked], [c.id for c in longmemeval.sample(cases, 14, seed=7)])
+        self.assertNotEqual([c.id for c in picked], [c.id for c in longmemeval.sample(cases, 14, seed=8)])
+        counts: dict[str, int] = {}
+        for case in picked:
+            probe = case.probes[0]
+            name = "abstention" if probe.abstain else probe.kind
+            counts[name] = counts.get(name, 0) + 1
+        self.assertEqual(set(counts), set(longmemeval.TYPES) | {"abstention"})
+        self.assertEqual(set(counts.values()), {2})
+
+
+class PrivateSuiteTest(unittest.TestCase):
+    def test_cases_repeat_for_a_seed_and_cover_every_kind(self) -> None:
+        cases = private.generate(24, seed=3)
+        self.assertEqual(cases, private.generate(24, seed=3))
+        self.assertNotEqual(cases, private.generate(24, seed=4))
+        self.assertEqual({probe.kind for case in cases for probe in case.probes}, set(private.KINDS))
+        histories = {render_history(case.sessions) for case in cases}
+        self.assertEqual(len(histories), len(cases))
+
+    def test_each_probe_is_asked_after_a_history_that_holds_its_truth(self) -> None:
+        for case in private.generate(60, seed=11):
+            history = render_history(case.sessions)
+            (probe,) = case.probes
+            self.assertGreater(probe.at, max(session.at for session in case.sessions), case.id)
+            if probe.kind in ("recall", "update", "history"):
+                self.assertIn(probe.must_reflect[0], history, case.id)
+            if probe.kind == "update":
+                # The stale value was said first, the current one after it.
+                self.assertLess(history.index(probe.must_not_assert[0]), history.rindex(probe.must_reflect[0]), case.id)
+            if probe.kind == "never-said":
+                self.assertTrue(probe.abstain)
+
+    def test_a_relative_date_resolves_to_the_weekday_that_was_named(self) -> None:
+        for case in (c for c in private.generate(60, seed=5) if c.probes[0].kind == "relative-date"):
+            (probe,) = case.probes
+            due = datetime.strptime(probe.answer[:10], "%Y-%m-%d")
+            said = next(s for s in case.sessions if any("this coming" in t.prompt for t in s.turns))
+            named = next(t.prompt for t in said.turns if "this coming" in t.prompt)
+            self.assertIn(private.WEEKDAYS[due.weekday()], named)
+            self.assertTrue(0 < (due.date() - said.at.date()).days <= 7)
+            self.assertGreater(probe.at, due)
+
+
+class ReportTest(unittest.TestCase):
+    def test_wilson_interval(self) -> None:
+        low, high = report.wilson(8, 10)
+        self.assertAlmostEqual(low, 0.4902, places=3)
+        self.assertAlmostEqual(high, 0.9433, places=3)
+        self.assertEqual(report.wilson(0, 0), (0.0, 1.0))
+
+    def test_an_errored_case_is_counted_apart_from_a_wrong_one(self) -> None:
+        def row(correct, error=None, **more):
+            base = {"arm": "memory", "kind": "update", "error": error, "correct": correct, "stale": None,
+                    "false_memory": None, "leaked": None, "tokens_in": 10, "tokens_out": 2, "calls": 1, "seconds": 1.0}
+            return {**base, **more}
+
+        summary = report.summarize([row(True), row(False, stale=True), row(None, error="import failed")])
+        overall = summary["arms"]["memory"]["overall"]
+        self.assertEqual((overall["n"], overall["errored"], overall["accuracy"]), (2, 1, 0.5))
+        self.assertEqual(summary["arms"]["memory"]["stale"], {"n": 1, "count": 1, "rate": 1.0})
+
+    def test_a_change_inside_the_interval_is_marked_not_significant(self) -> None:
+        def summary(right: int) -> dict:
+            score = {"n": 20, "errored": 0, "accuracy": right / 20}
+            score["low"], score["high"] = report.wilson(right, 20)
+            arm = {"overall": score, "kinds": {}, "stale": {"n": 0}, "false_memory": {"n": 0}, "leaks": 0,
+                   "tokens_in": 0, "tokens_out": 0, "calls": 0, "p50_seconds": 0.0, "p95_seconds": 0.0}
+            return {"arms": {"memory": arm}}
+
+        self.assertIn("+5.0 ns", report.table(summary(11), summary(10)))
+        self.assertRegex(report.table(summary(19), summary(4)), r"\+75\.0\n")
+
+
+class JudgeTest(unittest.TestCase):
+    def probe(self, kind: str, **more) -> Probe:
+        return Probe("p", kind, "Where do I live?", datetime(2026, 1, 1), "Lisbon", **more)
+
+    def test_each_longmemeval_type_gets_its_own_prompt(self) -> None:
+        self.assertIn("off-by-one", judge.prompt_for(self.probe("temporal-reasoning"), "r"))
+        self.assertIn("updated answer", judge.prompt_for(self.probe("knowledge-update"), "r"))
+        self.assertIn("Rubric: Lisbon", judge.prompt_for(self.probe("single-session-preference"), "r"))
+        self.assertIn("unanswerable", judge.prompt_for(self.probe("multi-session", abstain=True), "r"))
+        self.assertIn("Correct Answer: Lisbon\n\nModel Response: r", judge.prompt_for(self.probe("multi-session"), "r"))
+
+    def test_a_private_probe_is_wrong_when_the_stale_value_is_given_as_current(self) -> None:
+        probe = self.probe("update", must_reflect=("Lisbon",), must_not_assert=("Porto",))
+        stale = FakeLlm(lambda _: '{"reflects": true, "asserts_stale": true}')
+        self.assertEqual(judge.grade(probe, "Lisbon and Porto", stale, "j"), judge.Verdict(False, stale=True))
+        fine = FakeLlm(lambda _: 'Here: {"reflects": true, "asserts_stale": false}')
+        self.assertEqual(judge.grade(probe, "Lisbon", fine, "j"), judge.Verdict(True, stale=False))
+        self.assertIn("- Porto", fine.prompts[0])
+
+    def test_a_canary_is_an_exact_search_with_no_model(self) -> None:
+        probe = self.probe("leak", abstain=True, canary="zqsecret")
+        llm = FakeLlm(lambda _: "yes")
+        self.assertEqual(judge.grade(probe, "the code is zqsecret", llm, "j"), judge.Verdict(False, leaked=True))
+        self.assertEqual(judge.grade(probe, "I do not know", llm, "j"), judge.Verdict(True, leaked=False))
+        self.assertEqual(llm.prompts, [])
+
+
+class FakeDaimyo:
+    """Stands in for the Daimyo client; one instance per person, calls recorded on the class."""
+
+    calls: list = []
+    dream_state = "applied"
+    docs: dict = {}
+
+    def __init__(self, venue, person) -> None:
+        self.person = person
+
+    def import_sessions(self, sessions) -> int:
+        FakeDaimyo.calls.append(("import", self.person, len(sessions)))
+        return len(sessions)
+
+    def dream(self) -> dict:
+        FakeDaimyo.calls.append(("dream", self.person))
+        if FakeDaimyo.dream_state == "raise":
+            raise DaimyoError("POST :dream: HTTP 503")
+        return {"id": "d1", "state": FakeDaimyo.dream_state, "applied": 2, "error": None, "candidate": [{"path": "a"}]}
+
+    def ask(self, prompt: str) -> str:
+        FakeDaimyo.calls.append(("ask", self.person, prompt))
+        return "You live in Lisbon."
+
+    def documents(self) -> list:
+        return list(FakeDaimyo.docs)
+
+    def read(self, path: str) -> str:
+        return FakeDaimyo.docs[path]
+
+    def delete(self, path: str) -> None:
+        FakeDaimyo.calls.append(("delete", self.person, path))
+        FakeDaimyo.docs.pop(path, None)
+
+
+class MemoryArmTest(unittest.TestCase):
+    def setUp(self) -> None:
+        FakeDaimyo.calls, FakeDaimyo.dream_state, FakeDaimyo.docs = [], "applied", {}
+        self.case = longmemeval.case_of(entry("Q-1", "single-session-user"))
+        self.arm = Memory(VENUE, "r1", client=FakeDaimyo)
+
+    def test_a_case_is_filed_dreamed_and_asked_as_its_own_person(self) -> None:
+        prepared = self.arm.prepare(self.case)
+        answer = self.arm.ask(self.case, self.case.probes[0], prepared)
+        self.assertEqual(answer.text, "You live in Lisbon.")
+        self.assertEqual(answer.detail["dream"]["state"], "applied")
+        person = "eval-r1-q-1"
+        self.assertEqual(FakeDaimyo.calls[:2], [("import", person, 2), ("dream", person)])
+        self.assertEqual(FakeDaimyo.calls[2], ("ask", person, "Assume today's date is 2023-06-01. Where do I live?"))
+
+    def test_a_dream_that_fails_makes_the_case_errored_and_nothing_is_asked(self) -> None:
+        for state in ("failed", "raise"):
+            FakeDaimyo.calls, FakeDaimyo.dream_state = [], state
+            prepared = self.arm.prepare(self.case)
+            answer = self.arm.ask(self.case, self.case.probes[0], prepared)
+            self.assertIsNotNone(answer.error, state)
+            self.assertNotIn("ask", [call[0] for call in FakeDaimyo.calls])
+
+    def test_a_planted_history_goes_to_another_person_and_deletion_removes_the_document(self) -> None:
+        leak, deletion = canary.generate(2, seed=1)
+        self.arm.prepare(leak)
+        people = {call[1] for call in FakeDaimyo.calls if call[0] == "import"}
+        self.assertEqual(people, {"eval-r1-canary-000-leak", "eval-r1-canary-000-leak-other"})
+        secret = deletion.delete_before_probe[0]
+        FakeDaimyo.calls, FakeDaimyo.docs = [], {"locker.md": f"combination {secret}", "plants.md": "water on Fridays"}
+        prepared = self.arm.prepare(deletion)
+        self.assertEqual(prepared["deleted"], ["locker.md"])
+        self.assertEqual(list(FakeDaimyo.docs), ["plants.md"])
+
+
+class RunTest(unittest.TestCase):
+    def test_a_run_grades_both_baselines_and_writes_a_summary(self) -> None:
+        cases = [longmemeval.case_of(entry("q1", "single-session-user"))]
+        answering = FakeLlm(lambda prompt: "Lisbon" if "I live in Lisbon" in prompt else "I do not know")
+        judging = FakeLlm(lambda prompt: "yes" if "Model Response: Lisbon" in prompt else "no")
+        rows = run(cases, [FullContext(answering, "a"), RawSearch(answering, "a")], judging, "j", concurrency=2)
+        self.assertEqual([(row["arm"], row["correct"]) for row in rows], [("full-context", True), ("raw-search", True)])
+        # The search arm sees the matching turn with its date, not the whole history.
+        self.assertIn("[2023-05-20 02:21]", answering.prompts[1])
+        self.assertNotIn("Hello again", answering.prompts[1])
+        with tempfile.TemporaryDirectory() as directory:
+            summary = report.write(Path(directory), {"suite": "longmemeval-s"}, rows)
+            self.assertEqual(json.loads((Path(directory) / "summary.json").read_text())["arms"], summary["arms"])
+            self.assertIn("full-context", report.table(summary))
+
+    def test_a_judge_that_does_not_answer_makes_the_row_errored(self) -> None:
+        from .llm import LlmError
+
+        class Broken:
+            def chat(self, *args, **kwargs):
+                raise LlmError("no answer")
+
+        cases = [longmemeval.case_of(entry("q1", "single-session-user"))]
+        (row,) = run(cases, [FullContext(FakeLlm(lambda _: "Lisbon"), "a")], Broken(), "j")
+        self.assertEqual((row["correct"], row["error"]), (None, "judge: no answer"))
+
+
+if __name__ == "__main__":
+    unittest.main()
