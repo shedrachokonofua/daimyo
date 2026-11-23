@@ -5,6 +5,60 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Memory that keeps itself (0059, 0060)
+
+Released on aether 2026-11-23 in two steps.
+
+Helm revision 136: server `ad11b9184c7e8f44ff7f52e1256e783366e3bce9`
+(`sha256:2f2f07cf89cbf43dd6b11bb51a0646cece3f8e28dfeac77756fded449a95cc8c`,
+main pipeline 16798). Migration 0059 (`memory_dreams.versions`). A dream's
+input is files (SPEC-0001 §11c.3), `sessions:import` and dream revert are in.
+`[memory] dreamerModel` went to `moira/frontier` and `dreamerBudgetUsd` to 50.
+
+Helm revision 137: server and sidecar
+`68f05076b3d6251a07a39894ff605708e0203143` (main pipeline 16838: fmt, clippy,
+rust-test, rust-test-engine and both builds green). Digests: server
+`sha256:0ad9259eb911e78859a808aefe9ca12b8d83883b14a6283a4ad0c2ddefea78dd`,
+sidecar
+`sha256:20dc4f8a5aaccb4f96e63027768efb453807b3f45914b4ecc8e588ed38c40dc6`.
+Migration 0060 (`memory_stores.upkeep`). The chart renders `[memory.upkeep]`
+and `upkeepIntervalSecs`; aether sets `dreamAt = "04:00"`,
+`timezone = "America/Toronto"`.
+
+What was seen on the way, each on the live cluster:
+
+- The 09:02 UTC dream of 2026-11-23 (server `ff23dc1`) was given 635 KB in one
+  prompt. The claude-code harness summarized its context, the documents were
+  lost, and the dreamer answered `{"candidates": []}`, recorded as `applied`
+  with 0 changes. That dream was reverted afterwards so that it is not taken
+  for the namespace's last applied dream.
+- The first dream on revision 136 had about 320 input files. Its pod went
+  `Failed` within seconds of starting with nothing in its log; the task failed
+  `start`. The fetch list was one argument of the `fetch-inputs` init
+  container and longer than the 128 KiB Linux allows (inferred from the list's
+  size; the container left no log). Revision 137 mounts a list over 96 KiB
+  from the grants Secret and writes a conversation's tool calls as one file.
+  The same limit applied to `fetch-memory`: a namespace of about 250 documents
+  would not have started a pod.
+- On revision 137 the dreamer's pod, which asked for its whole limit (1 CPU,
+  2Gi), stayed `Pending` on a full cluster (`Insufficient cpu`, `Insufficient
+  memory` on the three kata-reclaim nodes) and was relaunched every few
+  minutes. `f08e576` has it ask for 100m and 512Mi.
+- The upkeep loop was checked with a conversation filed for a throwaway person
+  of org `qa`: 15 seconds after the import the server logged `memory upkeep
+  started a dream` for `users/eval-upkeepcheck`, started with `autoApply`.
+- An org issuer whose prefix is `user:eval-` yields a service principal, not
+  a user: only the exact prefix `user:` does. Such a principal's memory
+  namespace is `users/user:eval-…`, so its calls on `users/eval-…` were
+  `policy-denied` by `baseline-memory-namespace-service`. Org `qa` now maps the
+  eval issuer with `user:` and `requiredClaims: {sub: "eval-*"}`.
+
+Rollback of 137 to 136 needs the sidecar and server together: server 137
+passes `--list-file` to the sidecar for a long list, which sidecar `0143d79`
+does not read. A short list is still an argument, so a pod relaunched on an
+older sidecar image starts. Migrations 0059 and 0060 add one column each with
+a default and need no down step for an older server.
+
 ## Memory that keeps time (no migrations)
 
 Released on aether 2026-11-22, Helm revision 133: server, sidecar and omp

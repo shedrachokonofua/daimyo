@@ -228,6 +228,62 @@ async fn service_prefix_maps_to_service_principal() {
     assert_eq!(principal.sub(), "ci:seven30/marrow");
 }
 
+/// A service is never given a person's `sub` (P1). Only the exact prefix
+/// `user:` makes a user, so an issuer mapped with `user:eval-`, or a service
+/// claim that itself begins `user:`, would yield a service called
+/// `user:…`: the same `sub` as a person, with another memory namespace.
+#[tokio::test]
+async fn a_service_mapping_that_would_carry_a_users_sub_is_refused() {
+    let minted = mint_key("ci-key");
+    let server = MockServer::start().await;
+    mount_jwks(
+        &server,
+        "/gitlab/keys",
+        &Jwks {
+            keys: vec![minted.jwk.clone()],
+        },
+    )
+    .await;
+    let token = |issuer: &IssuerConfig, id: &str| {
+        compact(
+            &minted.key,
+            "ci-key",
+            &json!({
+                "iss": issuer.issuer.as_str(),
+                "aud": ["daimyo"],
+                "exp": Utc::now().timestamp() + 600,
+                "project_path": id,
+            }),
+        )
+    };
+    let prefixed = IssuerConfig {
+        principal_prefix: "user:eval-".to_owned(),
+        ..service_issuer(&server)
+    };
+    assert!(matches!(
+        authenticator()
+            .authenticate(
+                &org(),
+                std::slice::from_ref(&prefixed),
+                &token(&prefixed, "r1")
+            )
+            .await,
+        Err(AuthError::InvalidClaims)
+    ));
+    let service = service_issuer(&server);
+    // `starts_with` would keep a claim that already spells a prefix; here it
+    // does not start with `ci:`, so it becomes `ci:user:ada`, a service's own.
+    let principal = authenticator()
+        .authenticate(
+            &org(),
+            std::slice::from_ref(&service),
+            &token(&service, "user:ada"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(principal.sub(), "ci:user:ada");
+}
+
 #[tokio::test]
 async fn issuer_without_a_trailing_slash_still_matches() {
     // GitLab signs `iss` as `https://gitlab.home.shdr.ch` (no trailing

@@ -476,6 +476,14 @@ fn map_external(
     } else {
         format!("{}{id}", issuer.principal_prefix)
     };
+    // `user:` names people, and only an issuer whose prefix is exactly that
+    // yields one. A service whose id began with it (a prefix such as
+    // `user:eval-`, or a claim that spells it) would carry a person's `sub`
+    // while owning a different memory namespace and files prefix than that
+    // person, so the token is refused.
+    if prefixed.starts_with("user:") {
+        return Err(AuthError::InvalidClaims);
+    }
     Ok(Principal::Service {
         org: org.clone(),
         id: prefixed,
