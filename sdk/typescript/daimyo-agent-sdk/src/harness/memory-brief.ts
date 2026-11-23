@@ -1,14 +1,20 @@
 /**
  * The memory block at the head of every turn (spec §11c.3): each mounted
- * store's files with when each was last written.
+ * store's files with when each was last written, and the store's index,
+ * `MEMORY.md`, in full when it is new to the conversation.
  *
  * A harness agent's memory is a directory; without a listing it has to guess
  * a word to search for, and a miss reads as "nothing is known". The dates let
  * it weigh a remembered line against a newer conversation. The sidecar keeps
  * each file's modification time at the time its version was written, both
  * when the mount is fetched and when it brings in another writer's version.
+ *
+ * The index is what the dreamer keeps for exactly this place: what is worth
+ * knowing before any file is opened, and what each other file holds. It is
+ * shown once per version, not every turn: a block repeated on every turn of
+ * a long conversation would fill the context with copies of itself.
  */
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import type { MemoryMount } from "../env.ts";
@@ -17,9 +23,25 @@ import type { MemoryMount } from "../env.ts";
 const MAX_LISTED = 40;
 /** Files a walk reads at most, so a store of thousands of files is not walked whole. */
 const MAX_WALKED = 5000;
+/** A store's index: the one file shown whole (§11c.3). */
+export const INDEX_FILE = "MEMORY.md";
+/** How much of an index is shown; a longer one is cut and said to be. */
+const INDEX_MAX_LINES = 200;
+const INDEX_MAX_BYTES = 25 * 1024;
+/**
+ * Turns after which an unchanged index is shown again: a CLI that summarizes
+ * its context when it fills may have dropped the earlier copy.
+ */
+const INDEX_AGAIN_AFTER_TURNS = 30;
 
 /** One file of a mounted store, by its path inside the store. */
 export type MemoryFile = { path: string; modified: Date };
+
+/**
+ * Which version of each mount's index one conversation was last shown, by
+ * mount path, and how many turns ago.
+ */
+export type IndexShown = Map<string, { modified: number; turnsAgo: number }>;
 
 /**
  * The regular files under `dir`, by path relative to it. Dot-files, symlinks
@@ -80,23 +102,86 @@ function storeLines(files: readonly MemoryFile[]): string[] {
 }
 
 /**
+ * The index of the store at `dir`, cut to what is shown, or `undefined` when
+ * it cannot be read.
+ */
+export function indexText(dir: string): string | undefined {
+  let text: string;
+  try {
+    text = readFileSync(join(dir, INDEX_FILE), "utf8");
+  } catch {
+    return undefined;
+  }
+  const lines = text.replace(/\n+$/, "").split("\n");
+  const kept: string[] = [];
+  let bytes = 0;
+  for (const line of lines) {
+    bytes += Buffer.byteLength(line, "utf8") + 1;
+    if (kept.length === INDEX_MAX_LINES || bytes > INDEX_MAX_BYTES) break;
+    kept.push(line);
+  }
+  if (kept.length < lines.length) {
+    kept.push(`[${lines.length - kept.length} more lines of ${INDEX_FILE} are not shown; open the file for them]`);
+  }
+  return kept.join("\n");
+}
+
+/**
+ * The index of one mount when this turn shows it: on the conversation's
+ * first turn, when the file changed since it was shown, and again after
+ * `INDEX_AGAIN_AFTER_TURNS`. Without `shown` nothing is remembered and every
+ * turn shows it.
+ */
+function indexSection(
+  mount: MemoryMount,
+  files: readonly MemoryFile[],
+  shown: IndexShown | undefined,
+  read: (dir: string) => string | undefined,
+): string | undefined {
+  const index = files.find((file) => file.path === INDEX_FILE);
+  if (index === undefined) return undefined;
+  const modified = index.modified.getTime();
+  const before = shown?.get(mount.path);
+  if (before !== undefined && before.modified === modified && before.turnsAgo + 1 < INDEX_AGAIN_AFTER_TURNS) {
+    before.turnsAgo += 1;
+    return undefined;
+  }
+  const text = read(mount.path);
+  if (text === undefined) return undefined;
+  shown?.set(mount.path, { modified, turnsAgo: 0 });
+  return [`--- ${mount.path}/${INDEX_FILE}, written ${stamp(index.modified)} ---`, text, `--- end of ${mount.path}/${INDEX_FILE} ---`].join("\n");
+}
+
+/**
  * The block for the head of a turn, or `undefined` when no store is mounted.
- * An empty store is still named, so the agent knows where to write.
+ * An empty store is still named, so the agent knows where to write. `shown`
+ * is the conversation's record of the indexes it has seen, updated here.
  */
 export function memoryBrief(
   mounts: readonly MemoryMount[] | undefined,
+  shown?: IndexShown,
   list: (dir: string) => MemoryFile[] = memoryFiles,
+  read: (dir: string) => string | undefined = indexText,
 ): string | undefined {
   if (mounts === undefined || mounts.length === 0) return undefined;
+  const indexes: string[] = [];
   const sections = mounts.map((mount) => {
     const heading = `${mount.path}/ (${mount.access === "write" ? "you can write it" : "read-only"})`;
-    const lines = storeLines(list(mount.path));
+    const files = list(mount.path);
+    const index = indexSection(mount, files, shown, read);
+    if (index !== undefined) indexes.push(index);
+    const lines = storeLines(files);
     return lines.length === 0 ? `${heading}: empty` : [`${heading}:`, ...lines].join("\n");
   });
   return [
     "[Your memory: the files in your memory stores, each with when it was last written. " +
-      "Open the ones a request touches before you answer; searching them for its words misses what they hold. " +
-      "What a file says was true when it was written, which is not always now, and a newer conversation beats an older line.]",
+      `A store's ${INDEX_FILE} is its index: what is worth knowing before any file is opened and what each file holds. ` +
+      "It is given in full below when it is new to this conversation. " +
+      "Open the files a request touches before you answer; searching them for its words misses what they hold. " +
+      "A line of memory is a claim with a date: what it says was true when it was written, which is not always now, " +
+      "and a newer conversation beats an older line. Before you act on a line where a mistake would be costly, " +
+      "open the file it comes from and check it, and when you find a line wrong, correct it in the same turn where you can write.]",
     ...sections,
+    ...indexes,
   ].join("\n");
 }

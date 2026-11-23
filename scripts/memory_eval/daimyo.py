@@ -136,12 +136,18 @@ class Daimyo:
         )
         deadline = time.monotonic() + timeout
         dream = started
-        while dream.get("state") not in SETTLED:
+        waited_for_apply = 0
+        while True:
+            # A set that applies itself is a candidate for the instant between
+            # its check being recorded and its apply claiming it.
+            about_to_apply = dream.get("state") == "candidate" and dream.get("candidate") and waited_for_apply < 6
+            if dream.get("state") in SETTLED and not about_to_apply:
+                return dream
             if time.monotonic() > deadline:
                 raise DaimyoError(f"dream {started.get('id')} did not settle in {timeout:.0f}s")
+            waited_for_apply += 1 if about_to_apply else 0
             time.sleep(10)
             dream = self._call("GET", f"/v1/memory-dreams/{started['id']}?org={v.org}")
-        return dream
 
     def ask(self, prompt: str, timeout: float = 900.0) -> str:
         """Asks in a fresh session and returns the answer text; closes the session."""

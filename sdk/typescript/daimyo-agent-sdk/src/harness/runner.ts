@@ -55,7 +55,7 @@ import { askAccepted, askArgs, type AskDetails } from "./ask.ts";
 import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type HarnessOperation } from "./config.ts";
 import type { AdapterOutput } from "../adapters.ts";
 import { CLAUDE_SUBAGENT_MODEL_ALIAS, PLACEHOLDER_KEY, createDriver, newObservation, type HarnessDriver, type ModelLimits, type Observation, type Turn } from "./drivers.ts";
-import { memoryBrief } from "./memory-brief.ts";
+import { memoryBrief, type IndexShown } from "./memory-brief.ts";
 import { fileValues, parseStructured, renderPrompt, schemaRepairPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
@@ -179,6 +179,25 @@ export const PERMISSION_BASE_URL = `http://127.0.0.1:${PERMISSION_PORT}`;
 
 /** How long a turn that needs the decision endpoint waits for it before it fails (§9.4). */
 export const PERMISSION_WAIT_MS = 60_000;
+
+/**
+ * The memory indexes each conversation of this process has been shown, by
+ * session id or, for a standalone task, task id (§11c.3). A new process
+ * starts empty, so a conversation that moves to a new pod is shown its
+ * index again.
+ */
+const indexesShown = new Map<string, IndexShown>();
+
+/** The record of the indexes `ctx`'s conversation has been shown. */
+function indexesShownTo(ctx: TaskContext): IndexShown {
+  const conversation = ctx.session?.id ?? ctx.task.id;
+  let shown = indexesShown.get(conversation);
+  if (shown === undefined) {
+    shown = new Map();
+    indexesShown.set(conversation, shown);
+  }
+  return shown;
+}
 
 /**
  * The decision endpoint's base URL once its `/readyz` answers 200, else
@@ -796,8 +815,9 @@ async function runCli(
     completion,
     jobOrigin: ctx.task.trigger.kind === "job",
     // Every turn lists the memory as it stands now: the sidecar brings in
-    // other writers' versions between turns (§11c.3).
-    memory: memoryBrief(ctx.memory),
+    // other writers' versions between turns (§11c.3). A store's index is
+    // given in full when it is new to the conversation.
+    memory: memoryBrief(ctx.memory, indexesShownTo(ctx)),
   });
   const turn: Turn = {
     prompt,

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { TaskContext, parseTaskScope } from "../src/context.ts";
 import { memory } from "../src/env.ts";
 import type { MemoryMount } from "../src/env.ts";
-import { memoryBrief } from "../src/harness/memory-brief.ts";
+import { memoryBrief, type IndexShown } from "../src/harness/memory-brief.ts";
 
 const SHARED: MemoryMount = {
   store: "notes",
@@ -122,6 +122,66 @@ describe("memory brief", () => {
         "- health/: 2 files, last written 2026-11-19 07:05 UTC",
         `${empty}/ (read-only): empty`,
       ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("gives a store's index in full when it is new to the conversation, and again when it changes", () => {
+    const root = mkdtempSync(join(tmpdir(), "memory-brief-"));
+    try {
+      const notes = join(root, "notes");
+      mkdirSync(notes);
+      const written = (path: string, text: string, iso: string) => {
+        writeFileSync(join(notes, path), text);
+        const at = new Date(iso);
+        utimesSync(join(notes, path), at, at);
+      };
+      written("MEMORY.md", "# Ada\n- Answers first, no preamble.\n- health.md: labs and medication.\n", "2026-11-22T09:00:00Z");
+      written("health.md", "x", "2026-11-20T09:00:00Z");
+      const mounts = [{ ...SHARED, path: notes }];
+      const shown: IndexShown = new Map();
+      const index = [
+        `--- ${notes}/MEMORY.md, written 2026-11-22 09:00 UTC ---`,
+        "# Ada",
+        "- Answers first, no preamble.",
+        "- health.md: labs and medication.",
+        `--- end of ${notes}/MEMORY.md ---`,
+      ];
+      const files = [`${notes}/ (you can write it):`, "- MEMORY.md, written 2026-11-22 09:00 UTC", "- health.md, written 2026-11-20 09:00 UTC"];
+      expect(memoryBrief(mounts, shown)?.split("\n").slice(1)).toEqual([...files, ...index]);
+      // The same version is not repeated on the turns that follow.
+      expect(memoryBrief(mounts, shown)?.split("\n").slice(1)).toEqual(files);
+      expect(memoryBrief(mounts, shown)?.split("\n").slice(1)).toEqual(files);
+      // A dream rewrote it between turns.
+      written("MEMORY.md", "# Ada\n- Moved to Lisbon.\n", "2026-11-23T09:00:00Z");
+      expect(memoryBrief(mounts, shown)?.split("\n").slice(2)).toEqual([
+        "- MEMORY.md, written 2026-11-23 09:00 UTC",
+        "- health.md, written 2026-11-20 09:00 UTC",
+        `--- ${notes}/MEMORY.md, written 2026-11-23 09:00 UTC ---`,
+        "# Ada",
+        "- Moved to Lisbon.",
+        `--- end of ${notes}/MEMORY.md ---`,
+      ]);
+      // Unchanged, it comes back after enough turns for a summarized context to have lost it.
+      const later = Array.from({ length: 30 }, () => memoryBrief(mounts, shown) ?? "");
+      expect(later.slice(0, 29).every((brief) => !brief.includes("Moved to Lisbon"))).toBe(true);
+      expect(later[29]).toContain("Moved to Lisbon");
+      // Another conversation has seen nothing yet.
+      expect(memoryBrief(mounts, new Map())).toContain("Moved to Lisbon");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("cuts an index that is over its size and says how much is left", () => {
+    const root = mkdtempSync(join(tmpdir(), "memory-brief-"));
+    try {
+      writeFileSync(join(root, "MEMORY.md"), Array.from({ length: 260 }, (_, n) => `- line ${n + 1}`).join("\n"));
+      const lines = (memoryBrief([{ ...SHARED, path: root }]) ?? "").split("\n");
+      expect(lines).toContain("- line 200");
+      expect(lines).not.toContain("- line 201");
+      expect(lines).toContain("[60 more lines of MEMORY.md are not shown; open the file for them]");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -51,9 +51,9 @@ After a session turn or a task ends, `completion.rs` already calls `memory_dream
 
 ### 3.3 Index in the prompt
 
-`memoryBrief` gives, per mount: the content of `MEMORY.md` when present (cut at the cap), then the dated list of files it does not mention, newest first. Both harness kinds share the runner, so both get it. The block is rendered once per turn where the list is today.
+`memoryBrief` gives, per mount, the dated list of files as before and then the content of `MEMORY.md` when present (cut at the cap). Both harness kinds share the runner, so both get it. The list keeps every file, including those the index names, because the dates are what let an agent weigh a line against a newer conversation. The index is given when it is new to the conversation (first turn of a runner process, first turn after the file changed, and again after 30 turns), not on every turn: 25 KB per turn would fill a long conversation's context with copies of it (SPEC-0001 §11c.3).
 
-The block ends with the contract for using it: an entry is a claim with a date and a source; before acting on one that a mistake would make costly, open its source (the file, or `recall_search` for the conversation) and check it; when it is wrong, correct the file in the same turn (R§2.1 piece 11). An entry the observer sees confirmed in a later conversation gets its `confirmed` date refreshed, which §3.7 reads.
+The block opens with the contract for using it: a line of memory is a claim with a date; before acting on one that a mistake would make costly, open the file it comes from (and, once §3.5 exists, `recall_search` for the conversation) and check it; when it is wrong, correct the file in the same turn (R§2.1 piece 11). An entry the observer sees confirmed in a later conversation gets its `confirmed` date refreshed, which §3.7 reads.
 
 ### 3.4 Nightly dream
 

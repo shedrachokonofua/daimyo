@@ -53,6 +53,42 @@ What was seen on the way, each on the live cluster:
   `policy-denied` by `baseline-memory-namespace-service`. Org `qa` now maps the
   eval issuer with `user:` and `requiredClaims: {sub: "eval-*"}`.
 
+Helm revision 138: server `f08e57644dec0e298d2c1a13b6d2da305dca270b`
+(`sha256:db8b0f8df78755cdcc4d6ec46a44ba68054558cb9fbc5faa0a509f402ba65960`,
+main pipeline 16882): the dreamer asks for 100m CPU and 512Mi. On it the first
+dream of a real namespace ran to the end: 42 documents and 29 conversations
+(330 turns, 1.2 MB) read from files in 18 minutes on `moira/frontier`, with a
+candidate set of 10 rewritten documents and 32 deleted. It carried the
+person's corrections and a month of lab results into the documents. Read
+against the old documents by a model (`moira/balanced`, one call per old
+document), the set no longer held over 100 facts of the 32 files it deleted,
+so it was denied. A second dream, told to lose nothing, wrote ten documents
+in its workspace and could submit five of them: a rewrite of that size does
+not fit the one answer a model gives. It was denied too.
+
+Helm revision 139: server `a8e6cb4209846bf1dbf836099f81ffc07a02030e`
+(`sha256:453f4179e5e28040e341ed21b2e59f59578b679253728dde16c4041c5c203e2e`,
+main pipeline 17027). Migration 0061 (`memory_dreams.check_task_id`). A
+candidate set is checked by `memory-checker` before it can be applied and the
+lines it names are kept in `kept.md` (SPEC-0001 §11c.3); the dreamer's prompt
+says to lose nothing; a service is never given a person's `sub` (`4abb690`).
+On it a dream of the same namespace went `running` (37 min), `checking`
+(3.5 min), `candidate`: the checker named 89 lines and the set gained a
+`kept.md` of 17 KB. The dreamer's answer again held one of the documents it
+had written, with all 32 deletes, so the set was denied.
+
+Helm revision 140: server `be1a00cea33dccde149e7be79113fcba5ad3f5aa`
+(`sha256:c9a116d22db1325e57ba714779928b3bbd5596e6ef2a21d34e74188037335bd3`,
+main pipeline 17045) and `[memory] dreamerImage` set to the claude-code
+harness of the same commit
+(`sha256:5d2c8c6273b2cb412b713ca61f9ef24409663dff916126ff76ed79c195707fe3`).
+The dreamer names the file of each document it writes (`{"$file": path}`,
+SPEC-0001 §6.3) and the harness reads it in. The other claude-code agents
+stay on the harness `[harness.images]` pins. A dreamer on a harness older
+than `be1a00c` returns the file value unread, which `candidates_of` refuses
+(`candidate <path> has no content`) and the dream fails, so `dreamerImage`
+and the server move together.
+
 Rollback of 137 to 136 needs the sidecar and server together: server 137
 passes `--list-file` to the sidecar for a long list, which sidecar `0143d79`
 does not read. A short list is still an argument, so a pod relaunched on an
