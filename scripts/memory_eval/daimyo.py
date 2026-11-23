@@ -212,14 +212,16 @@ class Daimyo:
         quoted = urllib.parse.quote(path)
         self._call("DELETE", f"/v1/memory-stores/{v.store}/memories/{quoted}?org={v.org}&user={self.person}")
 
-    def forget(self, containing: str) -> dict | None:
-        """Takes every passage holding `containing` out of this person's recall.
+    def forget(self, containing: str | None = None) -> dict | None:
+        """Takes every passage holding `containing` out of this person's recall,
+        or with none given every passage there is.
 
         `None` when the server has no recall (it answers 404 or 405), which is
         a server from before recall and so one with nothing to forget from.
         """
+        body = {"containing": containing} if containing is not None else {"everything": True}
         try:
-            return self._call("POST", f"/v1/recall:forget?org={self.venue.org}", {"containing": containing})
+            return self._call("POST", f"/v1/recall:forget?org={self.venue.org}", body)
         except DaimyoError as err:
             if err.status in (404, 405):
                 return None

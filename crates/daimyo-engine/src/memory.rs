@@ -1852,6 +1852,29 @@ async fn authorize_namespace(
     Ok(row)
 }
 
+/// Asks policy whether `principal` may read `namespace` of `store` (§7.4),
+/// audited as any memory read is. Recall asks it before it reads the
+/// conversations of the agents that share the store.
+pub(crate) async fn authorize_read(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    namespace: &str,
+) -> Result<(), Problem> {
+    let org = principal.org().clone();
+    authorize_namespace(
+        deps,
+        principal,
+        &org,
+        store,
+        namespace,
+        Action::MemoryRead,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Evaluates and audits one memory decision (§7.4, §15.2).
 async fn authorize(
     deps: &EngineDeps,

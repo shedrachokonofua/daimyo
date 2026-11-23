@@ -208,7 +208,7 @@ class FakeDaimyo:
         FakeDaimyo.calls.append(("delete", self.person, path))
         FakeDaimyo.docs.pop(path, None)
 
-    def forget(self, containing: str) -> dict:
+    def forget(self, containing: str | None = None) -> dict:
         FakeDaimyo.calls.append(("forget", self.person, containing))
         return {"removed": 1, "keptOut": 0}
 
@@ -260,6 +260,10 @@ class MemoryArmTest(unittest.TestCase):
             [("forget", "eval-r1-canary-001-deletion", secret)],
         )
         self.assertEqual(prepared["forgotten"], [{"removed": 1, "keptOut": 0}])
+        # A case leaves neither documents nor recall behind.
+        self.arm.cleanup(deletion, prepared)
+        self.assertEqual(FakeDaimyo.docs, {})
+        self.assertEqual(FakeDaimyo.calls[-1], ("forget", "eval-r1-canary-001-deletion", None))
 
 
 class RunTest(unittest.TestCase):

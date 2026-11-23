@@ -61,3 +61,4 @@ tracing-subscriber.workspace = true
 http.workspace = true
 futures-util.workspace = true
 base64.workspace = true
+kube.workspace = true

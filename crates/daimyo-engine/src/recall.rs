@@ -19,6 +19,7 @@
 use chrono::{DateTime, Utc};
 use daimyo_store::agents as agent_rows;
 use daimyo_store::transcripts as rows;
+use daimyo_types::memory::{MemoryScope, namespace_of};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use serde::Serialize;
@@ -69,42 +70,102 @@ pub struct RecallHit {
     pub text: String,
 }
 
-/// Reads the finished turns the index owes, one round. Returns how many it
+/// How many turns are embedded at once.
+const EMBED_CONCURRENCY: usize = 8;
+
+/// What one pass over the owed turns did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Pass {
+    /// Turns read into the index.
+    indexed: u64,
+    /// Of those, the turns whose embedding could not be had.
+    degraded: u64,
+}
+
+/// One round of the recall indexer: reads the finished turns the index owes,
+/// batch after batch until none is owed or `budget` has passed, then gives
+/// vectors to turns an earlier round had to index without them. Returns how
+/// many turns it read and how many it gave vectors.
+///
+/// The budget is what keeps a long history filed at once (an import) from
+/// holding the memory documents' turn at the lock for more than a round.
+pub async fn round(deps: &EngineDeps, batch: i64, budget: std::time::Duration) -> (u64, u64) {
+    let started = std::time::Instant::now();
+    let mut indexed = 0;
+    let embedder_up = loop {
+        let pass = index_pass(deps, batch).await;
+        indexed += pass.indexed;
+        let embedder_up = pass.degraded == 0;
+        // A short batch is the end of the queue. With the embedder down the
+        // rest waits a round, so that as few turns as can be are left to heal.
+        let full = i64::try_from(pass.indexed).is_ok_and(|read| read >= batch);
+        if !full || !embedder_up || started.elapsed() >= budget {
+            break embedder_up;
+        }
+    };
+    let healed = if embedder_up {
+        embed_pending(deps, batch).await
+    } else {
+        0
+    };
+    (indexed, healed)
+}
+
+/// Reads the finished turns the index owes, one batch. Returns how many it
 /// read.
 ///
 /// A turn that fails is logged and left for the next round: the ledger has
 /// no row for it, so nothing has to be remembered about it. A turn whose
-/// embedding could not be had is indexed with empty vectors and found by
-/// full text alone.
+/// embedding could not be had is indexed with empty vectors, found by full
+/// text alone, and marked for [`embed_pending`].
 pub async fn index_pending(deps: &EngineDeps, limit: i64) -> u64 {
+    index_pass(deps, limit).await.indexed
+}
+
+/// One batch of [`index_pending`], with how many turns went in unembedded.
+async fn index_pass(deps: &EngineDeps, limit: i64) -> Pass {
     let owed = {
         let mut tx = match deps.store.engine_tx().await {
             Ok(tx) => tx,
             Err(err) => {
                 warn!(error = %err, "the recall indexer could not open a transaction");
-                return 0;
+                return Pass::default();
             }
         };
         match rows::list_unindexed(&mut tx, limit).await {
             Ok(owed) => owed,
             Err(err) => {
                 warn!(error = %err, "the recall indexer could not list turns");
-                return 0;
+                return Pass::default();
             }
         }
     };
-    let mut indexed = 0;
-    for turn in &owed {
-        let chunks = chunk(&turn_text(&turn.owner, &turn.input, turn.result.as_ref()));
-        let vectors = embed_texts(deps, &chunks).await;
-        let chunks: Vec<rows::TurnChunk> = chunks
-            .into_iter()
-            .enumerate()
-            .map(|(index, content)| rows::TurnChunk {
-                content,
-                embedding: vectors.get(index).cloned().unwrap_or_default(),
-            })
+    // The embedder is the slow part, so the turns are embedded several at a
+    // time and written one after another in the order they ended.
+    let mut embedded: Vec<Vec<rows::TurnChunk>> = Vec::with_capacity(owed.len());
+    for group in owed.chunks(EMBED_CONCURRENCY) {
+        let texts: Vec<Vec<String>> = group
+            .iter()
+            .map(|turn| chunk(&turn_text(&turn.owner, &turn.input, turn.result.as_ref())))
             .collect();
+        let vectors =
+            futures::future::join_all(texts.iter().map(|chunks| embed_texts(deps, chunks))).await;
+        for (chunks, vectors) in texts.into_iter().zip(vectors) {
+            embedded.push(
+                chunks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, content)| rows::TurnChunk {
+                        content,
+                        embedding: vectors.get(index).cloned().unwrap_or_default(),
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let mut pass = Pass::default();
+    for (turn, chunks) in owed.iter().zip(embedded) {
+        let degraded = chunks.iter().any(|chunk| chunk.embedding.is_empty());
         let written = async {
             let mut tx = deps.store.engine_tx().await?;
             let recorded = rows::index_turn(&mut tx, turn, chunks).await?;
@@ -113,14 +174,61 @@ pub async fn index_pending(deps: &EngineDeps, limit: i64) -> u64 {
         }
         .await;
         match written {
-            Ok(true) => indexed += 1,
+            Ok(true) => {
+                pass.indexed += 1;
+                pass.degraded += u64::from(degraded);
+            }
             Ok(false) => {}
             Err(err) => {
                 warn!(error = %err, task = %turn.task_id, "a turn was not indexed for recall; the next round retries");
             }
         }
     }
-    indexed
+    pass
+}
+
+/// Gives vectors to turns that were indexed without them, oldest first, at
+/// most `limit` turns. Returns how many turns it completed. It stops at the
+/// first turn the embedder still cannot answer for, so a down embedder costs
+/// one call a round.
+pub async fn embed_pending(deps: &EngineDeps, limit: i64) -> u64 {
+    let owed = {
+        let mut tx = match deps.store.engine_tx().await {
+            Ok(tx) => tx,
+            Err(err) => {
+                warn!(error = %err, "the recall indexer could not open a transaction");
+                return 0;
+            }
+        };
+        match rows::list_unembedded(&mut tx, limit).await {
+            Ok(owed) => owed,
+            Err(err) => {
+                warn!(error = %err, "the recall indexer could not list unembedded turns");
+                return 0;
+            }
+        }
+    };
+    let mut healed = 0;
+    for turn in owed {
+        let vectors = embed_texts(deps, &turn.chunks).await;
+        if vectors.is_empty() {
+            break;
+        }
+        let written = async {
+            let mut tx = deps.store.engine_tx().await?;
+            rows::set_embeddings(&mut tx, &turn, &vectors).await?;
+            tx.commit().await?;
+            Ok::<(), daimyo_store::StoreError>(())
+        }
+        .await;
+        match written {
+            Ok(()) => healed += 1,
+            Err(err) => {
+                warn!(error = %err, task = %turn.task_id, "a turn's vectors were not written; the next round retries");
+            }
+        }
+    }
+    healed
 }
 
 /// One turn as the index holds it: what was asked, then what was answered.
@@ -218,10 +326,10 @@ const MIN_FORGET_CHARS: usize = 3;
 
 /// Takes passages of the caller's own conversations out of recall (§11c.3):
 /// every passage of `conversation` (a session id, or a task id outside a
-/// session), every passage whose text holds `containing`, or those that are
-/// both. Returns how many passages went and how many finished turns the
-/// index had not read yet and now never will; no forgotten turn is read in
-/// again.
+/// session), every passage whose text holds `containing`, those that are
+/// both, or with `everything` all of them. Returns how many passages went
+/// and how many finished turns the index had not read yet and now never
+/// will; no forgotten turn is read in again.
 ///
 /// Only what recall holds goes: the conversation itself stays where it is
 /// kept, and a dream whose window still covers it reads it again. A turn
@@ -230,13 +338,15 @@ const MIN_FORGET_CHARS: usize = 3;
 /// # Errors
 ///
 /// `policy-denied` for a task or session, which may search but not forget;
-/// `invalid-input` when neither is named or `containing` is shorter than
-/// three characters; `unavailable` when the database cannot be written.
+/// `invalid-input` when nothing is named, when `everything` comes with a
+/// conversation or a text, or when `containing` is shorter than three
+/// characters; `unavailable` when the database cannot be written.
 pub async fn forget(
     deps: &EngineDeps,
     principal: &Principal,
     conversation: Option<&str>,
     containing: Option<&str>,
+    everything: bool,
 ) -> Result<rows::Forgotten, Problem> {
     if matches!(principal, Principal::Workload { .. }) {
         return Err(Problem::new(ProblemKind::PolicyDenied)
@@ -244,9 +354,16 @@ pub async fn forget(
     }
     let conversation = conversation.map(str::trim).filter(|id| !id.is_empty());
     let containing = containing.map(str::trim).filter(|text| !text.is_empty());
-    if conversation.is_none() && containing.is_none() {
+    let named = conversation.is_some() || containing.is_some();
+    if !named && !everything {
         return Err(invalid(
-            "a forget names a conversation, or text the passages to forget contain".to_owned(),
+            "a forget names a conversation, text the passages to forget contain, or everything"
+                .to_owned(),
+        ));
+    }
+    if named && everything {
+        return Err(invalid(
+            "everything is asked for alone, without a conversation or a text".to_owned(),
         ));
     }
     if let Some(text) = containing
@@ -259,9 +376,16 @@ pub async fn forget(
     let org = principal.org().clone();
     let owner = principal.sub();
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    let forgotten = rows::forget(&mut tx, org.as_str(), &owner, conversation, containing)
-        .await
-        .map_err(unavailable)?;
+    let forgotten = rows::forget(
+        &mut tx,
+        org.as_str(),
+        &owner,
+        conversation,
+        containing,
+        everything,
+    )
+    .await
+    .map_err(unavailable)?;
     tx.commit().await.map_err(unavailable)?;
     tracing::info!(
         org = %org,
@@ -275,7 +399,13 @@ pub async fn forget(
 
 /// The agents whose conversations the caller may recall: `None` for every
 /// agent (a person or service asking for itself), else the agents of the
-/// workload's project that mount a memory store its own agent mounts.
+/// workload's project that mount a memory store its own agent mounts and
+/// policy lets the workload read.
+///
+/// Recall has no policy action of its own: what is said to the agents of a
+/// store is what the store is made from, so whoever may read the person's
+/// part of the store may search those conversations, and an org that denies
+/// an agent the store denies it the conversations with the same rule.
 async fn circle(deps: &EngineDeps, principal: &Principal) -> Result<Option<Vec<String>>, Problem> {
     let Principal::Workload {
         org,
@@ -292,14 +422,37 @@ async fn circle(deps: &EngineDeps, principal: &Principal) -> Result<Option<Vec<S
             .await
             .map_err(unavailable)?
     };
-    let own: Vec<String> = agents
+    let own: Vec<(String, MemoryScope)> = agents
         .iter()
         .find(|row| row.project == project.as_str() && row.name == agent.as_str())
-        .map(|row| mounted_stores(&row.spec))
+        .map(|row| mounts(&row.spec))
         .unwrap_or_default();
     if own.is_empty() {
         return Err(invalid(format!(
             "agent {agent} mounts no memory store, so it has no past conversations to recall"
+        )));
+    }
+    let caller = caller_sub(principal);
+    let mut readable: Vec<String> = Vec::new();
+    for (store, scope) in own {
+        let Some(namespace) = namespace_of(scope, caller.as_deref()) else {
+            continue;
+        };
+        match crate::memory::authorize_read(deps, principal, &store, &namespace).await {
+            Ok(()) => readable.push(store),
+            // A store policy keeps from the task, or one nobody has created
+            // yet, adds nobody to the circle.
+            Err(problem)
+                if matches!(
+                    problem.kind,
+                    ProblemKind::PolicyDenied | ProblemKind::NotFound
+                ) => {}
+            Err(problem) => return Err(problem),
+        }
+    }
+    if readable.is_empty() {
+        return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+            "agent {agent} may read none of the memory stores it mounts, so it may not search the conversations they are made from"
         )));
     }
     Ok(Some(
@@ -307,23 +460,29 @@ async fn circle(deps: &EngineDeps, principal: &Principal) -> Result<Option<Vec<S
             .iter()
             .filter(|row| row.project == project.as_str())
             .filter(|row| {
-                mounted_stores(&row.spec)
+                mounts(&row.spec)
                     .iter()
-                    .any(|store| own.contains(store))
+                    .any(|(store, _)| readable.contains(store))
             })
             .map(|row| row.name.clone())
             .collect(),
     ))
 }
 
-/// The stores a mirrored `Agent` spec mounts.
-fn mounted_stores(spec: &Value) -> Vec<String> {
+/// The stores a mirrored `Agent` spec mounts, each with its scope.
+fn mounts(spec: &Value) -> Vec<(String, MemoryScope)> {
     spec.get("memory")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|mount| mount.get("store").and_then(Value::as_str))
-        .map(str::to_owned)
+        .filter_map(|mount| {
+            let store = mount.get("store").and_then(Value::as_str)?;
+            let scope = match mount.get("scope").and_then(Value::as_str) {
+                Some("perUser") => MemoryScope::PerUser,
+                _ => MemoryScope::Shared,
+            };
+            Some((store.to_owned(), scope))
+        })
         .collect()
 }
 
@@ -434,11 +593,17 @@ mod tests {
     }
 
     #[test]
-    fn the_stores_an_agent_mounts_are_read_from_its_spec() {
+    fn the_stores_an_agent_mounts_are_read_from_its_spec_with_their_scope() {
         let spec =
             json!({"memory": [{"store": "personal", "scope": "perUser"}, {"store": "team"}]});
-        assert_eq!(mounted_stores(&spec), ["personal", "team"]);
-        assert!(mounted_stores(&json!({"memory": []})).is_empty());
-        assert!(mounted_stores(&json!({})).is_empty());
+        assert_eq!(
+            mounts(&spec),
+            [
+                ("personal".to_owned(), MemoryScope::PerUser),
+                ("team".to_owned(), MemoryScope::Shared),
+            ]
+        );
+        assert!(mounts(&json!({"memory": []})).is_empty());
+        assert!(mounts(&json!({})).is_empty());
     }
 }

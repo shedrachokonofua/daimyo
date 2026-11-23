@@ -1158,8 +1158,8 @@ pub struct RecallDoc {
 /// what the agent answered, each with when it was said and with which agent.
 /// A person reads every agent's conversations with them; a task or session
 /// reads those of the agents that share a memory store with its own agent,
-/// for the person it acts for. The sidecar's built-in `recall_search` tool
-/// posts here.
+/// for the person it acts for, when policy lets it read that store. The
+/// sidecar's built-in `recall_search` tool posts here.
 #[utoipa::path(
     post,
     path = "/v1/recall:search",
@@ -1168,6 +1168,7 @@ pub struct RecallDoc {
     responses(
         (status = 200, description = "The passages, best first, under `items`.", body = crate::dto::JsonDoc),
         (status = 422, description = "The search is invalid, or the caller's agent mounts no memory store.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy lets the task or session read none of the memory stores its agent mounts.", body = crate::dto::ProblemDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
@@ -1201,7 +1202,8 @@ pub async fn search_recall(
 }
 
 /// A forget: which passages of the caller's past conversations recall is to
-/// drop (§11c.3). At least one of the two is named.
+/// drop (§11c.3). A conversation, a text or both are named, or `everything`
+/// alone.
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgetDoc {
@@ -1211,6 +1213,8 @@ pub struct ForgetDoc {
     /// Text, at least three characters: every passage that holds it is
     /// dropped, whatever its case.
     pub containing: Option<String>,
+    /// `true` to drop every passage of the caller's conversations.
+    pub everything: Option<bool>,
 }
 
 /// `POST /v1/recall:forget` — take passages of the caller's own past
@@ -1228,7 +1232,7 @@ pub struct ForgetDoc {
     responses(
         (status = 200, description = "`removed`: how many passages went; `keptOut`: how many finished turns not yet read will not be.", body = crate::dto::JsonDoc),
         (status = 403, description = "A task or session may not forget.", body = crate::dto::ProblemDoc),
-        (status = 422, description = "Nothing is named, or `containing` is too short.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Nothing is named, `everything` comes with something named, or `containing` is too short.", body = crate::dto::ProblemDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
@@ -1247,6 +1251,7 @@ pub async fn forget_recall(
         &principal,
         request.conversation.as_deref(),
         request.containing.as_deref(),
+        request.everything.unwrap_or(false),
     )
     .await
     {

@@ -259,9 +259,24 @@ struct Fixture {
 /// and not by any word the two share.
 struct KeywordEmbedder;
 
+/// While set, [`KeywordEmbedder`] fails for a text that holds
+/// [`OUTAGE_MARK`], the way an unreachable embedder does. Only the test that
+/// sets it writes the mark, so the tests beside it are not touched.
+static EMBEDDER_OUTAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The word a text carries to be caught by [`EMBEDDER_OUTAGE`].
+const OUTAGE_MARK: &str = "quokka-outage";
+
 #[async_trait::async_trait]
 impl daimyo_broker::Embedder for KeywordEmbedder {
     async fn embed(&self, _model: &str, input: &[String]) -> daimyo_broker::Result<Vec<Vec<f32>>> {
+        if EMBEDDER_OUTAGE.load(std::sync::atomic::Ordering::SeqCst)
+            && input.iter().any(|text| text.contains(OUTAGE_MARK))
+        {
+            return Err(daimyo_broker::BrokerError::Model(
+                "the embedder is unreachable".to_owned(),
+            ));
+        }
         Ok(input
             .iter()
             .map(|text| {
@@ -3300,9 +3315,122 @@ async fn recall_finds_what_was_said_to_the_person_and_to_nobody_else() {
     let gone = search(alice.clone(), json!({ "query": "locker code ZEBRA-4417" })).await;
     let body = json_body(gone).await;
     assert!(!body.to_string().contains("ZEBRA"), "{body}");
-    let kept = search(alice, json!({ "query": "when does the plumber come" })).await;
+    let kept = search(
+        alice.clone(),
+        json!({ "query": "when does the plumber come" }),
+    )
+    .await;
     let body = json_body(kept).await;
     assert!(body.to_string().contains("Tuesday"), "{body}");
+
+    // A task that acts for her reads what the agents sharing its store heard
+    // from her. A task whose agent may read none of the stores it mounts is
+    // refused, one whose agent mounts none has nothing to recall, and no
+    // task forgets.
+    let keeper = fixture.task_token(PROJECT, "keeper", OPERATION).await;
+    let recalled = search(
+        keeper.clone(),
+        json!({ "query": "when does the plumber come" }),
+    )
+    .await;
+    assert_eq!(recalled.status(), StatusCode::OK);
+    let body = json_body(recalled).await;
+    assert!(body.to_string().contains("Tuesday"), "{body}");
+    let stranger = fixture
+        .task_token(PROJECT, "harbor-scribe", OPERATION)
+        .await;
+    let refused = search(stranger, json!({ "query": "plumber" })).await;
+    assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
+    let unmounted = fixture.task_token(PROJECT, "ghost", OPERATION).await;
+    let nothing = search(unmounted, json!({ "query": "plumber" })).await;
+    assert_problem(nothing, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    let by_task = forget(keeper, json!({ "containing": "plumber" })).await;
+    assert_problem(by_task, StatusCode::FORBIDDEN, "policy-denied").await;
+
+    // Everything is asked for alone, and then nothing of hers is found.
+    let mixed = forget(
+        alice.clone(),
+        json!({ "everything": true, "containing": "plumber" }),
+    )
+    .await;
+    assert_problem(mixed, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    let all = forget(alice.clone(), json!({ "everything": true })).await;
+    assert_eq!(all.status(), StatusCode::OK);
+    assert!(
+        json_body(all).await["removed"]
+            .as_u64()
+            .is_some_and(|n| n >= 2)
+    );
+    for query in ["when does the plumber come", "dentist appointment"] {
+        let nothing = search(alice.clone(), json!({ "query": query })).await;
+        assert_eq!(json_body(nothing).await["items"], json!([]));
+    }
+}
+
+/// A turn read while the embedder is unreachable is found by its words at
+/// once and by its meaning once the embedder is back: a later round gives
+/// it the vectors it went in without (§11c.3).
+#[tokio::test]
+async fn a_turn_read_without_the_embedder_gets_its_vectors_later() {
+    use std::sync::atomic::Ordering;
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    create_store(&fixture, &alice, "notes").await;
+    let said = chrono::Utc::now() - chrono::Duration::hours(5);
+    let filed = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
+            Some(&alice),
+            Some(json!({ "operation": OPERATION, "sessions": [{
+                "createdAt": said.to_rfc3339(),
+                "endedAt": (said + chrono::Duration::minutes(1)).to_rfc3339(),
+                "turns": [{
+                    "at": said.to_rfc3339(),
+                    "prompt": format!("The rollout of {OUTAGE_MARK} is on Thursday."),
+                    "reply": "Noted.",
+                }],
+            }] })),
+        ))
+        .await;
+    assert_eq!(filed.status(), StatusCode::CREATED);
+    let search = |query: &'static str| {
+        let fixture = &fixture;
+        let alice = alice.clone();
+        async move {
+            let found = fixture
+                .call(request(
+                    "POST",
+                    &format!("/v1/recall:search?org={ORG}"),
+                    Some(&alice),
+                    Some(json!({ "query": query })),
+                ))
+                .await;
+            json_body(found).await
+        }
+    };
+
+    EMBEDDER_OUTAGE.store(true, Ordering::SeqCst);
+    let read = daimyo_engine::recall::round(&fixture.engine, 100, std::time::Duration::ZERO).await;
+    let still_down = daimyo_engine::recall::embed_pending(&fixture.engine, 100).await;
+    let by_word = search("Thursday").await;
+    // "ship" shares no word with the turn: only its vector could find it.
+    let by_meaning = search("ship").await;
+    EMBEDDER_OUTAGE.store(false, Ordering::SeqCst);
+    assert_eq!(read, (1, 0), "the turn is read, and nothing is healed");
+    assert_eq!(still_down, 0);
+    assert!(by_word.to_string().contains("Thursday"), "{by_word}");
+    assert_eq!(by_meaning["items"], json!([]), "{by_meaning}");
+
+    let read = daimyo_engine::recall::round(&fixture.engine, 100, std::time::Duration::ZERO).await;
+    assert_eq!(read, (0, 1), "the next round gives it its vectors");
+    let by_meaning = search("ship").await;
+    assert!(by_meaning.to_string().contains("Thursday"), "{by_meaning}");
+    assert_eq!(
+        daimyo_engine::recall::embed_pending(&fixture.engine, 100).await,
+        0,
+        "and once"
+    );
 }
 
 /// Sets the daily dream time of `notes` to the time of day of `began`, so

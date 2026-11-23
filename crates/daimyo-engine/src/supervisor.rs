@@ -85,11 +85,18 @@ fn sever_backoff(attempt: u32) -> Duration {
 /// How often a supervisor looks for a cancellation request while streaming.
 const CANCEL_POLL: Duration = Duration::from_millis(250);
 
-/// The first wait before a launch the cluster had no capacity for is retried.
+/// The first wait before a launch that may succeed later is retried: one
+/// the cluster had no capacity for, or one the API server's connection
+/// failed under.
 const LAUNCH_RETRY_FIRST: Duration = Duration::from_secs(1);
 
-/// The longest wait between two launch attempts the cluster had no capacity for.
+/// The longest wait between two such launch attempts.
 const LAUNCH_RETRY_MAX: Duration = Duration::from_secs(15);
+
+/// How many times a launch is tried again after the connection to the API
+/// server failed under it. Capacity is waited for until the deadline; a
+/// connection that keeps failing is an outage, and the task says so.
+const LAUNCH_TRANSPORT_RETRIES: u32 = 3;
 
 /// How long a lost instance may still be terminating before its task is declared
 /// lost (§8.7): a deleted pod answers the backend until its containers exit.
@@ -520,21 +527,25 @@ impl Supervisor {
         }
     }
 
-    /// Starts the backend instance, waiting out a cluster without capacity.
+    /// Starts the backend instance, waiting out a cluster without capacity
+    /// and a dropped connection to its API server.
     ///
     /// A capacity rejection (a namespace `ResourceQuota`) is transient: the
     /// launch is retried with backoff until the task's deadline, then fails
-    /// `start` with the rejection. The first rejection moves the task to
-    /// `starting` (its grants are minted, §8.1) with the reason on the state
-    /// event, so callers see why it waits. Meanwhile the lease is renewed,
-    /// a cancel request ends the task, and shutdown hands it to another
-    /// replica, which resumes the launch.
+    /// `start` with the rejection. A launch the API server's connection
+    /// failed under is retried the same way, at most
+    /// [`LAUNCH_TRANSPORT_RETRIES`] times. The first refusal moves the task
+    /// to `starting` (its grants are minted, §8.1) with the reason on the
+    /// state event, so callers see why it waits. Meanwhile the lease is
+    /// renewed, a cancel request ends the task, and shutdown hands it to
+    /// another replica, which resumes the launch.
     async fn start_instance(
         &mut self,
         spec: &LaunchSpec,
         shutdown: &CancellationToken,
     ) -> Result<Launch, StepError> {
         let mut backoff = LAUNCH_RETRY_FIRST;
+        let mut dropped = 0;
         loop {
             // Readiness may outlast the lease; keep this claim alive while
             // the backend is starting, not just during retry backoff.
@@ -556,6 +567,14 @@ impl Supervisor {
             let err = match started {
                 Ok(started) => return Ok(Launch::Started(started)),
                 Err(err) if err.is_capacity() => err,
+                Err(err)
+                    if err.is_transport()
+                        && dropped < LAUNCH_TRANSPORT_RETRIES
+                        && !self.past_deadline() =>
+                {
+                    dropped += 1;
+                    err
+                }
                 // A start the deadline cut short (the backend bounds its
                 // readiness wait by it) is a timeout, not a broken launch.
                 Err(_) if self.past_deadline() => {
@@ -570,7 +589,7 @@ impl Supervisor {
                 return self.fail_start(&err).await.map(Launch::Ended);
             }
             if self.row.state == TaskState::Admitted {
-                warn!(error = %err, "no capacity for the task; retrying the launch until its deadline");
+                warn!(error = %err, "the launch did not go through; retrying it");
                 self.transition_noted(
                     TaskInput::Launched,
                     TaskPatch::default(),

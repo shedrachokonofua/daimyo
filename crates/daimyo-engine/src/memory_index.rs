@@ -45,6 +45,10 @@ const MAX_CHUNKS: usize = 64;
 /// How long a replica waits when another one holds the lock.
 const RETRY: StdDuration = StdDuration::from_secs(5);
 
+/// How long one round may spend reading turns into the recall index before
+/// the memory documents get their turn again.
+const RECALL_BUDGET: StdDuration = StdDuration::from_secs(20);
+
 /// Runs the indexer loop until `shutdown`.
 ///
 /// The lock is taken per round and released after it, the way the schedule
@@ -89,9 +93,10 @@ pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
                 }
                 // And reads the finished turns the recall index owes, under
                 // the same lock and by the same embedder (§11c.3).
-                let turns = crate::recall::index_pending(&deps, deps.cfg.memory_index_batch).await;
-                if turns > 0 {
-                    tracing::debug!(turns, "indexed turns for recall");
+                let (turns, healed) =
+                    crate::recall::round(&deps, deps.cfg.memory_index_batch, RECALL_BUDGET).await;
+                if turns > 0 || healed > 0 {
+                    tracing::debug!(turns, healed, "indexed turns for recall");
                 }
             }
         }

@@ -135,13 +135,15 @@ class Memory:
         return Answer(text, None, calls=1, seconds=time.monotonic() - started, detail=detail)
 
     def cleanup(self, case: Case, prepared: dict) -> None:
-        """Deletes the person's memory documents. The filed sessions stay."""
+        """Deletes the person's memory documents and empties their recall, so a
+        run leaves neither behind. The filed sessions stay."""
         client = prepared.get("client")
         if client is None:
             return
         try:
             for path in client.documents():
                 client.delete(path)
+            client.forget()
         except DaimyoError:
             pass
 

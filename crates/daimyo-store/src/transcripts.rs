@@ -91,20 +91,25 @@ pub struct TurnChunk {
 /// Records one turn as read, with its chunks. A turn already in the ledger
 /// is left as it is, so two indexers that race on one turn write it once.
 /// Returns whether this call recorded it.
+///
+/// A turn with a chunk that has no vector is recorded as not `embedded`, for
+/// [`list_unembedded`] to find.
 pub async fn index_turn(
     conn: &mut PgConnection,
     turn: &UnindexedTurn,
     chunks: Vec<TurnChunk>,
 ) -> Result<bool> {
+    let embedded = chunks.iter().all(|chunk| !chunk.embedding.is_empty());
     let recorded = sqlx::query!(
         r#"
-        INSERT INTO transcript_turns (org_id, task_id, chunks)
-        VALUES ($1, $2, $3)
+        INSERT INTO transcript_turns (org_id, task_id, chunks, embedded)
+        VALUES ($1, $2, $3, $4)
         ON CONFLICT (task_id) DO NOTHING
         "#,
         turn.org_id,
         turn.task_id,
         chunks.len() as i32,
+        embedded,
     )
     .execute(&mut *conn)
     .await?;
@@ -139,6 +144,79 @@ pub async fn index_turn(
         .await?;
     }
     Ok(true)
+}
+
+/// A turn that was indexed without vectors, with its chunks' texts in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnembeddedTurn {
+    /// The turn's task.
+    pub task_id: String,
+    /// The text of each chunk the index still holds, by chunk number.
+    pub chunks: Vec<String>,
+    /// The chunk numbers, beside `chunks`.
+    pub numbers: Vec<i32>,
+}
+
+/// The turns indexed without vectors that still have chunks, across every
+/// org, oldest first, at most `limit` turns.
+pub async fn list_unembedded(conn: &mut PgConnection, limit: i64) -> Result<Vec<UnembeddedTurn>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT c.task_id, c.chunk, c.content
+        FROM transcript_chunks c
+        WHERE c.task_id IN (
+            SELECT t.task_id FROM transcript_turns t
+            WHERE NOT t.embedded
+              AND EXISTS (SELECT 1 FROM transcript_chunks x WHERE x.task_id = t.task_id)
+            ORDER BY t.indexed_at
+            LIMIT $1)
+        ORDER BY c.task_id, c.chunk
+        "#,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    let mut turns: Vec<UnembeddedTurn> = Vec::new();
+    for row in rows {
+        match turns.last_mut() {
+            Some(turn) if turn.task_id == row.task_id => {
+                turn.chunks.push(row.content);
+                turn.numbers.push(row.chunk);
+            }
+            _ => turns.push(UnembeddedTurn {
+                task_id: row.task_id,
+                chunks: vec![row.content],
+                numbers: vec![row.chunk],
+            }),
+        }
+    }
+    Ok(turns)
+}
+
+/// Gives a turn's chunks their vectors, one per chunk of `turn` in order,
+/// and marks the turn embedded.
+pub async fn set_embeddings(
+    conn: &mut PgConnection,
+    turn: &UnembeddedTurn,
+    vectors: &[Vec<f32>],
+) -> Result<()> {
+    for (number, vector) in turn.numbers.iter().zip(vectors) {
+        sqlx::query!(
+            "UPDATE transcript_chunks SET embedding = $3 WHERE task_id = $1 AND chunk = $2",
+            turn.task_id,
+            number,
+            vector,
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query!(
+        "UPDATE transcript_turns SET embedded = true WHERE task_id = $1",
+        turn.task_id,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Whose conversations a search reads, and from when.
@@ -294,8 +372,9 @@ pub struct Forgotten {
 }
 
 /// Takes out of recall what one person's forget names: the conversation
-/// `conversation`, what holds `containing` whatever its case, or what is
-/// both when both are given. With neither named nothing is removed.
+/// `conversation`, what holds `containing` whatever its case, what is both
+/// when both are given, or with `everything` and neither, all of it. With
+/// nothing named and no `everything`, nothing is removed.
 ///
 /// Indexed chunks that match are deleted; their ledger rows stay, so the
 /// turns are not read in again. A finished turn the index has not read yet
@@ -309,8 +388,9 @@ pub async fn forget(
     owner: &str,
     conversation: Option<&str>,
     containing: Option<&str>,
+    everything: bool,
 ) -> Result<Forgotten> {
-    if conversation.is_none() && containing.is_none() {
+    if conversation.is_none() && containing.is_none() && !everything {
         return Ok(Forgotten::default());
     }
     let skipped = sqlx::query!(

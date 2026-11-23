@@ -77,4 +77,15 @@ impl LaunchError {
     pub fn is_capacity(&self) -> bool {
         matches!(self, Self::Capacity(_))
     }
+
+    /// Whether the connection to the Kubernetes API server failed under the
+    /// call: it was dropped, reset or never made. That says nothing about
+    /// the task, and a failed start removes what it created, so the launch
+    /// may be tried again.
+    pub fn is_transport(&self) -> bool {
+        matches!(
+            self,
+            Self::Kubernetes(kube::Error::Service(_) | kube::Error::HyperError(_))
+        )
+    }
 }

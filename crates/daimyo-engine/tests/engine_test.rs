@@ -4432,20 +4432,26 @@ async fn a_gateway_key_in_an_agent_failure_is_not_stored() {
     assert!(!message.contains("sk-"), "{message}");
 }
 
-/// A backend whose first `rejections` starts find no cluster capacity, as a
-/// namespace `ResourceQuota` rejects a task pod.
+/// A backend whose first `rejections` starts are refused: for lack of
+/// cluster capacity, as a namespace `ResourceQuota` rejects a task pod, or
+/// because the connection to the API server failed under the call.
 struct QuotaBackend {
     inner: Arc<RecordingBackend>,
     rejections: AtomicU64,
     attempts: AtomicU64,
     delay: Duration,
     cleanups: AtomicU64,
+    /// Whether a refusal is a dropped connection and not a quota rejection.
+    dropped: bool,
 }
 
 /// The message a ResourceQuota rejection of a task pod carries.
 const QUOTA_MESSAGE: &str = "pods \"task-x\" is forbidden: exceeded quota: namespace-quota, \
                              requested: requests.cpu=500m, used: requests.cpu=7650m, \
                              limited: requests.cpu=8";
+
+/// What the API client says when the server's connection ends mid-answer.
+const DROPPED_MESSAGE: &str = "error reading a body from connection";
 
 impl QuotaBackend {
     fn new(rejections: u64) -> Arc<Self> {
@@ -4459,6 +4465,19 @@ impl QuotaBackend {
             attempts: AtomicU64::new(0),
             delay,
             cleanups: AtomicU64::new(0),
+            dropped: false,
+        })
+    }
+
+    /// A backend whose first `rejections` starts lose the API server.
+    fn dropping(rejections: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: RecordingBackend::new(),
+            rejections: AtomicU64::new(rejections),
+            attempts: AtomicU64::new(0),
+            delay: Duration::ZERO,
+            cleanups: AtomicU64::new(0),
+            dropped: true,
         })
     }
 }
@@ -4484,6 +4503,11 @@ impl Backend for QuotaBackend {
                 left.checked_sub(1)
             })
             .is_ok();
+        if rejected && self.dropped {
+            return Err(LaunchError::Kubernetes(kube::Error::Service(
+                DROPPED_MESSAGE.into(),
+            )));
+        }
         if rejected {
             return Err(LaunchError::Capacity(QUOTA_MESSAGE.to_owned()));
         }
@@ -4549,6 +4573,76 @@ async fn a_quota_rejected_launch_is_retried_until_capacity_frees() {
         "the starting event says why the task waits: {}",
         states[1]
     );
+}
+
+/// A launch the API server's connection failed under is tried again: the
+/// failure says nothing about the task. Seen live as about one start in a
+/// hundred failing for good with `kubernetes api: ServiceError: error
+/// reading a body from connection`.
+#[tokio::test]
+async fn a_launch_the_api_server_dropped_is_retried() {
+    let harness = Harness::new(None).await;
+    let backend = QuotaBackend::dropping(2);
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(row.failure_message, None);
+    assert_eq!(backend.attempts.load(Ordering::SeqCst), 3);
+    let states = state_events(&harness, &created.id).await;
+    let names: Vec<&str> = states
+        .iter()
+        .map(|data| data["state"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names, vec!["admitted", "starting", "running", "succeeded"]);
+    assert!(
+        states[1]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(DROPPED_MESSAGE)),
+        "the starting event says why the task waits: {}",
+        states[1]
+    );
+}
+
+/// A connection that keeps failing is an outage and not a blip: after three
+/// more tries the task fails `start` and says what happened.
+#[tokio::test]
+async fn a_launch_the_api_server_keeps_dropping_fails_after_three_retries() {
+    let harness = Harness::new(None).await;
+    let backend = QuotaBackend::dropping(10);
+    let deps = harness.deps_with_backend(Duration::from_secs(60), backend.clone());
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Start));
+    assert!(
+        row.failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains(DROPPED_MESSAGE)),
+        "{:?}",
+        row.failure_message
+    );
+    assert_eq!(backend.attempts.load(Ordering::SeqCst), 4);
 }
 
 /// Each start outlasts the lease, with a second replica scanning for adoption.
