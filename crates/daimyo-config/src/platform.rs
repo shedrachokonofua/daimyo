@@ -10,7 +10,8 @@
 //! - `dreamer` consolidates a memory store (§11c.3). It is a claude-code
 //!   harness agent on the server's own claude-code image, run on the server's
 //!   `[memory] dreamerModel` under a model grant capped at
-//!   `[memory] dreamerBudgetUsd`, with a system prompt the server ships.
+//!   `[memory] dreamerBudgetUsd`, with a system prompt the server ships and
+//!   the file tools it reads its input with.
 //!
 //! Their names are reserved: an `Agent` may not use them, because the one
 //! platform row per org is the one every project resolves to.
@@ -20,8 +21,8 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use daimyo_types::crd::{
-    AgentSpec, EndpointSpec, FreeformJson, GrantSpec, HarnessKind, HarnessSpec, HarnessTools,
-    ModelGrant, OperationSpec, PromptSource, Resources, RevisionRef, SchemaRef,
+    AgentSpec, Duration, EndpointSpec, FreeformJson, GrantSpec, HarnessKind, HarnessSpec,
+    HarnessTools, ModelGrant, OperationSpec, PromptSource, Resources, RevisionRef, SchemaRef,
 };
 use daimyo_types::ids::{OperationName, ProjectName};
 
@@ -44,8 +45,14 @@ const PLATFORM_PROJECT: &str = "platform";
 /// The dreamer's system prompt, shipped with the server (§11c.3).
 const DREAMER_PROMPT: &str = include_str!("dreamer_prompt.txt");
 
-/// The turns a dreamer may take: it reads its input and answers once.
-const DREAMER_MAX_TURNS: u32 = 4;
+/// The turns a dreamer may take. It reads every document and conversation
+/// file, a long one in several reads, keeps notes and writes each changed
+/// document before it answers, so the limit only stops a dreamer that loops.
+const DREAMER_MAX_TURNS: u32 = 2000;
+
+/// How long one dream may run. The default of an operation is too short for
+/// a store with a week of conversations to read.
+const DREAMER_DEADLINE: &str = "4h";
 
 /// Whether `name` is the name of a platform agent. Such names are reserved:
 /// an `Agent` cannot use them.
@@ -99,10 +106,11 @@ pub fn runner_spec(image: &str) -> AgentSpec {
 ///
 /// A claude-code harness agent running `model`, the server's `[memory]
 /// dreamerModel`, with one model grant for that model capped at `budget_usd`.
-/// Its one operation takes the store's documents and transcripts
+/// Its one operation takes the index of a dream's files
 /// (`dream_input_schema`) and answers with a candidate version set
-/// (`dream_output_schema`). It has no tool groups: everything it reads is in
-/// its input.
+/// (`dream_output_schema`). The documents and conversations are files under
+/// `/workspace/inputs`, so its one tool group is `files`: it reads them, and
+/// keeps its notes and drafts in its workspace, which outlive its context.
 pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
     AgentSpec {
         trust: Default::default(),
@@ -117,7 +125,10 @@ pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
             system_prompt: Some(PromptSource::Inline(DREAMER_PROMPT.to_owned())),
             skills: Vec::new(),
             agents: Vec::new(),
-            tools: HarnessTools::default(),
+            tools: HarnessTools {
+                files: HarnessTool::Toggle(true),
+                ..HarnessTools::default()
+            },
             max_turns: Some(DREAMER_MAX_TURNS),
             models: Default::default(),
         }),
@@ -126,7 +137,7 @@ pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
             name: OperationName::new(DREAMER_OPERATION).expect("dream is a valid operation name"),
             input_schema: Some(SchemaRef::Inline(FreeformJson(dream_input_schema()))),
             output_schema: Some(SchemaRef::Inline(FreeformJson(dream_output_schema()))),
-            deadline: None,
+            deadline: Some(Duration::parse(DREAMER_DEADLINE).expect("the deadline parses")),
             prompt_template: None,
         }],
         config: None,
@@ -182,36 +193,56 @@ fn runner_input_schema() -> Value {
     })
 }
 
-/// The JSON Schema of the dreamer's input: the document `dream_input` builds
-/// in `daimyo-engine` (§11c.3).
+/// The JSON Schema of the dreamer's input: the index `dream_input` builds in
+/// `daimyo-engine` (§11c.3). It says where the dream's files are; the
+/// documents and conversations themselves are those files.
 fn dream_input_schema() -> Value {
     json!({
         "type": "object",
-        "required": ["store", "project", "documents", "transcripts"],
+        "required": ["store", "project", "dir", "documents", "conversations"],
         "properties": {
             "store": {"type": "string"},
             "project": {"type": "string"},
+            "now": {"type": "string"},
             "since": {"type": "string"},
             "instructions": {"type": "string"},
             "truncated": {"type": "boolean"},
+            "dir": {"type": "string"},
             "documents": {
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "required": ["path", "content"],
+                    "required": ["path", "file"],
                     "properties": {
                         "path": {"type": "string"},
-                        "content": {"type": "string"}
+                        "file": {"type": "string"},
+                        "updatedAt": {"type": "string"},
+                        "bytes": {"type": "integer"}
                     }
                 }
             },
-            "transcripts": {"type": "array"}
+            "conversations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {
+                        "file": {"type": "string"},
+                        "kind": {"type": "string"},
+                        "id": {"type": "string"},
+                        "at": {"type": ["string", "null"]},
+                        "turns": {"type": "integer"},
+                        "bytes": {"type": "integer"}
+                    }
+                }
+            }
         }
     })
 }
 
 /// The JSON Schema of the dreamer's answer: `{candidates: [{path, action,
-/// content?, note?}]}`, the candidate version set the engine records.
+/// content?, note?}], error?}`, the candidate version set the engine records,
+/// or why the dreamer could not produce one.
 fn dream_output_schema() -> Value {
     json!({
         "type": "object",
@@ -229,7 +260,8 @@ fn dream_output_schema() -> Value {
                         "note": {"type": "string"}
                     }
                 }
-            }
+            },
+            "error": {"type": "string"}
         }
     })
 }

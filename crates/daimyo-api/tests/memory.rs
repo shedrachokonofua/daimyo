@@ -2299,15 +2299,29 @@ async fn a_per_user_dream_reads_and_writes_only_that_persons_namespace() {
     let task =
         TaskId::new(body["task"].as_str().expect("the dream has a task")).expect("a task id");
     let mut tx = fixture.store.engine_tx().await.expect("a transaction");
-    let input = daimyo_store::tasks::get(&mut tx, &task)
+    let row = daimyo_store::tasks::get(&mut tx, &task)
         .await
         .expect("the task reads")
-        .expect("the dreamer task exists")
-        .input;
+        .expect("the dreamer task exists");
+    let input = row.input;
     let documents = input["documents"].as_array().expect("documents");
     assert_eq!(documents.len(), 1, "{input}");
     assert_eq!(documents[0]["path"], json!("todo.md"), "{input}");
-    assert_eq!(documents[0]["content"], json!("alice v1"), "{input}");
+    // The document is a file of the task's file input, under her own files,
+    // and the index says where.
+    assert_eq!(documents[0]["file"], json!("documents/todo.md"), "{input}");
+    assert_eq!(input["dir"], json!("/workspace/inputs/dream"), "{input}");
+    assert_eq!(
+        row.files,
+        json!([{ "prefix": format!("users/alice/dreams/{id}/"), "path": "dream" }])
+    );
+    assert_eq!(
+        dream_file(&row.files, "documents/todo.md").await,
+        "alice v1"
+    );
+    let index: Value =
+        serde_json::from_str(&dream_file(&row.files, "index.json").await).expect("an index");
+    assert_eq!(index, input);
     // The dreamer reads by date: each document carries when it was written,
     // and the input says when now is.
     assert!(documents[0]["updatedAt"].is_string(), "{input}");
@@ -2518,7 +2532,23 @@ async fn a_task_reviews_only_the_dreams_of_the_person_it_acts_for() {
     );
 }
 
-/// The transcripts a per-user dream of `notes` is handed, as (`at`, `text`).
+/// One file of the input a dream handed its dreamer: the body at `file`
+/// under the prefix of the task's file input.
+async fn dream_file(files: &Value, file: &str) -> String {
+    let prefix = files[0]["prefix"]
+        .as_str()
+        .expect("the dream has a file input");
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let key = format!("{prefix}{file}");
+    let body = daimyo_archive::journal::read_object(&stores, "daimyo-dev", &key)
+        .await
+        .expect("the bucket reads")
+        .unwrap_or_else(|| panic!("{prefix}{file} is not in the bucket"));
+    String::from_utf8(body.to_vec()).expect("the file is text")
+}
+
+/// The conversations a per-user dream of `notes` is handed, as (`at`, the
+/// text of its file).
 async fn dream_transcripts(fixture: &Fixture, token: &str, body: Value) -> Vec<(String, String)> {
     let started = fixture
         .call(request(
@@ -2533,22 +2563,22 @@ async fn dream_transcripts(fixture: &Fixture, token: &str, body: Value) -> Vec<(
     let task =
         TaskId::new(body["task"].as_str().expect("the dream has a task")).expect("a task id");
     let mut tx = fixture.store.engine_tx().await.expect("a transaction");
-    let input = daimyo_store::tasks::get(&mut tx, &task)
+    let row = daimyo_store::tasks::get(&mut tx, &task)
         .await
         .expect("the task reads")
-        .expect("the dreamer task exists")
-        .input;
-    input["transcripts"]
+        .expect("the dreamer task exists");
+    let mut read = Vec::new();
+    for entry in row.input["conversations"]
         .as_array()
-        .expect("transcripts")
-        .iter()
-        .map(|entry| {
-            (
-                entry["at"].as_str().unwrap_or_default().to_owned(),
-                entry["text"].as_str().unwrap_or_default().to_owned(),
-            )
-        })
-        .collect()
+        .expect("conversations")
+    {
+        let file = entry["file"].as_str().expect("a conversation has a file");
+        read.push((
+            entry["at"].as_str().unwrap_or_default().to_owned(),
+            dream_file(&row.files, file).await,
+        ));
+    }
+    read
 }
 
 /// Past conversations filed by an import become closed sessions of the

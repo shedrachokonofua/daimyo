@@ -93,7 +93,9 @@ pub struct EngineConfig {
     /// Image of the claude-code harness the built-in dreamer runs, pinned by
     /// digest (`[harness.images].claude-code`); `None` when none is configured.
     pub dreamer_image: Option<String>,
-    /// How many archived transcripts one dream reads at most (§11c.3).
+    /// How many archived conversations one dream reads at most (§11c.3): a
+    /// guard against a store with years of them and no `since`, not a size
+    /// the dreamer has to fit.
     pub memory_dream_transcripts: i64,
 }
 
@@ -126,7 +128,7 @@ impl Default for EngineConfig {
             memory_dreamer_model: None,
             memory_dreamer_budget_usd: 0.25,
             dreamer_image: None,
-            memory_dream_transcripts: 100,
+            memory_dream_transcripts: 1000,
         }
     }
 }

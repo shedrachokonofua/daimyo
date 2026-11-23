@@ -1,10 +1,11 @@
 //! Dreams: the built-in dreamer's consolidation of a memory store (§11c.3).
 //!
 //! A dream is started against one store ([`start`]): it records a
-//! `memory_dreams` row, builds the dream's input — the store's documents plus
-//! the archived transcripts of the tasks and sessions of the agents that mount
-//! it — and starts one task of the built-in `dreamer` agent (§11c.3), or of
-//! the agent a request names (`agent`, `<project>/<agent>.<operation>`).
+//! `memory_dreams` row, writes the dream's input as files — the store's
+//! documents plus the archived conversations of the tasks and sessions of the
+//! agents that mount it — and starts one task of the built-in `dreamer` agent
+//! (§11c.3), or of the agent a request names (`agent`,
+//! `<project>/<agent>.<operation>`), with those files as its file input.
 //!
 //! When that task reaches a terminal state, the engine's completion path calls
 //! [`on_terminal`], which records the dreamer's candidate version set with
@@ -29,7 +30,6 @@ use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use futures::StreamExt;
-use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -42,12 +42,12 @@ use crate::memory::{
     task_mount, write_in_namespace,
 };
 use crate::memory_index::{org_objects, read_object_in, version_body};
-use crate::memory_transcript::{keep_tail, turn_text};
+use crate::memory_transcript::{asked, turn_text, without_shared_opening};
 use crate::view::CreateTask;
 
-/// How much of one archived conversation the dream reads, in bytes. A longer
-/// one keeps its newest part and the entry says so (§11c.3).
-const MAX_TRANSCRIPT_BYTES: usize = 256 * 1024;
+/// Where the dream's files land under `/workspace/inputs` in the dreamer's
+/// pod (§11c.2).
+const INPUT_DIR: &str = "dream";
 
 /// One dream as the API shows it (§11c.3).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -157,8 +157,19 @@ pub async fn start(
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
     }
-    let input = match dream_input(deps, &org, &row, &namespace, since_at, instructions).await {
-        Ok(input) => input,
+    let built = dream_input(
+        deps,
+        &org,
+        principal,
+        &id,
+        &row,
+        &namespace,
+        since_at,
+        instructions,
+    )
+    .await;
+    let (input, files) = match built {
+        Ok(built) => built,
         Err(problem) => return Err(fail(deps, &org, &id, problem).await),
     };
     let task = Admission::new(engine_arc(deps))
@@ -175,7 +186,7 @@ pub async fn start(
                 trigger: TriggerInfo::new(TriggerKind::Api, principal.sub()),
                 deadline: None,
                 request_id: None,
-                files: Vec::new(),
+                files,
                 outcome: None,
                 background: false,
                 parent_tool_call_id: None,
@@ -247,12 +258,14 @@ pub(crate) async fn on_terminal(deps: &EngineDeps, context: &TaskContext, state:
             Err(err) => {
                 let error = problem_text(&err);
                 warn!(dream = %dream.id, error, "a dream's result was not recorded");
+                continue;
             }
             Ok(()) if dream.auto_apply && matches!(state, TaskState::Succeeded) => {
                 apply_on_record(deps, &dream).await;
             }
             Ok(()) => {}
         }
+        forget_input(deps, &dream, context).await;
     }
 }
 
@@ -971,23 +984,111 @@ fn builtin_dreamer(
     ))
 }
 
+/// Where a dream's input files live in the org bucket: under the files of
+/// the person who started it, whom the dreamer's task runs as, so the task's
+/// file input is one that person may read (§11c.2).
+fn input_prefix(principal: &Principal, id: &str) -> Result<String, Problem> {
+    let person = principal.person().ok_or_else(|| {
+        denied("a task or session reviews dreams but cannot start one".to_owned())
+    })?;
+    Ok(format!("users/{person}/dreams/{id}/"))
+}
+
+/// Writes one file of a dream's input.
+async fn put_input(
+    objects: &object_store::aws::AmazonS3,
+    key: String,
+    body: bytes::Bytes,
+) -> Result<(), Problem> {
+    objects
+        .put(&ObjectPath::from(key), body.into())
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+}
+
+/// Removes the input files of a dream that left a candidate set, once its
+/// result is recorded. A dream that failed keeps them, so what the dreamer
+/// was given can be read afterwards. Failures are logged: the files are the
+/// person's own and a later dream does not read them.
+async fn forget_input(deps: &EngineDeps, dream: &rows::DreamTask, context: &TaskContext) {
+    let Ok(org) = OrgName::new(&dream.org_id) else {
+        return;
+    };
+    let (state, files) = {
+        let Ok(mut tx) = deps.store.engine_tx().await else {
+            return;
+        };
+        let state = rows::get_dream(&mut tx, &dream.org_id, &dream.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|dream| dream.state);
+        let files = tasks::get(&mut tx, &context.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|task| task.files);
+        (state, files)
+    };
+    if state.as_deref() == Some("failed") {
+        return;
+    }
+    let marker = format!("/dreams/{}/", dream.id);
+    let prefixes: Vec<String> = files
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file.get("prefix").and_then(Value::as_str))
+        .filter(|prefix| prefix.ends_with(&marker))
+        .map(str::to_owned)
+        .collect();
+    if prefixes.is_empty() {
+        return;
+    }
+    let Ok((_, objects)) = org_objects(deps, &org).await else {
+        return;
+    };
+    for prefix in prefixes {
+        let mut listed = objects.list(Some(&ObjectPath::from(prefix.as_str())));
+        while let Some(item) = listed.next().await {
+            let Ok(meta) = item else { continue };
+            if let Err(err) = objects.delete(&meta.location).await {
+                warn!(dream = %dream.id, error = %err, "a dream's input file was not removed");
+            }
+        }
+    }
+}
+
 /// The dreamer's input (§11c.3): the store's documents and the archived
-/// transcripts of the tasks and sessions of the agents that mount it.
+/// conversations of the tasks and sessions of the agents that mount it,
+/// written as files, and the index that says where each is.
 ///
-/// The documents are capped at `memory_max_mount_bytes` and the transcripts at
-/// `memory_dream_transcripts`; when either cap bites, the input says so in
-/// `truncated`. `since` and `instructions` ride along for the dreamer's
-/// guidance.
+/// The files go under [`input_prefix`] and reach the dreamer's pod as one
+/// file input at `/workspace/inputs/dream`. The returned value is the task's
+/// input: where the files are, each document's path and `updatedAt`, each
+/// conversation's `at`. It is also written beside the files as `index.json`.
+/// Nothing is cut to fit a reader: a document and what was said in a
+/// conversation are whole, and every tool call's arguments and result are in
+/// a file beside the conversation. `truncated` is set only when there are
+/// more conversations than `memory_dream_transcripts`.
+#[allow(clippy::too_many_arguments)]
 async fn dream_input(
     deps: &EngineDeps,
     org: &OrgName,
+    principal: &Principal,
+    id: &str,
     store: &rows::StoreRow,
     namespace: &str,
     since: Option<DateTime<Utc>>,
     instructions: Option<&str>,
-) -> Result<Value, Problem> {
-    let (documents, documents_cut) = documents_of(deps, org, store, namespace).await?;
-    let (transcripts, transcripts_cut) = transcripts_of(deps, org, store, namespace, since).await?;
+) -> Result<(Value, Vec<daimyo_types::files::FileInput>), Problem> {
+    let prefix = input_prefix(principal, id)?;
+    let (_, objects) = org_objects(deps, org).await?;
+    let documents = write_documents(deps, org, &objects, &prefix, store, namespace).await?;
+    let (conversations, cut) =
+        write_conversations(deps, org, &objects, &prefix, store, namespace, since).await?;
     let mut input = Map::new();
     input.insert("store".to_owned(), json!(store.name));
     input.insert("project".to_owned(), json!(store.project));
@@ -999,23 +1100,45 @@ async fn dream_input(
     if let Some(instructions) = instructions {
         input.insert("instructions".to_owned(), json!(instructions));
     }
-    if documents_cut || transcripts_cut {
+    if cut {
         input.insert("truncated".to_owned(), json!(true));
     }
+    input.insert(
+        "dir".to_owned(),
+        json!(format!("/workspace/inputs/{INPUT_DIR}")),
+    );
     input.insert("documents".to_owned(), Value::Array(documents));
-    input.insert("transcripts".to_owned(), Value::Array(transcripts));
-    Ok(Value::Object(input))
+    input.insert("conversations".to_owned(), Value::Array(conversations));
+    let input = Value::Object(input);
+    // The dreamer reads this again when its context was summarized, and the
+    // prefix is never empty, so the file input always names something.
+    put_input(
+        &objects,
+        format!("{prefix}index.json"),
+        serde_json::to_vec_pretty(&input)
+            .expect("a JSON value serializes")
+            .into(),
+    )
+    .await?;
+    let files = vec![daimyo_types::files::FileInput {
+        key: None,
+        prefix: Some(prefix),
+        path: INPUT_DIR.to_owned(),
+    }];
+    Ok((input, files))
 }
 
-/// The live documents of one namespace of the store as the dreamer reads
-/// them: path, body and when the current version was written, capped at the
-/// mount total, and whether the cap cut one off.
-async fn documents_of(
+/// Writes the live documents of one namespace of the store under
+/// `documents/<path>` and returns the index entry of each: its path in the
+/// store, its file, when its current version was written and its size.
+async fn write_documents(
     deps: &EngineDeps,
     org: &OrgName,
+    objects: &object_store::aws::AmazonS3,
+    prefix: &str,
     store: &rows::StoreRow,
     namespace: &str,
-) -> Result<(Vec<Value>, bool), Problem> {
+) -> Result<Vec<Value>, Problem> {
     let manifest = {
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
         rows::manifest(&mut tx, org.as_str(), &store.name, namespace)
@@ -1023,22 +1146,18 @@ async fn documents_of(
             .map_err(unavailable)?
     };
     let mut entries = Vec::with_capacity(manifest.len());
-    let mut total = 0i64;
-    let mut truncated = false;
     for entry in manifest {
-        if total + entry.size_bytes > deps.cfg.memory_max_mount_bytes {
-            truncated = true;
-            break;
-        }
         let body = version_body(deps, org, &store.name, &entry.sha256).await?;
-        total += entry.size_bytes;
+        let file = format!("documents/{}", entry.path);
+        put_input(objects, format!("{prefix}{file}"), body).await?;
         entries.push(json!({
             "path": entry.path,
+            "file": file,
             "updatedAt": entry.updated_at.to_rfc3339(),
-            "content": String::from_utf8_lossy(&body),
+            "bytes": entry.size_bytes,
         }));
     }
-    Ok((entries, truncated))
+    Ok(entries)
 }
 
 /// One archived turn the dream may read.
@@ -1055,23 +1174,29 @@ struct ArchivedTurn {
     ended: DateTime<Utc>,
 }
 
-/// The conversations the dream reads: the archived tasks of the agents that
-/// mount the store, the turns of one session together as one conversation,
-/// newest first, at most `memory_dream_transcripts` of them (§11c.3).
+/// Writes the conversations the dream reads and returns the index entry of
+/// each, and whether there were more than `memory_dream_transcripts`: the
+/// archived tasks of the agents that mount the store, the turns of one
+/// session together as one conversation, newest first (§11c.3).
 ///
-/// Each is rendered by [`turn_text`] as what was asked, which tools ran and
-/// what was answered, with the time each turn ended, and carries `at`, when
-/// its last turn ended. A turn's archive is written when the turn ends, so a
-/// session that is still open is read up to its last finished turn. `since`
-/// keeps the turns that ended after it.
+/// A conversation is one file, `conversations/<n>-<kind>-<id>.md`: per turn a
+/// `## turn` heading with the time the turn ended and the lines
+/// [`turn_text`] renders. A turn that called tools has a file beside it,
+/// `<n>-<kind>-<id>.tools/turn-<t>.jsonl`, with every call in full. The
+/// entry carries `at`, when the conversation's last turn ended. A turn's
+/// archive is written when the turn ends, so a session that is still open is
+/// read up to its last finished turn. `since` keeps the turns that ended
+/// after it.
 ///
 /// A dream over one person's namespace reads only the sessions that person
 /// owns and the tasks that person started, so nobody else's conversation
 /// reaches their memory; a turn whose task or session row is gone cannot be
 /// attributed and is left out.
-async fn transcripts_of(
+async fn write_conversations(
     deps: &EngineDeps,
     org: &OrgName,
+    objects: &object_store::aws::AmazonS3,
+    prefix: &str,
     store: &rows::StoreRow,
     namespace: &str,
     since: Option<DateTime<Utc>>,
@@ -1080,7 +1205,6 @@ async fn transcripts_of(
     if agents.is_empty() {
         return Ok((Vec::new(), false));
     }
-    let (_, objects) = org_objects(deps, org).await?;
     let person = namespace
         .strip_prefix("users/")
         .map(|person| format!("user:{person}"));
@@ -1168,33 +1292,59 @@ async fn transcripts_of(
     let truncated = conversations.len() > limit;
     conversations.truncate(limit);
     let mut entries = Vec::with_capacity(conversations.len());
-    for (at, kind, id, turns) in conversations {
+    for (index, (at, kind, id, turns)) in conversations.into_iter().enumerate() {
+        let base = format!("conversations/{:03}-{kind}-{id}", index + 1);
         let mut text = String::new();
+        let mut previous: Option<String> = None;
+        let mut shown = 0usize;
         for turn in &turns {
             let Some(body) = read_object_in(deps, org, &turn.key).await? else {
                 warn!(key = %turn.key, "an archived transcript disappeared before it was read");
                 continue;
             };
-            text.push_str(&format!("[{}]\n", turn.ended.to_rfc3339()));
-            text.push_str(&turn_text(
+            shown += 1;
+            let asked = asked(&turn.input);
+            let said = match &previous {
+                Some(previous) => without_shared_opening(previous, &asked),
+                None => asked.clone(),
+            };
+            let tools_file = format!("{base}.tools/turn-{shown:03}.jsonl");
+            let rendered = turn_text(
                 &turn.by,
-                &turn.input,
+                &said,
                 &String::from_utf8_lossy(&body),
+                &tools_file,
+            );
+            text.push_str(&format!(
+                "## turn {shown}, ended {}\n",
+                turn.ended.to_rfc3339()
             ));
+            text.push_str(&rendered.text);
+            text.push('\n');
+            if !rendered.tools.is_empty() {
+                put_input(
+                    objects,
+                    format!("{prefix}{tools_file}"),
+                    rendered.tools.into(),
+                )
+                .await?;
+            }
+            previous = Some(asked);
         }
-        if text.is_empty() {
+        if shown == 0 {
             continue;
         }
-        let (text, cut) = keep_tail(&text, MAX_TRANSCRIPT_BYTES);
-        let mut entry = Map::new();
-        entry.insert("kind".to_owned(), json!(kind));
-        entry.insert("id".to_owned(), json!(id));
-        entry.insert("at".to_owned(), json!(at.map(|at| at.to_rfc3339())));
-        entry.insert("text".to_owned(), json!(text));
-        if cut {
-            entry.insert("truncated".to_owned(), json!(true));
-        }
-        entries.push(Value::Object(entry));
+        let file = format!("{base}.md");
+        let bytes = text.len();
+        put_input(objects, format!("{prefix}{file}"), text.into()).await?;
+        entries.push(json!({
+            "file": file,
+            "kind": kind,
+            "id": id,
+            "at": at.map(|at| at.to_rfc3339()),
+            "turns": shown,
+            "bytes": bytes,
+        }));
     }
     Ok((entries, truncated))
 }
@@ -1245,8 +1395,15 @@ fn mounts_store(spec: &Value, store: &str) -> bool {
 ///
 /// The dreamer answers `{candidates: [{path, action, content?, note?}]}`.
 /// Every entry is checked here — the path, the action, and a write's body —
-/// so a recorded candidate is complete and [`approve`] only writes it out.
+/// so a recorded candidate is complete and [`approve`] only writes it out. A
+/// dreamer that could not do the work says so in `error`, and that fails the
+/// dream: an empty candidate set means it looked and found nothing to change.
 fn candidates_of(result: &Value) -> Result<Vec<Value>, String> {
+    if let Some(error) = result.get("error").and_then(Value::as_str)
+        && !error.trim().is_empty()
+    {
+        return Err(format!("the dreamer could not consolidate: {error}"));
+    }
     let entries = result
         .get("candidates")
         .and_then(Value::as_array)
@@ -1505,5 +1662,16 @@ mod tests {
     fn a_result_without_candidates_is_refused() {
         let error = candidates_of(&json!({"text": "all done"})).expect_err("no candidates");
         assert!(error.contains("no candidates"), "{error}");
+    }
+
+    #[test]
+    fn a_dreamer_that_could_not_do_the_work_fails_the_dream() {
+        let result = json!({"candidates": [], "error": "the documents were summarized away"});
+        let error = candidates_of(&result).expect_err("an error is not an empty set");
+        assert!(error.contains("summarized away"), "{error}");
+        assert_eq!(
+            candidates_of(&json!({"candidates": [], "error": " "})),
+            Ok(Vec::new())
+        );
     }
 }
