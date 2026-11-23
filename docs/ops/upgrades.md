@@ -5,6 +5,58 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Memory that keeps time (no migrations)
+
+Released on aether 2026-11-22, Helm revision 133: server, sidecar and omp
+harness `0143d798f401f5027edec4ab933475222869f997` (merge request !28
+pipeline 16385 and main pipeline 16400 green). Digests: server
+`sha256:360343afb5a763e682e8bb6c727b3523ce2ff6a3ef8adc8089c30508de4a87c2`,
+sidecar
+`sha256:733c8441d6210fe3d3233e1ec81154b6b192333909479e459887bc0a6eb91f64`,
+omp harness
+`daimyo-harness-omp@sha256:dc33e1f498e317a04d5557628ea9f858c25120ed3e99eaedd941b912de5c9a75`.
+Aether pin commit: `792dcc1`. The claude-code harness, the workflow runner
+and `omp-dev` are not moved, so claude-code agents do not get the per-turn
+list yet.
+
+**What changes.** Applies to pods started after the release.
+
+- A session's sync never replaces a version it has not seen. The sidecar
+  reports the version each change started from; when the store moved on, the
+  engine merges the two by line, and keeps both sides of a line both changed.
+  The pod also pulls what others wrote, every 60 s.
+- Every turn of an SDK harness agent starts with the list of its memory
+  files and when each was last written (UTC). File times in the mount are
+  the version times.
+- The dreamer is given `updatedAt` per document and `now`, and its prompt
+  tells it the newer of a document line and a transcript wins.
+- `GET /v1/memory-stores/{store}/dreams?user=&limit=` lists a namespace's
+  dreams; MCP `memory_dream_get` reads one.
+- A turn whose session spend cannot be read is retried for 5 minutes and
+  then fails saying the spend could not be read. Before, it failed at once
+  as "the session background budget is spent".
+
+**Verification on aether.** In one `orion` session of org `personal`
+(`01M82HP4C3MDEK4C4WXV1M8433`, pod on the new sidecar):
+
+- The turn's reply quoted the list it was given: two files, each with its
+  written time.
+- A document written through the API appeared in the pod's mount within
+  75 s with the write's time as its file time.
+- The pod then appended a line to its copy while the API changed another
+  line of the same document. The next sync recorded version 3, authored by
+  the session, holding both changes.
+- Deleting the document through the API removed it from the mount within
+  75 s.
+- The dreams listing returned the namespace's one dream.
+
+**Not verified on aether.** The spend retry (tests only). The dreamer's use
+of dates: no dream had run on the new server when this was written. A
+session calling `memory_dream_get` was refused (`memory::dream on memory
+store personal is not permitted`): a task had no `memory::dream` permit.
+`313e4cd` adds it for the namespace a task's write mount resolves to; not
+released when this was written.
+
 ## Per-user memory dreams (no migrations)
 
 Released on aether 2026-11-22, Helm revision 131: server
