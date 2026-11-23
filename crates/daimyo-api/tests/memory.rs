@@ -2160,6 +2160,79 @@ async fn a_built_in_dream_runs_the_dreamer_with_no_agent_object() {
     assert_eq!(row.project, "platform");
 }
 
+/// A dreamer's task holds the namespace's memory in its result, so only the
+/// person it runs as reads it: another person of the org gets neither the
+/// task nor a line for it in the task list, while the person herself gets
+/// both (§11c.3).
+#[tokio::test]
+async fn a_dreams_task_is_read_only_by_the_person_it_runs_as() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    let bob = fixture.token("bob");
+    create_store(&fixture, &alice, "notes").await;
+    let started = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}&user=alice"),
+            Some(&alice),
+            Some(json!({ "user": "alice" })),
+        ))
+        .await;
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    let task = json_body(started).await["task"]
+        .as_str()
+        .expect("the dream has a task")
+        .to_owned();
+
+    let listed = |token: String| {
+        let fixture = &fixture;
+        let task = task.clone();
+        async move {
+            let page = fixture
+                .call(request(
+                    "GET",
+                    &format!("/v1/tasks?org={ORG}"),
+                    Some(&token),
+                    None,
+                ))
+                .await;
+            assert_eq!(page.status(), StatusCode::OK);
+            json_body(page).await["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .any(|item| item["id"] == json!(task))
+        }
+    };
+    let own = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{task}?org={ORG}"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_eq!(own.status(), StatusCode::OK);
+    assert!(
+        listed(alice.clone()).await,
+        "alice's list has her dream's task"
+    );
+
+    let other = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{task}?org={ORG}"),
+            Some(&bob),
+            None,
+        ))
+        .await;
+    assert_problem(other, StatusCode::FORBIDDEN, "policy-denied").await;
+    assert!(
+        !listed(bob).await,
+        "bob's list leaves alice's dream's task out"
+    );
+}
+
 #[tokio::test]
 async fn a_built_in_dream_without_a_dreamer_model_is_refused() {
     let fixture = Fixture::without_dreamer_model().await;

@@ -40,7 +40,7 @@ pub use forms::resolve_workflow_forms;
 pub use harness::{BUNDLE_FILES_KEY, HarnessImages, render_harness_offline};
 pub use platform::{
     CHECKER_AGENT, CHECKER_OPERATION, DREAMER_AGENT, DREAMER_OPERATION, OBSERVER_AGENT,
-    OBSERVER_OPERATION, RUNNER_AGENT, is_platform_agent,
+    OBSERVER_OPERATION, RUNNER_AGENT, is_memory_agent, is_platform_agent,
 };
 pub use resolve::{NotReadyReason, ResolveError, resolve_endpoint, resolve_endpoint_candidates};
 pub use schedule_resource::{

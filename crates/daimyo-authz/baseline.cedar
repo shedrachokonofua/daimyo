@@ -546,3 +546,25 @@ forbid (
   resource is MemoryStore
 )
 unless { resource has owner && principal has person && (resource.owner == "" || resource.owner == principal.person) };
+
+// A memory agent's task carries a namespace's memory: its input names the
+// documents and its result is the documents it rewrote, the lines it kept or
+// the notes it took (§11c.3). The rules above keep a per-user namespace to
+// its person, and the default that lets every user of an org read every task
+// would hand the same documents to all of them through the task. So such a
+// task is read only by the principal it runs as: the person, the upkeep
+// service, or the task itself. Anyone else reviews a dream through the dream
+// routes, which `memory::dream` guards. Org `qa`, 2026-11-23: one person read
+// another's dreamer task and got the twelve documents of its result, while
+// the memory routes refused the same person that namespace.
+@id("baseline-memory-agent-task")
+forbid (
+  principal,
+  action == Action::"task::read",
+  resource is Task
+)
+when {
+  resource has agent_home
+  && ["agents/dreamer/home/", "agents/memory-checker/home/", "agents/memory-observer/home/"].contains(resource.agent_home)
+}
+unless { principal has sub && resource has owner && resource.owner == principal.sub };

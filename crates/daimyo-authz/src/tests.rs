@@ -2001,3 +2001,70 @@ unless { resource.org == "seven30" && resource.call == "marrow.say" };
     req.context.calls.push("marrow.say".to_owned());
     assert!(authz.evaluate(&req).allowed);
 }
+
+/// A memory agent's task carries a namespace's memory in its result (§11c.3),
+/// so only the principal it runs as reads it. Any other task keeps the
+/// default, and no org policy opens a memory agent's.
+#[test]
+fn a_memory_agents_task_is_read_only_by_who_it_runs_as() {
+    let task_of = |name: &str, owner: &str| Resource::Task {
+        org: org("seven30"),
+        project: project("marrow"),
+        agent: agent(name),
+        task: task_id(),
+        owner: owner.to_owned(),
+    };
+    let authz = authorizer(&[]);
+    for name in ["dreamer", "memory-checker", "memory-observer"] {
+        let own = authz.evaluate(&request(
+            user("seven30", "ada", &[]),
+            Action::TaskRead,
+            task_of(name, "user:ada"),
+        ));
+        assert!(own.allowed, "ada reads her own {name} task, got {own:?}");
+        for stranger in [user("seven30", "bob", &[]), service("seven30", "orion")] {
+            let other = authz.evaluate(&request(
+                stranger.clone(),
+                Action::TaskRead,
+                task_of(name, "user:ada"),
+            ));
+            assert!(
+                !other.allowed,
+                "{stranger:?} must not read ada's {name} task, got {other:?}"
+            );
+            assert!(
+                other
+                    .policy_ids
+                    .iter()
+                    .any(|id| id == "baseline-memory-agent-task"),
+                "the memory rule must decide it, got {:?}",
+                other.policy_ids
+            );
+        }
+    }
+    // The shared namespace's upkeep run belongs to the upkeep service.
+    let upkeep = authz.evaluate(&request(
+        service("seven30", "service:memory-upkeep"),
+        Action::TaskRead,
+        task_of("dreamer", "service:memory-upkeep"),
+    ));
+    assert!(upkeep.allowed, "{upkeep:?}");
+    // Another agent's task is still anyone's of the org to read.
+    let ordinary = authz.evaluate(&request(
+        user("seven30", "bob", &[]),
+        Action::TaskRead,
+        task_of("marrow", "user:ada"),
+    ));
+    assert!(ordinary.allowed, "{ordinary:?}");
+    // A forbid is not undone by an org's permit.
+    let open = authorizer(&[(
+        "open",
+        "permit (principal, action == Action::\"task::read\", resource is Task);",
+    )]);
+    let still = open.evaluate(&request(
+        user("seven30", "bob", &[]),
+        Action::TaskRead,
+        task_of("dreamer", "user:ada"),
+    ));
+    assert!(!still.allowed, "{still:?}");
+}

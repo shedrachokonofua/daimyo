@@ -635,8 +635,10 @@ impl Admission {
     /// check is `agent::read` on the agent scope it reads from: agents that may
     /// not be read have no tasks to list, and the baseline permits cover users
     /// and services inside their own org exactly. Session turns are then left
-    /// out unless the principal may `session::read` their session (§11a.5);
-    /// pages are refilled past them, so a page is short only at the end.
+    /// out unless the principal may `session::read` their session (§11a.5),
+    /// and a memory agent's task unless the principal may `task::read` it,
+    /// since its result is a namespace's memory (§11c.3); pages are refilled
+    /// past them, so a page is short only at the end.
     pub async fn list(
         &self,
         principal: &Principal,
@@ -737,6 +739,27 @@ impl Admission {
                             allowed
                         }
                     };
+                    if !allowed {
+                        _withheld += 1;
+                        continue;
+                    }
+                }
+                if daimyo_config::is_memory_agent(&row.agent) {
+                    let authorizer = self.deps.authz.authorizer(principal.org()).await?;
+                    let allowed = authorizer
+                        .evaluate(&AuthzRequest {
+                            principal: principal.clone(),
+                            action: Action::TaskRead,
+                            resource: Resource::Task {
+                                org: org.clone(),
+                                project: stored("project", &row.project)?,
+                                agent: stored("agent", &row.agent)?,
+                                task: stored("task", &row.id)?,
+                                owner: row.principal.clone(),
+                            },
+                            context: caller.clone(),
+                        })
+                        .allowed;
                     if !allowed {
                         _withheld += 1;
                         continue;

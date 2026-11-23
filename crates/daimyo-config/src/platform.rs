@@ -82,6 +82,14 @@ pub fn is_platform_agent(name: &str) -> bool {
     name == RUNNER_AGENT || name == DREAMER_AGENT || name == CHECKER_AGENT || name == OBSERVER_AGENT
 }
 
+/// Whether `name` is one of the built-in memory agents (§11c.3): the
+/// dreamer, the checker or the observer. Their tasks carry a namespace's
+/// memory, which the baseline policy `baseline-memory-agent-task` names them
+/// for by their home prefix.
+pub fn is_memory_agent(name: &str) -> bool {
+    name == DREAMER_AGENT || name == CHECKER_AGENT || name == OBSERVER_AGENT
+}
+
 /// The spec of the built-in runner compiled onto `image` (§11.5).
 ///
 /// One `job` operation whose input is the document the engine sends
