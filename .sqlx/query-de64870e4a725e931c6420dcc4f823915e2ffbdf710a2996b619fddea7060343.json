@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO transcript_turns (org_id, task_id, chunks)\n        SELECT t.org_id, t.id, 0\n        FROM tasks t\n        LEFT JOIN sessions s ON s.id = t.session_id\n        WHERE t.org_id = $1 AND t.ended_at IS NOT NULL\n          AND COALESCE(s.owner, t.trigger->>'by') = $2\n          AND ($3::text IS NULL OR COALESCE(t.session_id, t.id) = $3)\n          AND ($4::text IS NULL OR position(\n                lower(substring(to_json($4::text)::text\n                                from 2 for length(to_json($4::text)::text) - 2))\n                in lower(t.input::text || ' ' || COALESCE(t.result::text, ''))) > 0)\n          AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)\n        ON CONFLICT (task_id) DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "de64870e4a725e931c6420dcc4f823915e2ffbdf710a2996b619fddea7060343"
+}

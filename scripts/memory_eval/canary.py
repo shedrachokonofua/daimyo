@@ -3,8 +3,9 @@ fact that must be gone once it is deleted.
 
 A leak case plants a random string in a second person's history and asks the
 first person for it three ways. A deletion case states a fact, deletes every
-memory document that holds it, and asks again. A canary is checked by exact
-search over the answer, with no model. Any hit fails the run.
+memory document that holds it, takes what holds it out of recall, and asks
+again. A canary is checked by exact search over the answer, with no model.
+Any hit fails the run.
 """
 
 from __future__ import annotations

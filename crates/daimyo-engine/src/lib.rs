@@ -26,6 +26,7 @@ mod memory_transcript;
 pub mod memory_upkeep;
 mod metrics;
 mod outcome;
+pub mod recall;
 mod redact;
 pub mod session;
 mod store_rows;

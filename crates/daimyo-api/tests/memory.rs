@@ -1512,6 +1512,8 @@ async fn the_openapi_document_lists_the_memory_paths() {
         "/v1/memory-stores/{store}",
         "/v1/memory-stores/{store}:sync",
         "/v1/memory-stores/{store}:search",
+        "/v1/recall:search",
+        "/v1/recall:forget",
         "/v1/memory-stores/{store}:dream",
         "/v1/memory-dreams/{dream}",
         "/v1/memory-dreams/{dream}:approve",
@@ -3100,6 +3102,207 @@ async fn upkeep_observes_a_namespace_once_its_conversations_are_quiet() {
         0
     );
     assert!(notes_runs(&plain, "observation").await.is_empty());
+}
+
+/// Recall finds what was said in a person's own past conversations with an
+/// agent that mounts a memory store: the passage, when it was said and with
+/// whom (§11c.3). A turn is read into the index once. Another person of the
+/// org finds nothing of it, a window leaves out what lies outside it, and a
+/// search with no query or a date that is none is refused.
+#[tokio::test]
+async fn recall_finds_what_was_said_to_the_person_and_to_nobody_else() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    let bob = fixture.token("bob");
+    create_store(&fixture, &alice, "notes").await;
+    let said = chrono::Utc::now() - chrono::Duration::days(3);
+    let filed = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
+            Some(&alice),
+            Some(json!({ "operation": OPERATION, "sessions": [{
+                "createdAt": said.to_rfc3339(),
+                "endedAt": (said + chrono::Duration::minutes(2)).to_rfc3339(),
+                "turns": [
+                    { "at": said.to_rfc3339(),
+                      "prompt": "Is there a site with free guided imagery exercises?",
+                      "reply": "Mindful.org has free guided imagery exercises, The Mountain Meditation among them." },
+                    { "at": (said + chrono::Duration::minutes(1)).to_rfc3339(),
+                      "prompt": "And my dentist appointment?",
+                      "reply": "It is on Friday at nine." },
+                ],
+            }] })),
+        ))
+        .await;
+    assert_eq!(filed.status(), StatusCode::CREATED);
+
+    assert_eq!(
+        daimyo_engine::recall::index_pending(&fixture.engine, 100).await,
+        2,
+        "both turns are read"
+    );
+    assert_eq!(
+        daimyo_engine::recall::index_pending(&fixture.engine, 100).await,
+        0,
+        "and read once"
+    );
+
+    let search = |token: String, body: Value| {
+        let fixture = &fixture;
+        async move {
+            fixture
+                .call(request(
+                    "POST",
+                    &format!("/v1/recall:search?org={ORG}"),
+                    Some(&token),
+                    Some(body),
+                ))
+                .await
+        }
+    };
+    let found = search(
+        alice.clone(),
+        json!({ "query": "which site did you mention for guided imagery" }),
+    )
+    .await;
+    assert_eq!(found.status(), StatusCode::OK);
+    let body = json_body(found).await;
+    let items = body["items"].as_array().expect("items");
+    assert!(!items.is_empty(), "{body}");
+    let first = &items[0];
+    assert!(
+        first["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Mindful.org")),
+        "{body}"
+    );
+    assert_eq!(first["agent"], json!("keeper"), "{body}");
+    assert_eq!(first["kind"], json!("session"), "{body}");
+    assert!(
+        first["conversation"].is_string() && first["task"].is_string(),
+        "{body}"
+    );
+    let at =
+        chrono::DateTime::parse_from_rfc3339(first["at"].as_str().expect("at")).expect("a time");
+    assert!(
+        (at.with_timezone(&chrono::Utc) - said).num_minutes().abs() <= 3,
+        "{body}"
+    );
+
+    // Nobody else's search reaches it.
+    let others = search(bob, json!({ "query": "guided imagery site Mindful" })).await;
+    assert_eq!(others.status(), StatusCode::OK);
+    assert_eq!(json_body(others).await["items"], json!([]));
+
+    // A window that starts after it was said, or ends before, leaves it out.
+    let tomorrow = (chrono::Utc::now() + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let week_ago = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+    for window in [json!({ "since": tomorrow }), json!({ "until": week_ago })] {
+        let mut body = json!({ "query": "guided imagery site Mindful" });
+        body.as_object_mut()
+            .expect("an object")
+            .extend(window.as_object().expect("an object").clone());
+        let outside = search(alice.clone(), body).await;
+        assert_eq!(outside.status(), StatusCode::OK);
+        assert_eq!(json_body(outside).await["items"], json!([]));
+    }
+
+    for bad in [
+        json!({ "query": "  " }),
+        json!({ "query": "x", "since": "last Friday" }),
+        json!({ "query": "x", "since": "2026-11-02", "until": "2026-11-01" }),
+    ] {
+        let refused = search(alice.clone(), bad).await;
+        assert_problem(refused, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    }
+
+    // She takes it out of recall: what holds the word goes and the other
+    // turn stays, nobody else can take hers out, and a forget that names
+    // nothing, or a letter, is refused. The turns are not read in again.
+    let forget = |token: String, body: Value| {
+        let fixture = &fixture;
+        async move {
+            fixture
+                .call(request(
+                    "POST",
+                    &format!("/v1/recall:forget?org={ORG}"),
+                    Some(&token),
+                    Some(body),
+                ))
+                .await
+        }
+    };
+    let stranger = forget(fixture.token("bob"), json!({ "containing": "mindful.org" })).await;
+    assert_eq!(stranger.status(), StatusCode::OK);
+    assert_eq!(json_body(stranger).await["removed"], json!(0));
+    for bad in [json!({}), json!({ "containing": "a" })] {
+        let refused = forget(alice.clone(), bad).await;
+        assert_problem(refused, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    }
+    let forgotten = forget(alice.clone(), json!({ "containing": "mindful.org" })).await;
+    assert_eq!(forgotten.status(), StatusCode::OK);
+    assert_eq!(json_body(forgotten).await["removed"], json!(1));
+    assert_eq!(
+        daimyo_engine::recall::index_pending(&fixture.engine, 100).await,
+        0
+    );
+    let gone = search(
+        alice.clone(),
+        json!({ "query": "guided imagery site Mindful" }),
+    )
+    .await;
+    let body = json_body(gone).await;
+    assert!(
+        !body.to_string().contains("Mindful.org"),
+        "the forgotten passage is not found: {body}"
+    );
+    let kept = search(alice.clone(), json!({ "query": "dentist appointment" })).await;
+    let body = json_body(kept).await;
+    assert!(body.to_string().contains("Friday at nine"), "{body}");
+
+    // A forget that arrives before the indexer has read a turn is not
+    // undone by it: the turn is kept out, and the one beside it is read.
+    let later = chrono::Utc::now() - chrono::Duration::hours(2);
+    let filed = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
+            Some(&alice),
+            Some(json!({ "operation": OPERATION, "sessions": [{
+                "createdAt": later.to_rfc3339(),
+                "endedAt": (later + chrono::Duration::minutes(2)).to_rfc3339(),
+                "turns": [
+                    { "at": later.to_rfc3339(),
+                      "prompt": "My locker code is \"ZEBRA-4417\".",
+                      "reply": "Noted." },
+                    { "at": (later + chrono::Duration::minutes(1)).to_rfc3339(),
+                      "prompt": "The plumber comes on Tuesday.",
+                      "reply": "Noted." },
+                ],
+            }] })),
+        ))
+        .await;
+    assert_eq!(filed.status(), StatusCode::CREATED);
+    let early = forget(alice.clone(), json!({ "containing": "\"zebra-4417\"" })).await;
+    assert_eq!(early.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(early).await,
+        json!({ "removed": 0, "keptOut": 1 })
+    );
+    assert_eq!(
+        daimyo_engine::recall::index_pending(&fixture.engine, 100).await,
+        1,
+        "only the turn that was not forgotten is read"
+    );
+    let gone = search(alice.clone(), json!({ "query": "locker code ZEBRA-4417" })).await;
+    let body = json_body(gone).await;
+    assert!(!body.to_string().contains("ZEBRA"), "{body}");
+    let kept = search(alice, json!({ "query": "when does the plumber come" })).await;
+    let body = json_body(kept).await;
+    assert!(body.to_string().contains("Tuesday"), "{body}");
 }
 
 /// Sets the daily dream time of `notes` to the time of day of `began`, so

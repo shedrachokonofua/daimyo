@@ -87,6 +87,12 @@ pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
                 if settled > 0 {
                     tracing::info!(settled, "settled interrupted memory applies");
                 }
+                // And reads the finished turns the recall index owes, under
+                // the same lock and by the same embedder (§11c.3).
+                let turns = crate::recall::index_pending(&deps, deps.cfg.memory_index_batch).await;
+                if turns > 0 {
+                    tracing::debug!(turns, "indexed turns for recall");
+                }
             }
         }
         if guard.release().await.is_err() {

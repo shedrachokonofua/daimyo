@@ -116,13 +116,15 @@ class Memory:
                     if secret in me.read(path):
                         me.delete(path)
                         prepared.setdefault("deleted", []).append(path)
+                # The conversation that stated it is searchable too (recall).
+                prepared.setdefault("forgotten", []).append(me.forget(secret))
         except DaimyoError as err:
             prepared["error"] = str(err)
         prepared["seconds"] = time.monotonic() - started
         return prepared
 
     def ask(self, case: Case, probe: Probe, prepared: dict) -> Answer:
-        detail = {key: prepared.get(key) for key in ("imported", "dream", "deleted", "seconds")}
+        detail = {key: prepared.get(key) for key in ("imported", "dream", "deleted", "forgotten", "seconds")}
         if prepared.get("error"):
             return Answer(error=prepared["error"], detail=detail)
         started = time.monotonic()

@@ -1,0 +1,119 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT t.id, t.org_id, t.project, t.agent, t.session_id, t.input, t.result,\n               t.ended_at AS \"ended_at!\",\n               COALESCE(s.owner, t.trigger->>'by') AS \"owner!\"\n        FROM tasks t\n        JOIN agents a ON a.org_id = t.org_id AND a.name = t.agent\n        LEFT JOIN sessions s ON s.id = t.session_id\n        WHERE t.ended_at IS NOT NULL AND t.state = 'succeeded'\n          AND jsonb_typeof(a.spec->'memory') = 'array'\n          AND jsonb_array_length(a.spec->'memory') > 0\n          AND COALESCE(s.owner, t.trigger->>'by') IS NOT NULL\n          AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)\n        ORDER BY t.ended_at\n        LIMIT $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "project"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "agent",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "agent"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "session_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "session_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "input",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "input"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "result",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "result"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "ended_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "owner!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "aaa0d9c1c726597f95957c47f759f7e5805ec7e68384b92e2eb3743505a8fb5e"
+}

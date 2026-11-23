@@ -1135,6 +1135,150 @@ pub async fn search_memory(
     }
 }
 
+/// A recall search (§11c.3).
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallDoc {
+    /// What to look for in the caller's past conversations, as a question
+    /// or as words.
+    pub query: String,
+    /// How many passages to return, at most 20. Default 8.
+    pub limit: Option<i64>,
+    /// Only what was said on or after this: a date (`2026-11-01`) or an RFC
+    /// 3339 time.
+    pub since: Option<String>,
+    /// Only what was said before this, written the same way.
+    pub until: Option<String>,
+}
+
+/// `POST /v1/recall:search` — search the caller's own past conversations
+/// (§11c.3).
+///
+/// The passages are whole chunks of finished turns, what the person said and
+/// what the agent answered, each with when it was said and with which agent.
+/// A person reads every agent's conversations with them; a task or session
+/// reads those of the agents that share a memory store with its own agent,
+/// for the person it acts for. The sidecar's built-in `recall_search` tool
+/// posts here.
+#[utoipa::path(
+    post,
+    path = "/v1/recall:search",
+    tag = "memory",
+    request_body = RecallDoc,
+    responses(
+        (status = 200, description = "The passages, best first, under `items`.", body = crate::dto::JsonDoc),
+        (status = 422, description = "The search is invalid, or the caller's agent mounts no memory store.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn search_recall(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    body: Bytes,
+) -> Response {
+    let request: RecallDoc = match parse_body(&body) {
+        Ok(request) => request,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    let (since, until) = match (
+        parse_when("since", request.since.as_deref()),
+        parse_when("until", request.until.as_deref()),
+    ) {
+        (Ok(since), Ok(until)) => (since, until),
+        (Err(problem), _) | (_, Err(problem)) => return crate::problem_response(problem),
+    };
+    let query = daimyo_engine::recall::RecallQuery {
+        query: request.query,
+        limit: request.limit.unwrap_or(8),
+        since,
+        until,
+    };
+    match daimyo_engine::recall::search(&state.engine, &principal, &query).await {
+        Ok(hits) => Json(serde_json::json!({ "items": hits })).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// A forget: which passages of the caller's past conversations recall is to
+/// drop (§11c.3). At least one of the two is named.
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgetDoc {
+    /// The conversation to drop: a session id, or a task id outside a
+    /// session, as a recall hit names it.
+    pub conversation: Option<String>,
+    /// Text, at least three characters: every passage that holds it is
+    /// dropped, whatever its case.
+    pub containing: Option<String>,
+}
+
+/// `POST /v1/recall:forget` — take passages of the caller's own past
+/// conversations out of recall (§11c.3).
+///
+/// A person or service forgets its own; a task or session may not. The
+/// passages leave the recall index and are not read in again, and a
+/// finished turn the index has not read yet is kept out whole when it
+/// matches. The conversation itself stays where it is kept.
+#[utoipa::path(
+    post,
+    path = "/v1/recall:forget",
+    tag = "memory",
+    request_body = ForgetDoc,
+    responses(
+        (status = 200, description = "`removed`: how many passages went; `keptOut`: how many finished turns not yet read will not be.", body = crate::dto::JsonDoc),
+        (status = 403, description = "A task or session may not forget.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Nothing is named, or `containing` is too short.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn forget_recall(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    body: Bytes,
+) -> Response {
+    let request: ForgetDoc = match parse_body(&body) {
+        Ok(request) => request,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    match daimyo_engine::recall::forget(
+        &state.engine,
+        &principal,
+        request.conversation.as_deref(),
+        request.containing.as_deref(),
+    )
+    .await
+    {
+        Ok(forgotten) => Json(serde_json::json!({
+            "removed": forgotten.passages,
+            "keptOut": forgotten.turns,
+        }))
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Parses an optional point in time: an RFC 3339 time, or a date, which is
+/// the start of that day in UTC.
+fn parse_when(name: &str, value: Option<&str>) -> Result<Option<DateTime<Utc>>, Problem> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(time) = DateTime::parse_from_rfc3339(value) {
+        return Ok(Some(time.with_timezone(&Utc)));
+    }
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|start| Some(start.and_utc()))
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "{name} must be a date such as 2026-11-01 or an RFC 3339 time, not {value:?}"
+            ))
+        })
+}
+
 /// `POST /v1/memory-stores/{store}:dream` — start a dream (§11c.3).
 ///
 /// A dream is the store's consolidation run: a built-in `dreamer` agent reads

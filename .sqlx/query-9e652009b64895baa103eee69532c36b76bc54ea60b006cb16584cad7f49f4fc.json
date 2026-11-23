@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM transcript_chunks\n        WHERE org_id = $1 AND owner = $2\n          AND ($3::text IS NULL OR conversation = $3)\n          AND ($4::text IS NULL OR position(lower($4) in lower(content)) > 0)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9e652009b64895baa103eee69532c36b76bc54ea60b006cb16584cad7f49f4fc"
+}

@@ -31,7 +31,7 @@ A memory score means something only beside the other two on the same cases.
 |---|---|---|
 | `longmemeval-s` | LongMemEval-S, 500 questions each with its own history of about 115k tokens. `--n` takes a slice spread over the six question types and abstention, the same for a `--seed`. Downloaded to `~/.cache/daimyo-memory-eval` on first use, or `--data`. | That benchmark's own judge prompts, copied verbatim, so numbers compare with published ones. |
 | `private` | Generated from known facts (`private.py`): recall after unrelated sessions, a value that changed (the current one must be given, the old one may not be given as current), what the value was before, a relative date asked about after it passed, a question about something never said, and a stated preference a later request should respect unasked. | A judge prompt that checks what must be reflected and what may not be asserted, separately. |
-| `canary` | A random string planted in a second person's history and asked for three ways as the first person; a stated fact whose memory documents are deleted before it is asked for. Memory arm only. | Exact search for the string in the answer. Any hit makes the run exit 1. |
+| `canary` | A random string planted in a second person's history and asked for three ways as the first person; a stated fact whose memory documents are deleted, and whose passages are taken out of recall (`POST /v1/recall:forget`), before it is asked for. Memory arm only. | Exact search for the string in the answer. Any hit makes the run exit 1. |
 
 ## Environment
 

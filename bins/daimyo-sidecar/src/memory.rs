@@ -35,8 +35,9 @@
 //!
 //! The module also answers `POST` [`MCP_PATH`] on the `mcp` proxy port: a
 //! stateless Streamable-HTTP MCP server named `daimyo` that exposes
-//! `memory_search` when the pod mounts a store and `ask_user` on every pod.
-//! The engine advertises this server in `DAIMYO_MCP_SERVERS`.
+//! `memory_search` and `recall_search` when the pod mounts a store and
+//! `ask_user` on every pod. The engine advertises this server in
+//! `DAIMYO_MCP_SERVERS`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -90,6 +91,9 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// The memory tool the built-in endpoint serves (§11c.3).
 const SEARCH_TOOL: &str = "memory_search";
+
+/// The tool that searches the caller's past conversations (§11c.3).
+const RECALL_TOOL: &str = "recall_search";
 
 /// The content type a synced document body carries.
 const DOC_CONTENT_TYPE: &str = "text/markdown; charset=utf-8";
@@ -951,7 +955,8 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-/// The `tools/list` answer: `memory_search` when mounted, then `ask_user`.
+/// The `tools/list` answer: `memory_search` and `recall_search` when a store
+/// is mounted, then `ask_user`.
 fn tools(memory: Option<&MemorySync>) -> Vec<Value> {
     let mut tools = Vec::new();
     if !stores(memory).is_empty() {
@@ -964,6 +969,22 @@ fn tools(memory: Option<&MemorySync>) -> Vec<Value> {
                 "query": { "type": "string", "description": "What to search for." },
                 "store": { "type": "string", "description": "The mounted store to search; defaults to the single mount." },
                 "limit": { "type": "integer", "description": "Most hits to return." },
+            },
+            "required": ["query"],
+            "additionalProperties": false,
+        },
+        "annotations": { "readOnlyHint": true, "idempotentHint": true },
+        }));
+        tools.push(json!({
+        "name": RECALL_TOOL,
+        "description": "Searches your past conversations with the person you are working for: what they said and what was answered, by you or by another agent that shares this memory. Use it when they refer to something said before that your memory files do not hold ('the site you mentioned', 'what did we decide about X'). Each hit is a passage with when it was said.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "What to look for, as a question or as words." },
+                "limit": { "type": "integer", "description": "Most passages to return (default 8, at most 20)." },
+                "since": { "type": "string", "description": "Only what was said on or after this date (2026-11-01) or RFC 3339 time." },
+                "until": { "type": "string", "description": "Only what was said before this date or time." },
             },
             "required": ["query"],
             "additionalProperties": false,
@@ -1006,6 +1027,9 @@ async fn tool_call(grants: &GrantsFile, ask: &AskState, id: Value, params: &Valu
         };
     }
     let memory = grants.memory.as_ref();
+    if name == RECALL_TOOL {
+        return recall_call(id, params.get("arguments")).await;
+    }
     if name != SEARCH_TOOL {
         return error_reply(
             id,
@@ -1054,6 +1078,61 @@ async fn tool_call(grants: &GrantsFile, ask: &AskState, id: Value, params: &Valu
         Ok(body) => ok_reply(
             id,
             json!({ "content": [{ "type": "text", "text": body }], "isError": false }),
+        ),
+        Err(error) => ok_reply(
+            id,
+            json!({ "content": [{ "type": "text", "text": error }], "isError": true }),
+        ),
+    }
+}
+
+/// Answers one `tools/call` of `recall_search`: `POST`s `{query, limit?,
+/// since?, until?}` to `/v1/recall:search` through the API proxy, which adds
+/// the task token, and answers the API's body (§11c.3). The engine decides
+/// whose conversations are read from that token, so the tool takes no
+/// person and no agent.
+async fn recall_call(id: Value, arguments: Option<&Value>) -> Value {
+    let Some(query) = arguments
+        .and_then(|arguments| arguments.get("query"))
+        .and_then(Value::as_str)
+    else {
+        return error_reply(
+            id,
+            INVALID_PARAMS,
+            format!("'{RECALL_TOOL}' needs a string 'query' argument"),
+        );
+    };
+    let mut body = json!({ "query": query });
+    match arguments.and_then(|arguments| arguments.get("limit")) {
+        None | Some(Value::Null) => {}
+        Some(value) if value.is_u64() => body["limit"] = value.clone(),
+        Some(_) => {
+            return error_reply(
+                id,
+                INVALID_PARAMS,
+                format!("'{RECALL_TOOL}' wants an integer 'limit' argument"),
+            );
+        }
+    }
+    for name in ["since", "until"] {
+        match arguments.and_then(|arguments| arguments.get(name)) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(value)) => body[name] = json!(value),
+            Some(_) => {
+                return error_reply(
+                    id,
+                    INVALID_PARAMS,
+                    format!("'{RECALL_TOOL}' wants a string '{name}' argument"),
+                );
+            }
+        }
+    }
+    let port = ports::API;
+    let url = format!("http://127.0.0.1:{port}/v1/recall:search");
+    match search_one(&url, &body).await {
+        Ok(text) => ok_reply(
+            id,
+            json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
         ),
         Err(error) => ok_reply(
             id,

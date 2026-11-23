@@ -339,7 +339,8 @@ pub fn pod_mounts_json(mounts: &[PodMount]) -> Option<String> {
 ///
 /// It names every mount, its access and what the agent says it is for, so a
 /// harness CLI that reads no Daimyo contract still knows these directories
-/// are memory and not scratch.
+/// are memory and not scratch, and it says what `recall_search` is for,
+/// since memory holds what was worth keeping and not everything said.
 pub fn prompt_note(mounts: &[MemoryMount]) -> Option<String> {
     if mounts.is_empty() {
         return None;
@@ -365,6 +366,12 @@ pub fn prompt_note(mounts: &[MemoryMount]) -> Option<String> {
             mount_dir(&mount.store)
         ));
     }
+    note.push_str(
+        "\n\nMemory holds what was worth keeping, not everything that was said. When the person \
+         refers to something from an earlier conversation that these files do not hold (\"the \
+         site you mentioned\", \"what did we decide\"), search the conversations themselves with \
+         the `recall_search` tool before you say you do not know.",
+    );
     Some(note)
 }
 

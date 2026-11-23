@@ -1,0 +1,357 @@
+//! Queries over the recall index (§11c.3).
+//!
+//! `transcript_chunks` holds what was said in the finished turns of agents
+//! that mount a memory store, cut into chunks with the turn's time, so the
+//! person who had a conversation can search it later. `transcript_turns` is
+//! the indexer's ledger: one row per turn it has read, so the `tasks` rows
+//! themselves are the queue and a crash resumes the work.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::postgres::PgConnection;
+
+use crate::error::Result;
+
+/// A finished turn the index has not read yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnindexedTurn {
+    /// The turn's task.
+    pub task_id: String,
+    /// The org it ran in.
+    pub org_id: String,
+    /// Its project.
+    pub project: String,
+    /// The agent that answered.
+    pub agent: String,
+    /// The session it is a turn of; `None` for a task outside a session.
+    pub session_id: Option<String>,
+    /// The principal the conversation belongs to: the session's owner, or
+    /// whoever started the task.
+    pub owner: String,
+    /// What was asked.
+    pub input: Value,
+    /// What was answered.
+    pub result: Option<Value>,
+    /// When the turn ended.
+    pub ended_at: DateTime<Utc>,
+}
+
+/// The finished turns the index owes, across every org, oldest first.
+///
+/// A turn is owed when it succeeded, its agent's spec mounts a memory store
+/// (an agent that keeps no memory has no recall either), its conversation
+/// has an owner, and the ledger has no row for it.
+pub async fn list_unindexed(conn: &mut PgConnection, limit: i64) -> Result<Vec<UnindexedTurn>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT t.id, t.org_id, t.project, t.agent, t.session_id, t.input, t.result,
+               t.ended_at AS "ended_at!",
+               COALESCE(s.owner, t.trigger->>'by') AS "owner!"
+        FROM tasks t
+        JOIN agents a ON a.org_id = t.org_id AND a.name = t.agent
+        LEFT JOIN sessions s ON s.id = t.session_id
+        WHERE t.ended_at IS NOT NULL AND t.state = 'succeeded'
+          AND jsonb_typeof(a.spec->'memory') = 'array'
+          AND jsonb_array_length(a.spec->'memory') > 0
+          AND COALESCE(s.owner, t.trigger->>'by') IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)
+        ORDER BY t.ended_at
+        LIMIT $1
+        "#,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| UnindexedTurn {
+            task_id: row.id,
+            org_id: row.org_id,
+            project: row.project,
+            agent: row.agent,
+            session_id: row.session_id,
+            owner: row.owner,
+            input: row.input,
+            result: row.result,
+            ended_at: row.ended_at,
+        })
+        .collect())
+}
+
+/// One chunk of a turn to index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnChunk {
+    /// The chunk's text.
+    pub content: String,
+    /// Its embedding; empty when the embedder was unavailable, which leaves
+    /// the chunk searchable by full text alone.
+    pub embedding: Vec<f32>,
+}
+
+/// Records one turn as read, with its chunks. A turn already in the ledger
+/// is left as it is, so two indexers that race on one turn write it once.
+/// Returns whether this call recorded it.
+pub async fn index_turn(
+    conn: &mut PgConnection,
+    turn: &UnindexedTurn,
+    chunks: Vec<TurnChunk>,
+) -> Result<bool> {
+    let recorded = sqlx::query!(
+        r#"
+        INSERT INTO transcript_turns (org_id, task_id, chunks)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (task_id) DO NOTHING
+        "#,
+        turn.org_id,
+        turn.task_id,
+        chunks.len() as i32,
+    )
+    .execute(&mut *conn)
+    .await?;
+    if recorded.rows_affected() == 0 {
+        return Ok(false);
+    }
+    let (kind, conversation) = match &turn.session_id {
+        Some(session) => ("session", session.as_str()),
+        None => ("task", turn.task_id.as_str()),
+    };
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        sqlx::query!(
+            r#"
+            INSERT INTO transcript_chunks
+                (org_id, project, agent, owner, kind, conversation, task_id, at, chunk,
+                 content, embedding)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            "#,
+            turn.org_id,
+            turn.project,
+            turn.agent,
+            turn.owner,
+            kind,
+            conversation,
+            turn.task_id,
+            turn.ended_at,
+            index as i32,
+            chunk.content,
+            &chunk.embedding,
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(true)
+}
+
+/// Whose conversations a search reads, and from when.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scope<'a> {
+    /// The org.
+    pub org_id: &'a str,
+    /// The principal the conversations belong to.
+    pub owner: &'a str,
+    /// The agents whose conversations are read; `None` reads every agent's.
+    pub agents: Option<&'a [String]>,
+    /// Only turns that ended at or after this.
+    pub since: Option<DateTime<Utc>>,
+    /// Only turns that ended before this.
+    pub until: Option<DateTime<Utc>>,
+}
+
+/// One chunk a search found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    /// The turn's task.
+    pub task_id: String,
+    /// The chunk's index inside the turn.
+    pub chunk: i32,
+    /// The agent the conversation was with.
+    pub agent: String,
+    /// `session` or `task`.
+    pub kind: String,
+    /// The session id, or the task id of a task outside a session.
+    pub conversation: String,
+    /// When the turn ended.
+    pub at: DateTime<Utc>,
+    /// The pass's score: a full-text rank or a cosine similarity.
+    pub score: f64,
+    /// The chunk's text.
+    pub content: String,
+}
+
+/// The full-text pass of a recall search.
+///
+/// A question is not a list of required words, so a chunk matches when it
+/// holds any of the query's words (stemmed, stop words dropped) and ranks by
+/// how many and how close. A query with no word left matches nothing.
+pub async fn search_lexical(
+    conn: &mut PgConnection,
+    scope: &Scope<'_>,
+    query: &str,
+    limit: i64,
+) -> Result<Vec<Hit>> {
+    let rows = sqlx::query!(
+        r#"
+        WITH q AS (
+            SELECT NULLIF(array_to_string(tsvector_to_array(to_tsvector('english', $6)), ' | '), '')
+                AS text
+        )
+        SELECT c.task_id, c.chunk, c.agent, c.kind, c.conversation, c.at,
+               ts_rank_cd(c.tsv, to_tsquery('english', q.text))::float8 AS "score!",
+               c.content
+        FROM transcript_chunks c, q
+        WHERE q.text IS NOT NULL
+          AND c.org_id = $1 AND c.owner = $2
+          AND ($3::text[] IS NULL OR c.agent = ANY($3))
+          AND ($4::timestamptz IS NULL OR c.at >= $4)
+          AND ($5::timestamptz IS NULL OR c.at < $5)
+          AND c.tsv @@ to_tsquery('english', q.text)
+        ORDER BY ts_rank_cd(c.tsv, to_tsquery('english', q.text)) DESC, c.at DESC, c.task_id, c.chunk
+        LIMIT $7
+        "#,
+        scope.org_id,
+        scope.owner,
+        scope.agents,
+        scope.since,
+        scope.until,
+        query,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| Hit {
+            task_id: row.task_id,
+            chunk: row.chunk,
+            agent: row.agent,
+            kind: row.kind,
+            conversation: row.conversation,
+            at: row.at,
+            score: row.score,
+            content: row.content,
+        })
+        .collect())
+}
+
+/// The vector pass of a recall search: the chunks of the scope nearest the
+/// query's embedding by cosine similarity. Chunks with no embedding, or one
+/// of another size, are left out.
+pub async fn search_vector(
+    conn: &mut PgConnection,
+    scope: &Scope<'_>,
+    embedding: &[f32],
+    limit: i64,
+) -> Result<Vec<Hit>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT c.task_id, c.chunk, c.agent, c.kind, c.conversation, c.at,
+               (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)
+                FROM unnest(c.embedding, $6::real[]) AS terms(x, y))::float8 AS "score!",
+               c.content
+        FROM transcript_chunks c
+        WHERE c.org_id = $1 AND c.owner = $2
+          AND ($3::text[] IS NULL OR c.agent = ANY($3))
+          AND ($4::timestamptz IS NULL OR c.at >= $4)
+          AND ($5::timestamptz IS NULL OR c.at < $5)
+          AND cardinality(c.embedding) = cardinality($6::real[])
+          AND cardinality(c.embedding) > 0
+        ORDER BY (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)
+                  FROM unnest(c.embedding, $6::real[]) AS terms(x, y)) DESC,
+                 c.at DESC, c.task_id, c.chunk
+        LIMIT $7
+        "#,
+        scope.org_id,
+        scope.owner,
+        scope.agents,
+        scope.since,
+        scope.until,
+        embedding,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| Hit {
+            task_id: row.task_id,
+            chunk: row.chunk,
+            agent: row.agent,
+            kind: row.kind,
+            conversation: row.conversation,
+            at: row.at,
+            score: row.score,
+            content: row.content,
+        })
+        .collect())
+}
+
+/// What a forget took out of recall.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Forgotten {
+    /// Chunks removed from the index.
+    pub passages: u64,
+    /// Finished turns the index had not read yet and now never will.
+    pub turns: u64,
+}
+
+/// Takes out of recall what one person's forget names: the conversation
+/// `conversation`, what holds `containing` whatever its case, or what is
+/// both when both are given. With neither named nothing is removed.
+///
+/// Indexed chunks that match are deleted; their ledger rows stay, so the
+/// turns are not read in again. A finished turn the index has not read yet
+/// is entered in the ledger with no chunks when it matches, whole, so a
+/// forget that arrives before the indexer is not undone by it. Such a turn
+/// is matched on the JSON text of what was asked and answered, so
+/// `containing` is compared in its JSON-escaped form there.
+pub async fn forget(
+    conn: &mut PgConnection,
+    org_id: &str,
+    owner: &str,
+    conversation: Option<&str>,
+    containing: Option<&str>,
+) -> Result<Forgotten> {
+    if conversation.is_none() && containing.is_none() {
+        return Ok(Forgotten::default());
+    }
+    let skipped = sqlx::query!(
+        r#"
+        INSERT INTO transcript_turns (org_id, task_id, chunks)
+        SELECT t.org_id, t.id, 0
+        FROM tasks t
+        LEFT JOIN sessions s ON s.id = t.session_id
+        WHERE t.org_id = $1 AND t.ended_at IS NOT NULL
+          AND COALESCE(s.owner, t.trigger->>'by') = $2
+          AND ($3::text IS NULL OR COALESCE(t.session_id, t.id) = $3)
+          AND ($4::text IS NULL OR position(
+                lower(substring(to_json($4::text)::text
+                                from 2 for length(to_json($4::text)::text) - 2))
+                in lower(t.input::text || ' ' || COALESCE(t.result::text, ''))) > 0)
+          AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)
+        ON CONFLICT (task_id) DO NOTHING
+        "#,
+        org_id,
+        owner,
+        conversation,
+        containing,
+    )
+    .execute(&mut *conn)
+    .await?;
+    let removed = sqlx::query!(
+        r#"
+        DELETE FROM transcript_chunks
+        WHERE org_id = $1 AND owner = $2
+          AND ($3::text IS NULL OR conversation = $3)
+          AND ($4::text IS NULL OR position(lower($4) in lower(content)) > 0)
+        "#,
+        org_id,
+        owner,
+        conversation,
+        containing,
+    )
+    .execute(conn)
+    .await?;
+    Ok(Forgotten {
+        passages: removed.rows_affected(),
+        turns: skipped.rows_affected(),
+    })
+}

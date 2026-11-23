@@ -1282,6 +1282,55 @@ async fn a_search_on_a_store_with_search_off_says_why() {
     );
 }
 
+/// `recall_search` posts the question to the recall route through the API
+/// proxy, with the task token, and names no person or agent: the engine
+/// reads both from the token (§11c.3). A malformed call is a JSON-RPC error.
+#[tokio::test]
+async fn the_built_in_mcp_endpoint_searches_past_conversations() {
+    let rig = rig(Some(Rig::agent_memory())).await;
+
+    let (status, _, body) = post_mcp(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "recall_search",
+            "arguments": { "query": "the site you mentioned", "limit": 3, "since": "2026-11-01" },
+        },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], false);
+    assert_eq!(body["result"]["content"][0]["text"], SEARCH_BODY);
+    let searches = rig.api.requests.ending_with(":search");
+    assert_eq!(searches.len(), 1);
+    assert_eq!(searches[0].path, "/v1/recall:search");
+    assert_eq!(
+        searches[0].authorization.as_deref(),
+        Some("Bearer task-token")
+    );
+    let sent: Value = serde_json::from_slice(&searches[0].body).unwrap();
+    assert_eq!(
+        sent,
+        json!({ "query": "the site you mentioned", "limit": 3, "since": "2026-11-01" })
+    );
+
+    for arguments in [
+        json!({}),
+        json!({ "query": "x", "limit": "three" }),
+        json!({ "query": "x", "until": 5 }),
+    ] {
+        let (_, _, body) = post_mcp(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "recall_search", "arguments": arguments },
+        }))
+        .await;
+        assert_eq!(body["error"]["code"], -32602, "{body}");
+    }
+}
+
 /// The path a grant route would take for this server must be the built-in
 /// endpoint's path: the compiler's reserved-name check and the dispatch
 /// interception both key off `daimyo_types::contract::BUILTIN_MCP_SERVER`.
@@ -1318,7 +1367,7 @@ async fn tools_list_advertises_memory_search_then_ask_user() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["memory_search", "ask_user"]);
+    assert_eq!(names, ["memory_search", "recall_search", "ask_user"]);
     let schema = &tools[0]["inputSchema"];
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["required"], json!(["query"]));

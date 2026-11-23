@@ -272,6 +272,10 @@ fn authenticated_routes(
             "/v1/memory-dreams/{dream}",
             get(memory::read_dream).post(memory::dream_action),
         )
+        // Recall is the caller's own past conversations, so it names no
+        // store and no org: the principal decides both.
+        .route("/v1/recall:search", post(memory::search_recall))
+        .route("/v1/recall:forget", post(memory::forget_recall))
         .route(
             "/v1/orgs/{org}/attestations",
             post(attestations::create_attestation).get(attestations::list_attestations),

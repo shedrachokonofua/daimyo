@@ -208,6 +208,10 @@ class FakeDaimyo:
         FakeDaimyo.calls.append(("delete", self.person, path))
         FakeDaimyo.docs.pop(path, None)
 
+    def forget(self, containing: str) -> dict:
+        FakeDaimyo.calls.append(("forget", self.person, containing))
+        return {"removed": 1, "keptOut": 0}
+
 
 class MemoryArmTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -250,6 +254,12 @@ class MemoryArmTest(unittest.TestCase):
         prepared = self.arm.prepare(deletion)
         self.assertEqual(prepared["deleted"], ["locker.md"])
         self.assertEqual(list(FakeDaimyo.docs), ["plants.md"])
+        # What holds the string leaves recall too, for the person who said it.
+        self.assertEqual(
+            [call for call in FakeDaimyo.calls if call[0] == "forget"],
+            [("forget", "eval-r1-canary-001-deletion", secret)],
+        )
+        self.assertEqual(prepared["forgotten"], [{"removed": 1, "keptOut": 0}])
 
 
 class RunTest(unittest.TestCase):

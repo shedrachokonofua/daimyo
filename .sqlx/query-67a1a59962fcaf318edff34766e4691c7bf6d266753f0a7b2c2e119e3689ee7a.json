@@ -1,0 +1,113 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT c.task_id, c.chunk, c.agent, c.kind, c.conversation, c.at,\n               (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)\n                FROM unnest(c.embedding, $6::real[]) AS terms(x, y))::float8 AS \"score!\",\n               c.content\n        FROM transcript_chunks c\n        WHERE c.org_id = $1 AND c.owner = $2\n          AND ($3::text[] IS NULL OR c.agent = ANY($3))\n          AND ($4::timestamptz IS NULL OR c.at >= $4)\n          AND ($5::timestamptz IS NULL OR c.at < $5)\n          AND cardinality(c.embedding) = cardinality($6::real[])\n          AND cardinality(c.embedding) > 0\n        ORDER BY (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)\n                  FROM unnest(c.embedding, $6::real[]) AS terms(x, y)) DESC,\n                 c.at DESC, c.task_id, c.chunk\n        LIMIT $7\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "chunk",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "chunk"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "agent",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "agent"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "conversation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "conversation"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "score!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "content",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Timestamptz",
+        "Timestamptz",
+        "Float4Array",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "67a1a59962fcaf318edff34766e4691c7bf6d266753f0a7b2c2e119e3689ee7a"
+}

@@ -21,6 +21,10 @@ IMPORT_BATCH = 50
 class DaimyoError(RuntimeError):
     """A Daimyo request failed, or something did not finish in time."""
 
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
 
 PERSON_PREFIX = "eval-"
 
@@ -75,7 +79,7 @@ class Daimyo:
             with urllib.request.urlopen(request, timeout=120) as response:
                 payload = response.read()
         except urllib.error.HTTPError as err:
-            raise DaimyoError(f"{method} {path}: HTTP {err.code}: {err.read()[:300]!r}") from err
+            raise DaimyoError(f"{method} {path}: HTTP {err.code}: {err.read()[:300]!r}", err.code) from err
         except (urllib.error.URLError, TimeoutError) as err:
             raise DaimyoError(f"{method} {path}: {err}") from err
         if not payload:
@@ -207,6 +211,19 @@ class Daimyo:
         v = self.venue
         quoted = urllib.parse.quote(path)
         self._call("DELETE", f"/v1/memory-stores/{v.store}/memories/{quoted}?org={v.org}&user={self.person}")
+
+    def forget(self, containing: str) -> dict | None:
+        """Takes every passage holding `containing` out of this person's recall.
+
+        `None` when the server has no recall (it answers 404 or 405), which is
+        a server from before recall and so one with nothing to forget from.
+        """
+        try:
+            return self._call("POST", f"/v1/recall:forget?org={self.venue.org}", {"containing": containing})
+        except DaimyoError as err:
+            if err.status in (404, 405):
+                return None
+            raise
 
 
 def _rfc3339(at) -> str:

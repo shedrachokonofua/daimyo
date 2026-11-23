@@ -71,7 +71,9 @@ Applied dreams record `{path, before, after}` versions. After applying, the loop
 
 ### 3.5 Recall
 
-Archived transcripts are chunked into `transcript_chunks (org, project, agent, owner, kind, id, at, chunk, content, embedding, tsv)` when they are archived. The sidecar's built-in MCP server gains `recall_search {query, limit?, since?, until?}`, answered for the caller's own transcripts only, by the same hybrid query as `memory_search`. Hits carry `at` and the session or task id.
+As built (SPEC-0001 §11c.3, Recall): a finished turn is chunked into `transcript_chunks (org, project, agent, owner, kind, conversation, task, at, chunk, content, embedding, tsv)` by the loop that indexes memory documents. The sidecar's built-in MCP server gains `recall_search {query, limit?, since?, until?}`, answered for the caller's own conversations only, by a hybrid query like `memory_search`'s. Hits carry `at`, the agent and the session or task id.
+
+Differences from the first sketch, each for a reason: the source is the turn's row (what was asked, what was answered), not the archive object, so nothing is fetched from the bucket and a turn is indexed within one indexer round of ending; tool calls and their results are not indexed, since what a tool printed is rarely what a person asks to be reminded of and is most of a transcript's bytes. Only agents that mount a memory store are indexed and searched, and a task searches the agents that share a store with its own: the same circle a dream reads, so an agent that was kept out of memory (a third-party model) is kept out of recall too. The text pass matches any of the question's words and ranks by how many, because a question is not a list of required words.
 
 ### 3.6 Search that knows time and source
 
@@ -119,7 +121,7 @@ Server: `[memory] observerModel`, `observerBudgetUsd`, `upkeep` (the defaults ab
 
 After step 2 an application's own dream timer (Orion's `memory/review.ts`) is removed.
 
-Status, 2026-11-23, evening. Step 1 is built. Step 2 is built and released: revert, the loop and the store setting (SPEC-0001 §11c.3, Upkeep), the check for lost facts and file answers. Step 3 (§3.2, §3.3) and the checker's ledger are built and not released. Steps 4 to 8 are not started.
+Status, 2026-11-23, evening. Step 1 is built. Step 2 is built and released: revert, the loop and the store setting (SPEC-0001 §11c.3, Upkeep), the check for lost facts and file answers. Built and not released: step 3 (§3.2, §3.3), the checker's ledger, the rule that keeps a memory agent's task to its owner, and of step 5 recall (§3.5). Not started: step 4's subject pages and rules, §3.6, and steps 6 to 8.
 
 Numbers. Every memory-arm score the harness printed before `daimyo.py` read a turn's answer from the turn's own task is void: it graded whichever task of the org had ended last (`GET /v1/tasks` has no session filter), so the "11/12" of the first private run and the canary's "no leak" say nothing. The first valid number is LongMemEval-S, 30 questions of seed 202648, on Helm 140 (dream, check, no index, no observer), Job `lme-before-1`: full context 27/30, BM25 over raw turns 27/30, and for memory the answers each case's own session gave, read from the task rows and graded again with the same judge and prompts, 26/28 (two cases never ran: their dream's pod failed to start). The Job itself printed 13/28 for memory, from the wrong answers. The two misses are both `single-session-assistant`: something the assistant had told the person, which a dream of what the person said does not keep. That is what §3.5 is for.
 
