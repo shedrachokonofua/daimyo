@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE transcript_turns SET embedded = true WHERE task_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3c8baadc77e858b2cc06830dfcde1fc90dc336ceff3ffad2eb57dbb74e685500"
+}

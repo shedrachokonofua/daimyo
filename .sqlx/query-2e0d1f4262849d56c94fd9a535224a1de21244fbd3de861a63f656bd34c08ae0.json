@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO transcript_turns (org_id, task_id, chunks, embedded)\n        VALUES ($1, $2, $3, $4)\n        ON CONFLICT (task_id) DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2e0d1f4262849d56c94fd9a535224a1de21244fbd3de861a63f656bd34c08ae0"
+}

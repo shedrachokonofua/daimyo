@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT c.task_id, c.chunk, c.content\n        FROM transcript_chunks c\n        WHERE c.task_id IN (\n            SELECT t.task_id FROM transcript_turns t\n            WHERE NOT t.embedded\n              AND EXISTS (SELECT 1 FROM transcript_chunks x WHERE x.task_id = t.task_id)\n            ORDER BY t.indexed_at\n            LIMIT $1)\n        ORDER BY c.task_id, c.chunk\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "chunk",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "chunk"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "content",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "961a7db6e429ee76f37eca84b292d7cade1de778c21aa5814b714a6c3d1ca2ac"
+}
