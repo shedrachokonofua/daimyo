@@ -101,6 +101,22 @@ const RESTORE_JOURNAL_CONTAINER: &str = "restore-journal";
 pub const INPUTS_CONTAINER: &str = "fetch-inputs";
 /// Name of the init container that fetches the mounted memory stores (§11c.3).
 pub const MEMORY_CONTAINER: &str = "fetch-memory";
+/// Volume of the fetch lists too long for an argument (init containers
+/// only): the same Secret as the grants, a different set of keys.
+const FETCH_VOLUME: &str = "fetch-lists";
+/// Where an init container reads a mounted fetch list.
+const FETCH_MOUNT: &str = "/fetch";
+/// Key of the file-input list inside the Secret, zstd-compressed.
+pub(crate) const INPUTS_LIST_KEY: &str = "inputs.json.zst";
+/// Key of the memory fetch list inside the Secret, zstd-compressed.
+pub(crate) const MEMORY_LIST_KEY: &str = "memory.json.zst";
+/// The longest fetch list an init container takes as an argument. Linux
+/// refuses to start a program with one argument over 128 KiB
+/// (`MAX_ARG_STRLEN`), so a pod whose list is longer never starts: about 250
+/// presigned URLs. A longer list is mounted as a file instead, which needs a
+/// sidecar that reads `--list-file`; a shorter one stays an argument, so a
+/// session pinned to an older sidecar image still starts.
+pub(crate) const MAX_LIST_ARG_BYTES: usize = 96 * 1024;
 /// Prefix of a memory store's volume name (§11c.3).
 const MEMORY_VOLUME_PREFIX: &str = "mem-";
 /// Longest store-name part of a memory volume name: with the prefix, the
@@ -173,11 +189,72 @@ fn labels(spec: &LaunchSpec) -> BTreeMap<String, String> {
 }
 
 fn secret(meta: &ObjectMeta, spec: &LaunchSpec) -> Secret {
+    let mut data = grants_data(&spec.grants);
+    for (key, list) in mounted_lists(spec) {
+        let packed = zstd::encode_all(list.as_bytes(), 19).expect("zstd writes to memory");
+        data.insert(key.to_owned(), ByteString(packed));
+    }
     Secret {
         metadata: meta.clone(),
         type_: Some("Opaque".to_owned()),
-        data: Some(grants_data(&spec.grants)),
+        data: Some(data),
         ..Secret::default()
+    }
+}
+
+/// The fetch lists of `spec` that are mounted as files, as (Secret key, the
+/// list): those longer than [`MAX_LIST_ARG_BYTES`].
+fn mounted_lists(spec: &LaunchSpec) -> Vec<(&'static str, &str)> {
+    [
+        (INPUTS_LIST_KEY, spec.files.as_deref()),
+        (MEMORY_LIST_KEY, spec.memory_fetch.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(key, list)| Some((key, list?)))
+    .filter(|(_, list)| list.len() > MAX_LIST_ARG_BYTES)
+    .collect()
+}
+
+/// How a fetch init container is given `list`: as the `--list` argument, or
+/// as `--list-file` naming the mounted `key` when it is too long for one.
+fn list_argument(list: &str, key: &str) -> [String; 2] {
+    if list.len() > MAX_LIST_ARG_BYTES {
+        ["--list-file".to_owned(), format!("{FETCH_MOUNT}/{key}")]
+    } else {
+        ["--list".to_owned(), list.to_owned()]
+    }
+}
+
+/// The read-only mount of the fetch lists, for an init container whose list
+/// is mounted.
+fn fetch_mount() -> VolumeMount {
+    VolumeMount {
+        name: FETCH_VOLUME.to_owned(),
+        mount_path: FETCH_MOUNT.to_owned(),
+        read_only: Some(true),
+        ..VolumeMount::default()
+    }
+}
+
+/// The volume of the mounted fetch lists: their keys of the grants Secret
+/// and nothing else of it.
+fn fetch_volume(spec: &LaunchSpec, keys: &[&str]) -> Volume {
+    Volume {
+        name: FETCH_VOLUME.to_owned(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(object_name(&spec.target.workload, "-grants")),
+            items: Some(
+                keys.iter()
+                    .map(|key| KeyToPath {
+                        key: (*key).to_owned(),
+                        path: (*key).to_owned(),
+                        ..KeyToPath::default()
+                    })
+                    .collect(),
+            ),
+            ..SecretVolumeSource::default()
+        }),
+        ..Volume::default()
     }
 }
 
@@ -249,6 +326,13 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
         workspace_volume(spec),
     ];
     volumes.extend(memory.iter().map(memory_volume));
+    let mounted: Vec<&str> = mounted_lists(spec)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    if !mounted.is_empty() {
+        volumes.push(fetch_volume(spec, &mounted));
+    }
     if spec.workspace_readonly_in_sidecar
         || spec.restore.is_some()
         || spec.journal_restore.is_some()
@@ -433,6 +517,7 @@ fn restore(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
 /// list is the JSON the engine presigned at launch: one `{"url", "path"}`
 /// per document, its path relative to `/memory`, so the container needs no
 /// credential of its own and cannot reach outside the URLs it was handed.
+/// A list too long for an argument is mounted as a file ([`list_argument`]).
 /// Every store mounts read/write here, including a read-access one: the
 /// access guards what the agent may change, not what is fetched.
 fn fetch_memory(
@@ -442,29 +527,32 @@ fn fetch_memory(
     memory: &[MemoryVolume],
 ) -> Container {
     let list = spec.memory_fetch.clone().unwrap_or_default();
+    let [flag, value] = list_argument(&list, MEMORY_LIST_KEY);
+    let mut mounts: Vec<VolumeMount> = memory
+        .iter()
+        .map(|volume| VolumeMount {
+            name: volume.name.clone(),
+            mount_path: volume.dir.clone(),
+            read_only: Some(false),
+            ..VolumeMount::default()
+        })
+        .collect();
+    if list.len() > MAX_LIST_ARG_BYTES {
+        mounts.push(fetch_mount());
+    }
     Container {
         name: MEMORY_CONTAINER.to_owned(),
         image: Some(image.to_owned()),
         image_pull_policy: Some(cfg.image_pull_policy.clone()),
         command: Some(sidecar_argv(&[
             "inputs",
-            "--list",
-            list.as_str(),
+            flag.as_str(),
+            value.as_str(),
             "--dir",
             MEMORY_ROOT,
         ])),
         security_context: Some(restricted_security_context()),
-        volume_mounts: Some(
-            memory
-                .iter()
-                .map(|volume| VolumeMount {
-                    name: volume.name.clone(),
-                    mount_path: volume.dir.clone(),
-                    read_only: Some(false),
-                    ..VolumeMount::default()
-                })
-                .collect(),
-        ),
+        volume_mounts: Some(mounts),
         resources: Some(small_resources()),
         ..Container::default()
     }
@@ -524,27 +612,33 @@ fn restore_journal(cfg: &KataConfig, image: &str, journal: &JournalRestore) -> C
 /// It shares the sidecar image and writes into the workspace emptyDir under
 /// `inputs/`. The list is the JSON the engine presigned at launch: one
 /// `{"url", "path"}` per object, so the container needs no credential of its
-/// own and cannot reach outside the URLs it was handed.
+/// own and cannot reach outside the URLs it was handed. A list too long for
+/// an argument is mounted as a file ([`list_argument`]).
 fn fetch_inputs(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
     let list = spec.files.clone().unwrap_or_default();
+    let [flag, value] = list_argument(&list, INPUTS_LIST_KEY);
+    let mut mounts = vec![VolumeMount {
+        name: WORKSPACE_VOLUME.to_owned(),
+        mount_path: WORKSPACE_MOUNT.to_owned(),
+        read_only: Some(false),
+        ..VolumeMount::default()
+    }];
+    if list.len() > MAX_LIST_ARG_BYTES {
+        mounts.push(fetch_mount());
+    }
     Container {
         name: INPUTS_CONTAINER.to_owned(),
         image: Some(image.to_owned()),
         image_pull_policy: Some(cfg.image_pull_policy.clone()),
         command: Some(sidecar_argv(&[
             "inputs",
-            "--list",
-            list.as_str(),
+            flag.as_str(),
+            value.as_str(),
             "--dir",
             INPUTS_MOUNT,
         ])),
         security_context: Some(restricted_security_context()),
-        volume_mounts: Some(vec![VolumeMount {
-            name: WORKSPACE_VOLUME.to_owned(),
-            mount_path: WORKSPACE_MOUNT.to_owned(),
-            read_only: Some(false),
-            ..VolumeMount::default()
-        }]),
+        volume_mounts: Some(mounts),
         resources: Some(small_resources()),
         ..Container::default()
     }

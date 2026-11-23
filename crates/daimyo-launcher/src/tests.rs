@@ -1221,6 +1221,109 @@ fn scheduled_pods_keep_the_300_second_readiness_timeout() {
     );
 }
 
+/// A fetch list too long for one argument is mounted as a file (§11c.2,
+/// §11c.3). Linux refuses to start a program with an argument over 128 KiB,
+/// so a pod whose init container carried a few hundred presigned URLs in its
+/// command never started. The long list rides in the grants Secret,
+/// compressed, and the init container that needs it mounts that one key and
+/// is told the file; a short list stays an argument.
+#[test]
+fn a_fetch_list_too_long_for_an_argument_is_mounted_as_a_file() {
+    let long: Vec<Value> = (0..400)
+        .map(|n| {
+            json!({
+                "path": format!("dream/conversations/{n:03}-session.md"),
+                "url": format!(
+                    "https://s3.example/b/users/ada/dreams/d/conversations/{n:03}-session.md?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key%2F20261123%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261123T101041Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature={}",
+                    format!("{n:064x}")
+                ),
+            })
+        })
+        .collect();
+    let long = Value::Array(long).to_string();
+    assert!(long.len() > manifest::MAX_LIST_ARG_BYTES);
+    let mut spec = memory_spec();
+    let short = spec.memory_fetch.clone().expect("the memory list");
+    spec.files = Some(long.clone());
+    let objects = manifest::task_objects(&spec, &config());
+
+    let init = objects
+        .pod
+        .spec
+        .as_ref()
+        .and_then(|pod| pod.init_containers.as_ref())
+        .expect("init containers");
+    let container = |name: &str| {
+        init.iter()
+            .find(|container| container.name == name)
+            .expect("the init container")
+    };
+    let inputs = container(manifest::INPUTS_CONTAINER);
+    let command = inputs.command.as_ref().expect("it runs the sidecar");
+    assert_eq!(
+        command[1..],
+        [
+            "inputs",
+            "--list-file",
+            "/fetch/inputs.json.zst",
+            "--dir",
+            "/workspace/inputs"
+        ]
+        .map(str::to_owned)
+    );
+    assert!(
+        command.iter().all(|arg| arg.len() < 128 * 1024),
+        "no argument is too long to start"
+    );
+    let mounts = inputs.volume_mounts.as_ref().expect("mounts");
+    let fetch = mounts
+        .iter()
+        .find(|mount| mount.mount_path == "/fetch")
+        .expect("the list is mounted");
+    assert_eq!(fetch.read_only, Some(true));
+
+    // The Secret holds the list under that key, and the volume projects that
+    // key alone: the grants file is not in it.
+    let data = objects.secret.data.as_ref().expect("secret data");
+    let packed = &data.get("inputs.json.zst").expect("the packed list").0;
+    assert_eq!(
+        zstd::decode_all(packed.as_slice()).expect("it unpacks"),
+        long.as_bytes()
+    );
+    assert!(packed.len() < long.len() / 4, "{} bytes", packed.len());
+    let volume = objects
+        .pod
+        .spec
+        .as_ref()
+        .and_then(|pod| pod.volumes.as_ref())
+        .and_then(|volumes| volumes.iter().find(|volume| volume.name == fetch.name))
+        .expect("the fetch volume");
+    let secret = volume.secret.as_ref().expect("a secret volume");
+    assert_eq!(secret.secret_name, objects.secret.metadata.name);
+    let keys: Vec<&str> = secret
+        .items
+        .as_ref()
+        .expect("items")
+        .iter()
+        .map(|item| item.key.as_str())
+        .collect();
+    assert_eq!(keys, ["inputs.json.zst"]);
+
+    // The short memory list is still an argument and mounts no list.
+    let memory = container(manifest::MEMORY_CONTAINER);
+    let command = memory.command.as_ref().expect("it runs the sidecar");
+    assert_eq!(command[2..4], ["--list".to_owned(), short]);
+    assert!(!data.contains_key("memory.json.zst"));
+    assert!(
+        memory
+            .volume_mounts
+            .as_ref()
+            .expect("mounts")
+            .iter()
+            .all(|mount| mount.mount_path != "/fetch")
+    );
+}
+
 #[tokio::test]
 async fn fake_grants_reservation_does_not_start_an_agent_and_keeps_uid_until_finish() {
     let backend = FakeBackend::new();

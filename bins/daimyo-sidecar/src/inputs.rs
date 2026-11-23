@@ -124,7 +124,8 @@ pub struct InputFile {
     pub modified: Option<i64>,
 }
 
-/// Runs initial `inputs --list <json> --dir <path>` or live `inputs --live --list <json>`.
+/// Runs initial `inputs (--list <json> | --list-file <path>) --dir <path>` or
+/// live `inputs --live --list <json>`.
 pub async fn inputs_command(args: &[String]) -> std::result::Result<(), Error> {
     // Old images reject --live in their existing parser before doing any I/O.
     if args.first().is_some_and(|arg| arg == "--live") {
@@ -190,14 +191,21 @@ async fn deliver_inputs_at(list: &str, endpoint: &str) -> Result<serde_json::Val
     Ok(serde_json::json!({"status": status, "body": body}))
 }
 
-/// `--list` is the JSON list; `--dir` is where the files land.
+/// `--list` is the JSON list, or `--list-file` a file that holds it; `--dir`
+/// is where the files land.
+///
+/// A list of a few hundred presigned URLs is longer than one argument may
+/// be, so the launcher mounts such a list and names the file. A file whose
+/// name ends `.zst` is zstd-compressed.
 fn parse(args: &[String]) -> std::result::Result<(String, PathBuf), Error> {
     let mut list = None;
+    let mut list_file = None;
     let mut dir = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--list" => list = rest.next().cloned(),
+            "--list-file" => list_file = rest.next().cloned(),
             "--dir" => dir = rest.next().cloned(),
             other => {
                 return Err(Error::SnapshotRequest(format!(
@@ -206,9 +214,37 @@ fn parse(args: &[String]) -> std::result::Result<(String, PathBuf), Error> {
             }
         }
     }
-    let list = list.ok_or_else(|| Error::SnapshotRequest("inputs requires --list".to_owned()))?;
+    let list = match (list, list_file) {
+        (Some(list), None) => list,
+        (None, Some(path)) => read_list(Path::new(&path))?,
+        (None, None) => {
+            return Err(Error::SnapshotRequest("inputs requires --list".to_owned()));
+        }
+        (Some(_), Some(_)) => {
+            return Err(Error::SnapshotRequest(
+                "inputs takes --list or --list-file, not both".to_owned(),
+            ));
+        }
+    };
     let dir = dir.ok_or_else(|| Error::SnapshotRequest("inputs requires --dir".to_owned()))?;
     Ok((list, PathBuf::from(dir)))
+}
+
+/// Reads the JSON list a `--list-file` names, decompressing a `.zst` file.
+fn read_list(path: &Path) -> std::result::Result<String, Error> {
+    let unreadable = |error: &dyn std::fmt::Display| {
+        Error::SnapshotRequest(format!(
+            "reading the input list {}: {error}",
+            path.display()
+        ))
+    };
+    let bytes = std::fs::read(path).map_err(|error| unreadable(&error))?;
+    let bytes = if path.extension().is_some_and(|extension| extension == "zst") {
+        zstd::decode_all(bytes.as_slice()).map_err(|error| unreadable(&error))?
+    } else {
+        bytes
+    };
+    String::from_utf8(bytes).map_err(|error| unreadable(&error))
 }
 
 /// Joins `path` onto `dir`, refusing anything that escapes `dir`.
@@ -769,5 +805,49 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(legacy_error.contains("unknown inputs argument --live"));
+    }
+
+    #[test]
+    fn a_list_too_long_for_an_argument_is_read_from_a_file() {
+        let list = r#"[{"url":"https://s3.example/a?X-Amz-Signature=abc","path":"a.txt"}]"#;
+        let dir = std::env::temp_dir().join(format!("daimyo-list-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("inputs.json");
+        std::fs::write(&plain, list).unwrap();
+        let packed = dir.join("inputs.json.zst");
+        std::fs::write(&packed, zstd::encode_all(list.as_bytes(), 19).unwrap()).unwrap();
+        for file in [&plain, &packed] {
+            let args = [
+                "--list-file".to_owned(),
+                file.display().to_string(),
+                "--dir".to_owned(),
+                "/workspace/inputs".to_owned(),
+            ];
+            let (read, target) = parse(&args).expect("the list file parses");
+            assert_eq!(read, list);
+            assert_eq!(target, PathBuf::from("/workspace/inputs"));
+        }
+        // A list is given one way, and a file that is not there is named.
+        let both = parse(&[
+            "--list".to_owned(),
+            "[]".to_owned(),
+            "--list-file".to_owned(),
+            plain.display().to_string(),
+            "--dir".to_owned(),
+            "/x".to_owned(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(both.contains("not both"), "{both}");
+        let missing = parse(&[
+            "--list-file".to_owned(),
+            dir.join("absent.json").display().to_string(),
+            "--dir".to_owned(),
+            "/x".to_owned(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(missing.contains("reading the input list"), "{missing}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
