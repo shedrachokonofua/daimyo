@@ -493,6 +493,19 @@ build:score-evaluator:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/python/**/*, examples/score-evaluator/**/*] }
 
+# The memory eval harness and its issuer (scripts/memory_eval/README.md). The
+# image's verify stage runs the harness's unit tests.
+build:memory-eval:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/memory-eval
+    DOCKERFILE: scripts/memory_eval/Dockerfile
+    CONTEXT: .
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [scripts/memory_eval/**/*] }
+
 build:rubric-grader:
   extends: .python-agent
   variables: { AGENT: rubric-grader }

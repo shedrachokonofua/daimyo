@@ -271,5 +271,72 @@ class RunTest(unittest.TestCase):
         self.assertEqual((row["correct"], row["error"]), (None, "judge: no answer"))
 
 
+class VenueTokenTest(unittest.TestCase):
+    def test_the_issuer_signs_for_the_person_without_the_prefix_the_org_adds(self) -> None:
+        class Signer:
+            def token(self, sub: str) -> str:
+                return f"signed:{sub}"
+
+        venue = Venue("http://daimyo", "qa", "eval", "keeper", "chat", "mem", issuer=Signer())
+        self.assertEqual(venue.token("eval-r1-q-1"), "signed:r1-q-1")
+        with self.assertRaises(DaimyoError):
+            Venue("http://daimyo", "qa", "eval", "keeper", "chat", "mem").token("eval-x")
+
+
+class IdentityTest(unittest.TestCase):
+    def test_a_token_verifies_against_the_published_key(self) -> None:
+        try:
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        except ImportError:
+            self.skipTest("cryptography is not installed")
+        import base64
+
+        from .identity import Issuer
+
+        def unb64(text: str) -> bytes:
+            return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+        pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        issuer = Issuer(pem, "http://issuer.eval.svc:8080/")
+        self.assertEqual(issuer.discovery()["jwks_uri"], "http://issuer.eval.svc:8080/jwks.json")
+        header, body, signature = issuer.token("r1-q-1", now=1_800_000_000).split(".")
+        claims = json.loads(unb64(body))
+        self.assertEqual(
+            claims,
+            {"iss": "http://issuer.eval.svc:8080", "sub": "r1-q-1", "aud": "daimyo",
+             "iat": 1_800_000_000, "exp": 1_800_003_600},
+        )
+        (jwk,) = issuer.jwks()["keys"]
+        self.assertEqual(json.loads(unb64(header))["kid"], jwk["kid"])
+        public = ec.EllipticCurvePublicNumbers(
+            int.from_bytes(unb64(jwk["x"]), "big"), int.from_bytes(unb64(jwk["y"]), "big"), ec.SECP256R1()
+        ).public_key()
+        raw = unb64(signature)
+        der = encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+        public.verify(der, f"{header}.{body}".encode(), ec.ECDSA(hashes.SHA256()))
+
+
+class OtlpTest(unittest.TestCase):
+    def test_a_summary_becomes_labelled_gauges(self) -> None:
+        from . import otlp
+
+        score = {"n": 10, "errored": 1, "accuracy": 0.8, "low": 0.49, "high": 0.94}
+        arm = {"overall": score, "kinds": {"update": score}, "stale": {"n": 5, "count": 1, "rate": 0.2},
+               "false_memory": {"n": 0, "count": 0, "rate": None}, "leaks": 0, "tokens_in": 100,
+               "tokens_out": 20, "calls": 10, "p50_seconds": 1.0, "p95_seconds": 2.0}
+        body = otlp.payload({"suite": "private", "answer_model": "m", "arms": {"memory": arm}}, now=1.0)
+        metrics = {m["name"]: m["gauge"]["dataPoints"] for m in body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]}
+        self.assertEqual(len(metrics["daimyo_memory_eval_accuracy"]), 2)
+        point = metrics["daimyo_memory_eval_stale_rate"][0]
+        self.assertEqual((point["asDouble"], point["timeUnixNano"]), (0.2, "1000000000"))
+        labels = {a["key"]: a["value"]["stringValue"] for a in metrics["daimyo_memory_eval_accuracy"][1]["attributes"]}
+        self.assertEqual(labels, {"suite": "private", "answer_model": "m", "arm": "memory", "kind": "update"})
+        self.assertNotIn("daimyo_memory_eval_false_memory_rate", metrics)
+
+
 if __name__ == "__main__":
     unittest.main()

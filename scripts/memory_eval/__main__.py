@@ -1,4 +1,4 @@
-"""`python3 -m memory_eval run|report|fetch`, from `scripts/`. See README.md."""
+"""`python3 -m memory_eval run|report|fetch|issuer|token`, from `scripts/`. See README.md."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import canary, longmemeval, private, report
+from . import canary, longmemeval, otlp, private, report
 from .arms import FullContext, Memory, RawSearch
 from .daimyo import Venue
 from .llm import Llm
@@ -26,6 +26,16 @@ def _env(name: str) -> str:
     return value
 
 
+def _issuer():
+    """The eval's own issuer, when its key is configured."""
+    if not os.environ.get("MEMORY_EVAL_ISSUER_KEY"):
+        return None
+    from .identity import Issuer
+
+    _env("MEMORY_EVAL_ISSUER_URL")
+    return Issuer.from_env()
+
+
 def _venue() -> Venue:
     return Venue(
         server=_env("DAIMYO_SERVER"),
@@ -34,7 +44,8 @@ def _venue() -> Venue:
         agent=_env("MEMORY_EVAL_AGENT"),
         operation=os.environ.get("MEMORY_EVAL_OPERATION", "chat"),
         store=_env("MEMORY_EVAL_STORE"),
-        token_cmd=_env("MEMORY_EVAL_TOKEN_CMD"),
+        token_cmd=os.environ.get("MEMORY_EVAL_TOKEN_CMD"),
+        issuer=_issuer(),
     )
 
 
@@ -79,10 +90,29 @@ def _run(args) -> int:
     summary = report.write(out, meta, rows)
     print(report.table(summary))
     print(f"results in {out}")
+    if args.otlp_endpoint:
+        try:
+            otlp.export(summary, args.otlp_endpoint)
+        except OSError as err:
+            print(f"metrics were not exported: {err}")
     leaks = sum(arm["leaks"] for arm in summary["arms"].values())
     if leaks:
         print(f"FAILED: {leaks} canary leak(s)")
         return 1
+    return 0
+
+
+def _serve(args) -> int:
+    from .identity import serve
+
+    issuer = _issuer() or sys.exit("MEMORY_EVAL_ISSUER_KEY is not set")
+    serve(issuer, args.port)
+    return 0
+
+
+def _token(args) -> int:
+    issuer = _issuer() or sys.exit("MEMORY_EVAL_ISSUER_KEY is not set")
+    print(issuer.token(args.sub))
     return 0
 
 
@@ -106,6 +136,11 @@ def main(argv: list[str] | None = None) -> int:
     runner.add_argument("--answer-model", default="moira/balanced")
     runner.add_argument("--judge-model", default="moira/strong")
     runner.add_argument("--concurrency", type=int, default=4)
+    runner.add_argument(
+        "--otlp-endpoint",
+        default=os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"),
+        help="OTLP/HTTP endpoint the summary is sent to as gauges",
+    )
     runner.set_defaults(handler=_run)
     reporter = commands.add_parser("report", help="print a run's summary, optionally against an earlier one")
     reporter.add_argument("dir")
@@ -113,6 +148,12 @@ def main(argv: list[str] | None = None) -> int:
     reporter.set_defaults(handler=_report)
     fetcher = commands.add_parser("fetch", help="download LongMemEval-S to the cache")
     fetcher.set_defaults(handler=lambda _: print(longmemeval.fetch(CACHE / "longmemeval_s_cleaned.json")) or 0)
+    issuer = commands.add_parser("issuer", help="serve the eval issuer's discovery document and JWKS")
+    issuer.add_argument("--port", type=int, default=8080)
+    issuer.set_defaults(handler=_serve)
+    token = commands.add_parser("token", help="print a token for a subject, signed with the eval issuer's key")
+    token.add_argument("sub")
+    token.set_defaults(handler=_token)
     args = parser.parse_args(argv)
     return args.handler(args)
 

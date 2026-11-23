@@ -22,9 +22,16 @@ class DaimyoError(RuntimeError):
     """A Daimyo request failed, or something did not finish in time."""
 
 
+PERSON_PREFIX = "eval-"
+
+
 @dataclass(frozen=True)
 class Venue:
-    """Where the eval runs: the org, the test agent and the store it mounts per user."""
+    """Where the eval runs: the org, the test agent and the store it mounts per user.
+
+    A person's token comes from `issuer` (the eval's own key, signed here) or
+    from `token_cmd` (a command given the person as its last argument).
+    """
 
     server: str
     org: str
@@ -32,10 +39,16 @@ class Venue:
     agent: str
     operation: str
     store: str
-    token_cmd: str
+    token_cmd: str | None = None
+    issuer: object | None = None
 
     def token(self, person: str) -> str:
-        """A bearer token for `person`: the token command's output for that name."""
+        """A bearer token for `person`."""
+        if self.issuer is not None:
+            # The org maps the token's `sub` with the prefix `user:eval-`.
+            return self.issuer.token(person[len(PERSON_PREFIX) :] if person.startswith(PERSON_PREFIX) else person)
+        if not self.token_cmd:
+            raise DaimyoError("neither MEMORY_EVAL_ISSUER_KEY nor MEMORY_EVAL_TOKEN_CMD is set")
         done = subprocess.run(f"{self.token_cmd} {person}", shell=True, capture_output=True, text=True, timeout=60)
         if done.returncode != 0 or not done.stdout.strip():
             raise DaimyoError(f"the token command failed for {person}: {done.stderr.strip()[:200]}")
