@@ -513,6 +513,18 @@ permit (
 )
 when { context.memory_write.contains(resource.name) };
 
+// A task reviews the dreams of a store it mounts `access: write`: it lists,
+// reads, approves and denies them. The engine confines it to the namespace
+// its mount resolves for the caller it acts for, the one its sync writes, and
+// lets no task start a dream (§11c.3).
+@id("baseline-memory-task-dream")
+permit (
+  principal is Task,
+  action == Action::"memory::dream",
+  resource is MemoryStore
+)
+when { context.memory_write.contains(resource.name) };
+
 // A per-user namespace is that person's alone: the shared namespace (the empty
 // string) is everyone's, `users/<person>` only the principal whose bare name
 // (`person`, the `user:` prefix stripped) it names. This is the same name the

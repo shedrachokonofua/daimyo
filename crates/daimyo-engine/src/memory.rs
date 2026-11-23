@@ -1666,7 +1666,7 @@ fn sync_result(stdout: &[u8]) -> Option<(u64, u64)> {
 }
 
 /// The mount of `store` in the revision `principal` pins.
-async fn task_mount(
+pub(crate) async fn task_mount(
     deps: &EngineDeps,
     principal: &Principal,
     store: &str,
@@ -1713,7 +1713,7 @@ async fn task_revision(
 }
 
 /// The Cedar context of `principal`: the stores its revision mounts (§7.4).
-async fn task_context(deps: &EngineDeps, principal: &Principal) -> AuthzContext {
+pub(crate) async fn task_context(deps: &EngineDeps, principal: &Principal) -> AuthzContext {
     let Ok(Some(compiled)) = task_revision(deps, principal).await else {
         return AuthzContext::default();
     };
@@ -2124,7 +2124,7 @@ pub(crate) fn requested_namespace(user: Option<&str>) -> Result<String, Problem>
 
 /// The principal a workload acts for: the outermost link of its `act` chain,
 /// or itself when it carries none (§7.3).
-fn caller_sub(principal: &Principal) -> Option<String> {
+pub(crate) fn caller_sub(principal: &Principal) -> Option<String> {
     match principal {
         Principal::Workload { act, .. } => act
             .as_ref()
