@@ -152,31 +152,44 @@ class Daimyo:
             dream = self._call("GET", f"/v1/memory-dreams/{started['id']}?org={v.org}")
 
     def ask(self, prompt: str, timeout: float = 900.0) -> str:
-        """Asks in a fresh session and returns the answer text; closes the session."""
+        """Asks in a fresh session and returns the answer text; closes the session.
+
+        The answer is read from the task the message route returns for the
+        turn. `GET /v1/tasks` has no session filter: reading "the newest task"
+        from it gave whichever task of the org ended last, another case's
+        answer or a dreamer's result, and every memory score before
+        2026-11-23 was graded on that.
+        """
         v = self.venue
         created = self._call(
             "POST",
             f"/v1/orgs/{v.org}/projects/{v.project}/agents/{v.agent}/sessions",
-            {"operation": v.operation, "idleTtl": "15m", "message": {"prompt": prompt}},
+            {"operation": v.operation, "idleTtl": "15m"},
             headers={"Idempotency-Key": f"memory-eval-{uuid.uuid4()}"},
         )
         session = created["id"]
         try:
+            turn = self._call(
+                "POST",
+                f"/v1/sessions/{session}/messages?org={v.org}",
+                {"input": {"prompt": prompt}},
+                headers={"Idempotency-Key": f"memory-eval-{uuid.uuid4()}"},
+            )
+            task = turn["task"]["id"]
             deadline = time.monotonic() + timeout
             while True:
-                tasks = self._call("GET", f"/v1/tasks?session={session}&org={v.org}")
-                turn = ((tasks or {}).get("items") or [None])[0]
-                if turn and turn.get("state") in ENDED:
-                    if turn["state"] != "succeeded":
-                        raise DaimyoError(f"the turn of session {session} ended {turn['state']}")
-                    result = turn.get("result")
+                state = self._call("GET", f"/v1/tasks/{task}?org={v.org}")
+                if state.get("state") in ENDED:
+                    if state["state"] != "succeeded":
+                        raise DaimyoError(f"the turn {task} of session {session} ended {state['state']}")
+                    result = state.get("result")
                     return (result.get("text") if isinstance(result, dict) else result) or ""
                 if time.monotonic() > deadline:
-                    raise DaimyoError(f"session {session} did not answer in {timeout:.0f}s")
+                    raise DaimyoError(f"the turn {task} of session {session} did not answer in {timeout:.0f}s")
                 time.sleep(5)
         finally:
             try:
-                self._call("POST", f"/v1/sessions/{session}:close")
+                self._call("POST", f"/v1/sessions/{session}:close?org={v.org}")
             except DaimyoError:
                 pass
 

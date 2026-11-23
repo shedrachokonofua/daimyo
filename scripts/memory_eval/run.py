@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -56,7 +57,9 @@ def run_case(case: Case, arm, judge_llm: Llm, judge_model: str) -> list[dict]:
             rows.append(row)
     finally:
         arm.cleanup(case, prepared)
-    # A run of long cases is silent for hours otherwise.
+    # A run of long cases is silent for hours otherwise, and a Job's result
+    # files go with its pod: the log keeps each answer and its verdict, so a
+    # score can be read against what was actually said.
     graded = [row for row in rows if row["error"] is None]
     print(
         f"{arm.name} {case.id}: {sum(1 for row in graded if row['correct'])}/{len(graded)} correct, "
@@ -64,6 +67,10 @@ def run_case(case: Case, arm, judge_llm: Llm, judge_model: str) -> list[dict]:
         file=sys.stderr,
         flush=True,
     )
+    for row in rows:
+        kept = {key: row[key] for key in ("arm", "case", "probe", "kind", "correct", "error", "reference")}
+        kept["answer"] = row["answer"][:1500]
+        print(json.dumps(kept, ensure_ascii=False), file=sys.stderr, flush=True)
     return rows
 
 

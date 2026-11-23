@@ -58,3 +58,6 @@ Tokens scale with history size. On LongMemEval-S the `full-context` arm sends ab
 - The canary check reads the answer only, not the agent's tool calls or the files it opened.
 - The memory arm files a history and dreams it once. It does not exercise memory an agent writes during a live turn.
 - LongMemEval-S fits in a large context window, so `full-context` is a strong baseline there; it says little about histories that do not fit.
+- A score from before 2026-11-23's fix of `Daimyo.ask`: until then the memory arms read "the newest task" of the org as the answer, which under concurrency was often another case's answer or a dreamer's result. Those runs' memory and canary numbers are void.
+
+Each finished case prints its score and one JSON line per probe (arm, case, kind, verdict, reference and the answer's first 1,500 characters) to stderr, so a Job's log is enough to check a score after its pod's files are gone.

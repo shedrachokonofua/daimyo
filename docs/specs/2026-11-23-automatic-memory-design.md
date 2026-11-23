@@ -119,7 +119,9 @@ Server: `[memory] observerModel`, `observerBudgetUsd`, `upkeep` (the defaults ab
 
 After step 2 an application's own dream timer (Orion's `memory/review.ts`) is removed.
 
-Status, 2026-11-23: step 1 is built with arms (b) and (c) measured (24/24 and 21/24 on the private suite) and arm (a) not yet run. Step 2 is built: revert, the loop and the store setting (SPEC-0001 §11c.3, Upkeep). Steps 3 to 8 are not started.
+Status, 2026-11-23, evening. Step 1 is built. Step 2 is built and released: revert, the loop and the store setting (SPEC-0001 §11c.3, Upkeep), the check for lost facts and file answers. Step 3 (§3.2, §3.3) and the checker's ledger are built and not released. Steps 4 to 8 are not started.
+
+Numbers. Every memory-arm score the harness printed before `daimyo.py` read a turn's answer from the turn's own task is void: it graded whichever task of the org had ended last (`GET /v1/tasks` has no session filter), so the "11/12" of the first private run and the canary's "no leak" say nothing. The first valid number is LongMemEval-S, 30 questions of seed 202648, on Helm 140 (dream, check, no index, no observer), Job `lme-before-1`: full context 27/30, BM25 over raw turns 27/30, and for memory the answers each case's own session gave, read from the task rows and graded again with the same judge and prompts, 26/28 (two cases never ran: their dream's pod failed to start). The Job itself printed 13/28 for memory, from the wrong answers. The two misses are both `single-session-assistant`: something the assistant had told the person, which a dream of what the person said does not keep. That is what §3.5 is for.
 
 ## 6. Not doing
 
