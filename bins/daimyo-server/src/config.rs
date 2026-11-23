@@ -635,6 +635,12 @@ pub struct MemorySection {
     /// The dollar budget of the built-in dreamer's model grant (§11c.3).
     #[serde(default = "default_dreamer_budget_usd")]
     pub dreamer_budget_usd: f64,
+    /// The claude-code harness image the built-in dreamer and checker run,
+    /// pinned by digest (§11c.3). Empty, the default, takes
+    /// `[harness.images].claude-code`; set, the memory agents move to a
+    /// harness build without every other claude-code agent moving with them.
+    #[serde(default)]
+    pub dreamer_image: String,
     /// The largest total of documents one mount fetches into `/memory` (§17).
     #[serde(default = "default_max_mount_bytes")]
     pub max_mount_bytes: i64,
@@ -654,6 +660,7 @@ impl Default for MemorySection {
             index_interval_secs: default_index_interval_secs(),
             dreamer_model: String::new(),
             dreamer_budget_usd: default_dreamer_budget_usd(),
+            dreamer_image: String::new(),
             max_mount_bytes: default_max_mount_bytes(),
             upkeep: daimyo_types::memory::Upkeep::default(),
             upkeep_interval_secs: default_upkeep_interval_secs(),

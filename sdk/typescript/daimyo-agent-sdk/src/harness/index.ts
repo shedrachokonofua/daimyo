@@ -9,6 +9,6 @@ export {
   createDriver,
 } from "./drivers.ts";
 export type { DriverContext, HarnessDriver, Invocation, Observation, Turn } from "./drivers.ts";
-export { parseStructured, renderPrompt } from "./prompt.ts";
+export { fileValues, parseStructured, renderPrompt } from "./prompt.ts";
 export { createHarnessAgent } from "./runner.ts";
 export type { HarnessRunnerOptions } from "./runner.ts";

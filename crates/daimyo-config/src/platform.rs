@@ -380,7 +380,18 @@ fn dream_output_schema() -> Value {
                     "properties": {
                         "path": {"type": "string", "minLength": 1},
                         "action": {"enum": ["write", "delete"]},
-                        "content": {"type": "string"},
+                        // The text, or a file of the workspace that holds
+                        // it, which the harness reads in (§6.3): several
+                        // documents do not fit one model reply.
+                        "content": {"anyOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "required": ["$file"],
+                                "properties": {"$file": {"type": "string"}},
+                                "additionalProperties": false
+                            }
+                        ]},
                         "note": {"type": "string"}
                     }
                 }

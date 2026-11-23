@@ -56,7 +56,7 @@ import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type Harness
 import type { AdapterOutput } from "../adapters.ts";
 import { CLAUDE_SUBAGENT_MODEL_ALIAS, PLACEHOLDER_KEY, createDriver, newObservation, type HarnessDriver, type ModelLimits, type Observation, type Turn } from "./drivers.ts";
 import { memoryBrief } from "./memory-brief.ts";
-import { parseStructured, renderPrompt, schemaRepairPrompt } from "./prompt.ts";
+import { fileValues, parseStructured, renderPrompt, schemaRepairPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
 import { TextDeltaBatcher } from "./text-deltas.ts";
@@ -537,7 +537,11 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     agent.operation(operation.name, {
       inputSchema: operation.inputSchema,
       description: `Runs ${config.kind} on the operation's prompt.`,
-    })((ctx, input) => runTurn(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, env[JOB_GENERATION], nativeHookFor));
+    })(async (ctx, input) => {
+      const answer = await runTurn(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, env[JOB_GENERATION], nativeHookFor);
+      // A structured answer may name files for its long values (§6.3).
+      return operation.structured && !ctx.cancelled ? fileValues(answer, cwd) : answer;
+    });
   }
   agent.onJobs(async (params) => {
     const generation = params["generation"];

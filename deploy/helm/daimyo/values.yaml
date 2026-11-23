@@ -374,6 +374,7 @@ config:
     # indexIntervalSecs: 30
     # dreamerModel: moira/strong
     # dreamerBudgetUsd: 0.25
+    # dreamerImage: registry.example/daimyo-harness-claude-code@sha256:...  # default: harness.images.claude-code
     # maxMountBytes: 1073741824
     # upkeepIntervalSecs: 300
     # upkeep:

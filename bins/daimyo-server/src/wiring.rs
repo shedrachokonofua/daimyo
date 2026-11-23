@@ -151,11 +151,15 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         memory_dreamer_model: Some(config.memory.dreamer_model.clone())
             .filter(|model| !model.is_empty()),
         memory_dreamer_budget_usd: config.memory.dreamer_budget_usd,
-        dreamer_image: config
-            .harness
-            .harness_images()
-            .get(&HarnessKind::ClaudeCode)
-            .cloned(),
+        dreamer_image: Some(config.memory.dreamer_image.clone())
+            .filter(|image| !image.is_empty())
+            .or_else(|| {
+                config
+                    .harness
+                    .harness_images()
+                    .get(&HarnessKind::ClaudeCode)
+                    .cloned()
+            }),
         memory_max_mount_bytes: config.memory.max_mount_bytes,
         memory_upkeep: config.memory.upkeep.clone(),
         memory_upkeep_interval: std::time::Duration::from_secs(

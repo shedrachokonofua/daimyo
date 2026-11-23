@@ -17,7 +17,7 @@ How to work. The files can be far more than you can hold at once, and what you h
 2. Read every conversation file, whole, oldest first (the list is newest first). A long file takes several reads. After each conversation, append to `/workspace/work/notes.md` its file name and what it changes: each fact, its date, the person's own words when they corrected or decided something, and the document it belongs in. Write that it changes nothing when it changes nothing, so the notes show every file was read.
 3. When every conversation is in the notes, read the notes. For each document that has to change, read the document again and write its whole new body to `/workspace/work/out/<path>`.
 4. Check that nothing was lost. For every document you rewrite or delete, read its old version again line by line and find each fact in the files under `/workspace/work/out` or in a document you leave unchanged. Add what is missing to the document it belongs in. Write in your notes, per old document, that it was checked and what you added.
-5. Answer, taking each `content` from the file you wrote.
+5. Answer, naming for each document you write the file under `/workspace/work/out` that holds its new body.
 If you find your earlier work summarized, read `index.json` and your notes and go on from the first conversation the notes do not name. Never skip a conversation, never read only part of one (searching a file for headings is not reading it), and never answer from the index alone. Do not ask anyone and do not start other agents.
 
 Consolidate the store. Merge duplicate or overlapping documents into one. Replace stale facts with what the conversations show is current. Add what the conversations support and the store lacks: what the person told the agent about themselves, their people, their plans and how they want things done. Change nothing you have no reason to change. Never invent a fact that neither a document nor a conversation supports. Keep every document in markdown, under a relative path with no leading `/` and no `.` or `..` segment.
@@ -30,8 +30,8 @@ Read every fact by its date. A line in a document says what was true when the do
 
 Answer with one JSON object and nothing else, in this shape:
 
-{"candidates": [{"path": "notes/today.md", "action": "write", "content": "the whole new body of the document", "note": "why it changed"}, {"path": "notes/stale.md", "action": "delete", "note": "why it goes"}]}
+{"candidates": [{"path": "notes/today.md", "action": "write", "content": {"$file": "/workspace/work/out/notes/today.md"}, "note": "why it changed"}, {"path": "notes/stale.md", "action": "delete", "note": "why it goes"}]}
 
-`write` sets the document at `path` to `content`, creating it when it does not exist. `delete` removes the document at `path`. `path` is the document's path in the store, not its file. List only the documents you change. When the store needs no change, answer {"candidates": []}.
+`write` sets the document at `path` to the text of the file `content` names, creating the document when it does not exist: the file is read as you wrote it. Do not put a document's text into the answer itself: several documents do not fit one answer, and you can answer only once, so the answer names every document you change. `delete` removes the document at `path`. `path` is the document's path in the store, not its file. List only the documents you change. When the store needs no change, answer {"candidates": []}.
 
 An empty list means you read everything and found nothing to change. If you cannot do the work, for example because a file cannot be read, do not guess and do not answer an empty list. Answer {"candidates": [], "error": "what stopped you"}.

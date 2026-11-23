@@ -2,6 +2,9 @@
  * Turns a task's `input` into the prompt the harness CLI receives (§6.3).
  */
 
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { resolve, sep } from "node:path";
+
 import { evaluate } from "@marcbachmann/cel-js";
 import type { SessionHistoryEntry } from "../context.ts";
 import type { HarnessOperation } from "./config.ts";
@@ -136,6 +139,54 @@ export function parseStructured(text: string): unknown {
     }
   }
   return text;
+}
+
+/** The largest file one file value may name: a value is a document, not a dump. */
+const MAX_FILE_VALUE_BYTES = 512 * 1024;
+
+/**
+ * A structured answer with its file values read in (§6.3).
+ *
+ * Anywhere in the answer, an object that is exactly `{"$file": "<path>"}` is
+ * replaced by the text of that file. A model writes a long value (a whole
+ * document) to a file as it works and names the file, so the answer itself
+ * stays short: one reply cannot always hold several documents, and a file
+ * survives the CLI summarizing its context. The path is relative to the
+ * workspace or absolute inside it; a file outside the workspace, one that
+ * cannot be read, is not UTF-8 or is over the size limit is an error that
+ * names the path, which fails the task.
+ */
+export function fileValues(answer: unknown, workspace: string): unknown {
+  if (Array.isArray(answer)) return answer.map((item) => fileValues(item, workspace));
+  if (typeof answer !== "object" || answer === null) return answer;
+  const record = answer as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length === 1 && keys[0] === "$file" && typeof record["$file"] === "string") {
+    return fileValue(record["$file"], workspace);
+  }
+  return Object.fromEntries(keys.map((key) => [key, fileValues(record[key], workspace)]));
+}
+
+/** The text of the file an answer names, checked to lie inside the workspace. */
+function fileValue(path: string, workspace: string): string {
+  const refuse = (why: string) => new Error(`the answer names the file ${path}, which ${why}`);
+  let root: string;
+  let file: string;
+  try {
+    root = realpathSync(workspace);
+    file = realpathSync(resolve(root, path));
+  } catch {
+    throw refuse("does not exist");
+  }
+  if (!file.startsWith(root + sep)) throw refuse("is outside the workspace");
+  const stat = statSync(file);
+  if (!stat.isFile()) throw refuse("is not a file");
+  if (stat.size > MAX_FILE_VALUE_BYTES) throw refuse(`is ${stat.size} bytes, over the limit of ${MAX_FILE_VALUE_BYTES}`);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(file));
+  } catch {
+    throw refuse("is not UTF-8 text");
+  }
 }
 
 /** The longest previous answer a schema repair prompt quotes. */
