@@ -944,12 +944,7 @@ async fn transcripts_of(
             {
                 continue;
             }
-            let Ok(id) = key
-                .rsplit('/')
-                .nth(1)
-                .unwrap_or_default()
-                .parse::<TaskId>()
-            else {
+            let Ok(id) = key.rsplit('/').nth(1).unwrap_or_default().parse::<TaskId>() else {
                 continue;
             };
             let row = {

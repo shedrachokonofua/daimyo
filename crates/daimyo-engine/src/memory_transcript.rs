@@ -109,9 +109,13 @@ mod tests {
         let events = [
             json!({ "type": "daimyo.task.state.v1", "data": { "state": "running" } }).to_string(),
             event(json!({ "type": "tool_call", "name": "read", "args": { "path": "a.md" } })),
-            event(json!({ "type": "tool_result", "ok": true, "result": [{ "text": "a long file" }] })),
+            event(
+                json!({ "type": "tool_result", "ok": true, "result": [{ "text": "a long file" }] }),
+            ),
             event(json!({ "type": "tool_call", "name": "write", "args": {} })),
-            event(json!({ "type": "tool_result", "ok": false, "summary": "error: path is required" })),
+            event(
+                json!({ "type": "tool_result", "ok": false, "summary": "error: path is required" }),
+            ),
             event(json!({ "type": "text", "text": "The dentist visit is on the 4th.\n" })),
             "not json".to_owned(),
         ]
@@ -146,7 +150,9 @@ mod tests {
 
     #[test]
     fn long_arguments_are_cut_and_marked() {
-        let events = event(json!({ "type": "tool_call", "name": "write", "args": { "content": "é".repeat(1000) } }));
+        let events = event(
+            json!({ "type": "tool_call", "name": "write", "args": { "content": "é".repeat(1000) } }),
+        );
         let text = turn_text("user:alice", &json!({ "prompt": "save it" }), &events);
         let line = text.lines().nth(1).expect("the tool line");
         assert!(line.ends_with('…'), "{line}");
