@@ -723,19 +723,45 @@ describe("claude-code runner", () => {
     expect(outcome.terminal).toEqual({ message: "claude: API Error: 401 invalid key" });
   });
 
-  test("a structured answer Claude Code's schema check rejects ends the task with that answer", async () => {
+  /** The `StructuredOutput` calls of a run, in order, each with whether the CLI's schema check took it. */
+  function submissions(events: Array<Record<string, unknown>>): boolean[] {
+    const ids = events.filter((event) => event["type"] === "tool_call" && event["name"] === "StructuredOutput").map((event) => event["id"]);
+    return ids.map((id) => events.find((event) => event["type"] === "tool_result" && event["id"] === id)?.["ok"] === true);
+  }
+
+  test("a structured answer the schema check sends back is corrected, and the corrected answer is the result", async () => {
+    // The first cycle of the recorded rejection, then the recorded accepted
+    // answer: the rejection names what is wrong and the model fixes it.
+    const outcome = await run(agentFor(`${FIXTURES}/claude-harness-schema-corrected.jsonl`), { url: "https://x/1" }, {
+      operation: "triage",
+    });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: { severity: "high", evidence: "hello-from-the-harness" } });
+    expect(submissions(outcome.events)).toEqual([false, true]);
+  });
+
+  test("a structured answer rejected three times ends the task with that answer", async () => {
+    // The recorded rejection cycle three times over: the runner stops the
+    // CLI at the third and returns the attempt, so the engine's
+    // output-schema check fails the task with `schema`.
+    const outcome = await run(agentFor(`${FIXTURES}/claude-harness-schema-rejected-thrice.jsonl`), { url: "https://x/1" }, {
+      operation: "triage",
+    });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: { severity: "yellow", evidence: "x" } });
+    expect(submissions(outcome.events)).toEqual([false, false, false]);
+    expect(outcome.events.at(-1)).toMatchObject({ type: "tool_result", ok: false });
+  });
+
+  test("a CLI that runs out of turns after a rejected structured answer ends the task with that answer", async () => {
     // Recorded: the real CLI rejected StructuredOutput {severity: "yellow"}
-    // against an enum, then the model looped until error_max_turns. The
-    // runner stops at the first rejection and returns the attempt, so the
-    // engine's output-schema check fails the task with `schema`.
+    // against an enum twice, and the model looped until error_max_turns.
     const outcome = await run(agentFor(`${FIXTURES}/claude-harness-schema-rejected.jsonl`), { url: "https://x/1" }, {
       operation: "triage",
     });
     expect(outcome.state).toBe("completed");
     expect(outcome.terminal).toEqual({ result: { severity: "yellow", evidence: "x" } });
-    expect(outcome.events.map((event) => event["type"])).toEqual(["text", "tool_call", "tool_result", "tool_call", "tool_result"]);
-    expect(outcome.events[3]).toMatchObject({ name: "StructuredOutput" });
-    expect(outcome.events[4]).toMatchObject({ ok: false });
+    expect(submissions(outcome.events)).toEqual([false, false]);
   });
 
   test("ten failed model calls in a row fail the task, the error reported once", async () => {

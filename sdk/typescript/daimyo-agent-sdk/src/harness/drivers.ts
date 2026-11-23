@@ -110,8 +110,8 @@ export type Observation = {
   modelError?: string;
   /** The last structured answer submitted to the CLI's own schema check. */
   attempt?: { id: string; output: unknown };
-  /** The CLI's schema check rejected {@link attempt}. */
-  rejected: boolean;
+  /** How many structured answers the CLI's schema check has rejected; {@link attempt} is the last of them. */
+  rejections: number;
   /**
    * The CLI printed its terminal record (Claude Code's `result`): the turn's
    * answer is complete, whether or not the process exits.
@@ -121,7 +121,7 @@ export type Observation = {
 
 /** A fresh {@link Observation} for one CLI run. */
 export function newObservation(): Observation {
-  return { turns: 0, modelErrors: 0, rejected: false };
+  return { turns: 0, modelErrors: 0, rejections: 0 };
 }
 
 /** One harness kind. */
@@ -286,8 +286,9 @@ export function claudeGroupTools(config: HarnessConfig): string[] {
  * - Sessions: `--resume <session_id>`; one-shot tasks run with
  *   `--no-session-persistence`.
  * - Limits: `--max-turns` natively. A structured answer goes through the
- *   `StructuredOutput` tool; its first rejection is recorded so the runner
- *   ends the task with that answer (failing the engine's `schema` check)
+ *   `StructuredOutput` tool; its rejections are counted, so the model can
+ *   correct an answer the check sent back and the runner still ends a task
+ *   whose answers keep missing (failing the engine's `schema` check)
  *   instead of letting the model loop until `error_max_turns`.
  */
 function claudeDriver(ctx: DriverContext): HarnessDriver {
@@ -419,7 +420,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
       if (line["type"] === "user") {
         for (const block of contentBlocks(line)) {
           if (block["type"] === "tool_result" && block["is_error"] === true && block["tool_use_id"] === into.attempt?.id) {
-            into.rejected = true;
+            into.rejections += 1;
           }
         }
         return;

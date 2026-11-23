@@ -677,9 +677,18 @@ type PermissionRequest = { url: string; waitMs: number; required: boolean };
 /** Why the runner stopped a CLI before it finished; `budget` failures end with reason `budget` (§8.6). */
 type Halt = { kind: "failed"; reason: string; budget?: true } | { kind: "schema"; output: unknown };
 
+/**
+ * How many structured answers a CLI's own schema check may send back before
+ * the runner ends the task with the last one. The rejection names what is
+ * wrong, so a model usually corrects it at once (a candidate without its
+ * `path`, a value outside an enum); one that repeats the same miss would
+ * otherwise loop until `error_max_turns`.
+ */
+export const MAX_SCHEMA_REJECTIONS = 3;
+
 /** The limit `observation` breaks, if any; `upstream` is the latest failed model call the proxy saw. */
 function haltFor(driver: HarnessDriver, limits: Limits, operation: HarnessOperation, observation: Observation, upstream?: UpstreamFailure): Halt | undefined {
-  if (observation.rejected && observation.attempt !== undefined) return { kind: "schema", output: observation.attempt.output };
+  if (observation.rejections >= MAX_SCHEMA_REJECTIONS && observation.attempt !== undefined) return { kind: "schema", output: observation.attempt.output };
   if (!driver.nativeMaxTurns && limits.maxTurns !== undefined && observation.turns > limits.maxTurns) {
     return { kind: "failed", reason: `error_max_turns (maxTurns ${limits.maxTurns})` };
   }
@@ -1072,6 +1081,12 @@ async function runCli(
   if (exit.error !== undefined) throw new Error(persistent === undefined
     ? `${driver.kind}: cannot start ${command}: ${exit.error.message}`
     : observation.error ?? exit.error.message);
+  // A CLI that ran out of turns after its schema check sent an answer back
+  // still holds that answer: returned, the engine's own check fails the task
+  // with `schema` and says what is wrong with it.
+  if (observation.error?.includes("error_max_turns") === true && observation.rejections > 0 && observation.attempt !== undefined) {
+    return observation.attempt.output;
+  }
   if (observation.error !== undefined) throw new Error(observation.error);
   if (exit.code !== 0 && !endedAfterAnswer) {
     const how = exit.signal !== null ? `signal ${exit.signal}` : `status ${exit.code}`;
@@ -1083,7 +1098,12 @@ async function runCli(
   // turn fails with the error instead of succeeding with empty text.
   if (observation.modelErrors > 0) throw new Error(`${driver.kind}: the model call failed: ${modelFailure(observation, upstream)}`);
   if (!operation.structured) return { text };
-  return observation.structured ?? parseStructured(text);
+  if (observation.structured !== undefined) return observation.structured;
+  // The CLI ended the turn in prose after its schema check sent an answer
+  // back: that answer is what the model meant to return, and the engine's
+  // check says what is wrong with it.
+  if (observation.rejections > 0 && observation.attempt !== undefined) return observation.attempt.output;
+  return parseStructured(text);
 }
 
 /**

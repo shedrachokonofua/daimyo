@@ -522,16 +522,16 @@ describe.skipIf(claude === null)("claude-code harness with the real CLI", () => 
     });
   }, 60_000);
 
-  test("a structured answer Claude Code rejects ends the task with that answer instead of looping", async () => {
+  test("a structured answer Claude Code keeps rejecting ends the task with that answer instead of looping", async () => {
     // The engine's output-schema check then fails the task with `schema` (§6.3).
     const invalid = startFakeAnthropic({ structured: { severity: 7, evidence: "x" } });
     try {
       const outcome = await ask(researcher(invalid.url), "triage", "Triage the greeting.");
       expect(outcome.state).toBe("completed");
       expect(outcome.terminal).toEqual({ result: { severity: 7, evidence: "x" } });
-      const submissions = invalid.requests.filter((request) => JSON.stringify(request.body["messages"] ?? []).includes("toolu_structured_"));
-      // Only the call after the rejection saw the attempt; the CLI was stopped before looping.
-      expect(submissions.length).toBeLessThanOrEqual(1);
+      // The model may correct a rejected answer twice; the CLI is stopped at the third rejection.
+      const attempts = new Set(invalid.requests.flatMap((request) => JSON.stringify(request.body["messages"] ?? []).match(/toolu_structured_\d+/g) ?? []));
+      expect(attempts.size).toBeLessThanOrEqual(3);
     } finally {
       invalid.stop();
     }
