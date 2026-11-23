@@ -34,11 +34,18 @@ pub const RUNNER_AGENT: &str = "workflow-runner";
 /// The name of the built-in dreamer agent (§11c.3).
 pub const DREAMER_AGENT: &str = "dreamer";
 
+/// The name of the built-in agent that checks a dream's candidate set for
+/// lost facts before it can be applied (§11c.3).
+pub const CHECKER_AGENT: &str = "memory-checker";
+
 /// The runner's operation: the script job.
 const RUNNER_OPERATION: &str = "job";
 
 /// The dreamer's operation: consolidate one store.
 pub const DREAMER_OPERATION: &str = "dream";
+
+/// The checker's operation: find what a candidate set loses.
+pub const CHECKER_OPERATION: &str = "check";
 
 /// The project the built-in agents' rows are filed under. They belong to no
 /// project: a run or dream in any project resolves to them.
@@ -46,6 +53,9 @@ const PLATFORM_PROJECT: &str = "platform";
 
 /// The dreamer's system prompt, shipped with the server (§11c.3).
 const DREAMER_PROMPT: &str = include_str!("dreamer_prompt.txt");
+
+/// The checker's system prompt, shipped with the server (§11c.3).
+const CHECKER_PROMPT: &str = include_str!("checker_prompt.txt");
 
 /// The turns a dreamer may take. It reads every document and conversation
 /// file, a long one in several reads, keeps notes and writes each changed
@@ -59,7 +69,7 @@ const DREAMER_DEADLINE: &str = "4h";
 /// Whether `name` is the name of a platform agent. Such names are reserved:
 /// an `Agent` cannot use them.
 pub fn is_platform_agent(name: &str) -> bool {
-    name == RUNNER_AGENT || name == DREAMER_AGENT
+    name == RUNNER_AGENT || name == DREAMER_AGENT || name == CHECKER_AGENT
 }
 
 /// The spec of the built-in runner compiled onto `image` (§11.5).
@@ -114,17 +124,57 @@ pub fn runner_spec(image: &str) -> AgentSpec {
 /// `/workspace/inputs`, so its one tool group is `files`: it reads them, and
 /// keeps its notes and drafts in its workspace, which outlive its context.
 pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
+    memory_agent_spec(
+        "Consolidates a memory store (spec §11c.3).",
+        DREAMER_PROMPT,
+        DREAMER_OPERATION,
+        dream_input_schema(),
+        dream_output_schema(),
+        model,
+        budget_usd,
+    )
+}
+
+/// The spec of the built-in checker (§11c.3).
+///
+/// The dreamer's twin: the same harness, model, budget, tools and limits,
+/// with its own prompt. Its one operation takes the index of a store's
+/// documents and a candidate set (`check_input_schema`) and answers with the
+/// facts the candidate set loses (`check_output_schema`).
+pub fn checker_spec(model: &str, budget_usd: f64) -> AgentSpec {
+    memory_agent_spec(
+        "Finds what a memory dream's candidate set loses (spec §11c.3).",
+        CHECKER_PROMPT,
+        CHECKER_OPERATION,
+        check_input_schema(),
+        check_output_schema(),
+        model,
+        budget_usd,
+    )
+}
+
+/// The spec the dreamer and the checker share: a claude-code harness agent
+/// with the `files` tool group, one model grant and one operation.
+fn memory_agent_spec(
+    description: &str,
+    prompt: &str,
+    operation: &str,
+    input_schema: Value,
+    output_schema: Value,
+    model: &str,
+    budget_usd: f64,
+) -> AgentSpec {
     AgentSpec {
         trust: Default::default(),
         project: ProjectName::new(PLATFORM_PROJECT).expect("platform project name is valid"),
-        description: Some("Consolidates a memory store (spec §11c.3).".to_owned()),
+        description: Some(description.to_owned()),
         contract: "v1".to_owned(),
         image: None,
         harness: Some(HarnessSpec {
             kind: HarnessKind::ClaudeCode,
             image: None,
             model: model.to_owned(),
-            system_prompt: Some(PromptSource::Inline(DREAMER_PROMPT.to_owned())),
+            system_prompt: Some(PromptSource::Inline(prompt.to_owned())),
             skills: Vec::new(),
             agents: Vec::new(),
             tools: HarnessTools {
@@ -134,8 +184,8 @@ pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
             max_turns: Some(DREAMER_MAX_TURNS),
             models: Default::default(),
         }),
-        // The dreamer reads files and waits on its model: it asks the
-        // scheduler for little and keeps the default limits. Asking for the
+        // These agents read files and wait on their model: they ask the
+        // scheduler for little and keep the default limits. Asking for the
         // whole limit left a nightly dream unschedulable on a full cluster,
         // where it failed to start.
         resources: Resources {
@@ -146,9 +196,9 @@ pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
             ..Resources::default()
         },
         operations: vec![OperationSpec {
-            name: OperationName::new(DREAMER_OPERATION).expect("dream is a valid operation name"),
-            input_schema: Some(SchemaRef::Inline(FreeformJson(dream_input_schema()))),
-            output_schema: Some(SchemaRef::Inline(FreeformJson(dream_output_schema()))),
+            name: OperationName::new(operation).expect("a valid operation name"),
+            input_schema: Some(SchemaRef::Inline(FreeformJson(input_schema))),
+            output_schema: Some(SchemaRef::Inline(FreeformJson(output_schema))),
             deadline: Some(Duration::parse(DREAMER_DEADLINE).expect("the deadline parses")),
             prompt_template: None,
         }],
@@ -181,6 +231,68 @@ pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
         durability: None,
         memory: Vec::new(),
     }
+}
+
+/// The JSON Schema of the checker's input: the index `check_input` builds in
+/// `daimyo-engine` (§11c.3).
+fn check_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["store", "project", "dir", "documents", "proposed"],
+        "properties": {
+            "store": {"type": "string"},
+            "project": {"type": "string"},
+            "dir": {"type": "string"},
+            "documents": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["path", "file"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "file": {"type": "string"}
+                    }
+                }
+            },
+            "proposed": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["path", "action"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "action": {"enum": ["write", "delete"]},
+                        "file": {"type": "string"}
+                    }
+                }
+            },
+            "conversations": {"type": "array"}
+        }
+    })
+}
+
+/// The JSON Schema of the checker's answer: `{lost: [{path, line, fact}],
+/// error?}`, the facts the candidate set loses, or why it could not check.
+fn check_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["lost"],
+        "properties": {
+            "lost": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["path", "fact"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1},
+                        "line": {"type": "integer", "minimum": 1},
+                        "fact": {"type": "string"}
+                    }
+                }
+            },
+            "error": {"type": "string"}
+        }
+    })
 }
 
 /// The JSON Schema of the runner's input: the document `runner_input` builds

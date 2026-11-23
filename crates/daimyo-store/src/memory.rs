@@ -1355,12 +1355,15 @@ pub async fn dream_versions(conn: &mut PgConnection, org_id: &str, id: &str) -> 
     Ok(versions.unwrap_or_else(|| Value::Array(Vec::new())))
 }
 
-/// The dreams a task is the dreamer for, with what the completion path needs
-/// to settle each one.
+/// The dreams a task is the dreamer or the checker for, with what the
+/// completion path needs to settle each one.
 pub async fn dreams_of_task(conn: &mut PgConnection, task_id: &str) -> Result<Vec<DreamTask>> {
     let rows = sqlx::query!(
         r#"
-        SELECT org_id, id, auto_apply, created_by FROM memory_dreams WHERE task_id = $1
+        SELECT org_id, id, auto_apply, created_by,
+               (check_task_id IS NOT DISTINCT FROM $1) AS "check!"
+        FROM memory_dreams
+        WHERE task_id = $1 OR check_task_id = $1
         "#,
         task_id,
     )
@@ -1373,12 +1376,13 @@ pub async fn dreams_of_task(conn: &mut PgConnection, task_id: &str) -> Result<Ve
             id: row.id,
             auto_apply: row.auto_apply,
             created_by: row.created_by,
+            check: row.check,
         })
         .collect())
 }
 
-/// A dream whose dreamer task settles: its org, id, whether it applies its
-/// candidate set on its own, and who started it.
+/// A dream one of whose tasks settles: its org, id, whether it applies its
+/// candidate set on its own, who started it, and which task this is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DreamTask {
     /// The org.
@@ -1389,6 +1393,27 @@ pub struct DreamTask {
     pub auto_apply: bool,
     /// The principal that started it.
     pub created_by: String,
+    /// Whether the task is the dream's checker, not its dreamer.
+    pub check: bool,
+}
+
+/// Records the task that checks a dream's candidate set. Returns whether
+/// the dream exists.
+pub async fn set_dream_check_task(
+    conn: &mut PgConnection,
+    org_id: &str,
+    id: &str,
+    task_id: &str,
+) -> Result<bool> {
+    let updated = sqlx::query!(
+        "UPDATE memory_dreams SET check_task_id = $3, updated_at = now() WHERE org_id = $1 AND id = $2",
+        org_id,
+        id,
+        task_id,
+    )
+    .execute(conn)
+    .await?;
+    Ok(updated.rows_affected() > 0)
 }
 
 /// The dreams whose dreamer task has not reported, oldest first.

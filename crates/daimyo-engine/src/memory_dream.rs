@@ -225,12 +225,14 @@ pub async fn start(
     })
 }
 
-/// Records a dreamer task's result when the task reaches a terminal state.
+/// Records the result of a dream's dreamer or checker task when the task
+/// reaches a terminal state.
 ///
 /// The engine's completion path calls this for every terminal task (§11.3).
 /// A task no dream started returns immediately, and a repeated call does
-/// nothing: only a dream still in `running` is recorded. Failures are logged,
-/// never returned: the terminal transition already committed.
+/// nothing: only a dream still in `running` (its dreamer) or `checking` (its
+/// checker) is recorded. Failures are logged, never returned: the terminal
+/// transition already committed.
 pub(crate) async fn on_terminal(deps: &EngineDeps, context: &TaskContext, state: TaskState) {
     if !state.is_terminal() {
         return;
@@ -256,12 +258,19 @@ pub(crate) async fn on_terminal(deps: &EngineDeps, context: &TaskContext, state:
         }
     };
     for dream in dreams {
-        match record_result(deps, &dream.org_id, &dream.id, context, state).await {
+        let recorded = if dream.check {
+            record_check(deps, &dream.org_id, &dream.id, context, state).await
+        } else {
+            record_result(deps, &dream.org_id, &dream.id, context, state).await
+        };
+        match recorded {
             Err(err) => {
                 let error = problem_text(&err);
                 warn!(dream = %dream.id, error, "a dream's result was not recorded");
                 continue;
             }
+            // A set that is still being checked is not a candidate yet, so
+            // the apply is refused as a conflict and waits for the check.
             Ok(()) if dream.auto_apply && matches!(state, TaskState::Succeeded) => {
                 apply_on_record(deps, &dream).await;
             }
@@ -705,6 +714,7 @@ pub(crate) async fn reconcile_applying(deps: &EngineDeps) -> u64 {
                         id: dream.id.clone(),
                         auto_apply: true,
                         created_by: dream.created_by.clone(),
+                        check: false,
                     };
                     apply_on_record(deps, &task).await;
                 }
@@ -766,6 +776,394 @@ async fn apply_on_record(deps: &EngineDeps, dream: &rows::DreamTask) {
     }
 }
 
+/// The document the lines a check found lost are kept in (§11c.3).
+const KEPT_PATH: &str = "kept.md";
+
+/// The head of [`KEPT_PATH`] when a dream creates it.
+const KEPT_HEAD: &str = "# Kept\n\nLines a consolidation of this memory left out, kept here as they were. File each where it belongs and remove it from here.\n";
+
+/// Starts the check of a dream's candidate set (§11c.3): one task of the
+/// built-in checker, given the documents and conversations the dreamer read
+/// and the proposed set as files.
+///
+/// The proposed bodies are written beside the dream's input, under
+/// `proposed/`, and the index as `check.json`. The task runs as whoever
+/// started the dream, with no group claims, as an auto-applied set is
+/// applied.
+async fn start_check(
+    deps: &EngineDeps,
+    dream: &rows::DreamRow,
+    context: &TaskContext,
+    candidates: &[Value],
+) -> Result<(), Problem> {
+    let org = OrgName::new(&dream.org_id).map_err(|err| invalid(err.to_string()))?;
+    let prefix = input_prefix_of(deps, context)
+        .await?
+        .ok_or_else(|| invalid("the dreamer task has no file input to check against".to_owned()))?;
+    let index = read_object_in(deps, &org, &format!("{prefix}index.json"))
+        .await?
+        .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+        .ok_or_else(|| invalid("the dream's input index is gone".to_owned()))?;
+    let (_, objects) = org_objects(deps, &org).await?;
+    let mut proposed = Vec::with_capacity(candidates.len());
+    for entry in candidates {
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut item = Map::new();
+        item.insert("path".to_owned(), json!(path));
+        item.insert("action".to_owned(), entry["action"].clone());
+        if let Some(content) = entry.get("content").and_then(Value::as_str) {
+            let file = format!("proposed/{path}");
+            put_input(
+                &objects,
+                format!("{prefix}{file}"),
+                content.to_owned().into(),
+            )
+            .await?;
+            item.insert("file".to_owned(), json!(file));
+        }
+        proposed.push(Value::Object(item));
+    }
+    let documents: Vec<Value> = index["documents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|document| json!({ "path": document["path"], "file": document["file"] }))
+        .collect();
+    let input = json!({
+        "store": dream.store,
+        "project": dream.project,
+        "dir": format!("/workspace/inputs/{INPUT_DIR}"),
+        "documents": documents,
+        "proposed": proposed,
+        "conversations": index["conversations"],
+    });
+    put_input(
+        &objects,
+        format!("{prefix}check.json"),
+        serde_json::to_vec_pretty(&input)
+            .expect("a JSON value serializes")
+            .into(),
+    )
+    .await?;
+    let principal = match dream.created_by.strip_prefix("user:") {
+        Some(user) => Principal::User {
+            org: org.clone(),
+            id: user.to_owned(),
+            groups: Vec::new(),
+        },
+        None => Principal::Service {
+            org: org.clone(),
+            id: dream.created_by.clone(),
+        },
+    };
+    let task = Admission::new(engine_arc(deps))
+        .create_task(
+            &principal,
+            &CreateTask {
+                org: org.clone(),
+                project: ProjectName::new(&dream.project)
+                    .map_err(|err| invalid(err.to_string()))?,
+                agent: AgentName::new(daimyo_config::CHECKER_AGENT)
+                    .expect("the checker name is a valid agent name"),
+                operation: OperationName::new(daimyo_config::CHECKER_OPERATION)
+                    .expect("check is a valid operation name"),
+                input,
+                endpoint: None,
+                idempotency_key: format!("dream-check/{}", dream.id),
+                trigger: TriggerInfo::new(TriggerKind::Api, principal.sub()),
+                deadline: None,
+                request_id: None,
+                files: vec![daimyo_types::files::FileInput {
+                    key: None,
+                    prefix: Some(prefix),
+                    path: INPUT_DIR.to_owned(),
+                }],
+                outcome: None,
+                background: false,
+                parent_tool_call_id: None,
+            },
+        )
+        .await?;
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    rows::set_dream_check_task(&mut tx, &dream.org_id, &dream.id, task.id.as_str())
+        .await
+        .map_err(unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(())
+}
+
+/// The prefix of the dream input a task was given as its file input, when it
+/// has one.
+async fn input_prefix_of(
+    deps: &EngineDeps,
+    context: &TaskContext,
+) -> Result<Option<String>, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let task = tasks::get(&mut tx, &context.id)
+        .await
+        .map_err(unavailable)?;
+    Ok(task.and_then(|task| {
+        task.files
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|file| file.get("prefix").and_then(Value::as_str))
+            .find(|prefix| prefix.contains("/dreams/"))
+            .map(str::to_owned)
+    }))
+}
+
+/// Records one dream's check from its checker task's terminal state
+/// (§11c.3).
+///
+/// A check that finds nothing lost makes the candidate set a `candidate`. One
+/// that finds lost facts adds the lines they are on to the candidate set, in
+/// [`KEPT_PATH`], and then does the same: a consolidation is never applied
+/// with a fact the check saw missing, and never held back by one. A check
+/// that did not finish, or says it could not check, fails the dream, so no
+/// set is applied unchecked.
+async fn record_check(
+    deps: &EngineDeps,
+    org: &str,
+    id: &str,
+    context: &TaskContext,
+    state: TaskState,
+) -> Result<(), Problem> {
+    let (dream, result, reason) = {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        let dream = rows::get_dream(&mut tx, org, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("memory dream {id} not found"))
+            })?;
+        let task = tasks::get(&mut tx, &context.id)
+            .await
+            .map_err(unavailable)?;
+        let reason = task.as_ref().and_then(|task| task.failure_reason);
+        (dream, task.and_then(|task| task.result), reason)
+    };
+    if dream.state != "checking" {
+        // Already recorded: the hook is safe to call repeatedly.
+        return Ok(());
+    }
+    let lost = match state {
+        TaskState::Succeeded => result
+            .as_ref()
+            .map(lost_of)
+            .unwrap_or_else(|| Err("the check returned no result".to_owned())),
+        TaskState::Canceled => {
+            let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+            rows::set_dream_state(&mut tx, org, id, "checking", "canceled", None, None, None)
+                .await
+                .map_err(unavailable)?;
+            tx.commit().await.map_err(unavailable)?;
+            deps.metrics.observe_memory_dream(org, "canceled");
+            return Ok(());
+        }
+        _ => Err(format!(
+            "the check ended {state:?}{}",
+            reason
+                .map(|reason| format!(": {reason}"))
+                .unwrap_or_default()
+        )),
+    };
+    let lost = match lost {
+        Ok(lost) => lost,
+        Err(error) => {
+            let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+            rows::set_dream_state(
+                &mut tx,
+                org,
+                id,
+                "checking",
+                "failed",
+                None,
+                None,
+                Some(&error),
+            )
+            .await
+            .map_err(unavailable)?;
+            tx.commit().await.map_err(unavailable)?;
+            deps.metrics.observe_memory_dream(org, "failed");
+            return Ok(());
+        }
+    };
+    let mut candidates = candidate_entries(&dream.candidate).map_err(invalid)?;
+    if !lost.is_empty() {
+        let org_name = OrgName::new(org).map_err(|err| invalid(err.to_string()))?;
+        let prefix = input_prefix_of(deps, context).await?.unwrap_or_default();
+        let mut kept: Vec<(String, String)> = Vec::new();
+        let mut bodies: std::collections::BTreeMap<String, Option<String>> =
+            std::collections::BTreeMap::new();
+        for entry in &lost {
+            if !bodies.contains_key(&entry.path) {
+                let key = format!("{prefix}documents/{}", entry.path);
+                let body = read_object_in(deps, &org_name, &key)
+                    .await?
+                    .map(|body| String::from_utf8_lossy(&body).into_owned());
+                bodies.insert(entry.path.clone(), body);
+            }
+            let body = bodies.get(&entry.path).and_then(Option::as_deref);
+            kept.push((entry.path.clone(), kept_line(body, entry)));
+        }
+        if !bodies.contains_key(KEPT_PATH) {
+            let key = format!("{prefix}documents/{KEPT_PATH}");
+            let body = read_object_in(deps, &org_name, &key)
+                .await?
+                .map(|body| String::from_utf8_lossy(&body).into_owned());
+            bodies.insert(KEPT_PATH.to_owned(), body);
+        }
+        let current = bodies.get(KEPT_PATH).and_then(Option::as_deref);
+        keep_lines(&mut candidates, current, &kept, Utc::now());
+    }
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let moved = rows::set_dream_state(&mut tx, org, id, "checking", "candidate", None, None, None)
+        .await
+        .map_err(unavailable)?;
+    if moved && !lost.is_empty() {
+        rows::set_dream_candidate(
+            &mut tx,
+            org,
+            id,
+            &Value::Array(candidates),
+            None,
+            "candidate",
+        )
+        .await
+        .map_err(unavailable)?;
+    }
+    tx.commit().await.map_err(unavailable)?;
+    deps.metrics.observe_memory_dream(org, "candidate");
+    Ok(())
+}
+
+/// One fact a check found lost: the current document it is in, the line it
+/// is on when the check named one, and the fact as the check worded it.
+#[derive(Debug, PartialEq, Eq)]
+struct Lost {
+    path: String,
+    line: Option<usize>,
+    fact: String,
+}
+
+/// The lost facts of a checker result (§11c.3). A checker that could not do
+/// the work says so in `error`, which is an error here too: an empty list
+/// means it looked and found nothing lost.
+fn lost_of(result: &Value) -> Result<Vec<Lost>, String> {
+    if let Some(error) = result.get("error").and_then(Value::as_str)
+        && !error.trim().is_empty()
+    {
+        return Err(format!("the check could not be done: {error}"));
+    }
+    let entries = result
+        .get("lost")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "the check result has no list of lost facts".to_owned())?;
+    Ok(entries
+        .iter()
+        .filter_map(|entry| {
+            let path = entry.get("path").and_then(Value::as_str)?;
+            let fact = entry
+                .get("fact")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Some(Lost {
+                path: path.to_owned(),
+                line: entry
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .map(|line| line as usize),
+                fact: fact.trim().to_owned(),
+            })
+        })
+        .collect())
+}
+
+/// What is kept for one lost fact: the line of the old document it is on, as
+/// it stands there, or the fact as the check worded it when the check named
+/// no line that the document has.
+fn kept_line(body: Option<&str>, lost: &Lost) -> String {
+    let line = lost
+        .line
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|index| body?.lines().nth(index))
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    match line {
+        Some(line) => line.trim_start_matches(['-', '*']).trim_start().to_owned(),
+        None => format!("{} (as the check worded it)", lost.fact),
+    }
+}
+
+/// Adds the kept lines to a candidate set as its write of [`KEPT_PATH`]:
+/// appended to the body the set already proposes for it, else to `current`,
+/// the document as it is, else to a new document. A set that deletes the
+/// document has filed what was in it, so the lines start a new one. Lines are
+/// grouped by the document they came from under a dated heading, each line
+/// once.
+fn keep_lines(
+    candidates: &mut Vec<Value>,
+    current: Option<&str>,
+    kept: &[(String, String)],
+    now: DateTime<Utc>,
+) {
+    let position = candidates
+        .iter()
+        .position(|entry| entry.get("path").and_then(Value::as_str) == Some(KEPT_PATH));
+    let base = match position.map(|position| &candidates[position]) {
+        Some(entry) => entry.get("content").and_then(Value::as_str),
+        None => current,
+    };
+    let mut body = base.unwrap_or(KEPT_HEAD).trim_end().to_owned();
+    let day = now.format("%Y-%m-%d");
+    let mut sources: Vec<&str> = Vec::new();
+    for (path, _) in kept {
+        if !sources.contains(&path.as_str()) {
+            sources.push(path);
+        }
+    }
+    let mut added = 0usize;
+    for source in sources {
+        let mut lines: Vec<&str> = Vec::new();
+        for (path, line) in kept {
+            if path == source && !lines.contains(&line.as_str()) && !body.contains(line.as_str()) {
+                lines.push(line);
+            }
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        body.push_str(&format!("\n\n## From {source}, kept {day}"));
+        for line in lines {
+            body.push_str(&format!("\n- {line}"));
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return;
+    }
+    let body = format!("{}\n", body.trim_end());
+    let entry = json!({
+        "path": KEPT_PATH,
+        "action": "write",
+        "sizeBytes": body.len(),
+        "content": body,
+        "note": format!(
+            "{added} {} the consolidation left out, kept as they were.",
+            if added == 1 { "line" } else { "lines" }
+        ),
+    });
+    match position {
+        Some(position) => candidates[position] = entry,
+        None => candidates.push(entry),
+    }
+}
+
 /// Records one dream's outcome from its dreamer task's terminal state.
 async fn record_result(
     deps: &EngineDeps,
@@ -797,18 +1195,46 @@ async fn record_result(
                 .unwrap_or_else(|| Err("the dreamer returned no result".to_owned()))
             {
                 Ok(candidates) => {
+                    // A set that changes something is checked for lost facts
+                    // before it can be applied; the check needs the built-in
+                    // memory agents, which a dream by another agent may run
+                    // without.
+                    let check = !candidates.is_empty()
+                        && crate::admission::dreamer_config(&deps.cfg).is_ok();
+                    let to = if check { "checking" } else { "candidate" };
                     rows::set_dream_candidate(
                         &mut tx,
                         org,
                         id,
-                        &Value::Array(candidates),
+                        &Value::Array(candidates.clone()),
                         None,
-                        "candidate",
+                        to,
                     )
                     .await
                     .map_err(unavailable)?;
                     tx.commit().await.map_err(unavailable)?;
-                    deps.metrics.observe_memory_dream(org, "candidate");
+                    deps.metrics.observe_memory_dream(org, to);
+                    if check
+                        && let Err(problem) = start_check(deps, &dream, context, &candidates).await
+                    {
+                        let error =
+                            format!("the check could not start: {}", problem_text(&problem));
+                        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+                        rows::set_dream_state(
+                            &mut tx,
+                            org,
+                            id,
+                            "checking",
+                            "failed",
+                            None,
+                            None,
+                            Some(&error),
+                        )
+                        .await
+                        .map_err(unavailable)?;
+                        tx.commit().await.map_err(unavailable)?;
+                        deps.metrics.observe_memory_dream(org, "failed");
+                    }
                     Ok(())
                 }
                 Err(error) => {
@@ -1046,7 +1472,9 @@ async fn forget_input(deps: &EngineDeps, dream: &rows::DreamTask, context: &Task
             .map(|task| task.files);
         (state, files)
     };
-    if state.as_deref() == Some("failed") {
+    // A failed dream keeps its input to be read; one that is being checked
+    // still needs it.
+    if matches!(state.as_deref(), Some("failed" | "checking")) {
         return;
     }
     let marker = format!("/dreams/{}/", dream.id);
@@ -1725,5 +2153,147 @@ mod tests {
             candidates_of(&json!({"candidates": [], "error": " "})),
             Ok(Vec::new())
         );
+    }
+
+    #[test]
+    fn a_check_names_lost_facts_and_one_that_could_not_be_done_is_an_error() {
+        let lost = lost_of(&json!({"lost": [
+            {"path": "health.md", "line": 3, "fact": "He owns an Oura ring."},
+            {"path": "trip.md", "fact": " The sumo visit is on Jan 12. "},
+            {"fact": "no path, so it cannot be kept"},
+        ]}))
+        .expect("a list of lost facts");
+        assert_eq!(
+            lost,
+            vec![
+                Lost {
+                    path: "health.md".to_owned(),
+                    line: Some(3),
+                    fact: "He owns an Oura ring.".to_owned(),
+                },
+                Lost {
+                    path: "trip.md".to_owned(),
+                    line: None,
+                    fact: "The sumo visit is on Jan 12.".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(lost_of(&json!({"lost": []})), Ok(Vec::new()));
+        let error = lost_of(&json!({"lost": [], "error": "a file could not be read"}))
+            .expect_err("an error is not a clean check");
+        assert!(error.contains("could not be read"), "{error}");
+        assert!(lost_of(&json!({"text": "all good"})).is_err());
+    }
+
+    fn lost(path: &str, line: Option<usize>, fact: &str) -> Lost {
+        Lost {
+            path: path.to_owned(),
+            line,
+            fact: fact.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_lost_fact_is_kept_as_the_line_it_was_on() {
+        let body = "# Health\n\n- Owns an Oura ring; wears it at night.\n* Height 5'11\".\n";
+        assert_eq!(
+            kept_line(
+                Some(body),
+                &lost("health.md", Some(3), "He owns an Oura ring.")
+            ),
+            "Owns an Oura ring; wears it at night."
+        );
+        assert_eq!(
+            kept_line(Some(body), &lost("health.md", Some(4), "height")),
+            "Height 5'11\"."
+        );
+        // No line, a line the document does not have, an empty line, or no
+        // document: the fact as the check worded it.
+        for (body, line) in [
+            (Some(body), None),
+            (Some(body), Some(40)),
+            (Some(body), Some(2)),
+            (Some(body), Some(0)),
+            (None, Some(3)),
+        ] {
+            assert_eq!(
+                kept_line(body, &lost("health.md", line, "He owns an Oura ring.")),
+                "He owns an Oura ring. (as the check worded it)"
+            );
+        }
+    }
+
+    #[test]
+    fn kept_lines_join_the_candidate_set_once_each_by_where_they_came_from() {
+        let now = DateTime::parse_from_rfc3339("2026-11-23T15:00:00Z")
+            .expect("a time")
+            .with_timezone(&Utc);
+        let kept = vec![
+            ("health.md".to_owned(), "Owns an Oura ring.".to_owned()),
+            ("trip.md".to_owned(), "Sumo visit on Jan 12.".to_owned()),
+            ("health.md".to_owned(), "Owns an Oura ring.".to_owned()),
+        ];
+
+        // No kept document yet: the set gains one.
+        let mut candidates = vec![json!({"path": "health.md", "action": "write", "content": "x"})];
+        keep_lines(&mut candidates, None, &kept, now);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[1]["path"], json!("kept.md"));
+        assert_eq!(candidates[1]["action"], json!("write"));
+        let body = candidates[1]["content"].as_str().expect("a body");
+        assert!(body.starts_with("# Kept\n"), "{body}");
+        assert!(
+            body.ends_with(
+                "## From health.md, kept 2026-11-23\n- Owns an Oura ring.\n\n\
+                 ## From trip.md, kept 2026-11-23\n- Sumo visit on Jan 12.\n"
+            ),
+            "{body}"
+        );
+        assert_eq!(candidates[1]["sizeBytes"], json!(body.len()));
+        assert!(
+            candidates[1]["note"]
+                .as_str()
+                .is_some_and(|note| note.starts_with("2 lines")),
+            "{}",
+            candidates[1]
+        );
+
+        // The document as it is holds one of the lines already: only the
+        // other is added, after what is there.
+        let current = "# Kept\n\n## From health.md, kept 2026-11-20\n- Owns an Oura ring.\n";
+        let mut candidates = Vec::new();
+        keep_lines(&mut candidates, Some(current), &kept, now);
+        let body = candidates[0]["content"].as_str().expect("a body");
+        assert_eq!(
+            body,
+            format!("{current}\n## From trip.md, kept 2026-11-23\n- Sumo visit on Jan 12.\n")
+        );
+
+        // The set rewrites the kept document: its body is the base. A set
+        // that deletes it filed what was there, so a new one starts.
+        let mut rewritten =
+            vec![json!({"path": "kept.md", "action": "write", "content": "# Kept\n\n- old\n"})];
+        keep_lines(&mut rewritten, Some(current), &kept, now);
+        let body = rewritten[0]["content"].as_str().expect("a body");
+        assert!(
+            body.starts_with("# Kept\n\n- old\n\n## From health.md"),
+            "{body}"
+        );
+        let mut deleted = vec![json!({"path": "kept.md", "action": "delete"})];
+        keep_lines(&mut deleted, Some(current), &kept, now);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0]["action"], json!("write"));
+        let body = deleted[0]["content"].as_str().expect("a body");
+        assert!(!body.contains("2026-11-20"), "{body}");
+
+        // Nothing new to keep: the set is left as it is.
+        let mut unchanged = Vec::new();
+        keep_lines(
+            &mut unchanged,
+            Some("# Kept\n- Owns an Oura ring.\n- Sumo visit on Jan 12.\n"),
+            &kept,
+            now,
+        );
+        assert!(unchanged.is_empty());
     }
 }

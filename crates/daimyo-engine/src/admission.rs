@@ -145,6 +145,8 @@ impl Admission {
         if platform && principal.org() == &req.org {
             if req.agent.as_str() == daimyo_config::DREAMER_AGENT {
                 self.ensure_dreamer(&req.org).await?;
+            } else if req.agent.as_str() == daimyo_config::CHECKER_AGENT {
+                self.ensure_checker(&req.org).await?;
             } else {
                 self.ensure_runner(&req.org).await?;
             }
@@ -512,6 +514,15 @@ impl Admission {
         daimyo_config::ensure_dreamer(&self.deps.store, org, image, model, budget_usd)
             .await
             .map_err(|err| platform_problem(err, daimyo_config::DREAMER_AGENT))
+    }
+
+    /// Mirrors the built-in checker for `org`, on the dreamer's image, model
+    /// and budget (§11c.3).
+    async fn ensure_checker(&self, org: &OrgName) -> Result<(), Problem> {
+        let (image, model, budget_usd) = dreamer_config(&self.deps.cfg)?;
+        daimyo_config::ensure_checker(&self.deps.store, org, image, model, budget_usd)
+            .await
+            .map_err(|err| platform_problem(err, daimyo_config::CHECKER_AGENT))
     }
 
     /// Cancels a task (§8.5).

@@ -571,8 +571,44 @@ pub async fn ensure_dreamer(
     model: &str,
     budget_usd: f64,
 ) -> Result<(), ControllerError> {
-    let name =
-        AgentName::new(platform::DREAMER_AGENT).expect("the dreamer name is a valid agent name");
+    ensure_memory_agent(
+        store,
+        org,
+        image,
+        platform::DREAMER_AGENT,
+        &platform::dreamer_spec(model, budget_usd),
+    )
+    .await
+}
+
+/// Mirrors the built-in checker for `org` (§11c.3), as [`ensure_dreamer`]
+/// does the dreamer: the same image, model and budget.
+pub async fn ensure_checker(
+    store: &Store,
+    org: &OrgName,
+    image: &str,
+    model: &str,
+    budget_usd: f64,
+) -> Result<(), ControllerError> {
+    ensure_memory_agent(
+        store,
+        org,
+        image,
+        platform::CHECKER_AGENT,
+        &platform::checker_spec(model, budget_usd),
+    )
+    .await
+}
+
+/// Mirrors one of the built-in memory agents for `org` on `image`.
+async fn ensure_memory_agent(
+    store: &Store,
+    org: &OrgName,
+    image: &str,
+    name: &str,
+    spec: &AgentSpec,
+) -> Result<(), ControllerError> {
+    let name = AgentName::new(name).expect("a platform agent name is a valid agent name");
     let generation = platform_generation(store, org, &name).await?;
     let config = ControllerConfig {
         harness_images: HarnessImages::from([(HarnessKind::ClaudeCode, image.to_owned())]),
@@ -584,7 +620,7 @@ pub async fn ensure_dreamer(
         org,
         &name,
         generation,
-        &platform::dreamer_spec(model, budget_usd),
+        spec,
         None,
         &config,
         Origin::Platform,

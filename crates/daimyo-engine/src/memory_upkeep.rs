@@ -316,10 +316,12 @@ async fn due_since(
     )
     .await
     .map_err(unavailable)?;
-    if recent
-        .iter()
-        .any(|(state, _)| matches!(state.as_str(), "pending" | "running" | "applying"))
-    {
+    if recent.iter().any(|(state, _)| {
+        matches!(
+            state.as_str(),
+            "pending" | "running" | "checking" | "applying"
+        )
+    }) {
         return Ok(Due::No);
     }
     let today: Vec<_> = recent.into_iter().filter(|(_, at)| *at >= day).collect();
