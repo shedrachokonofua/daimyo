@@ -37,7 +37,10 @@ use tracing::warn;
 
 use crate::admission::Admission;
 use crate::deps::EngineDeps;
-use crate::memory::{delete_in_namespace, requested_namespace, write_in_namespace};
+use crate::memory::{
+    caller_sub, delete_in_namespace, requested_namespace, task_context, task_mount,
+    write_in_namespace,
+};
 use crate::memory_index::{org_objects, read_object_in, version_body};
 use crate::view::CreateTask;
 
@@ -91,9 +94,9 @@ pub struct DreamView {
 /// `<project>/<agent>.<operation>`; without it the built-in `dreamer` runs on
 /// the server's `[memory] dreamerModel` (§11c.3). The caller must be permitted
 /// `memory::dream` on the namespace, which this audits like every other memory
-/// decision; the baseline policy keeps a per-user namespace to its person. The
-/// dreamer task runs as the caller, so admission authorizes and accounts it
-/// like any other task.
+/// decision; the baseline policy keeps a per-user namespace to its person. A
+/// task or session may review dreams but not start one. The dreamer task runs
+/// as the caller, so admission authorizes and accounts it like any other task.
 ///
 /// # Errors
 ///
@@ -115,6 +118,11 @@ pub async fn start(
     auto_apply: bool,
     agent: Option<&str>,
 ) -> Result<DreamView, Problem> {
+    if matches!(principal, Principal::Workload { .. }) {
+        return Err(denied(
+            "a task or session reviews dreams but cannot start one".to_owned(),
+        ));
+    }
     let org = principal.org().clone();
     let name =
         daimyo_types::memory::validate_store(store).map_err(|err| invalid(err.to_string()))?;
@@ -1125,8 +1133,12 @@ async fn load_store(
         })
 }
 
-/// Authorizes `memory::dream` on the store's shared namespace, evaluating
-/// and auditing the decision the way every memory request is (§7.4, §15.2).
+/// Authorizes `memory::dream` on one namespace of the store, evaluating and
+/// auditing the decision the way every memory request is (§7.4, §15.2).
+///
+/// A task or session reviews only the dreams of a store of its own project
+/// that its revision mounts `access: write`, and only in the namespace that
+/// mount resolves for the caller it acts for: the namespace its sync writes.
 async fn authorize_dream(
     deps: &EngineDeps,
     principal: &Principal,
@@ -1134,6 +1146,30 @@ async fn authorize_dream(
     store: &rows::StoreRow,
     namespace: &str,
 ) -> Result<(), Problem> {
+    let refused = || {
+        denied(format!(
+            "memory::dream on memory store {} is not permitted",
+            store.name
+        ))
+    };
+    let context = match principal {
+        Principal::Workload { project, .. } => {
+            if project.as_str() != store.project {
+                return Err(refused());
+            }
+            let mount = task_mount(deps, principal, &store.name)
+                .await?
+                .filter(|mount| mount.access.is_write())
+                .ok_or_else(refused)?;
+            let own =
+                daimyo_types::memory::namespace_of(mount.scope, caller_sub(principal).as_deref());
+            if own.as_deref() != Some(namespace) {
+                return Err(refused());
+            }
+            task_context(deps, principal).await
+        }
+        _ => AuthzContext::default(),
+    };
     let authorizer = deps.authz.authorizer(org).await?;
     let decision = authorizer
         .authorize(
@@ -1148,7 +1184,7 @@ async fn authorize_dream(
                     name: store.name.clone(),
                     namespace: namespace.to_owned(),
                 },
-                context: AuthzContext::default(),
+                context,
             },
             None,
         )
@@ -1157,10 +1193,7 @@ async fn authorize_dream(
     if decision.allowed {
         Ok(())
     } else {
-        Err(denied(format!(
-            "memory::dream on memory store {} is not permitted",
-            store.name
-        )))
+        Err(refused())
     }
 }
 
