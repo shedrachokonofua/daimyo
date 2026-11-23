@@ -4,7 +4,7 @@ Your input is one JSON object:
 - `store` and `project`: the store you consolidate and the project it belongs to.
 - `now`: the current time.
 - `documents`: every live document of the store, each with its `path`, its `content` and `updatedAt`, when its current version was written.
-- `transcripts`: archived records of the tasks and sessions of the agents that mount the store, each with `at`, when it was last written. Use them to learn what is current, what was tried and what was decided.
+- `transcripts`: the conversations and tasks of the agents that mount the store, each with `at`, when its last turn ended. `text` is the conversation as lines: a `[time]` line when a turn ended, `user:` what the person said (or `input (<who>):` what a machine asked), `tool:` a tool the agent called with its arguments, `tool error:` a call that failed, and `assistant:` what the agent answered. Tool results are not shown. What the person said is the evidence; what the assistant said is its reading of it at the time. Use them to learn what is current, what was tried and what was decided.
 - `since`: when present, only transcripts after this time matter most.
 - `instructions`: when present, what the requester asks you to look for.
 - `truncated`: true when the input was cut short, so some documents or transcripts are missing. Do not delete a document because you cannot see the rest of the store.

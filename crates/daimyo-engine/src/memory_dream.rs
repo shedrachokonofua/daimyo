@@ -42,11 +42,11 @@ use crate::memory::{
     write_in_namespace,
 };
 use crate::memory_index::{org_objects, read_object_in, version_body};
+use crate::memory_transcript::{keep_tail, turn_text};
 use crate::view::CreateTask;
 
-/// How much of one archived transcript the dream reads, in bytes. The rest of
-/// a longer transcript is dropped and the entry says so: a dream needs the
-/// shape of the work, not every event (§11c.3).
+/// How much of one archived conversation the dream reads, in bytes. A longer
+/// one keeps its newest part and the entry says so (§11c.3).
 const MAX_TRANSCRIPT_BYTES: usize = 256 * 1024;
 
 /// One dream as the API shows it (§11c.3).
@@ -879,13 +879,34 @@ async fn documents_of(
     Ok((entries, truncated))
 }
 
-/// The archived transcripts the dream reads: the tasks and sessions of the
-/// agents that mount the store, newest first, at most
-/// `memory_dream_transcripts` of them (§11c.3). A dream over one person's
-/// namespace reads only the sessions that person owns and the tasks that
-/// person started, so nobody else's conversation reaches their memory; a
-/// transcript whose task or session row is gone cannot be attributed and is
-/// left out.
+/// One archived turn the dream may read.
+struct ArchivedTurn {
+    /// Key of the turn's `events.jsonl` in the org bucket.
+    key: String,
+    /// The principal that started the turn.
+    by: String,
+    /// The turn's input: what was asked.
+    input: Value,
+    /// When the turn was queued; orders the turns of one session.
+    started: DateTime<Utc>,
+    /// When the turn ended.
+    ended: DateTime<Utc>,
+}
+
+/// The conversations the dream reads: the archived tasks of the agents that
+/// mount the store, the turns of one session together as one conversation,
+/// newest first, at most `memory_dream_transcripts` of them (§11c.3).
+///
+/// Each is rendered by [`turn_text`] as what was asked, which tools ran and
+/// what was answered, with the time each turn ended, and carries `at`, when
+/// its last turn ended. A turn's archive is written when the turn ends, so a
+/// session that is still open is read up to its last finished turn. `since`
+/// keeps the turns that ended after it.
+///
+/// A dream over one person's namespace reads only the sessions that person
+/// owns and the tasks that person started, so nobody else's conversation
+/// reaches their memory; a turn whose task or session row is gone cannot be
+/// attributed and is left out.
 async fn transcripts_of(
     deps: &EngineDeps,
     org: &OrgName,
@@ -898,64 +919,114 @@ async fn transcripts_of(
         return Ok((Vec::new(), false));
     }
     let (_, objects) = org_objects(deps, org).await?;
-    // (key, when the archive wrote it, kind, the task or session id).
-    let mut found: Vec<(String, DateTime<Utc>, &'static str, String)> = Vec::new();
+    let person = namespace
+        .strip_prefix("users/")
+        .map(|person| format!("user:{person}"));
+    // (kind, the session or task id) -> its turns.
+    let mut found: std::collections::BTreeMap<(&'static str, String), Vec<ArchivedTurn>> =
+        std::collections::BTreeMap::new();
+    // Session id -> its owner, read once per session.
+    let mut owners: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
     for agent in agents {
-        for (kind, prefix, suffix) in [
-            (
-                "task",
-                format!("tasks/{}/{agent}/", store.project),
-                "/events.jsonl",
-            ),
-            (
-                "session",
-                format!("sessions/{}/{agent}/", store.project),
-                "/transcript.jsonl",
-            ),
-        ] {
-            let mut listed = objects.list(Some(&ObjectPath::from(prefix)));
-            while let Some(item) = listed.next().await {
-                let Ok(meta) = item else { continue };
-                let key = meta.location.to_string();
-                if !key.ends_with(suffix) {
+        let prefix = format!("tasks/{}/{agent}/", store.project);
+        let mut listed = objects.list(Some(&ObjectPath::from(prefix)));
+        while let Some(item) = listed.next().await {
+            let Ok(meta) = item else { continue };
+            let key = meta.location.to_string();
+            if !key.ends_with("/events.jsonl") {
+                continue;
+            }
+            // The archive is written when the turn ends, so one written
+            // before the window holds no turn that ended in it.
+            if let Some(since) = since
+                && meta.last_modified < since
+            {
+                continue;
+            }
+            let Ok(id) = key
+                .rsplit('/')
+                .nth(1)
+                .unwrap_or_default()
+                .parse::<TaskId>()
+            else {
+                continue;
+            };
+            let row = {
+                let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+                tasks::get(&mut tx, &id).await.map_err(unavailable)?
+            };
+            let Some(row) = row else { continue };
+            let by = row
+                .trigger
+                .get("by")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(person) = &person {
+                let owner = match &row.session_id {
+                    Some(session) => match owners.get(session) {
+                        Some(owner) => owner.clone(),
+                        None => {
+                            let owner = session_owner(deps, session).await?;
+                            owners.insert(session.clone(), owner.clone());
+                            owner
+                        }
+                    },
+                    None => Some(by.clone()),
+                };
+                if owner.as_deref() != Some(person.as_str()) {
                     continue;
                 }
-                if let Some(since) = since
-                    && meta.last_modified < since
-                {
-                    continue;
-                }
-                let id = key.rsplit('/').nth(1).unwrap_or_default().to_owned();
-                found.push((key, meta.last_modified, kind, id));
             }
+            let conversation = match row.session_id {
+                Some(session) => ("session", session),
+                None => ("task", id.to_string()),
+            };
+            found.entry(conversation).or_default().push(ArchivedTurn {
+                key,
+                by,
+                input: row.input,
+                started: row.created_at,
+                ended: row.ended_at.unwrap_or(meta.last_modified),
+            });
         }
     }
-    found.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-    if let Some(person) = namespace.strip_prefix("users/") {
-        let owner = format!("user:{person}");
-        let mut owned = Vec::with_capacity(found.len());
-        for entry in found {
-            if transcript_owner(deps, entry.2, &entry.3).await?.as_deref() == Some(owner.as_str()) {
-                owned.push(entry);
-            }
-        }
-        found = owned;
-    }
+    let mut conversations: Vec<_> = found
+        .into_iter()
+        .map(|((kind, id), mut turns)| {
+            turns.sort_by_key(|turn| turn.started);
+            let at = turns.iter().map(|turn| turn.ended).max();
+            (at, kind, id, turns)
+        })
+        .collect();
+    conversations.sort_by_key(|conversation| std::cmp::Reverse(conversation.0));
     let limit = deps.cfg.memory_dream_transcripts.max(0) as usize;
-    let truncated = found.len() > limit;
-    found.truncate(limit);
-    let mut entries = Vec::with_capacity(found.len());
-    for (key, modified, kind, id) in found {
-        let Some(body) = read_object_in(deps, org, &key).await? else {
-            warn!(key = %key, "an archived transcript disappeared before it was read");
+    let truncated = conversations.len() > limit;
+    conversations.truncate(limit);
+    let mut entries = Vec::with_capacity(conversations.len());
+    for (at, kind, id, turns) in conversations {
+        let mut text = String::new();
+        for turn in &turns {
+            let Some(body) = read_object_in(deps, org, &turn.key).await? else {
+                warn!(key = %turn.key, "an archived transcript disappeared before it was read");
+                continue;
+            };
+            text.push_str(&format!("[{}]\n", turn.ended.to_rfc3339()));
+            text.push_str(&turn_text(
+                &turn.by,
+                &turn.input,
+                &String::from_utf8_lossy(&body),
+            ));
+        }
+        if text.is_empty() {
             continue;
-        };
-        let text = String::from_utf8_lossy(&body);
-        let (text, cut) = truncate_text(&text, MAX_TRANSCRIPT_BYTES);
+        }
+        let (text, cut) = keep_tail(&text, MAX_TRANSCRIPT_BYTES);
         let mut entry = Map::new();
         entry.insert("kind".to_owned(), json!(kind));
         entry.insert("id".to_owned(), json!(id));
-        entry.insert("at".to_owned(), json!(modified.to_rfc3339()));
+        entry.insert("at".to_owned(), json!(at.map(|at| at.to_rfc3339())));
         entry.insert("text".to_owned(), json!(text));
         if cut {
             entry.insert("truncated".to_owned(), json!(true));
@@ -965,32 +1036,17 @@ async fn transcripts_of(
     Ok((entries, truncated))
 }
 
-/// The `sub` a transcript belongs to: the owner of a session, or the
-/// principal that started a task. `None` when the row no longer exists or its
+/// The `sub` that owns a session; `None` when the row no longer exists or the
 /// id is not one.
-async fn transcript_owner(
-    deps: &EngineDeps,
-    kind: &str,
-    id: &str,
-) -> Result<Option<String>, Problem> {
-    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    if kind == "session" {
-        let Ok(id) = id.parse() else { return Ok(None) };
-        let row = daimyo_store::sessions::get(&mut tx, &id)
-            .await
-            .map_err(unavailable)?;
-        return Ok(row.map(|session| session.owner));
-    }
-    let Ok(id) = id.parse::<TaskId>() else {
+async fn session_owner(deps: &EngineDeps, session: &str) -> Result<Option<String>, Problem> {
+    let Ok(id) = session.parse() else {
         return Ok(None);
     };
-    let row = tasks::get(&mut tx, &id).await.map_err(unavailable)?;
-    Ok(row.and_then(|task| {
-        task.trigger
-            .get("by")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    }))
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let row = daimyo_store::sessions::get(&mut tx, &id)
+        .await
+        .map_err(unavailable)?;
+    Ok(row.map(|session| session.owner))
 }
 
 /// The agents of the store's project whose spec mounts the store (§11c.3).
@@ -1073,18 +1129,6 @@ fn candidates_of(result: &Value) -> Result<Vec<Value>, String> {
         out.push(Value::Object(normalized));
     }
     Ok(out)
-}
-
-/// A text capped at `max` bytes on a character boundary, and whether it cut.
-fn truncate_text(text: &str, max: usize) -> (&str, bool) {
-    if text.len() <= max {
-        return (text, false);
-    }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&text[..end], true)
 }
 
 /// An `Arc` of `deps` for the admission port, which tasks are created
@@ -1298,17 +1342,5 @@ mod tests {
     fn a_result_without_candidates_is_refused() {
         let error = candidates_of(&json!({"text": "all done"})).expect_err("no candidates");
         assert!(error.contains("no candidates"), "{error}");
-    }
-
-    #[test]
-    fn a_transcript_is_capped_on_a_character_boundary() {
-        let text = "é".repeat(10);
-        let (cut, truncated) = truncate_text(&text, 5);
-        assert!(truncated);
-        assert!(cut.len() <= 5);
-        assert!(text.starts_with(cut));
-        let (whole, truncated) = truncate_text("short", 5);
-        assert!(!truncated);
-        assert_eq!(whole, "short");
     }
 }
