@@ -30,8 +30,9 @@ const SAME_OPENING: &str = "[same opening as the turn before]\n";
 pub(crate) struct TurnText {
     /// The turn as lines of a conversation.
     pub text: String,
-    /// Every tool call of the turn in full, one JSON line each: `{n, name,
-    /// args, ok?, summary?, result?}`. Empty when the turn called no tool.
+    /// Every tool call of the turn in full, one JSON line each: `{turn, n,
+    /// name, args, ok?, summary?, result?}`. Empty when the turn called no
+    /// tool.
     pub tools: String,
 }
 
@@ -69,13 +70,20 @@ pub(crate) fn without_shared_opening(previous: &str, asked: &str) -> String {
 /// it), then `tool N: …`, `tool N result: …` or `tool N error: …`, and
 /// `assistant: …`, in the order they happened.
 ///
-/// `by` is the principal that started the turn, `asked` what it asked and
-/// `events` the turn's archived `events.jsonl`. A tool call is numbered from
-/// 1 within the turn, and its number is its line in [`TurnText::tools`]. When
-/// the turn called a tool, the last line names `tools_file`, where the
-/// caller puts `tools`. A line that is not an event, and an event of a kind
-/// not named above, is skipped.
-pub(crate) fn turn_text(by: &str, asked: &str, events: &str, tools_file: &str) -> TurnText {
+/// `by` is the principal that started the turn, `asked` what it asked,
+/// `events` the turn's archived `events.jsonl` and `turn` its number in the
+/// conversation. A tool call is numbered from 1 within the turn, and
+/// [`TurnText::tools`] holds one line per call with both numbers. When the
+/// turn called a tool, the last line names `tools_file`, where the caller
+/// puts the `tools` of every turn of the conversation. A line that is not an
+/// event, and an event of a kind not named above, is skipped.
+pub(crate) fn turn_text(
+    by: &str,
+    asked: &str,
+    events: &str,
+    turn: usize,
+    tools_file: &str,
+) -> TurnText {
     let mut text = String::new();
     if by.starts_with("user:") {
         text.push_str("user: ");
@@ -116,6 +124,7 @@ pub(crate) fn turn_text(by: &str, asked: &str, events: &str, tools_file: &str) -
                     by_id.insert(id.to_owned(), calls.len());
                 }
                 let mut call = Map::new();
+                call.insert("turn".to_owned(), json!(turn));
                 call.insert("n".to_owned(), json!(n));
                 call.insert("name".to_owned(), json!(name));
                 call.insert("args".to_owned(), args);
@@ -152,7 +161,7 @@ pub(crate) fn turn_text(by: &str, asked: &str, events: &str, tools_file: &str) -
     let mut tools = String::new();
     if !calls.is_empty() {
         text.push_str(&format!(
-            "tools of this turn in full, one line each: {tools_file}\n"
+            "tools of this turn in full, one line each (\"turn\": {turn}): {tools_file}\n"
         ));
         for call in calls {
             tools.push_str(&Value::Object(call).to_string());
@@ -202,7 +211,8 @@ mod tests {
             "user:alice",
             &asked(&json!({ "prompt": "No, the dentist is on the 4th, not the 3rd." })),
             &events,
-            "c.tools/turn-001.jsonl",
+            3,
+            "c.tools.jsonl",
         );
         assert_eq!(
             turn.text,
@@ -212,7 +222,7 @@ mod tests {
              tool 2 error: error: path is required\n\
              tool 1 result: a long file\n\
              assistant: The dentist visit is on the 4th.\n\
-             tools of this turn in full, one line each: c.tools/turn-001.jsonl\n"
+             tools of this turn in full, one line each (\"turn\": 3): c.tools.jsonl\n"
         );
         let tools: Vec<Value> = turn
             .tools
@@ -223,11 +233,11 @@ mod tests {
             tools,
             vec![
                 json!({
-                    "n": 1, "name": "read", "args": { "path": "a.md" }, "ok": true,
+                    "turn": 3, "n": 1, "name": "read", "args": { "path": "a.md" }, "ok": true,
                     "summary": "a long file", "result": [{ "text": "a long file, all of it" }]
                 }),
                 json!({
-                    "n": 2, "name": "write", "args": {}, "ok": false,
+                    "turn": 3, "n": 2, "name": "write", "args": {}, "ok": false,
                     "summary": "error: path is required"
                 }),
             ]
@@ -240,6 +250,7 @@ mod tests {
             "schedule:qa/agent/feed/nightly",
             &asked(&json!({ "scheduledAt": "2026-11-23T04:00:00Z" })),
             "",
+            1,
             "unused",
         );
         assert_eq!(
@@ -259,7 +270,7 @@ mod tests {
             event(json!({ "type": "text", "text": long })),
         ]
         .join("\n");
-        let turn = turn_text("user:alice", &long, &events, "t.jsonl");
+        let turn = turn_text("user:alice", &long, &events, 1, "t.jsonl");
         let lines: Vec<&str> = turn.text.lines().collect();
         assert_eq!(lines[0], format!("user: {long}"));
         assert!(lines[1].ends_with('…'), "the call is shortened");

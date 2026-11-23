@@ -1196,12 +1196,12 @@ struct ArchivedTurn {
 ///
 /// A conversation is one file, `conversations/<n>-<kind>-<id>.md`: per turn a
 /// `## turn` heading with the time the turn ended and the lines
-/// [`turn_text`] renders. A turn that called tools has a file beside it,
-/// `<n>-<kind>-<id>.tools/turn-<t>.jsonl`, with every call in full. The
-/// entry carries `at`, when the conversation's last turn ended. A turn's
-/// archive is written when the turn ends, so a session that is still open is
-/// read up to its last finished turn. `since` keeps the turns that ended
-/// after it.
+/// [`turn_text`] renders. A conversation that called tools has one file
+/// beside it, `<n>-<kind>-<id>.tools.jsonl`, with every call of every turn in
+/// full. The entry carries `at`, when the conversation's last turn ended. A
+/// turn's archive is written when the turn ends, so a session that is still
+/// open is read up to its last finished turn. `since` keeps the turns that
+/// ended after it.
 ///
 /// A dream over one person's namespace reads only the sessions that person
 /// owns and the tasks that person started, so nobody else's conversation
@@ -1309,7 +1309,9 @@ async fn write_conversations(
     let mut entries = Vec::with_capacity(conversations.len());
     for (index, (at, kind, id, turns)) in conversations.into_iter().enumerate() {
         let base = format!("conversations/{:03}-{kind}-{id}", index + 1);
+        let tools_file = format!("{base}.tools.jsonl");
         let mut text = String::new();
+        let mut tools = String::new();
         let mut previous: Option<String> = None;
         let mut shown = 0usize;
         for turn in &turns {
@@ -1323,11 +1325,11 @@ async fn write_conversations(
                 Some(previous) => without_shared_opening(previous, &asked),
                 None => asked.clone(),
             };
-            let tools_file = format!("{base}.tools/turn-{shown:03}.jsonl");
             let rendered = turn_text(
                 &turn.by,
                 &said,
                 &String::from_utf8_lossy(&body),
+                shown,
                 &tools_file,
             );
             text.push_str(&format!(
@@ -1336,18 +1338,14 @@ async fn write_conversations(
             ));
             text.push_str(&rendered.text);
             text.push('\n');
-            if !rendered.tools.is_empty() {
-                put_input(
-                    objects,
-                    format!("{prefix}{tools_file}"),
-                    rendered.tools.into(),
-                )
-                .await?;
-            }
+            tools.push_str(&rendered.tools);
             previous = Some(asked);
         }
         if shown == 0 {
             continue;
+        }
+        if !tools.is_empty() {
+            put_input(objects, format!("{prefix}{tools_file}"), tools.into()).await?;
         }
         let file = format!("{base}.md");
         let bytes = text.len();

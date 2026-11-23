@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE memory_stores SET upkeep = $3 WHERE org_id = $1 AND name = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "50b7e63d32227bf65c19331a2db6ee43a0882de2dfb5f8be0d7c12c59677012c"
+}

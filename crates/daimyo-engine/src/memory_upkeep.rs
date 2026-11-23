@@ -264,18 +264,7 @@ async fn dream_store(
             Due::Since(since) => since,
         };
         let user = namespace.strip_prefix("users/");
-        match start(
-            deps,
-            &principal,
-            &store.name,
-            user,
-            since,
-            None,
-            true,
-            None,
-        )
-        .await
-        {
+        match start(deps, &principal, &store.name, user, since, None, true, None).await {
             Ok(dream) => {
                 info!(org = org_id, store = %store.name, namespace, dream = %dream.id, "memory upkeep started a dream");
                 started += 1;
@@ -402,7 +391,10 @@ mod tests {
         // The store's own field wins; the server's fill the rest.
         let decided = settings(&store.over(&server)).expect("they decide");
         assert!(!decided.dream);
-        assert_eq!(decided.dream_at, NaiveTime::from_hms_opt(23, 30, 0).unwrap());
+        assert_eq!(
+            decided.dream_at,
+            NaiveTime::from_hms_opt(23, 30, 0).unwrap()
+        );
         assert_eq!(decided.timezone, chrono_tz::America::Toronto);
 
         let bad_time = Upkeep {

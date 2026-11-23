@@ -1,0 +1,103 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT name, project, description, search, upkeep, created_by, created_at\n        FROM memory_stores\n        WHERE org_id = $1\n          AND ($2::text IS NULL OR project = $2)\n          AND ($3::text IS NULL OR name > $3)\n        ORDER BY name\n        LIMIT $4\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_stores",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_stores",
+            "name": "project"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_stores",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "search",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "memory_stores",
+            "name": "search"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "upkeep",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "memory_stores",
+            "name": "upkeep"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "created_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_stores",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "memory_stores",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9cf56305cd746c45d3ec56565e04e8c260be4767f03ce23fbb68ce04a1ee2ff3"
+}
