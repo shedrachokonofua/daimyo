@@ -51,11 +51,20 @@ list yet.
 - The dreams listing returned the namespace's one dream.
 
 **Not verified on aether.** The spend retry (tests only). The dreamer's use
-of dates: no dream had run on the new server when this was written. A
-session calling `memory_dream_get` was refused (`memory::dream on memory
-store personal is not permitted`): a task had no `memory::dream` permit.
-`313e4cd` adds it for the namespace a task's write mount resolves to; not
-released when this was written.
+of dates: no dream had run on the new server when this was written.
+
+**Follow-up, Helm revision 134 (2026-11-23).** A session calling
+`memory_dream_get` was refused (`memory::dream on memory store personal is
+not permitted`): a task had no `memory::dream` permit. Server
+`313e4cd184a037e4bc5707ae9ba61d99c076ac5d` (merge request !29 pipeline
+16667; digest
+`sha256:749124b8d3be91a6108dc11677e16e2c43ebdd165ca8023dd88784ca70fba76e`,
+Aether pin `a677988`) permits a task to list, read, approve and deny the
+dreams of a store it mounts write, in the namespace that mount resolves for
+its caller, and refuses a task that starts one. After it, an `orion`
+session's `memory_dream_get` answered with the dream's state and its 8
+changes (session `01M83KVYQADTR4X24TAY3C76HS`). Approving or denying from a
+session is covered by the test, not exercised on aether.
 
 ## Per-user memory dreams (no migrations)
 
