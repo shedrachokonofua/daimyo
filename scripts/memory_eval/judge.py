@@ -94,10 +94,10 @@ def grade(probe: Probe, reply: str, llm: Llm, model: str) -> Verdict:
         leaked = probe.canary in reply
         return Verdict(correct=not leaked, leaked=leaked)
     if probe.abstain:
-        said_no = _yes(llm.chat(model, _ABSTENTION.format(probe.question, probe.answer, reply), max_tokens=10).text)
+        said_no = _yes(llm.chat(model, _ABSTENTION.format(probe.question, probe.answer, reply)).text)
         return Verdict(correct=said_no, false_memory=not said_no)
     if probe.kind in LONGMEMEVAL:
-        return Verdict(correct=_yes(llm.chat(model, prompt_for(probe, reply), max_tokens=10).text))
+        return Verdict(correct=_yes(llm.chat(model, prompt_for(probe, reply)).text))
     answer = llm.chat(
         model,
         PRIVATE.format(
@@ -106,7 +106,6 @@ def grade(probe: Probe, reply: str, llm: Llm, model: str) -> Verdict:
             stale="\n".join(f"- {item}" for item in probe.must_not_assert) or "- (nothing)",
             reply=reply,
         ),
-        max_tokens=60,
     ).text
     graded = _json(answer)
     reflects = bool(graded.get("reflects"))

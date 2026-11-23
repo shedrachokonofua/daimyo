@@ -25,7 +25,12 @@ class LlmError(RuntimeError):
 
 
 class Llm:
-    """`POST {base}/chat/completions`. Retries rate limits and server errors."""
+    """`POST {base}/chat/completions`. Retries rate limits and server errors.
+
+    The token limit is generous because a reasoning model spends it on
+    thinking before it writes: with a small limit it answers nothing. An
+    empty answer is an error, never a wrong answer.
+    """
 
     def __init__(self, base_url: str, api_key: str, retries: int = 5, timeout: float = 600.0) -> None:
         self.url = base_url.rstrip("/") + "/chat/completions"
@@ -33,7 +38,7 @@ class Llm:
         self.retries = retries
         self.timeout = timeout
 
-    def chat(self, model: str, prompt: str, max_tokens: int = 1024) -> Reply:
+    def chat(self, model: str, prompt: str, max_tokens: int = 4096) -> Reply:
         body = json.dumps(
             {
                 "model": model,
@@ -61,8 +66,12 @@ class Llm:
                 error = err
             else:
                 usage = payload.get("usage") or {}
+                choice = payload["choices"][0]
+                text = (choice["message"].get("content") or "").strip()
+                if not text:
+                    raise LlmError(f"{model}: empty answer (finish reason {choice.get('finish_reason')})")
                 return Reply(
-                    text=(payload["choices"][0]["message"].get("content") or "").strip(),
+                    text=text,
                     tokens_in=int(usage.get("prompt_tokens") or 0),
                     tokens_out=int(usage.get("completion_tokens") or 0),
                     seconds=time.monotonic() - started,
