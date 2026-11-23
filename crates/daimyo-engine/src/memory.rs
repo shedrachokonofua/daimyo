@@ -800,25 +800,43 @@ pub async fn restore_memory(
     user: Option<&str>,
     request_id: Option<&str>,
 ) -> Result<MemoryView, Problem> {
+    let namespace = requested_namespace(user)?;
+    restore_in_namespace(
+        deps, principal, store, path, version, &namespace, request_id,
+    )
+    .await
+}
+
+/// Restores one version of a document of `namespace` as its new current
+/// version. [`restore_memory`] is this for the namespace a request names; a
+/// dream's revert restores into the namespace its row carries.
+pub(crate) async fn restore_in_namespace(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+    version: i64,
+    namespace: &str,
+    request_id: Option<&str>,
+) -> Result<MemoryView, Problem> {
     let org = principal.org().clone();
-    let row = authorize_request(
+    let row = authorize_namespace(
         deps,
         principal,
         &org,
         store,
-        user,
+        namespace,
         Action::MemoryWrite,
         request_id,
     )
     .await?;
-    let namespace = requested_namespace(user)?;
     let path = memory::validate_path(path).map_err(|err| invalid(err.to_string()))?;
     let mut tx = deps
         .store
         .engine_tx()
         .await
         .map_err(|err| *unavailable(err))?;
-    let restored = rows::get_version(&mut tx, org.as_str(), &row.name, &namespace, &path, version)
+    let restored = rows::get_version(&mut tx, org.as_str(), &row.name, namespace, &path, version)
         .await
         .map_err(|err| *unavailable(err))?
         .ok_or_else(|| {
@@ -834,7 +852,7 @@ pub async fn restore_memory(
         &row.name,
         rows::NewVersion {
             path: path.clone(),
-            namespace: namespace.clone(),
+            namespace: namespace.to_owned(),
             sha256: restored.sha256.clone(),
             size_bytes: restored.size_bytes,
             deleted: restored.deleted,

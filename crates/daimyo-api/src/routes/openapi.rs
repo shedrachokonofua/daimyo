@@ -91,6 +91,7 @@ use crate::state::ApiState;
         crate::routes::memory::read_dream,
         crate::routes::memory::approve_dream,
         crate::routes::memory::deny_dream,
+        crate::routes::memory::revert_dream,
         crate::routes::workflows::start_workflow_run,
         crate::routes::workflows::get_workflow_run,
         crate::routes::workflows::cancel_workflow_run,

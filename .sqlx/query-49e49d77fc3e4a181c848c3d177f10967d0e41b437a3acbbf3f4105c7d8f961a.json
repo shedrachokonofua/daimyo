@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT versions FROM memory_dreams WHERE org_id = $1 AND id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "versions",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "memory_dreams",
+            "name": "versions"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "49e49d77fc3e4a181c848c3d177f10967d0e41b437a3acbbf3f4105c7d8f961a"
+}

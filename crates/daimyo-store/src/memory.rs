@@ -1184,6 +1184,39 @@ pub async fn set_dream_applied(
     Ok(updated.is_some())
 }
 
+/// Records the versions applying a dream wrote: `[{path, before, after}]`,
+/// `before` the version each write replaced (null when the document did not
+/// exist) and `after` the version it wrote.
+pub async fn set_dream_versions(
+    conn: &mut PgConnection,
+    org_id: &str,
+    id: &str,
+    versions: &Value,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE memory_dreams SET versions = $3, updated_at = now() WHERE org_id = $1 AND id = $2",
+        org_id,
+        id,
+        versions,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The versions applying a dream wrote, as [`set_dream_versions`] recorded
+/// them; an empty list for a dream that is gone or wrote nothing.
+pub async fn dream_versions(conn: &mut PgConnection, org_id: &str, id: &str) -> Result<Value> {
+    let versions = sqlx::query_scalar!(
+        "SELECT versions FROM memory_dreams WHERE org_id = $1 AND id = $2",
+        org_id,
+        id,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(versions.unwrap_or_else(|| Value::Array(Vec::new())))
+}
+
 /// The dreams a task is the dreamer for, with what the completion path needs
 /// to settle each one.
 pub async fn dreams_of_task(conn: &mut PgConnection, task_id: &str) -> Result<Vec<DreamTask>> {

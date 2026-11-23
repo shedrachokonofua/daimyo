@@ -1419,12 +1419,12 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
             }),
         ),
         "memory_dream_resolve" => (
-            "Approves or denies a dream's candidate set. Approving writes the candidate versions as new memory versions; only the first approval applies a set (§11c.3).",
+            "Approves or denies a dream's candidate set, or reverts an applied one. Approving writes the candidate versions as new memory versions; only the first approval applies a set. Reverting puts each document the apply wrote back to the version it had before, and leaves a document that changed again since (§11c.3).",
             json!({
                 "type": "object",
                 "properties": {
                     "dreamId": { "type": "string" },
-                    "decision": { "type": "string", "enum": ["approve", "deny"] },
+                    "decision": { "type": "string", "enum": ["approve", "deny", "revert"] },
                 },
                 "required": ["dreamId", "decision"],
             }),
@@ -3365,9 +3365,13 @@ async fn memory_dream_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Resul
         "deny" => {
             daimyo_engine::memory_dream::deny(&state.engine, principal, &args.dream_id).await?
         }
+        "revert" => {
+            daimyo_engine::memory_dream::revert(&state.engine, principal, &args.dream_id).await?
+        }
         other => {
-            return Err(Problem::new(ProblemKind::InvalidInput)
-                .with_detail(format!("decision must be approve or deny, not {other:?}")));
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "decision must be approve, deny or revert, not {other:?}"
+            )));
         }
     };
     Ok(json!({

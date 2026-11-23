@@ -2655,3 +2655,87 @@ async fn an_import_files_past_conversations_the_persons_dream_reads() {
     let his = dream_transcripts(&fixture, &bob, json!({ "user": "bob" })).await;
     assert!(his.is_empty(), "{his:?}");
 }
+
+/// Posts a dream action and returns the answer.
+async fn dream_post(
+    fixture: &Fixture,
+    token: &str,
+    id: &str,
+    action: &str,
+) -> axum::response::Response {
+    fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-dreams/{id}:{action}?org={ORG}"),
+            Some(token),
+            None,
+        ))
+        .await
+}
+
+/// Reverting an applied dream puts each document it wrote back to what it
+/// was: a rewritten one to its old body, one the dream created to gone. A
+/// document written again after the apply is left as it is and named. Only an
+/// applied dream can be reverted, and only once (§11c.3).
+#[tokio::test]
+async fn a_reverted_dream_puts_back_what_it_wrote_and_leaves_what_changed_since() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    write_doc(&fixture, &token, "notes", "runbook.md", "old runbook").await;
+    write_doc(&fixture, &token, "notes", "todo.md", "old todo").await;
+    let id = dream_with_candidate(
+        &fixture,
+        &token,
+        json!([
+            { "path": "runbook.md", "action": "write", "sizeBytes": 11, "content": "new runbook" },
+            { "path": "todo.md", "action": "write", "sizeBytes": 8, "content": "new todo" },
+            { "path": "fresh.md", "action": "write", "sizeBytes": 5, "content": "fresh" },
+        ]),
+    )
+    .await;
+
+    let early = dream_post(&fixture, &token, &id, "revert").await;
+    assert_problem(early, StatusCode::CONFLICT, "conflict").await;
+    let approved = dream_post(&fixture, &token, &id, "approve").await;
+    assert_eq!(approved.status(), StatusCode::OK);
+    assert_eq!(
+        doc_text(&fixture, &token, "notes", "fresh.md", "").await,
+        "fresh"
+    );
+    // She writes one of them again after the apply.
+    write_doc(&fixture, &token, "notes", "todo.md", "her todo").await;
+
+    let reverted = dream_post(&fixture, &token, &id, "revert").await;
+    let status = reverted.status();
+    let raw = raw_body(reverted).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    let body: Value = serde_json::from_slice(&raw).expect("json");
+    assert_eq!(body["state"], json!("reverted"), "{body}");
+    let kept = body["error"].as_str().unwrap_or_default();
+    assert!(
+        kept.contains("todo.md") && !kept.contains("runbook.md"),
+        "{body}"
+    );
+
+    assert_eq!(
+        doc_text(&fixture, &token, "notes", "runbook.md", "").await,
+        "old runbook"
+    );
+    assert_eq!(
+        doc_text(&fixture, &token, "notes", "todo.md", "").await,
+        "her todo"
+    );
+    let gone = fixture
+        .call(request(
+            "GET",
+            &memory_url("notes", "fresh.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_problem(gone, StatusCode::NOT_FOUND, "not-found").await;
+
+    let again = dream_post(&fixture, &token, &id, "revert").await;
+    assert_problem(again, StatusCode::CONFLICT, "conflict").await;
+}

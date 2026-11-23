@@ -38,8 +38,8 @@ use tracing::warn;
 use crate::admission::Admission;
 use crate::deps::EngineDeps;
 use crate::memory::{
-    caller_sub, delete_in_namespace, requested_namespace, task_context, task_mount,
-    write_in_namespace,
+    caller_sub, delete_in_namespace, requested_namespace, restore_in_namespace, task_context,
+    task_mount, write_in_namespace,
 };
 use crate::memory_index::{org_objects, read_object_in, version_body};
 use crate::memory_transcript::{keep_tail, turn_text};
@@ -289,12 +289,15 @@ pub async fn approve(
     if !claimed {
         return Err(conflict(id, "already claimed by another approval"));
     }
+    // What this apply writes, after what an interrupted one already wrote.
+    let mut written = recorded_versions(deps, &org, id).await?;
     let mut applied = 0i64;
     for entry in &entries {
         let path = entry
             .get("path")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let before = live_version(deps, &org, &dream.store, &dream.namespace, path).await?;
         let done = match entry.get("action").and_then(Value::as_str) {
             Some("write") => {
                 let content = entry
@@ -316,7 +319,15 @@ pub async fn approve(
             _ => delete_entry(deps, principal, &dream.store, &dream.namespace, path).await,
         };
         match done {
-            Ok(()) => applied += 1,
+            Ok(()) => {
+                applied += 1;
+                let after = live_version(deps, &org, &dream.store, &dream.namespace, path).await?;
+                // An entry that changed nothing wrote no version: nothing to undo.
+                if let Some(after) = after.filter(|after| Some(*after) != before) {
+                    written.push(json!({ "path": path, "before": before, "after": after }));
+                    record_versions(deps, &org, id, &written).await?;
+                }
+            }
             Err(problem) => {
                 let error = format!(
                     "applying candidate {path} failed: {}",
@@ -341,6 +352,157 @@ pub async fn approve(
     dream.state = "applied".to_owned();
     dream.applied = applied;
     Ok(view_of(&dream))
+}
+
+/// Undoes what applying a dream wrote, as one (§11c.3).
+///
+/// Each document the apply wrote goes back to the version it had before: the
+/// version is restored as a new one, and a document the dream created is
+/// deleted. A document that changed again after the apply is left as it is,
+/// because someone or something wrote it since, and the dream's `error` names
+/// it. Every step is an ordinary restore or delete under the caller's
+/// principal. The dream ends `reverted`; a dream that stopped half applied
+/// (`failed`) is undone the same way.
+///
+/// # Errors
+///
+/// `not-found` for an unknown dream, `conflict` when it is not `applied` or
+/// `failed` or another revert claimed it, `policy-denied` when the caller may
+/// not dream, and whatever a restore or delete returns (the dream is then
+/// `failed`).
+pub async fn revert(
+    deps: &EngineDeps,
+    principal: &Principal,
+    id: &str,
+) -> Result<DreamView, Problem> {
+    let org = principal.org().clone();
+    let mut dream = load_dream(deps, &org, id).await?;
+    if dream.state != "applied" && dream.state != "failed" {
+        return Err(conflict(id, &dream.state));
+    }
+    let store = load_store(deps, &org, &dream.store).await?;
+    authorize_dream(deps, principal, &org, &store, &dream.namespace).await?;
+    let written = recorded_versions(deps, &org, id).await?;
+    // A dream that failed before it wrote anything has nothing to undo.
+    if dream.state == "failed" && written.is_empty() {
+        return Err(conflict(id, &dream.state));
+    }
+    let claimed = move_state(deps, &org, id, &dream.state, "reverting", None, None, None).await?;
+    if !claimed {
+        return Err(conflict(id, "already claimed by another revert"));
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    for entry in written.iter().rev() {
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let after = entry.get("after").and_then(Value::as_i64);
+        if live_version(deps, &org, &dream.store, &dream.namespace, path).await? != after {
+            kept.push(path);
+            continue;
+        }
+        let undone = match entry.get("before").and_then(Value::as_i64) {
+            Some(before) => restore_in_namespace(
+                deps,
+                principal,
+                &dream.store,
+                path,
+                before,
+                &dream.namespace,
+                None,
+            )
+            .await
+            .map(|_| ()),
+            None => delete_entry(deps, principal, &dream.store, &dream.namespace, path).await,
+        };
+        if let Err(problem) = undone {
+            let error = format!("reverting {path} failed: {}", problem_text(&problem));
+            if let Err(err) = set_state(
+                deps,
+                &org,
+                id,
+                "reverting",
+                "failed",
+                None,
+                None,
+                Some(&error),
+            )
+            .await
+            {
+                let error = problem_text(&err);
+                warn!(
+                    dream = id,
+                    error, "a dream's revert failure was not recorded"
+                );
+            }
+            return Err(problem);
+        }
+    }
+    let note = (!kept.is_empty()).then(|| {
+        format!(
+            "left as they are, changed since the dream was applied: {}",
+            kept.join(", ")
+        )
+    });
+    set_state(
+        deps,
+        &org,
+        id,
+        "reverting",
+        "reverted",
+        None,
+        None,
+        note.as_deref(),
+    )
+    .await?;
+    deps.metrics.observe_memory_dream(org.as_str(), "reverted");
+    dream.state = "reverted".to_owned();
+    dream.error = note;
+    Ok(view_of(&dream))
+}
+
+/// The current version number of a document, live or deleted; `None` when the
+/// namespace never held it.
+async fn live_version(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &str,
+    namespace: &str,
+    path: &str,
+) -> Result<Option<i64>, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let document = rows::get_document(&mut tx, org.as_str(), store, namespace, path)
+        .await
+        .map_err(unavailable)?;
+    Ok(document.map(|document| document.current_version))
+}
+
+/// What applying the dream wrote so far: `[{path, before, after}]`.
+async fn recorded_versions(
+    deps: &EngineDeps,
+    org: &OrgName,
+    id: &str,
+) -> Result<Vec<Value>, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let versions = rows::dream_versions(&mut tx, org.as_str(), id)
+        .await
+        .map_err(unavailable)?;
+    Ok(versions.as_array().cloned().unwrap_or_default())
+}
+
+/// Records what applying the dream wrote so far.
+async fn record_versions(
+    deps: &EngineDeps,
+    org: &OrgName,
+    id: &str,
+    written: &[Value],
+) -> Result<(), Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    rows::set_dream_versions(&mut tx, org.as_str(), id, &Value::Array(written.to_vec()))
+        .await
+        .map_err(unavailable)?;
+    tx.commit().await.map_err(unavailable)
 }
 
 /// Denies a dream's candidate set: it is never applied (§11c.3).

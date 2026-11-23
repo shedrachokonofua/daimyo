@@ -1182,8 +1182,8 @@ pub async fn read_dream(
 }
 
 /// `POST /v1/memory-dreams/{dream}` with an action suffix. `:approve` applies
-/// the candidate set and `:deny` discards it; both suffixes arrive inside the
-/// `{dream}` segment, as `:dream` does on a store.
+/// the candidate set, `:deny` discards it and `:revert` undoes an apply; the
+/// suffix arrives inside the `{dream}` segment, as `:dream` does on a store.
 pub async fn dream_action(
     state: State<Arc<crate::state::ApiState>>,
     principal: axum::Extension<daimyo_types::principal::Principal>,
@@ -1195,9 +1195,12 @@ pub async fn dream_action(
     if let Some(dream) = path.dream.strip_suffix(":deny") {
         return deny_dream(state, principal, dream).await;
     }
+    if let Some(dream) = path.dream.strip_suffix(":revert") {
+        return revert_dream(state, principal, dream).await;
+    }
     crate::problem_response(
         Problem::new(ProblemKind::NotFound)
-            .with_detail("POST on a memory dream takes the :approve or :deny suffix"),
+            .with_detail("POST on a memory dream takes the :approve, :deny or :revert suffix"),
     )
 }
 
@@ -1251,6 +1254,34 @@ pub async fn deny_dream(
     dream: &str,
 ) -> Response {
     match daimyo_engine::memory_dream::deny(&state.engine, &principal.0, dream).await {
+        Ok(view) => dream_response(StatusCode::OK, &view),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/memory-dreams/{dream}:revert` — undo what applying a dream wrote
+/// (§11c.3). Each document goes back to the version it had before the apply;
+/// one that changed again since is left, and the dream's `error` names it.
+#[utoipa::path(
+    post,
+    path = "/v1/memory-dreams/{dream}:revert",
+    tag = "memory",
+    params(DreamPath),
+    responses(
+        (status = 200, description = "The dream, reverted.", body = crate::dto::JsonDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such dream.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The dream was not applied, or another revert claimed it.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn revert_dream(
+    state: State<Arc<crate::state::ApiState>>,
+    principal: axum::Extension<daimyo_types::principal::Principal>,
+    dream: &str,
+) -> Response {
+    match daimyo_engine::memory_dream::revert(&state.engine, &principal.0, dream).await {
         Ok(view) => dream_response(StatusCode::OK, &view),
         Err(problem) => crate::problem_response(problem),
     }
