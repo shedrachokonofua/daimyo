@@ -66,6 +66,27 @@ session's `memory_dream_get` answered with the dream's state and its 8
 changes (session `01M83KVYQADTR4X24TAY3C76HS`). Approving or denying from a
 session is covered by the test, not exercised on aether.
 
+**Follow-up, Helm revision 135 (2026-11-23).** Server
+`ff23dc142875f1148acde9d367b909c4db9453fa` (pushed to main; pipeline 16725:
+clippy, rust-test-engine and the server build green, fmt red on line
+wrapping fixed in `abbfd9f`; digest
+`sha256:3ad7f9b9d9631c42386af2a004de1b08c5f74568e5abeeb53b5d40c3334ec703`,
+Aether pin `b6cb557`). The dreamer was reading the raw event log of each
+task and session. That log holds the agent's tool calls, their results and
+its text, and not the turn's input, so the dreamer never saw what the person
+said. A closed session's turns also reached it twice, once in the session's
+transcript and once per turn task. It now reads conversations: each archived
+turn as what was asked, the tools called and what was answered, a session's
+turns as one entry (SPEC-0001 §11c.3).
+
+Checked on aether: a dream of one person's namespace of `personal` with
+`since: 24h` was started on the new server and its task input read from the
+database: 42 documents (81 KB) and 19 conversations (539 KB) holding 218
+turns, every turn with its `user:` line. The dream was canceled before it
+proposed anything. Not checked: what a dream proposes from this input.
+Orion prefixes each turn's prompt with its skill list, which the dreamer now
+reads once per turn.
+
 ## Per-user memory dreams (no migrations)
 
 Released on aether 2026-11-22, Helm revision 131: server
