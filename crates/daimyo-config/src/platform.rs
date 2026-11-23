@@ -332,7 +332,7 @@ fn observe_output_schema() -> Value {
 fn check_output_schema() -> Value {
     json!({
         "type": "object",
-        "required": ["lost"],
+        "required": ["lost", "ledger"],
         "properties": {
             "lost": {
                 "type": "array",
@@ -346,6 +346,17 @@ fn check_output_schema() -> Value {
                     }
                 }
             },
+            // The checker's row for every line it read, as text or as the
+            // file it kept them in, which the harness reads in (§6.3).
+            "ledger": {"anyOf": [
+                {"type": "string"},
+                {
+                    "type": "object",
+                    "required": ["$file"],
+                    "properties": {"$file": {"type": "string"}},
+                    "additionalProperties": false
+                }
+            ]},
             "error": {"type": "string"}
         }
     })

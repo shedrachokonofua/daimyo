@@ -1027,10 +1027,10 @@ async fn record_check(
         // Already recorded: the hook is safe to call repeatedly.
         return Ok(());
     }
-    let lost = match state {
+    let checked = match state {
         TaskState::Succeeded => result
             .as_ref()
-            .map(lost_of)
+            .map(|result| Ok((lost_of(result)?, ledger_of(result)?)))
             .unwrap_or_else(|| Err("the check returned no result".to_owned())),
         TaskState::Canceled => {
             let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
@@ -1048,8 +1048,8 @@ async fn record_check(
                 .unwrap_or_default()
         )),
     };
-    let lost = match lost {
-        Ok(lost) => lost,
+    let (mut lost, ledger) = match checked {
+        Ok(checked) => checked,
         Err(error) => {
             let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
             rows::set_dream_state(
@@ -1070,32 +1070,49 @@ async fn record_check(
         }
     };
     let mut candidates = candidate_entries(&dream.candidate).map_err(invalid)?;
-    if !lost.is_empty() {
-        let org_name = OrgName::new(org).map_err(|err| invalid(err.to_string()))?;
-        let prefix = input_prefix_of(deps, context).await?.unwrap_or_default();
-        let mut kept: Vec<(String, String)> = Vec::new();
-        let mut bodies: std::collections::BTreeMap<String, Option<String>> =
-            std::collections::BTreeMap::new();
-        for entry in &lost {
-            if !bodies.contains_key(&entry.path) {
-                let key = format!("{prefix}documents/{}", entry.path);
-                let body = read_object_in(deps, &org_name, &key)
-                    .await?
-                    .map(|body| String::from_utf8_lossy(&body).into_owned());
-                bodies.insert(entry.path.clone(), body);
+    let org_name = OrgName::new(org).map_err(|err| invalid(err.to_string()))?;
+    let prefix = input_prefix_of(deps, context).await?.unwrap_or_default();
+    // The documents as they were when the dreamer read them, by path.
+    let mut bodies: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
+    // Every line of a document the set rewrites or deletes that neither the
+    // ledger nor the set itself vouches for is kept like one the check
+    // named: a line the checker skipped is never lost by being skipped.
+    let written: std::collections::BTreeSet<&str> = candidates
+        .iter()
+        .filter_map(|entry| entry.get("content").and_then(Value::as_str))
+        .flat_map(str::lines)
+        .map(str::trim)
+        .collect();
+    for entry in &candidates {
+        let Some(path) = entry.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let body = old_body(deps, &org_name, &prefix, path, &mut bodies).await?;
+        let Some(body) = body else {
+            continue;
+        };
+        for line in unvouched(&ledger, &written, path, &body) {
+            if !lost
+                .iter()
+                .any(|named| named.path == path && named.line == Some(line))
+            {
+                lost.push(Lost {
+                    path: path.to_owned(),
+                    line: Some(line),
+                    fact: String::new(),
+                });
             }
-            let body = bodies.get(&entry.path).and_then(Option::as_deref);
-            kept.push((entry.path.clone(), kept_line(body, entry)));
         }
-        if !bodies.contains_key(KEPT_PATH) {
-            let key = format!("{prefix}documents/{KEPT_PATH}");
-            let body = read_object_in(deps, &org_name, &key)
-                .await?
-                .map(|body| String::from_utf8_lossy(&body).into_owned());
-            bodies.insert(KEPT_PATH.to_owned(), body);
+    }
+    if !lost.is_empty() {
+        let mut kept: Vec<(String, String)> = Vec::new();
+        for entry in &lost {
+            let body = old_body(deps, &org_name, &prefix, &entry.path, &mut bodies).await?;
+            kept.push((entry.path.clone(), kept_line(body.as_deref(), entry)));
         }
-        let current = bodies.get(KEPT_PATH).and_then(Option::as_deref);
-        keep_lines(&mut candidates, current, &kept, Utc::now());
+        let current = old_body(deps, &org_name, &prefix, KEPT_PATH, &mut bodies).await?;
+        keep_lines(&mut candidates, current.as_deref(), &kept, Utc::now());
     }
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     let moved = rows::set_dream_state(&mut tx, org, id, "checking", "candidate", None, None, None)
@@ -1116,6 +1133,115 @@ async fn record_check(
     tx.commit().await.map_err(unavailable)?;
     deps.metrics.observe_memory_dream(org, "candidate");
     Ok(())
+}
+
+/// The body of the document at `path` as the dream's input holds it, read
+/// once into `bodies`; `None` when the store had no such document.
+async fn old_body(
+    deps: &EngineDeps,
+    org: &OrgName,
+    prefix: &str,
+    path: &str,
+    bodies: &mut std::collections::BTreeMap<String, Option<String>>,
+) -> Result<Option<String>, Problem> {
+    if let Some(body) = bodies.get(path) {
+        return Ok(body.clone());
+    }
+    let key = format!("{prefix}documents/{path}");
+    let body = read_object_in(deps, org, &key)
+        .await?
+        .map(|body| String::from_utf8_lossy(&body).into_owned());
+    bodies.insert(path.to_owned(), body.clone());
+    Ok(body)
+}
+
+/// What a check's ledger says of one line of a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Everything the line says stands in the set after the change.
+    Held,
+    /// Something it says is nowhere in that set.
+    Lost,
+    /// It says nothing that is a fact.
+    Nothing,
+}
+
+/// A checker's ledger: its verdict on each line it read, by the document's
+/// path and the line's number from 1.
+type Ledger = std::collections::BTreeMap<(String, usize), Verdict>;
+
+/// The ledger of a checker result (§11c.3): one row a line,
+/// `<path>:<line>: held|lost|none …`. A row that does not read is skipped,
+/// and so is a line with no row: both are kept, which is the safe reading. A
+/// result with no ledger at all is an error: the check did not go line by
+/// line, so nothing vouches for its answer.
+fn ledger_of(result: &Value) -> Result<Ledger, String> {
+    let text = result
+        .get("ledger")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the check result has no ledger".to_owned())?;
+    let mut ledger = Ledger::new();
+    for row in text.lines() {
+        let Some((head, verdict)) = row.trim().split_once(": ") else {
+            continue;
+        };
+        let Some((path, line)) = head.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(line) = line.trim().parse::<usize>() else {
+            continue;
+        };
+        let verdict = match verdict.split_whitespace().next() {
+            Some("held") => Verdict::Held,
+            Some("lost") => Verdict::Lost,
+            Some("none") => Verdict::Nothing,
+            _ => continue,
+        };
+        // Two rows for one line: the one that keeps it wins.
+        let row = ledger
+            .entry((path.trim().to_owned(), line))
+            .or_insert(verdict);
+        if verdict == Verdict::Lost {
+            *row = Verdict::Lost;
+        }
+    }
+    Ok(ledger)
+}
+
+/// The numbers of the lines of one rewritten or deleted document, as it was,
+/// that nothing vouches for: those the ledger calls lost and those it has no
+/// row for. A line that stands word for word in `written`, the lines of the
+/// bodies the set writes, is held whatever the ledger says. A blank line, a
+/// heading and a line with no letter or digit state no fact and need no
+/// row; nor do the lines every `kept.md` and every journal starts with.
+fn unvouched(
+    ledger: &Ledger,
+    written: &std::collections::BTreeSet<&str>,
+    path: &str,
+    body: &str,
+) -> Vec<usize> {
+    let mut lines = Vec::new();
+    for (index, text) in body.lines().enumerate() {
+        let line = index + 1;
+        let text = text.trim();
+        if text.starts_with('#') || !text.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        if path == KEPT_PATH && KEPT_HEAD.lines().any(|head| head.trim() == text) {
+            continue;
+        }
+        if path.starts_with(JOURNAL_DIR) && text.starts_with(JOURNAL_NOTE) {
+            continue;
+        }
+        if written.contains(text) {
+            continue;
+        }
+        match ledger.get(&(path.to_owned(), line)) {
+            Some(Verdict::Held | Verdict::Nothing) => {}
+            Some(Verdict::Lost) | None => lines.push(line),
+        }
+    }
+    lines
 }
 
 /// One fact a check found lost: the current document it is in, the line it
@@ -1251,10 +1377,13 @@ const ENTRY_KINDS: [&str; 7] = [
     "result",
 ];
 
+/// How the note under a journal's heading begins.
+const JOURNAL_NOTE: &str = "What conversations added on this day";
+
 /// The head of a day's journal when an observation creates it.
 fn journal_head(day: &str) -> String {
     format!(
-        "# Journal, {day}\n\nWhat conversations added on this day, noted when each went quiet. \
+        "# Journal, {day}\n\n{JOURNAL_NOTE}, noted when each went quiet. \
          A consolidation files these lines in the documents they belong in.\n"
     )
 }
@@ -2651,5 +2780,88 @@ mod tests {
         );
         assert_eq!(journal_with(Some(&grown), &later, day), None);
         assert_eq!(journal_with(Some(&grown), &[], day), None);
+    }
+
+    #[test]
+    fn a_ledger_reads_a_row_a_line_and_a_result_without_one_is_an_error() {
+        let result = json!({"lost": [], "ledger": "\
+health.md:3: held health-stack.md\n\
+health.md:4: lost\n\
+health.md:5: none\n\
+recovered/a:b.md:2: held profile.md\n\
+health.md:6: held health-stack.md\n\
+health.md:6: lost\n\
+health.md:7: lost\n\
+health.md:7: held health-stack.md\n\
+not a row\n\
+health.md:x: held\n\
+health.md:9: maybe\n"});
+        let ledger = ledger_of(&result).expect("a ledger");
+        let at = |path: &str, line: usize| ledger.get(&(path.to_owned(), line)).copied();
+        assert_eq!(at("health.md", 3), Some(Verdict::Held));
+        assert_eq!(at("health.md", 4), Some(Verdict::Lost));
+        assert_eq!(at("health.md", 5), Some(Verdict::Nothing));
+        // A path may hold a colon: the line number is what follows the last.
+        assert_eq!(at("recovered/a:b.md", 2), Some(Verdict::Held));
+        // Two rows for one line: lost wins, in either order.
+        assert_eq!(at("health.md", 6), Some(Verdict::Lost));
+        assert_eq!(at("health.md", 7), Some(Verdict::Lost));
+        assert_eq!(ledger.len(), 6, "rows that do not read are skipped");
+        assert!(ledger_of(&json!({"lost": []})).is_err());
+        assert!(
+            ledger_of(&json!({"lost": [], "ledger": {"$file": "/workspace/work/ledger.txt"}}))
+                .is_err()
+        );
+        assert!(
+            ledger_of(&json!({"lost": [], "ledger": ""}))
+                .expect("an empty ledger")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_line_nothing_vouches_for_is_unvouched() {
+        let body = "\
+# Health\n\
+\n\
+- Owns an Oura ring.\n\
+- Started Mounjaro on 2026-11-07.\n\
+---\n\
+- Dentist on Friday.\n\
+- Height 5'11\".\n\
+- Skipped by the checker.\n";
+        let ledger = ledger_of(&json!({"ledger": "\
+health.md:3: held health-stack.md\n\
+health.md:4: lost\n\
+health.md:6: none\n\
+health.md:7: lost\n"}))
+        .expect("a ledger");
+        // Line 7 stands word for word in what the set writes, so it is held
+        // though the ledger says lost; line 8 has no row.
+        let written = std::collections::BTreeSet::from(["- Height 5'11\"."]);
+        assert_eq!(unvouched(&ledger, &written, "health.md", body), vec![4, 8]);
+        // With no ledger rows at all every line that states something is
+        // unvouched, and the heading, the blank line and the rule are not.
+        assert_eq!(
+            unvouched(
+                &Ledger::new(),
+                &std::collections::BTreeSet::new(),
+                "health.md",
+                body
+            ),
+            vec![3, 4, 6, 7, 8]
+        );
+        // The lines every kept document and journal starts with need no row.
+        let nothing = std::collections::BTreeSet::new();
+        assert!(unvouched(&Ledger::new(), &nothing, KEPT_PATH, KEPT_HEAD).is_empty());
+        assert!(
+            unvouched(
+                &Ledger::new(),
+                &nothing,
+                "journal/2026-11-23.md",
+                &journal_head("2026-11-23")
+            )
+            .is_empty()
+        );
     }
 }
