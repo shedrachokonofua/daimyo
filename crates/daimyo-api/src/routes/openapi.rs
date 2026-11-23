@@ -23,7 +23,10 @@ use crate::routes::audit::{AuditBreakDoc, AuditVerifyDoc};
 use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDoc, SandboxDoc};
 use crate::routes::schedules::{ScheduleDoc, ScheduleRunDoc, ScheduleTarget};
 use crate::routes::session_files::{FileEntryDoc, FileListingDoc};
-use crate::routes::sessions::{CreateSessionRequest, SendMessageRequest, SessionDoc, TurnDoc};
+use crate::routes::sessions::{
+    CreateSessionRequest, ImportSessionDoc, ImportSessionsRequest, ImportTurnDoc,
+    ImportedSessionDoc, ImportedSessionsDoc, SendMessageRequest, SessionDoc, TurnDoc,
+};
 use crate::state::ApiState;
 
 /// The Daimyo REST API.
@@ -44,6 +47,7 @@ use crate::state::ApiState;
         crate::routes::artifacts::put_artifact,
         crate::routes::artifacts::get_artifact,
         crate::routes::sessions::create_session,
+        crate::routes::sessions::import_sessions,
         crate::routes::sessions::list_sessions,
         crate::routes::sessions::get_session,
         crate::routes::sessions::send_message,
@@ -208,6 +212,11 @@ use crate::state::ApiState;
         SessionDoc,
         Page<SessionDoc>,
         CreateSessionRequest,
+        ImportSessionsRequest,
+        ImportSessionDoc,
+        ImportTurnDoc,
+        ImportedSessionsDoc,
+        ImportedSessionDoc,
         SendMessageRequest,
         TurnDoc,
         crate::dto::BackgroundJobDoc,

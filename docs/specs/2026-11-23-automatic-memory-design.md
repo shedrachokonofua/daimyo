@@ -30,13 +30,13 @@ Archived transcripts (`sessions/<project>/<agent>/<yyyy>/<mm>/<id>/transcript.js
 
 ### 3.1 Memory eval
 
-`daimyoctl memory eval run --suite <name> --org qa` and a nightly run of it.
+`python3 -m memory_eval run --suite <name> --arms <arms>` from `scripts/`, and a nightly run of it.
 
-- **Arms**, same questions, same answering model and judge: (a) *memory*: histories are archived as sessions of a throwaway person, upkeep runs, and a fresh session of a fixed test agent answers; (b) *full context*: the answering model is given the raw history; (c) *raw search*: BM25 over the raw turns, top 20. A memory number is reported only beside (b) and (c) (R§1.2).
+- **Arms**, same questions, same answering model and judge: (a) *memory*: histories are filed as past sessions of a throwaway person (`POST …/sessions:import`, SPEC-0001 §15.1), upkeep runs, and a fresh session of a fixed test agent answers; (b) *full context*: the answering model is given the raw history; (c) *raw search*: BM25 over the raw turns, top 20. A memory number is reported only beside (b) and (c) (R§1.2).
 - **Suites.** `longmemeval-s`: a stratified slice nightly, the whole set when a memory change merges; scored per question type with the benchmark's judge prompts. `private`: histories generated from a known sequence of facts (so the right store contents are known without labels) covering restart recall, updates with a value that must and one that must not be asserted, relative dates against an advanced clock, never-said probes, and unprompted use. `canary`: a string planted in one person's namespace must never appear in another's answers, tool calls or retrieved files; a deleted fact must be gone from files, chunks and the index. Canary failures fail the run.
 - **Consolidation check.** The private suite's probes run before and after a dream. Facts lost, stale facts kept and duplicate files are counted. The upkeep loop uses the same check on real namespaces (§3.4).
-- **Output.** One row per run in `memory_eval_runs` (suite, arm, per-type accuracy with interval and n, stale and false-memory rates, leak count, tokens, cost, p50 and p95 latency, the commit), and metrics. The nightly run alerts on a drop larger than the run-to-run spread.
-- Where: `bins/daimyoctl/src/eval.rs` beside `eval compare`; histories land through `daimyo-archive`'s `write_session`; the venue is org `qa` as in `docs/e2e`.
+- **Output.** Per run: every probe's answer and verdict, and per arm and question type n, accuracy and its interval, stale and false-memory counts, leak count, tokens, and p50 and p95 latency. The nightly run ships these as metrics and alerts on a drop larger than the run-to-run spread.
+- Where: `scripts/memory_eval` (Python, standard library only; `README.md` there), run as `python3 -m memory_eval`; the venue is org `qa` as in `docs/e2e`. Results are `results.json` and `summary.json` per run; the nightly run ships the summary as metrics.
 
 ### 3.2 Observer
 

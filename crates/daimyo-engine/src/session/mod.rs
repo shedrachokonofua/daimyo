@@ -18,9 +18,11 @@
 #![allow(clippy::result_large_err)]
 
 pub mod fork;
+pub mod import;
 pub mod rewind;
 pub mod workspace;
 pub use fork::ForkSession;
+pub use import::{ImportSession, ImportSessions, ImportTurn, ImportedSession};
 pub use rewind::{Restore, Rewind, RewindMessage, RewindSession};
 mod job_approvals;
 pub mod jobs;

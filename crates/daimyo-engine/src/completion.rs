@@ -1269,6 +1269,18 @@ async fn finish_backend(deps: &Arc<EngineDeps>, row: &TaskRow) {
     }
 }
 
+/// Writes the archive of a task that was filed already ended, such as a turn
+/// of an imported session (§11a.2). A task that is gone is skipped.
+pub(crate) async fn archive_task(deps: &Arc<EngineDeps>, task: &TaskId) {
+    let row = match deps.store.engine_tx().await {
+        Ok(mut tx) => tasks::get(&mut tx, task).await.ok().flatten(),
+        Err(_) => None,
+    };
+    if let Some(row) = row {
+        write_archive(deps, &row, None).await;
+    }
+}
+
 /// Writes the task's archive record to the org bucket (§15.1).
 async fn write_archive(deps: &Arc<EngineDeps>, row: &TaskRow, spend: Option<f64>) {
     let Some(archive) = deps.archive.clone() else {

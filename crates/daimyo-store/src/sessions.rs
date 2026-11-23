@@ -1267,3 +1267,81 @@ async fn set_next_sequence(conn: &mut PgConnection, session: &SessionId, next: i
     .await?;
     Ok(())
 }
+
+/// One turn of a session filed by [`insert_imported`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedTurn {
+    /// The turn's task as it would have been queued.
+    pub task: crate::tasks::NewTask,
+    /// When the turn was asked.
+    pub at: DateTime<Utc>,
+    /// When it was answered.
+    pub ended_at: DateTime<Utc>,
+    /// The turn's result.
+    pub result: Value,
+    /// The answer, as the one event of the turn's log.
+    pub event: CloudEvent,
+}
+
+/// Files a conversation that happened elsewhere as a closed session with its
+/// turns (§11a.2).
+///
+/// The session row and each turn's task carry the times the conversation
+/// had, not now. Every turn is a `succeeded` task whose log is one event, the
+/// answer. Nothing is announced: no pod ever ran these turns and nothing
+/// waits on them. `session.state` is the terminal state the row is written in.
+pub async fn insert_imported(
+    conn: &mut PgConnection,
+    session: &NewSession,
+    created_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+    turns: &[ImportedTurn],
+) -> Result<()> {
+    sqlx::query!(
+        "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner, \
+         state, idle_ttl_s, max_lifetime_s, expires_at, next_turn, created_at, \
+         last_activity_at, updated_at, ended_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14, $14)",
+        session.id.as_str(),
+        session.org.as_str(),
+        session.project.as_str(),
+        session.agent.as_str(),
+        session.revision.as_str(),
+        session.turn_operation.as_str(),
+        session.owner,
+        session.state.to_string(),
+        session.idle_ttl_s,
+        session.max_lifetime_s,
+        session.expires_at,
+        i32::try_from(turns.len() + 1).unwrap_or(i32::MAX),
+        created_at,
+        ended_at
+    )
+    .execute(&mut *conn)
+    .await?;
+    for turn in turns {
+        crate::tasks::insert(&mut *conn, &turn.task).await?;
+        sqlx::query!(
+            "UPDATE tasks SET state = $2, result = $3, created_at = $4, updated_at = $5, \
+             ended_at = $5, next_sequence = 2 WHERE id = $1",
+            turn.task.id.as_str(),
+            daimyo_types::task::TaskState::Succeeded.to_string(),
+            turn.result,
+            turn.at,
+            turn.ended_at
+        )
+        .execute(&mut *conn)
+        .await?;
+        let mut event = turn.event.clone();
+        event.sequence = 1;
+        sqlx::query!(
+            "INSERT INTO task_events (task_id, org_id, sequence, event) VALUES ($1, $2, 1, $3)",
+            turn.task.id.as_str(),
+            session.org.as_str(),
+            serde_json::to_value(&event).expect("event is serializable")
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}

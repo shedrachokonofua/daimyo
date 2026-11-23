@@ -81,6 +81,10 @@ fn authenticated_routes(
             "/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions",
             post(sessions::create_session),
         )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions:import",
+            post(sessions::import_sessions),
+        )
         .route("/v1/sessions", get(sessions::list_sessions))
         // `:close` and `:upgrade` arrive inside the `{id}` segment; the
         // handlers strip them (same as `/v1/tasks/{id}:cancel`).

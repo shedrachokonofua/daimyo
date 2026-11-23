@@ -22,7 +22,10 @@ pub const LOG_BACKSTOP: Duration = Duration::from_secs(30);
 use crate::dto::{Page, TaskView as TaskDoc};
 use crate::extract::{Bytes, Json, Path, Query};
 use crate::state::{ApiState, not_found};
-use daimyo_engine::session::{CreateSession, ListSessions, SendMessage, SessionView};
+use daimyo_engine::session::{
+    CreateSession, ImportSession, ImportSessions, ImportTurn, ListSessions, SendMessage,
+    SessionView,
+};
 
 /// Path parameters of the session-creation route.
 #[derive(serde::Deserialize, utoipa::IntoParams)]
@@ -259,6 +262,136 @@ pub async fn create_session(
     };
     match state.sessions().create(&principal, &request).await {
         Ok(session) => (StatusCode::OK, Json(session_doc(&session))).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// The body of `POST …/sessions:import` (§11a.2).
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSessionsRequest {
+    /// The operation each turn is recorded under.
+    #[schema(value_type = String)]
+    pub operation: OperationName,
+    /// The past conversations: at most 200.
+    pub sessions: Vec<ImportSessionDoc>,
+}
+
+/// One past conversation of an import.
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSessionDoc {
+    /// When the conversation started.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// When it ended; the last turn's `at` when absent.
+    #[serde(default)]
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Its turns, oldest first: at most 500.
+    pub turns: Vec<ImportTurnDoc>,
+}
+
+/// One exchange of an imported conversation.
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportTurnDoc {
+    /// When it was said: not before the turn or the session start that
+    /// precedes it, and not after the session's end.
+    pub at: chrono::DateTime<chrono::Utc>,
+    /// What the person said.
+    #[serde(default)]
+    pub prompt: String,
+    /// What the agent answered.
+    #[serde(default)]
+    pub reply: String,
+}
+
+/// The answer of `POST …/sessions:import`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedSessionsDoc {
+    /// The sessions created, in request order.
+    pub sessions: Vec<ImportedSessionDoc>,
+}
+
+/// One session an import created.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedSessionDoc {
+    /// The new session's id.
+    #[schema(value_type = String)]
+    pub id: SessionId,
+    /// When the conversation started.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// How many turns it holds.
+    pub turns: usize,
+}
+
+/// `POST /v1/orgs/{org}/projects/{project}/agents/{agent}/sessions:import`.
+///
+/// Files past conversations as closed sessions of the agent, owned by the
+/// caller, with the times they had (§11a.2). Nothing runs: each turn is
+/// recorded as asked and answered, and archived as a lived turn is, so
+/// whatever reads sessions afterwards reads these too. Authorized as creating
+/// a session on the agent.
+#[utoipa::path(
+    post,
+    path = "/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions:import",
+    tag = "sessions",
+    params(SessionPath),
+    request_body = ImportSessionsRequest,
+    responses(
+        (status = 201, description = "The sessions created.", body = ImportedSessionsDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "Unknown agent or operation.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid input.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn import_sessions(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<SessionPath>,
+    Json(body): Json<ImportSessionsRequest>,
+) -> Response {
+    let request = ImportSessions {
+        org: path.org,
+        project: path.project,
+        agent: path.agent,
+        operation: body.operation,
+        sessions: body
+            .sessions
+            .into_iter()
+            .map(|session| ImportSession {
+                created_at: session.created_at,
+                ended_at: session.ended_at,
+                turns: session
+                    .turns
+                    .into_iter()
+                    .map(|turn| ImportTurn {
+                        at: turn.at,
+                        prompt: turn.prompt,
+                        reply: turn.reply,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    match state.sessions().import(&principal, &request).await {
+        Ok(sessions) => (
+            StatusCode::CREATED,
+            Json(ImportedSessionsDoc {
+                sessions: sessions
+                    .into_iter()
+                    .map(|session| ImportedSessionDoc {
+                        id: session.id,
+                        created_at: session.created_at,
+                        turns: session.turns,
+                    })
+                    .collect(),
+            }),
+        )
+            .into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }

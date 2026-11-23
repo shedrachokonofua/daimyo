@@ -974,6 +974,12 @@ async fn transcripts_of(
                     continue;
                 }
             }
+            // A turn filed by an import ended when the conversation did, which
+            // can be long before its archive was written.
+            let ended = row.ended_at.unwrap_or(meta.last_modified);
+            if since.is_some_and(|since| ended < since) {
+                continue;
+            }
             let conversation = match row.session_id {
                 Some(session) => ("session", session),
                 None => ("task", id.to_string()),
@@ -983,7 +989,7 @@ async fn transcripts_of(
                 by,
                 input: row.input,
                 started: row.created_at,
-                ended: row.ended_at.unwrap_or(meta.last_modified),
+                ended,
             });
         }
     }

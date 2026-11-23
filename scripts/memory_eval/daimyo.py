@@ -80,6 +80,7 @@ class Daimyo:
         for start in range(0, len(sessions), IMPORT_BATCH):
             batch = sessions[start : start + IMPORT_BATCH]
             body = {
+                "operation": v.operation,
                 "sessions": [
                     {
                         "createdAt": _rfc3339(session.at),

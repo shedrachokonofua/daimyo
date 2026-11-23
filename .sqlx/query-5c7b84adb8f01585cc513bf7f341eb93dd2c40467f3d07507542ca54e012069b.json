@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tasks SET state = $2, result = $3, created_at = $4, updated_at = $5, ended_at = $5, next_sequence = 2 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5c7b84adb8f01585cc513bf7f341eb93dd2c40467f3d07507542ca54e012069b"
+}

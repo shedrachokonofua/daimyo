@@ -650,7 +650,12 @@ fn agent_spec(project: &str, operation: &str, mounts: &[MemoryMount]) -> AgentSp
         triggers: Vec::new(),
         schedules: Vec::new(),
         endpoints: BTreeMap::new(),
-        sessions: None,
+        // The agent with a per-user mount serves sessions, so past
+        // conversations can be filed with it.
+        sessions: mounts
+            .iter()
+            .any(|mount| mount.scope == MemoryScope::PerUser)
+            .then(|| serde_json::from_value(json!({ "enabled": true })).unwrap()),
         durability: None,
         memory: mounts.to_vec(),
     }
@@ -2511,4 +2516,142 @@ async fn a_task_reviews_only_the_dreams_of_the_person_it_acts_for() {
         doc_text(&fixture, &bob, "notes", "todo.md", "&user=bob").await,
         "bob v1"
     );
+}
+
+/// The transcripts a per-user dream of `notes` is handed, as (`at`, `text`).
+async fn dream_transcripts(fixture: &Fixture, token: &str, body: Value) -> Vec<(String, String)> {
+    let started = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            Some(token),
+            Some(body),
+        ))
+        .await;
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    let body = json_body(started).await;
+    let task =
+        TaskId::new(body["task"].as_str().expect("the dream has a task")).expect("a task id");
+    let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+    let input = daimyo_store::tasks::get(&mut tx, &task)
+        .await
+        .expect("the task reads")
+        .expect("the dreamer task exists")
+        .input;
+    input["transcripts"]
+        .as_array()
+        .expect("transcripts")
+        .iter()
+        .map(|entry| {
+            (
+                entry["at"].as_str().unwrap_or_default().to_owned(),
+                entry["text"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Past conversations filed by an import become closed sessions of the
+/// caller with the times they had, and a dream of that person reads them as
+/// conversations: what the person said and what was answered, newest first by
+/// when each ended, and inside a `since` window only when it ended in it.
+/// Nobody else's dream reads them (§11a.2, §11c.3).
+#[tokio::test]
+async fn an_import_files_past_conversations_the_persons_dream_reads() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    let bob = fixture.token("bob");
+    create_store(&fixture, &alice, "notes").await;
+    let import = format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import");
+
+    let refused = fixture
+        .call(request(
+            "POST",
+            &import,
+            Some(&alice),
+            Some(json!({ "operation": OPERATION, "sessions": [{
+                "createdAt": "2023-05-20T10:00:00Z",
+                "turns": [{ "at": "2023-05-20T09:00:00Z", "prompt": "too early", "reply": "" }],
+            }] })),
+        ))
+        .await;
+    assert_problem(refused, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+
+    let filed = fixture
+        .call(request(
+            "POST",
+            &import,
+            Some(&alice),
+            Some(json!({ "operation": OPERATION, "sessions": [
+                {
+                    "createdAt": "2023-05-20T10:00:00Z",
+                    "turns": [{ "at": "2023-05-20T10:00:05Z", "prompt": "I live in Lisbon.", "reply": "Noted." }],
+                },
+                {
+                    "createdAt": "2023-06-01T09:00:00Z",
+                    "endedAt": "2023-06-01T09:30:00Z",
+                    "turns": [
+                        { "at": "2023-06-01T09:00:00Z", "prompt": "I moved to Porto.", "reply": "Updated." },
+                        { "at": "2023-06-01T09:10:00Z", "prompt": "Thanks.", "reply": "" },
+                    ],
+                },
+            ] })),
+        ))
+        .await;
+    let status = filed.status();
+    let raw = raw_body(filed).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    let body: Value = serde_json::from_slice(&raw).expect("json");
+    assert_eq!(body["sessions"][0]["turns"], json!(1), "{body}");
+    assert_eq!(body["sessions"][1]["turns"], json!(2), "{body}");
+
+    // The second session is closed, hers, and ended when the request said.
+    let id: daimyo_types::ids::SessionId = body["sessions"][1]["id"]
+        .as_str()
+        .expect("a session id")
+        .parse()
+        .expect("a session id");
+    let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+    let row = daimyo_store::sessions::get(&mut tx, &id)
+        .await
+        .expect("the session reads")
+        .expect("the session exists");
+    drop(tx);
+    assert!(row.state.is_terminal());
+    assert_eq!(row.owner, "user:alice");
+    assert_eq!(row.created_at.to_rfc3339(), "2023-06-01T09:00:00+00:00");
+    assert_eq!(
+        row.ended_at.map(|at| at.to_rfc3339()).as_deref(),
+        Some("2023-06-01T09:30:00+00:00")
+    );
+
+    // Her dream reads both conversations, the later one first.
+    let read = dream_transcripts(&fixture, &alice, json!({ "user": "alice" })).await;
+    assert_eq!(read.len(), 2, "{read:?}");
+    assert_eq!(read[0].0, "2023-06-01T09:30:00+00:00");
+    assert!(
+        read[0]
+            .1
+            .contains("user: I moved to Porto.\nassistant: Updated.\n"),
+        "{read:?}"
+    );
+    assert!(read[0].1.contains("user: Thanks.\n"), "{read:?}");
+    assert!(
+        read[1]
+            .1
+            .contains("user: I live in Lisbon.\nassistant: Noted.\n"),
+        "{read:?}"
+    );
+    // Both ended long before the last hour.
+    let recent =
+        dream_transcripts(&fixture, &alice, json!({ "user": "alice", "since": "1h" })).await;
+    assert!(recent.is_empty(), "{recent:?}");
+    // Bob's dream of his own namespace reads none of hers.
+    let his = dream_transcripts(&fixture, &bob, json!({ "user": "bob" })).await;
+    assert!(his.is_empty(), "{his:?}");
 }
