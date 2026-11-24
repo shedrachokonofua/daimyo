@@ -704,10 +704,11 @@ pub async fn list(
     Ok(found)
 }
 
-/// How long a dream may stay in `applying` before the sweep treats its apply
-/// as crashed. An apply writes a handful of entries, so a live one finishes
-/// far sooner.
-fn stale_apply_after() -> ChronoDuration {
+/// How long a dream may stay in `applying` or in `pending` before the sweep
+/// treats its apply or its start as dead. An apply writes a handful of
+/// entries and a start a person's conversations, so a live one finishes far
+/// sooner.
+fn stale_after() -> ChronoDuration {
     ChronoDuration::minutes(15)
 }
 
@@ -746,7 +747,7 @@ async fn delete_entry(
 /// repeat: an unchanged write records nothing and an absent delete is skipped,
 /// so a re-run finishes only what was missing. Returns how many it moved.
 pub(crate) async fn reconcile_applying(deps: &EngineDeps) -> u64 {
-    let before = Utc::now() - stale_apply_after();
+    let before = Utc::now() - stale_after();
     let stale = {
         let mut tx = match deps.store.engine_tx().await {
             Ok(tx) => tx,
@@ -755,7 +756,7 @@ pub(crate) async fn reconcile_applying(deps: &EngineDeps) -> u64 {
                 return 0;
             }
         };
-        match rows::list_stale_applying(&mut tx, before, 20).await {
+        match rows::list_stale(&mut tx, "applying", before, 20).await {
             Ok(stale) => stale,
             Err(err) => {
                 warn!(error = %err, "the stale memory applies could not be listed");
@@ -803,6 +804,68 @@ pub(crate) async fn reconcile_applying(deps: &EngineDeps) -> u64 {
         }
     }
     moved
+}
+
+/// Fails the dreams and observations a start left in `pending` (§11c.3).
+///
+/// A start writes the row, gathers the files and admits the task. When the
+/// request that asked for it is dropped in between (its caller gave up
+/// waiting, or the server was stopped) nothing moves the row on, and a
+/// namespace with an open run is neither dreamed nor observed for two days.
+/// Such a row is recorded `failed` by compare-and-set, so a start that got
+/// there meanwhile is not touched, and upkeep tries the namespace again as
+/// after any failure. Returns how many it failed.
+///
+/// Seen 2026-11-24: two starts of an eval run outlasted the harness's 120
+/// seconds and their rows were still `pending` four hours later.
+pub(crate) async fn reconcile_pending(deps: &EngineDeps) -> u64 {
+    let before = Utc::now() - stale_after();
+    let stale = {
+        let mut tx = match deps.store.engine_tx().await {
+            Ok(tx) => tx,
+            Err(err) => {
+                warn!(error = %err, "the stale memory starts could not be read");
+                return 0;
+            }
+        };
+        match rows::list_stale(&mut tx, "pending", before, 20).await {
+            Ok(stale) => stale,
+            Err(err) => {
+                warn!(error = %err, "the stale memory starts could not be listed");
+                return 0;
+            }
+        }
+    };
+    let mut failed = 0;
+    for dream in stale {
+        let Ok(org) = OrgName::new(dream.org_id.as_str()) else {
+            continue;
+        };
+        let message = "the start was interrupted before its task was admitted";
+        match move_state(
+            deps,
+            &org,
+            &dream.id,
+            "pending",
+            "failed",
+            None,
+            None,
+            Some(message),
+        )
+        .await
+        {
+            Ok(true) => {
+                failed += 1;
+                deps.metrics.observe_memory_dream(org.as_str(), "failed");
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let error = problem_text(&err);
+                warn!(dream = %dream.id, error, "a stale memory start was not failed");
+            }
+        }
+    }
+    failed
 }
 
 /// The principal the upkeep loop dreams a store's shared namespace as

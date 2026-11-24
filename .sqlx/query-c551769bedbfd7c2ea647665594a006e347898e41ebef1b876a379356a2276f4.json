@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,\n               since, instructions, auto_apply, candidate, applied, error, created_by, kind,\n               created_at, updated_at\n        FROM memory_dreams\n        WHERE state = 'applying' AND updated_at < $1\n        ORDER BY updated_at\n        LIMIT $2\n        ",
+  "query": "\n        SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,\n               since, instructions, auto_apply, candidate, applied, error, created_by, kind,\n               created_at, updated_at\n        FROM memory_dreams\n        WHERE state = $1 AND updated_at < $2\n        ORDER BY updated_at\n        LIMIT $3\n        ",
   "describe": {
     "columns": [
       {
@@ -215,6 +215,7 @@
     ],
     "parameters": {
       "Left": [
+        "Text",
         "Timestamptz",
         "Int8"
       ]
@@ -241,5 +242,5 @@
       false
     ]
   },
-  "hash": "ef2b4943215575f768ec3924891488f32f4539eb6515db3a0e71fb305ccac8d0"
+  "hash": "c551769bedbfd7c2ea647665594a006e347898e41ebef1b876a379356a2276f4"
 }

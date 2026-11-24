@@ -49,6 +49,30 @@ hand (`ALTER COLUMN embedding TYPE real[] USING embedding::real[]`, the
 `'{}'` default and `NOT NULL` after filling the missing ones, and drop
 `embedding_dims`).
 
+**On aether, 2026-11-24**, in the two steps above.
+
+- Helm revision 145, 10:25 UTC: the chart at `92677e7` with the server of
+  144. The plan changed the chart hash alone. Twenty seconds later
+  `database.postgresql.cnpg.io/daimyo-pg-daimyo` was `APPLIED true` with
+  `extensions: [{name: vector, applied: true}]`, `pg_extension` held
+  `vector` 0.8.6 in `public`, the cluster was healthy and the database's
+  owner unchanged. The server pods were not restarted.
+- Helm revision 146, 11:22 UTC (aether `c72dd8e`): server
+  `a3355c60df0367a73a2f3b4ec8738d12bb1bb7b5`
+  (`sha256:f445d74db04a4de3471b8efbb92595a530f6ab297dbb2621ad38ff43a6973a95`,
+  main pipelines 17498 and 17499 green, the first on the pgvector image in
+  CI). The plan changed the server pin alone. `_sqlx_migrations` holds 67;
+  all 20,866 recall chunks and 108 memory chunks have a vector of 1,024
+  dimensions; `transcript_chunks` went from 189 MB to 157 MB.
+- The vector pass over the operator's 4,800 recall chunks, measured alone
+  on the live database: 604 to 612 ms before, 20 to 31 ms after. Twelve
+  searches through the API, the same twelve before and after: recall 2.86
+  seconds at the median before and 1.63 after, with 96 items both times;
+  `memory_search` 1.95 and 1.55, with 88 items before and 89 after (the
+  store's documents were not held still between the two). What is left is
+  the reranker.
+- Ten minutes on, neither server pod had logged an error.
+
 ## Search that finds it, and an indexer that does not stop (0065, 0066)
 
 Three releases on aether on 2026-11-24, each of the server image alone.

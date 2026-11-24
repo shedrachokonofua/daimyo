@@ -934,16 +934,38 @@ async fn a_stale_applying_dream_is_listed_and_returns_to_candidate() {
     tx.commit().await.expect("commit");
 
     let mut tx = store.engine_tx().await.expect("tx");
-    let live = memory::list_stale_applying(&mut tx, Utc::now() - ChronoDuration::hours(1), 10)
-        .await
-        .expect("list");
+    let live = memory::list_stale(
+        &mut tx,
+        "applying",
+        Utc::now() - ChronoDuration::hours(1),
+        10,
+    )
+    .await
+    .expect("list");
     assert!(live.is_empty(), "a claim inside the bound is not stale");
-    let stale = memory::list_stale_applying(&mut tx, Utc::now() + ChronoDuration::hours(1), 10)
-        .await
-        .expect("list");
+    let stale = memory::list_stale(
+        &mut tx,
+        "applying",
+        Utc::now() + ChronoDuration::hours(1),
+        10,
+    )
+    .await
+    .expect("list");
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0].id, "dream-3");
     assert!(stale[0].auto_apply);
+    let pending = memory::list_stale(
+        &mut tx,
+        "pending",
+        Utc::now() + ChronoDuration::hours(1),
+        10,
+    )
+    .await
+    .expect("list");
+    assert!(
+        pending.is_empty(),
+        "a dream past `pending` is no stale start"
+    );
 
     let reverted = memory::set_dream_state(
         &mut tx,
@@ -971,8 +993,13 @@ async fn a_stale_applying_dream_is_listed_and_returns_to_candidate() {
     .await
     .expect("second revert");
     assert!(!again, "a dream already reverted is not moved again");
-    let stale = memory::list_stale_applying(&mut tx, Utc::now() + ChronoDuration::hours(1), 10)
-        .await
-        .expect("list");
+    let stale = memory::list_stale(
+        &mut tx,
+        "applying",
+        Utc::now() + ChronoDuration::hours(1),
+        10,
+    )
+    .await
+    .expect("list");
     assert!(stale.is_empty());
 }
