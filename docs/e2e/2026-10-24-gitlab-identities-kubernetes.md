@@ -75,7 +75,7 @@ Revision 84 pinned the review-fix server (`917d1590…`, `f55ca3b`, pipeline
 8182) and left the sidecar digest alone (same build). Its plan, made from
 the isolated copy of the aether tree with only the server tag changed,
 contained exactly one resource (`helm_release.daimyo`, in-place) whose values
-diff was the one `tag` line. Applied as aether `13389f6 daimyo f55ca3b:
+diff was the one `tag` line. Applied as aether `9659c0a daimyo f55ca3b:
 review fixes for the git identities and kubernetes grants (deploy server
 917d1590, helm rev 84)`. Two replicas Ready on the new digest, `/healthz`
 200, migrations at 46.
