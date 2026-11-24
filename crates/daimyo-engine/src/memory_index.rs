@@ -56,6 +56,8 @@ const RECALL_BUDGET: StdDuration = StdDuration::from_secs(20);
 /// round and another takes over.
 pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
     let interval = deps.cfg.memory_index_interval;
+    // Whether this process has looked for turns the queue never got.
+    let mut backlog_queued = false;
     loop {
         if shutdown.is_cancelled() {
             return;
@@ -93,6 +95,13 @@ pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
                 }
                 // And reads the finished turns the recall index owes, under
                 // the same lock and by the same embedder (§11c.3).
+                if !backlog_queued {
+                    let queued = crate::recall::queue_backlog(&deps).await;
+                    backlog_queued = true;
+                    if queued > 0 {
+                        tracing::info!(queued, "queued finished turns the recall index lacks");
+                    }
+                }
                 let (turns, healed) =
                     crate::recall::round(&deps, deps.cfg.memory_index_batch, RECALL_BUDGET).await;
                 if turns > 0 || healed > 0 {

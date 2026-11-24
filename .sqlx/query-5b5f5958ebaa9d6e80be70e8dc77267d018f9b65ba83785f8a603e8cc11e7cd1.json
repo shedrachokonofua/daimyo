@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO transcript_queue (task_id, org_id)\n        SELECT t.id, t.org_id\n        FROM tasks t\n        JOIN agents a ON a.org_id = t.org_id AND a.name = t.agent\n        WHERE t.ended_at IS NOT NULL AND t.state = 'succeeded'\n          AND CASE WHEN jsonb_typeof(a.spec->'memory') = 'array'\n                   THEN jsonb_array_length(a.spec->'memory') > 0\n                   ELSE false END\n          AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)\n        ON CONFLICT (task_id) DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "5b5f5958ebaa9d6e80be70e8dc77267d018f9b65ba83785f8a603e8cc11e7cd1"
+}

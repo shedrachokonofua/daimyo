@@ -512,9 +512,12 @@ pub trait Embedder: Send + Sync {
 }
 
 /// The longest a rerank may take. A search waits for it and keeps its own
-/// order when it does not come: measured on one cluster, sixty passages of
-/// 1,600 characters took about two seconds.
-const RERANK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// order when it does not come. Measured on one cluster whose GPU also
+/// served chat: some forty passages of up to 1,600 characters took 4.6
+/// seconds at the median and 7.7 at the ninetieth percentile, and a search
+/// hands over fewer than that, so a rerank that has not come in eight
+/// seconds is behind a busy or a cold model.
+const RERANK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Body of `POST /rerank`.
 #[derive(Serialize)]

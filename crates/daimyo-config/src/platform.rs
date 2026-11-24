@@ -308,28 +308,40 @@ fn check_input_schema() -> Value {
     })
 }
 
-/// The JSON Schema of the observer's answer: `{entries: [{text, date, kind,
-/// about, conversation, unverified}], error?}`.
+/// The JSON Schema of the observer's answer: `{entries, error?}`. `entries`
+/// is the list `[{text, date, kind, about, conversation, unverified}]`, or
+/// the file the observer kept it in, one entry a line, which the harness
+/// reads in as text (§6.3): a day of long conversations is more entries than
+/// one answer holds.
 fn observe_output_schema() -> Value {
     json!({
         "type": "object",
         "required": ["entries"],
         "properties": {
-            "entries": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "required": ["text"],
-                    "properties": {
-                        "text": {"type": "string", "minLength": 1},
-                        "date": {"type": "string"},
-                        "kind": {"type": "string"},
-                        "about": {"type": "array", "items": {"type": "string"}},
-                        "conversation": {"type": "string"},
-                        "unverified": {"type": "boolean"}
+            "entries": {"anyOf": [
+                {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["text"],
+                        "properties": {
+                            "text": {"type": "string", "minLength": 1},
+                            "date": {"type": "string"},
+                            "kind": {"type": "string"},
+                            "about": {"type": "array", "items": {"type": "string"}},
+                            "conversation": {"type": "string"},
+                            "unverified": {"type": "boolean"}
+                        }
                     }
+                },
+                {"type": "string"},
+                {
+                    "type": "object",
+                    "required": ["$file"],
+                    "properties": {"$file": {"type": "string"}},
+                    "additionalProperties": false
                 }
-            },
+            ]},
             "error": {"type": "string"}
         }
     })

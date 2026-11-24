@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT t.id, t.org_id, t.project, t.agent, t.session_id, t.input, t.result,\n               t.ended_at AS \"ended_at!\",\n               COALESCE(s.owner, t.trigger->>'by') AS \"owner!\"\n        FROM tasks t\n        JOIN agents a ON a.org_id = t.org_id AND a.name = t.agent\n        LEFT JOIN sessions s ON s.id = t.session_id\n        WHERE t.ended_at IS NOT NULL AND t.state = 'succeeded'\n          AND jsonb_typeof(a.spec->'memory') = 'array'\n          AND jsonb_array_length(a.spec->'memory') > 0\n          AND COALESCE(s.owner, t.trigger->>'by') IS NOT NULL\n          AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)\n        ORDER BY t.ended_at\n        LIMIT $1\n        ",
+  "query": "\n        SELECT t.id, t.org_id, t.project, t.agent, t.session_id, t.input, t.result,\n               t.ended_at AS \"ended_at!\",\n               COALESCE(s.owner, t.trigger->>'by', '') AS \"owner!\",\n               (COALESCE(s.owner, t.trigger->>'by') IS NOT NULL\n                AND CASE WHEN jsonb_typeof(a.spec->'memory') = 'array'\n                         THEN jsonb_array_length(a.spec->'memory') > 0\n                         ELSE false END\n                AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)\n               ) AS \"owed!\"\n        FROM transcript_queue q\n        JOIN tasks t ON t.id = q.task_id\n        LEFT JOIN agents a ON a.org_id = t.org_id AND a.name = t.agent\n        LEFT JOIN sessions s ON s.id = t.session_id\n        WHERE t.ended_at IS NOT NULL AND t.state = 'succeeded'\n        ORDER BY q.queued_at, q.task_id\n        LIMIT $1\n        ",
   "describe": {
     "columns": [
       {
@@ -96,6 +96,12 @@
         "name": "owner!",
         "type_info": "Text",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "owed!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -112,8 +118,9 @@
       false,
       true,
       true,
+      null,
       null
     ]
   },
-  "hash": "aaa0d9c1c726597f95957c47f759f7e5805ec7e68384b92e2eb3743505a8fb5e"
+  "hash": "d77b11b85e051defcf21f8d139e5d2525b3f4c44c01a5d8970a847945be7c7ad"
 }

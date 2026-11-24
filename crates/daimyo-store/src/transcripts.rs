@@ -2,9 +2,10 @@
 //!
 //! `transcript_chunks` holds what was said in the finished turns of agents
 //! that mount a memory store, cut into chunks with the turn's time, so the
-//! person who had a conversation can search it later. `transcript_turns` is
-//! the indexer's ledger: one row per turn it has read, so the `tasks` rows
-//! themselves are the queue and a crash resumes the work.
+//! person who had a conversation can search it later. `transcript_queue` is
+//! what the indexer has yet to look at: a trigger enters a task when it
+//! succeeds (migration 0065). `transcript_turns` is the ledger of turns the
+//! index has read, so a turn is read once.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -12,7 +13,7 @@ use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
 
-/// A finished turn the index has not read yet.
+/// A finished turn in the indexer's queue.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnindexedTurn {
     /// The turn's task.
@@ -26,7 +27,7 @@ pub struct UnindexedTurn {
     /// The session it is a turn of; `None` for a task outside a session.
     pub session_id: Option<String>,
     /// The principal the conversation belongs to: the session's owner, or
-    /// whoever started the task.
+    /// whoever started the task. Empty when it has none.
     pub owner: String,
     /// What was asked.
     pub input: Value,
@@ -34,28 +35,33 @@ pub struct UnindexedTurn {
     pub result: Option<Value>,
     /// When the turn ended.
     pub ended_at: DateTime<Utc>,
+    /// Whether the index wants it: its agent's spec mounts a memory store
+    /// (an agent that keeps no memory has no recall either), its
+    /// conversation has an owner, and the ledger has no row for it. A turn
+    /// the index does not want only leaves the queue.
+    pub owed: bool,
 }
 
-/// The finished turns the index owes, across every org, oldest first.
-///
-/// A turn is owed when it succeeded, its agent's spec mounts a memory store
-/// (an agent that keeps no memory has no recall either), its conversation
-/// has an owner, and the ledger has no row for it.
+/// The next finished turns of the queue, across every org, oldest queued
+/// first, each with whether the index wants it.
 pub async fn list_unindexed(conn: &mut PgConnection, limit: i64) -> Result<Vec<UnindexedTurn>> {
     let rows = sqlx::query!(
         r#"
         SELECT t.id, t.org_id, t.project, t.agent, t.session_id, t.input, t.result,
                t.ended_at AS "ended_at!",
-               COALESCE(s.owner, t.trigger->>'by') AS "owner!"
-        FROM tasks t
-        JOIN agents a ON a.org_id = t.org_id AND a.name = t.agent
+               COALESCE(s.owner, t.trigger->>'by', '') AS "owner!",
+               (COALESCE(s.owner, t.trigger->>'by') IS NOT NULL
+                AND CASE WHEN jsonb_typeof(a.spec->'memory') = 'array'
+                         THEN jsonb_array_length(a.spec->'memory') > 0
+                         ELSE false END
+                AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)
+               ) AS "owed!"
+        FROM transcript_queue q
+        JOIN tasks t ON t.id = q.task_id
+        LEFT JOIN agents a ON a.org_id = t.org_id AND a.name = t.agent
         LEFT JOIN sessions s ON s.id = t.session_id
         WHERE t.ended_at IS NOT NULL AND t.state = 'succeeded'
-          AND jsonb_typeof(a.spec->'memory') = 'array'
-          AND jsonb_array_length(a.spec->'memory') > 0
-          AND COALESCE(s.owner, t.trigger->>'by') IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)
-        ORDER BY t.ended_at
+        ORDER BY q.queued_at, q.task_id
         LIMIT $1
         "#,
         limit,
@@ -74,8 +80,49 @@ pub async fn list_unindexed(conn: &mut PgConnection, limit: i64) -> Result<Vec<U
             input: row.input,
             result: row.result,
             ended_at: row.ended_at,
+            owed: row.owed,
         })
         .collect())
+}
+
+/// Takes turns out of the queue: read into the index, or not wanted by it.
+pub async fn dequeue(conn: &mut PgConnection, task_ids: &[String]) -> Result<()> {
+    if task_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query!(
+        "DELETE FROM transcript_queue WHERE task_id = ANY($1)",
+        task_ids,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Queues every finished turn the index would want and the ledger lacks,
+/// whether or not the trigger queued it. Returns how many were added.
+///
+/// This is the whole anti-join the queue exists to spare each round, so it
+/// is run once when an indexer starts: it is what reads in the history of
+/// an agent that came to mount a store after its turns had left the queue.
+pub async fn queue_backlog(conn: &mut PgConnection) -> Result<u64> {
+    let queued = sqlx::query!(
+        r#"
+        INSERT INTO transcript_queue (task_id, org_id)
+        SELECT t.id, t.org_id
+        FROM tasks t
+        JOIN agents a ON a.org_id = t.org_id AND a.name = t.agent
+        WHERE t.ended_at IS NOT NULL AND t.state = 'succeeded'
+          AND CASE WHEN jsonb_typeof(a.spec->'memory') = 'array'
+                   THEN jsonb_array_length(a.spec->'memory') > 0
+                   ELSE false END
+          AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)
+        ON CONFLICT (task_id) DO NOTHING
+        "#,
+    )
+    .execute(conn)
+    .await?;
+    Ok(queued.rows_affected())
 }
 
 /// One chunk of a turn to index.

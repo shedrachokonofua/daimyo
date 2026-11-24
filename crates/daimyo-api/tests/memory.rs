@@ -1828,6 +1828,75 @@ async fn search_hits(fixture: &Fixture, token: &str, store: &str, query: &str) -
         .clone()
 }
 
+/// A task searches the namespace its own mount of the store maps to
+/// (§11c.3): the `memory_search` tool names nobody, so a per-user mount
+/// searches the person the task works for and a shared mount the shared
+/// documents, and neither finds the other's.
+#[tokio::test]
+async fn a_task_searches_the_namespace_its_mount_maps_to() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    let created = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/memory-stores"),
+            Some(&alice),
+            Some(json!({ "name": "notes", "project": PROJECT, "search": true })),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let written = fixture
+        .call(raw_request(
+            "PUT",
+            &user_memory_url("notes", "deploys.md", "alice"),
+            &alice,
+            b"The rollout procedure: drain the queue, then roll the pods.".to_vec(),
+        ))
+        .await;
+    assert_eq!(written.status(), StatusCode::OK);
+    write_doc(
+        &fixture,
+        &alice,
+        "notes",
+        "billing.md",
+        "Invoices go out on the first working day.",
+    )
+    .await;
+    assert_eq!(
+        daimyo_engine::memory_index::index_pending(&fixture.engine, 10).await,
+        2
+    );
+    let paths = |hits: Vec<Value>| -> Vec<String> {
+        hits.iter()
+            .map(|hit| hit["path"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+
+    // `keeper` mounts the store per user, and its task acts for alice.
+    let keeper = fixture.task_token(PROJECT, "keeper", OPERATION).await;
+    assert_eq!(
+        paths(search_hits(&fixture, &keeper, "notes", "how do we deploy").await),
+        ["deploys.md"]
+    );
+    assert_eq!(
+        paths(search_hits(&fixture, &keeper, "notes", "invoices").await),
+        Vec::<String>::new(),
+        "the shared documents are not in her namespace"
+    );
+
+    // `scribe` mounts it shared.
+    let scribe = fixture.task_token(PROJECT, "scribe", OPERATION).await;
+    assert_eq!(
+        paths(search_hits(&fixture, &scribe, "notes", "invoices").await),
+        ["billing.md"]
+    );
+    assert_eq!(
+        paths(search_hits(&fixture, &scribe, "notes", "how do we deploy").await),
+        Vec::<String>::new(),
+        "her documents are not in the shared namespace"
+    );
+}
+
 /// A written document is embedded by one indexer round, and a search finds it
 /// by meaning: the query shares no word with the text, so only the vector pass
 /// can find it. Before the round there are no chunks, so nothing is found.
@@ -3599,6 +3668,88 @@ async fn a_turn_read_without_the_embedder_gets_its_vectors_later() {
         0,
         "and once"
     );
+}
+
+/// A turn enters the indexer's queue as it finishes, and one whose agent
+/// mounts no store only leaves it. When the agent mounts a store again, the
+/// backlog an indexer queues as it starts reads its history in (§11c.3).
+#[tokio::test]
+async fn the_history_of_an_agent_that_comes_to_mount_a_store_is_read_from_the_backlog() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    create_store(&fixture, &alice, "notes").await;
+    import_conversation(
+        &fixture,
+        &alice,
+        chrono::Utc::now() - chrono::Duration::days(1),
+        "I parked on level three, by the stairs.",
+    )
+    .await;
+    let org = OrgName::new(ORG).unwrap();
+    let mount = |generation: i64, mounts: Vec<MemoryMount>| {
+        let fixture = &fixture;
+        let org = &org;
+        async move {
+            let mut tx = fixture.store.org_tx(org).await.expect("a transaction");
+            daimyo_store::agents::upsert(
+                &mut tx,
+                ORG,
+                PROJECT,
+                "keeper",
+                &serde_json::to_value(agent_spec(PROJECT, OPERATION, &mounts)).unwrap(),
+                generation,
+                daimyo_store::mirror::Origin::Crd,
+            )
+            .await
+            .expect("the agent's spec is written");
+            tx.commit().await.expect("the spec commits");
+        }
+    };
+
+    mount(2, Vec::new()).await;
+    assert_eq!(
+        daimyo_engine::recall::index_pending(&fixture.engine, 100).await,
+        0,
+        "an agent that mounts no store has no recall"
+    );
+    assert_eq!(
+        daimyo_engine::recall::queue_backlog(&fixture.engine).await,
+        0,
+        "and the backlog owes it nothing"
+    );
+
+    mount(3, vec![user_write_mount("notes")]).await;
+    assert_eq!(
+        daimyo_engine::recall::index_pending(&fixture.engine, 100).await,
+        0,
+        "its turn had left the queue"
+    );
+    assert_eq!(
+        daimyo_engine::recall::queue_backlog(&fixture.engine).await,
+        1,
+        "the backlog queues it"
+    );
+    assert_eq!(
+        daimyo_engine::recall::queue_backlog(&fixture.engine).await,
+        0,
+        "once"
+    );
+    assert_eq!(
+        daimyo_engine::recall::index_pending(&fixture.engine, 100).await,
+        1,
+        "and it is read"
+    );
+    let found = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/recall:search?org={ORG}"),
+            Some(&alice),
+            Some(json!({ "query": "where did I park" })),
+        ))
+        .await;
+    assert_eq!(found.status(), StatusCode::OK);
+    let found = json_body(found).await;
+    assert!(found.to_string().contains("level three"), "{found}");
 }
 
 /// Sets the daily dream time of `notes` to the time of day of `began`, so

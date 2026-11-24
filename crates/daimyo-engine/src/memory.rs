@@ -220,8 +220,11 @@ pub struct SearchHit {
 /// The reciprocal rank fusion constant: a rank's weight is `1 / (K + rank)`.
 const RRF_K: f64 = 60.0;
 
-/// How many chunks each pass hands the reranker when one is configured.
-const RERANK_PER_PASS: i64 = 30;
+/// How many chunks each pass hands the reranker when one is configured: as
+/// recall does, for the same reason. On one person's 84 chunks, fifteen from
+/// each pass put the right document first for 84% of 168 questions and in
+/// the first two for 98%; thirty from each, 84% and 99%.
+const RERANK_PER_PASS: i64 = 15;
 
 /// One chunk a search found, before the hits are gathered by document.
 #[derive(Clone, Debug, PartialEq)]
@@ -958,6 +961,11 @@ pub(crate) async fn restore_in_namespace(
 /// snippet. A store whose embedder was unavailable when it was indexed, or
 /// whose embedding call fails now, is searched by text alone rather than not
 /// at all.
+///
+/// A task or session that names no person searches the namespace its own
+/// mount of the store maps to: the person it works for when the mount is
+/// per user. The `memory_search` tool names nobody, so until 2026-11-24 it
+/// searched the shared namespace of a per-user store and found nothing.
 pub async fn search(
     deps: &EngineDeps,
     principal: &Principal,
@@ -965,16 +973,16 @@ pub async fn search(
     query: &SearchQuery,
 ) -> Result<Vec<SearchHit>, Problem> {
     let org = principal.org().clone();
-    let row = authorize_request(
-        deps,
-        principal,
-        &org,
-        store,
-        query.user.as_deref(),
-        Action::MemoryRead,
-        None,
-    )
-    .await?;
+    let mounted_for = match (&query.user, principal) {
+        (None, Principal::Workload { .. }) => match task_mount(deps, principal, store).await? {
+            Some(mount) if mount.scope == memory::MemoryScope::PerUser => caller_sub(principal),
+            _ => None,
+        },
+        _ => None,
+    };
+    let user = query.user.as_deref().or(mounted_for.as_deref());
+    let row =
+        authorize_request(deps, principal, &org, store, user, Action::MemoryRead, None).await?;
     if !row.search {
         return Err(invalid(format!(
             "search is disabled for memory store {}: it was created with search off, \
@@ -986,7 +994,7 @@ pub async fn search(
     if text.is_empty() {
         return Err(invalid("a search needs a query".to_owned()));
     }
-    let namespace = requested_namespace(query.user.as_deref())?;
+    let namespace = requested_namespace(user)?;
     let prefix = match &query.path_prefix {
         Some(prefix) => memory::validate_prefix(prefix).map_err(|err| invalid(err.to_string()))?,
         None => String::new(),

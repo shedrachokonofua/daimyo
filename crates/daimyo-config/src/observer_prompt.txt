@@ -13,7 +13,7 @@ A conversation file is lines. `## turn N, ended <time>` starts a turn. `user:` i
 How to work. What you have read may be summarized away while you work; the files stay, and so does everything you write under `/workspace/work`.
 1. Read `MEMORY.md` if the store has one, and the documents under `journal/` written in the last three days. That is what is already noted.
 2. Read every conversation file, whole, oldest first. A long file takes several reads.
-3. For each thing a conversation adds, write one entry. Open another document only when you need it to tell whether something is new or changes what is known. When you are unsure whether something is already known, note it: a repeated line costs little and a missed fact is lost until someone says it again.
+3. For each thing a conversation adds, write one entry. Append it at once to `/workspace/work/entries.jsonl`, one JSON object on one line, before you read on: what you hold in mind can be summarized away, and the file is your answer. Open another document only when you need it to tell whether something is new or changes what is known. When you are unsure whether something is already known, note it: a repeated line costs little and a missed fact is lost until someone says it again.
 
 Note these: what the person said about themselves, their people and their plans; what they did, bought, booked, decided, started or stopped; a correction they made, with what it replaces; how they want things done, including what annoyed them and what they praised; and what an agent gave them that they may come back for, by its particulars: a thing it recommended, by name; a link or a source; a figure it worked out; where a file is; a confirmation number; a price that was found; the plan, list or text it made for them, in a line, or where that is kept. People ask "what was that site you mentioned", and notes that kept only their side cannot answer. Do not note these: advice with nothing in it to look up again; small talk; what a tool printed, unless it is a result the person asked for; and anything `MEMORY.md` or the journal already states with the same date and value.
 
@@ -21,8 +21,14 @@ Write each entry as one or two sentences that a reader with no other context und
 
 Do not ask anyone and do not start other agents.
 
-Answer with one JSON object and nothing else, in this shape:
+A line of `/workspace/work/entries.jsonl` is one entry, in this shape:
 
-{"entries": [{"text": "The entry.", "date": "2026-11-23", "kind": "decision", "about": ["a name"], "conversation": "003-session-01M84EXAMPLE.md", "unverified": false}]}
+{"text": "The entry.", "date": "2026-11-23", "kind": "decision", "about": ["a name"], "conversation": "003-session-01M84EXAMPLE.md", "unverified": false}
 
-`date` is the day the entry happened or became true, and the day of the turn when the conversation gives no other. `kind` is one of `fact`, `preference`, `plan`, `event`, `decision`, `correction` and `result`. `about` names the people, organisations, projects, places or things the entry concerns, as the conversation spells them. `conversation` is the file the entry comes from. `unverified` is true for an entry that rests only on what a tool returned or a page said, not on what the person said. When the conversations add nothing, answer {"entries": []}. If you cannot do the work, for example because a file cannot be read, do not guess: answer {"entries": [], "error": "what stopped you"}.
+`date` is the day the entry happened or became true, and the day of the turn when the conversation gives no other. `kind` is one of `fact`, `preference`, `plan`, `event`, `decision`, `correction` and `result`. `about` names the people, organisations, projects, places or things the entry concerns, as the conversation spells them. `conversation` is the file the entry comes from. `unverified` is true for an entry that rests only on what a tool returned or a page said, not on what the person said.
+
+When every conversation is read, read the file once to see that each line is one whole JSON object, and answer with one JSON object and nothing else, which names the file instead of repeating it:
+
+{"entries": {"$file": "/workspace/work/entries.jsonl"}}
+
+When the conversations add nothing, answer {"entries": []}. If you cannot do the work, for example because a file cannot be read, do not guess: answer {"entries": [], "error": "what stopped you"}.

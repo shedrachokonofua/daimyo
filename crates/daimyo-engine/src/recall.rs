@@ -73,17 +73,19 @@ pub struct RecallHit {
 /// How many turns are embedded at once.
 const EMBED_CONCURRENCY: usize = 8;
 
-/// What one pass over the owed turns did.
+/// What one pass over the queue did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Pass {
+    /// Turns taken from the queue, wanted by the index or not.
+    taken: usize,
     /// Turns read into the index.
     indexed: u64,
     /// Of those, the turns whose embedding could not be had.
     degraded: u64,
 }
 
-/// One round of the recall indexer: reads the finished turns the index owes,
-/// batch after batch until none is owed or `budget` has passed, then gives
+/// One round of the recall indexer: reads the queue of finished turns,
+/// batch after batch until it is empty or `budget` has passed, then gives
 /// vectors to turns an earlier round had to index without them. Returns how
 /// many turns it read and how many it gave vectors.
 ///
@@ -98,7 +100,7 @@ pub async fn round(deps: &EngineDeps, batch: i64, budget: std::time::Duration) -
         let embedder_up = pass.degraded == 0;
         // A short batch is the end of the queue. With the embedder down the
         // rest waits a round, so that as few turns as can be are left to heal.
-        let full = i64::try_from(pass.indexed).is_ok_and(|read| read >= batch);
+        let full = i64::try_from(pass.taken).is_ok_and(|taken| taken >= batch);
         if !full || !embedder_up || started.elapsed() >= budget {
             break embedder_up;
         }
@@ -111,37 +113,69 @@ pub async fn round(deps: &EngineDeps, batch: i64, budget: std::time::Duration) -
     (indexed, healed)
 }
 
-/// Reads the finished turns the index owes, one batch. Returns how many it
-/// read.
+/// Queues the finished turns the index would want and the ledger lacks
+/// (§11c.3), which an indexer does once when it starts: the trigger queues a
+/// turn as it finishes, and this finds what it could not, the history of an
+/// agent that came to mount a store later. Returns how many it queued.
+pub async fn queue_backlog(deps: &EngineDeps) -> u64 {
+    let queued = async {
+        let mut tx = deps.store.engine_tx().await?;
+        let queued = rows::queue_backlog(&mut tx).await?;
+        tx.commit().await?;
+        Ok::<u64, daimyo_store::StoreError>(queued)
+    }
+    .await;
+    match queued {
+        Ok(queued) => queued,
+        Err(err) => {
+            warn!(error = %err, "the recall indexer could not queue its backlog");
+            0
+        }
+    }
+}
+
+/// Reads one batch of the queue. Returns how many turns it read into the
+/// index.
 ///
-/// A turn that fails is logged and left for the next round: the ledger has
-/// no row for it, so nothing has to be remembered about it. A turn whose
-/// embedding could not be had is indexed with empty vectors, found by full
-/// text alone, and marked for [`embed_pending`].
+/// A turn the index does not want (its agent mounts no store, its
+/// conversation has no owner, or the ledger has it) only leaves the queue.
+/// A turn that fails is logged and stays queued for the next round. A turn
+/// whose embedding could not be had is indexed with empty vectors, found by
+/// full text alone, and marked for [`embed_pending`].
 pub async fn index_pending(deps: &EngineDeps, limit: i64) -> u64 {
     index_pass(deps, limit).await.indexed
 }
 
-/// One batch of [`index_pending`], with how many turns went in unembedded.
+/// One batch of [`index_pending`], with how many turns it took from the
+/// queue and how many went in unembedded.
 async fn index_pass(deps: &EngineDeps, limit: i64) -> Pass {
-    let owed = {
-        let mut tx = match deps.store.engine_tx().await {
-            Ok(tx) => tx,
-            Err(err) => {
-                warn!(error = %err, "the recall indexer could not open a transaction");
-                return Pass::default();
-            }
-        };
-        match rows::list_unindexed(&mut tx, limit).await {
-            Ok(owed) => owed,
-            Err(err) => {
-                warn!(error = %err, "the recall indexer could not list turns");
-                return Pass::default();
-            }
+    let queued = async {
+        let mut tx = deps.store.engine_tx().await?;
+        let queued = rows::list_unindexed(&mut tx, limit).await?;
+        let unwanted: Vec<String> = queued
+            .iter()
+            .filter(|turn| !turn.owed)
+            .map(|turn| turn.task_id.clone())
+            .collect();
+        rows::dequeue(&mut tx, &unwanted).await?;
+        tx.commit().await?;
+        Ok::<Vec<rows::UnindexedTurn>, daimyo_store::StoreError>(queued)
+    }
+    .await;
+    let queued = match queued {
+        Ok(queued) => queued,
+        Err(err) => {
+            warn!(error = %err, "the recall indexer could not read its queue");
+            return Pass::default();
         }
     };
+    let mut pass = Pass {
+        taken: queued.len(),
+        ..Pass::default()
+    };
+    let owed: Vec<rows::UnindexedTurn> = queued.into_iter().filter(|turn| turn.owed).collect();
     // The embedder is the slow part, so the turns are embedded several at a
-    // time and written one after another in the order they ended.
+    // time and written one after another in the order they were queued.
     let mut embedded: Vec<Vec<rows::TurnChunk>> = Vec::with_capacity(owed.len());
     for group in owed.chunks(EMBED_CONCURRENCY) {
         let texts: Vec<Vec<String>> = group
@@ -163,12 +197,12 @@ async fn index_pass(deps: &EngineDeps, limit: i64) -> Pass {
             );
         }
     }
-    let mut pass = Pass::default();
     for (turn, chunks) in owed.iter().zip(embedded) {
         let degraded = chunks.iter().any(|chunk| chunk.embedding.is_empty());
         let written = async {
             let mut tx = deps.store.engine_tx().await?;
             let recorded = rows::index_turn(&mut tx, turn, chunks).await?;
+            rows::dequeue(&mut tx, std::slice::from_ref(&turn.task_id)).await?;
             tx.commit().await?;
             Ok::<bool, daimyo_store::StoreError>(recorded)
         }
@@ -256,10 +290,13 @@ fn turn_text(owner: &str, input: &Value, result: Option<&Value>) -> String {
 }
 
 /// How many passages each pass hands the reranker when one is configured.
-/// On one person's index, reranking thirty from each pass put the turn that
-/// answered a question in the first eight for 93% of 85 questions; the fused
-/// order of the same passes, 82%.
-const RERANK_PER_PASS: i64 = 30;
+/// The reranker's time is in proportion to what it reads. On one person's
+/// index, with 85 questions, reranking fifteen from each pass put the turn
+/// that answered in the first eight for 91% and first for 71%; thirty from
+/// each, 93% and 72%, and a search of the live server then took 6.2 seconds
+/// at the median, most of it the reranker's on a GPU that also served chat;
+/// the fused order of the passes, 84% and 55%.
+const RERANK_PER_PASS: i64 = 15;
 
 /// Searches the caller's own past conversations (§11c.3).
 ///

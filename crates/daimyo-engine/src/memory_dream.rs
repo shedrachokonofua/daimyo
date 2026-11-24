@@ -1496,6 +1496,38 @@ async fn live_body(
     Ok(Some(String::from_utf8_lossy(&body).into_owned()))
 }
 
+/// The observer's entries (§11c.3): the list its answer carries, or the
+/// text of the file it kept them in, which is a JSON array or one JSON
+/// object a line. A line that is not an object fails the observation, which
+/// is retried: an entry dropped here would be a fact nobody noted.
+fn entries_of(result: &Value) -> Result<std::borrow::Cow<'_, [Value]>, String> {
+    match result.get("entries") {
+        Some(Value::Array(entries)) => Ok(std::borrow::Cow::Borrowed(entries)),
+        Some(Value::String(text)) => {
+            if let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(text) {
+                return Ok(std::borrow::Cow::Owned(entries));
+            }
+            let mut entries = Vec::new();
+            for (number, line) in text.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(line) {
+                    Ok(entry @ Value::Object(_)) => entries.push(entry),
+                    _ => {
+                        return Err(format!(
+                            "line {} of the observer's entries is not a JSON object",
+                            number + 1
+                        ));
+                    }
+                }
+            }
+            Ok(std::borrow::Cow::Owned(entries))
+        }
+        _ => Err("the observer result has no entries".to_owned()),
+    }
+}
+
 /// The candidate set of an observation (§11c.3): one write of today's
 /// journal, `journal/<yyyy-mm-dd>.md` by the store's upkeep time zone, with
 /// the observer's entries appended as lines. Empty when the observer noted
@@ -1512,10 +1544,7 @@ async fn observed_candidates(
             "the observer could not note the conversations: {error}"
         ));
     }
-    let entries = result
-        .get("entries")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "the observer result has no entries".to_owned())?;
+    let entries = entries_of(result)?;
     let org = OrgName::new(dream.org_id.as_str()).map_err(|err| err.to_string())?;
     let store = load_store(deps, &org, &dream.store)
         .await
@@ -1530,7 +1559,7 @@ async fn observed_candidates(
         .format("%Y-%m-%d")
         .to_string();
     let mut lines: Vec<String> = Vec::new();
-    for entry in entries {
+    for entry in entries.iter() {
         if let Some(line) = journal_line(entry, &day)
             && !lines.contains(&line)
         {
@@ -2752,6 +2781,29 @@ mod tests {
         );
         assert_eq!(journal_line(&json!({"text": "  "}), day), None);
         assert_eq!(journal_line(&json!({"date": day}), day), None);
+    }
+
+    /// The observer's entries come as the list, as the text of a file with
+    /// one object a line, or as the text of a JSON array; a line that is no
+    /// object is an error, not a skipped fact.
+    #[test]
+    fn an_observers_entries_are_read_from_a_list_or_from_a_files_text() {
+        let listed = json!({"entries": [{"text": "One."}]});
+        assert_eq!(entries_of(&listed).unwrap().len(), 1);
+        let lines =
+            json!({"entries": "{\"text\": \"One.\"}\n\n{\"text\": \"Two, with a\\nbreak.\"}\n"});
+        let read = entries_of(&lines).unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[1]["text"], json!("Two, with a\nbreak."));
+        let array = json!({"entries": "[{\"text\": \"One.\"}, {\"text\": \"Two.\"}]"});
+        assert_eq!(entries_of(&array).unwrap().len(), 2);
+        assert_eq!(entries_of(&json!({"entries": ""})).unwrap().len(), 0);
+        let cut = json!({"entries": "{\"text\": \"One.\"}\n{\"text\": \"Tw"});
+        assert_eq!(
+            entries_of(&cut).unwrap_err(),
+            "line 2 of the observer's entries is not a JSON object"
+        );
+        assert!(entries_of(&json!({})).is_err());
     }
 
     #[test]
