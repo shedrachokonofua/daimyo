@@ -4,7 +4,7 @@
 #   prepare — the CI base image (deploy/ci), rebuilt when its inputs change.
 #   check   — fmt, clippy -D warnings, SQLX_OFFLINE build.
 #   test    — cargo test --workspace, split across rust-test and
-#             rust-test-engine, against postgres:17 + nats from the CI image +
+#             rust-test-engine, against PostgreSQL 17 with pgvector + nats from the CI image +
 #             rustfs S3 services; pytest for the Python SDK; bun test + tsc
 #             for the TypeScript SDK.
 #   images  — buildah builds of the deployable images (server, sidecar, CLI,
@@ -185,7 +185,8 @@ build:ci:
     - job: build:ci
       optional: true
 
-# rust-test and rust-test-engine both talk to postgres:17 and rustfs, and
+# rust-test and rust-test-engine both talk to PostgreSQL 17 (the pgvector
+# image: migration 0067 creates the extension) and rustfs, and
 # both start nats-server from the CI image. The template is pull-only: the
 # two jobs compile the same workspace into one cache, so only rust-test
 # pushes it.
@@ -203,7 +204,7 @@ build:ci:
       - .cargo-target/
     policy: pull
   services:
-    - name: postgres:17
+    - name: pgvector/pgvector:pg17-trixie
       alias: postgres
     - name: rustfs/rustfs:latest
       alias: minio

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Dev stack without Docker (Coder workspaces): PostgreSQL 17, NATS JetStream and a
-# SeaweedFS S3 gateway as user processes from nixpkgs, on the same ports and
-# credentials as deploy/dev/compose.yaml.
+# Dev stack without Docker (Coder workspaces): PostgreSQL 17 with pgvector, NATS
+# JetStream and a SeaweedFS S3 gateway as user processes from nixpkgs, on the
+# same ports and credentials as deploy/dev/compose.yaml.
 #
 # Cluster mode (DAIMYO_DEV_SERVICES=cluster) runs those services in the cluster
 # instead, from deploy/dev/k8s (kustomize) in namespace daimyo-dev. `up` applies
@@ -31,7 +31,8 @@ NS=daimyo-dev
 PG_HOST="daimyo-dev-pg.${NS}.svc.cluster.local"
 NATS_HOST="daimyo-dev-nats.${NS}.svc.cluster.local"
 S3_HOST="daimyo-dev-s3.${NS}.svc.cluster.local"
-PKGS=(nixpkgs#postgresql_17 nixpkgs#nats-server nixpkgs#seaweedfs)
+# PostgreSQL comes from this repo's flake, which adds pgvector to it.
+PKGS=("$ROOT#postgres" nixpkgs#nats-server nixpkgs#seaweedfs)
 
 in_nix() { nix shell "${PKGS[@]}" -c "$@"; }
 

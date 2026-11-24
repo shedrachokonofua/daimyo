@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT path, chunk, version,\n               (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)\n                FROM unnest(embedding, $6::real[]) AS terms(x, y))::float8 AS \"score!\",\n               left(content, 240) AS \"snippet!\", content\n        FROM memory_chunks\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4\n          AND cardinality(embedding) = cardinality($6::real[])\n          AND cardinality(embedding) > 0\n        ORDER BY (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)\n                  FROM unnest(embedding, $6::real[]) AS terms(x, y)) DESC,\n                 path, chunk\n        LIMIT $5\n        ",
+  "query": "\n        WITH asked AS MATERIALIZED (SELECT $6::real[]::vector AS embedding)\n        SELECT path, chunk, version,\n               embedding <=> (SELECT embedding FROM asked) AS \"distance!\",\n               left(content, 240) AS \"snippet!\", content\n        FROM memory_chunks\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4\n          AND embedding_dims = cardinality($6::real[])\n        ORDER BY 4, path, chunk\n        LIMIT $5\n        ",
   "describe": {
     "columns": [
       {
@@ -38,7 +38,7 @@
       },
       {
         "ordinal": 3,
-        "name": "score!",
+        "name": "distance!",
         "type_info": "Float8",
         "origin": "Expression"
       },
@@ -79,5 +79,5 @@
       false
     ]
   },
-  "hash": "bf23a03c6d5734a4bb88af727d9163ebf6be718f5917bdaf700df19bfe615779"
+  "hash": "be293b18c57a4ed98e493955d7c2951815c611cfb73995d550e202091adff467"
 }

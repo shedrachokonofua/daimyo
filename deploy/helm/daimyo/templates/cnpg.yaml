@@ -66,6 +66,31 @@ spec:
   {{- with .Values.cnpg.extraSpec }}
   {{- toYaml . | nindent 2 }}
   {{- end }}
+{{- with .Values.cnpg.extensions }}
+---
+# The extensions the migrations need and the database's owner, who is no
+# superuser, cannot create (`vector`, migration 0067). The operator creates
+# them in the bootstrap database, which this object adopts and, with
+# `retain`, never drops.
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: {{ $.Values.cnpg.clusterName }}-{{ $.Values.cnpg.database }}
+  labels:
+    {{- include "daimyo.labels" $ | nindent 4 }}
+spec:
+  cluster:
+    name: {{ $.Values.cnpg.clusterName }}
+  name: {{ $.Values.cnpg.database }}
+  owner: {{ $.Values.cnpg.owner }}
+  ensure: present
+  databaseReclaimPolicy: retain
+  extensions:
+    {{- range . }}
+    - name: {{ . }}
+      ensure: present
+    {{- end }}
+{{- end }}
 {{- if .Values.cnpg.backup.enabled }}
 ---
 # WAL archiving alone cannot be restored without a base backup to replay it

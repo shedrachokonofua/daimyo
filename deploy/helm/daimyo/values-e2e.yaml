@@ -123,8 +123,8 @@ cnpg:
 devPostgres:
   enabled: true
   image:
-    repository: postgres
-    tag: "17"
+    repository: pgvector/pgvector
+    tag: "pg17-trixie"
   storageSize: 1Gi
   password: daimyo
 

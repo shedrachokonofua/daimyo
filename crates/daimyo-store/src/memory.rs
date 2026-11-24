@@ -838,7 +838,7 @@ pub async fn replace_chunks(
             r#"
             INSERT INTO memory_chunks
                 (org_id, store, namespace, path, chunk, version, content, embedding)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8::real[], '{}'::real[])::vector)
             "#,
             org_id,
             store,
@@ -1080,12 +1080,25 @@ pub struct VectorHit {
     pub content: String,
 }
 
+/// The cosine similarity of two vectors from pgvector's cosine distance of
+/// them. A vector of zeros has no direction and its distance is no number;
+/// it is similar to nothing.
+pub(crate) fn similarity(distance: f64) -> f64 {
+    if distance.is_nan() {
+        0.0
+    } else {
+        1.0 - distance
+    }
+}
+
 /// The vector pass of a hybrid search (§11c.3).
 ///
-/// There is no ANN index — the platform's PostgreSQL ships no pgvector — so
-/// the cosine is computed over the store's chunks and the best `limit` come
-/// back. A chunk whose embedding is empty (the embedder was unavailable when
-/// it was indexed) or of another dimension is left out.
+/// The search is exact: pgvector's cosine distance (migration 0067) is
+/// worked out for every chunk of the namespace, with no index standing in
+/// for them, and the best `limit` come back. A chunk with no embedding (the
+/// embedder was unavailable when it was indexed) or one of another
+/// dimension is left out. The query has the shape of
+/// [`crate::transcripts::search_vector`], for its reasons.
 pub async fn search_vector(
     conn: &mut PgConnection,
     org_id: &str,
@@ -1095,20 +1108,21 @@ pub async fn search_vector(
     limit: i64,
     embedding: Vec<f32>,
 ) -> Result<Vec<VectorHit>> {
+    // A vector has at least one dimension, so an empty one is no query.
+    if embedding.is_empty() {
+        return Ok(Vec::new());
+    }
     let prefix = format!("{path_prefix}%");
     let rows = sqlx::query!(
         r#"
+        WITH asked AS MATERIALIZED (SELECT $6::real[]::vector AS embedding)
         SELECT path, chunk, version,
-               (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)
-                FROM unnest(embedding, $6::real[]) AS terms(x, y))::float8 AS "score!",
+               embedding <=> (SELECT embedding FROM asked) AS "distance!",
                left(content, 240) AS "snippet!", content
         FROM memory_chunks
         WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4
-          AND cardinality(embedding) = cardinality($6::real[])
-          AND cardinality(embedding) > 0
-        ORDER BY (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)
-                  FROM unnest(embedding, $6::real[]) AS terms(x, y)) DESC,
-                 path, chunk
+          AND embedding_dims = cardinality($6::real[])
+        ORDER BY 4, path, chunk
         LIMIT $5
         "#,
         org_id,
@@ -1121,16 +1135,17 @@ pub async fn search_vector(
     .fetch_all(conn)
     .await?;
     // A chunk with no similarity to the query is no match, so it is dropped
-    // here rather than ranked into the results: the SQL orders by similarity,
-    // so every positive one comes before any zero.
+    // here rather than ranked into the results: the SQL orders by distance,
+    // so every positive similarity comes before any that is not.
     Ok(rows
         .into_iter()
-        .filter(|row| row.score > 0.0)
-        .map(|row| VectorHit {
+        .map(|row| (similarity(row.distance), row))
+        .filter(|(score, _)| *score > 0.0)
+        .map(|(score, row)| VectorHit {
             path: row.path,
             chunk: row.chunk,
             version: row.version,
-            score: row.score,
+            score,
             snippet: row.snippet,
             content: row.content,
         })

@@ -40,7 +40,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: postgres
-          image: postgres:17
+          # postgres:17 with pgvector, which migration 0067 creates.
+          image: pgvector/pgvector:pg17-trixie
           args:
             - -c
             - max_connections=400

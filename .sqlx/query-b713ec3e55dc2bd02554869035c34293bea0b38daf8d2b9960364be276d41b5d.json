@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO transcript_chunks\n                (org_id, project, agent, owner, kind, conversation, task_id, at, chunk,\n                 content, embedding)\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,\n                    NULLIF($11::real[], '{}'::real[])::vector)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Int4",
+        "Text",
+        "Float4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b713ec3e55dc2bd02554869035c34293bea0b38daf8d2b9960364be276d41b5d"
+}

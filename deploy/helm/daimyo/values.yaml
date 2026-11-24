@@ -509,16 +509,25 @@ cnpg:
   # -- Databases/roles created at bootstrap: the owner plus the RLS roles.
   database: daimyo
   owner: daimyo
+  # -- Extensions the chart has CloudNativePG create in `database`, through a
+  # `Database` object (operator 1.26 or later). The migrations need `vector`
+  # (0067) and the owner, no superuser, cannot create it. It has to exist
+  # before a server with that migration runs: on an upgrade, release the
+  # chart once with the previous server image first (docs/ops/upgrades.md).
+  # An empty list renders no `Database` object.
+  extensions:
+    - vector
   # -- Full Cluster spec override (merged over the fields above).
   extraSpec: {}
 
 # -- In-chart PostgreSQL StatefulSet used when `cnpg.enabled=false`
-# (values-dev.yaml). Never enabled alongside CNPG.
+# (values-dev.yaml). Never enabled alongside CNPG. The image is postgres:17
+# with pgvector, which migration 0067 creates as the image's superuser.
 devPostgres:
   enabled: false
   image:
-    repository: postgres
-    tag: "17"
+    repository: pgvector/pgvector
+    tag: "pg17-trixie"
   storageSize: 5Gi
   # -- Password for the `daimyo`, `daimyo_api`, `daimyo_engine` roles.
   password: daimyo

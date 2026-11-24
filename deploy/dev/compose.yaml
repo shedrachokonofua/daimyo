@@ -1,6 +1,7 @@
 services:
   postgres:
-    image: postgres:17
+    # postgres:17 with the pgvector extension, which migration 0067 creates.
+    image: pgvector/pgvector:pg17-trixie
     container_name: daimyo-postgres
     environment:
       POSTGRES_USER: daimyo

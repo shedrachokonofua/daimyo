@@ -5,9 +5,53 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
-## Search that finds it, and an indexer that does not stop (0065)
+## Embeddings as pgvector (0067)
 
-Two releases on aether on 2026-11-24, both of the server image alone.
+Migration 0067 turns `memory_chunks.embedding` and
+`transcript_chunks.embedding` from `real[]` into pgvector's `vector`, adds
+`embedding_dims` beside each, and creates the extension when it may. A
+search stays exact: it measures every chunk the caller may read, by the
+extension's distance and no longer by a cosine written in SQL.
+
+**The database needs pgvector 0.5 or later, and the extension has to exist
+before the migration runs unless the migrating role is a superuser.**
+`CREATE EXTENSION vector` is not open to a database's owner.
+
+- **CloudNativePG** (`cnpg.enabled`). The operand image ships pgvector. The
+  chart renders a `Database` object (`cnpg.extensions`, default
+  `[vector]`; operator 1.26 or later) that has the operator create the
+  extension in the bootstrap database, which it adopts and never drops
+  (`databaseReclaimPolicy: retain`). On an upgrade the migration runs in
+  the pre-upgrade hook, before the release's objects are applied, so the
+  object must be there from an earlier release: **upgrade the chart once
+  with the previous server image, see `kubectl get database` report
+  `APPLIED true`, then upgrade the server image.** Done the other way
+  round the hook fails with `permission denied to create extension
+  "vector"` and the release rolls back with nothing changed.
+- **The chart's dev PostgreSQL, `deploy/dev` and CI** run
+  `pgvector/pgvector:pg17-trixie`, PostgreSQL 17 on the base the
+  `postgres:17` image has, and migrate as its superuser. A dev database
+  already running `postgres:17` keeps its data when its image is changed.
+- **Any other PostgreSQL**: install pgvector and run `CREATE EXTENSION
+  vector` in the database as a superuser first.
+
+**During the upgrade.** 0067 rewrites both tables under a lock (6 seconds
+on a dev database with a few thousand chunks). Between the hook and the
+end of the rollout a server of the release before still runs: its vector
+pass is written for `real[]` and fails on the new column, so a
+`memory_search` or `recall_search` it serves is an error until its pod is
+replaced, and a chunk it indexes without an embedding is refused and
+indexed again by its successor.
+
+**Rollback** is not a matter of the image: a server before 0067 cannot
+search the new columns. Restore the database, or turn the columns back by
+hand (`ALTER COLUMN embedding TYPE real[] USING embedding::real[]`, the
+`'{}'` default and `NOT NULL` after filling the missing ones, and drop
+`embedding_dims`).
+
+## Search that finds it, and an indexer that does not stop (0065, 0066)
+
+Three releases on aether on 2026-11-24, each of the server image alone.
 
 Helm revision 142, 03:30 UTC (aether `c0bc615`): server
 `7cbc5268de4ddd03de28f69b88aee58d0e6f08d6`
@@ -89,9 +133,47 @@ main pipeline 17364 green). The plan changed the server pin alone.
   4,800 of the operator's chunks (measured alone, on an idle database). It
   has no index and grows with a person's history.
 
-Rollback of either was not tried. 142 needs only the earlier server pin
-and the two values removed. 143's schema is read by a 142 server as said
-above.
+Helm revision 144, 09:53 UTC (aether `97667f2`): server
+`687283e612c6330b9c4a2e9ca4716cb55664b4f0`
+(`sha256:532c595f7b9ab7ce545330421d2c8b776b839ef1933cac24db93084834e1d0e0`,
+main pipeline 17483 green). The plan changed the server pin alone. It
+answers the first nightly eval on the corrected image (07:10 UTC, on 143:
+memory 57/58, observed 58/58, canary clean), in which four cases never
+reached a question.
+
+**What changes in 144.**
+
+- **A dream's turns** (0066). Starting a dream or an observation listed
+  the bucket under the prefix of every agent that mounts the store and read
+  the task row of each object. In org `qa`, whose test agent had 25,000
+  tasks, every start took 35 to 45 seconds for a person with five turns,
+  and two timed out at the harness's 120 seconds when the object store
+  also stalled. The turns are now read from `tasks`, a person's through
+  `sessions_owner_idx` and `tasks_starter_idx`, and each archive by its
+  key.
+- **No `ask_user` for a memory agent.** The dreamer, the checker and the
+  observer are not given the built-in MCP server. Two observers of that
+  run ended by asking a question, which fails the observation.
+
+**Seen after 144**, each on the live cluster:
+
+- `_sqlx_migrations` holds 66 and both indexes exist.
+- Two canary cases through both memory arms from a workstation (run
+  `v144-0455`): 4/4 and 4/4, none errored, no leak. The six
+  `POST …:dream` requests of the run took 0.4 to 1.8 seconds.
+- The pod of a `memory-observer` task had no `DAIMYO_MCP_SERVERS`; the
+  pod of a `memory-keeper` task beside it named the `daimyo` server.
+
+Before 144, and on 143: the first dream the engine started by itself for
+the operator's namespace, at 09:00:54 UTC. The dreamer answered in 10 min
+51 s for $2.56 with twelve candidates (`MEMORY.md`, new; nine documents;
+the journal of the day before, deleted once filed; `kept.md`), the checker
+in 3 min for $0.85, and the set was applied at 09:14:52. The indexer then
+owed nothing: the deleted journal left its queue.
+
+Rollback of none was tried. 142 needs only the earlier server pin and the
+two values removed. 143's schema is read by a 142 server as said above,
+and 144's indexes by any.
 
 ## Memory that notes, indexes and recalls (0062, 0063, 0064)
 
@@ -1160,6 +1242,11 @@ install the `<cluster>-rw` Service exists only once the Cluster has bootstrapped
 lock for the migration run, so replicas that start together apply the
 migrations one at a time. A failed migration crash-loops the server pods;
 `kubectl logs deploy/<release>-daimyo-server` shows the error.
+
+Migration 0067 needs the `vector` extension (see "Embeddings as pgvector"
+above). With `cnpg.enabled` the chart's `Database` object has the operator
+create it; a server pod that reaches 0067 before the operator has done so
+fails there and restarts until it exists.
 
 ## The upgrade
 

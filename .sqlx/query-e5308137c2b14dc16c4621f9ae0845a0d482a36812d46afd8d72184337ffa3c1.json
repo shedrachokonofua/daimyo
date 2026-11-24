@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE transcript_chunks SET embedding = NULLIF($3::real[], '{}'::real[])::vector WHERE task_id = $1 AND chunk = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4",
+        "Float4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e5308137c2b14dc16c4621f9ae0845a0d482a36812d46afd8d72184337ffa3c1"
+}
