@@ -316,7 +316,15 @@ pub struct Hit {
 /// Rarity is what carries a question: on one person's index of 4,774 chunks,
 /// ranking by frequency and closeness alone (`ts_rank_cd`) put the turn that
 /// answered a question in the first eight for 36% of 85 questions, because
-/// "say", "take" and "night" outvoted "pharmacist"; this ranking, 72%.
+/// a few common words outvoted the one rare word that named the thing; this
+/// ranking, 72%.
+///
+/// Every step of the query is `MATERIALIZED`, which fixes its plan: each is
+/// worked out once, in the order written. Left to the planner, the steps
+/// that are read once are folded into their reader, and the plan it keeps
+/// for a prepared statement after five uses counted the scope again for
+/// every matched chunk: 8.7 seconds where the first five took 0.12, on
+/// every connection of the pool in turn (2026-11-24).
 pub async fn search_lexical(
     conn: &mut PgConnection,
     scope: &Scope<'_>,
@@ -325,7 +333,7 @@ pub async fn search_lexical(
 ) -> Result<Vec<Hit>> {
     let rows = sqlx::query!(
         r#"
-        WITH terms AS (
+        WITH terms AS MATERIALIZED (
             SELECT lexeme AS term FROM unnest(to_tsvector('english', $6))
         ),
         scope AS MATERIALIZED (
@@ -336,25 +344,25 @@ pub async fn search_lexical(
               AND ($4::timestamptz IS NULL OR c.at >= $4)
               AND ($5::timestamptz IS NULL OR c.at < $5)
         ),
-        total AS (SELECT count(*)::float8 AS n FROM scope),
-        matched AS (
+        total AS MATERIALIZED (SELECT count(*)::float8 AS n FROM scope),
+        matched AS MATERIALIZED (
             SELECT s.task_id, s.chunk, t.term
             FROM terms t
             JOIN scope s ON s.tsv @@ quote_literal(t.term)::tsquery
         ),
-        weight AS (
+        weight AS MATERIALIZED (
             SELECT m.term,
                    ln(1 + (total.n - count(*)::float8 + 0.5) / (count(*)::float8 + 0.5)) AS idf
             FROM matched m, total
             GROUP BY m.term, total.n
         ),
-        scored AS (
+        scored AS MATERIALIZED (
             SELECT m.task_id, m.chunk, sum(w.idf)::float8 AS score
             FROM matched m
             JOIN weight w USING (term)
             GROUP BY m.task_id, m.chunk
         ),
-        every AS (
+        every AS MATERIALIZED (
             SELECT string_agg(quote_literal(term), ' | ')::tsquery AS query FROM terms
         )
         SELECT s.task_id AS "task_id!", s.chunk AS "chunk!", s.agent AS "agent!",

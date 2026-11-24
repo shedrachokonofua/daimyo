@@ -1001,7 +1001,7 @@ pub async fn search_lexical(
     let prefix = format!("{path_prefix}%");
     let rows = sqlx::query!(
         r#"
-        WITH terms AS (
+        WITH terms AS MATERIALIZED (
             SELECT lexeme AS term FROM unnest(to_tsvector('english', $5))
         ),
         scope AS MATERIALIZED (
@@ -1009,25 +1009,25 @@ pub async fn search_lexical(
             FROM memory_chunks
             WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4
         ),
-        total AS (SELECT count(*)::float8 AS n FROM scope),
-        matched AS (
+        total AS MATERIALIZED (SELECT count(*)::float8 AS n FROM scope),
+        matched AS MATERIALIZED (
             SELECT s.path, s.chunk, t.term
             FROM terms t
             JOIN scope s ON s.tsv @@ quote_literal(t.term)::tsquery
         ),
-        weight AS (
+        weight AS MATERIALIZED (
             SELECT m.term,
                    ln(1 + (total.n - count(*)::float8 + 0.5) / (count(*)::float8 + 0.5)) AS idf
             FROM matched m, total
             GROUP BY m.term, total.n
         ),
-        scored AS (
+        scored AS MATERIALIZED (
             SELECT m.path, m.chunk, sum(w.idf)::float8 AS score
             FROM matched m
             JOIN weight w USING (term)
             GROUP BY m.path, m.chunk
         ),
-        every AS (
+        every AS MATERIALIZED (
             SELECT string_agg(quote_literal(term), ' | ')::tsquery AS query FROM terms
         )
         SELECT s.path AS "path!", s.chunk AS "chunk!", s.version AS "version!",
