@@ -5,6 +5,48 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## One search of documents and of what was said
+
+Released on aether 2026-11-24 at 16:03 UTC, Helm revision 151 (aether
+`d4d5f0e`): server and sidecar `a4ecc328ac840b0269b83f047c10e89668c59649`
+(server
+`sha256:f3cfbaf0c46986746394014549d75672a1aa3d4257ce2811ee81219c93ff9391`,
+sidecar
+`sha256:ee274213a6ef95c25eb509f55a774a13329ed25ecd28d8cfb2cccafd8154fa28`;
+main pipeline 17600, every check and both builds green). No migration. The
+plan changed the two image pins alone.
+
+**What changes.** The sidecar's `memory_search` asks the recall route with
+the same query and answers its four best passages as `conversations`
+beside the store's `items` (§11c.3, Search). The tool descriptions and the
+note in a harness agent's system prompt say which search is which, so every
+agent that mounts a store compiles to a new revision. The sidecar's part
+reaches pods started after the release.
+
+**Why**, measured on one person's history with local models (a
+`qwen3.8-27b` wrote the questions and judged, the server searched):
+
+- 500 turns were read for lasting facts the person had stated; 129 came
+  back and a second pass kept the 89 that were specific. Each was looked
+  for where an agent looks. In the index every agent starts with: 17. In
+  the index or the two best documents of a `memory_search`: 40. In the
+  eight best passages of a `recall_search`: 77. In either: 83. Anywhere in
+  the full text of the store's 13 documents: 54, so a consolidation had
+  kept six in ten of what the person had said of lasting things and four
+  in ten were only in the conversations.
+- A first form of this test had a model answer from each context and a
+  second grade the answer. It is void: the answering model said it did not
+  know for 97 of 129 questions whose answer stood in its context for 60.
+
+**Seen after the upgrade**, each on the live cluster:
+
+- All 70 agents `Ready`; `orion`, `researcher` and `dev` got a revision at
+  16:04 whose compiled prompt carries the new note.
+- A `researcher` task as the operator called `memory_search` once and
+  reported the answer's keys as `items` and `conversations`, nine documents
+  and four passages, a passage's keys `at`, `agent`, `kind`,
+  `conversation`, `task`, `score`, `text`.
+
 ## Tool files and mounts
 
 Not released when this was written (branch `feat/tool-files`, 2026-11-24).
