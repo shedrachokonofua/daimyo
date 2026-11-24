@@ -8,7 +8,7 @@ are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 ## One search of documents and of what was said
 
 Released on aether 2026-11-24 at 16:03 UTC, Helm revision 151 (aether
-`d4d5f0e`): server and sidecar `a4ecc328ac840b0269b83f047c10e89668c59649`
+`b8932d5`): server and sidecar `a4ecc328ac840b0269b83f047c10e89668c59649`
 (server
 `sha256:f3cfbaf0c46986746394014549d75672a1aa3d4257ce2811ee81219c93ff9391`,
 sidecar
@@ -90,7 +90,7 @@ upstreams, the manifests by the launcher's tests.
 ## A search that stays fast, and a start that was dropped
 
 Released on aether 2026-11-24 at 13:11 UTC, Helm revision 147 (aether
-`dcee568`): server `59074db60ca28cc0b229f2a6f2818b572a88bc10`
+`09c0ee3`): server `59074db60ca28cc0b229f2a6f2818b572a88bc10`
 (`sha256:82111accd316509c7ffa52fe3340cb5a28d0541e06fe972862df37a3306931e5`,
 main pipeline 17549 green). No migration. The plan changed the server pin
 alone, once two changes of another session's that the target pulled in had
@@ -184,7 +184,7 @@ hand (`ALTER COLUMN embedding TYPE real[] USING embedding::real[]`, the
   `extensions: [{name: vector, applied: true}]`, `pg_extension` held
   `vector` 0.8.6 in `public`, the cluster was healthy and the database's
   owner unchanged. The server pods were not restarted.
-- Helm revision 146, 11:22 UTC (aether `c72dd8e`): server
+- Helm revision 146, 11:22 UTC (aether `af3e5df`): server
   `a3355c60df0367a73a2f3b4ec8738d12bb1bb7b5`
   (`sha256:f445d74db04a4de3471b8efbb92595a530f6ab297dbb2621ad38ff43a6973a95`,
   main pipelines 17498 and 17499 green, the first on the pgvector image in
@@ -204,7 +204,7 @@ hand (`ALTER COLUMN embedding TYPE real[] USING embedding::real[]`, the
 
 Three releases on aether on 2026-11-24, each of the server image alone.
 
-Helm revision 142, 03:30 UTC (aether `c0bc615`): server
+Helm revision 142, 03:30 UTC (aether `30a0fed`): server
 `7cbc5268de4ddd03de28f69b88aee58d0e6f08d6`
 (`sha256:08a098322961e5121f707545f9b3bc1db51274fbed99b7149f2db150cf616874`,
 main pipeline 17317 green). Values: `[memory] rerankModel =
@@ -242,7 +242,7 @@ the server pin and those two values.
   seconds a call at the median, as llama-swap logged them). 143 halves
   what it reads.
 
-Helm revision 143, 05:00 UTC (aether `3ac42ce`): server
+Helm revision 143, 05:00 UTC (aether `b8e087e`): server
 `e86e3c3f0681c3e5c8e6a5076e5daf56c5530e73`
 (`sha256:4129b6cf5c7993b9db76a6dd0d7e790e2c4715d1ebf9d19c3dd1b1111df18d01`,
 main pipeline 17364 green). The plan changed the server pin alone.
@@ -284,7 +284,7 @@ main pipeline 17364 green). The plan changed the server pin alone.
   4,800 of the operator's chunks (measured alone, on an idle database). It
   has no index and grows with a person's history.
 
-Helm revision 144, 09:53 UTC (aether `97667f2`): server
+Helm revision 144, 09:53 UTC (aether `827d138`): server
 `687283e612c6330b9c4a2e9ca4716cb55664b4f0`
 (`sha256:532c595f7b9ab7ce545330421d2c8b776b839ef1933cac24db93084834e1d0e0`,
 main pipeline 17483 green). The plan changed the server pin alone. It
@@ -329,7 +329,7 @@ and 144's indexes by any.
 ## Memory that notes, indexes and recalls (0062, 0063, 0064)
 
 Released on aether 2026-11-24 at 00:15 UTC, Helm revision 141 (aether
-`043ca1a`). Server and sidecar `f655f23aefdc2e8dbb38ae20e0fb38c0782d4089`,
+`ee9df38`). Server and sidecar `f655f23aefdc2e8dbb38ae20e0fb38c0782d4089`,
 harnesses `68db0d230e9277b6790e2a02bcf4a0ae30963ff6`; the two commits have the
 same Rust tree, which main pipeline 17263 tested (fmt, clippy, rust-test,
 rust-test-engine, ts-test, python-test, scripts-test green). Digests: server
