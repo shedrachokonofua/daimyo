@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT path, chunk, version,\n               ts_rank_cd(tsv, websearch_to_tsquery('english', $5))::float8 AS \"rank!\",\n               ts_headline('english', content, websearch_to_tsquery('english', $5),\n                           'MaxFragments=2,MinWords=8,MaxWords=30') AS \"snippet!\"\n        FROM memory_chunks\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4\n          AND tsv @@ websearch_to_tsquery('english', $5)\n        ORDER BY ts_rank_cd(tsv, websearch_to_tsquery('english', $5)) DESC, path, chunk\n        LIMIT $6\n        ",
+  "query": "\n        SELECT path, chunk, version,\n               (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)\n                FROM unnest(embedding, $6::real[]) AS terms(x, y))::float8 AS \"score!\",\n               left(content, 240) AS \"snippet!\", content\n        FROM memory_chunks\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4\n          AND cardinality(embedding) = cardinality($6::real[])\n          AND cardinality(embedding) > 0\n        ORDER BY (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)\n                  FROM unnest(embedding, $6::real[]) AS terms(x, y)) DESC,\n                 path, chunk\n        LIMIT $5\n        ",
   "describe": {
     "columns": [
       {
@@ -38,7 +38,7 @@
       },
       {
         "ordinal": 3,
-        "name": "rank!",
+        "name": "score!",
         "type_info": "Float8",
         "origin": "Expression"
       },
@@ -47,6 +47,17 @@
         "name": "snippet!",
         "type_info": "Text",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "content",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_chunks",
+            "name": "content"
+          }
+        }
       }
     ],
     "parameters": {
@@ -55,8 +66,8 @@
         "Text",
         "Text",
         "Text",
-        "Text",
-        "Int8"
+        "Int8",
+        "Float4Array"
       ]
     },
     "nullable": [
@@ -64,8 +75,9 @@
       false,
       false,
       null,
-      null
+      null,
+      false
     ]
   },
-  "hash": "8ccca8c5cd9e98aeb1dee36208c7ed9ac5fd00e96251121a577f71978d4c416b"
+  "hash": "bf23a03c6d5734a4bb88af727d9163ebf6be718f5917bdaf700df19bfe615779"
 }

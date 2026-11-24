@@ -511,6 +511,11 @@ pub trait Embedder: Send + Sync {
     }
 }
 
+/// The longest a rerank may take. A search waits for it and keeps its own
+/// order when it does not come: measured on one cluster, sixty passages of
+/// 1,600 characters took about two seconds.
+const RERANK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Body of `POST /rerank`.
 #[derive(Serialize)]
 struct RerankBody<'a> {
@@ -604,6 +609,7 @@ impl Embedder for LiteLlm {
         let response = self
             .http
             .post(url)
+            .timeout(RERANK_TIMEOUT)
             .bearer_auth(self.admin_key.expose())
             .json(&body)
             .send()

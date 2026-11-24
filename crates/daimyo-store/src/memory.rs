@@ -959,7 +959,8 @@ pub async fn set_indexed(
     Ok(())
 }
 
-/// One full-text hit: a chunk ranked by `ts_rank_cd`, with a snippet.
+/// One full-text hit: a chunk ranked by the rarity of the query's words it
+/// holds, with a snippet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LexicalHit {
     /// The document's path.
@@ -972,9 +973,22 @@ pub struct LexicalHit {
     pub rank: f64,
     /// The highlighted snippet.
     pub snippet: String,
+    /// The chunk's text, for a reranker to read.
+    pub content: String,
 }
 
 /// The full-text pass of a hybrid search (§11c.3).
+///
+/// A search is put as a question as often as a list of words, so a chunk
+/// matches when it holds any word of the query (stemmed, stop words dropped)
+/// and is scored by the sum of the inverse document frequency of the query's
+/// words it holds, among the chunks the search may read; a chunk that holds
+/// them all still scores highest. Equal scores go to the chunk that holds the
+/// words more often and closer together.
+///
+/// Until 2026-11-24 the query was `websearch_to_tsquery`, which requires
+/// every word: of 168 questions about one person's 84 chunks it matched no
+/// chunk at all for 150, so the search ran on its vector pass alone.
 pub async fn search_lexical(
     conn: &mut PgConnection,
     org_id: &str,
@@ -987,14 +1001,44 @@ pub async fn search_lexical(
     let prefix = format!("{path_prefix}%");
     let rows = sqlx::query!(
         r#"
-        SELECT path, chunk, version,
-               ts_rank_cd(tsv, websearch_to_tsquery('english', $5))::float8 AS "rank!",
-               ts_headline('english', content, websearch_to_tsquery('english', $5),
-                           'MaxFragments=2,MinWords=8,MaxWords=30') AS "snippet!"
-        FROM memory_chunks
-        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4
-          AND tsv @@ websearch_to_tsquery('english', $5)
-        ORDER BY ts_rank_cd(tsv, websearch_to_tsquery('english', $5)) DESC, path, chunk
+        WITH terms AS (
+            SELECT lexeme AS term FROM unnest(to_tsvector('english', $5))
+        ),
+        scope AS MATERIALIZED (
+            SELECT path, chunk, version, tsv, content
+            FROM memory_chunks
+            WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4
+        ),
+        total AS (SELECT count(*)::float8 AS n FROM scope),
+        matched AS (
+            SELECT s.path, s.chunk, t.term
+            FROM terms t
+            JOIN scope s ON s.tsv @@ quote_literal(t.term)::tsquery
+        ),
+        weight AS (
+            SELECT m.term,
+                   ln(1 + (total.n - count(*)::float8 + 0.5) / (count(*)::float8 + 0.5)) AS idf
+            FROM matched m, total
+            GROUP BY m.term, total.n
+        ),
+        scored AS (
+            SELECT m.path, m.chunk, sum(w.idf)::float8 AS score
+            FROM matched m
+            JOIN weight w USING (term)
+            GROUP BY m.path, m.chunk
+        ),
+        every AS (
+            SELECT string_agg(quote_literal(term), ' | ')::tsquery AS query FROM terms
+        )
+        SELECT s.path AS "path!", s.chunk AS "chunk!", s.version AS "version!",
+               x.score AS "rank!",
+               ts_headline('english', s.content, every.query,
+                           'MaxFragments=2,MinWords=8,MaxWords=30') AS "snippet!",
+               s.content AS "content!"
+        FROM scored x
+        JOIN scope s USING (path, chunk)
+        CROSS JOIN every
+        ORDER BY x.score DESC, ts_rank_cd(s.tsv, every.query) DESC, s.path, s.chunk
         LIMIT $6
         "#,
         org_id,
@@ -1014,6 +1058,7 @@ pub async fn search_lexical(
             version: row.version,
             rank: row.rank,
             snippet: row.snippet,
+            content: row.content,
         })
         .collect())
 }
@@ -1031,6 +1076,8 @@ pub struct VectorHit {
     pub score: f64,
     /// The start of the chunk, as a snippet of last resort.
     pub snippet: String,
+    /// The chunk's text, for a reranker to read.
+    pub content: String,
 }
 
 /// The vector pass of a hybrid search (§11c.3).
@@ -1054,7 +1101,7 @@ pub async fn search_vector(
         SELECT path, chunk, version,
                (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)
                 FROM unnest(embedding, $6::real[]) AS terms(x, y))::float8 AS "score!",
-               left(content, 240) AS "snippet!"
+               left(content, 240) AS "snippet!", content
         FROM memory_chunks
         WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4
           AND cardinality(embedding) = cardinality($6::real[])
@@ -1085,6 +1132,7 @@ pub async fn search_vector(
             version: row.version,
             score: row.score,
             snippet: row.snippet,
+            content: row.content,
         })
         .collect())
 }
