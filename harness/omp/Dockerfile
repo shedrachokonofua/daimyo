@@ -62,6 +62,10 @@ WORKDIR /opt/daimyo/sdk
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
 RUN bun install --frozen-lockfile --production
 COPY sdk/typescript/daimyo-agent-sdk/src ./src
+# `tool`: the task's MCP tools from the shell, files by path (spec §9.6).
+# It runs from the SDK sources, like the runner; the image has no node.
+RUN printf '#!/bin/sh\nexec bun /opt/daimyo/sdk/src/tool.ts "$@"\n' > /usr/local/bin/tool \
+    && chmod 0755 /usr/local/bin/tool
 RUN mkdir -p /workspace && chown 65534:65534 /workspace
 USER 65534:65534
 ENV HOME=/workspace/.daimyo/harness/home \
@@ -78,9 +82,10 @@ COPY sdk/typescript/daimyo-agent-sdk/fixtures /opt/daimyo/sdk/fixtures
 COPY harness/omp/smoke-jobs.ts /tmp/smoke-jobs.ts
 COPY harness/omp/smoke-origin.ts /tmp/smoke-origin.ts
 WORKDIR /opt/daimyo/sdk
-RUN HOME=/tmp bun test tests/harness.test.ts tests/harness-omp.test.ts tests/session-jobs.test.ts tests/omp-driver.test.ts tests/permission-extension.test.ts tests/harness-agents.test.ts \
+RUN HOME=/tmp bun test tests/harness.test.ts tests/harness-omp.test.ts tests/session-jobs.test.ts tests/omp-driver.test.ts tests/permission-extension.test.ts tests/harness-agents.test.ts tests/tool.test.ts \
     && HOME=/tmp bun /tmp/smoke-jobs.ts \
     && HOME=/tmp bun /tmp/smoke-origin.ts /opt/daimyo/omp/node_modules/@oh-my-pi/pi-coding-agent \
+    && test "$(DAIMYO_MCP_SERVERS='[{"name":"web","url":"http://127.0.0.1:9/web/mcp"}]' tool list)" = web \
     && HOME=/tmp omp --version > /omp-verified
 
 FROM runtime

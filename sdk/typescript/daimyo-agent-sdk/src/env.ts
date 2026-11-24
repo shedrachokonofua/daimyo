@@ -15,6 +15,9 @@ export const MCP_SERVERS = "DAIMYO_MCP_SERVERS";
 /** The task's mounted memory stores (spec §11c.3). */
 export const MEMORY = "DAIMYO_MEMORY";
 
+/** The claims mounted under `/mnt` (spec §11c.4). */
+export const MOUNTS = "DAIMYO_MOUNTS";
+
 /** One entry of `DAIMYO_MCP_SERVERS`: `{"name", "url"}`. */
 export type McpServer = { name: string; url: string };
 /** What an agent may do with a mounted store (spec §11c.3). */
@@ -36,6 +39,12 @@ export type MemoryMount = {
   scope: MemoryScope;
   description?: string;
 };
+/**
+ * One entry of `DAIMYO_MOUNTS`: a PersistentVolumeClaim mounted in the pod
+ * (§11c.4). `path` is `/mnt/<name>`; it is outside the workspace, so it is
+ * not saved with it.
+ */
+export type Mount = { name: string; path: string; readOnly: boolean };
 /** The current task's ID, or `undefined` outside a task. */
 export function taskId(): string | undefined {
   return process.env[TASK_ID];
@@ -159,4 +168,38 @@ export function memory(): MemoryMount[] | undefined {
     return undefined;
   }
   return parsed as MemoryMount[];
+}
+
+/**
+ * The pod's mounted claims from `DAIMYO_MOUNTS` (spec §11c.4).
+ *
+ * Returns `undefined` when the variable is absent or is not a JSON list of
+ * mounts: like {@link memory}, a value this SDK cannot read is dropped
+ * rather than thrown.
+ */
+export function mounts(): Mount[] | undefined {
+  const raw = process.env[MOUNTS];
+  if (raw === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.some((entry) => {
+      const mount = entry as Record<string, unknown> | null;
+      return (
+        typeof mount !== "object" ||
+        mount === null ||
+        typeof mount["name"] !== "string" ||
+        typeof mount["path"] !== "string" ||
+        typeof mount["readOnly"] !== "boolean"
+      );
+    })
+  ) {
+    return undefined;
+  }
+  return parsed as Mount[];
 }
