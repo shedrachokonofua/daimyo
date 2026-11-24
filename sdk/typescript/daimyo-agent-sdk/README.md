@@ -52,7 +52,9 @@ emit optional `result` text/image content blocks (`{type: "text", text}` or
 omp `read`/`write` calls targeting `xd://mcp__*`. The serialized `result` is
 limited to 256 KiB of UTF-8 JSON: images are removed first, then trailing text
 is shortened as needed. `resultTruncated: true` marks any removed or cut content.
-Non-MCP calls and old events omit both fields.
+Every other (built-in) tool call, such as `eval`, `bash` or `read`, carries the
+same `result` under a 16 KiB bound with the same truncation rules; old events
+omit both fields.
 When omp's MCP bridge supplies `details.rawContent` (or the `xdev.inner`
 equivalent), adapters preserve those original blocks rather than the rendered
 text placeholders, so screenshots retain their base64 image content.

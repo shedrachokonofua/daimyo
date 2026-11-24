@@ -213,12 +213,35 @@ describe("full MCP tool results", () => {
       expect(event["summary"]).toBe(text.slice(0, 200));
     });
 
-    test(`${adapter} does not expose ordinary tools`, async () => {
-      for (const [name, args] of [["bash", {}], ["read", { path: "notes.txt" }], ["other", { path: "xd://mcp__browser_snapshot" }]] as const) {
-        const event = await eventsFor(adapter, name, args, "ordinary output");
-        expect(event).not.toHaveProperty("result");
-        expect(event).not.toHaveProperty("resultTruncated");
-      }
+    test(`${adapter} carries short built-in results in full without changing summary`, async () => {
+      const event = await eventsFor(adapter, "bash", { command: "echo ok" }, [{ type: "text", text: "ordinary output" }]);
+      expect(event["result"]).toEqual([{ type: "text", text: "ordinary output" }]);
+      expect(event["summary"]).toBe("ordinary output");
+      expect(event).not.toHaveProperty("resultTruncated");
+    });
+
+    test(`${adapter} caps built-in results at 16 KiB while MCP results keep the full cap`, async () => {
+      const builtinCap = 16 * 1024;
+      const text = "evidence line\n".repeat(Math.ceil((40 * 1024) / 14));
+      const builtin = await eventsFor(adapter, "eval", { code: "print(1)" }, [{ type: "text", text }]);
+      const blocks = builtin["result"] as Array<{ type: string; text: string }>;
+      expect(blocks.map((block) => block.type)).toEqual(["text"]);
+      expect(blocks[0]!.text.length).toBeGreaterThan(0);
+      expect(blocks.reduce((total, block) => total + block.text.length, 0)).toBeLessThanOrEqual(builtinCap);
+      expect(new TextEncoder().encode(JSON.stringify(blocks)).byteLength).toBeLessThanOrEqual(builtinCap);
+      expect(builtin["resultTruncated"]).toBe(true);
+      expect(builtin["summary"]).toBe(text.slice(0, 200));
+
+      const mcp = await eventsFor(adapter, "mcp__x", {}, [{ type: "text", text }]);
+      expect(mcp["result"]).toEqual([{ type: "text", text }]);
+      expect(mcp).not.toHaveProperty("resultTruncated");
+    });
+
+    test(`${adapter} drops oversize images from built-in results and marks truncation`, async () => {
+      const largeImage = { ...image, data: "a".repeat(20 * 1024) };
+      const event = await eventsFor(adapter, "read", { path: "shot.png" }, [{ type: "text", text: "shot" }, largeImage]);
+      expect(event["result"]).toEqual([{ type: "text", text: "shot" }]);
+      expect(event["resultTruncated"]).toBe(true);
     });
 
     test(`${adapter} drops images before truncating JSON-byte-bounded text`, async () => {

@@ -86,18 +86,23 @@ function summarizeToolResult(content: unknown, isError: boolean): string {
 
 type ToolCall = { name: string; args: unknown };
 const RESULT_LIMIT = 256 * 1024;
+/** Built-in tools (eval, bash, read, ...) keep a smaller tail-trimmed result; summary alone loses their evidence. */
+const BUILTIN_RESULT_LIMIT = 16 * 1024;
 
-/** Preserve MCP and native delegation content within the shared result bound. */
+/** Preserve tool result content within a bound: MCP and native delegation get the full limit, built-ins a smaller one. */
 function fullToolResult(call: ToolCall | undefined, content: unknown, details?: unknown): JsonRecord {
   const path = call ? record(call.args)?.["path"] : undefined;
-  if (!call || !(call.name === "task" || call.name === "wait" || call.name === "Agent" || call.name === "Task" || call.name === "subagent" || call.name.startsWith("mcp__") ||
-    ((call.name === "read" || call.name === "write") && typeof path === "string" && path.startsWith("xd://mcp__")))) return {};
-  // omp's MCP bridge renders images as text but retains the original blocks
-  // in details.rawContent (nested under xdev.inner for read/write dispatch).
-  const metadata = record(details);
-  const inner = record(record(metadata?.["xdev"])?.["inner"]);
-  const raw = metadata?.["rawContent"] ?? inner?.["rawContent"];
-  if (Array.isArray(raw)) content = raw;
+  const full = !!call && (call.name === "task" || call.name === "wait" || call.name === "Agent" || call.name === "Task" || call.name === "subagent" || call.name.startsWith("mcp__") ||
+    ((call.name === "read" || call.name === "write") && typeof path === "string" && path.startsWith("xd://mcp__")));
+  const limit = full ? RESULT_LIMIT : BUILTIN_RESULT_LIMIT;
+  if (full) {
+    // omp's MCP bridge renders images as text but retains the original blocks
+    // in details.rawContent (nested under xdev.inner for read/write dispatch).
+    const metadata = record(details);
+    const inner = record(record(metadata?.["xdev"])?.["inner"]);
+    const raw = metadata?.["rawContent"] ?? inner?.["rawContent"];
+    if (Array.isArray(raw)) content = raw;
+  }
   const result: ToolResultContentBlock[] = [];
   const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
   if (Array.isArray(blocks)) {
@@ -116,20 +121,20 @@ function fullToolResult(call: ToolCall | undefined, content: unknown, details?: 
   }
   const size = () => new TextEncoder().encode(JSON.stringify(result)).byteLength;
   let truncated = false;
-  if (size() > RESULT_LIMIT) {
-    for (let index = result.length - 1; index >= 0 && size() > RESULT_LIMIT; index--) {
+  if (size() > limit) {
+    for (let index = result.length - 1; index >= 0 && size() > limit; index--) {
       if (result[index]!.type === "image") {
         result.splice(index, 1);
         truncated = true;
       }
     }
     // Remove trailing text blocks only when even their empty envelope cannot fit.
-    while (size() > RESULT_LIMIT) {
+    while (size() > limit) {
       const last = result[result.length - 1];
       if (!last || last.type !== "text") break;
       const original = last.text;
       last.text = "";
-      if (size() > RESULT_LIMIT) {
+      if (size() > limit) {
         result.pop();
       } else {
         let low = 0;
@@ -137,7 +142,7 @@ function fullToolResult(call: ToolCall | undefined, content: unknown, details?: 
         while (low < high) {
           const mid = Math.ceil((low + high) / 2);
           last.text = original.slice(0, mid);
-          if (size() <= RESULT_LIMIT) low = mid;
+          if (size() <= limit) low = mid;
           else high = mid - 1;
         }
         // Do not leave half of a Unicode surrogate pair at the truncation boundary.
