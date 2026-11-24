@@ -1,0 +1,69 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT t.id AS \"id!\", t.agent AS \"agent!\", t.session_id, t.input AS \"input!\",\n               COALESCE(t.trigger->>'by', '') AS \"by!\",\n               t.created_at AS \"created_at!\", t.ended_at AS \"ended_at!\"\n        FROM sessions s\n        JOIN tasks t ON t.session_id = s.id\n        WHERE s.org_id = $1 AND s.owner = $4\n          AND t.org_id = $1 AND t.project = $2 AND t.agent = ANY($3)\n          AND t.ended_at IS NOT NULL\n          AND ($5::timestamptz IS NULL OR t.ended_at >= $5)\n        UNION ALL\n        SELECT t.id, t.agent, t.session_id, t.input,\n               COALESCE(t.trigger->>'by', ''),\n               t.created_at, t.ended_at\n        FROM tasks t\n        WHERE t.org_id = $1 AND t.session_id IS NULL AND t.trigger->>'by' = $4\n          AND t.project = $2 AND t.agent = ANY($3)\n          AND t.ended_at IS NOT NULL\n          AND ($5::timestamptz IS NULL OR t.ended_at >= $5)\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "agent!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "session_id",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "input!",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "by!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "created_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "ended_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "1410afb5d33f895ad4ac551bfefd5bfc8d90badcbbc7e4376a59df87a236f0fe"
+}

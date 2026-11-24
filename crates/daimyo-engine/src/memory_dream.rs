@@ -2089,8 +2089,13 @@ struct ArchivedTurn {
 ///
 /// A dream over one person's namespace reads only the sessions that person
 /// owns and the tasks that person started, so nobody else's conversation
-/// reaches their memory; a turn whose task or session row is gone cannot be
-/// attributed and is left out.
+/// reaches their memory.
+///
+/// The turns are found in the task rows and each one's archive is read by
+/// its key. Until 2026-11-24 they were found by listing the bucket under
+/// every mounting agent's prefix and reading the row of each object: every
+/// start of a dream or an observation cost the agent's whole history, 40
+/// seconds for an agent with 25,000 tasks whoever's few turns were wanted.
 async fn write_conversations(
     deps: &EngineDeps,
     org: &OrgName,
@@ -2107,76 +2112,36 @@ async fn write_conversations(
     let person = namespace
         .strip_prefix("users/")
         .map(|person| format!("user:{person}"));
+    let turns = {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        rows::dream_turns(
+            &mut tx,
+            org.as_str(),
+            &store.project,
+            &agents,
+            person.as_deref(),
+            since,
+        )
+        .await
+        .map_err(unavailable)?
+    };
     // (kind, the session or task id) -> its turns.
     let mut found: std::collections::BTreeMap<(&'static str, String), Vec<ArchivedTurn>> =
         std::collections::BTreeMap::new();
-    // Session id -> its owner, read once per session.
-    let mut owners: std::collections::BTreeMap<String, Option<String>> =
-        std::collections::BTreeMap::new();
-    for agent in agents {
-        let prefix = format!("tasks/{}/{agent}/", store.project);
-        let mut listed = objects.list(Some(&ObjectPath::from(prefix)));
-        while let Some(item) = listed.next().await {
-            let Ok(meta) = item else { continue };
-            let key = meta.location.to_string();
-            if !key.ends_with("/events.jsonl") {
-                continue;
-            }
-            // The archive is written when the turn ends, so one written
-            // before the window holds no turn that ended in it.
-            if let Some(since) = since
-                && meta.last_modified < since
-            {
-                continue;
-            }
-            let Ok(id) = key.rsplit('/').nth(1).unwrap_or_default().parse::<TaskId>() else {
-                continue;
-            };
-            let row = {
-                let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-                tasks::get(&mut tx, &id).await.map_err(unavailable)?
-            };
-            let Some(row) = row else { continue };
-            let by = row
-                .trigger
-                .get("by")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            if let Some(person) = &person {
-                let owner = match &row.session_id {
-                    Some(session) => match owners.get(session) {
-                        Some(owner) => owner.clone(),
-                        None => {
-                            let owner = session_owner(deps, session).await?;
-                            owners.insert(session.clone(), owner.clone());
-                            owner
-                        }
-                    },
-                    None => Some(by.clone()),
-                };
-                if owner.as_deref() != Some(person.as_str()) {
-                    continue;
-                }
-            }
-            // A turn filed by an import ended when the conversation did, which
-            // can be long before its archive was written.
-            let ended = row.ended_at.unwrap_or(meta.last_modified);
-            if since.is_some_and(|since| ended < since) {
-                continue;
-            }
-            let conversation = match row.session_id {
-                Some(session) => ("session", session),
-                None => ("task", id.to_string()),
-            };
-            found.entry(conversation).or_default().push(ArchivedTurn {
-                key,
-                by,
-                input: row.input,
-                started: row.created_at,
-                ended,
-            });
-        }
+    for turn in turns {
+        let key =
+            daimyo_archive::events_key(&store.project, &turn.agent, &turn.task_id, turn.created_at);
+        let conversation = match turn.session_id {
+            Some(session) => ("session", session),
+            None => ("task", turn.task_id),
+        };
+        found.entry(conversation).or_default().push(ArchivedTurn {
+            key,
+            by: turn.by,
+            input: turn.input,
+            started: turn.created_at,
+            ended: turn.ended_at,
+        });
     }
     let mut conversations: Vec<_> = found
         .into_iter()
@@ -2200,7 +2165,7 @@ async fn write_conversations(
         let mut shown = 0usize;
         for turn in &turns {
             let Some(body) = read_object_in(deps, org, &turn.key).await? else {
-                warn!(key = %turn.key, "an archived transcript disappeared before it was read");
+                warn!(key = %turn.key, "a finished turn has no archived transcript; the dream reads on without it");
                 continue;
             };
             shown += 1;
@@ -2244,19 +2209,6 @@ async fn write_conversations(
         }));
     }
     Ok((entries, truncated))
-}
-
-/// The `sub` that owns a session; `None` when the row no longer exists or the
-/// id is not one.
-async fn session_owner(deps: &EngineDeps, session: &str) -> Result<Option<String>, Problem> {
-    let Ok(id) = session.parse() else {
-        return Ok(None);
-    };
-    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    let row = daimyo_store::sessions::get(&mut tx, &id)
-        .await
-        .map_err(unavailable)?;
-    Ok(row.map(|session| session.owner))
 }
 
 /// The agents of the store's project whose spec mounts the store (§11c.3).

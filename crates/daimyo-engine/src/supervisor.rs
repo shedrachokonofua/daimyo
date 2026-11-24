@@ -2314,7 +2314,12 @@ fn agent_env(
         .chain((!grants.calls.is_empty()).then_some("agents"))
         .collect();
     // Every task gets ask_user, and memory_search when it has memory mounts.
-    names.push(daimyo_types::contract::BUILTIN_MCP_SERVER);
+    // The memory agents get neither: they mount no store, and nobody is
+    // there to answer one, so a dreamer that asks has failed its dream. Told
+    // not to ask, two of 120 observers on 2026-11-24 still did.
+    if !daimyo_config::is_memory_agent(context.agent.as_str()) {
+        names.push(daimyo_types::contract::BUILTIN_MCP_SERVER);
+    }
     if let Some(servers) = env::mcp_servers_json(&names) {
         vars.insert(env::MCP_SERVERS.to_owned(), servers);
     }
@@ -2462,6 +2467,21 @@ mod tests {
             env.get("DAIMYO_MCP_SERVERS").map(String::as_str),
             Some(r#"[{"name":"daimyo","url":"http://127.0.0.1:15006/daimyo/mcp"}]"#),
             "every task gets the built-in server, which serves ask_user"
+        );
+        let observer = TaskContext {
+            agent: AgentName::new(daimyo_config::OBSERVER_AGENT).unwrap(),
+            ..context.clone()
+        };
+        let env = super::agent_env(
+            &observer,
+            &grants,
+            &[],
+            &crate::TraceContext::for_task(&observer.id),
+        );
+        assert_eq!(
+            env.get("DAIMYO_MCP_SERVERS"),
+            None,
+            "a memory agent is not offered ask_user: nobody answers a dream"
         );
         let mut grants = grants;
         grants.calls.push(daimyo_types::grants::GrantedCall {

@@ -1271,6 +1271,116 @@ pub async fn get_dream_by_id(conn: &mut PgConnection, id: &str) -> Result<Option
     Ok(row.map(|row| dream_row!(row)))
 }
 
+/// One finished turn a dream may read (§11c.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DreamTurn {
+    /// The turn's task.
+    pub task_id: String,
+    /// The agent that ran it.
+    pub agent: String,
+    /// The session it is a turn of; `None` for a task outside a session.
+    pub session_id: Option<String>,
+    /// The principal that started it; empty when the row names none.
+    pub by: String,
+    /// What was asked.
+    pub input: Value,
+    /// When the task was created, which is also its archive's partition.
+    pub created_at: DateTime<Utc>,
+    /// When it ended.
+    pub ended_at: DateTime<Utc>,
+}
+
+/// The finished turns of `agents` in one project that a dream of a
+/// namespace reads: those that ended at or after `since`, and with `person`
+/// only the turns of sessions that person owns and the tasks outside a
+/// session that person started.
+///
+/// A person's turns are found from the person (`sessions_owner_idx`,
+/// `tasks_starter_idx`, migration 0066), so the cost follows that person's
+/// history and not the agents'. Without a person every turn of the agents is
+/// read, as a shared namespace's dream must.
+pub async fn dream_turns(
+    conn: &mut PgConnection,
+    org_id: &str,
+    project: &str,
+    agents: &[String],
+    person: Option<&str>,
+    since: Option<DateTime<Utc>>,
+) -> Result<Vec<DreamTurn>> {
+    let Some(person) = person else {
+        let rows = sqlx::query!(
+            r#"
+            SELECT t.id, t.agent, t.session_id, t.input,
+                   COALESCE(t.trigger->>'by', '') AS "by!",
+                   t.created_at, t.ended_at AS "ended_at!"
+            FROM tasks t
+            WHERE t.org_id = $1 AND t.project = $2 AND t.agent = ANY($3)
+              AND t.ended_at IS NOT NULL
+              AND ($4::timestamptz IS NULL OR t.ended_at >= $4)
+            "#,
+            org_id,
+            project,
+            agents,
+            since,
+        )
+        .fetch_all(conn)
+        .await?;
+        return Ok(rows
+            .into_iter()
+            .map(|row| DreamTurn {
+                task_id: row.id,
+                agent: row.agent,
+                session_id: row.session_id,
+                by: row.by,
+                input: row.input,
+                created_at: row.created_at,
+                ended_at: row.ended_at,
+            })
+            .collect());
+    };
+    let rows = sqlx::query!(
+        r#"
+        SELECT t.id AS "id!", t.agent AS "agent!", t.session_id, t.input AS "input!",
+               COALESCE(t.trigger->>'by', '') AS "by!",
+               t.created_at AS "created_at!", t.ended_at AS "ended_at!"
+        FROM sessions s
+        JOIN tasks t ON t.session_id = s.id
+        WHERE s.org_id = $1 AND s.owner = $4
+          AND t.org_id = $1 AND t.project = $2 AND t.agent = ANY($3)
+          AND t.ended_at IS NOT NULL
+          AND ($5::timestamptz IS NULL OR t.ended_at >= $5)
+        UNION ALL
+        SELECT t.id, t.agent, t.session_id, t.input,
+               COALESCE(t.trigger->>'by', ''),
+               t.created_at, t.ended_at
+        FROM tasks t
+        WHERE t.org_id = $1 AND t.session_id IS NULL AND t.trigger->>'by' = $4
+          AND t.project = $2 AND t.agent = ANY($3)
+          AND t.ended_at IS NOT NULL
+          AND ($5::timestamptz IS NULL OR t.ended_at >= $5)
+        "#,
+        org_id,
+        project,
+        agents,
+        person,
+        since,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| DreamTurn {
+            task_id: row.id,
+            agent: row.agent,
+            session_id: row.session_id,
+            by: row.by,
+            input: row.input,
+            created_at: row.created_at,
+            ended_at: row.ended_at,
+        })
+        .collect())
+}
+
 /// Lists a store's runs of one `kind` (`dream` or `observation`), newest
 /// first, after `cursor`.
 pub async fn list_dreams(

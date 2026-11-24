@@ -180,13 +180,29 @@ impl TaskRecord {
 
 /// The task's partition prefix: `tasks/<project>/<agent>/<yyyy>/<mm>/<task_id>`.
 pub(crate) fn task_prefix(key: &TaskKey) -> String {
+    prefix_of(&key.project, &key.agent, &key.task, key.created_at)
+}
+
+/// [`task_prefix`] from the four things a key is made of.
+fn prefix_of(
+    project: impl std::fmt::Display,
+    agent: impl std::fmt::Display,
+    task: impl std::fmt::Display,
+    created_at: DateTime<Utc>,
+) -> String {
     format!(
-        "tasks/{}/{}/{:04}/{:02}/{}",
-        key.project,
-        key.agent,
-        key.created_at.format("%Y"),
-        key.created_at.format("%m"),
-        key.task
+        "tasks/{project}/{agent}/{:04}/{:02}/{task}",
+        created_at.format("%Y"),
+        created_at.format("%m"),
+    )
+}
+
+/// The key of a task's archived `events.jsonl` (§15.1), from what the
+/// task's row holds, for a reader that has the row and not the record.
+pub fn events_key(project: &str, agent: &str, task: &str, created_at: DateTime<Utc>) -> String {
+    format!(
+        "{}/events.jsonl",
+        prefix_of(project, agent, task, created_at)
     )
 }
 
