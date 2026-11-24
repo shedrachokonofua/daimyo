@@ -1393,6 +1393,7 @@ async fn tools_list_advertises_memory_search_then_ask_user() {
             upstream: "http://127.0.0.1:9/mcp".parse().unwrap(),
             credential: None,
             tools: None,
+            files: None,
         }],
     );
     let (shutdown, handle, _server) = start_sidecar(grants).await;

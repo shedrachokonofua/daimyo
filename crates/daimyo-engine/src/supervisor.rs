@@ -2184,7 +2184,8 @@ impl Supervisor {
         // The sidecar journals through a read-only workspace mount; a pod
         // with a journal sink always gets it (§8.7).
         let journalled = grants.journal.is_some();
-        let env = agent_env(&self.context, &grants, &memory.pod, &self.trace);
+        let mut env = agent_env(&self.context, &grants, &memory.pod, &self.trace);
+        mounts_env(&mut env, &self.compiled.mounts);
         let grants = match memory.sync {
             Some(sync) => grants.with_memory(sync),
             None => grants,
@@ -2205,7 +2206,19 @@ impl Supervisor {
             files,
             memory_fetch: memory.fetch,
             workspace_readonly_in_sidecar: journalled,
+            mounts: self.compiled.mounts.clone(),
         }
+    }
+}
+
+/// Names the claims mounted under `/mnt` in the agent's environment as
+/// `DAIMYO_MOUNTS` (§11c.4, §13.3); no variable when there are none.
+pub(crate) fn mounts_env(
+    vars: &mut BTreeMap<String, String>,
+    mounts: &[daimyo_types::mounts::AgentMount],
+) {
+    if let Some(mounts) = daimyo_types::mounts::mounts_json(mounts) {
+        vars.insert(env::MOUNTS.to_owned(), mounts);
     }
 }
 
@@ -2392,6 +2405,27 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn mounted_claims_are_named_in_the_agents_environment() {
+        let mut vars = std::collections::BTreeMap::new();
+        super::mounts_env(&mut vars, &[]);
+        assert!(vars.is_empty(), "no mounts, no variable");
+        let mounts: Vec<daimyo_types::mounts::AgentMount> =
+            serde_json::from_value(serde_json::json!([
+                {"name": "media", "claim": "media-library"},
+                {"name": "exports", "claim": "agent-exports", "readOnly": false},
+            ]))
+            .unwrap();
+        super::mounts_env(&mut vars, &mounts);
+        assert_eq!(
+            vars.get(daimyo_types::contract::env::MOUNTS)
+                .map(String::as_str),
+            Some(
+                r#"[{"name":"media","path":"/mnt/media","readOnly":true},{"name":"exports","path":"/mnt/exports","readOnly":false}]"#
+            )
+        );
+    }
+
+    #[test]
     fn the_resume_backoff_doubles_from_one_second_to_its_cap() {
         assert_eq!(resume_backoff(0), Duration::from_secs(1));
         assert_eq!(resume_backoff(1), Duration::from_secs(1));
@@ -2447,6 +2481,7 @@ mod tests {
                     header: "PRIVATE-TOKEN".into(),
                     token: SecretString::new("glpat-issues"),
                 }),
+                internal: false,
             }],
         );
         let env = super::agent_env(

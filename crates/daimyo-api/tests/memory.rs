@@ -734,6 +734,7 @@ fn agent_spec(project: &str, operation: &str, mounts: &[MemoryMount]) -> AgentSp
             .then(|| serde_json::from_value(json!({ "enabled": true })).unwrap()),
         durability: None,
         memory: mounts.to_vec(),
+        mounts: Vec::new(),
     }
 }
 

@@ -373,12 +373,17 @@ pub mod env {
 
     /// One `DAIMYO_HTTP_<GRANT>_URL` variable per `http` grant (§9.1, §13.3),
     /// valued with the sidecar's local reverse proxy for the grant,
-    /// `http://127.0.0.1:15004/<grant>`.
+    /// `http://127.0.0.1:15004/<grant>`. An `internal` grant gets none: the
+    /// http port does not serve it (§9.6).
     pub fn http_grant_vars(grants: &[crate::grants::IssuedGrant]) -> Vec<(String, String)> {
         grants
             .iter()
             .filter_map(|grant| match grant {
-                crate::grants::IssuedGrant::Http { name, .. } => Some((
+                crate::grants::IssuedGrant::Http {
+                    name,
+                    internal: false,
+                    ..
+                } => Some((
                     http_grant_url(name),
                     format!("http://127.0.0.1:{}/{name}", crate::contract::ports::HTTP),
                 )),
@@ -394,6 +399,12 @@ pub mod env {
     /// `{"store", "path", "access", "scope", "description?"}`. Absent when the
     /// agent attaches none.
     pub const MEMORY: &str = "DAIMYO_MEMORY";
+
+    /// `DAIMYO_MOUNTS`: the JSON list of mounted claims (§11c.4), each
+    /// `{"name", "path", "readOnly"}`. Absent when the agent declares none.
+    /// The sidecar container gets the same value, which is how it knows the
+    /// mounts a `$file` or `$out` path may name (§9.6).
+    pub const MOUNTS: &str = "DAIMYO_MOUNTS";
 
     /// The `DAIMYO_MCP_SERVERS` value for the task's `mcp` grants (§13.3):
     /// `[{"name": "<grant>", "url": "http://127.0.0.1:15006/<grant>/mcp"}]`,
@@ -768,6 +779,7 @@ mod tests {
                     header: "PRIVATE-TOKEN".into(),
                     token: crate::grants::SecretString::new("glpat-issues"),
                 }),
+                internal: false,
             },
             crate::grants::IssuedGrant::Http {
                 name: "pagerduty".into(),
@@ -777,6 +789,15 @@ mod tests {
                     header: "Authorization".into(),
                     token: crate::grants::SecretString::new("pd"),
                 }),
+                internal: false,
+            },
+            // An internal grant only carries file rules (§9.6): no variable.
+            crate::grants::IssuedGrant::Http {
+                name: "nextcloud_files".into(),
+                upstream: url::Url::parse("http://nextcloud.example").unwrap(),
+                path_prefixes: vec!["/remote.php/dav/".into()],
+                credential: None,
+                internal: true,
             },
         ];
         assert_eq!(
@@ -793,6 +814,7 @@ mod tests {
             ]
         );
         assert_eq!(env::MCP_SERVERS, "DAIMYO_MCP_SERVERS");
+        assert_eq!(env::MOUNTS, "DAIMYO_MOUNTS");
         assert_eq!(ports::MODEL, 15001);
         assert_eq!(ports::GIT, 15002);
         assert_eq!(ports::API, 15003);

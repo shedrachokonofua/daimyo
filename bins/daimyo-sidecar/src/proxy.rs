@@ -127,6 +127,10 @@ pub struct Clients {
     pub streaming: ProxyClient,
     /// Sends bodies the MCP allowlist read whole (§9.1).
     pub buffered: BufferedClient,
+    /// Streams a file as the body of a brokered tool call (§9.6).
+    pub files: crate::files::FilesClient,
+    /// Where the `$file` and `$out` paths of those calls resolve (§9.6).
+    pub(crate) roots: Arc<crate::files::FileRoots>,
     /// The active Kubernetes CA's connection pool, replaced on CA rotation.
     kubernetes: Arc<std::sync::Mutex<Option<(String, ProxyClient)>>>,
     /// MCP identities and per-parent-turn child-call budgets.
@@ -145,11 +149,20 @@ impl Clients {
             .build();
         Self {
             streaming: Client::builder(TokioExecutor::new()).build(connector.clone()),
-            buffered: Client::builder(TokioExecutor::new()).build(connector),
+            buffered: Client::builder(TokioExecutor::new()).build(connector.clone()),
+            files: Client::builder(TokioExecutor::new()).build(connector),
+            roots: Arc::new(crate::files::FileRoots::from_env()),
             kubernetes: Arc::new(std::sync::Mutex::new(None)),
             agents: Arc::default(),
             ask: Arc::default(),
         }
+    }
+
+    /// Resolves `$file` and `$out` paths inside `roots` instead of the
+    /// pod's own layout.
+    pub fn with_file_roots(mut self, roots: crate::files::FileRoots) -> Self {
+        self.roots = Arc::new(roots);
+        self
     }
 
     /// Reuses the API server pool until the grants file rotates its CA bundle.
@@ -281,6 +294,7 @@ pub async fn dispatch(
             return forward(
                 route,
                 &target,
+                grants,
                 clients,
                 policy.clone(),
                 journal.clone(),
@@ -299,10 +313,12 @@ pub async fn dispatch(
 /// Request and response bodies are streamed as frames and never buffered — except on the MCP
 /// grant, which reads the request body whole so a set tool allowlist can decide
 /// and a same-origin redirect can replay it, and reads JSON responses whole to
-/// filter `tools/list` (§9.1).
+/// filter `tools/list` (§9.1). A call the grant's file rules cover is not
+/// forwarded at all: the sidecar moves the file itself (§9.6).
 pub async fn forward(
     route: &ProxyRoute,
     target: &str,
+    grants: &daimyo_types::grants::GrantsFile,
     clients: &Clients,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     journal: Option<crate::journal::JournalHandle>,
@@ -360,6 +376,14 @@ pub async fn forward(
             return response;
         }
         let tools = route.tools.clone().filter(|tools| !tools.is_empty());
+        // A grant with file rules may answer a call by moving a file
+        // through one of the task's http grants (§9.6).
+        let files = (!route.files.is_empty()).then(|| crate::files::Broker {
+            rules: &route.files,
+            grants,
+            client: &clients.files,
+            roots: &clients.roots,
+        });
         return crate::mcp::forward(
             route,
             target,
@@ -369,6 +393,7 @@ pub async fn forward(
             tools,
             policy,
             journal.clone(),
+            files,
             started,
         )
         .await;

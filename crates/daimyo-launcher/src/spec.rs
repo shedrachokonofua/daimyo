@@ -113,6 +113,11 @@ pub struct LaunchSpec {
     /// Session pods set this; one-shot tasks leave the sidecar off the workspace.
     #[serde(default)]
     pub workspace_readonly_in_sidecar: bool,
+    /// PersistentVolumeClaims of the task namespace mounted at `/mnt/<name>`
+    /// (§11c.4) in the agent container, and in the sidecar so a tool call
+    /// can name a file there (§9.6). A molecule run takes none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<daimyo_types::mounts::AgentMount>,
 }
 
 /// The presigned journal objects a relaunched pod restores (§8.7).
@@ -157,6 +162,7 @@ impl std::fmt::Debug for LaunchSpec {
                 "workspace_readonly_in_sidecar",
                 &self.workspace_readonly_in_sidecar,
             )
+            .field("mounts", &self.mounts)
             .finish()
     }
 }

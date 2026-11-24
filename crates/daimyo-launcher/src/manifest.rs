@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{
     Capabilities, ConfigMap, ConfigMapVolumeSource, Container, EmptyDirVolumeSource, EnvVar,
-    ExecAction, HTTPGetAction, KeyToPath, LocalObjectReference, Pod, PodSecurityContext, PodSpec,
-    Probe, ResourceRequirements, SeccompProfile, Secret, SecretVolumeSource, SecurityContext,
-    Volume, VolumeMount,
+    ExecAction, HTTPGetAction, KeyToPath, LocalObjectReference, PersistentVolumeClaimVolumeSource,
+    Pod, PodSecurityContext, PodSpec, Probe, ResourceRequirements, SeccompProfile, Secret,
+    SecretVolumeSource, SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -326,6 +326,7 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
         workspace_volume(spec),
     ];
     volumes.extend(memory.iter().map(memory_volume));
+    volumes.extend(spec.mounts.iter().map(claim_volume));
     let mounted: Vec<&str> = mounted_lists(spec)
         .into_iter()
         .map(|(key, _)| key)
@@ -428,11 +429,17 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec, memory: &[MemoryVol
             ..VolumeMount::default()
         });
     }
+    // The mounted claims, at the paths and with the access the agent has
+    // (§11c.4): a tool call's `$file` or `$out` may name a file there, and
+    // the sidecar is what reads or writes it (§9.6).
+    mounts.extend(spec.mounts.iter().map(claim_mount));
     // The sidecar continues the task's trace on every proxied call (§15.4):
     // the root span the agent also gets, and where to export, if anywhere.
+    // `DAIMYO_MOUNTS` names the claims mounted above.
     let vars: Vec<EnvVar> = [
         (env::TRACEPARENT, spec.env.get(env::TRACEPARENT).cloned()),
         (env::OTLP_TRACES_ENDPOINT, cfg.otlp_traces_endpoint.clone()),
+        (env::MOUNTS, daimyo_types::mounts::mounts_json(&spec.mounts)),
     ]
     .into_iter()
     .filter_map(|(name, value)| {
@@ -695,6 +702,9 @@ fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Contai
             ..VolumeMount::default()
         });
     }
+    // Outside `/workspace`, so the journal and the snapshot never walk a
+    // claim (§11c.4).
+    mounts.extend(spec.mounts.iter().map(claim_mount));
     Container {
         name: AGENT_CONTAINER.to_owned(),
         image: Some(spec.image.clone()),
@@ -878,6 +888,32 @@ fn spool_volume() -> Volume {
         name: SPOOL_VOLUME.to_owned(),
         empty_dir: Some(EmptyDirVolumeSource::default()),
         ..Volume::default()
+    }
+}
+
+/// The volume of one mounted claim (§11c.4): a PersistentVolumeClaim of the
+/// pod's own namespace, which the cluster operator created. The volume is
+/// read-only when the mount is, so no container of the pod can write it.
+fn claim_volume(mount: &daimyo_types::mounts::AgentMount) -> Volume {
+    Volume {
+        name: mount.volume_name(),
+        persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+            claim_name: mount.claim.clone(),
+            read_only: Some(mount.read_only),
+        }),
+        ..Volume::default()
+    }
+}
+
+/// Where a container sees one mounted claim: `/mnt/<name>`, read-only
+/// unless the mount says otherwise (§11c.4).
+fn claim_mount(mount: &daimyo_types::mounts::AgentMount) -> VolumeMount {
+    VolumeMount {
+        name: mount.volume_name(),
+        mount_path: mount.path(),
+        sub_path: mount.sub_path.clone(),
+        read_only: Some(mount.read_only),
+        ..VolumeMount::default()
     }
 }
 

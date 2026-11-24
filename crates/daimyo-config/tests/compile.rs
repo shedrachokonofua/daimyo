@@ -86,6 +86,7 @@ fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
         sessions: None,
         durability: None,
         memory: Vec::new(),
+        mounts: Vec::new(),
     }
 }
 
@@ -1570,6 +1571,7 @@ fn http_secret_grant(path: &str) -> daimyo_types::crd::GrantSpec {
                 },
                 prefix: None,
             }),
+            internal: false,
         }),
         mcp: None,
         s3: None,

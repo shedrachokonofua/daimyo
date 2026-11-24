@@ -1593,6 +1593,7 @@ mod tests {
                 token: SecretString::new(token),
             }),
             tools: None,
+            files: None,
         }
     }
 

@@ -875,6 +875,7 @@ fn deskplane_grant() -> GrantSpec {
             auth: Some(GrantAuth::TaskToken {
                 audience: "deskplane".to_owned(),
             }),
+            internal: false,
         }),
         mcp: None,
         s3: None,
@@ -971,6 +972,7 @@ async fn seed_operation(
         config_contents: json!({"prompt": "be useful"}),
         content_hash: format!("hash-{agent}"),
         memory: Vec::new(),
+        mounts: Vec::new(),
     };
     let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
     daimyo_store::agents::upsert(
@@ -3513,6 +3515,7 @@ async fn a_grant_mint_failure_ends_the_task_in_failed_start_without_an_orphan_ke
                 },
                 prefix: None,
             }),
+            internal: false,
         }),
         mcp: None,
         s3: None,
@@ -3939,6 +3942,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
                     tools: Some(vec![daimyo_types::tool_policy::McpTool::Plain(
                         "browser_open".to_owned(),
                     )]),
+                    files: None,
                 }),
                 s3: None,
                 tunnel: None,
@@ -3955,6 +3959,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
         config_contents: json!({"prompt": "be useful"}),
         content_hash: "hash-mcp-2".to_owned(),
         memory: Vec::new(),
+        mounts: Vec::new(),
     };
     let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
     daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-2", "hash-mcp-2", &compiled)

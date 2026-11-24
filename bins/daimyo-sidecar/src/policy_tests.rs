@@ -56,7 +56,7 @@ struct Approval {
 /// The fake Daimyo API: it parks, polls and audits exactly the three routes
 /// the sidecar calls (§9.4), and the tests resolve approvals through it.
 #[derive(Debug)]
-struct Api {
+pub(crate) struct Api {
     approvals: Mutex<HashMap<String, Approval>>,
     audits: Mutex<Vec<Value>>,
     audit_status: Mutex<StatusCode>,
@@ -70,7 +70,7 @@ struct Api {
 }
 
 impl Api {
-    fn new(timeout: Duration) -> Arc<Self> {
+    pub(crate) fn new(timeout: Duration) -> Arc<Self> {
         Arc::new(Self {
             approvals: Mutex::new(HashMap::new()),
             audits: Mutex::new(Vec::new()),
@@ -93,7 +93,7 @@ impl Api {
     }
 
     /// Resolves an open approval, as `POST /v1/approvals/{id}:resolve` would.
-    async fn resolve(&self, decision: &str, note: Option<&str>) -> String {
+    pub(crate) async fn resolve(&self, decision: &str, note: Option<&str>) -> String {
         let id = self
             .approvals
             .lock()
@@ -117,7 +117,7 @@ impl Api {
     }
 
     /// Waits until one approval is open, returning its id.
-    async fn wait_open(&self) -> String {
+    pub(crate) async fn wait_open(&self) -> String {
         for _ in 0..200 {
             if let Some(id) = self
                 .approvals
@@ -135,7 +135,7 @@ impl Api {
     }
 
     /// The audit records the sidecar wrote.
-    async fn audits(&self) -> Vec<Value> {
+    pub(crate) async fn audits(&self) -> Vec<Value> {
         self.audits.lock().await.clone()
     }
 }
@@ -208,7 +208,7 @@ async fn audit(State(api): State<Arc<Api>>, body: axum::Json<Value>) -> StatusCo
 }
 
 /// Starts the fake Daimyo API and returns its base URL.
-async fn spawn_api(api: Arc<Api>) -> String {
+pub(crate) async fn spawn_api(api: Arc<Api>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let app = axum::Router::new()
@@ -283,6 +283,7 @@ fn grants(mcp: &str, api: &str, policies: ToolPolicies, tools: Option<Vec<McpToo
                 upstream: format!("{mcp}/mcp").parse().unwrap(),
                 credential: None,
                 tools,
+                files: None,
             },
             IssuedGrant::DaimyoApi {
                 name: "daimyo_api".into(),
@@ -297,7 +298,7 @@ fn grants(mcp: &str, api: &str, policies: ToolPolicies, tools: Option<Vec<McpToo
     }
 }
 
-fn context() -> ToolPolicyContext {
+pub(crate) fn context() -> ToolPolicyContext {
     ToolPolicyContext {
         org: "qa".into(),
         project: "e2e".into(),

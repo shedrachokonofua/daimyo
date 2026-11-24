@@ -16,6 +16,7 @@ use url::Url;
 
 use crate::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId};
 use crate::quantity;
+use crate::tool_files::McpFileRule;
 use crate::tool_policy::{HarnessTool, McpTool, ToolPolicyEntry};
 
 /// The API group every Daimyo resource belongs to.
@@ -740,6 +741,12 @@ pub struct HttpGrant {
     /// policy), which the sidecar reaches with no credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<GrantAuth>,
+    /// An internal grant exists only to carry the file rules of the agent's
+    /// `mcp` grants (§9.6): the agent gets no `DAIMYO_HTTP_<NAME>_URL` for
+    /// it and the sidecar's http port does not serve it, so its upstream and
+    /// credential are reached only through a policy-gated tool call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
 }
 
 /// An mcp grant declaration (§9.1).
@@ -759,6 +766,11 @@ pub struct McpGrant {
     /// each under the §9.4 default policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<McpTool>>,
+    /// File rules (§9.6): per tool, how a file argument or a file result
+    /// travels as plain HTTP through one of the agent's `http` grants
+    /// instead of as base64 inside the call. A Daimyo convention, not MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<McpFileRule>>,
 }
 
 /// The access an s3 prefix grants (section 9.1). write includes read.
@@ -1682,6 +1694,10 @@ pub struct AgentSpec {
     /// Memory stores attached to the agent's tasks and sessions (§11c.3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<crate::memory::MemoryMount>,
+    /// PersistentVolumeClaims of the org's task namespace mounted into the
+    /// agent's tasks and sessions at `/mnt/<name>` (§11c.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<crate::mounts::AgentMount>,
 }
 
 /// The contract version an `Agent` without `contract` runs (§13).
@@ -2209,6 +2225,7 @@ mod tests {
                     },
                     prefix: Some("Bearer".to_owned()),
                 }),
+                internal: false,
             }),
             mcp: None,
             s3: None,
@@ -2243,6 +2260,7 @@ mod tests {
                 auth: Some(GrantAuth::TaskToken {
                     audience: "deskplane".to_owned(),
                 }),
+                internal: false,
             }),
             mcp: None,
             s3: None,
@@ -2271,6 +2289,7 @@ mod tests {
                 base_url: Url::parse("https://api.pagerduty.com").unwrap(),
                 path_prefixes: vec!["/incidents".to_owned()],
                 auth: None,
+                internal: false,
             }),
             mcp: None,
             s3: None,

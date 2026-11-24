@@ -311,6 +311,7 @@ async fn seed_revisions(conn: &mut PgConnection, org: &OrgName) {
             config_contents,
             content_hash: hash.to_owned(),
             memory: Vec::new(),
+            mounts: Vec::new(),
         };
         let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
         daimyo_store::revisions::insert(conn, org.as_str(), AGENT, id, hash, &compiled)

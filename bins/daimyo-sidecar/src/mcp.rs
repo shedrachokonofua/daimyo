@@ -14,6 +14,15 @@
 //! `ask` parks the call on an approval until a person resolves it, and
 //! every decision is audited. The allowlist stays the hard boundary: an
 //! unlisted tool never reaches a policy.
+//!
+//! A grant may also carry file rules (§9.6). A single `tools/call` that
+//! names a workspace file — `{"$file": "<path>"}` as the rule's argument, or
+//! a string `$out` — is then not forwarded: once the replay guard, the
+//! allowlist, the policy decision, its approval and its audit have passed
+//! exactly as for a forwarded call, [`crate::files`] moves the file through
+//! one of the task's `http` grants and answers the call. The `tools/list`
+//! answers of such a grant advertise the convention on the tools with rules.
+//!
 //! Everything else passes through untouched. Without filtering or annotation
 //! learning, responses stream unbuffered; learning SSE buffers one bounded
 //! frame at a time. Every response keeps the upstream's end-to-end headers,
@@ -536,6 +545,8 @@ pub struct ToolFilter {
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     /// The grant name the tools belong to.
     server: String,
+    /// The grant's file rules, advertised on the tools they name (§9.6).
+    files: Vec<daimyo_types::tool_files::McpFileRule>,
 }
 
 impl ToolFilter {
@@ -549,13 +560,21 @@ impl ToolFilter {
             tools,
             policy,
             server: server.to_owned(),
+            files: Vec::new(),
         }
     }
 
-    /// Whether any filtering applies at all: without an allowlist and
-    /// without a policy engine, responses stream unbuffered.
+    /// Also advertises `files`, the grant's file rules, on the tools they
+    /// name (§9.6).
+    pub fn with_files(mut self, files: &[daimyo_types::tool_files::McpFileRule]) -> Self {
+        self.files = files.to_vec();
+        self
+    }
+
+    /// Whether any rewriting applies at all: without an allowlist, a policy
+    /// engine or file rules, responses stream unbuffered.
     pub fn filters(&self) -> bool {
-        self.tools.is_some() || self.policy.is_some()
+        self.tools.is_some() || self.policy.is_some() || !self.files.is_empty()
     }
 
     /// Whether `name` survives the filter: the allowlist forwards it and no
@@ -621,12 +640,15 @@ pub fn filter_with(filter: &ToolFilter, body: &[u8]) -> Option<Bytes> {
     ))
 }
 
-/// Filters the `result.tools` array of one response entry, or `None`.
+/// Filters the `result.tools` array of one response entry and advertises
+/// the grant's file rules on the tools that stay (§9.6), or `None` when
+/// neither changed anything.
 fn filter_tools_value(filter: &ToolFilter, entry: &Value) -> Option<Value> {
     let list = entry
         .get("result")
         .and_then(|result| result.get("tools"))
         .and_then(Value::as_array)?;
+    let mut advertised = false;
     let kept: Vec<Value> = list
         .iter()
         .filter(|tool| {
@@ -635,8 +657,12 @@ fn filter_tools_value(filter: &ToolFilter, entry: &Value) -> Option<Value> {
                 .is_some_and(|name| filter.keeps(name))
         })
         .cloned()
+        .map(|mut tool| {
+            advertised |= crate::files::advertise(&filter.files, &mut tool);
+            tool
+        })
         .collect();
-    if kept.len() == list.len() {
+    if kept.len() == list.len() && !advertised {
         return None;
     }
     let mut new_entry = entry.clone();
@@ -672,6 +698,12 @@ fn needs_response_inspection(method: &http::Method, body: &[u8]) -> bool {
 /// (which may replay lists) need inspection; other responses stream untouched.
 /// Annotation learning preserves frames when no filtering applies. Either way
 /// the client gets the upstream's headers, as [`relay_headers`] prepares them.
+///
+/// `files`, when set, is the grant's file broker (§9.6). What the body asks
+/// of the file rules is planned before anything else, so a malformed file
+/// argument or a batch carrying one is answered at once; a planned transfer
+/// runs only after the guard and the decision below have let the call
+/// through, in place of the forward.
 #[allow(clippy::too_many_arguments)]
 pub async fn forward(
     route: &crate::config::ProxyRoute,
@@ -682,6 +714,7 @@ pub async fn forward(
     tools: Option<Vec<String>>,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     journal: Option<crate::journal::JournalHandle>,
+    files: Option<crate::files::Broker<'_>>,
     started: std::time::Instant,
 ) -> Response<ProxyBody> {
     let method = request.method().clone();
@@ -708,6 +741,22 @@ pub async fn forward(
         return too_large();
     };
     let inspect_response = needs_response_inspection(&method, &bytes);
+    let transfer = match files.as_ref() {
+        Some(files) => match crate::files::plan(files.rules, &bytes) {
+            crate::files::Plan::Refuse(errors) => {
+                crate::proxy::record(
+                    &method,
+                    target,
+                    StatusCode::OK,
+                    errors.len() as u64,
+                    started,
+                );
+                return denied_response(errors);
+            }
+            plan => plan,
+        },
+        None => crate::files::Plan::Forward,
+    };
     // Where this route's `tools/list` answers are learned, before any filter sees them (§8.7).
     let learner = match journal.as_ref() {
         Some(journal) => Some(journal.lock().await.annotations()),
@@ -730,7 +779,8 @@ pub async fn forward(
             GuardDecision::Pass | GuardDecision::Forward => {}
         }
     }
-    let filter = ToolFilter::new(tools, policy.clone(), &server);
+    let filter = ToolFilter::new(tools, policy.clone(), &server)
+        .with_files(files.as_ref().map_or(&[], |files| files.rules));
     if let RequestDecision::Refuse(errors) = decide_request(
         filter.tools(),
         policy.as_ref(),
@@ -749,6 +799,21 @@ pub async fn forward(
             started,
         );
         return denied_response(errors);
+    }
+    // The call is allowed and audited: a transfer the file rules planned
+    // now runs instead of the forward (§9.6). The MCP server is not
+    // contacted, and the span of the transfer's own request is recorded by
+    // the broker.
+    if let Some(files) = files.as_ref() {
+        let trace = parts.headers.get("traceparent").cloned();
+        let answer = match transfer {
+            crate::files::Plan::Upload(upload) => Some(files.upload(upload, trace).await),
+            crate::files::Plan::Download(download) => Some(files.download(download, trace).await),
+            crate::files::Plan::Forward | crate::files::Plan::Refuse(_) => None,
+        };
+        if let Some(answer) = answer {
+            return denied_response(answer);
+        }
     }
     parts.headers.remove(header::AUTHORIZATION);
     parts.headers.remove(crate::proxy::X_API_KEY);

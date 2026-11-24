@@ -52,6 +52,7 @@ pub(crate) fn spec(runtime: Runtime) -> LaunchSpec {
         files: None,
         memory_fetch: None,
         workspace_readonly_in_sidecar: false,
+        mounts: Vec::new(),
     }
 }
 
@@ -857,6 +858,7 @@ async fn grants_round_trip_through_the_runner() {
         upstream: Url::parse("http://web-mcp.example:8000/mcp").unwrap(),
         credential: None,
         tools: None,
+        files: None,
     });
     backend.replace_grants(&handle, &renewed).await.unwrap();
     assert_eq!(fake.grants_puts().len(), 1);

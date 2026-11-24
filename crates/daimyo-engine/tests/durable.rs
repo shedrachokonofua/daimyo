@@ -838,6 +838,7 @@ async fn seed_agent(
         config_contents: json!({"prompt": "be useful"}),
         content_hash: format!("hash-{AGENT}"),
         memory: Vec::new(),
+        mounts: Vec::new(),
     };
     daimyo_store::agents::upsert(
         conn,
@@ -869,6 +870,7 @@ async fn seed_agent(
                 budget_usd: None,
             }),
             memory: Vec::new(),
+            mounts: Vec::new(),
         })
         .expect("session-enabled agent spec"),
         1,
@@ -2314,6 +2316,7 @@ async fn seed_grader(conn: &mut sqlx::PgConnection, org: &OrgName, project: &Pro
         config_contents: json!({}),
         content_hash: "hash-grader".into(),
         memory: Vec::new(),
+        mounts: Vec::new(),
     };
     daimyo_store::agents::upsert(
         conn,

@@ -528,6 +528,7 @@ impl Broker {
                         upstream: http.base_url.clone(),
                         path_prefixes: http.path_prefixes.clone(),
                         credential,
+                        internal: http.internal,
                     });
                 }
                 (None, None, None, Some(mcp), None, None, None) => {
@@ -549,6 +550,7 @@ impl Broker {
                         upstream: mcp.url.clone(),
                         credential,
                         tools: mcp.tools.clone(),
+                        files: mcp.files.clone(),
                     });
                 }
                 (None, None, None, None, Some(s3), None, None) => {
@@ -1587,6 +1589,7 @@ mod tests {
             upstream: Url::parse("http://fake-mcp.example.svc:8080/mcp").expect("url"),
             credential: None,
             tools,
+            files: None,
         }
     }
 

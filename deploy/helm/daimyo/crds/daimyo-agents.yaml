@@ -183,6 +183,13 @@ spec:
                           description: Upstream base URL.
                           format: uri
                           type: string
+                        internal:
+                          description: |-
+                            An internal grant exists only to carry the file rules of the agent's
+                            `mcp` grants (§9.6): the agent gets no `DAIMYO_HTTP_<NAME>_URL` for
+                            it and the sidecar's http port does not serve it, so its upstream and
+                            credential are reached only through a policy-gated tool call.
+                          type: boolean
                         pathPrefixes:
                           description: Allowed path prefixes, percent-encoded.
                           items:
@@ -263,6 +270,100 @@ spec:
                               - audience
                               type: object
                           type: object
+                        files:
+                          description: |-
+                            File rules (§9.6): per tool, how a file argument or a file result
+                            travels as plain HTTP through one of the agent's `http` grants
+                            instead of as base64 inside the call. A Daimyo convention, not MCP.
+                          items:
+                            description: |-
+                              One file rule of an `mcp` grant (§9.6): one tool, and how its file
+                              argument (`upload`), its file result (`download`), or both travel.
+                            properties:
+                              download:
+                                description: How a file result of the tool is fetched.
+                                nullable: true
+                                properties:
+                                  path:
+                                    description: |-
+                                      The request path below the grant's base URL, a template as for an
+                                      upload; `{$name}` is the base name of `$out`.
+                                    type: string
+                                  via:
+                                    description: Name of an `http` grant of the same agent.
+                                    type: string
+                                required:
+                                - path
+                                - via
+                                type: object
+                              tool:
+                                description: The tool the rule applies to, by its exact name on the server.
+                                type: string
+                              upload:
+                                description: How a file argument of the tool is sent.
+                                nullable: true
+                                properties:
+                                  argument:
+                                    description: The tool argument that may carry a file.
+                                    type: string
+                                  headers:
+                                    description: Extra request headers.
+                                    items:
+                                      description: |-
+                                        One request header of an upload (§9.6).
+
+                                        Exactly one of `value` and `argument` is set. With `argument` the header
+                                        carries that string argument of the call and is sent only when the call
+                                        has it; with `unlessArgument` the header is sent only when the call lacks
+                                        that argument.
+                                      properties:
+                                        argument:
+                                          description: The string argument of the call whose value is sent.
+                                          nullable: true
+                                          type: string
+                                        name:
+                                          description: The header's name.
+                                          type: string
+                                        unlessArgument:
+                                          description: An argument whose presence in the call suppresses the header.
+                                          nullable: true
+                                          type: string
+                                        value:
+                                          description: A fixed value.
+                                          nullable: true
+                                          type: string
+                                      required:
+                                      - name
+                                      type: object
+                                    type: array
+                                  method:
+                                    default: PUT
+                                    description: The request method; `PUT` when omitted.
+                                    enum:
+                                    - PUT
+                                    - POST
+                                    type: string
+                                  path:
+                                    description: |-
+                                      The request path below the grant's base URL. `{name}` is the call's
+                                      string argument `name`, each of its `/`-separated segments
+                                      percent-encoded; `{$name}` is the file's base name.
+                                    type: string
+                                  via:
+                                    description: |-
+                                      Name of an `http` grant of the same agent: its base URL, path
+                                      prefixes and credential carry the request.
+                                    type: string
+                                required:
+                                - argument
+                                - path
+                                - via
+                                type: object
+                            required:
+                            - tool
+                            type: object
+                          nullable: true
+                          type: array
                         tools:
                           description: |-
                             The grant's tool entries (§9.1, §9.4): its allowlist, each entry a
@@ -502,6 +603,31 @@ spec:
                       type: string
                   required:
                   - store
+                  type: object
+                type: array
+              mounts:
+                description: |-
+                  PersistentVolumeClaims of the org's task namespace mounted into the
+                  agent's tasks and sessions at `/mnt/<name>` (§11c.4).
+                items:
+                  description: One mounted claim (§11c.4, `Agent.spec.mounts`).
+                  properties:
+                    claim:
+                      description: Name of a PersistentVolumeClaim in the org's task namespace.
+                      type: string
+                    name:
+                      description: 'The mount''s name, a DNS label: the agent sees it at `/mnt/<name>`.'
+                      type: string
+                    readOnly:
+                      description: Whether the mount is read-only; `true` when omitted.
+                      type: boolean
+                    subPath:
+                      description: A directory of the claim to mount instead of its root.
+                      nullable: true
+                      type: string
+                  required:
+                  - claim
+                  - name
                   type: object
                 type: array
               operations:

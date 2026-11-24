@@ -301,6 +301,11 @@ fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String>
     if !agent.memory.is_empty() {
         refused.push("does not support memory mounts".to_owned());
     }
+    // A wasm run has no pod to mount a claim into (§11c.4). File rules need
+    // no line of their own: their `via` is an http grant, refused above.
+    if !agent.mounts.is_empty() {
+        refused.push("does not support mounts".to_owned());
+    }
     // Calls and sandboxes go through the Daimyo API grant a sidecar serves
     // at a localhost port; a wasm run has neither.
     if !agent.calls.is_empty() {
@@ -375,10 +380,15 @@ fn document(
     // A harness CLI reads no Daimyo contract, so its prompt names the mounts:
     // which directories are memory, what each is for, and which are read-only
     // (§11c.3).
-    let prompt = match (
-        system_prompt,
+    // The mounted claims are named the same way, after the memory (§11c.4).
+    let note = [
         daimyo_types::memory::prompt_note(&agent.memory),
-    ) {
+        daimyo_types::mounts::prompt_note(&agent.mounts),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|notes, note| notes + &note);
+    let prompt = match (system_prompt, note) {
         (Some(prompt), Some(note)) => Some(format!("{prompt}{note}")),
         (Some(prompt), None) => Some(prompt),
         (None, Some(note)) => Some(note.trim_start().to_owned()),

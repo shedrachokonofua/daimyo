@@ -1,0 +1,101 @@
+# Tool files (spec §9.6) and mounts (§11c.4): an assistant whose Nextcloud
+# tools take and give workspace files by path, and which reads a media
+# library from a claim.
+#
+#   kubectl --context <host> apply -n org-personal -f deploy/examples/tool-files.yaml
+#
+# The `nextcloud` grant is an MCP server reached through a gateway. On its
+# own, a file can only cross it as base64 inside the tool call: capped at a
+# few megabytes, and every byte passes through the model. The `files` rules
+# say how two of its tools move a file as plain HTTP instead, through the
+# `nextcloud_files` grant, which names the same Nextcloud's WebDAV endpoint
+# and holds its credential:
+#
+#   - `nc_webdav_write_file` called with `content: {"$file": "out/report.pdf"}`
+#     is not forwarded to the MCP server. The sidecar PUTs the file to
+#     `/remote.php/dav/files/abc/<path>` and answers the call with the path,
+#     the bytes sent and the server's status. A call with `content` as text
+#     is forwarded as before.
+#   - `nc_webdav_read_file` called with `$out: "inputs/report.pdf"` is not
+#     forwarded either: the sidecar GETs the file into that workspace path
+#     and answers with the path, its size, SHA-256 and content type.
+#
+# Either way the call passes the grant's allowlist, the tool's policy, its
+# approval and its audit first, under the tool's own name: the write below
+# asks a person, and the approval shows the workspace path. This is a
+# Daimyo convention, not part of MCP; `tools/list` through the sidecar
+# advertises it on the two tools, and the `tool` command in the omp image
+# speaks it (`tool call nextcloud nc_webdav_write_file path=a.pdf
+# content=@out/a.pdf`).
+#
+# `nextcloud_files` is `internal`: the agent gets no
+# `DAIMYO_HTTP_NEXTCLOUD_FILES_URL` and port 15004 does not serve it, so the
+# only way to its upstream is one of the two tool calls above.
+#
+# `mounts` puts the PersistentVolumeClaim `media-library` of the org's task
+# namespace (`personal-tasks`; the cluster operator creates it there) at
+# `/mnt/media`, read-only. A `$file` may name a path under it.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: archivist
+  namespace: org-personal
+  labels:
+    daimyo.shdr.ch/instance: daimyo
+spec:
+  project: personal
+  description: Files documents into Nextcloud and fetches them back.
+  harness:
+    kind: omp
+    model: moira/strong
+    systemPrompt: |
+      You keep the person's documents in order. Move files with the
+      Nextcloud tools; pass a file by its path, never by its content.
+    tools: {bash: true, files: true, web: false}
+  resources: {cpu: "1", memory: 2Gi, workspace: 4Gi}
+  grants:
+    - name: models
+      model: {models: [moira/strong], budgetUsd: 5}
+    - name: nextcloud
+      mcp:
+        url: http://litellm.litellm.svc.cluster.local:4000/mcp/nextcloud
+        auth:
+          secret:
+            secret: {path: orgs/personal/litellm, key: mcp-key}
+            header: {name: Authorization}
+            prefix: Bearer
+        tools:
+          - nextcloud-nc_webdav_list_directory
+          - nextcloud-nc_webdav_read_file
+          - {name: nextcloud-nc_webdav_write_file, policy: ask}
+        files:
+          - tool: nextcloud-nc_webdav_write_file
+            upload:
+              argument: content
+              via: nextcloud_files
+              method: PUT
+              path: /remote.php/dav/files/abc/{path}
+              headers:
+                # Replace only the version the call names; without one,
+                # only create.
+                - {name: If-Match, argument: if_match}
+                - {name: If-None-Match, value: "*", unlessArgument: if_match}
+          - tool: nextcloud-nc_webdav_read_file
+            download:
+              via: nextcloud_files
+              path: /remote.php/dav/files/abc/{path}
+    - name: nextcloud_files
+      http:
+        baseUrl: http://nextcloud-server.nextcloud.svc.cluster.local
+        pathPrefixes: [/remote.php/dav/files/abc/]
+        auth:
+          secret:
+            secret: {path: orgs/personal/nextcloud, key: basic}
+            header: {name: Authorization}
+            prefix: Basic
+        internal: true
+  mounts:
+    - {name: media, claim: media-library}
+  sessions: {enabled: true}
+  endpoints:
+    stable: {revision: latest}

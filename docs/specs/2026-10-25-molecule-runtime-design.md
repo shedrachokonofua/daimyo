@@ -54,7 +54,7 @@ Non-goals (v1 of this runtime):
 
 - Running wasm in daimyo-server. The control plane runs no agent code (D-M1).
 - Arbitrary images or native binaries: molecule's toolset only (molecule §1).
-- `kubernetes`, `http`, `s3` and `tunnel` grants, memory mounts and `durability.onLost: resume` for molecule agents (§10).
+- `kubernetes`, `http`, `s3` and `tunnel` grants, memory mounts, mounted claims (SPEC-0001 §11c.4) and `durability.onLost: resume` for molecule agents (§10). File rules on an `mcp` grant (SPEC-0001 §9.6) go with the `http` grant they name.
 - A mid-turn "steer" message in daimyo's API. Daimyo has none today: a session message with `interrupt: true` cancels the running turn and runs next (SPEC-0001 §11a.3). That maps onto molecule's cooperative cancel (§8).
 
 ## 3. Decisions
@@ -244,6 +244,7 @@ Compile refuses these on a molecule harness with `HarnessUnsupported`, naming th
 - `harness.tools.web` (molecule has no web tools; use an MCP grant), and `harness.tools.bash` off (bash is molecule's base tool; policy `deny` still works per call);
 - `kubernetes`, `http`, `s3` and `tunnel` grants (no network path exists from a wasm instance; MCP grants are the tool path);
 - memory mounts;
+- mounted claims (`mounts`, SPEC-0001 §11c.4): a wasm run has no pod to mount one into;
 - `calls` and `sandboxes` (both go through the Daimyo API grant a sidecar serves on localhost);
 - `durability.onLost: resume` (molecule serializes state at the end of a run, so a lost run cannot continue mid-turn; a session keeps every committed turn regardless, §7).
 

@@ -581,6 +581,7 @@ fn http_grant(path: &str) -> GrantSpec {
                 },
                 prefix: None,
             }),
+            internal: false,
         }),
         mcp: None,
         s3: None,

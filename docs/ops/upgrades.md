@@ -5,6 +5,46 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Tool files and mounts
+
+Not released when this was written (branch `feat/tool-files`, 2026-11-24).
+SPEC-0001 §9.6 and §11c.4: an `mcp` grant's `files` rules, `http.internal`,
+and `Agent.spec.mounts`. No migration. What a release of it needs, in order:
+
+1. **The Agent CRD first.** `deploy/helm/daimyo/crds/daimyo-agents.yaml`
+   gains `spec.mounts`, `grants[].http.internal` and `grants[].mcp.files`.
+   Apply it as "CRDs" below says (on aether through its own
+   `kubectl_manifest`, before the release). Without it the apiserver prunes
+   the three fields, or refuses the Agent under strict validation.
+2. **Server and sidecar from the same commit.** The server compiles and
+   mints the new fields; the sidecar enforces them. Both fields are left out
+   of a grants file that does not use them, so agents without them are not
+   affected by either order. The one combination to avoid: an agent with an
+   `internal` http grant on a sidecar older than this serves that grant on
+   port 15004 like any other, and ignores the file rules, so pin the sidecar
+   before the first agent declares one. A running pod keeps its sidecar.
+3. **The omp harness images** (`daimyo-harness-omp`, `-omp-dev`) for the
+   `tool` command on `PATH`, and their pins in `config.harness.images`.
+   Agents on an older harness image lose nothing but the command: the
+   sidecar's convention works from any MCP client.
+4. **Per org, by the operator.** For each mount, a PersistentVolumeClaim in
+   `<org>-tasks` with an access mode that fits how many pods mount it at
+   once (`ReadOnlyMany` or `ReadWriteMany` for a shared library). For each
+   `via` grant with `auth.secret`, the secret under the org's OpenBao path.
+   The `via` upstream must be reachable from the task namespace, as for
+   any `http` grant.
+
+**Rollback.** Agents that use the fields stop compiling on an older server
+only if the CRD is also rolled back; with the CRD left in place an older
+server ignores `files`, `internal` and `mounts` and compiles the agent
+without them, which serves the `internal` grant on 15004. Remove the fields
+from the agents before rolling the server back.
+
+**Not exercised.** A real claim under Kata (the shared filesystem into the
+guest, and NFS ownership for uid 65534, which `fsGroup` does not change) and
+a real WebDAV server. The sidecar's behaviour is covered against fake
+upstreams, the manifests by the launcher's tests.
+
 ## A search that stays fast, and a start that was dropped
 
 Released on aether 2026-11-24 at 13:11 UTC, Helm revision 147 (aether

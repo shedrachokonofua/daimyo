@@ -373,6 +373,7 @@ async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
         config_contents: json!({}),
         content_hash: "hash".into(),
         memory: Vec::new(),
+        mounts: Vec::new(),
     };
     daimyo_store::agents::upsert(
         conn,
@@ -404,6 +405,7 @@ async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
                 budget_usd: None,
             }),
             memory: Vec::new(),
+            mounts: Vec::new(),
         })
         .unwrap(),
         1,

@@ -8,6 +8,7 @@ use daimyo_types::contract::ports;
 use daimyo_types::crd::GitAccess;
 use daimyo_types::git_pattern::{RepoPattern, split_git_path};
 use daimyo_types::grants::{GrantCredential, GrantsFile, IssuedGrant, SecretString};
+use daimyo_types::tool_files::McpFileRule;
 use http::{HeaderMap, HeaderName};
 
 use crate::error::Error;
@@ -326,6 +327,8 @@ pub struct ProxyRoute {
     /// The MCP grant's tool allowlist; `None` forwards every tool (§9.1).
     /// Ignored by every other grant kind.
     pub tools: Option<Vec<String>>,
+    /// The MCP grant's file rules (§9.6); empty for every other grant kind.
+    pub files: Vec<McpFileRule>,
 }
 
 /// One loopback listener and the grants it serves.
@@ -361,6 +364,10 @@ pub struct SidecarConfig {
     /// Extra PEM CA bundle trusted for https upstreams beside the system roots
     /// ([`CA_BUNDLE_ENV`]).
     pub extra_ca: Option<PathBuf>,
+    /// Where `$file` and `$out` paths resolve (§9.6). `None` is the pod's
+    /// own layout ([`crate::files::FileRoots::from_env`]); tests name
+    /// temporary directories.
+    pub file_roots: Option<crate::files::FileRoots>,
 }
 
 impl SidecarConfig {
@@ -491,11 +498,15 @@ impl SidecarConfig {
                         None,
                     )?
                 }
+                // An internal http grant only carries file rules (§9.6): it
+                // gets no route, so the http port answers 403 for its name.
+                IssuedGrant::Http { internal: true, .. } => continue,
                 IssuedGrant::Http {
                     name,
                     upstream,
                     path_prefixes,
                     credential,
+                    internal: false,
                 } => route(
                     ports::HTTP,
                     name,
@@ -537,18 +548,23 @@ impl SidecarConfig {
                     upstream,
                     credential,
                     tools,
-                } => route(
-                    ports::MCP,
-                    name,
-                    upstream,
-                    grant_credential(credential.as_ref())?,
-                    PathRule::Mcp { name: name.clone() },
-                    // The allowlist is the entry names; each entry's policy
-                    // is enforced by the policy engine, not here (§9.4).
-                    tools
-                        .as_ref()
-                        .map(|tools| tools.iter().map(|tool| tool.name().to_owned()).collect()),
-                )?,
+                    files,
+                } => {
+                    let mut route = route(
+                        ports::MCP,
+                        name,
+                        upstream,
+                        grant_credential(credential.as_ref())?,
+                        PathRule::Mcp { name: name.clone() },
+                        // The allowlist is the entry names; each entry's policy
+                        // is enforced by the policy engine, not here (§9.4).
+                        tools
+                            .as_ref()
+                            .map(|tools| tools.iter().map(|tool| tool.name().to_owned()).collect()),
+                    )?;
+                    route.files = files.clone().unwrap_or_default();
+                    route
+                }
             };
             if matches!(route.rule, PathRule::Any | PathRule::Kubernetes { .. }) {
                 routes.retain(|earlier| earlier.bind != route.bind);
@@ -584,6 +600,7 @@ impl SidecarConfig {
             grants,
             routes,
             extra_ca: None,
+            file_roots: None,
         })
     }
 
@@ -650,12 +667,13 @@ fn route(
         credential,
         rule,
         tools,
+        files: Vec::new(),
     })
 }
 
 /// The credential an `http` or `mcp` grant's route injects: the header and
 /// value the broker minted, or none for a grant without `auth` (§9.1).
-fn grant_credential(credential: Option<&GrantCredential>) -> Result<Credential, Error> {
+pub(crate) fn grant_credential(credential: Option<&GrantCredential>) -> Result<Credential, Error> {
     match credential {
         Some(credential) => Credential::header(&credential.header, credential.token.clone()),
         None => Ok(Credential::none()),

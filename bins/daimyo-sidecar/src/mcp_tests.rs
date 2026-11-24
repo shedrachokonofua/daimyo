@@ -271,6 +271,7 @@ fn mcp_grants_with(
                 token: SecretString::new(format!("Bearer {MCP_TOKEN}")),
             }),
             tools,
+            files: None,
         }],
     )
 }
@@ -285,6 +286,7 @@ fn unauthenticated_mcp_grants(upstream: &str, tools: Option<Vec<String>>) -> Gra
             upstream: upstream.parse().unwrap(),
             credential: None,
             tools: tools.map(plain_tools),
+            files: None,
         }],
     )
 }

@@ -614,6 +614,7 @@ fn http_grants(grants: &[(&str, &str, &str)]) -> GrantsFile {
                     header: "PRIVATE-TOKEN".into(),
                     token: SecretString::new(format!("{name}-{GRANT_TOKEN}")),
                 }),
+                internal: false,
             })
             .collect(),
     )
@@ -759,6 +760,7 @@ async fn http_task_token_grant_injects_bearer_and_strips_the_client() {
                 header: "Authorization".into(),
                 token: SecretString::new(format!("Bearer {GRANT_TOKEN}")),
             }),
+            internal: false,
         }],
     );
     let (shutdown, handle, _server) = start(grants).await;

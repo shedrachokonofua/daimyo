@@ -79,6 +79,7 @@ fn spec() -> LaunchSpec {
         files: None,
         memory_fetch: None,
         workspace_readonly_in_sidecar: false,
+        mounts: Vec::new(),
     }
 }
 
@@ -903,6 +904,109 @@ fn a_pod_without_file_inputs_has_no_fetch_container() {
     let init = pod.spec.unwrap().init_containers.unwrap();
     let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec![SIDECAR_CONTAINER]);
+}
+
+/// Mounted claims (§11c.4) are volumes of the pod's own namespace, mounted at
+/// `/mnt/<name>` in the agent container and, with the same access, in the
+/// sidecar, which is what reads or writes a file a tool call names there
+/// (§9.6). No init container sees them, and they sit outside `/workspace`.
+#[test]
+fn mounted_claims_reach_the_agent_and_the_sidecar_read_only_by_default() {
+    use daimyo_types::mounts::AgentMount;
+    for session in [false, true] {
+        let mut spec = memory_spec();
+        spec.workspace_readonly_in_sidecar = session;
+        spec.mounts = vec![
+            AgentMount {
+                name: "media".to_owned(),
+                claim: "media-library".to_owned(),
+                read_only: true,
+                sub_path: None,
+            },
+            AgentMount {
+                name: "exports".to_owned(),
+                claim: "agent-exports".to_owned(),
+                read_only: false,
+                sub_path: Some("archivist/out".to_owned()),
+            },
+        ];
+        let pod = manifest::task_objects(&spec, &config()).pod;
+        let rendered = pod.spec.as_ref().unwrap();
+
+        let volumes = rendered.volumes.as_ref().unwrap();
+        for (name, claim, read_only) in [
+            ("mnt-media", "media-library", true),
+            ("mnt-exports", "agent-exports", false),
+        ] {
+            let volume = volumes
+                .iter()
+                .find(|volume| volume.name == name)
+                .unwrap_or_else(|| panic!("the {name} volume"));
+            let source = volume.persistent_volume_claim.as_ref().unwrap();
+            assert_eq!(source.claim_name, claim);
+            assert_eq!(source.read_only, Some(read_only));
+        }
+        let names: Vec<&str> = volumes.iter().map(|volume| volume.name.as_str()).collect();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            names.len(),
+            "no volume name repeats: {names:?}"
+        );
+
+        let init = rendered.init_containers.as_ref().unwrap();
+        let mounts_of = |container: &k8s_openapi::api::core::v1::Container| {
+            container
+                .volume_mounts
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|mount| mount.name.starts_with("mnt-"))
+                .map(|mount| (mount.mount_path, mount.read_only, mount.sub_path))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![
+            ("/mnt/media".to_owned(), Some(true), None),
+            (
+                "/mnt/exports".to_owned(),
+                Some(false),
+                Some("archivist/out".to_owned()),
+            ),
+        ];
+        assert_eq!(mounts_of(&rendered.containers[0]), expected);
+        for container in init {
+            if container.name == SIDECAR_CONTAINER {
+                assert_eq!(mounts_of(container), expected, "session: {session}");
+                let vars = container.env.clone().unwrap_or_default();
+                let mounts = vars
+                    .iter()
+                    .find(|var| var.name == env::MOUNTS)
+                    .and_then(|var| var.value.clone())
+                    .expect("the sidecar is told the mounts");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&mounts).unwrap(),
+                    json!([
+                        {"name": "media", "path": "/mnt/media", "readOnly": true},
+                        {"name": "exports", "path": "/mnt/exports", "readOnly": false},
+                    ])
+                );
+            } else {
+                assert!(
+                    mounts_of(container).is_empty(),
+                    "{} mounts no claim",
+                    container.name
+                );
+            }
+        }
+    }
+
+    // Without mounts the pod carries neither the volumes nor the variable.
+    let pod = manifest::task_objects(&spec(), &config()).pod;
+    let rendered = serde_json::to_string(&pod).unwrap();
+    assert!(!rendered.contains("persistentVolumeClaim"));
+    assert!(!rendered.contains(env::MOUNTS));
 }
 
 /// A task pod with two memory stores attached (§11c.3): `notes`, which the

@@ -379,6 +379,7 @@ mod tests {
                 upstream: url::Url::parse("http://deskplane.svc:8100/mcp").unwrap(),
                 credential: None,
                 tools: Some(tools),
+                files: None,
             });
         }
         GrantsFile {

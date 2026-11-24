@@ -669,6 +669,7 @@ fn agent_spec() -> AgentSpec {
         sessions: None,
         durability: None,
         memory: Vec::new(),
+        mounts: Vec::new(),
     }
 }
 

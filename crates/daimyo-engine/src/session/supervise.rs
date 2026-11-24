@@ -3666,7 +3666,8 @@ impl Guard {
         memory: crate::memory::ResolvedMounts,
         generation: Option<&str>,
     ) -> Result<daimyo_launcher::LaunchSpec, String> {
-        let env = agent_env(&self.session()?, &grants, &memory.pod, generation);
+        let mut env = agent_env(&self.session()?, &grants, &memory.pod, generation);
+        crate::supervisor::mounts_env(&mut env, &self.compiled.mounts);
         let grants = match memory.sync {
             Some(sync) => grants.with_memory(sync),
             None => grants,
@@ -3687,6 +3688,7 @@ impl Guard {
             files,
             memory_fetch: memory.fetch,
             workspace_readonly_in_sidecar: true,
+            mounts: self.compiled.mounts.clone(),
         })
     }
 

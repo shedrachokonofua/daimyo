@@ -159,6 +159,7 @@ fn http_secret_grant() -> GrantSpec {
                 },
                 prefix: None,
             }),
+            internal: false,
         }),
         mcp: None,
         s3: None,
@@ -180,6 +181,7 @@ fn http_task_token_grant() -> GrantSpec {
             auth: Some(GrantAuth::TaskToken {
                 audience: "deskplane".into(),
             }),
+            internal: false,
         }),
         mcp: None,
         s3: None,
@@ -199,6 +201,7 @@ fn http_unauthenticated_grant() -> GrantSpec {
             base_url: Url::parse("https://api.pagerduty.com").unwrap(),
             path_prefixes: vec!["/incidents".into()],
             auth: None,
+            internal: false,
         }),
         mcp: None,
         s3: None,
@@ -227,6 +230,7 @@ fn mcp_secret_grant() -> GrantSpec {
                 prefix: Some("Bearer".into()),
             }),
             tools: Some(vec!["browser_open".into(), "browser_scrape".into()]),
+            files: None,
         }),
         s3: None,
         tunnel: None,
@@ -247,6 +251,7 @@ fn mcp_task_token_grant() -> GrantSpec {
                 audience: "marrow-mcp".into(),
             }),
             tools: None,
+            files: None,
         }),
         s3: None,
         tunnel: None,
@@ -265,6 +270,7 @@ fn mcp_unauthenticated_grant() -> GrantSpec {
             url: Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
             auth: None,
             tools: Some(vec!["scrape".into(), "search_web".into()]),
+            files: None,
         }),
         s3: None,
         tunnel: None,
@@ -560,6 +566,7 @@ async fn http_grant_reads_the_declared_secret_and_header() {
                 upstream,
                 path_prefixes,
                 credential,
+                ..
             } => Some((
                 name,
                 upstream,
@@ -795,6 +802,7 @@ async fn mcp_secret_grant_reads_the_declared_secret_and_prefix() {
                 upstream,
                 credential,
                 tools,
+                ..
             } => Some((
                 name,
                 upstream,
@@ -1343,6 +1351,7 @@ async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
                 audience: "deskplane".into(),
             }),
             tools: None,
+            files: None,
         });
         broker
             .mint(&store, &task, None, &[grant], &parse("shape"), None)

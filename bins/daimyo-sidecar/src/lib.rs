@@ -14,6 +14,7 @@ pub mod config;
 pub mod conformance;
 pub mod decision;
 pub mod error;
+pub mod files;
 pub mod grants;
 pub mod inputs;
 pub mod install_grants;
@@ -36,6 +37,10 @@ mod ask_tests;
 #[cfg(test)]
 #[path = "bin_tests.rs"]
 mod bin_tests;
+
+#[cfg(test)]
+#[path = "files_tests.rs"]
+mod files_tests;
 
 #[cfg(test)]
 #[path = "git_tests.rs"]

@@ -17,6 +17,7 @@ use daimyo_types::crd::{
 use daimyo_types::git_pattern::RepoPattern;
 use daimyo_types::ids::OperationName;
 use daimyo_types::memory::MemoryMount;
+use daimyo_types::mounts::AgentMount;
 use daimyo_types::quantity;
 use daimyo_types::tool_policy::ToolPolicyEntry;
 
@@ -107,6 +108,11 @@ pub mod reason {
     pub const KUBERNETES_GRANT_INVALID: &str = "KubernetesGrantInvalid";
     /// An `mcp` grant takes a name the sidecar reserves for a built-in MCP server.
     pub const GRANT_NAME_RESERVED: &str = "GrantNameReserved";
+    /// A file rule of an `mcp` grant is malformed, names no `http` grant of
+    /// the agent, or names a tool outside the grant's allowlist (§9.6).
+    pub const FILE_RULE_INVALID: &str = "FileRuleInvalid";
+    /// A mount's name, claim or `subPath` is invalid, or a name repeats (§11c.4).
+    pub const MOUNT_INVALID: &str = "MountInvalid";
     /// A harness agent declares something its kind cannot run, e.g. a
     /// `kubernetes` grant on a molecule agent (SPEC-0003 §10).
     pub const HARNESS_UNSUPPORTED: &str = "HarnessUnsupported";
@@ -181,6 +187,10 @@ pub enum ConditionReason {
     KubernetesGrantInvalid,
     /// An `mcp` grant takes the name of a built-in sidecar MCP server.
     GrantNameReserved,
+    /// A file rule of an `mcp` grant is invalid (§9.6).
+    FileRuleInvalid,
+    /// A mount is invalid (§11c.4).
+    MountInvalid,
     /// A harness agent declares something its kind cannot run (SPEC-0003 §10).
     HarnessUnsupported,
     /// An external agent requests a capability outside its trust boundary.
@@ -221,6 +231,8 @@ impl ConditionReason {
             Self::GitGrantInvalid => reason::GIT_GRANT_INVALID,
             Self::KubernetesGrantInvalid => reason::KUBERNETES_GRANT_INVALID,
             Self::GrantNameReserved => reason::GRANT_NAME_RESERVED,
+            Self::FileRuleInvalid => reason::FILE_RULE_INVALID,
+            Self::MountInvalid => reason::MOUNT_INVALID,
             Self::HarnessUnsupported => reason::HARNESS_UNSUPPORTED,
             Self::ExternalAgentGrantDenied => reason::EXTERNAL_AGENT_GRANT_DENIED,
         }
@@ -454,6 +466,10 @@ pub struct CompiledRevision {
     /// Memory stores attached to the agent's tasks and sessions (§11c.3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<MemoryMount>,
+    /// Claims mounted into the agent's tasks and sessions (§11c.4). Absent
+    /// when empty, so a revision compiled before mounts hashes the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<AgentMount>,
     /// SHA-256 hex of the canonical JSON of the fields above.
     pub content_hash: String,
 }
@@ -642,6 +658,8 @@ pub async fn compile_revision(
     if let Err(message) = validate_grant_names(&agent.grants) {
         conditions.push(not_ready(ConditionReason::GrantNameReserved, message));
     }
+    conditions.extend(validate_file_rules(agent));
+    conditions.extend(validate_mounts(agent));
     for grant in &agent.grants {
         if let Some(kubernetes) = &grant.kubernetes
             && !valid_service_account(&kubernetes.service_account)
@@ -700,6 +718,7 @@ pub async fn compile_revision(
         calls: agent.calls.clone(),
         durability: agent.durability,
         memory: agent.memory.clone(),
+        mounts: agent.mounts.clone(),
         config: agent.config.clone(),
         config_contents,
         // One entry per enabled harness group (§9.4); image agents and a
@@ -760,6 +779,9 @@ pub fn validate_external_agent_grants(
     }
     for mount in &agent.memory {
         deny(format!("memory:{}", mount.store));
+    }
+    for mount in &agent.mounts {
+        deny(format!("mounts:{}", mount.name));
     }
     for call in &agent.calls {
         deny(format!("calls:{call}"));
@@ -1019,6 +1041,93 @@ pub fn validate_grant_names(grants: &[GrantSpec]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// One `FileRuleInvalid` condition per broken file rule of the agent's `mcp`
+/// grants (§9.6).
+///
+/// A rule must be well-formed ([`McpFileRule::validate`]), name an `http`
+/// grant of the same agent as `via`, and name a tool the grant's `tools`
+/// allowlist forwards when one is set: a rule for a tool the sidecar hides
+/// could never apply. One tool takes at most one rule per direction, so a
+/// call can never match two.
+pub fn validate_file_rules(agent: &AgentSpec) -> Vec<Condition> {
+    let http: BTreeSet<&str> = agent
+        .grants
+        .iter()
+        .filter(|grant| grant.http.is_some())
+        .map(|grant| grant.name.as_str())
+        .collect();
+    let mut conditions = Vec::new();
+    let mut invalid = |grant: &str, message: String| {
+        conditions.push(not_ready(
+            ConditionReason::FileRuleInvalid,
+            format!("mcp grant {grant:?} files: {message}"),
+        ));
+    };
+    for grant in &agent.grants {
+        let Some(mcp) = &grant.mcp else { continue };
+        let mut uploads = BTreeSet::new();
+        let mut downloads = BTreeSet::new();
+        for rule in mcp.files.iter().flatten() {
+            if let Err(message) = rule.validate() {
+                invalid(&grant.name, message);
+                continue;
+            }
+            if let Some(tools) = &mcp.tools
+                && !tools
+                    .iter()
+                    .any(|entry| daimyo_types::tool_policy::glob_matches(entry.name(), &rule.tool))
+            {
+                invalid(
+                    &grant.name,
+                    format!("tool {:?} is not in the grant's tools", rule.tool),
+                );
+            }
+            let directions = [
+                (
+                    rule.upload.as_ref().map(|upload| &upload.via),
+                    &mut uploads,
+                    "upload",
+                ),
+                (
+                    rule.download.as_ref().map(|download| &download.via),
+                    &mut downloads,
+                    "download",
+                ),
+            ];
+            for (via, seen, direction) in directions {
+                let Some(via) = via else { continue };
+                if !http.contains(via.as_str()) {
+                    invalid(
+                        &grant.name,
+                        format!(
+                            "tool {:?} {direction}: via {via:?} is not an http grant of this agent",
+                            rule.tool
+                        ),
+                    );
+                }
+                if !seen.insert(rule.tool.as_str()) {
+                    invalid(
+                        &grant.name,
+                        format!("tool {:?} has more than one {direction} rule", rule.tool),
+                    );
+                }
+            }
+        }
+    }
+    conditions
+}
+
+/// A `MountInvalid` condition when the agent's mounts do not validate
+/// (§11c.4): a name that is no DNS label or repeats, a claim that is no
+/// PersistentVolumeClaim name, a `subPath` that is not a plain relative
+/// path, or more than §17 allows.
+pub fn validate_mounts(agent: &AgentSpec) -> Vec<Condition> {
+    match daimyo_types::mounts::validate_mounts(&agent.mounts) {
+        Ok(()) => Vec::new(),
+        Err(message) => vec![not_ready(ConditionReason::MountInvalid, message)],
+    }
 }
 
 fn valid_service_account(name: &str) -> bool {
@@ -1370,6 +1479,7 @@ mod tests {
             sessions: None,
             durability: None,
             memory: Vec::new(),
+            mounts: Vec::new(),
         }
     }
 
@@ -2316,6 +2426,204 @@ mod tests {
             });
         })
         .await;
+    }
+
+    /// The grants of `deploy/examples/tool-files.yaml`: an mcp grant with an
+    /// upload and a download rule, and the internal http grant they name.
+    fn file_grants() -> Vec<GrantSpec> {
+        serde_json::from_value(json!([
+            {"name": "nextcloud", "mcp": {
+                "url": "http://gateway.example/mcp/nextcloud",
+                "tools": ["nc_list", "nc_read", {"name": "nc_write", "policy": "ask"}],
+                "files": [
+                    {"tool": "nc_write", "upload": {
+                        "argument": "content", "via": "nextcloud_files",
+                        "path": "/remote.php/dav/files/abc/{path}",
+                        "headers": [
+                            {"name": "If-Match", "argument": "if_match"},
+                            {"name": "If-None-Match", "value": "*", "unlessArgument": "if_match"},
+                        ]}},
+                    {"tool": "nc_read", "download": {
+                        "via": "nextcloud_files",
+                        "path": "/remote.php/dav/files/abc/{path}"}},
+                ],
+            }},
+            {"name": "nextcloud_files", "http": {
+                "baseUrl": "http://nextcloud.example",
+                "pathPrefixes": ["/remote.php/dav/files/abc/"],
+                "internal": true,
+            }},
+        ]))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn file_rules_compile_and_ride_the_revision() {
+        let mut spec = harness_agent();
+        let before = compile(&spec)
+            .await
+            .expect("the agent compiles")
+            .content_hash;
+        spec.grants.extend(file_grants());
+        let compiled = compile(&spec).await.expect("valid file rules compile");
+        let mcp = compiled
+            .grants
+            .iter()
+            .find_map(|grant| grant.mcp.as_ref())
+            .unwrap();
+        assert_eq!(mcp.files.as_ref().unwrap().len(), 2);
+        let http = compiled
+            .grants
+            .iter()
+            .find_map(|grant| grant.http.as_ref())
+            .unwrap();
+        assert!(http.internal);
+        assert_ne!(
+            compiled.content_hash, before,
+            "the rules are part of the revision"
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_file_rules_are_refused_with_the_reason() {
+        /// Breaks one thing about the grant's `files` list.
+        type Break = fn(&mut Value);
+        // Each mutation breaks one thing the compiler checks (§9.6).
+        let cases: [(&str, Break); 9] = [
+            ("is not an http grant", |files| {
+                files[0]["upload"]["via"] = json!("nextcloud");
+            }),
+            ("is not an http grant", |files| {
+                files[1]["download"]["via"] = json!("missing");
+            }),
+            ("is not in the grant's tools", |files| {
+                files[0]["tool"] = json!("nc_delete");
+            }),
+            ("more than one upload rule", |files| {
+                let again = files[0].clone();
+                files.as_array_mut().unwrap().push(again);
+            }),
+            ("more than one download rule", |files| {
+                let again = files[1].clone();
+                files.as_array_mut().unwrap().push(again);
+            }),
+            ("must start with /", |files| {
+                files[0]["upload"]["path"] = json!("remote.php/{path}");
+            }),
+            ("placeholder", |files| {
+                files[1]["download"]["path"] = json!("/dav/{$file}");
+            }),
+            ("neither upload nor download", |files| {
+                files[1].as_object_mut().unwrap().remove("download");
+            }),
+            ("is set by the sidecar", |files| {
+                files[0]["upload"]["headers"][0]["name"] = json!("Authorization");
+            }),
+        ];
+        for (expected, mutate) in cases {
+            let mut grants = serde_json::to_value(file_grants()).unwrap();
+            mutate(&mut grants[0]["mcp"]["files"]);
+            let mut spec = harness_agent();
+            spec.grants
+                .extend(serde_json::from_value::<Vec<GrantSpec>>(grants).unwrap());
+            let failure = compile(&spec).await.expect_err(expected);
+            assert!(
+                failure.iter().any(|condition| {
+                    condition.reason == reason::FILE_RULE_INVALID
+                        && condition.message.contains(expected)
+                        && condition.message.contains("\"nextcloud\"")
+                }),
+                "{expected}: {failure:?}"
+            );
+        }
+        // Without an allowlist any tool may carry a rule, and a glob entry
+        // covers the tools it matches.
+        for tools in [Value::Null, json!(["nc_*"])] {
+            let mut grants = serde_json::to_value(file_grants()).unwrap();
+            grants[0]["mcp"]["tools"] = tools;
+            let mut spec = harness_agent();
+            spec.grants
+                .extend(serde_json::from_value::<Vec<GrantSpec>>(grants).unwrap());
+            compile(&spec)
+                .await
+                .expect("the rules' tools are forwarded");
+        }
+    }
+
+    #[tokio::test]
+    async fn mounts_compile_are_named_in_the_prompt_and_are_validated() {
+        let mount = |name: &str| daimyo_types::mounts::AgentMount {
+            name: name.to_owned(),
+            claim: "media-library".to_owned(),
+            read_only: true,
+            sub_path: None,
+        };
+        let mut spec = harness_agent();
+        let before = compile(&spec).await.unwrap();
+        assert!(
+            serde_json::to_value(&before)
+                .unwrap()
+                .get("mounts")
+                .is_none(),
+            "a revision without mounts hashes as it did before them"
+        );
+        spec.mounts = vec![mount("media")];
+        let compiled = compile(&spec).await.expect("a valid mount compiles");
+        assert_eq!(compiled.mounts, spec.mounts);
+        assert_ne!(compiled.content_hash, before.content_hash);
+        let prompt = compiled.config_contents["harness"]["systemPrompt"]
+            .as_str()
+            .unwrap();
+        assert!(prompt.contains("`/mnt/media/` (read-only)"), "{prompt}");
+
+        for (expected, mounts) in [
+            ("more than once", vec![mount("media"), mount("media")]),
+            ("DNS label", vec![mount("Media")]),
+            ("PersistentVolumeClaim name", {
+                let mut bad = mount("media");
+                bad.claim = "../etc".to_owned();
+                vec![bad]
+            }),
+            ("subPath", {
+                let mut bad = mount("media");
+                bad.sub_path = Some("../other".to_owned());
+                vec![bad]
+            }),
+        ] {
+            spec.mounts = mounts;
+            let failure = compile(&spec).await.expect_err(expected);
+            assert!(
+                failure.iter().any(|condition| {
+                    condition.reason == reason::MOUNT_INVALID
+                        && condition.message.contains(expected)
+                }),
+                "{expected}: {failure:?}"
+            );
+        }
+
+        // A wasm run has no pod to mount into, and an external agent no claim.
+        let mut molecule = molecule_agent();
+        molecule.mounts = vec![mount("media")];
+        let failure = compile_molecule(&molecule).await.expect_err("refused");
+        assert!(
+            failure.iter().any(|condition| {
+                condition.reason == reason::HARNESS_UNSUPPORTED
+                    && condition.message.contains("does not support mounts")
+            }),
+            "{failure:?}"
+        );
+        let mut external = harness_agent();
+        external.grants.clear();
+        external.trust = daimyo_types::crd::AgentTrust::External;
+        external.mounts = vec![mount("media")];
+        let failure = compile(&external).await.expect_err("refused");
+        assert!(
+            failure.iter().any(|condition| {
+                condition.reason == reason::EXTERNAL_AGENT_GRANT_DENIED
+                    && condition.message.contains("mounts:media")
+            }),
+            "{failure:?}"
+        );
     }
 
     #[tokio::test]

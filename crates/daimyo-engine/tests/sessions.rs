@@ -400,6 +400,7 @@ async fn seed(
         config_contents: json!({}),
         content_hash: "hash".into(),
         memory: mounts,
+        mounts: Vec::new(),
     };
     daimyo_store::agents::upsert(
         conn,
@@ -436,6 +437,7 @@ async fn seed(
                 budget_usd: None,
             }),
             memory: Vec::new(),
+            mounts: Vec::new(),
         })
         .unwrap(),
         1,
@@ -493,6 +495,7 @@ async fn seed_grader(conn: &mut PgConnection, org: &OrgName, project: &ProjectNa
         config_contents: json!({}),
         content_hash: "hash-grader".into(),
         memory: Vec::new(),
+        mounts: Vec::new(),
     };
     daimyo_store::agents::upsert(
         conn,

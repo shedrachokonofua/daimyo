@@ -16,6 +16,7 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crd::GitAccess;
+use crate::tool_files::McpFileRule;
 use crate::tool_policy::{McpTool, ToolPolicies};
 use crate::workload::Workload;
 
@@ -225,6 +226,10 @@ pub enum IssuedGrant {
         /// the grant level.
         #[serde(flatten)]
         credential: Option<GrantCredential>,
+        /// Whether the grant only carries file rules (§9.6): the sidecar's
+        /// http port does not serve it. Older files read as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        internal: bool,
     },
     /// An MCP server credential, proxied on port 15006 (§9.1).
     Mcp {
@@ -241,6 +246,9 @@ pub enum IssuedGrant {
         /// tool's policy. `None` forwards every tool, each under the
         /// §9.4 default policy.
         tools: Option<Vec<McpTool>>,
+        /// The grant's file rules (§9.6); older files read as none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<Vec<McpFileRule>>,
     },
     /// The org bucket, proxied on port 15007 (section 9.1).
     ///
@@ -438,6 +446,7 @@ mod tests {
                         header: "PRIVATE-TOKEN".into(),
                         token: SecretString::new("glpat-issues"),
                     }),
+                    internal: false,
                 },
             ],
         );
@@ -478,6 +487,7 @@ mod tests {
                 upstream: url::Url::parse("https://api.pagerduty.com").unwrap(),
                 path_prefixes: vec!["/incidents".into()],
                 credential: None,
+                internal: false,
             }],
         );
         let json = serde_json::to_value(&file).unwrap();
@@ -502,6 +512,7 @@ mod tests {
                     token: SecretString::new("Bearer web-mcp-secret"),
                 }),
                 tools: Some(vec!["browser_open".into(), "browser_scrape".into()]),
+                files: None,
             }],
         );
         let json = serde_json::to_string(&file).unwrap();
@@ -556,6 +567,7 @@ mod tests {
                 upstream: url::Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
                 credential: None,
                 tools: Some(vec!["scrape".into(), "search_web".into()]),
+                files: None,
             }],
         );
         let json = serde_json::to_value(&file).unwrap();
@@ -574,6 +586,53 @@ mod tests {
             panic!("expected an mcp grant");
         };
         assert_eq!(credential.as_ref().unwrap().token.expose(), "Bearer t");
+    }
+
+    #[test]
+    fn file_rules_and_internal_grants_round_trip_and_default_to_none() {
+        // A file written before file rules existed still parses: no rules,
+        // and every http grant served.
+        let legacy = r#"{"workload":{"kind":"task","id":"01J9Z8GYB2M3N4P5Q6R7S8T9V0"},"grants":[
+            {"kind":"mcp","name":"nextcloud","upstream":"http://gw/mcp","tools":["read"]},
+            {"kind":"http","name":"files","upstream":"http://nc","path_prefixes":["/dav/"],"header":"Authorization","token":"Basic t"}]}"#;
+        let mut file: GrantsFile = serde_json::from_str(legacy).unwrap();
+        match (&file.grants[0], &file.grants[1]) {
+            (
+                IssuedGrant::Mcp { files, .. },
+                IssuedGrant::Http {
+                    internal,
+                    credential,
+                    ..
+                },
+            ) => {
+                assert_eq!(*files, None);
+                assert!(!*internal);
+                assert_eq!(credential.as_ref().unwrap().token.expose(), "Basic t");
+            }
+            other => panic!("expected an mcp and an http grant, got {other:?}"),
+        }
+        // Neither field is written when unset, so an older sidecar reads
+        // what a newer broker writes for an agent without file rules.
+        let unset = serde_json::to_value(&file).unwrap();
+        assert!(unset["grants"][0].get("files").is_none(), "{unset}");
+        assert!(unset["grants"][1].get("internal").is_none(), "{unset}");
+
+        let rule: McpFileRule = serde_json::from_value(serde_json::json!({
+            "tool": "read", "download": {"via": "files", "path": "/dav/{path}"},
+        }))
+        .unwrap();
+        if let IssuedGrant::Mcp { files, .. } = &mut file.grants[0] {
+            *files = Some(vec![rule.clone()]);
+        }
+        if let IssuedGrant::Http { internal, .. } = &mut file.grants[1] {
+            *internal = true;
+        }
+        let json = serde_json::to_value(&file).unwrap();
+        assert_eq!(json["grants"][0]["files"][0]["download"]["via"], "files");
+        assert_eq!(json["grants"][1]["internal"], true);
+        assert_eq!(json["grants"][1]["token"], "Basic t");
+        let back: GrantsFile = serde_json::from_value(json).unwrap();
+        assert_eq!(back, file);
     }
 
     #[test]

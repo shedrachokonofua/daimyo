@@ -42,7 +42,10 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Readiness stays not-ready until every proxy listener is bound, so a probe that
 /// sees 200 observes the full set of ports.
 pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result<(), Error> {
-    let client = Clients::new(proxy::tls_config(config.extra_ca.as_deref())?);
+    let mut client = Clients::new(proxy::tls_config(config.extra_ca.as_deref())?);
+    if let Some(roots) = config.file_roots.clone() {
+        client = client.with_file_roots(roots);
+    }
     let (drain_tx, drain_rx) = watch::channel(false);
     let grants = Arc::new(GrantsWatch::with_live(
         config.grants_path.clone(),
