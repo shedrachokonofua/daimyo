@@ -5,6 +5,94 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Search that finds it, and an indexer that does not stop (0065)
+
+Two releases on aether on 2026-11-24, both of the server image alone.
+
+Helm revision 142, 03:30 UTC (aether `c0bc615`): server
+`7cbc5268de4ddd03de28f69b88aee58d0e6f08d6`
+(`sha256:08a098322961e5121f707545f9b3bc1db51274fbed99b7149f2db150cf616874`,
+main pipeline 17317 green). Values: `[memory] rerankModel =
+"aether/qwen3-reranker-4b"` and `embeddingQueryPrefix`, the instruction
+Qwen3-Embedding expects before a question. The plan changed the chart hash,
+the server pin and those two values.
+
+**What changes in 142.**
+
+- **Ranking.** Recall and `memory_search` score the text pass by how rare
+  the matched words are, embed the question behind the prefix, and have the
+  reranker order what both passes found; `memory_search` places a document
+  by its best chunk (§11c.3, Ranking and Search). With no `rerankModel` the
+  passes are fused as before.
+- **Indexer.** A deleted document leaves the memory indexer's queue once
+  its chunks are removed. Before, it stayed owed for good; the consolidation
+  of 2026-11-23 deleted 32 documents, one batch's worth, and from 23:35 UTC
+  no document of any store was indexed. The fix needs no repair step.
+
+**Seen after 142**, each on the live cluster:
+
+- The config map carries both values. Two minutes after the rollout no
+  document was owed: the 32 tombstones had left the queue and
+  `journal/2026-11-23.md`, written at 00:17 and never indexed, was.
+- 85 questions written from 85 turns of the operator's own history, asked
+  of `POST /v1/recall:search`: the turn was first for 72%, in the first
+  three for 87% and in the first eight for 93%. The same questions against
+  Helm 141 an hour earlier: 39%, 55%, 68%.
+- 168 questions written from the chunks of the operator's 11 documents,
+  asked of `POST /v1/memory-stores/personal:search` with `user`: the right
+  document was first for 84%, in the first two for 99%.
+- A search took 6.2 seconds at the median (recall) and 4.9 (memory), 19.7
+  and 9.1 at the 95th percentile, against 0.6 before: the reranker read
+  some forty passages a search on a GPU that was also serving chat (4.6
+  seconds a call at the median, as llama-swap logged them). 143 halves
+  what it reads.
+
+Helm revision 143, 05:00 UTC (aether `3ac42ce`): server
+`e86e3c3f0681c3e5c8e6a5076e5daf56c5530e73`
+(`sha256:4129b6cf5c7993b9db76a6dd0d7e790e2c4715d1ebf9d19c3dd1b1111df18d01`,
+main pipeline 17364 green). The plan changed the server pin alone.
+
+**What changes in 143.**
+
+- **An agent's `memory_search`.** A search by a task that names no `user`
+  reads the namespace the task's own mount maps to. Before, it read the
+  shared namespace: an agent that mounts a store per user, which on aether
+  is every agent of store `personal`, got `{"items": []}` for every search
+  since per-user mounts exist.
+- **Recall's queue** (0065). A task enters `transcript_queue` when it
+  succeeds, by a trigger on `tasks`, and the indexer reads the queue. The
+  indexer of 141 and 142 asked each round which finished tasks the ledger
+  lacked: 4.7 seconds every 30 on aether with nothing owed. 0065 creates
+  the table, the function and two triggers and drops `tasks_ended_idx`; it
+  queues nothing itself, and each server queues the backlog once when its
+  indexer first holds the lock. A server of 142 on this schema still works:
+  it indexes by its own query and the queue's rows wait for a newer one.
+- **Observer's entries.** The observer writes its entries to a file and
+  names it, as the dreamer names its documents.
+- **Reranker.** Fifteen passages from each pass, waited for 8 seconds.
+
+**Seen after 143**, each on the live cluster:
+
+- `_sqlx_migrations` holds 65 and `tasks` has `tasks_recall_insert` and
+  `tasks_recall_update`. A `researcher` task that ended at 05:03:19 was in
+  the queue and in the index at 05:03:32, and the queue was empty again.
+- That task (`01M85YYNGRHNJR0JAJHRQ6A8SN`, as the operator) called
+  `memory_search` with a question one of the operator's documents answers
+  and got six documents, that one first with the passage that answers it,
+  and the day's journal among them. The same call on 141 returned no item.
+- The questions of 142 again: recall had the turn first for 75%, in the
+  first three for 86% and in the first eight for 92%, at 2.4 seconds a
+  search at the median and 8.4 at the 95th percentile; `memory_search` had
+  the right document first for 84%, in the first two for 97% and in the
+  first three for 99%, at 1.9 and 2.6 seconds.
+- Of a recall search's time, 0.6 seconds is the vector pass reading all
+  4,800 of the operator's chunks (measured alone, on an idle database). It
+  has no index and grows with a person's history.
+
+Rollback of either was not tried. 142 needs only the earlier server pin
+and the two values removed. 143's schema is read by a 142 server as said
+above.
+
 ## Memory that notes, indexes and recalls (0062, 0063, 0064)
 
 Released on aether 2026-11-24 at 00:15 UTC, Helm revision 141 (aether
