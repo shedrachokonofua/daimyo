@@ -1,0 +1,113 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH terms AS (\n            SELECT lexeme AS term FROM unnest(to_tsvector('english', $6))\n        ),\n        scope AS MATERIALIZED (\n            SELECT c.task_id, c.chunk, c.agent, c.kind, c.conversation, c.at, c.tsv, c.content\n            FROM transcript_chunks c\n            WHERE c.org_id = $1 AND c.owner = $2\n              AND ($3::text[] IS NULL OR c.agent = ANY($3))\n              AND ($4::timestamptz IS NULL OR c.at >= $4)\n              AND ($5::timestamptz IS NULL OR c.at < $5)\n        ),\n        total AS (SELECT count(*)::float8 AS n FROM scope),\n        matched AS (\n            SELECT s.task_id, s.chunk, t.term\n            FROM terms t\n            JOIN scope s ON s.tsv @@ quote_literal(t.term)::tsquery\n        ),\n        weight AS (\n            SELECT m.term,\n                   ln(1 + (total.n - count(*)::float8 + 0.5) / (count(*)::float8 + 0.5)) AS idf\n            FROM matched m, total\n            GROUP BY m.term, total.n\n        ),\n        scored AS (\n            SELECT m.task_id, m.chunk, sum(w.idf)::float8 AS score\n            FROM matched m\n            JOIN weight w USING (term)\n            GROUP BY m.task_id, m.chunk\n        ),\n        every AS (\n            SELECT string_agg(quote_literal(term), ' | ')::tsquery AS query FROM terms\n        )\n        SELECT s.task_id AS \"task_id!\", s.chunk AS \"chunk!\", s.agent AS \"agent!\",\n               s.kind AS \"kind!\", s.conversation AS \"conversation!\", s.at AS \"at!\",\n               x.score AS \"score!\", s.content AS \"content!\"\n        FROM scored x\n        JOIN scope s USING (task_id, chunk)\n        CROSS JOIN every\n        ORDER BY x.score DESC, ts_rank_cd(s.tsv, every.query) DESC, s.at DESC, s.task_id, s.chunk\n        LIMIT $7\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "chunk!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "chunk"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "agent!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "agent"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "conversation!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "conversation"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "score!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "content!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "transcript_chunks",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Timestamptz",
+        "Timestamptz",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "770d671d1a3aec88210e2662e8cf08d490a111d984e10f3d1fa391a32c8a33a9"
+}

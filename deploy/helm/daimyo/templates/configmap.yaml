@@ -193,6 +193,12 @@ data:
     {{- with .embeddingModel }}
     embeddingModel = {{ . | quote }}
     {{- end }}
+    {{- with .embeddingQueryPrefix }}
+    embeddingQueryPrefix = {{ . | quote }}
+    {{- end }}
+    {{- with .rerankModel }}
+    rerankModel = {{ . | quote }}
+    {{- end }}
     {{- with .indexIntervalSecs }}
     indexIntervalSecs = {{ . }}
     {{- end }}

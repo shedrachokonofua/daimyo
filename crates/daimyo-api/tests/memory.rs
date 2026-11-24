@@ -55,12 +55,17 @@ const BASE_URL: &str = "http://127.0.0.1:8080";
 
 /// The engine's config for the fixture: the built-in dreamer runs
 /// `dreamer_model`, and the built-in observer `observer_model`, through a
-/// pinned claude-code harness image (§11c.3).
+/// pinned claude-code harness image (§11c.3). Recall embeds a question after
+/// [`QUERY_PREFIX`] and orders its candidates with [`KeywordEmbedder`]'s
+/// reranker, which keeps the order it is given unless a passage carries
+/// [`RERANK_MARK`].
 fn engine_config(dreamer_model: Option<&str>, observer_model: Option<&str>) -> EngineConfig {
     EngineConfig {
         memory_dreamer_model: dreamer_model.map(str::to_owned),
         memory_dreamer_budget_usd: 0.25,
         memory_observer_model: observer_model.map(str::to_owned),
+        memory_embedding_query_prefix: Some(QUERY_PREFIX.to_owned()),
+        memory_rerank_model: Some("test-reranker".to_owned()),
         dreamer_image: Some(format!(
             "registry.example/daimyo-harness-claude-code@sha256:{}",
             "a".repeat(64)
@@ -68,6 +73,20 @@ fn engine_config(dreamer_model: Option<&str>, observer_model: Option<&str>) -> E
         ..EngineConfig::default()
     }
 }
+
+/// What the fixture's recall puts before a question it embeds.
+const QUERY_PREFIX: &str = "asked: ";
+
+/// A passage that carries this word is what the fixture's reranker puts
+/// first.
+const RERANK_MARK: &str = "pangolin";
+
+/// A word a test puts in a question to find it among the texts
+/// [`KeywordEmbedder`] was asked to embed, recorded in [`EMBEDDED`].
+const TRACE_MARK: &str = "zebrafinch";
+
+/// The texts holding [`TRACE_MARK`] that [`KeywordEmbedder`] has embedded.
+static EMBEDDED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// The admin URL of the dev PostgreSQL.
 fn database_url() -> String {
@@ -277,6 +296,12 @@ impl daimyo_broker::Embedder for KeywordEmbedder {
                 "the embedder is unreachable".to_owned(),
             ));
         }
+        EMBEDDED.lock().expect("the record is not poisoned").extend(
+            input
+                .iter()
+                .filter(|text| text.contains(TRACE_MARK))
+                .cloned(),
+        );
         Ok(input
             .iter()
             .map(|text| {
@@ -296,6 +321,27 @@ impl daimyo_broker::Embedder for KeywordEmbedder {
                     axis[2] = 1.0;
                 }
                 axis
+            })
+            .collect())
+    }
+
+    /// Keeps the order it is given, except that a passage carrying
+    /// [`RERANK_MARK`] goes first.
+    async fn rerank(
+        &self,
+        _model: &str,
+        _query: &str,
+        documents: &[String],
+    ) -> daimyo_broker::Result<Vec<f64>> {
+        Ok(documents
+            .iter()
+            .enumerate()
+            .map(|(index, document)| {
+                if document.contains(RERANK_MARK) {
+                    1000.0
+                } else {
+                    -(index as f64)
+                }
             })
             .collect())
     }
@@ -3365,6 +3411,64 @@ async fn recall_finds_what_was_said_to_the_person_and_to_nobody_else() {
         let nothing = search(alice.clone(), json!({ "query": query })).await;
         assert_eq!(json_body(nothing).await["items"], json!([]));
     }
+}
+
+/// Recall orders what its two passes found with the reranker, and embeds
+/// the question behind the configured prefix (§11c.3). Two turns answer a
+/// question about a dentist; the text pass ranks the one that says "dentist"
+/// three times first, and the reranker puts the other first.
+#[tokio::test]
+async fn recall_is_ordered_by_the_reranker_and_embeds_the_question_with_its_prefix() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    create_store(&fixture, &alice, "notes").await;
+    let said = chrono::Utc::now() - chrono::Duration::days(2);
+    let filed = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
+            Some(&alice),
+            Some(json!({ "operation": OPERATION, "sessions": [{
+                "createdAt": said.to_rfc3339(),
+                "endedAt": (said + chrono::Duration::minutes(2)).to_rfc3339(),
+                "turns": [
+                    { "at": said.to_rfc3339(),
+                      "prompt": "Dentist, dentist, dentist: I keep forgetting the dentist.",
+                      "reply": "Then write the dentist down." },
+                    { "at": (said + chrono::Duration::minutes(1)).to_rfc3339(),
+                      "prompt": "Which dentist did you find?",
+                      "reply": format!("Dr. {RERANK_MARK} on Queen Street takes new patients.") },
+                ],
+            }] })),
+        ))
+        .await;
+    assert_eq!(filed.status(), StatusCode::CREATED);
+    assert_eq!(
+        daimyo_engine::recall::index_pending(&fixture.engine, 100).await,
+        2
+    );
+    let question = format!("{TRACE_MARK} which dentist was it");
+    let found = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/recall:search?org={ORG}"),
+            Some(&alice),
+            Some(json!({ "query": question })),
+        ))
+        .await;
+    assert_eq!(found.status(), StatusCode::OK);
+    let body = json_body(found).await;
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2, "{body}");
+    assert!(
+        items[0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(RERANK_MARK)),
+        "the reranker's choice comes first: {body}"
+    );
+    assert_eq!(items[0]["score"], json!(1000.0), "{body}");
+    let embedded = EMBEDDED.lock().expect("the record is not poisoned").clone();
+    assert_eq!(embedded, [format!("{QUERY_PREFIX}{question}")]);
 }
 
 /// A turn read while the embedder is unreachable is found by its words at

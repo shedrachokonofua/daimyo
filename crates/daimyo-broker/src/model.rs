@@ -489,15 +489,49 @@ impl KeyInfoResponse {
     }
 }
 
-/// Embeds text at a model gateway (§11c.3).
+/// Embeds and reranks text at a model gateway (§11c.3).
 ///
 /// Memory search indexes documents and queries through the gateway's
-/// embedding alias. The broker already holds the gateway's admin credential,
-/// so the indexer reaches it through this port and never sees a key.
+/// embedding alias, and recall orders its candidates through a rerank alias.
+/// The broker already holds the gateway's admin credential, so the engine
+/// reaches both through this port and never sees a key.
 #[async_trait]
 pub trait Embedder: Send + Sync {
     /// Returns one vector per input text, in the input's order.
     async fn embed(&self, model: &str, input: &[String]) -> Result<Vec<Vec<f32>>>;
+
+    /// Scores how well each of `documents` answers `query`, one score per
+    /// document in the documents' order, higher the better. A gateway that
+    /// cannot rerank says so, and the caller keeps its own order.
+    async fn rerank(&self, model: &str, query: &str, documents: &[String]) -> Result<Vec<f64>> {
+        let _ = (model, query, documents);
+        Err(BrokerError::Model(
+            "this gateway does not rerank".to_owned(),
+        ))
+    }
+}
+
+/// Body of `POST /rerank`.
+#[derive(Serialize)]
+struct RerankBody<'a> {
+    model: &'a str,
+    query: &'a str,
+    documents: &'a [String],
+}
+
+/// The fields of a `/rerank` response recall keeps.
+#[derive(Deserialize)]
+struct RerankResponse {
+    #[serde(default)]
+    results: Vec<RerankItem>,
+}
+
+/// One scored document of a `/rerank` response.
+#[derive(Deserialize)]
+struct RerankItem {
+    /// The document's position in the request.
+    index: usize,
+    relevance_score: f64,
 }
 
 /// Body of `POST /embeddings`.
@@ -555,6 +589,46 @@ impl Embedder for LiteLlm {
             .collect();
         items.sort_by_key(|(index, _)| *index);
         Ok(items.into_iter().map(|(_, vector)| vector).collect())
+    }
+
+    async fn rerank(&self, model: &str, query: &str, documents: &[String]) -> Result<Vec<f64>> {
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = self.endpoint("rerank")?;
+        let body = RerankBody {
+            model,
+            query,
+            documents,
+        };
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(self.admin_key.expose())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(BrokerError::Model(format!("rerank returned {status}")));
+        }
+        let answered: RerankResponse = response
+            .json()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        // A score for every document or none: a partial answer would rank
+        // the documents it left out below ones it scored low.
+        let mut scores: Vec<Option<f64>> = vec![None; documents.len()];
+        for item in answered.results {
+            if let Some(slot) = scores.get_mut(item.index) {
+                *slot = Some(item.relevance_score);
+            }
+        }
+        scores
+            .into_iter()
+            .collect::<Option<Vec<f64>>>()
+            .ok_or_else(|| BrokerError::Model("rerank did not score every document".to_owned()))
     }
 }
 #[cfg(test)]

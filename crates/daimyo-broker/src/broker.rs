@@ -230,6 +230,17 @@ impl Broker {
         }
     }
 
+    /// Scores how well each of `documents` answers `query` with `model` at
+    /// the gateway (§11c.3): one score per document, higher the better.
+    pub async fn rerank(&self, model: &str, query: &str, documents: &[String]) -> Result<Vec<f64>> {
+        match &self.embedder {
+            Some(embedder) => embedder.rerank(model, query, documents).await,
+            None => Err(BrokerError::Model(
+                "no rerank gateway is configured".to_owned(),
+            )),
+        }
+    }
+
     /// The model gateway the completion path reads spend from.
     pub fn models(&self) -> &Arc<dyn ModelKeys> {
         &self.models

@@ -368,9 +368,14 @@ config:
   # until then a dream that names no `agent` is refused, and upkeep starts
   # none. `upkeep` is what a store takes for what it does not set itself:
   # each namespace with new conversations is dreamed once a day at `dreamAt`
-  # in `timezone`.
+  # in `timezone`. Recall (§11c.3) takes two more: `rerankModel`, a rerank
+  # alias that orders what its two passes found (unset: their fused order),
+  # and `embeddingQueryPrefix`, the instruction an embedding model wants
+  # before a question, with its separator (unset: none).
   memory: {}
     # embeddingModel: text-embedding-3-small
+    # embeddingQueryPrefix: "Instruct: Given a question, retrieve passages that answer it\nQuery: "
+    # rerankModel: my-reranker
     # indexIntervalSecs: 30
     # dreamerModel: moira/strong
     # dreamerBudgetUsd: 0.25

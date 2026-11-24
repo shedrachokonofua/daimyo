@@ -81,6 +81,14 @@ pub struct EngineConfig {
     pub memory_max_mount_bytes: i64,
     /// The LiteLLM model alias memory documents are embedded with (§11c.3).
     pub memory_embedding_model: String,
+    /// Text put before a recall question when it is embedded
+    /// (`[memory] embeddingQueryPrefix`, §11c.3): the instruction an
+    /// embedding model trained with one expects on the question's side.
+    /// `None` embeds the question bare.
+    pub memory_embedding_query_prefix: Option<String>,
+    /// The LiteLLM rerank alias recall orders its candidates with
+    /// (`[memory] rerankModel`, §11c.3). `None` keeps the fused order.
+    pub memory_rerank_model: Option<String>,
     /// How often the memory indexer looks for documents to index.
     pub memory_index_interval: Duration,
     /// How many documents one indexer pass embeds.
@@ -133,6 +141,8 @@ impl Default for EngineConfig {
             memory_sync_timeout: Duration::from_secs(120),
             memory_max_mount_bytes: daimyo_types::memory::MAX_MOUNT_BYTES,
             memory_embedding_model: "text-embedding-3-small".to_owned(),
+            memory_embedding_query_prefix: None,
+            memory_rerank_model: None,
             memory_index_interval: Duration::from_secs(30),
             memory_index_batch: 32,
             memory_dreamer_model: None,

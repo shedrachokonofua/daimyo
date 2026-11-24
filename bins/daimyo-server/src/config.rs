@@ -624,6 +624,16 @@ pub struct MemorySection {
     /// The LiteLLM model alias memory documents are embedded with (§11c.3).
     #[serde(default = "default_embedding_model")]
     pub embedding_model: String,
+    /// Text put before a recall question when it is embedded (§11c.3): the
+    /// instruction an embedding model trained with one expects on the
+    /// question's side, with whatever separator the model wants at its end.
+    /// Empty, the default, embeds the question bare.
+    #[serde(default)]
+    pub embedding_query_prefix: String,
+    /// The LiteLLM rerank alias recall orders its candidates with (§11c.3).
+    /// Empty, the default, keeps the fused order of the two passes.
+    #[serde(default)]
+    pub rerank_model: String,
     /// How often the memory indexer looks for documents to index, in seconds.
     #[serde(default = "default_index_interval_secs")]
     pub index_interval_secs: u64,
@@ -664,6 +674,8 @@ impl Default for MemorySection {
     fn default() -> Self {
         Self {
             embedding_model: default_embedding_model(),
+            embedding_query_prefix: String::new(),
+            rerank_model: String::new(),
             index_interval_secs: default_index_interval_secs(),
             dreamer_model: String::new(),
             dreamer_budget_usd: default_dreamer_budget_usd(),

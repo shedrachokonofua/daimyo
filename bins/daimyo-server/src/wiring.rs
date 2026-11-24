@@ -145,6 +145,10 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             config.launcher.snapshot_timeout_secs.max(1),
         ),
         memory_embedding_model: config.memory.embedding_model.clone(),
+        memory_embedding_query_prefix: Some(config.memory.embedding_query_prefix.clone())
+            .filter(|prefix| !prefix.is_empty()),
+        memory_rerank_model: Some(config.memory.rerank_model.clone())
+            .filter(|model| !model.is_empty()),
         memory_index_interval: std::time::Duration::from_secs(
             config.memory.index_interval_secs.max(1),
         ),
