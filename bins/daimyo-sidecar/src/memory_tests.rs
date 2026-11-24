@@ -1238,19 +1238,32 @@ async fn the_built_in_mcp_endpoint_searches_the_mounted_store() {
     );
     assert_eq!(body["result"]["isError"], false);
     assert_eq!(body["result"]["content"][0]["type"], "text");
-    assert_eq!(body["result"]["content"][0]["text"], SEARCH_BODY);
+    // The answer is the store's, with what was said beside its documents:
+    // the fake answers the recall route with the same list.
+    let answer: Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let fake: Value = serde_json::from_str(SEARCH_BODY).unwrap();
+    assert_eq!(answer["items"], fake["items"]);
+    assert_eq!(answer["conversations"], fake["items"]);
 
-    // The call went to the mounted store's `:search` through the API proxy,
-    // with the task token the proxy injected.
+    // The calls went to the mounted store's `:search` and to the recall
+    // route through the API proxy, with the task token the proxy injected.
     let searches = rig.api.requests.ending_with(":search");
-    assert_eq!(searches.len(), 1);
-    assert_eq!(searches[0].path, "/v1/memory-stores/notes:search");
-    assert_eq!(
-        searches[0].authorization.as_deref(),
-        Some("Bearer task-token")
-    );
-    let sent: Value = serde_json::from_slice(&searches[0].body).unwrap();
+    assert_eq!(searches.len(), 2);
+    let to = |path: &str| {
+        searches
+            .iter()
+            .find(|request| request.path == path)
+            .unwrap_or_else(|| panic!("no search of {path}"))
+    };
+    let store = to("/v1/memory-stores/notes:search");
+    assert_eq!(store.authorization.as_deref(), Some("Bearer task-token"));
+    let sent: Value = serde_json::from_slice(&store.body).unwrap();
     assert_eq!(sent, json!({ "query": "hello", "limit": 5 }));
+    let said = to("/v1/recall:search");
+    assert_eq!(said.authorization.as_deref(), Some("Bearer task-token"));
+    let sent: Value = serde_json::from_slice(&said.body).unwrap();
+    assert_eq!(sent, json!({ "query": "hello", "limit": 4 }));
 
     // The sync loop the grants also spawned stays out of the object store:
     // the mount dir does not even exist on this host.

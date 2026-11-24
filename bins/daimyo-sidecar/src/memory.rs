@@ -962,7 +962,7 @@ fn tools(memory: Option<&MemorySync>) -> Vec<Value> {
     if !stores(memory).is_empty() {
         tools.push(json!({
         "name": SEARCH_TOOL,
-        "description": "Searches a memory store mounted in this pod (§11c.3). With no 'store' and several mounts, searches each and merges the hits by score.",
+        "description": "Searches what is known about the person you are working for: the memory stores mounted in this pod and your past conversations with them. 'items' are memory documents, best first (with no 'store' and several mounts, every mount merged by score): open one to read it whole. 'conversations' are passages of what was said, each with when. Search here before you say you do not know something about them.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -977,7 +977,7 @@ fn tools(memory: Option<&MemorySync>) -> Vec<Value> {
         }));
         tools.push(json!({
         "name": RECALL_TOOL,
-        "description": "Searches your past conversations with the person you are working for: what they said and what was answered, by you or by another agent that shares this memory. Use it when they refer to something said before that your memory files do not hold ('the site you mentioned', 'what did we decide about X'). Each hit is a passage with when it was said.",
+        "description": "Searches your past conversations with the person you are working for, and nothing else: what they said and what was answered, by you or by another agent that shares this memory. memory_search already returns the best few passages; use this one for more of them or for a span of dates. Each hit is a passage with when it was said.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1074,15 +1074,73 @@ async fn tool_call(grants: &GrantsFile, ask: &AskState, id: Value, params: &Valu
         None if mounted.len() == 1 => vec![mounted[0].to_owned()],
         None => mounted.iter().map(|store| (*store).to_owned()).collect(),
     };
-    match search(&targets, query, limit.as_ref()).await {
+    // The documents and what was said are searched at once: an agent reaches
+    // for this tool, and the documents alone held under half of the lasting
+    // facts a person had stated (see `SAID_HITS`).
+    let (documents, said) = tokio::join!(
+        search(&targets, query, limit.as_ref()),
+        conversations(query)
+    );
+    match documents {
         Ok(body) => ok_reply(
             id,
-            json!({ "content": [{ "type": "text", "text": body }], "isError": false }),
+            json!({
+                "content": [{ "type": "text", "text": with_conversations(body, said) }],
+                "isError": false,
+            }),
         ),
         Err(error) => ok_reply(
             id,
             json!({ "content": [{ "type": "text", "text": error }], "isError": true }),
         ),
+    }
+}
+
+/// How many passages of past conversations `memory_search` answers with,
+/// beside the documents.
+///
+/// Measured 2026-11-24 on one person's history. Of 89 lasting facts the
+/// person had stated, the index and the two best documents of a search held
+/// 40, the eight best recall passages 77, and the two together 83: an agent
+/// that searched the documents alone missed half. Of 213 questions about
+/// what was said, a passage with the answer was among the first four for
+/// 93% and among the first eight for 95%, so four carry nearly all of it at
+/// half the text.
+const SAID_HITS: u64 = 4;
+
+/// The passages of past conversations that answer `query` (§11c.3), for
+/// `memory_search`: the recall route's `items`. A search that fails, as it
+/// does for a task that may not recall, is logged and answers none: the
+/// documents are still worth returning.
+async fn conversations(query: &str) -> Vec<Value> {
+    let port = ports::API;
+    let url = format!("http://127.0.0.1:{port}/v1/recall:search");
+    let body = json!({ "query": query, "limit": SAID_HITS });
+    match search_one(&url, &body).await {
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|value| value.get("items")?.as_array().cloned())
+            .unwrap_or_default(),
+        Err(error) => {
+            tracing::debug!(error = %error, "memory_search answers without conversations");
+            Vec::new()
+        }
+    }
+}
+
+/// A `:search` answer with `conversations` beside its `items`. An answer
+/// that is no JSON object, or a search that found nothing said, is returned
+/// as it came.
+fn with_conversations(body: String, said: Vec<Value>) -> String {
+    if said.is_empty() {
+        return body;
+    }
+    match serde_json::from_str::<Value>(&body) {
+        Ok(Value::Object(mut answer)) => {
+            answer.insert("conversations".to_owned(), Value::Array(said));
+            serde_json::to_string(&Value::Object(answer)).unwrap_or(body)
+        }
+        _ => body,
     }
 }
 
