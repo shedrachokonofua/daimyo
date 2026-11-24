@@ -5,6 +5,51 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## A search that stays fast, and a start that was dropped
+
+Released on aether 2026-11-24 at 13:11 UTC, Helm revision 147 (aether
+`dcee568`): server `59074db60ca28cc0b229f2a6f2818b572a88bc10`
+(`sha256:82111accd316509c7ffa52fe3340cb5a28d0541e06fe972862df37a3306931e5`,
+main pipeline 17549 green). No migration. The plan changed the server pin
+alone, once two changes of another session's that the target pulled in had
+been applied by their owner.
+
+**What changes.**
+
+- **The text pass keeps one plan.** The IDF text pass of recall and of
+  memory search is a chain of CTEs. The planner folded the ones read once
+  into their readers, and the plan PostgreSQL keeps for a prepared
+  statement after five uses on a connection counted the whole scope once
+  for every matched chunk: 8.7 seconds for a question the first five uses
+  answered in 0.12, on each connection of the pool in turn. Every step is
+  now `MATERIALIZED`. Reproduced on aether as the engine's role with
+  `PREPARE` and seven `EXECUTE`s; with the fix, 0.08 to 0.13 seconds under
+  `force_custom_plan` and `force_generic_plan`, the same rows.
+- **A dropped start is failed.** A dream or observation still `pending`
+  after 15 minutes is recorded `failed` by the indexer's round (§11c.3,
+  Upkeep).
+
+**Seen after the upgrade**, each on the live cluster:
+
+- 120 recall searches in a row through the API: 2.2 seconds at the median
+  and 3.2 at the 95th percentile, the last forty (1.9 at the median) no
+  slower than the first twenty. 60 `memory_search` calls: 1.9 and 2.4. On
+  146 a replay of 213 questions had taken 4.6 seconds at the median and
+  16.1 at the 95th percentile.
+- The two dreams of org `qa` left `pending` at 07:42 were `failed` at
+  13:11:58 with `the start was interrupted before its task was admitted`.
+
+What recall is worth, measured on 146 with 213 questions a local model
+wrote from 213 of the operator's turns, each result judged by a local model
+for whether it holds the answer: a passage with the answer was first for
+80%, in the first three for 93% and in the first eight for 95%; the turn
+the question was written from, 66%, 82% and 88%. Of the 26 questions whose
+turn was not in the first eight, 20 had not reached the reranker. Two
+changes were tried against the same questions and not made: the reranker
+handed forty of the two passes' hundred best fused (answer in the first
+eight 95.3% against 94.8%, for half as much reranking again), and
+`qwen3-embedding-4b` in place of the 0.6B model with it (95.8%).
+
 ## Embeddings as pgvector (0067)
 
 Migration 0067 turns `memory_chunks.embedding` and
