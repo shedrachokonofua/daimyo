@@ -1879,6 +1879,70 @@ async fn an_indexed_document_is_found_by_meaning() {
         hits.iter().all(|hit| hit["path"] != json!("billing.md")),
         "{hits:?}"
     );
+
+    // A deleted document loses its chunks in one round and then leaves the
+    // queue: a tombstone that stayed owed would fill a batch and keep every
+    // later document out of the index.
+    let deleted = fixture
+        .call(request(
+            "DELETE",
+            &memory_url("runbooks", "rollout.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert!(deleted.status().is_success(), "{}", deleted.status());
+    assert_eq!(
+        daimyo_engine::memory_index::index_pending(&fixture.engine, 1).await,
+        1,
+        "the tombstone's chunks are removed"
+    );
+    let hits = search_hits(&fixture, &token, "runbooks", "how do we deploy").await;
+    assert!(
+        hits.iter().all(|hit| hit["path"] != json!("rollout.md")),
+        "{hits:?}"
+    );
+    assert_eq!(
+        daimyo_engine::memory_index::index_pending(&fixture.engine, 1).await,
+        0,
+        "and it is owed nothing more"
+    );
+    write_doc(
+        &fixture,
+        &token,
+        "runbooks",
+        "release.md",
+        "To ship a release, tag main and wait for the pipeline.",
+    )
+    .await;
+    assert_eq!(
+        daimyo_engine::memory_index::index_pending(&fixture.engine, 1).await,
+        1,
+        "a batch of one still reaches the new document"
+    );
+    let hits = search_hits(&fixture, &token, "runbooks", "how do we deploy").await;
+    assert!(
+        hits.iter().any(|hit| hit["path"] == json!("release.md")),
+        "{hits:?}"
+    );
+    // The path written again after its delete is indexed again.
+    write_doc(
+        &fixture,
+        &token,
+        "runbooks",
+        "rollout.md",
+        "The rollout procedure, rewritten: roll the pods one zone at a time.",
+    )
+    .await;
+    assert_eq!(
+        daimyo_engine::memory_index::index_pending(&fixture.engine, 1).await,
+        1
+    );
+    let hits = search_hits(&fixture, &token, "runbooks", "how do we deploy").await;
+    assert!(
+        hits.iter().any(|hit| hit["path"] == json!("rollout.md")),
+        "{hits:?}"
+    );
 }
 
 #[tokio::test]

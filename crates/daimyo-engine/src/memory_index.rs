@@ -152,7 +152,9 @@ pub async fn index_pending(deps: &EngineDeps, limit: i64) -> u64 {
 ///
 /// Returns whether anything was written. The version recorded as indexed is
 /// the one this pass read, so a document that changed while it was embedded is
-/// picked up again rather than marked current.
+/// picked up again rather than marked current. A deleted document is
+/// recorded at version zero, which is what takes it out of the queue: it has
+/// no chunks left, and a later write of the path is ahead of zero again.
 async fn index_one(deps: &EngineDeps, document: &rows::Unindexed) -> Result<bool, Problem> {
     let Ok(org) = OrgName::new(document.org_id.clone()) else {
         return Ok(false);
@@ -175,7 +177,7 @@ async fn index_one(deps: &EngineDeps, document: &rows::Unindexed) -> Result<bool
             &document.store,
             &document.namespace,
             &document.path,
-            version,
+            0,
         )
         .await
         .map_err(unavailable)?;

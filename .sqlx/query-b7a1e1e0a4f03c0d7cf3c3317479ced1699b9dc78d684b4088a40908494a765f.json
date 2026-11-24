@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT d.org_id AS \"org_id!\", d.store AS \"store!\", d.namespace AS \"namespace!\",\n               d.path AS \"path!\", d.current_version AS \"current_version!\", d.deleted AS \"deleted!\"\n        FROM memory_documents d\n        JOIN memory_stores s ON s.org_id = d.org_id AND s.name = d.store\n        WHERE s.search\n          AND (d.indexed_version < d.current_version OR (d.deleted AND d.indexed_version > 0))\n        ORDER BY d.updated_at\n        LIMIT $1\n        ",
+  "query": "\n        SELECT d.org_id AS \"org_id!\", d.store AS \"store!\", d.namespace AS \"namespace!\",\n               d.path AS \"path!\", d.current_version AS \"current_version!\", d.deleted AS \"deleted!\"\n        FROM memory_documents d\n        JOIN memory_stores s ON s.org_id = d.org_id AND s.name = d.store\n        WHERE s.search\n          AND ((NOT d.deleted AND d.indexed_version < d.current_version)\n               OR (d.deleted AND d.indexed_version > 0))\n        ORDER BY d.updated_at\n        LIMIT $1\n        ",
   "describe": {
     "columns": [
       {
@@ -84,5 +84,5 @@
       false
     ]
   },
-  "hash": "e745bc15eb41166a8299f93ed32488be939c5444a89bae89957e6a0f48597c53"
+  "hash": "b7a1e1e0a4f03c0d7cf3c3317479ced1699b9dc78d684b4088a40908494a765f"
 }

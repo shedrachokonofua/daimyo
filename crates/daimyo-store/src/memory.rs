@@ -894,6 +894,13 @@ pub struct Unindexed {
 
 /// Documents the indexer owes, across every org, oldest change first.
 ///
+/// A live document is owed while its chunks lag its current version. A
+/// deleted one is owed while it still has chunks, which `indexed_version`
+/// above zero says: the indexer removes them and sets it to zero, and the
+/// tombstone leaves the queue. Until 2026-11-24 a tombstone was owed for
+/// good, and once a store had as many as one batch holds, the batch held
+/// nothing else and no document of any store was indexed again.
+///
 /// The engine role bypasses row-level security, so this filters nothing by
 /// org: one loop indexes every searchable store (§6.5).
 pub async fn list_unindexed(conn: &mut PgConnection, limit: i64) -> Result<Vec<Unindexed>> {
@@ -904,7 +911,8 @@ pub async fn list_unindexed(conn: &mut PgConnection, limit: i64) -> Result<Vec<U
         FROM memory_documents d
         JOIN memory_stores s ON s.org_id = d.org_id AND s.name = d.store
         WHERE s.search
-          AND (d.indexed_version < d.current_version OR (d.deleted AND d.indexed_version > 0))
+          AND ((NOT d.deleted AND d.indexed_version < d.current_version)
+               OR (d.deleted AND d.indexed_version > 0))
         ORDER BY d.updated_at
         LIMIT $1
         "#,
