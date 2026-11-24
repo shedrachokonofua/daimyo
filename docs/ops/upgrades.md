@@ -5,6 +5,80 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Memory that notes, indexes and recalls (0062, 0063, 0064)
+
+Released on aether 2026-11-24 at 00:15 UTC, Helm revision 141 (aether
+`043ca1a`). Server and sidecar `f655f23aefdc2e8dbb38ae20e0fb38c0782d4089`,
+harnesses `68db0d230e9277b6790e2a02bcf4a0ae30963ff6`; the two commits have the
+same Rust tree, which main pipeline 17263 tested (fmt, clippy, rust-test,
+rust-test-engine, ts-test, python-test, scripts-test green). Digests: server
+`sha256:a64a078172a2b2b34caa6b710a9d89a1a1fb4980f228828353ddfb8147a145b9`,
+sidecar
+`sha256:4fb7793139f7bd32c779d999efcf49d63ab7029d9a9e578d415a798a9ddd0146`,
+claude-code harness
+`sha256:4ca95c735bdd4a888fa8dbcdbd5c7863989b6ab3437746048884e3fa26b51686`,
+omp harness
+`sha256:94b7d417395d917668721eba039cf99fbb70a57ab6d8e9328788336c682fa84a`.
+Values: `[memory] observerModel = "moira/balanced"`, `observerBudgetUsd = 2`;
+`dreamerImage` removed, since the claude-code pin is now the build the memory
+agents need. The plan changed the chart hash, the four image pins and those
+three values.
+
+**What changes.**
+
+- **Observer** (0062, `memory_dreams.kind`). A namespace whose conversations
+  have been quiet for 10 minutes is observed by the platform agent
+  `memory-observer`, which appends what they added to `journal/<day>.md`. An
+  observation is a dream row of kind `observation`: applied, listed and
+  reverted as one. With no `observerModel` nothing is observed.
+- **Index.** The dreamer keeps `MEMORY.md`; a harness agent is given it in
+  full when it is new to the conversation, and the three newest journal
+  files, after the list of files. Needs the harness images above.
+- **Checker's ledger.** The checker answers with a ledger of the old lines it
+  vouches for; every other line of a rewritten or deleted document is kept in
+  `kept.md`. A check that returns no ledger fails the dream.
+- **Memory agents' tasks.** A task of `dreamer`, `memory-checker` or
+  `memory-observer` is read only by whoever it runs as
+  (`baseline-memory-agent-task`). Before it any user of an org could read
+  another person's dreamer task, and with it the documents in its result.
+- **Recall** (0063, 0064). Finished turns of agents that mount a store are
+  indexed and searched with `POST /v1/recall:search`, as the sidecar's
+  `recall_search` tool (new sidecar: pods started after the release);
+  `POST /v1/recall:forget` takes passages out. The system prompt note of an
+  agent that mounts a store names the tool, so those agents compile to a new
+  revision at the upgrade.
+- **Launch.** A start the API server's connection failed under is retried
+  three times (§8.3).
+- **Structured answers on Claude Code.** An answer the CLI's schema check
+  sends back may be corrected twice (§6.3).
+
+**Seen after the upgrade**, each on the live cluster:
+
+- `_sqlx_migrations` holds 62, 63 and 64. All 30 agents of orgs `personal`,
+  `qa` and `seven30` are `Ready`; `orion`, `researcher` and `dev` got a new
+  revision at 00:16 whose compiled prompt names `recall_search`.
+- The upkeep loop started an observation of `users/shdrch` 32 seconds after
+  the upgrade began (`01M85EGY1ZRF3VBM0CAP78KCY1`) and its journal was
+  written 83 seconds later: `journal/2026-11-23.md`, eight lines from two
+  sessions of the day, each with its date, kind, subjects and session, four
+  of them marked `unverified`.
+- A `researcher` task (claude-code) as the operator
+  (`01M85F0A4DH9D5A99MG1N4ZWAT`) said its prompt began with the memory block,
+  listed `ask_user`, `memory_search` and `recall_search` on the `daimyo`
+  server, and called `recall_search`, which answered through the sidecar.
+- In org `qa` the owner of a dreamer task reads it (200), another eval
+  person is refused (403, `policies: ["baseline-memory-agent-task"]`) and
+  lists no dreamer task.
+- The recall index read the history oldest first at about 830 turns a
+  minute with every chunk embedded (`aether/qwen3-embedding:0.6b`): 9,440
+  turns in the first 11 minutes. A search as the operator returns passages
+  of `orion` sessions with their times.
+
+Rollback to 140 was not tried. It needs server, sidecar and harnesses
+together and the `dreamerImage` value back. Migrations 0062 to 0064 add a
+column with a default and two tables; a 140 server has no query that names
+`kind`, so it would list an observation left behind as a dream.
+
 ## Memory that keeps itself (0059, 0060)
 
 Released on aether 2026-11-23 in two steps.
