@@ -1901,6 +1901,7 @@ async fn metrics_expose_every_section_15_4_name() {
     for name in [
         "daimyo_tasks_total",
         "daimyo_task_duration_seconds",
+        "daimyo_launch_stage_seconds",
         "daimyo_admission_rejections_total",
         "daimyo_active_tasks",
         "daimyo_active_sandboxes",

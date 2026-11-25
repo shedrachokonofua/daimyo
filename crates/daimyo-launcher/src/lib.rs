@@ -22,7 +22,7 @@ mod spec;
 pub use backend::{Backend, Handle, TaskObject, TaskObjectKind};
 pub use error::LaunchError;
 pub use fake::FakeBackend;
-pub use kata::{KataPodBackend, START_TIMEOUT};
+pub use kata::{KataPodBackend, LAUNCH_STAGES, LaunchObserver, START_TIMEOUT};
 pub use manifest::SIDECAR_BIN;
 pub use molecule::{
     ExecOutput, MOLECULE_RUNTIME, MoleculeBackend, MoleculeHandle, MoleculeRunners, RunInfo,

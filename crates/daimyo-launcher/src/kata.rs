@@ -49,6 +49,106 @@ pub struct KataPodBackend {
     /// The `(namespace, kind)` listings already reported forbidden, so the
     /// reaper logs a missing `list` permission once per process, not per sweep.
     forbidden: std::sync::Mutex<std::collections::BTreeSet<(String, TaskObjectKind)>>,
+    /// Told how long each stage of a successful start took (§15.4).
+    observer: Option<std::sync::Arc<dyn LaunchObserver>>,
+}
+
+/// Receives the stages of each start that reached readiness (§15.4).
+///
+/// The engine's metrics implement it; the launcher itself keeps no registry.
+pub trait LaunchObserver: Send + Sync {
+    /// One stage of one successful start in `org`: `stage` is one of
+    /// [`LAUNCH_STAGES`], and `elapsed` is the time spent in that stage alone.
+    fn launch_stage(&self, org: &str, stage: &'static str, elapsed: Duration);
+}
+
+/// The stages of a Kata start, in order (§15.4):
+/// - `create`: the Secret, ConfigMap and pod are written to the API server;
+/// - `schedule`: the pod waits for a node;
+/// - `sandbox`: the node boots the VM and gives the pod its network;
+/// - `init`: the init containers run (restore, input and memory fetch) and
+///   the sidecar starts;
+/// - `containers`: the agent container starts and the sidecar reports ready;
+/// - `ready`: the agent answers `/readyz`.
+pub const LAUNCH_STAGES: [&str; 6] = [
+    "create",
+    "schedule",
+    "sandbox",
+    "init",
+    "containers",
+    "ready",
+];
+
+/// When a start first passed each milestone, as the readiness poll saw it.
+///
+/// The poll reads the pod every [`POLL_INTERVAL`], so each stage is known to
+/// that resolution. A milestone seen with an earlier one still missing (two
+/// passed between polls) stamps both at once: the earlier stage then takes
+/// the whole span and the later one zero.
+struct StageClock {
+    started: Instant,
+    /// `created`, `scheduled`, `sandbox`, `initialized`, `containers`.
+    marks: [Option<Instant>; 5],
+}
+
+impl StageClock {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            marks: [None; 5],
+        }
+    }
+
+    /// Stamps milestone `index` and every earlier one not yet seen.
+    fn mark(&mut self, index: usize, now: Instant) {
+        for mark in &mut self.marks[..=index] {
+            mark.get_or_insert(now);
+        }
+    }
+
+    /// Stamps the milestones `pod` has passed.
+    fn see(&mut self, pod: &Pod, now: Instant) {
+        self.mark(0, now);
+        let passed = if containers_started(pod) {
+            4
+        } else if pod_condition(pod, "Initialized") {
+            3
+        } else if pod_condition(pod, "PodReadyToStartContainers") || pod_ip(pod).is_some() {
+            2
+        } else if pod
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.node_name.is_some())
+        {
+            1
+        } else {
+            return;
+        };
+        self.mark(passed, now);
+    }
+
+    /// Each stage's own duration, given the start answered `/readyz` at `ready`.
+    fn stages(mut self, ready: Instant) -> [(&'static str, Duration); 6] {
+        self.mark(4, ready);
+        let mut previous = self.started;
+        let mut stages = [("", Duration::ZERO); 6];
+        let ends = self.marks.into_iter().flatten().chain([ready]);
+        for ((slot, name), end) in stages.iter_mut().zip(LAUNCH_STAGES).zip(ends) {
+            *slot = (name, end.saturating_duration_since(previous));
+            previous = end;
+        }
+        stages
+    }
+}
+
+/// Whether `pod` reports the condition `kind` as true.
+fn pod_condition(pod: &Pod, kind: &str) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.conditions.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .any(|condition| condition.type_ == kind && condition.status == "True")
 }
 
 impl KataPodBackend {
@@ -61,7 +161,14 @@ impl KataPodBackend {
             cfg,
             start_timeout,
             forbidden: Default::default(),
+            observer: None,
         }
+    }
+
+    /// Reports each successful start's stages to `observer` (§15.4).
+    pub fn with_observer(mut self, observer: std::sync::Arc<dyn LaunchObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// The runtime class task pods ask for.
@@ -148,7 +255,10 @@ impl Backend for KataPodBackend {
             agent_port: self.cfg.agent_port,
             deadline: spec.deadline,
         };
-        match self.launch(&objects, &handle).await {
+        match self
+            .launch(&objects, &handle, spec.target.org.as_str())
+            .await
+        {
             Ok(url) => Ok((
                 Handle(serde_json::to_value(&handle).expect("handle serializes")),
                 url,
@@ -556,7 +666,9 @@ impl KataPodBackend {
         &self,
         objects: &manifest::TaskObjects,
         handle: &PodHandle,
+        org: &str,
     ) -> Result<Url, LaunchError> {
+        let mut clock = StageClock::new(Instant::now());
         let namespace = &handle.namespace;
         let secrets = Api::<Secret>::namespaced(self.client.clone(), namespace);
         match secrets
@@ -594,7 +706,14 @@ impl KataPodBackend {
             &objects.pod,
         )
         .await?;
-        self.wait_ready(handle).await
+        clock.mark(0, Instant::now());
+        let url = self.wait_ready(handle, &mut clock).await?;
+        if let Some(observer) = &self.observer {
+            for (stage, elapsed) in clock.stages(Instant::now()) {
+                observer.launch_stage(org, stage, elapsed);
+            }
+        }
+        Ok(url)
     }
 
     async fn remove_workload(&self, handle: &PodHandle) -> Result<(), LaunchError> {
@@ -708,7 +827,11 @@ impl KataPodBackend {
 
     /// Polls the pod every second until it has an IP and both containers are
     /// up, then probes the agent's `/readyz` directly (P5).
-    async fn wait_ready(&self, handle: &PodHandle) -> Result<Url, LaunchError> {
+    async fn wait_ready(
+        &self,
+        handle: &PodHandle,
+        clock: &mut StageClock,
+    ) -> Result<Url, LaunchError> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &handle.namespace);
         // A task whose deadline arrives first stops waiting then: the engine
         // times it out instead of letting the pod start late (§8.5).
@@ -732,6 +855,7 @@ impl KataPodBackend {
                     ));
                 }
                 Ok(pod) => {
+                    clock.see(&pod, Instant::now());
                     if let Some(mut error) = restore_failure(&pod) {
                         if let LaunchError::Restore {
                             container, detail, ..
@@ -1219,6 +1343,84 @@ impl From<String> for LaunchError {
 mod pod_state_tests {
     use super::*;
     use k8s_openapi::api::core::v1::{ContainerState, ContainerStatus, PodStatus};
+
+    fn pod_from(value: serde_json::Value) -> Pod {
+        serde_json::from_value(value).expect("the pod parses")
+    }
+
+    #[test]
+    fn stage_clock_gives_each_stage_its_own_span() {
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        let mut clock = StageClock::new(start);
+        clock.mark(0, at(100));
+        // Unplaced: nothing beyond `created` is stamped.
+        clock.see(
+            &pod_from(serde_json::json!({"status": {"phase": "Pending"}})),
+            at(200),
+        );
+        clock.see(
+            &pod_from(serde_json::json!({"spec": {"nodeName": "n", "containers": []}})),
+            at(1_100),
+        );
+        clock.see(
+            &pod_from(serde_json::json!({
+                "spec": {"nodeName": "n", "containers": []},
+                "status": {"podIP": "10.0.0.1"}
+            })),
+            at(3_100),
+        );
+        clock.see(
+            &pod_from(serde_json::json!({
+                "spec": {"nodeName": "n", "containers": []},
+                "status": {"podIP": "10.0.0.1", "conditions": [
+                    {"type": "Initialized", "status": "True"}
+                ]}
+            })),
+            at(3_600),
+        );
+        let stages = clock.stages(at(4_000));
+        let millis: Vec<(&str, u128)> = stages
+            .iter()
+            .map(|(stage, elapsed)| (*stage, elapsed.as_millis()))
+            .collect();
+        assert_eq!(
+            millis,
+            vec![
+                ("create", 100),
+                ("schedule", 1_000),
+                ("sandbox", 2_000),
+                ("init", 500),
+                // Never seen started before `/readyz` answered: the span
+                // from `Initialized` falls to `containers`, and `ready` is 0.
+                ("containers", 400),
+                ("ready", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn stage_clock_stamps_skipped_milestones_together() {
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        let mut clock = StageClock::new(start);
+        clock.mark(0, at(50));
+        // The first poll already finds the pod initialized.
+        clock.see(
+            &pod_from(serde_json::json!({
+                "spec": {"nodeName": "n", "containers": []},
+                "status": {"conditions": [{"type": "Initialized", "status": "True"}]}
+            })),
+            at(2_050),
+        );
+        let stages = clock.stages(at(2_300));
+        let millis: Vec<u128> = stages
+            .iter()
+            .map(|(_, elapsed)| elapsed.as_millis())
+            .collect();
+        assert_eq!(millis, vec![50, 2_000, 0, 0, 250, 0]);
+        assert_eq!(stages.map(|(stage, _)| stage), LAUNCH_STAGES);
+    }
 
     #[test]
     fn live_inputs_exec_uses_sidecar_binary_and_safe_live_flag() {

@@ -26,6 +26,10 @@
 //!   once per cold resume — from the cold→hot transition to the first agent
 //!   event of the resumed pod's first turn, or to the pod being ready when a
 //!   `:warm` with no turn woke the session ([`Metrics::observe_cold_resume`]);
+//! - `launch_stage_seconds{org,stage}`: once per stage of each launch that
+//!   reached readiness — the Kata backend's own stages through
+//!   [`daimyo_launcher::LaunchObserver`], and the task supervisor's `prepare`
+//!   and `total` ([`Metrics::observe_launch_stage`]);
 //! - `outbox_lag_seconds`, `workflow_steps_total{type,state}`: the outbox
 //!   publisher, once per acknowledged row, and `outbox_dead_rows_total` once
 //!   per dead-lettered row ([`daimyo_events::PublishObserver`]);
@@ -39,7 +43,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 29] = [
+const INSTRUMENTS: [(&str, &str, &str); 30] = [
     (
         "daimyo_authz_policy_errors_total",
         "Cedar policy evaluation errors",
@@ -101,6 +105,11 @@ const INSTRUMENTS: [(&str, &str, &str); 29] = [
     (
         "daimyo_session_cold_resume_seconds",
         "Cold session resume in seconds, by trigger and restored-workspace size bucket.",
+        "histogram",
+    ),
+    (
+        "daimyo_launch_stage_seconds",
+        "Seconds each stage of a successful launch took, by org and stage.",
         "histogram",
     ),
     (
@@ -179,6 +188,13 @@ const COLD_RESUME_BUCKETS: [f64; 16] = [
     0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0, 13.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0,
 ];
 
+/// The buckets of `daimyo_launch_stage_seconds` (§15.4): a stage of a healthy
+/// launch takes tens of milliseconds to a few seconds, and a pod waiting for
+/// a node takes up to the 300 s start timeout, so the range is 50 ms–300 s.
+const LAUNCH_STAGE_BUCKETS: [f64; 15] = [
+    0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 20.0, 30.0, 60.0, 120.0, 300.0,
+];
+
 /// The `workspace` label of `daimyo_session_cold_resume_seconds` (§15.4):
 /// a low-cardinality bucket of the restored workspace's saved size. `bytes`
 /// is what the restore already knows — the journal chain's archives, or the
@@ -255,6 +271,7 @@ pub struct Metrics {
     session_restore_failures_total: IntCounterVec,
     session_evictions_total: IntCounterVec,
     session_cold_resume_seconds: HistogramVec,
+    launch_stage_seconds: HistogramVec,
     workflow_steps_total: IntCounterVec,
     schedule_fires_total: IntCounterVec,
     schedule_slots_skipped_total: IntCounterVec,
@@ -357,6 +374,15 @@ impl Metrics {
             )
             .buckets(COLD_RESUME_BUCKETS.to_vec()),
             &["org", "workspace", "trigger"],
+        )
+        .expect("metric names are valid");
+        let launch_stage_seconds = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "daimyo_launch_stage_seconds",
+                "Seconds each stage of a successful launch took, by org and stage.",
+            )
+            .buckets(LAUNCH_STAGE_BUCKETS.to_vec()),
+            &["org", "stage"],
         )
         .expect("metric names are valid");
         let workflow_steps_total = IntCounterVec::new(
@@ -539,6 +565,7 @@ impl Metrics {
             outbox_lag_seconds.clone(),
             memory_search_duration_seconds.clone(),
             session_cold_resume_seconds.clone(),
+            launch_stage_seconds.clone(),
         ] {
             registry
                 .register(Box::new(collector))
@@ -556,6 +583,7 @@ impl Metrics {
             session_restore_failures_total,
             session_evictions_total,
             session_cold_resume_seconds,
+            launch_stage_seconds,
             workflow_steps_total,
             schedule_fires_total,
             schedule_slots_skipped_total,
@@ -683,6 +711,18 @@ impl Metrics {
     pub fn observe_cold_resume(&self, org: &str, trigger: &str, workspace: &str, seconds: f64) {
         self.session_cold_resume_seconds
             .with_label_values(&[org, workspace, trigger])
+            .observe(seconds.max(0.0));
+    }
+
+    /// Records how long one stage of a successful launch took (§15.4).
+    ///
+    /// The Kata backend reports its own stages through
+    /// [`daimyo_launcher::LaunchObserver`]; the task supervisor adds
+    /// `prepare` (grants minted, inputs presigned, memory mounts resolved)
+    /// and `total` (the whole launch, capacity retries included).
+    pub fn observe_launch_stage(&self, org: &str, stage: &str, seconds: f64) {
+        self.launch_stage_seconds
+            .with_label_values(&[org, stage])
             .observe(seconds.max(0.0));
     }
 
@@ -822,6 +862,12 @@ impl Metrics {
     }
 }
 
+impl daimyo_launcher::LaunchObserver for Metrics {
+    fn launch_stage(&self, org: &str, stage: &'static str, elapsed: Duration) {
+        self.observe_launch_stage(org, stage, elapsed.as_secs_f64());
+    }
+}
+
 impl daimyo_events::PublishObserver for Metrics {
     /// Every acknowledged outbox row moves `outbox_lag_seconds`; a workflow
     /// step event also counts one `workflow_steps_total{type,state}`.
@@ -851,6 +897,25 @@ impl Default for Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_stages_are_counted_per_org_and_stage() {
+        use daimyo_launcher::LaunchObserver;
+
+        let metrics = Metrics::new();
+        metrics.launch_stage("seven30", "sandbox", Duration::from_millis(2_400));
+        metrics.launch_stage("seven30", "sandbox", Duration::from_millis(1_600));
+        metrics.observe_launch_stage("seven30", "total", 6.5);
+        let body = metrics.render();
+        for line in [
+            "daimyo_launch_stage_seconds_count{org=\"seven30\",stage=\"sandbox\"} 2",
+            "daimyo_launch_stage_seconds_sum{org=\"seven30\",stage=\"sandbox\"} 4",
+            "daimyo_launch_stage_seconds_bucket{org=\"seven30\",stage=\"sandbox\",le=\"2\"} 1",
+            "daimyo_launch_stage_seconds_count{org=\"seven30\",stage=\"total\"} 1",
+        ] {
+            assert!(body.contains(line), "metrics hold {line}:\n{body}");
+        }
+    }
 
     #[test]
     fn every_section_15_4_name_is_exposed() {
@@ -907,6 +972,7 @@ mod tests {
             "daimyo_memory_dreams_total",
             "daimyo_memory_search_duration_seconds",
             "daimyo_session_cold_resume_seconds",
+            "daimyo_launch_stage_seconds",
         ] {
             assert!(body.contains(name), "metrics expose {name}");
         }

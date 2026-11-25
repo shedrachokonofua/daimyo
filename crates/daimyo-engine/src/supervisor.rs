@@ -379,6 +379,7 @@ impl Supervisor {
         &mut self,
         shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
+        let launch_started = std::time::Instant::now();
         if self.row.backend_handle.is_none() {
             // A crash during readiness can leave deterministic objects even
             // though no handle was recorded. Remove them before replacing
@@ -455,10 +456,24 @@ impl Supervisor {
         crate::config::configure_git_identity(&self.deps, &mut spec)
             .await
             .map_err(StepError::Failed)?;
+        let prepared = std::time::Instant::now();
         let (handle, url) = match self.start_instance(&spec, shutdown).await? {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
         };
+        // Where a launch that reached readiness spent its time (§15.4): the
+        // backend reports its own stages, and these two bracket them.
+        let org = self.context.org.as_str();
+        self.deps.metrics.observe_launch_stage(
+            org,
+            "prepare",
+            prepared.duration_since(launch_started).as_secs_f64(),
+        );
+        self.deps.metrics.observe_launch_stage(
+            org,
+            "total",
+            launch_started.elapsed().as_secs_f64(),
+        );
         self.persist_handle(&handle).await?;
         if self.row.state == TaskState::Admitted {
             self.transition(TaskInput::Launched, TaskPatch::default())

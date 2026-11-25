@@ -89,7 +89,15 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             })?),
             LauncherKind::Fake => None,
         };
-    let backend = backend(&config, kubernetes_client.clone(), molecule.clone()).await?;
+    // Made before the backend, which reports its launch stages to it (§15.4).
+    let metrics = daimyo_engine::Metrics::new();
+    let backend = backend(
+        &config,
+        kubernetes_client.clone(),
+        molecule.clone(),
+        metrics.clone(),
+    )
+    .await?;
     let llm = Arc::new(LiteLlm::new(
         config.litellm.upstream.clone(),
         daimyo_types::grants::SecretString::new(read_secret(&config.litellm.admin_key_file)?),
@@ -185,7 +193,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         backend,
         broker,
         archive: Some(archive),
-        metrics: daimyo_engine::Metrics::new(),
+        metrics,
         // No total timeout: event streams last as long as the task.
         a2a_http: daimyo_a2a::agent_http_client().map_err(|err| {
             Error::Messaging(format!("the http client could not be built: {err}"))
@@ -697,6 +705,7 @@ async fn backend(
     config: &Config,
     client: Option<kube::Client>,
     molecule: Option<MoleculeRunners>,
+    metrics: daimyo_engine::Metrics,
 ) -> Result<Arc<dyn Backend>, Error> {
     let pod: Arc<dyn Backend> = match config.launcher.kind {
         LauncherKind::Fake => Arc::new(FakeBackend::new()),
@@ -710,12 +719,15 @@ async fn backend(
             cfg.image_pull_secrets = config.launcher.image_pull_secrets.clone();
             // The sidecar exports its proxy spans where the server does (§15.4).
             cfg.otlp_traces_endpoint = config.otel.endpoint.clone();
-            Arc::new(KataPodBackend::new(
-                client.ok_or_else(|| {
-                    Error::Usage("launcher.kind = kata needs a cluster".to_owned())
-                })?,
-                cfg,
-            ))
+            Arc::new(
+                KataPodBackend::new(
+                    client.ok_or_else(|| {
+                        Error::Usage("launcher.kind = kata needs a cluster".to_owned())
+                    })?,
+                    cfg,
+                )
+                .with_observer(Arc::new(metrics)),
+            )
         }
     };
     Ok(Arc::new(RoutedBackend::new(
