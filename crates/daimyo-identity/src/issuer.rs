@@ -5,6 +5,7 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
+use daimyo_types::crd::TokenExchangeRule;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId};
 use daimyo_types::principal::Actor;
 use daimyo_types::task::TriggerInfo;
@@ -13,7 +14,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::error::IssueError;
+use crate::error::{ExchangeError, IssueError};
+use crate::exchange::{
+    EXCHANGED_TOKEN_TTL_SECONDS, ExchangedToken, SubjectToken, TOKEN_EXCHANGE_GRANT_TYPE,
+    exchange_permitted,
+};
 use crate::signer::Signer;
 
 /// Claims carried by a task token (§7.2).
@@ -88,6 +93,53 @@ impl TaskTokenIssuer {
         let mut registered = TokenClaims::new(issuer.as_str(), &claims);
         registered.purpose = purpose;
         let payload = serde_json::to_vec(&registered).map_err(|_| IssueError::Encode)?;
+        self.sign(&claims.org, &kid, &payload).await
+    }
+
+    /// Exchanges `subject` for a token of the same workload addressed to
+    /// `audience` (RFC 8693, §7.6), when `rules` (the org's
+    /// `spec.tokenExchange`) permit it.
+    ///
+    /// The new token carries the subject token's identity claims verbatim
+    /// (`sub`, `org`, `project`, `agent`, `revision`, `operation`, `trust`,
+    /// `trigger`, `act`) under this org's issuer, key and `kid`, with `aud`
+    /// the requested audience, `iat` = `now` and `exp` the earlier of the
+    /// subject token's `exp` and `now` plus [`EXCHANGED_TOKEN_TTL_SECONDS`].
+    /// It never carries a `purpose`.
+    pub async fn exchange(
+        &self,
+        subject: &SubjectToken,
+        rules: &[TokenExchangeRule],
+        audience: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ExchangedToken, ExchangeError> {
+        if !exchange_permitted(rules, subject.audience(), audience) {
+            return Err(ExchangeError::NotPermitted);
+        }
+        let org = subject.principal().org();
+        let kid = self
+            .signer
+            .kid(org)
+            .await
+            .map_err(|err| IssueError::Signer(err.to_string()))?;
+        let iat = now.timestamp();
+        let exp = subject
+            .expires_at()
+            .timestamp()
+            .min(iat + EXCHANGED_TOKEN_TTL_SECONDS);
+        let issuer = self.issuer_url(org);
+        let claims = subject.exchanged_claims(issuer.as_str(), audience, iat, exp);
+        let payload = serde_json::to_vec(&claims).map_err(|_| IssueError::Encode)?;
+        let token = self.sign(org, &kid, &payload).await?;
+        Ok(ExchangedToken {
+            token,
+            expires_at: DateTime::from_timestamp(exp, 0).ok_or(IssueError::Encode)?,
+            expires_in: u64::try_from(exp - iat).unwrap_or(0),
+        })
+    }
+
+    /// Signs the JSON `payload` for `org` under `kid` and returns the compact JWT.
+    async fn sign(&self, org: &OrgName, kid: &str, payload: &[u8]) -> Result<String, IssueError> {
         let header = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&json!({"alg": "ES256", "typ": "JWT", "kid": kid}))
                 .map_err(|_| IssueError::Encode)?,
@@ -95,7 +147,7 @@ impl TaskTokenIssuer {
         let signing_input = format!("{header}.{}", URL_SAFE_NO_PAD.encode(payload));
         let (signed_kid, signature) = self
             .signer
-            .sign_es256(&claims.org, signing_input.as_bytes())
+            .sign_es256(org, signing_input.as_bytes())
             .await
             .map_err(|err| IssueError::Signer(err.to_string()))?;
         if signed_kid != kid {
@@ -119,12 +171,16 @@ impl TaskTokenIssuer {
             .expect("org name is a valid URL path segment")
     }
 
-    /// OIDC discovery for `org`: issuer, `jwks_uri`, and ES256 response signing.
+    /// OIDC discovery for `org`: issuer, `jwks_uri`, ES256 response signing,
+    /// and the token endpoint with the one grant it serves, token exchange (§7.6).
     pub async fn discovery(&self, org: &OrgName) -> Value {
         let issuer = self.issuer_url(org);
+        let base = issuer.as_str().trim_end_matches('/');
         json!({
             "issuer": issuer.as_str(),
-            "jwks_uri": format!("{}/jwks.json", issuer.as_str().trim_end_matches('/')),
+            "jwks_uri": format!("{base}/jwks.json"),
+            "token_endpoint": format!("{base}/token"),
+            "grant_types_supported": [TOKEN_EXCHANGE_GRANT_TYPE],
             "response_types_supported": ["id_token"],
             "subject_types_supported": ["public"],
             "id_token_signing_alg_values_supported": ["ES256"],

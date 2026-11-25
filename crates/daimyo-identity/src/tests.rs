@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeDelta, Utc};
+use daimyo_types::crd::TokenExchangeRule;
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
 };
@@ -23,7 +24,8 @@ use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::authenticator::{Authenticator, Clock, IssuerConfig, JWKS_MAX_AGE, TaskTokenVerifier};
-use crate::error::{AuthError, SignerError};
+use crate::error::{AuthError, ExchangeError, SignerError};
+use crate::exchange::{EXCHANGED_TOKEN_TTL_SECONDS, exchange_permitted};
 use crate::issuer::{TaskClaims, TaskTokenIssuer};
 use crate::jwk::{Es256PublicJwk, Jwks};
 use crate::jwt;
@@ -1421,4 +1423,432 @@ async fn task_token_under_a_reused_kid_verifies_after_one_refetch() {
     let after = issue_rotating_token(&issuer).await;
     let principal = auth.authenticate(&org(), &[], &after).await.unwrap();
     assert!(matches!(principal, Principal::Workload { .. }));
+}
+
+/// The org rule the exchange tests run under: `meridian` tokens may become
+/// `deskplane` or `pop` tokens.
+fn meridian_rules() -> Vec<TokenExchangeRule> {
+    vec![TokenExchangeRule {
+        from: "meridian".to_owned(),
+        to: vec!["deskplane".to_owned(), "pop".to_owned()],
+    }]
+}
+
+/// Claims of `workload` addressed to `aud`, as an external agent two calls
+/// deep: the fullest identity a workload token carries.
+fn delegated_claims(workload: Workload, aud: &str, exp: chrono::DateTime<Utc>) -> TaskClaims {
+    TaskClaims {
+        trust: daimyo_types::crd::AgentTrust::External,
+        trigger: TriggerInfo::new(TriggerKind::Api, "task:seven30/marrow/caller/01J0"),
+        aud: aud.to_owned(),
+        exp,
+        act: Some(Actor::new(
+            "task:seven30/marrow/caller/01J0",
+            Some(Actor::new("user:shdrch", None)),
+        )),
+        ..claims_for(workload)
+    }
+}
+
+/// An issuer and an authenticator over one signer that knows [`org`].
+fn exchange_parties() -> (Arc<LocalSigner>, TaskTokenIssuer, Authenticator) {
+    let signer = Arc::new(LocalSigner::generate([org()]));
+    let issuer = TaskTokenIssuer::new(base_url(), signer.clone());
+    let auth = Authenticator::new(
+        reqwest::Client::new(),
+        TaskTokenVerifier::new(base_url(), signer.clone()),
+    );
+    (signer, issuer, auth)
+}
+
+#[tokio::test]
+async fn an_exchanged_token_keeps_the_workloads_identity_under_the_new_audience() {
+    let (signer, issuer, auth) = exchange_parties();
+    for workload in [
+        Workload::Task(TaskId::generate()),
+        Workload::Session(SessionId::generate()),
+    ] {
+        let subject_jwt = issuer
+            .issue(delegated_claims(
+                workload.clone(),
+                "meridian",
+                Utc::now() + TimeDelta::minutes(30),
+            ))
+            .await
+            .unwrap();
+        let subject = auth
+            .verify_subject_token(&org(), &subject_jwt)
+            .await
+            .unwrap();
+        assert_eq!(subject.audience(), "meridian");
+        assert_eq!(subject.workload(), &workload);
+
+        let now = Utc::now();
+        let exchanged = issuer
+            .exchange(&subject, &meridian_rules(), "deskplane", now)
+            .await
+            .unwrap();
+
+        let before = jwt::unverified_claims(&subject_jwt).unwrap();
+        let after = jwt::unverified_claims(&exchanged.token).unwrap();
+        for claim in [
+            "iss",
+            "sub",
+            "org",
+            "project",
+            "agent",
+            "revision",
+            "operation",
+            "trust",
+            "trigger",
+            "act",
+        ] {
+            assert!(
+                !before[claim].is_null(),
+                "the subject token carries {claim}"
+            );
+            assert_eq!(after[claim], before[claim], "{claim} is preserved");
+        }
+        assert_eq!(after["trust"], "external");
+        assert_eq!(
+            after["act"],
+            json!({
+                "sub": "task:seven30/marrow/caller/01J0",
+                "act": { "sub": "user:shdrch", "act": null },
+            }),
+            "the delegation chain is carried whole"
+        );
+        assert_eq!(after["aud"], "deskplane");
+        assert_eq!(after["iat"].as_i64().unwrap(), now.timestamp());
+        assert!(after.get("purpose").is_none());
+        assert_eq!(
+            after.as_object().unwrap().len(),
+            before.as_object().unwrap().len(),
+            "no claim is added or dropped"
+        );
+        assert_eq!(
+            jwt::unverified_kid(&exchanged.token).unwrap(),
+            jwt::unverified_kid(&subject_jwt).unwrap(),
+            "the org's normal kid"
+        );
+
+        // The new audience verifies it against the org's published key.
+        let key = signer.public_jwk(&org()).unwrap();
+        jwt::verify_es256(
+            &exchanged.token,
+            &key,
+            &["deskplane".to_owned()],
+            Some(issuer.issuer_url(&org()).as_str()),
+        )
+        .unwrap();
+        // It is not a Daimyo API token, and the subject token never was one.
+        for token in [&exchanged.token, &subject_jwt] {
+            assert!(matches!(
+                auth.authenticate(&org(), &[], token).await,
+                Err(AuthError::InvalidAudience)
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_exchanged_token_expires_in_five_minutes_or_with_its_subject_token() {
+    let (_signer, issuer, auth) = exchange_parties();
+    let now = Utc::now();
+
+    let long = now + TimeDelta::minutes(30);
+    let subject_jwt = issuer
+        .issue(delegated_claims(
+            Workload::Task(TaskId::generate()),
+            "meridian",
+            long,
+        ))
+        .await
+        .unwrap();
+    let subject = auth
+        .verify_subject_token(&org(), &subject_jwt)
+        .await
+        .unwrap();
+    assert_eq!(subject.expires_at().timestamp(), long.timestamp());
+    let exchanged = issuer
+        .exchange(&subject, &meridian_rules(), "pop", now)
+        .await
+        .unwrap();
+    assert_eq!(EXCHANGED_TOKEN_TTL_SECONDS, 300);
+    assert_eq!(exchanged.expires_in, 300);
+    assert_eq!(exchanged.expires_at.timestamp(), now.timestamp() + 300);
+    let claims = jwt::unverified_claims(&exchanged.token).unwrap();
+    assert_eq!(claims["exp"].as_i64().unwrap(), now.timestamp() + 300);
+    assert_eq!(claims["iat"].as_i64().unwrap(), now.timestamp());
+
+    let short = now + TimeDelta::seconds(120);
+    let subject_jwt = issuer
+        .issue(delegated_claims(
+            Workload::Task(TaskId::generate()),
+            "meridian",
+            short,
+        ))
+        .await
+        .unwrap();
+    let subject = auth
+        .verify_subject_token(&org(), &subject_jwt)
+        .await
+        .unwrap();
+    let exchanged = issuer
+        .exchange(&subject, &meridian_rules(), "pop", now)
+        .await
+        .unwrap();
+    assert_eq!(
+        exchanged.expires_at.timestamp(),
+        short.timestamp(),
+        "never past the subject token's exp"
+    );
+    assert_eq!(
+        exchanged.expires_in,
+        u64::try_from(short.timestamp() - now.timestamp()).unwrap()
+    );
+    let claims = jwt::unverified_claims(&exchanged.token).unwrap();
+    assert_eq!(claims["exp"].as_i64().unwrap(), short.timestamp());
+}
+
+#[test]
+fn exchange_policy_is_default_deny_and_never_yields_daimyo() {
+    let rules = meridian_rules();
+    assert!(exchange_permitted(&rules, "meridian", "deskplane"));
+    assert!(exchange_permitted(&rules, "meridian", "pop"));
+    assert!(!exchange_permitted(&rules, "meridian", "litellm"));
+    assert!(!exchange_permitted(&rules, "meridian", "meridian"));
+    assert!(!exchange_permitted(&rules, "deskplane", "pop"));
+    assert!(!exchange_permitted(&rules, "daimyo", "pop"));
+    assert!(!exchange_permitted(&[], "meridian", "deskplane"));
+
+    // Rules for one `from` add up.
+    let split = vec![
+        TokenExchangeRule {
+            from: "meridian".to_owned(),
+            to: vec!["deskplane".to_owned()],
+        },
+        TokenExchangeRule {
+            from: "meridian".to_owned(),
+            to: vec!["pop".to_owned()],
+        },
+    ];
+    assert!(exchange_permitted(&split, "meridian", "deskplane"));
+    assert!(exchange_permitted(&split, "meridian", "pop"));
+
+    // A rule naming `daimyo` is invalid and grants nothing; `daimyo` is
+    // refused even if a rule slipped through validation.
+    let into_daimyo = vec![TokenExchangeRule {
+        from: "meridian".to_owned(),
+        to: vec!["daimyo".to_owned(), "pop".to_owned()],
+    }];
+    assert!(!exchange_permitted(&into_daimyo, "meridian", "daimyo"));
+    assert!(!exchange_permitted(&into_daimyo, "meridian", "pop"));
+}
+
+#[tokio::test]
+async fn an_exchange_no_rule_permits_signs_nothing() {
+    let signer = Arc::new(PerOrgSigner::default());
+    signer.add(&org(), "1");
+    let issuer = TaskTokenIssuer::new(base_url(), signer.clone());
+    let auth = task_authenticator(signer.clone());
+    let subject_jwt = issuer
+        .issue(delegated_claims(
+            Workload::Task(TaskId::generate()),
+            "meridian",
+            Utc::now() + TimeDelta::minutes(10),
+        ))
+        .await
+        .unwrap();
+    let subject = auth
+        .verify_subject_token(&org(), &subject_jwt)
+        .await
+        .unwrap();
+
+    for (rules, audience) in [
+        (Vec::new(), "deskplane"),
+        (meridian_rules(), "litellm"),
+        (meridian_rules(), "daimyo"),
+        (meridian_rules(), "meridian"),
+        (
+            vec![TokenExchangeRule {
+                from: "pop".to_owned(),
+                to: vec!["deskplane".to_owned()],
+            }],
+            "deskplane",
+        ),
+    ] {
+        assert!(
+            matches!(
+                issuer
+                    .exchange(&subject, &rules, audience, Utc::now())
+                    .await,
+                Err(ExchangeError::NotPermitted)
+            ),
+            "{audience} under {rules:?}"
+        );
+    }
+}
+
+/// Workload claims of [`org`] addressed to `meridian`, for tokens signed by hand.
+fn subject_claims(exp: i64) -> Value {
+    json!({
+        "iss": "https://daimyo.example/orgs/seven30",
+        "aud": "meridian",
+        "exp": exp,
+        "iat": Utc::now().timestamp(),
+        "sub": format!("task:seven30/marrow/marrow/{}", TaskId::generate()),
+        "org": "seven30",
+        "project": "marrow",
+        "agent": "marrow",
+        "revision": "r-1",
+        "operation": "say",
+        "trust": "private",
+        "trigger": { "kind": "api", "by": "user:shdrch" },
+    })
+}
+
+#[tokio::test]
+async fn subject_tokens_that_are_not_a_live_workload_identity_are_refused() {
+    let signer = Arc::new(PerOrgSigner::default());
+    let key = signer.add(&org(), "1");
+    let qa = OrgName::new("qa").unwrap();
+    let qa_key = signer.add(&qa, "1");
+    let issuer = TaskTokenIssuer::new(base_url(), signer.clone());
+    let auth = task_authenticator(signer.clone());
+    let soon = Utc::now().timestamp() + 600;
+
+    // The hand-signed baseline is accepted, so each refusal below is its own.
+    let valid = compact(&key, "1", &subject_claims(soon));
+    auth.verify_subject_token(&org(), &valid).await.unwrap();
+
+    // A purpose-bound token, as the issuer mints it and with any value.
+    let release = issuer
+        .issue_deskplane_release(claims_for(Workload::Task(TaskId::generate())))
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.verify_subject_token(&org(), &release).await,
+        Err(AuthError::PurposeBound)
+    ));
+    let mut purposed = subject_claims(soon);
+    purposed["purpose"] = Value::Null;
+    assert!(matches!(
+        auth.verify_subject_token(&org(), &compact(&key, "1", &purposed))
+            .await,
+        Err(AuthError::PurposeBound)
+    ));
+
+    // Expired: long ago, and inside the bearer path's clock-skew leeway.
+    for past in [3600, 10] {
+        let expired = compact(&key, "1", &subject_claims(Utc::now().timestamp() - past));
+        assert!(
+            matches!(
+                auth.verify_subject_token(&org(), &expired).await,
+                Err(AuthError::Expired)
+            ),
+            "expired {past}s ago"
+        );
+    }
+
+    // Another org's token, presented at this org: its issuer is not this one.
+    let mut foreign = subject_claims(soon);
+    foreign["iss"] = json!("https://daimyo.example/orgs/qa");
+    foreign["org"] = json!("qa");
+    let foreign = compact(&qa_key, "1", &foreign);
+    assert!(matches!(
+        auth.verify_subject_token(&org(), &foreign).await,
+        Err(AuthError::UntrustedIssuer)
+    ));
+    // Another org's key claiming this org's issuer.
+    let forged = compact(&qa_key, "1", &subject_claims(soon));
+    assert!(matches!(
+        auth.verify_subject_token(&org(), &forged).await,
+        Err(AuthError::BadSignature)
+    ));
+    // A key the org never published.
+    let unknown = compact(&SigningKey::generate(), "9", &subject_claims(soon));
+    assert!(matches!(
+        auth.verify_subject_token(&org(), &unknown).await,
+        Err(AuthError::UnknownKey)
+    ));
+    // A tampered payload under a real signature.
+    let mut parts: Vec<&str> = valid.split('.').collect();
+    let mut tampered = subject_claims(soon);
+    tampered["aud"] = json!("daimyo");
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&tampered).unwrap());
+    parts[1] = &payload;
+    assert!(matches!(
+        auth.verify_subject_token(&org(), &parts.join(".")).await,
+        Err(AuthError::BadSignature)
+    ));
+
+    // Signed by the org, but not one workload addressed to one audience.
+    let mut many = subject_claims(soon);
+    many["aud"] = json!(["meridian", "pop"]);
+    assert!(matches!(
+        auth.verify_subject_token(&org(), &compact(&key, "1", &many))
+            .await,
+        Err(AuthError::InvalidAudience)
+    ));
+    let mut person = subject_claims(soon);
+    person["sub"] = json!("user:shdrch");
+    assert!(matches!(
+        auth.verify_subject_token(&org(), &compact(&key, "1", &person))
+            .await,
+        Err(AuthError::InvalidTaskToken)
+    ));
+    assert!(matches!(
+        auth.verify_subject_token(&org(), "not-a-jwt").await,
+        Err(AuthError::Malformed)
+    ));
+}
+
+/// Only the identity claims cross an exchange: a claim the subject token
+/// carries beyond them stays with its own audience.
+#[tokio::test]
+async fn an_exchange_carries_no_claim_beyond_the_identity() {
+    let signer = Arc::new(PerOrgSigner::default());
+    let key = signer.add(&org(), "1");
+    let issuer = TaskTokenIssuer::new(base_url(), signer.clone());
+    let auth = task_authenticator(signer.clone());
+    let mut claims = subject_claims(Utc::now().timestamp() + 600);
+    claims["jti"] = json!("one-use");
+    claims["scope"] = json!("meridian:admin");
+    claims["nbf"] = json!(Utc::now().timestamp() - 5);
+    let subject = auth
+        .verify_subject_token(&org(), &compact(&key, "1", &claims))
+        .await
+        .unwrap();
+    assert!(subject.act().is_none());
+
+    let exchanged = issuer
+        .exchange(&subject, &meridian_rules(), "pop", Utc::now())
+        .await
+        .unwrap();
+    let after = jwt::unverified_claims(&exchanged.token).unwrap();
+    for dropped in ["jti", "scope", "nbf", "act", "purpose"] {
+        assert!(after.get(dropped).is_none(), "{dropped} is not carried");
+    }
+    assert_eq!(after["sub"], claims["sub"]);
+    assert_eq!(after["trigger"], claims["trigger"]);
+    assert_eq!(after["aud"], "pop");
+}
+
+#[tokio::test]
+async fn discovery_names_the_token_endpoint_and_its_one_grant() {
+    let (_signer, issuer, _auth) = exchange_parties();
+    let discovery = issuer.discovery(&org()).await;
+    assert_eq!(
+        discovery["token_endpoint"],
+        "https://daimyo.example/orgs/seven30/token"
+    );
+    assert_eq!(
+        discovery["grant_types_supported"],
+        json!(["urn:ietf:params:oauth:grant-type:token-exchange"])
+    );
+    assert_eq!(
+        discovery["jwks_uri"],
+        "https://daimyo.example/orgs/seven30/jwks.json"
+    );
 }

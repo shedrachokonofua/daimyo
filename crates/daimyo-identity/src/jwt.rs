@@ -68,6 +68,27 @@ pub fn verify_es256(
     audiences: &[String],
     issuer: Option<&str>,
 ) -> Result<Value, AuthError> {
+    let claims = verified_es256_claims(token, key)?;
+    check_claims(&claims, Some(audiences), issuer)?;
+    Ok(claims)
+}
+
+/// Verifies a compact ES256 JWT against `key` whatever its `aud`, and returns
+/// its claims. `iss`, `exp` and `nbf` are checked as in [`verify_es256`]; the
+/// caller decides what the audience may be.
+pub fn verify_es256_any_audience(
+    token: &str,
+    key: &Es256PublicJwk,
+    issuer: Option<&str>,
+) -> Result<Value, AuthError> {
+    let claims = verified_es256_claims(token, key)?;
+    check_claims(&claims, None, issuer)?;
+    Ok(claims)
+}
+
+/// The claims of a compact ES256 JWT whose signature verifies against `key`.
+/// No claim is checked.
+fn verified_es256_claims(token: &str, key: &Es256PublicJwk) -> Result<Value, AuthError> {
     if decode_header(token).map_err(|_| AuthError::Malformed)?.alg != Algorithm::ES256 {
         return Err(AuthError::BadSignature);
     }
@@ -81,9 +102,7 @@ pub fn verify_es256(
     verifying
         .verify(signing_input.as_bytes(), &signature)
         .map_err(|_| AuthError::BadSignature)?;
-    let claims = unverified_claims(token)?;
-    check_claims(&claims, audiences, issuer)?;
-    Ok(claims)
+    unverified_claims(token)
 }
 
 /// Signature algorithms accepted from external issuers: asymmetric only, so a
@@ -130,7 +149,7 @@ pub fn verify_jwk(
     let claims = decode::<Value>(token, &decoding, &validation)
         .map_err(|_| AuthError::BadSignature)?
         .claims;
-    check_claims(&claims, audiences, issuer)?;
+    check_claims(&claims, Some(audiences), issuer)?;
     Ok(claims)
 }
 
@@ -185,9 +204,10 @@ fn uncompressed(key: &Es256PublicJwk) -> [u8; 65] {
     point
 }
 
+/// Checks `iss`, `aud`, `exp` and `nbf`. `audiences` of `None` accepts any `aud`.
 fn check_claims(
     claims: &Value,
-    audiences: &[String],
+    audiences: Option<&[String]>,
     issuer: Option<&str>,
 ) -> Result<(), AuthError> {
     let iss = claims
@@ -199,7 +219,9 @@ fn check_claims(
     {
         return Err(AuthError::UntrustedIssuer);
     }
-    if !audience_accepted(claims.get("aud"), audiences) {
+    if let Some(audiences) = audiences
+        && !audience_accepted(claims.get("aud"), audiences)
+    {
         return Err(AuthError::InvalidAudience);
     }
     let now = Utc::now().timestamp();

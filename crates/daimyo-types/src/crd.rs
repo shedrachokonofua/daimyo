@@ -381,6 +381,55 @@ pub struct OrgSpec {
     /// Hosts external agents may access through HTTP and MCP grants.
     #[serde(default)]
     pub external_agents: ExternalAgentsSpec,
+    /// Audiences a workload token may be exchanged between at the org's
+    /// token endpoint (§7.6). Absent or empty refuses every exchange.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_exchange: Vec<TokenExchangeRule>,
+}
+
+/// The audience of the Daimyo API's own workload tokens (§7.2). No token is
+/// ever exchanged into it.
+pub const DAIMYO_AUDIENCE: &str = "daimyo";
+
+/// One token-exchange permission (§7.6): a workload token addressed to
+/// `from` may be exchanged for a token of the same workload addressed to one
+/// of `to`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TokenExchangeRule {
+    /// The `aud` of the token that is presented.
+    pub from: String,
+    /// The audiences a token may be issued for. Never `daimyo`.
+    pub to: Vec<String>,
+}
+
+impl TokenExchangeRule {
+    /// Why this rule is not one the token endpoint honours: an empty `from`,
+    /// an empty `to`, an empty audience in `to`, or `daimyo` in `to` (an
+    /// exchange never yields Daimyo API authority).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.from.is_empty() {
+            return Err("`from` is empty".to_owned());
+        }
+        if self.to.is_empty() {
+            return Err("`to` is empty".to_owned());
+        }
+        if self.to.iter().any(String::is_empty) {
+            return Err("`to` names an empty audience".to_owned());
+        }
+        if self.to.iter().any(|audience| audience == DAIMYO_AUDIENCE) {
+            return Err(format!(
+                "`to` names `{DAIMYO_AUDIENCE}`: a token is never exchanged for the Daimyo API's audience"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this rule lets a token addressed to `from` be exchanged for
+    /// one addressed to `audience`. A rule that fails [`Self::validate`]
+    /// permits nothing.
+    pub fn permits(&self, from: &str, audience: &str) -> bool {
+        self.validate().is_ok() && self.from == from && self.to.iter().any(|to| to == audience)
+    }
 }
 
 /// Org policy for grants held by external-model agents.
@@ -2408,6 +2457,62 @@ mod tests {
             spec.webhooks[1].verify,
             WebhookVerify::HmacSha256 { .. }
         ));
+    }
+
+    #[test]
+    fn org_spec_token_exchange_is_optional_and_omitted_when_empty() {
+        let bare = json!({
+            "issuers": [],
+            "namespaces": { "config": "org-seven30", "tasks": "seven30-tasks" },
+            "storage": { "bucket": "daimyo-seven30" },
+            "secrets": { "openbaoPath": "orgs/seven30" }
+        });
+        let spec: OrgSpec = serde_json::from_value(bare.clone()).unwrap();
+        assert!(spec.token_exchange.is_empty());
+        let rendered = serde_json::to_value(&spec).unwrap();
+        assert!(
+            rendered.get("tokenExchange").is_none(),
+            "an org without rules stores no tokenExchange"
+        );
+
+        let mut with_rules = bare;
+        with_rules["tokenExchange"] = json!([{ "from": "meridian", "to": ["deskplane", "pop"] }]);
+        let spec: OrgSpec = serde_json::from_value(with_rules).unwrap();
+        assert_eq!(
+            spec.token_exchange,
+            vec![TokenExchangeRule {
+                from: "meridian".to_owned(),
+                to: vec!["deskplane".to_owned(), "pop".to_owned()],
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(&spec).unwrap()["tokenExchange"],
+            json!([{ "from": "meridian", "to": ["deskplane", "pop"] }])
+        );
+    }
+
+    #[test]
+    fn token_exchange_rules_refuse_daimyo_and_empty_audiences() {
+        let rule = |from: &str, to: &[&str]| TokenExchangeRule {
+            from: from.to_owned(),
+            to: to.iter().map(|to| (*to).to_owned()).collect(),
+        };
+        let valid = rule("meridian", &["deskplane", "pop"]);
+        assert!(valid.validate().is_ok());
+        assert!(valid.permits("meridian", "deskplane"));
+        assert!(valid.permits("meridian", "pop"));
+        assert!(!valid.permits("meridian", "other"));
+        assert!(!valid.permits("deskplane", "pop"));
+        assert!(!valid.permits("meridian", "meridian"));
+
+        assert!(rule("", &["pop"]).validate().is_err());
+        assert!(rule("meridian", &[]).validate().is_err());
+        assert!(rule("meridian", &[""]).validate().is_err());
+        let into_daimyo = rule("meridian", &["pop", "daimyo"]);
+        assert!(into_daimyo.validate().unwrap_err().contains("daimyo"));
+        // An invalid rule permits nothing, its other audiences included.
+        assert!(!into_daimyo.permits("meridian", "daimyo"));
+        assert!(!into_daimyo.permits("meridian", "pop"));
     }
 
     #[test]

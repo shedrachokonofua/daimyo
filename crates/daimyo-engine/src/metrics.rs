@@ -30,6 +30,8 @@
 //!   reached readiness — the Kata backend's own stages through
 //!   [`daimyo_launcher::LaunchObserver`], and the task supervisor's `prepare`
 //!   and `total` ([`Metrics::observe_launch_stage`]);
+//! - `token_exchanges_total{org,result}`: every request the org's token
+//!   endpoint answered ([`Metrics::observe_token_exchange`]);
 //! - `outbox_lag_seconds`, `workflow_steps_total{type,state}`: the outbox
 //!   publisher, once per acknowledged row, and `outbox_dead_rows_total` once
 //!   per dead-lettered row ([`daimyo_events::PublishObserver`]);
@@ -43,7 +45,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 30] = [
+const INSTRUMENTS: [(&str, &str, &str); 31] = [
     (
         "daimyo_authz_policy_errors_total",
         "Cedar policy evaluation errors",
@@ -131,6 +133,11 @@ const INSTRUMENTS: [(&str, &str, &str); 30] = [
     (
         "daimyo_outcome_grades_total",
         "Outcome grades by org and verdict.",
+        "counter",
+    ),
+    (
+        "daimyo_token_exchanges_total",
+        "Token exchange requests by org and result.",
         "counter",
     ),
     (
@@ -286,6 +293,7 @@ pub struct Metrics {
     trigger_consumer_pending: IntGaugeVec,
     approvals_open: IntGaugeVec,
     outcome_grades_total: IntCounterVec,
+    token_exchanges_total: IntCounterVec,
     outbox_failing_rows: IntGaugeVec,
     outbox_dead_rows_total: IntCounterVec,
     nats_up: prometheus::IntGauge,
@@ -482,6 +490,14 @@ impl Metrics {
             &["org", "verdict"],
         )
         .expect("metric names are valid");
+        let token_exchanges_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_token_exchanges_total",
+                "Token exchange requests by org and result.",
+            ),
+            &["org", "result"],
+        )
+        .expect("metric names are valid");
         let outbox_failing_rows = IntGaugeVec::new(
             prometheus::Opts::new(
                 "daimyo_outbox_failing_rows",
@@ -538,6 +554,7 @@ impl Metrics {
             schedule_fires_total.clone(),
             schedule_slots_skipped_total.clone(),
             outcome_grades_total.clone(),
+            token_exchanges_total.clone(),
             memory_versions_total.clone(),
             memory_sync_total.clone(),
             memory_index_total.clone(),
@@ -598,6 +615,7 @@ impl Metrics {
             trigger_consumer_pending,
             approvals_open,
             outcome_grades_total,
+            token_exchanges_total,
             outbox_failing_rows,
             outbox_dead_rows_total,
             nats_up,
@@ -822,6 +840,15 @@ impl Metrics {
             .with_label_values(&[org, if passed { "passed" } else { "failed" }])
             .inc();
     }
+
+    /// Records one request the token endpoint of `org` answered (§7.6):
+    /// `result` is `issued`, or the OAuth error code it was refused with.
+    pub fn observe_token_exchange(&self, org: &str, result: &str) {
+        self.token_exchanges_total
+            .with_label_values(&[org, result])
+            .inc();
+    }
+
     /// Sets the failing-outbox-row gauge for `org`.
     pub fn set_outbox_failing_rows(&self, org: &str, count: i64) {
         self.outbox_failing_rows

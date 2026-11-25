@@ -189,6 +189,7 @@ impl Harness {
 
         let mut spec = serde_json::to_value(OrgSpec {
             external_agents: Default::default(),
+            token_exchange: Vec::new(),
             issuers: Vec::new(),
             namespaces: daimyo_types::crd::Namespaces {
                 config: "org-seven30".to_owned(),

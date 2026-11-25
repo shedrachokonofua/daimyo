@@ -5,6 +5,58 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Token exchange
+
+Not released when this was written (branch `feat/token-exchange`,
+2026-11-25). SPEC-0001 §7.6: `POST /orgs/<org>/token` exchanges a workload
+token for one of the same workload addressed to another audience, under the
+new optional `Org.spec.tokenExchange`. No migration, no new configuration
+value, no chart change besides the Org CRD. The server alone changes; the
+sidecar and the harness images do not. What a release of it needs, in order:
+
+1. **The Org CRD first.** `deploy/helm/daimyo/crds/daimyo-orgs.yaml` gains
+   `spec.tokenExchange`. Apply it as "CRDs" below says (on aether through its
+   own CRD resource, before the release). Without it the apiserver prunes the
+   field from an `Org` that sets it, or refuses the `Org` under strict
+   validation.
+2. **The server.** An ordinary rolling upgrade. Existing `Org` objects need
+   no edit: one without the field deserializes as before and exchanges
+   nothing. During the roll a replica of the old version answers
+   `POST /orgs/<org>/token` with `404`, and its discovery document has no
+   `token_endpoint`, so a caller of the endpoint should be released after the
+   roll completes.
+3. **Per org, by the operator, after the roll.** An older replica's
+   controller mirrors an `Org` into the store without the field it does not
+   know. The rules, on the `Org`:
+
+   ```yaml
+   spec:
+     tokenExchange:
+       - from: meridian
+         to: [deskplane, pop]
+   ```
+
+   Check `kubectl get dorg <org>` afterwards: a rule with an empty side or
+   with `daimyo` in `to` leaves the org `Ready=False` with reason
+   `TokenExchangeInvalid` and is not honoured.
+
+The endpoint takes no bearer token (the subject token in the body is the
+credential), so whatever reaches the org's discovery and JWKS routes reaches
+it too; nothing is added to an ingress or a NetworkPolicy by the chart.
+
+**Smoke check** after the upgrade: `GET
+/orgs/<org>/.well-known/openid-configuration` names
+`token_endpoint`; an exchange for an audience no rule lists answers `400`
+`invalid_target`; `daimyo_token_exchanges_total` is exposed on the metrics
+port.
+
+**Rollback.** An older server ignores `spec.tokenExchange` in the stored
+spec and serves no token endpoint. The CRD can stay.
+
+**Not exercised.** The endpoint against OpenBao Transit signing (the tests
+sign with local keys) and a real caller; an `Org` carrying the field through
+a live apiserver.
+
 ## One search of documents and of what was said
 
 Released on aether 2026-11-24 at 16:03 UTC, Helm revision 151 (aether

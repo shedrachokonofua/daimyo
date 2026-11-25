@@ -2302,7 +2302,8 @@ pub async fn apply_org(
     )
     .await?;
 
-    let failures = crate::cel::validate_org_tool_policies(&org.spec);
+    let mut failures = crate::cel::validate_org_tool_policies(&org.spec);
+    failures.extend(validate_org_token_exchange(&org.spec));
     let status = if failures.is_empty() {
         ready_status("org mirrored")
     } else {
@@ -2311,6 +2312,35 @@ pub async fn apply_org(
     let api: Api<Org> = Api::all(client);
     patch_status(&api, &name, org.status.as_ref(), status).await?;
     Ok(())
+}
+
+/// Validates `Org.spec.tokenExchange` at reconcile time (§7.6): one
+/// `Ready=False` condition naming every rule the token endpoint does not
+/// honour, or none when every rule is valid.
+///
+/// The org is mirrored either way; the token endpoint applies the same check
+/// to each rule ([`daimyo_types::crd::TokenExchangeRule::permits`]), so an
+/// invalid rule permits no exchange while the condition reports it.
+fn validate_org_token_exchange(org: &daimyo_types::crd::OrgSpec) -> Option<Condition> {
+    let invalid: Vec<String> = org
+        .token_exchange
+        .iter()
+        .enumerate()
+        .filter_map(|(index, rule)| {
+            rule.validate()
+                .err()
+                .map(|reason| format!("tokenExchange[{index}]: {reason}"))
+        })
+        .collect();
+    if invalid.is_empty() {
+        return None;
+    }
+    Some(Condition::new(
+        "Ready",
+        "False",
+        compile::reason::TOKEN_EXCHANGE_INVALID,
+        invalid.join("; "),
+    ))
 }
 
 /// Applies one project into the store. Namespace `org-<org>` is the org.
@@ -3469,6 +3499,45 @@ mod tests {
 
     fn org_at(json: Value) -> Org {
         serde_json::from_value(json).expect("org")
+    }
+
+    #[test]
+    fn token_exchange_rules_into_daimyo_or_with_an_empty_side_are_not_ready() {
+        let org_with = |rules: Value| {
+            let mut json = org_json("seven30", None, &[], None, false);
+            json["spec"]["tokenExchange"] = rules;
+            org_at(json)
+        };
+        let absent = org_at(org_json("seven30", None, &[], None, false));
+        assert!(super::validate_org_token_exchange(&absent.spec).is_none());
+        let valid = org_with(json!([{"from": "meridian", "to": ["deskplane", "pop"]}]));
+        assert!(super::validate_org_token_exchange(&valid.spec).is_none());
+
+        let invalid = org_with(json!([
+            {"from": "meridian", "to": ["pop"]},
+            {"from": "meridian", "to": ["daimyo"]},
+            {"from": "", "to": ["pop"]},
+            {"from": "meridian", "to": []},
+        ]));
+        let condition =
+            super::validate_org_token_exchange(&invalid.spec).expect("the org is not ready");
+        assert_eq!(condition.r#type, "Ready");
+        assert_eq!(condition.status, "False");
+        assert_eq!(condition.reason, compile::reason::TOKEN_EXCHANGE_INVALID);
+        assert!(
+            !condition.message.contains("tokenExchange[0]"),
+            "the valid rule is not named: {}",
+            condition.message
+        );
+        for index in 1..=3 {
+            assert!(
+                condition
+                    .message
+                    .contains(&format!("tokenExchange[{index}]")),
+                "rule {index} is named: {}",
+                condition.message
+            );
+        }
     }
 
     /// A `Policy` CR of org seven30's namespace.

@@ -15,6 +15,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::error::AuthError;
+use crate::exchange::SubjectToken;
 use crate::jwk::Jwks;
 use crate::jwt;
 use crate::jwt::issuer_eq;
@@ -114,21 +115,23 @@ impl TaskTokenVerifier {
         Jwks::from_value(&document).map_err(|err| AuthError::JwksUnavailable(err.to_string()))
     }
 
-    /// Verifies `bearer` with `org`'s key `kid` from `keys`.
+    /// Verifies `bearer` with `org`'s key `kid` from `keys`. `audiences` of
+    /// `None` accepts any `aud`: a token presented for exchange is addressed
+    /// to the service presenting it (§7.6).
     fn verify_claims(
         &self,
         org: &OrgName,
         keys: &Jwks,
         kid: &str,
         bearer: &str,
+        audiences: Option<&[String]>,
     ) -> Result<Value, AuthError> {
         let key = keys.find(kid).ok_or(AuthError::UnknownKey)?;
-        jwt::verify_es256(
-            bearer,
-            key,
-            &["daimyo".to_owned()],
-            Some(self.issuer_url(org).as_str()),
-        )
+        let issuer = self.issuer_url(org);
+        match audiences {
+            Some(audiences) => jwt::verify_es256(bearer, key, audiences, Some(issuer.as_str())),
+            None => jwt::verify_es256_any_audience(bearer, key, Some(issuer.as_str())),
+        }
     }
 }
 
@@ -382,24 +385,66 @@ impl Authenticator {
     /// Verifies a task token with `org`'s keys only: a `kid` another org
     /// publishes never matches, even when the two orgs share the same `kid`.
     async fn verify_task(&self, org: &OrgName, bearer: &str) -> Result<Principal, AuthError> {
+        let claims = self
+            .task_claims(org, bearer, Some(&["daimyo".to_owned()]))
+            .await?;
+        let claims: TaskTokenClaims =
+            serde_json::from_value(claims).map_err(|_| AuthError::InvalidTaskToken)?;
+        map_task(org, claims)
+    }
+
+    /// Verifies a workload token `org` issued, presented as the subject of a
+    /// token exchange (§7.6).
+    ///
+    /// The token is checked against `org`'s keys only, like a bearer task
+    /// token, but whatever audience it is addressed to: the caller holds it
+    /// because it is that audience. A token of another issuer never reaches
+    /// the org's keys. A token carrying a `purpose` claim is refused, and so
+    /// is one at or past its `exp`, without leeway.
+    pub async fn verify_subject_token(
+        &self,
+        org: &OrgName,
+        token: &str,
+    ) -> Result<SubjectToken, AuthError> {
+        let unverified = jwt::unverified_claims(token)?;
+        let iss = unverified
+            .get("iss")
+            .and_then(Value::as_str)
+            .ok_or(AuthError::InvalidClaims)?;
+        if !issuer_eq(iss, self.task_issuer.issuer_url(org).as_str()) {
+            return Err(AuthError::UntrustedIssuer);
+        }
+        let claims = self.task_claims(org, token, None).await?;
+        SubjectToken::from_verified(org, claims, (self.clock)())
+    }
+
+    /// The verified claims of a token signed with one of `org`'s keys.
+    /// `audiences` of `None` accepts any `aud`.
+    async fn task_claims(
+        &self,
+        org: &OrgName,
+        bearer: &str,
+        audiences: Option<&[String]>,
+    ) -> Result<Value, AuthError> {
         let kid = jwt::unverified_kid(bearer)?.ok_or(AuthError::UnknownKey)?;
         let keys = self
             .task_issuer
             .keys_for(org, Need::Kid(&kid), (self.clock)())
             .await?;
-        let claims = match self.task_issuer.verify_claims(org, &keys, &kid, bearer) {
+        match self
+            .task_issuer
+            .verify_claims(org, &keys, &kid, bearer, audiences)
+        {
             Err(AuthError::BadSignature) => {
                 let keys = self
                     .task_issuer
                     .keys_for(org, Need::Refresh, (self.clock)())
                     .await?;
-                self.task_issuer.verify_claims(org, &keys, &kid, bearer)?
+                self.task_issuer
+                    .verify_claims(org, &keys, &kid, bearer, audiences)
             }
-            verdict => verdict?,
-        };
-        let claims: TaskTokenClaims =
-            serde_json::from_value(claims).map_err(|_| AuthError::InvalidTaskToken)?;
-        map_task(org, claims)
+            verdict => verdict,
+        }
     }
 
     async fn external_keys(
@@ -435,7 +480,7 @@ fn verify_external_claims(
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct TaskTokenClaims {
+pub(crate) struct TaskTokenClaims {
     sub: String,
     org: String,
     project: String,
@@ -554,7 +599,7 @@ fn groups(claims: &Value, claim: Option<&str>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn map_task(org: &OrgName, claims: TaskTokenClaims) -> Result<Principal, AuthError> {
+pub(crate) fn map_task(org: &OrgName, claims: TaskTokenClaims) -> Result<Principal, AuthError> {
     if claims.org != org.as_str() {
         return Err(AuthError::InvalidTaskToken);
     }

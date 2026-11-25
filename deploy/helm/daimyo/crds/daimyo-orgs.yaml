@@ -185,6 +185,29 @@ spec:
                 required:
                 - bucket
                 type: object
+              tokenExchange:
+                description: |-
+                  Audiences a workload token may be exchanged between at the org's
+                  token endpoint (§7.6). Absent or empty refuses every exchange.
+                items:
+                  description: |-
+                    One token-exchange permission (§7.6): a workload token addressed to
+                    `from` may be exchanged for a token of the same workload addressed to one
+                    of `to`.
+                  properties:
+                    from:
+                      description: The `aud` of the token that is presented.
+                      type: string
+                    to:
+                      description: The audiences a token may be issued for. Never `daimyo`.
+                      items:
+                        type: string
+                      type: array
+                  required:
+                  - from
+                  - to
+                  type: object
+                type: array
               toolPolicies:
                 description: |-
                   Org-wide tool permission policies (§9.4): entries over built-in

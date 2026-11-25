@@ -1555,6 +1555,660 @@ async fn the_openid_configuration_is_served_without_a_token() {
     );
 }
 
+/// The token-exchange grant type (RFC 8693).
+const EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+/// The access-token token type (RFC 8693).
+const ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
+
+/// Sets `tokenExchange` on the stored spec of `org`.
+async fn set_token_exchange(fixture: &Fixture, org: &str, rules: Value) {
+    let name = OrgName::new(org).unwrap();
+    let mut tx = fixture.store.org_tx(&name).await.expect("org tx");
+    let row = daimyo_store::orgs::get(&mut tx, org)
+        .await
+        .expect("org row")
+        .expect("org seeded");
+    let mut spec = row.spec.clone();
+    spec["tokenExchange"] = rules;
+    daimyo_store::orgs::upsert(&mut tx, org, &spec, 2)
+        .await
+        .expect("the rules are written");
+    tx.commit().await.expect("commit");
+}
+
+/// Lets `meridian` tokens of the fixture org become `deskplane` or `pop` tokens.
+async fn allow_meridian_exchange(fixture: &Fixture) {
+    set_token_exchange(
+        fixture,
+        ORG,
+        json!([{ "from": "meridian", "to": ["deskplane", "pop"] }]),
+    )
+    .await;
+}
+
+/// The claims of a token of `org` naming `workload`, addressed to `aud`.
+fn audience_claims(
+    org: &str,
+    workload: Workload,
+    aud: &str,
+    exp: chrono::DateTime<chrono::Utc>,
+) -> TaskClaims {
+    TaskClaims {
+        trust: daimyo_types::crd::AgentTrust::External,
+        org: OrgName::new(org).unwrap(),
+        project: ProjectName::new(PROJECT).unwrap(),
+        agent: AgentName::new(AGENT).unwrap(),
+        workload,
+        revision: RevisionId::from_number(1).unwrap(),
+        operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
+        trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
+        aud: aud.to_owned(),
+        exp,
+        act: Some(Actor::new(
+            "task:seven30/marrow/caller/01J0",
+            Some(Actor::new("user:alice", None)),
+        )),
+    }
+}
+
+/// A `meridian` token for the seeded running task, valid for ten minutes.
+async fn meridian_token(fixture: &Fixture) -> String {
+    let task = seeded_task(fixture).await;
+    fixture
+        .task_issuer
+        .issue(audience_claims(
+            ORG,
+            Workload::Task(task),
+            "meridian",
+            chrono::Utc::now() + chrono::Duration::minutes(10),
+        ))
+        .await
+        .expect("a meridian token is issued")
+}
+
+/// A form-encoded request to the token endpoint of `org`.
+fn token_request(org: &str, pairs: &[(&str, &str)]) -> Request<Body> {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish();
+    Request::builder()
+        .method("POST")
+        .uri(format!("/orgs/{org}/token"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+/// An exchange of `token` for `audience` at the token endpoint of `org`.
+async fn exchange(
+    fixture: &Fixture,
+    org: &str,
+    token: &str,
+    audience: &str,
+) -> axum::response::Response {
+    fixture
+        .call(token_request(
+            org,
+            &[
+                ("grant_type", EXCHANGE_GRANT),
+                ("subject_token", token),
+                ("subject_token_type", ACCESS_TOKEN),
+                ("audience", audience),
+            ],
+        ))
+        .await
+}
+
+/// Asserts an RFC 6749 §5.2 refusal with `code` that does not echo `token`.
+async fn assert_oauth_error(response: axum::response::Response, code: &str, token: &str) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{code}");
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let body = json_body(response).await;
+    assert_eq!(body["error"], code, "{body}");
+    assert!(
+        body["error_description"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "{body}"
+    );
+    assert!(
+        !body.to_string().contains(token),
+        "the refusal never echoes the token"
+    );
+}
+
+/// The claims of a compact JWT, unverified.
+fn jwt_claims(token: &str) -> Value {
+    let payload = token.split('.').nth(1).expect("a compact JWT");
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).expect("base64url")).expect("claims")
+}
+
+/// The `token::exchange` audit rows, oldest first: decision, principal, detail.
+async fn exchange_audit_rows(fixture: &Fixture) -> Vec<(String, String, Value)> {
+    let mut conn = fixture.store.engine_tx().await.expect("engine tx");
+    let rows = sqlx::query_as(
+        "SELECT decision, principal, detail FROM audit \
+         WHERE action = 'token::exchange' ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("audit rows");
+    let _ = conn.commit().await;
+    rows
+}
+
+#[tokio::test]
+async fn a_workload_token_is_exchanged_for_a_permitted_audience() {
+    let fixture = Fixture::new().await;
+    allow_meridian_exchange(&fixture).await;
+    let subject = meridian_token(&fixture).await;
+    let before = jwt_claims(&subject);
+
+    let response = exchange(&fixture, ORG, &subject, "deskplane").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body = json_body(response).await;
+    assert_eq!(body["issued_token_type"], ACCESS_TOKEN);
+    assert_eq!(body["token_type"], "Bearer");
+    assert_eq!(body["expires_in"], 300);
+    assert_eq!(
+        body.as_object().unwrap().len(),
+        4,
+        "access_token, issued_token_type, token_type, expires_in: {body}"
+    );
+
+    let issued = body["access_token"].as_str().expect("a token");
+    let after = jwt_claims(issued);
+    for claim in [
+        "iss",
+        "sub",
+        "org",
+        "project",
+        "agent",
+        "revision",
+        "operation",
+        "trust",
+        "trigger",
+        "act",
+    ] {
+        assert!(
+            !before[claim].is_null(),
+            "the subject token carries {claim}"
+        );
+        assert_eq!(after[claim], before[claim], "{claim} is preserved");
+    }
+    assert_eq!(after["iss"], format!("{BASE_URL}/orgs/{ORG}"));
+    assert_eq!(after["aud"], "deskplane");
+    assert!(after.get("purpose").is_none());
+    let (iat, exp) = (
+        after["iat"].as_i64().unwrap(),
+        after["exp"].as_i64().unwrap(),
+    );
+    assert_eq!(exp - iat, 300);
+    assert!(exp <= before["exp"].as_i64().unwrap());
+    assert!(
+        (chrono::Utc::now().timestamp() - iat).abs() <= 5,
+        "iat is now"
+    );
+    assert_eq!(
+        issued.split('.').next(),
+        subject.split('.').next(),
+        "the same header: ES256 under the org's kid"
+    );
+
+    // The new token is for deskplane, not for the Daimyo API.
+    let task = seeded_task(&fixture).await;
+    let as_bearer = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{task}"),
+            Some(issued),
+            None,
+        ))
+        .await;
+    assert_eq!(as_bearer.status(), StatusCode::UNAUTHORIZED);
+
+    let rows = exchange_audit_rows(&fixture).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let (decision, principal, detail) = &rows[0];
+    assert_eq!(decision, "allow");
+    assert_eq!(principal, before["sub"].as_str().unwrap());
+    assert_eq!(
+        detail,
+        &json!({ "workload": before["sub"], "from": "meridian", "audience": "deskplane" })
+    );
+    let metrics = fixture.engine.metrics.render();
+    assert_eq!(
+        sample(
+            &metrics,
+            r#"daimyo_token_exchanges_total{org="seven30",result="issued"}"#
+        ),
+        Some(1.0),
+        "{metrics}"
+    );
+
+    // The JWT token type names the same subject token; `pop` is permitted too.
+    let response = fixture
+        .call(token_request(
+            ORG,
+            &[
+                ("grant_type", EXCHANGE_GRANT),
+                ("subject_token", &subject),
+                ("subject_token_type", "urn:ietf:params:oauth:token-type:jwt"),
+                ("requested_token_type", ACCESS_TOKEN),
+                ("audience", "pop"),
+            ],
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(
+        jwt_claims(body["access_token"].as_str().unwrap())["aud"],
+        "pop"
+    );
+}
+
+#[tokio::test]
+async fn an_exchanged_token_never_outlives_its_subject_token() {
+    let fixture = Fixture::new().await;
+    allow_meridian_exchange(&fixture).await;
+    let task = seeded_task(&fixture).await;
+    let exp = chrono::Utc::now() + chrono::Duration::seconds(90);
+    let subject = fixture
+        .task_issuer
+        .issue(audience_claims(ORG, Workload::Task(task), "meridian", exp))
+        .await
+        .unwrap();
+
+    let response = exchange(&fixture, ORG, &subject, "pop").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let expires_in = body["expires_in"].as_i64().unwrap();
+    assert!((80..=90).contains(&expires_in), "{expires_in}");
+    assert_eq!(
+        jwt_claims(body["access_token"].as_str().unwrap())["exp"]
+            .as_i64()
+            .unwrap(),
+        exp.timestamp()
+    );
+}
+
+#[tokio::test]
+async fn a_token_request_that_is_not_an_exchange_is_refused() {
+    let fixture = Fixture::new().await;
+    allow_meridian_exchange(&fixture).await;
+    let subject = meridian_token(&fixture).await;
+
+    let wrong_grant = fixture
+        .call(token_request(
+            ORG,
+            &[
+                ("grant_type", "client_credentials"),
+                ("subject_token", &subject),
+                ("subject_token_type", ACCESS_TOKEN),
+                ("audience", "deskplane"),
+            ],
+        ))
+        .await;
+    assert_oauth_error(wrong_grant, "unsupported_grant_type", &subject).await;
+
+    let id_token = fixture
+        .call(token_request(
+            ORG,
+            &[
+                ("grant_type", EXCHANGE_GRANT),
+                ("subject_token", &subject),
+                (
+                    "subject_token_type",
+                    "urn:ietf:params:oauth:token-type:id_token",
+                ),
+                ("audience", "deskplane"),
+            ],
+        ))
+        .await;
+    assert_oauth_error(id_token, "invalid_request", &subject).await;
+
+    let no_audience = fixture
+        .call(token_request(
+            ORG,
+            &[
+                ("grant_type", EXCHANGE_GRANT),
+                ("subject_token", &subject),
+                ("subject_token_type", ACCESS_TOKEN),
+            ],
+        ))
+        .await;
+    assert_oauth_error(no_audience, "invalid_request", &subject).await;
+
+    let two_audiences = fixture
+        .call(token_request(
+            ORG,
+            &[
+                ("grant_type", EXCHANGE_GRANT),
+                ("subject_token", &subject),
+                ("subject_token_type", ACCESS_TOKEN),
+                ("audience", "deskplane"),
+                ("audience", "pop"),
+            ],
+        ))
+        .await;
+    assert_oauth_error(two_audiences, "invalid_request", &subject).await;
+
+    // A JSON body is not a token request.
+    let as_json = fixture
+        .call(request(
+            "POST",
+            &format!("/orgs/{ORG}/token"),
+            None,
+            Some(json!({
+                "grant_type": EXCHANGE_GRANT,
+                "subject_token": subject,
+                "subject_token_type": ACCESS_TOKEN,
+                "audience": "deskplane",
+            })),
+        ))
+        .await;
+    assert_oauth_error(as_json, "invalid_request", &subject).await;
+
+    assert!(
+        exchange_audit_rows(&fixture).await.is_empty(),
+        "a malformed request decides nothing about a workload"
+    );
+}
+
+#[tokio::test]
+async fn subject_tokens_the_org_did_not_issue_for_a_live_workload_are_invalid_grants() {
+    let fixture = Fixture::new().await;
+    allow_meridian_exchange(&fixture).await;
+    set_token_exchange(
+        &fixture,
+        OTHER,
+        json!([{ "from": "meridian", "to": ["deskplane"] }]),
+    )
+    .await;
+    let task = seeded_task(&fixture).await;
+    let soon = chrono::Utc::now() + chrono::Duration::minutes(10);
+
+    // Expired.
+    let expired = fixture
+        .task_issuer
+        .issue(audience_claims(
+            ORG,
+            Workload::Task(task.clone()),
+            "meridian",
+            chrono::Utc::now() - chrono::Duration::minutes(10),
+        ))
+        .await
+        .unwrap();
+    // Forged: this org's issuer, kid and claims under a key it never held.
+    let forger = TaskTokenIssuer::new(
+        Url::parse(BASE_URL).unwrap(),
+        Arc::new(LocalSigner::generate([OrgName::new(ORG).unwrap()])),
+    );
+    let forged = forger
+        .issue(audience_claims(
+            ORG,
+            Workload::Task(task.clone()),
+            "meridian",
+            soon,
+        ))
+        .await
+        .unwrap();
+    // Another org's token: valid at its own issuer, foreign at this one.
+    let foreign = fixture
+        .task_issuer
+        .issue(audience_claims(
+            OTHER,
+            Workload::Task(TaskId::generate()),
+            "meridian",
+            soon,
+        ))
+        .await
+        .unwrap();
+    // A purpose-bound token, even one addressed to a `from` audience.
+    let release = fixture
+        .task_issuer
+        .issue_deskplane_release(audience_claims(
+            ORG,
+            Workload::Task(task.clone()),
+            "meridian",
+            soon,
+        ))
+        .await
+        .unwrap();
+    set_token_exchange(
+        &fixture,
+        ORG,
+        json!([
+            { "from": "meridian", "to": ["deskplane", "pop"] },
+            { "from": "deskplane", "to": ["pop"] },
+        ]),
+    )
+    .await;
+    // A person's token from the org's trusted OIDC issuer.
+    let person = fixture.token("alice");
+
+    for (name, token) in [
+        ("expired", &expired),
+        ("forged", &forged),
+        ("foreign org", &foreign),
+        ("purpose", &release),
+        ("person", &person),
+        ("garbage", &"not-a-jwt".to_owned()),
+    ] {
+        let response = exchange(&fixture, ORG, token, "pop").await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+        assert_oauth_error(response, "invalid_grant", token).await;
+    }
+    assert!(
+        exchange_audit_rows(&fixture).await.is_empty(),
+        "an unverified token appends nothing to the audit chain"
+    );
+    let metrics = fixture.engine.metrics.render();
+    assert_eq!(
+        sample(
+            &metrics,
+            r#"daimyo_token_exchanges_total{org="seven30",result="invalid_grant"}"#
+        ),
+        Some(6.0),
+        "{metrics}"
+    );
+
+    // The task of the foreign token does not exist, so its own issuer
+    // verifies the token and then refuses the workload.
+    let response = exchange(&fixture, OTHER, &foreign, "deskplane").await;
+    assert_oauth_error(response, "invalid_grant", &foreign).await;
+    let rows = exchange_audit_rows(&fixture).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "deny");
+    assert_eq!(rows[0].2["reason"], "workload-ended");
+}
+
+#[tokio::test]
+async fn an_ended_task_or_a_closed_session_exchanges_nothing() {
+    let fixture = Fixture::new().await;
+    allow_meridian_exchange(&fixture).await;
+    let soon = chrono::Utc::now() + chrono::Duration::minutes(10);
+
+    let session = SessionId::generate();
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    daimyo_store::sessions::insert(
+        &mut tx,
+        &daimyo_store::sessions::NewSession {
+            id: session.clone(),
+            org: OrgName::new(ORG).unwrap(),
+            project: ProjectName::new(PROJECT).unwrap(),
+            agent: AgentName::new(AGENT).unwrap(),
+            revision: RevisionId::from_number(1).unwrap(),
+            turn_operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
+            owner: "user:alice".into(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 600,
+            max_lifetime_s: 3600,
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let session_token = fixture
+        .task_issuer
+        .issue(audience_claims(
+            ORG,
+            Workload::Session(session.clone()),
+            "meridian",
+            soon,
+        ))
+        .await
+        .unwrap();
+
+    // A hot session exchanges, and the token still names the session.
+    let response = exchange(&fixture, ORG, &session_token, "deskplane").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(
+        jwt_claims(body["access_token"].as_str().unwrap())["sub"],
+        format!("session:{ORG}/{PROJECT}/{AGENT}/{session}")
+    );
+
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    assert!(
+        daimyo_store::sessions::transition(
+            &mut tx,
+            &session,
+            daimyo_types::session::SessionState::Hot,
+            daimyo_types::session::SessionState::Closed,
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let response = exchange(&fixture, ORG, &session_token, "deskplane").await;
+    assert_oauth_error(response, "invalid_grant", &session_token).await;
+
+    let task_token = meridian_token(&fixture).await;
+    let response = exchange(&fixture, ORG, &task_token, "deskplane").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    end_seeded_task(&fixture).await;
+    let response = exchange(&fixture, ORG, &task_token, "deskplane").await;
+    assert_oauth_error(response, "invalid_grant", &task_token).await;
+
+    let decisions: Vec<(String, Value)> = exchange_audit_rows(&fixture)
+        .await
+        .into_iter()
+        .map(|(decision, _, detail)| (decision, detail["reason"].clone()))
+        .collect();
+    assert_eq!(
+        decisions,
+        vec![
+            ("allow".to_owned(), Value::Null),
+            ("deny".to_owned(), json!("workload-ended")),
+            ("allow".to_owned(), Value::Null),
+            ("deny".to_owned(), json!("workload-ended")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_audience_no_rule_permits_is_an_invalid_target() {
+    let fixture = Fixture::new().await;
+    let subject = meridian_token(&fixture).await;
+
+    // No rule configured: every exchange is refused.
+    let response = exchange(&fixture, ORG, &subject, "deskplane").await;
+    assert_oauth_error(response, "invalid_target", &subject).await;
+
+    allow_meridian_exchange(&fixture).await;
+    for audience in ["litellm", "meridian", "daimyo"] {
+        let response = exchange(&fixture, ORG, &subject, audience).await;
+        assert_oauth_error(response, "invalid_target", &subject).await;
+    }
+    // The rule is about the subject token's own audience: a Daimyo API token
+    // of the same task is not a `meridian` token.
+    let task = seeded_task(&fixture).await;
+    let api_token = fixture.task_token(ORG, &task).await;
+    let response = exchange(&fixture, ORG, &api_token, "deskplane").await;
+    assert_oauth_error(response, "invalid_target", &api_token).await;
+
+    // A stored rule that names `daimyo` grants nothing, `daimyo` least of all.
+    set_token_exchange(
+        &fixture,
+        ORG,
+        json!([{ "from": "meridian", "to": ["daimyo", "pop"] }]),
+    )
+    .await;
+    for audience in ["daimyo", "pop"] {
+        let response = exchange(&fixture, ORG, &subject, audience).await;
+        assert_oauth_error(response, "invalid_target", &subject).await;
+    }
+
+    let rows = exchange_audit_rows(&fixture).await;
+    assert_eq!(rows.len(), 7, "{rows:?}");
+    let sub = jwt_claims(&subject)["sub"].clone();
+    for (decision, _, detail) in &rows {
+        assert_eq!(decision, "deny");
+        assert_eq!(detail["reason"], "audience-not-permitted");
+    }
+    assert_eq!(
+        rows[0].2,
+        json!({
+            "workload": sub,
+            "from": "meridian",
+            "audience": "deskplane",
+            "reason": "audience-not-permitted",
+        })
+    );
+    assert_eq!(rows[4].2["from"], "daimyo");
+    let metrics = fixture.engine.metrics.render();
+    assert_eq!(
+        sample(
+            &metrics,
+            r#"daimyo_token_exchanges_total{org="seven30",result="invalid_target"}"#
+        ),
+        Some(7.0),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn the_openid_configuration_names_the_token_endpoint() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/orgs/{ORG}/.well-known/openid-configuration"),
+            None,
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(
+        body["token_endpoint"],
+        format!("{BASE_URL}/orgs/{ORG}/token")
+    );
+    assert_eq!(body["grant_types_supported"], json!([EXCHANGE_GRANT]));
+    assert_eq!(body["jwks_uri"], format!("{BASE_URL}/orgs/{ORG}/jwks.json"));
+}
+
+#[tokio::test]
+async fn the_token_endpoint_of_an_unknown_org_is_not_found_without_the_signer() {
+    let signer = ProbeSigner::new(false);
+    let fixture = Fixture::with_signer(signer.clone()).await;
+    let response = exchange(&fixture, "nosuchorg", "a.b.c", "deskplane").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(signer.asked_about("nosuchorg"), 0);
+    assert!(
+        !fixture
+            .engine
+            .metrics
+            .render()
+            .contains(r#"org="nosuchorg""#),
+        "an org that does not exist gets no metric series"
+    );
+}
+
 /// Builds a raw-bytes request (artifacts are not JSON).
 fn raw_request(method: &str, path: &str, token: &str, body: Vec<u8>) -> Request<Body> {
     Request::builder()

@@ -16,6 +16,7 @@ use daimyo_types::crd::OrgSpec;
 use daimyo_types::ids::{OrgName, RevisionId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::workload::Workload;
 use daimyo_workflow::{Approvals, WorkflowAdmission, WorkflowDeps};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -406,6 +407,38 @@ impl ApiState {
     pub async fn discovery(&self, org: &OrgName) -> Result<Value, Problem> {
         self.org_spec(org).await?;
         Ok(self.issuer.discovery(org).await)
+    }
+
+    /// The org task-token issuer, which also signs exchanged tokens (§7.6).
+    pub(crate) fn task_issuer(&self) -> &TaskTokenIssuer {
+        &self.issuer
+    }
+
+    /// Whether `workload` of `org` can still act: a task that is not
+    /// terminal, or a session that is not closed. A workload the store does
+    /// not hold, or holds for another org, is not live.
+    ///
+    /// A workload token can outlive its workload: a task token expires five
+    /// minutes after the task's deadline, however early the task ended. So
+    /// the token endpoint asks before it issues a token for another audience
+    /// (§7.6).
+    pub(crate) async fn workload_is_live(
+        &self,
+        org: &OrgName,
+        workload: &Workload,
+    ) -> Result<bool, Problem> {
+        let mut tx = self.store().engine_tx().await.map_err(unavailable_store)?;
+        let live = match workload {
+            Workload::Task(task) => daimyo_store::tasks::get(&mut tx, task)
+                .await
+                .map_err(unavailable_store)?
+                .is_some_and(|row| row.org_id == org.as_str() && !row.state.is_terminal()),
+            Workload::Session(session) => daimyo_store::sessions::get(&mut tx, session)
+                .await
+                .map_err(unavailable_store)?
+                .is_some_and(|row| row.org_id == org.as_str() && !row.state.is_terminal()),
+        };
+        Ok(live)
     }
 
     /// The org's JWKS, for `/jwks.json`.

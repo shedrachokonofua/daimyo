@@ -134,7 +134,7 @@ Org configuration lives in the host config namespace named by `Org.spec.namespac
 
 | Kind | Scope | Purpose |
 |---|---|---|
-| `Org` | cluster | Trusted OIDC issuers and claim mappings, quotas, budget, task and config namespaces, NATS account, S3 bucket, OpenBao path |
+| `Org` | cluster | Trusted OIDC issuers and claim mappings, quotas, budget, task and config namespaces, NATS account, S3 bucket, OpenBao path, token-exchange rules (§7.6) |
 | `Project` | `org-<org>` | A product or internal system; quotas and budget within the org |
 | `Agent` | `org-<org>` | Operations, image, contract version, resources, lifecycle limits, grants, sandbox classes it may request, agents it may call, triggers, endpoints, memory stores (§11c.3), mounted claims (§11c.4) |
 | `ConfigBundle` | `org-<org>` | Versioned runtime configuration for an agent (prompts, model aliases, tool descriptions, limits) |
@@ -182,6 +182,12 @@ spec:
       verify: { gitlabToken: { secret: orgs/seven30/webhooks/gitlab } }
     - name: ci
       verify: { hmacSha256: { secret: orgs/seven30/webhooks/ci } }
+  # Optional (§7.6): a workload token addressed to `from` may be exchanged at
+  # the org's token endpoint for one addressed to an audience in `to`. Absent
+  # or empty, no token is exchanged.
+  tokenExchange:
+    - from: meridian
+      to: [deskplane, pop]
 ```
 
 Example `Agent`:
@@ -355,7 +361,7 @@ JWKS refresh rules (decided where §7.1 was open): a token whose `kid` is absent
 
 ### 7.2 Task identity: Daimyo as an OIDC issuer
 
-Each org has an issuer `https://daimyo.home.shdr.ch/orgs/<org>` with discovery at `/.well-known/openid-configuration` and keys at `/jwks.json`. Signing keys live in OpenBao Transit (`transit/keys/daimyo-<org>`, ES256), rotate every 30 days, and old keys stay in JWKS for 7 days after rotation.
+Each org has an issuer `https://daimyo.home.shdr.ch/orgs/<org>` with discovery at `/.well-known/openid-configuration`, keys at `/jwks.json` and a token endpoint at `/token` (§7.6). The discovery document carries `issuer`, `jwks_uri`, `token_endpoint` and `grant_types_supported` (the token-exchange grant alone). Signing keys live in OpenBao Transit (`transit/keys/daimyo-<org>`, ES256), rotate every 30 days, and old keys stay in JWKS for 7 days after rotation.
 
 Task token claims:
 
@@ -368,7 +374,7 @@ Task token claims:
 | `org`, `project`, `agent`, `revision`, `operation`, `trigger` | the workload's context |
 | `act` | delegation chain (§7.3) |
 
-v1 uses task tokens for Daimyo API calls made by agents (through the sidecar) and in audit records. Federation of external systems on task tokens (OpenBao JWT auth, cloud providers) is enabled by the published discovery documents and is configured per destination in v1.1.
+v1 uses task tokens for Daimyo API calls made by agents (through the sidecar) and in audit records. A token minted for one release action carries a `purpose` claim (`deskplane-release`) and is no runtime identity: the token endpoint never exchanges it (§7.6). Federation of external systems on task tokens (OpenBao JWT auth, cloud providers) is enabled by the published discovery documents and is configured per destination in v1.1.
 
 ### 7.3 Delegation
 
@@ -417,6 +423,47 @@ The production `StoreAuthz` shares compiled authorizers across engine, API and w
 | Execution | Separate task namespace per org |
 | Signing | Separate task-token signing key per org |
 | Storage | Separate S3 bucket per org |
+
+### 7.6 Token exchange
+
+A service that receives a workload token addressed to itself (an MCP gateway given a token whose `aud` is `meridian`) and must call another service as that same workload exchanges the token at the workload's own issuer. It does not sign an identity of its own. The endpoint is RFC 8693 token exchange and serves nothing else.
+
+`POST /orgs/{org}/token`, `application/x-www-form-urlencoded`, no bearer token and no client authentication: the subject token is the credential.
+
+| Parameter | Value |
+|---|---|
+| `grant_type` | `urn:ietf:params:oauth:grant-type:token-exchange` |
+| `subject_token` | a task or session token this org issued |
+| `subject_token_type` | `urn:ietf:params:oauth:token-type:access_token`, or `…:jwt` |
+| `audience` | the one audience the new token is for |
+| `requested_token_type` | optional; `urn:ietf:params:oauth:token-type:access_token` |
+
+A parameter given twice, a second `audience`, `resource`, `actor_token` or `actor_token_type` is `invalid_request`. Other parameters are ignored.
+
+**The subject token** is verified like a bearer task token (§7.1), against this org's keys only and with this org's issuer as `iss`, but whatever its `aud`: the caller holds it because the caller is that audience. It must have one string `aud`, a `sub` naming a task or a session of the org, an `exp` in the future (no clock-skew leeway, unlike §7.1), and no `purpose` claim. Then the workload must still be live: a task that is not terminal, or a session that is not `closed`.
+
+**Policy** is `Org.spec.tokenExchange`, a list of `{from, to: [...]}`. The exchange is permitted when a rule's `from` equals the subject token's `aud` and its `to` contains the requested audience; rules with the same `from` add up. The default is deny: an org without the field exchanges nothing. `daimyo` is never a target, so no exchange yields Daimyo API authority. A rule with an empty `from`, an empty `to`, an empty audience in `to`, or `daimyo` in `to` makes the `Org` `Ready=False` with reason `TokenExchangeInvalid`; the token endpoint honours no part of such a rule, while the org's valid rules keep working.
+
+**The issued token** is signed by the org's signer under its current `kid`, as every task token is. `sub`, `org`, `project`, `agent`, `revision`, `operation`, `trust`, `trigger` and `act` are copied from the subject token as they were signed, so the delegation chain (§7.3) arrives unchanged; no other claim of the subject token is copied, and the token carries no `purpose`. `iss` is the org issuer, `aud` the requested audience, `iat` the time of the exchange, and `exp` the earlier of the subject token's `exp` and `iat` + 5 minutes. An exchanged token can itself be exchanged only where a rule names its audience as a `from`.
+
+Success is `200` with `Cache-Control: no-store`:
+
+```json
+{ "access_token": "<jwt>", "issued_token_type": "urn:ietf:params:oauth:token-type:access_token", "token_type": "Bearer", "expires_in": 300 }
+```
+
+A refusal is `400` with an RFC 6749 §5.2 body `{"error", "error_description"}`, also `no-store`; the description never contains the token.
+
+| `error` | When |
+|---|---|
+| `invalid_request` | the body is not form-encoded; a required parameter is missing or repeated; `subject_token_type` or `requested_token_type` is another type; `resource` or `actor_token` is sent |
+| `unsupported_grant_type` | `grant_type` is anything else |
+| `invalid_grant` | the subject token is malformed, expired, signed by another key, issued by another org or issuer, carries `purpose`, names no workload, or names one that has ended |
+| `invalid_target` | no rule permits the requested audience for the subject token's `aud`, or `audience` is longer than 255 bytes |
+
+An unknown org is `404` and an unreachable store or signer `503`, both problem documents (§16), as on the org's discovery and JWKS routes.
+
+Once the subject token has verified, the decision is an audit row (§15.2): action `token::exchange`, resource `orgs/<org>/token`, the workload's `sub` as principal with its `act` chain, decision `allow` or `deny`, and `detail` `{workload, from, audience}` plus `reason` on a denial (`audience-not-permitted`, `workload-ended`). A token is issued only after its `allow` row is written. A request whose subject token does not verify, or that is malformed, is refused without a row: nothing is known about its sender, and an anonymous caller cannot append to the org's chain. Every answered request counts in `token_exchanges_total{org,result}` (§15.4).
 
 ## 8. Task lifecycle
 
@@ -1457,6 +1504,7 @@ Task documents, including `GET /v1/tasks/{id}`, task list items, and tasks neste
 | `GET` | `/v1/orgs/{org}/audit:verify` (§15.2) |
 | `GET` | `/v1/orgs/{org}/agents?limit=&cursor=` (name order), `/v1/orgs/{org}/agents/{agent}` (with revisions, endpoints and operations: each operation's name and input and output schemas, from the `stable` revision) |
 | `GET` | `/orgs/{org}/.well-known/openid-configuration`, `/orgs/{org}/jwks.json` |
+| `POST` | `/orgs/{org}/token` (RFC 8693 token exchange, form-encoded, no bearer token; §7.6) |
 | `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions` (body `{operation, endpoint?, idleTtl?, maxLifetime?, message?}`) |
 | `GET` | `/v1/sessions?org=&agent=&state=&forkedFrom=`, `/v1/sessions/{id}` (the view carries `forkedFrom` and `forkedAtTurn`, §11a.7) |
 | `POST` | `/v1/sessions/{id}/messages` (body `{input, interrupt?}`; returns the turn's task) |
@@ -1525,7 +1573,7 @@ A daily job at 00:15 UTC exports the previous day's records to `audit/<yyyy>/<mm
 ### 15.4 Telemetry
 
 - Traces: OpenTelemetry OTLP/HTTP to aether's collector (`[otel] endpoint`); the server installs one subscriber that both logs and exports. Root span `task` per task, started at admission with a trace id and span id derived from the task id (the first 24 bytes of SHA-256 of `daimyo.task.trace/<task id>`), so the supervisor, an adopter on another replica and the pod all name the same trace without storing it; the root links to the admitting request's span. Its `traceparent` goes on every A2A request and into `TRACEPARENT` for the agent and the sidecar. The sidecar opens a span per proxied call, child of the caller's `traceparent` (else of `TRACEPARENT`), forwards that span's `traceparent` upstream, and exports to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, which the launcher sets from `[otel] endpoint`.
-- Metrics (Prometheus, prefix `daimyo_`): `tasks_total{org,project,agent,state,reason}`, `task_duration_seconds`, `admission_rejections_total{limit}` (`org`, `project`, `agent` quotas, `budget`, `sessions`), `active_tasks{org}`, `active_sandboxes{org}`, `spend_usd_total{org,project,agent}` (USD, fractional), `lease_adoptions_total{result}` (`adopted`, `missed`), `session_snapshots_total{org,outcome}` (`saved`, `failed`, `timed_out`), `session_evictions_total{org,result}` (`evicted`, or `canceled` when a message re-admitted the stamped session, §11a.2), `session_cold_resume_seconds{org,workspace,trigger}` (histogram, buckets spanning 0.5–180 s: the span from the cold→hot transition that woke a session to the first agent event of the resumed pod's first turn, or, when a `:warm` has no turn, to the pod being ready; `trigger` is `message` for a queued message and `warm` for the `:warm`, and `workspace` is the size bucket of the restored workspace — the journal chain's saved size, else the saved snapshot's — in `empty`, `lt_10mb`, `lt_100mb`, `lt_1gb`, `ge_1gb`, so launch cost can be read against the bytes it restores. Only real cold resumes are counted: a fresh session create is born `hot` and never stamped, and a turn on an already-hot session never is; a fork's first message is one — the fork was born `cold` and resumes its copied journal (§8.7)), `outbox_lag_seconds{org}` (commit to JetStream ack, per published row), `outbox_failing_rows{org}`, `trigger_consumer_pending{org}`, `workflow_steps_total{type,state}` (per published step event), `approvals_open{org}`, `outcome_grades_total{org,verdict}` (`passed`, `failed`; one per grade, §6.4). The gauges are refreshed from the store and JetStream on every scrape. The chart annotates server pods with `prometheus.io/scrape` and can create a Prometheus Operator `ServiceMonitor` (`metrics.serviceMonitor.enabled`).
+- Metrics (Prometheus, prefix `daimyo_`): `tasks_total{org,project,agent,state,reason}`, `task_duration_seconds`, `admission_rejections_total{limit}` (`org`, `project`, `agent` quotas, `budget`, `sessions`), `active_tasks{org}`, `active_sandboxes{org}`, `spend_usd_total{org,project,agent}` (USD, fractional), `lease_adoptions_total{result}` (`adopted`, `missed`), `session_snapshots_total{org,outcome}` (`saved`, `failed`, `timed_out`), `session_evictions_total{org,result}` (`evicted`, or `canceled` when a message re-admitted the stamped session, §11a.2), `session_cold_resume_seconds{org,workspace,trigger}` (histogram, buckets spanning 0.5–180 s: the span from the cold→hot transition that woke a session to the first agent event of the resumed pod's first turn, or, when a `:warm` has no turn, to the pod being ready; `trigger` is `message` for a queued message and `warm` for the `:warm`, and `workspace` is the size bucket of the restored workspace — the journal chain's saved size, else the saved snapshot's — in `empty`, `lt_10mb`, `lt_100mb`, `lt_1gb`, `ge_1gb`, so launch cost can be read against the bytes it restores. Only real cold resumes are counted: a fresh session create is born `hot` and never stamped, and a turn on an already-hot session never is; a fork's first message is one — the fork was born `cold` and resumes its copied journal (§8.7)), `outbox_lag_seconds{org}` (commit to JetStream ack, per published row), `outbox_failing_rows{org}`, `trigger_consumer_pending{org}`, `workflow_steps_total{type,state}` (per published step event), `approvals_open{org}`, `outcome_grades_total{org,verdict}` (`passed`, `failed`; one per grade, §6.4), `token_exchanges_total{org,result}` (one per request the org's token endpoint answered: `issued`, or the error code it refused with, §7.6). The gauges are refreshed from the store and JetStream on every scrape. The chart annotates server pods with `prometheus.io/scrape` and can create a Prometheus Operator `ServiceMonitor` (`metrics.serviceMonitor.enabled`).
 - **Launch stages.** `launch_stage_seconds{org,stage}` (histogram, buckets spanning 50 ms–300 s) records where each launch that reached readiness spent its time, one observation per stage. The Kata backend reports six stages from its readiness poll, so each is known to the poll's 250 ms: `create` (the Secret, ConfigMap and pod written), `schedule` (the pod waiting for a node), `sandbox` (the node booting the VM and giving the pod its network), `init` (init containers: restore, input and memory fetch, the sidecar starting), `containers` (the agent container starting and the sidecar reporting ready) and `ready` (the agent answering `/readyz`). Two milestones passed between polls are stamped together: the earlier stage takes the span and the later one zero. Session pods report these stages too. The task supervisor adds `prepare` (grants minted, inputs presigned, memory mounts resolved, before the backend is called) and `total` (the whole launch, capacity and transport retries included) for one-shot tasks. A launch that never reaches readiness reports nothing; its wait shows on the task's `starting` event (§8.3). Molecule runs report only `prepare` and `total`.
 - **Snapshot failure reasons.** `session_snapshot_failures_total{org,reason}` counts each failed workspace-save attempt, including preparation before exec. Reasons are bounded stages: `session` (session id), `bucket` (org/storage lookup), `presign` (PUT URL), `exec` (sidecar command), `timeout` (exec deadline), `result` (missing/invalid result), and `record` (persisting the workspace reference). Error details stay in logs, not metric labels. The existing `session_snapshots_total{org,outcome}` keeps its sidecar-exec outcome semantics; early preparation failures are visible in the new counter.
 - **Dead letters and hot sessions.** `outbox_dead_rows_total{org}` counts rows the publisher dead-lettered (§12.2). `active_sessions{org}` (hot sessions) is read from the store on every scrape, like the other store-derived gauges, so every replica reports the org's true count.
@@ -1726,7 +1774,7 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 
 | Version | Scope |
 |---|---|
-| v1.1 | OpenBao JWT auth and other external federation on task tokens; RFC 8693 token-exchange endpoint for third parties; Claude Code adapters in the TypeScript SDK |
+| v1.1 | OpenBao JWT auth and other external federation on task tokens; Claude Code adapters in the TypeScript SDK. The RFC 8693 token-exchange endpoint first planned here is built (§7.6) |
 | v2 — product tier | Per-customer scoping; interactive streaming to product frontends (AG-UI); product event bridge from product NATS via leafnodes; delegated OAuth with a consent flow; Slack approval interface; web console; session snapshots of process memory (resume without replay) |
 | v2 — runtime | Substrate backend (gVisor and microVM classes, snapshots, egress gateway with credential injection, egress allowlists); Colony sandbox engine on the Sandbox API |
 | v2 — quality | Online evaluation of live tasks, statistically tested A/B experiments, prompt and tool-description recommendations from archived traces |

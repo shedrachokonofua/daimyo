@@ -46,6 +46,11 @@ pub enum AuthError {
     /// A task token's `sub` or context claims do not describe a task.
     #[error("task token claims do not describe a task")]
     InvalidTaskToken,
+
+    /// The token carries a `purpose` claim: it was issued for one use and is
+    /// not a workload's runtime identity (§7.6).
+    #[error("token is bound to a single purpose")]
+    PurposeBound,
 }
 
 /// Why a task token could not be issued.
@@ -58,6 +63,19 @@ pub enum IssueError {
     /// Claims could not be serialized into a JWT payload.
     #[error("task claims could not be encoded")]
     Encode,
+}
+
+/// Why a workload token was not exchanged for another audience (§7.6).
+#[derive(Debug, Error)]
+pub enum ExchangeError {
+    /// No `Org.spec.tokenExchange` rule lets the subject token's audience be
+    /// exchanged for the requested one.
+    #[error("the org permits no exchange of this token for the requested audience")]
+    NotPermitted,
+
+    /// The exchange is permitted but the token could not be signed.
+    #[error(transparent)]
+    Issue(#[from] IssueError),
 }
 
 /// Why a [`crate::Signer`] could not sign or publish keys.

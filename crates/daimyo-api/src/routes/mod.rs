@@ -20,6 +20,7 @@ pub mod scripts;
 pub mod session_files;
 pub mod sessions;
 pub mod tasks;
+pub mod token;
 pub mod tool_calls;
 pub mod webhooks;
 pub mod workflows;
@@ -380,6 +381,9 @@ fn public_routes() -> Routes {
             get(meta::openid_configuration),
         )
         .route("/orgs/{org}/jwks.json", get(meta::jwks))
+        // The org's token endpoint (RFC 8693, §7.6): the subject token in the
+        // form body is the credential, so there is no bearer token to check.
+        .route("/orgs/{org}/token", post(token::token))
         .route(
             "/.well-known/oauth-protected-resource",
             get(mcp::protected_resource),
@@ -404,7 +408,8 @@ pub fn mounted_paths() -> Vec<&'static str> {
 ///
 /// The authentication middleware runs before every `/v1` route; the OIDC
 /// discovery, JWKS and probe endpoints stay unauthenticated because agents and
-/// orchestrators reach them before any token exists. A handler panic is
+/// orchestrators reach them before any token exists, and the org token
+/// endpoint because the token it exchanges is its credential. A handler panic is
 /// answered with a 500 `internal` problem.
 pub fn router(state: ApiState) -> Router {
     router_with_session_ping(
