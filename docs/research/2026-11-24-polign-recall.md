@@ -44,26 +44,36 @@ A Go library, a `recall` binary (MCP and HTTP) and a Python client over a databa
 | Cost of keeping | about 3.0k tokens to save a message, by its README | observer per conversation plus a nightly dream (about 0.5M fresh input tokens a night for one person) |
 | Past moments | `as_of`, `diff` | `since`/`until` on conversation search; documents have versions |
 
-## Worth taking
+## Considered, checked, and not built
+
+Each of the four was looked at the same day against what Daimyo has. None was built.
 
 1. **A stale passage must not answer as current.** Recall folds search results, "so a superseded
    statement ranking top of the search still cannot come back as a live belief" (reference, "Using
    it"). Daimyo's conversation passages carry their date and nothing says a later conversation
-   corrected them. Daimyo's private suite does ask this (`update` and `history` cases in
-   `scripts/memory_eval/private.py`: the current value has to be given and the stale one may not be
-   given as current), on written histories, and the memory arms passed them. It has not been asked of
-   a person's real history, nor since `memory_search` began returning conversation passages beside
-   the documents, which is where an old passage could now sit next to the current line.
-2. **Its corrections eval adds the trap**: say one thing, later say another; a correction must end the
-   first ("I love mangoes", "I can't stand mangoes anymore"), and a trap must not ("I also like
-   papayas") (`eval/corrections`). Daimyo's `update` cases have the first half and no trap, so a
-   consolidation that drops a line it should have kept is not caught by them.
-3. **Evidence beside the fact.** Each fact carries the verbatim excerpt it came from and the id of the
-   whole text. A consolidated line in a Daimyo document names no conversation; a pointer (conversation
-   and date) would let an agent check a line and let the checker verify one without rereading.
-4. **Report tokens per answer and an oracle arm.** Its table gives the ceiling (only the answering
-   sessions) and what each method costs to read. Daimyo's eval has the full-context and raw-search
-   arms and neither of these.
+   corrected them. Daimyo's private suite asks this on written histories (`update` and `history` cases
+   in `scripts/memory_eval/private.py`: the current value has to be given and the stale one may not be
+   given as current) and the memory arms passed them. Checked on one person's real history, with
+   local models: 452 of 2,221 turns were read for a lasting fact the person changed, all 219 that used
+   words of correction and 233 others; six changes came back and four were lasting and specific. The
+   search an agent now makes (documents, and four passages) returned the current value alone for one,
+   the current and an older value with the current one the newer or in the documents for two, and
+   neither for one. None returned only the old value, and no document gave only the old value. Four
+   cases settle little, but six weeks of history held almost nothing to go stale, so there is no
+   failure here to build against. The private suite's `update` cases run weekly through the same
+   search and would show one.
+2. **Its corrections eval adds a trap**: a correction must end the first statement ("I love
+   mangoes", "I can't stand mangoes anymore") and a related one must not ("I also like papayas")
+   (`eval/corrections`). In Daimyo a dream's checker already has to vouch for every old line the
+   candidate drops, and a trap on a written history of a dozen sessions would test that guarded path
+   again.
+3. **Evidence beside the fact.** Each Recall fact carries the excerpt it came from and the id of the
+   whole text. Of 707 bullet lines in one person's Daimyo documents 425 carry a date (every journal
+   line, about half of the consolidated ones), and `memory_search` returns the passages themselves. A
+   pointer on every line would lengthen every document and every prompt that reads one.
+4. **Tokens per answer and an oracle arm.** Daimyo's eval already reports tokens in and out per arm.
+   An arm given only the answering sessions would spend a subscription's tokens every week for a
+   ceiling nobody would act on.
 
 ## Not worth taking
 
