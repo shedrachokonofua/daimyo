@@ -48,6 +48,12 @@ const MCP_CALL: &str = "mcp__daimyo__call_tool";
 
 /// The most tools one [`MCP_SEARCH`] describes.
 const MCP_SEARCH_MAX: usize = 10;
+/// Up to this many granted MCP tools are given to the model directly, each
+/// with its own schema, under its `mcp__<grant>__<tool>` name. The search and
+/// call pair exists because hundreds of schemas are more context than a
+/// conversation; an agent whose whole job is a dozen tools (a tutor, a form
+/// filler) pays for the detour on every call and gains nothing from it.
+const MCP_DIRECT_MAX: usize = 24;
 
 /// The longest tool result summary a `tool_result` event carries.
 const SUMMARY_MAX_BYTES: usize = 4096;
@@ -705,6 +711,8 @@ pub struct McpTools {
     cache: Arc<McpToolCache>,
     /// How long a session keeps an MCP client it is not using.
     client_idle: std::time::Duration,
+    /// The most granted tools given to the model directly ([`MCP_DIRECT_MAX`]).
+    direct_max: usize,
     /// Held only to look up or insert a slot, never across an await.
     slots: std::sync::Mutex<HashMap<String, Arc<McpSlot>>>,
 }
@@ -718,6 +726,7 @@ impl McpTools {
             scope,
             cache,
             client_idle: MCP_CLIENT_IDLE,
+            direct_max: MCP_DIRECT_MAX,
             slots: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -998,6 +1007,23 @@ fn mcp_search_spec(granted: &[GrantedTool]) -> ToolSpec {
     }
 }
 
+/// One granted MCP tool as the model sees it when tools are listed directly:
+/// the name policy and the journal already use, the server's own description
+/// and its parameter schema.
+fn mcp_direct_spec(granted: &GrantedTool) -> ToolSpec {
+    ToolSpec {
+        name: format!("{MCP_PREFIX}{}__{}", granted.server, granted.tool.name),
+        description: granted
+            .tool
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned(),
+        parameters_json: serde_json::Value::Object((*granted.tool.input_schema).clone())
+            .to_string(),
+    }
+}
+
 /// The `mcp_call` tool.
 fn mcp_call_spec() -> ToolSpec {
     ToolSpec {
@@ -1018,11 +1044,15 @@ fn mcp_call_spec() -> ToolSpec {
 
 #[async_trait::async_trait]
 impl ToolProvider for McpTools {
-    /// [`MCP_SEARCH`] and [`MCP_CALL`], when any MCP tool is granted.
+    /// The granted MCP tools themselves when there are at most
+    /// [`MCP_DIRECT_MAX`] of them, else [`MCP_SEARCH`] and [`MCP_CALL`].
     async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
         let granted = self.granted().await;
         if granted.is_empty() {
             return Ok(Vec::new());
+        }
+        if granted.len() <= self.direct_max {
+            return Ok(granted.iter().map(mcp_direct_spec).collect());
         }
         Ok(vec![mcp_search_spec(&granted), mcp_call_spec()])
     }
@@ -1621,11 +1651,19 @@ mod tests {
     }
 
     /// A session of agent `acme/web/bot` with a cache of its own.
+    /// The search and call pair whatever the number of tools, as an agent
+    /// with more than [`MCP_DIRECT_MAX`] of them gets.
     fn mcp_tools(grants: Arc<GrantsCell>) -> McpTools {
-        McpTools::new(grants, test_scope("acme", "web", "bot"), Arc::default())
+        McpTools::new(grants, test_scope("acme", "web", "bot"), Arc::default()).with_direct_max(0)
     }
 
     impl McpTools {
+        /// Lists up to `max` tools directly instead of [`MCP_DIRECT_MAX`].
+        fn with_direct_max(mut self, max: usize) -> Self {
+            self.direct_max = max;
+            self
+        }
+
         /// Releases unused clients after `idle` instead of [`MCP_CLIENT_IDLE`].
         fn with_client_idle(mut self, idle: std::time::Duration) -> Self {
             self.client_idle = idle;
@@ -1645,7 +1683,7 @@ mod tests {
             url,
             Some(token),
         )])));
-        McpTools::new(grants, scope, cache.clone())
+        McpTools::new(grants, scope, cache.clone()).with_direct_max(0)
     }
 
     /// Waits until `condition` holds.
@@ -2035,6 +2073,32 @@ mod tests {
             );
             // Names only: no tool's description or schema rides along.
             assert!(!catalog.contains("a tool"), "{catalog}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_few_mcp_tools_are_given_to_the_model_directly_with_their_schemas() {
+        bounded(async {
+            let (_web, web_url) = fake_mcp("search", std::time::Duration::ZERO).await;
+            let (notes, notes_url) = fake_mcp("notes_get", std::time::Duration::ZERO).await;
+            let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![
+                mcp_grant("web", &web_url, None),
+                mcp_grant("notes", &notes_url, None),
+            ])));
+            let mcp = McpTools::new(grants, test_scope("acme", "web", "bot"), Arc::default());
+            let specs = mcp.list().await.unwrap();
+            let listed: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+            assert_eq!(listed, ["mcp__web__search", "mcp__notes__notes_get"]);
+            for spec in &specs {
+                let schema: Value = serde_json::from_str(&spec.parameters_json).unwrap();
+                assert_eq!(schema["type"], "object", "{}", spec.parameters_json);
+            }
+            // Called by the name it was listed under: no wrapper in between.
+            mcp.invoke("mcp__notes__notes_get".to_owned(), "{}".to_owned())
+                .await
+                .unwrap();
+            assert_eq!(notes.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         })
         .await;
     }

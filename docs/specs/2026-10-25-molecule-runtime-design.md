@@ -174,7 +174,8 @@ Each model grant is an `IssuedGrant::Model {upstream, token}`: the LiteLLM virtu
 ### 6.2 Tools and policies
 
 - **Embedder tools.** Each MCP grant is listed through an rmcp Streamable-HTTP client against the grant's `upstream`, with its credential header (`IssuedGrant::Mcp`). The grant's `tools` allowlist and the policy's `deny` hide tools from the list (`PolicyGate::hides_mcp`), as the sidecar does on `tools/list`.
-- **MCP tools on demand.** The model is not sent every granted tool's schema: across an agent's grants that can be hundreds of tools and more context than the conversation. It gets two tools instead, as omp exposes MCP through `xd://` paths:
+- **A few MCP tools, directly.** An agent granted at most 24 MCP tools (`MCP_DIRECT_MAX`) gets each of them as its own tool, `mcp__<grant>__<tool>`, with the server's description and schema. Added 2026-11-25 for Orion's tutor, whose whole job is eleven tools: behind the search and call pair below it spent a model call looking its tools up in every session and wrote each question as an argument of a wrapper.
+- **MCP tools on demand.** Past that, the model is not sent every granted tool's schema: across an agent's grants that can be hundreds of tools and more context than the conversation. It gets two tools instead, as omp exposes MCP through `xd://` paths:
   - `mcp__daimyo__search_tools {query}`, whose description lists the granted tools by server, names only. It returns the matching tools' descriptions and JSON Schema parameters: the tools a term names exactly (`tool`, `server.tool`, `server/tool`, `server__tool`), then the best keyword matches, at most ten.
   - `mcp__daimyo__call_tool {server, tool, arguments}`, which calls one.
   Inside the runner an MCP tool is `mcp__<grant>__<tool>`, the name the sidecar's journal already splits: policy, audit, approvals and the journal see the tool a call reaches and its own arguments, never the wrapper. The search tool is journaled under no server.
