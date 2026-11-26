@@ -133,7 +133,16 @@ spec:
                             - secret
                           - required:
                             - taskToken
+                          - required:
+                            - gitlab
                           properties:
+                            gitlab:
+                              description: |-
+                                The task's per-task PAT of the agent's GitLab user, with `read_api`
+                                added to its scopes, for the GitLab REST API (§9.1). Sent as
+                                `Authorization: Bearer <token>`. Needs the org's `git.identity:
+                                perAgent`, and the grant's upstream must be the server's GitLab host.
+                              type: object
                             secret:
                               description: A secret from OpenBao, sent in the configured header.
                               properties:
@@ -224,7 +233,16 @@ spec:
                             - secret
                           - required:
                             - taskToken
+                          - required:
+                            - gitlab
                           properties:
+                            gitlab:
+                              description: |-
+                                The task's per-task PAT of the agent's GitLab user, with `read_api`
+                                added to its scopes, for the GitLab REST API (§9.1). Sent as
+                                `Authorization: Bearer <token>`. Needs the org's `git.identity:
+                                perAgent`, and the grant's upstream must be the server's GitLab host.
+                              type: object
                             secret:
                               description: A secret from OpenBao, sent in the configured header.
                               properties:

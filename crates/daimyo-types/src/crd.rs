@@ -750,12 +750,12 @@ pub struct HeaderRef {
 }
 
 /// How an `http` or `mcp` grant authenticates to its upstream (§9.1): a
-/// static secret from OpenBao, or a task token with the upstream as `aud`.
-/// A grant without `auth` reaches an upstream that takes no client auth
-/// with no credential.
+/// static secret from OpenBao, a task token with the upstream as `aud`, or
+/// the agent's own GitLab token. A grant without `auth` reaches an upstream
+/// that takes no client auth with no credential.
 ///
-/// Externally tagged (`auth: {secret: {...}}` or `auth: {taskToken: {...}}`)
-/// so the CRD schema stays structural.
+/// Externally tagged (`auth: {secret: {...}}`, `auth: {taskToken: {...}}` or
+/// `auth: {gitlab: {}}`) so the CRD schema stays structural.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum GrantAuth {
@@ -775,6 +775,11 @@ pub enum GrantAuth {
         /// Audience the task token is minted for.
         audience: String,
     },
+    /// The task's per-task PAT of the agent's GitLab user, with `read_api`
+    /// added to its scopes, for the GitLab REST API (§9.1). Sent as
+    /// `Authorization: Bearer <token>`. Needs the org's `git.identity:
+    /// perAgent`, and the grant's upstream must be the server's GitLab host.
+    Gitlab {},
 }
 
 /// An http grant declaration (§9.1).

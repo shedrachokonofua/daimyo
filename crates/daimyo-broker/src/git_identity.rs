@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use crate::broker::MintContext;
 use chrono::{Duration, Utc};
 use daimyo_store::{Store, git_identities};
-use daimyo_types::crd::{GitAccess, GitConfig, GitIdentityMode, GrantSpec};
+use daimyo_types::crd::{GitAccess, GitConfig, GitIdentityMode, GrantAuth, GrantSpec};
 use daimyo_types::git_pattern::RepoPattern;
 use daimyo_types::grants::SecretString;
 use sqlx::Connection;
+use url::Url;
 
 use crate::broker::Broker;
 use crate::error::{BrokerError, Result};
@@ -27,6 +28,21 @@ impl Broker {
             .await
             .map_err(|_| BrokerError::Grant("could not read git.adminTokenSecret".into()))?;
         Ok(GitlabAdmin::new(self.cfg.git_upstream.clone(), token))
+    }
+
+    /// The task's GitLab credential, minted on first use and shared by every
+    /// git grant and every `auth: {gitlab: {}}` grant of the set.
+    pub(crate) async fn git_identity(
+        &self,
+        store: &Store,
+        context: &MintContext,
+        grants: &[GrantSpec],
+        slot: &mut Option<(SecretString, Option<String>)>,
+    ) -> Result<(SecretString, Option<String>)> {
+        if slot.is_none() {
+            *slot = Some(self.mint_git_identity(store, context, grants).await?);
+        }
+        Ok(slot.clone().expect("git identity initialized"))
     }
 
     pub(crate) async fn mint_git_identity(
@@ -49,10 +65,16 @@ impl Broker {
             drop(conn);
             git
         };
+        let api = gitlab_api_upstreams(grants).collect::<Vec<_>>();
         if git
             .as_ref()
             .is_none_or(|git| git.identity == GitIdentityMode::OrgToken)
         {
+            if let Some((name, _)) = api.first() {
+                return Err(BrokerError::Grant(format!(
+                    "grant {name}: auth gitlab needs the org's git.identity perAgent"
+                )));
+            }
             let token = self
                 .secrets
                 .read(&format!("orgs/{}/gitlab", context.org), "token")
@@ -65,6 +87,14 @@ impl Broker {
             return Err(BrokerError::Grant(
                 "perAgent GitLab identities require the org's spec.git.baseUrl to match the server's git.defaultBaseUrl; the administrator credential is only sent to the configured host".into(),
             ));
+        }
+        if let Some((name, _)) = api
+            .iter()
+            .find(|(_, upstream)| upstream.origin() != self.cfg.git_upstream.origin())
+        {
+            return Err(BrokerError::Grant(format!(
+                "grant {name}: auth gitlab sends the agent's GitLab token, so its upstream must be the server's git.defaultBaseUrl"
+            )));
         }
         let admin = self.gitlab_admin().await?;
         // The reconcile transaction must hold its per-agent advisory lock
@@ -186,15 +216,7 @@ impl Broker {
         }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         drop(conn);
-        let writes = grants
-            .iter()
-            .filter_map(|grant| grant.git.as_ref())
-            .any(|git| git.access == GitAccess::Write);
-        let scopes = if writes {
-            ["write_repository"]
-        } else {
-            ["read_repository"]
-        };
+        let scopes = pat_scopes(grants, !api.is_empty());
         let (id, token) = admin
             .create_pat(
                 user,
@@ -266,6 +288,40 @@ impl Broker {
         }
         Ok(())
     }
+}
+
+/// The scopes of the task's PAT: the git grants' repository scope, if any,
+/// and `read_api` when a grant sends the token to the REST API.
+fn pat_scopes(grants: &[GrantSpec], api: bool) -> Vec<&'static str> {
+    let mut git = grants
+        .iter()
+        .filter_map(|grant| grant.git.as_ref())
+        .peekable();
+    let mut scopes = Vec::with_capacity(2);
+    if git.peek().is_some() {
+        scopes.push(if git.any(|git| git.access == GitAccess::Write) {
+            "write_repository"
+        } else {
+            "read_repository"
+        });
+    }
+    if api {
+        scopes.push("read_api");
+    }
+    scopes
+}
+
+/// The grant name and upstream of each `http` or `mcp` grant that sends the
+/// agent's GitLab token (`auth: {gitlab: {}}`).
+fn gitlab_api_upstreams(grants: &[GrantSpec]) -> impl Iterator<Item = (&str, &Url)> {
+    grants.iter().filter_map(|grant| {
+        let (auth, upstream) = match (&grant.http, &grant.mcp) {
+            (Some(http), _) => (http.auth.as_ref(), &http.base_url),
+            (None, Some(mcp)) => (mcp.auth.as_ref(), &mcp.url),
+            (None, None) => return None,
+        };
+        matches!(auth, Some(GrantAuth::Gitlab {})).then_some((grant.name.as_str(), upstream))
+    })
 }
 
 /// GitLab expires a PAT at 00:00 UTC on `expires_at`. The date is the UTC day
