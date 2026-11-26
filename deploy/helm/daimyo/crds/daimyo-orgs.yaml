@@ -55,6 +55,24 @@ spec:
                     items:
                       type: string
                     type: array
+                  author:
+                    description: |-
+                      The author and committer of every commit the org's agents make under
+                      the shared token (`identity: orgToken`), set as `GIT_AUTHOR_*` and
+                      `GIT_COMMITTER_*` on their pods; absent, each agent's own git config
+                      decides. `perAgent` identities always commit as the agent's user.
+                    nullable: true
+                    properties:
+                      email:
+                        description: '`user.email` of every commit.'
+                        type: string
+                      name:
+                        description: '`user.name` of every commit.'
+                        type: string
+                    required:
+                    - email
+                    - name
+                    type: object
                   baseUrl:
                     description: GitLab base URL override; absent uses the server's configured host.
                     format: uri

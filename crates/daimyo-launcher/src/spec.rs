@@ -11,25 +11,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-/// Add non-secret Git attribution for a per-agent GitLab identity.
+/// Adds non-secret Git attribution: a per-agent GitLab identity's user, or,
+/// under the org's shared token, the org's configured `git.author`. The
+/// variables override any git config the agent writes.
 pub fn git_identity_env(
     env: &mut BTreeMap<String, String>,
     target: &LaunchTarget,
-    mode: daimyo_types::crd::GitIdentityMode,
+    git: Option<&daimyo_types::crd::GitConfig>,
     email_domain: Option<&str>,
 ) {
-    if mode != daimyo_types::crd::GitIdentityMode::PerAgent {
-        return;
-    }
-    let username = format!("daimyo_{}_{}", target.org, target.agent);
-    let email = format!(
-        "{}.{}@{}",
-        target.agent,
-        target.org,
-        email_domain.unwrap_or("daimyo.invalid")
-    );
-    env.insert("GIT_AUTHOR_NAME".to_owned(), username.clone());
-    env.insert("GIT_COMMITTER_NAME".to_owned(), username);
+    let (name, email) = match git {
+        Some(git) if git.identity == daimyo_types::crd::GitIdentityMode::PerAgent => (
+            format!("daimyo_{}_{}", target.org, target.agent),
+            format!(
+                "{}.{}@{}",
+                target.agent,
+                target.org,
+                email_domain.unwrap_or("daimyo.invalid")
+            ),
+        ),
+        Some(daimyo_types::crd::GitConfig {
+            author: Some(author),
+            ..
+        }) => (author.name.clone(), author.email.clone()),
+        _ => return,
+    };
+    env.insert("GIT_AUTHOR_NAME".to_owned(), name.clone());
+    env.insert("GIT_COMMITTER_NAME".to_owned(), name);
     env.insert("GIT_AUTHOR_EMAIL".to_owned(), email.clone());
     env.insert("GIT_COMMITTER_EMAIL".to_owned(), email);
 }

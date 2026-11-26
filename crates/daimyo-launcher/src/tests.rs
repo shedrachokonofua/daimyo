@@ -103,24 +103,42 @@ fn the_task_pod_matches_the_spec() {
 }
 
 #[test]
-fn git_attribution_reaches_only_per_agent_pods() {
-    use daimyo_types::crd::GitIdentityMode;
+fn git_attribution_is_the_agent_user_or_the_org_author() {
+    use daimyo_types::crd::{GitAuthor, GitConfig, GitIdentityMode};
 
-    for (mode, domain, expected_email) in [
-        (GitIdentityMode::OrgToken, None, None),
+    let git = |identity, author: Option<(&str, &str)>| GitConfig {
+        base_url: None,
+        identity,
+        allowed_repos: vec![],
+        author: author.map(|(name, email)| GitAuthor {
+            name: name.to_owned(),
+            email: email.to_owned(),
+        }),
+    };
+    let org_author = Some(("Cicada", "cicada@noreply.example"));
+    for (git, domain, expected) in [
+        (None, None, None),
+        (Some(git(GitIdentityMode::OrgToken, None)), None, None),
         (
-            GitIdentityMode::PerAgent,
+            Some(git(GitIdentityMode::OrgToken, org_author)),
             None,
-            Some("marrow.seven30@daimyo.invalid"),
+            Some(("Cicada", "cicada@noreply.example")),
         ),
         (
-            GitIdentityMode::PerAgent,
+            Some(git(GitIdentityMode::PerAgent, None)),
+            None,
+            Some(("daimyo_seven30_marrow", "marrow.seven30@daimyo.invalid")),
+        ),
+        (
+            // A per-agent identity is the agent's user, whatever author the
+            // org names for the shared token.
+            Some(git(GitIdentityMode::PerAgent, org_author)),
             Some("bots.example"),
-            Some("marrow.seven30@bots.example"),
+            Some(("daimyo_seven30_marrow", "marrow.seven30@bots.example")),
         ),
     ] {
         let mut spec = spec();
-        crate::git_identity_env(&mut spec.env, &spec.target, mode, domain);
+        crate::git_identity_env(&mut spec.env, &spec.target, git.as_ref(), domain);
         let pod = manifest::task_objects(&spec, &config()).pod;
         let containers = pod.spec.unwrap().containers;
         let agent = containers
@@ -135,13 +153,10 @@ fn git_attribution_reaches_only_per_agent_pods() {
             .map(|v| (v.name.as_str(), v.value.as_deref().unwrap()))
             .collect();
         for name in ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"] {
-            assert_eq!(
-                vars.get(name).copied(),
-                expected_email.map(|_| "daimyo_seven30_marrow")
-            );
+            assert_eq!(vars.get(name).copied(), expected.map(|(n, _)| n), "{git:?}");
         }
         for name in ["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"] {
-            assert_eq!(vars.get(name).copied(), expected_email);
+            assert_eq!(vars.get(name).copied(), expected.map(|(_, e)| e), "{git:?}");
         }
     }
 }

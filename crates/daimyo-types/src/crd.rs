@@ -300,6 +300,22 @@ pub struct GitConfig {
     /// Permitted repository patterns; empty allows any valid pattern.
     #[serde(default)]
     pub allowed_repos: Vec<String>,
+    /// The author and committer of every commit the org's agents make under
+    /// the shared token (`identity: orgToken`), set as `GIT_AUTHOR_*` and
+    /// `GIT_COMMITTER_*` on their pods; absent, each agent's own git config
+    /// decides. `perAgent` identities always commit as the agent's user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<GitAuthor>,
+}
+
+/// A git author: the name and email a commit records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GitAuthor {
+    /// `user.name` of every commit.
+    pub name: String,
+    /// `user.email` of every commit.
+    pub email: String,
 }
 
 /// ServiceAccounts the org's agents may use in `<org>-tasks` (§9.1).

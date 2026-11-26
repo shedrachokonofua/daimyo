@@ -183,7 +183,7 @@ pub(crate) async fn configure_git_identity(
     daimyo_launcher::git_identity_env(
         &mut launch.env,
         &launch.target,
-        org.git.map(|git| git.identity).unwrap_or_default(),
+        org.git.as_ref(),
         deps.cfg.git_identity_email_domain.as_deref(),
     );
     Ok(())

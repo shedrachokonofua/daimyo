@@ -607,7 +607,7 @@ kind is fine: only `mcp` grants take a `/<grant-name>/mcp` path.
 
 `auth: {gitlab: {}}` on an `http` or `mcp` grant sends that same per-task PAT as `Authorization: Bearer <token>`, with `read_api` added to its scopes (`write_repository` or `read_repository` when the set has git grants, `read_api` alone otherwise); a task still gets one PAT, and every git, `http` and `mcp` row that uses it records its `gitlab-pat:<id>` reference, so revocation, rollback and the orphan sweep delete it once. GitLab enforces `read_api`, so the grant reads but never writes, whatever its `pathPrefixes`. What the token sees is what the agent's user sees: the memberships its git grants reconcile, plus anything public or internal. The mint refuses the grant, before any GitLab call, in an `orgToken` org (there is no agent user to mint for) and when the grant's upstream origin is not the server's `git.defaultBaseUrl`, so the token only ever reaches the configured GitLab host.
 
-For `perAgent` only, task and session launch environments set `GIT_AUTHOR_NAME` and `GIT_COMMITTER_NAME` to that username, and `GIT_AUTHOR_EMAIL` and `GIT_COMMITTER_EMAIL` to `<agent>.<org>@daimyo.invalid`. Server `git.identityEmailDomain` optionally replaces the email domain for both provisioning and commit attribution. `orgToken` launches do not add Git attribution variables.
+For `perAgent`, task and session launch environments set `GIT_AUTHOR_NAME` and `GIT_COMMITTER_NAME` to that username, and `GIT_AUTHOR_EMAIL` and `GIT_COMMITTER_EMAIL` to `<agent>.<org>@daimyo.invalid`. Server `git.identityEmailDomain` optionally replaces the email domain for both provisioning and commit attribution. An `orgToken` org may name `Org.spec.git.author` (`{name, email}`); its launches then set the same four variables to that name and email, so every commit made under the shared token records one author whatever git config an agent writes. Without it, `orgToken` launches add no Git attribution variables.
 
 Example `http` grant (Siege filing issues):
 
@@ -1413,8 +1413,8 @@ No variable contains a secret.
 | `DAIMYO_WORKSPACE` | `/workspace` |
 | `DAIMYO_CONFIG` | `/run/config/bundle.json` |
 | `KUBECONFIG` | `/run/daimyo/kubeconfig` only with a `kubernetes` grant; one cluster at `http://127.0.0.1:15009`, no user credentials |
-| `GIT_AUTHOR_NAME` | `daimyo_<org>_<agent>` for a `perAgent` org; absent for `orgToken` |
-| `GIT_AUTHOR_EMAIL` | `<agent>.<org>@daimyo.invalid` for a `perAgent` org, or `git.identityEmailDomain` when set; absent for `orgToken` |
+| `GIT_AUTHOR_NAME` | `daimyo_<org>_<agent>` for a `perAgent` org; `git.author.name` for an `orgToken` org that sets it; absent otherwise |
+| `GIT_AUTHOR_EMAIL` | `<agent>.<org>@daimyo.invalid` for a `perAgent` org, or `git.identityEmailDomain` when set; `git.author.email` for an `orgToken` org that sets it; absent otherwise |
 | `GIT_COMMITTER_NAME` | Same as `GIT_AUTHOR_NAME` |
 | `GIT_COMMITTER_EMAIL` | Same as `GIT_AUTHOR_EMAIL` |
 | `DAIMYO_JOURNAL` | `1` when the pod journals its progress (§8.7); absent otherwise |
