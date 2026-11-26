@@ -33,7 +33,8 @@ spec:
               imageRepository:
                 description: |-
                   Image repository (no tag or digest) whose digest each sandbox create
-                  supplies. Exactly one of `image` and `imageRepository` is set.
+                  supplies, or a path prefix ending in `/` admitting every repository
+                  under it. Exactly one of `image` and `imageRepository` is set.
                 nullable: true
                 type: string
               maxTtl:

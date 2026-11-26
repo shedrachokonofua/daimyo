@@ -56,8 +56,9 @@ pub struct CreateSandboxRequest {
     /// The sandbox class to create from.
     pub class: String,
     /// The image to run, `<repository>@sha256:<64 hex>`. Required for a class
-    /// with `imageRepository` (its repository must match the class's exactly);
-    /// refused with `image-not-allowed` for a class with a fixed `image`.
+    /// with `imageRepository` (its repository must equal the class's, or lie
+    /// under it when that is a prefix ending in `/`); refused with
+    /// `image-not-allowed` for a class with a fixed `image`.
     #[serde(default)]
     pub image: Option<String>,
     /// Requested TTL as a Kubernetes-style duration (e.g. `30m`, `2h`, `300s`).

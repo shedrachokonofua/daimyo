@@ -146,14 +146,19 @@ fn repo_image(digest_char: char) -> String {
 /// Seeds a second class `ci` whose image each create supplies from
 /// `REPOSITORY`, ready.
 async fn seed_repository_class(store: &Store) {
+    seed_image_repository_class(store, "ci", REPOSITORY).await;
+}
+
+/// Seeds a ready class `name` whose `imageRepository` is `repository`.
+async fn seed_image_repository_class(store: &Store, name: &str, repository: &str) {
     let mut tx = store.engine_tx().await.expect("tx");
     sandboxes::upsert_class(
         &mut tx,
         ORG,
-        "ci",
+        name,
         &serde_json::to_value(&SandboxClassSpec {
             image: None,
-            image_repository: Some(REPOSITORY.to_owned()),
+            image_repository: Some(repository.to_owned()),
             resources: Resources {
                 cpu: "500m".to_owned(),
                 memory: "512Mi".to_owned(),
@@ -811,6 +816,60 @@ async fn a_repository_class_runs_the_named_digest() {
     assert_eq!(created_pod_images(&cluster).await, vec![image.clone()]);
     let read = service.get(&user(), &view.id).await.expect("read back");
     assert_eq!(read.image, image);
+}
+
+/// §10.1: a class whose `imageRepository` ends in `/` runs a digest from any
+/// repository under that path, and refuses one beside it or the prefix itself.
+#[tokio::test]
+async fn a_prefix_class_runs_any_repository_under_it() {
+    let store = store().await;
+    seed(&store, true).await;
+    seed_image_repository_class(&store, "team", "registry.example/team/").await;
+    let (cluster, client) = running_cluster().await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+    let digest = "d".repeat(64);
+    for refused in [
+        format!("registry.example/team-x/app/ci@sha256:{digest}"),
+        format!("registry.example/team@sha256:{digest}"),
+        format!("registry.example/other/team/ci@sha256:{digest}"),
+        "registry.example/team/app/ci:latest".to_owned(),
+    ] {
+        let problem = service
+            .create(
+                &user(),
+                CreateSandbox {
+                    class: "team".to_owned(),
+                    image: Some(refused.clone()),
+                    ..request(None)
+                },
+            )
+            .await
+            .expect_err(&refused);
+        assert_eq!(problem.kind, ProblemKind::ImageNotAllowed, "{refused}");
+    }
+    let mut created = Vec::new();
+    for repository in ["registry.example/team/app/ci", "registry.example/team/web"] {
+        let image = format!("{repository}@sha256:{digest}");
+        let view = service
+            .create(
+                &user(),
+                CreateSandbox {
+                    class: "team".to_owned(),
+                    image: Some(image.clone()),
+                    ..request(None)
+                },
+            )
+            .await
+            .expect("an image under the prefix creates");
+        assert_eq!(view.image, image);
+        created.push(image);
+    }
+    assert_eq!(created_pod_images(&cluster).await, created);
 }
 
 /// §10.1: a fixed-image class without an image runs its class image,

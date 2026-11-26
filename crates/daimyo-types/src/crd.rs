@@ -1788,9 +1788,11 @@ pub const WORKSPACE_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 /// `SandboxClass` spec (S1): the image, resources and TTLs of one sandbox class.
 ///
 /// Exactly one of `image` and `imageRepository` is set: `image` is a fixed
-/// image pinned to a digest, while `imageRepository` names a repository whose
-/// digest each sandbox create supplies (`<repository>@sha256:<64 hex>`).
-/// The `x-kubernetes-validations` rule on the generated CRD rejects a spec
+/// image pinned to a digest, while `imageRepository` names the repository
+/// whose digest each sandbox create supplies (`<repository>@sha256:<64 hex>`),
+/// or, ending in `/`, a path prefix admitting every repository under it
+/// (`registry.example/team/` admits `registry.example/team/app/ci`). The
+/// `x-kubernetes-validations` rule on the generated CRD rejects a spec
 /// setting both or neither.
 #[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[kube(
@@ -1808,7 +1810,8 @@ pub struct SandboxClassSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// Image repository (no tag or digest) whose digest each sandbox create
-    /// supplies. Exactly one of `image` and `imageRepository` is set.
+    /// supplies, or a path prefix ending in `/` admitting every repository
+    /// under it. Exactly one of `image` and `imageRepository` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_repository: Option<String>,
     /// CPU, memory and `/workspace` size for the sandbox pod.
@@ -1856,7 +1859,8 @@ struct SandboxClassSpecSchema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image: Option<String>,
     /// Image repository (no tag or digest) whose digest each sandbox create
-    /// supplies. Exactly one of `image` and `imageRepository` is set.
+    /// supplies, or a path prefix ending in `/` admitting every repository
+    /// under it. Exactly one of `image` and `imageRepository` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_repository: Option<String>,
     /// CPU, memory and `/workspace` size for the sandbox pod.
@@ -1874,12 +1878,12 @@ impl SandboxClassSpec {
     }
 
     /// Whether the class is ready: its fixed `image` is digest-pinned, or its
-    /// `imageRepository` is a non-empty repository reference. Exactly one of
-    /// the two must be set; both or neither is not ready.
+    /// `imageRepository` is a repository reference or a repository prefix.
+    /// Exactly one of the two must be set; both or neither is not ready.
     pub fn image_source_is_ready(&self) -> bool {
         match (&self.image, &self.image_repository) {
             (Some(image), None) => is_digest_image(image),
-            (None, Some(repository)) => is_repository_reference(repository),
+            (None, Some(repository)) => is_class_image_repository(repository),
             _ => false,
         }
     }
@@ -1911,17 +1915,38 @@ pub fn image_repository_of(reference: &str) -> Option<&str> {
         .map(|(repository, _)| repository)
 }
 
-/// Whether `repository` is a non-empty repository reference: no tag, digest
-/// or whitespace. A port (`host:5000/path`) is part of the repository.
+/// Whether `repository` is a repository reference: non-empty, no tag, digest,
+/// whitespace or empty path segment. A port (`host:5000/path`) is part of the
+/// repository.
 pub fn is_repository_reference(repository: &str) -> bool {
     !repository.is_empty()
         && repository == repository.trim()
         && !repository.contains('@')
         && !repository.contains(char::is_whitespace)
+        && repository.split('/').all(|segment| !segment.is_empty())
         && repository
             .rsplit('/')
             .next()
             .is_some_and(|last| !last.contains(':'))
+}
+
+/// Whether `value` may be a class's `imageRepository`: a repository
+/// reference, or a repository reference followed by `/` (a prefix).
+pub fn is_class_image_repository(value: &str) -> bool {
+    is_repository_reference(value.strip_suffix('/').unwrap_or(value))
+}
+
+/// Whether a class whose `imageRepository` is `allowed` admits an image from
+/// `repository`. An `allowed` ending in `/` is a path prefix: it admits every
+/// repository strictly under it, so `registry.example/team/` admits
+/// `registry.example/team/app/ci` but neither `registry.example/team-x/ci`
+/// nor itself. Any other `allowed` admits only the identical repository.
+pub fn repository_allows(allowed: &str, repository: &str) -> bool {
+    if allowed.ends_with('/') {
+        repository.len() > allowed.len() && repository.starts_with(allowed)
+    } else {
+        repository == allowed
+    }
 }
 
 /// Returns the `org-<org>` namespace an org's configuration lives in (§6.1).

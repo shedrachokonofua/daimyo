@@ -1279,11 +1279,11 @@ pub fn sandbox_class_not_ready(spec: &SandboxClassSpec) -> Option<Condition> {
             }
         }
         (None, Some(repository)) => {
-            if !daimyo_types::crd::is_repository_reference(repository) {
+            if !daimyo_types::crd::is_class_image_repository(repository) {
                 failures.push((
                     reason::IMAGE_REPOSITORY_INVALID,
                     format!(
-                        "imageRepository {repository:?} is not a repository reference (no tag or digest)"
+                        "imageRepository {repository:?} is not a repository reference or a prefix ending in / (no tag or digest)"
                     ),
                 ));
             }
@@ -2262,6 +2262,14 @@ mod tests {
         assert_eq!(class_reason(&spec), repository);
         spec.image_repository = Some("registry.example/shell@sha256:abc".to_owned());
         assert_eq!(class_reason(&spec), repository);
+        spec.image_repository = Some("registry.example/team/".to_owned());
+        assert_eq!(class_reason(&spec), None, "a repository prefix is ready");
+        spec.image_repository = Some("/".to_owned());
+        assert_eq!(class_reason(&spec), repository, "a bare slash is no prefix");
+        spec.image_repository = Some("registry.example//team/".to_owned());
+        assert_eq!(class_reason(&spec), repository, "an empty segment");
+        spec.image_repository = Some("registry.example/team//".to_owned());
+        assert_eq!(class_reason(&spec), repository, "a doubled trailing slash");
         spec.image_repository = Some("registry.example/shell".to_owned());
         spec.image = Some(format!("registry.example/shell@{DIGEST}"));
         assert_eq!(class_reason(&spec), repository, "both set is not ready");

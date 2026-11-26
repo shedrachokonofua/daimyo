@@ -128,8 +128,9 @@ pub struct CreateSandbox {
     /// The sandbox class.
     pub class: String,
     /// The image to run, `<repository>@sha256:<64 hex>`. Required for a class
-    /// with `imageRepository` (its repository must match the class's), and
-    /// refused for a class with a fixed `image`.
+    /// with `imageRepository` (its repository must equal the class's, or lie
+    /// under it when that is a prefix ending in `/`), and refused for a class
+    /// with a fixed `image`.
     pub image: Option<String>,
     /// Requested TTL; the class default applies when absent.
     pub ttl: Option<TimeDelta>,
@@ -1323,9 +1324,10 @@ impl SandboxService {
 }
 
 /// The image a sandbox of `class` runs, resolving the create's `image`
-/// against the class (§10.1). A repository class requires an image whose
-/// repository equals `imageRepository` exactly, as `<repository>@sha256:<64
-/// hex>`; a fixed-image class refuses any named image and runs its own.
+/// against the class (§10.1). A repository class requires an image
+/// `<repository>@sha256:<64 hex>` whose repository equals `imageRepository`,
+/// or lies under it when `imageRepository` is a prefix ending in `/`; a
+/// fixed-image class refuses any named image and runs its own.
 fn resolve_image(class: &SandboxClassSpec, requested: Option<&str>) -> Result<String> {
     match (&class.image, &class.image_repository) {
         (Some(fixed), None) => {
@@ -1346,11 +1348,17 @@ fn resolve_image(class: &SandboxClassSpec, requested: Option<&str>) -> Result<St
                     ),
                 });
             };
-            if !daimyo_types::crd::is_strict_digest_image(image)
-                || daimyo_types::crd::image_repository_of(image) != Some(repository.as_str())
-            {
+            let admitted = daimyo_types::crd::is_strict_digest_image(image)
+                && daimyo_types::crd::image_repository_of(image)
+                    .is_some_and(|named| daimyo_types::crd::repository_allows(repository, named));
+            if !admitted {
+                let expected = if repository.ends_with('/') {
+                    format!("{repository}<repository>")
+                } else {
+                    repository.clone()
+                };
                 return Err(SandboxError::ImageNotAllowed {
-                    detail: format!("image {image:?} is not {repository}@sha256:<64 hex digits>"),
+                    detail: format!("image {image:?} is not {expected}@sha256:<64 hex digits>"),
                 });
             }
             Ok(image.to_owned())
