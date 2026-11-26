@@ -489,13 +489,11 @@ impl Broker {
                     });
                 }
                 (None, Some(git_grant), None, None, None, None, None) => {
-                    if git_identity.is_none() {
-                        git_identity = Some(self.mint_git_identity(store, context, grants).await?);
-                    }
-                    let (token, external_ref) =
-                        git_identity.as_ref().expect("git identity initialized");
+                    let (token, external_ref) = self
+                        .git_identity(store, context, grants, &mut git_identity)
+                        .await?;
                     recorder
-                        .record(store, &spec.name, KIND_GIT, external_ref.clone())
+                        .record(store, &spec.name, KIND_GIT, external_ref)
                         .await?;
                     let upstream = {
                         let mut conn = store.engine_conn().await?;
@@ -506,14 +504,24 @@ impl Broker {
                         upstream,
                         repo: git_grant.repo.clone(),
                         access: git_grant.access,
-                        token: token.clone(),
+                        token,
                     });
                 }
                 (None, None, Some(http), None, None, None, None) => {
-                    let credential = self
-                        .grant_credential(context, http.auth.as_ref(), operation, act.clone())
+                    let (credential, external_ref) = self
+                        .grant_credential(
+                            store,
+                            context,
+                            grants,
+                            http.auth.as_ref(),
+                            operation,
+                            act.clone(),
+                            &mut git_identity,
+                        )
                         .await?;
-                    recorder.record(store, &spec.name, KIND_HTTP, None).await?;
+                    recorder
+                        .record(store, &spec.name, KIND_HTTP, external_ref)
+                        .await?;
                     self.record_deskplane_cleanup(
                         store,
                         recorder,
@@ -532,10 +540,20 @@ impl Broker {
                     });
                 }
                 (None, None, None, Some(mcp), None, None, None) => {
-                    let credential = self
-                        .grant_credential(context, mcp.auth.as_ref(), operation, act.clone())
+                    let (credential, external_ref) = self
+                        .grant_credential(
+                            store,
+                            context,
+                            grants,
+                            mcp.auth.as_ref(),
+                            operation,
+                            act.clone(),
+                            &mut git_identity,
+                        )
                         .await?;
-                    recorder.record(store, &spec.name, KIND_MCP, None).await?;
+                    recorder
+                        .record(store, &spec.name, KIND_MCP, external_ref)
+                        .await?;
                     self.record_deskplane_cleanup(
                         store,
                         recorder,
@@ -767,9 +785,13 @@ impl Broker {
 
     async fn delete_external(&self, row: &GrantRow, deleted: &mut BTreeSet<String>) -> Result<()> {
         if let Some(reference) = &row.external_ref {
-            if row.kind == KIND_GIT && !deleted.contains(reference) {
-                self.revoke_git_pat(reference).await?;
-                deleted.insert(reference.clone());
+            // A git, `http` or `mcp` row with a reference shares the task's
+            // one per-agent PAT; it is revoked once.
+            if matches!(row.kind.as_str(), KIND_GIT | KIND_HTTP | KIND_MCP) {
+                if !deleted.contains(reference) {
+                    self.revoke_git_pat(reference).await?;
+                    deleted.insert(reference.clone());
+                }
             } else if row.kind == KIND_MODEL {
                 self.models.delete(reference).await?;
             }
@@ -825,21 +847,28 @@ impl Broker {
     }
 
     /// The header an `http` or `mcp` grant's sidecar route injects (§9.1),
-    /// or `None` for an upstream without client auth.
+    /// or `None` for an upstream without client auth, with the external
+    /// reference its `grants_issued` row records.
     ///
     /// `secret` auth reads the OpenBao secret and applies the optional
     /// prefix (`Bearer`); `taskToken` auth mints a task token whose `aud` is
     /// the configured audience, sent as `Authorization: Bearer <token>`;
-    /// no `auth` reads and mints nothing.
+    /// `gitlab` auth sends the task's per-agent PAT the same way and records
+    /// its reference, so revocation covers it; no `auth` reads and mints
+    /// nothing.
+    #[allow(clippy::too_many_arguments)]
     async fn grant_credential(
         &self,
+        store: &Store,
         context: &MintContext,
+        grants: &[GrantSpec],
         auth: Option<&GrantAuth>,
         operation: &OperationName,
         act: Option<Actor>,
-    ) -> Result<Option<GrantCredential>> {
+        git_identity: &mut Option<(SecretString, Option<String>)>,
+    ) -> Result<(Option<GrantCredential>, Option<String>)> {
         let Some(auth) = auth else {
-            return Ok(None);
+            return Ok((None, None));
         };
         match auth {
             GrantAuth::Secret {
@@ -852,19 +881,31 @@ impl Broker {
                     Some(prefix) => SecretString::new(format!("{prefix} {}", value.expose())),
                     None => value,
                 };
-                Ok(Some(GrantCredential {
+                let credential = GrantCredential {
                     header: header.name.clone(),
                     token: value,
-                }))
+                };
+                Ok((Some(credential), None))
             }
             GrantAuth::TaskToken { audience } => {
                 let token = self
                     .mint_task_token(context, audience, operation, act)
                     .await?;
-                Ok(Some(GrantCredential {
+                let credential = GrantCredential {
                     header: "Authorization".to_owned(),
                     token: SecretString::new(format!("Bearer {token}")),
-                }))
+                };
+                Ok((Some(credential), None))
+            }
+            GrantAuth::Gitlab {} => {
+                let (token, external_ref) = self
+                    .git_identity(store, context, grants, git_identity)
+                    .await?;
+                let credential = GrantCredential {
+                    header: "Authorization".to_owned(),
+                    token: SecretString::new(format!("Bearer {}", token.expose())),
+                };
+                Ok((Some(credential), external_ref))
             }
         }
     }

@@ -5,6 +5,29 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## GitLab API grants
+
+Branch `gitlab-api-grant`, 2026-11-26. SPEC-0001 §9.1: `auth: {gitlab: {}}`
+on an `http` or `mcp` grant sends the task's per-agent GitLab PAT, with
+`read_api` added to its scopes, so an agent reads the GitLab REST API as its
+own user instead of a static token in OpenBao. No migration, no new
+configuration value, no chart change besides the Agent CRD. The server alone
+changes; the sidecar and the harness images do not. In order:
+
+1. **The Agent CRD first.** `deploy/helm/daimyo/crds/daimyo-agents.yaml`
+   gains `gitlab` beside `secret` and `taskToken` under `http.auth` and
+   `mcp.auth`. Apply it as "CRDs" below says (on aether through its own CRD
+   resource, before the release). Without it the apiserver prunes `gitlab`
+   and refuses the Agent: the remaining `auth: {}` matches neither old
+   variant.
+2. **The server.** An ordinary rolling upgrade. During the roll an older
+   replica does not know the variant and fails the revision that uses it, so
+   apply an Agent that uses it after the roll completes.
+3. **Per agent.** Its org must be `git.identity: perAgent`, with
+   `git.adminTokenSecret` set on the server, and the grant's `baseUrl` must
+   have the origin of `git.defaultBaseUrl`; otherwise the mint fails before
+   any GitLab call.
+
 ## Token exchange
 
 Not released when this was written (branch `feat/token-exchange`,

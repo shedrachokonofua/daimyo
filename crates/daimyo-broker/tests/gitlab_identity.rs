@@ -875,3 +875,129 @@ async fn sweep_revokes_terminal_pat_and_unrecorded_leftover_but_not_live_or_fore
         1
     );
 }
+
+fn gitlab_api(name: &str, base: &str) -> GrantSpec {
+    serde_json::from_value(json!({
+        "name": name,
+        "http": {"baseUrl": base, "pathPrefixes": ["/api/v4/"], "auth": {"gitlab": {}}},
+    }))
+    .expect("gitlab api grant")
+}
+
+async fn pat_scopes(fix: &Fixture) -> Vec<Value> {
+    let pats = requests(fix, "POST", "/users/42/personal_access_tokens").await;
+    assert_eq!(pats.len(), 1, "one PAT per task");
+    let pat: Value = pats[0].body_json().unwrap();
+    pat["scopes"].as_array().unwrap().clone()
+}
+
+/// The REST API grant rides the task's one PAT: `read_api` joins the git
+/// scope, the sidecar sends it as a bearer token, and revoking the task
+/// deletes the PAT once although two rows reference it.
+#[tokio::test]
+async fn gitlab_api_grant_shares_the_task_pat_with_read_api_added() {
+    let mut fix = fixture(true).await;
+    let task = context();
+    let file = mint(
+        &fix,
+        &task,
+        &[
+            git("source", "seven30/*", GitAccess::Write),
+            gitlab_api("gitlab", &fix.gitlab.uri()),
+        ],
+    )
+    .await;
+    assert_eq!(
+        pat_scopes(&fix).await,
+        vec![json!("write_repository"), json!("read_api")]
+    );
+    let credential = file
+        .grants
+        .iter()
+        .find_map(|grant| match grant {
+            IssuedGrant::Http { credential, .. } => credential.as_ref(),
+            _ => None,
+        })
+        .expect("http credential");
+    assert_eq!(credential.header, "Authorization");
+    assert_eq!(credential.token.expose(), "Bearer glpat-task-901");
+    let refs: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT kind, external_ref FROM grants_issued WHERE workload_id = $1 AND kind IN ('git', 'http') ORDER BY kind",
+    )
+    .bind(task.id.as_str())
+    .fetch_all(&mut fix.conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        refs,
+        vec![
+            ("git".into(), Some("gitlab-pat:901".into())),
+            ("http".into(), Some("gitlab-pat:901".into())),
+        ]
+    );
+    fix.broker
+        .revoke(
+            &mut fix.conn,
+            &daimyo_types::workload::Workload::Task(task.id.clone()),
+        )
+        .await
+        .expect("revoke");
+    assert_eq!(open_grants(&mut fix, &task).await, 0);
+    assert_eq!(
+        requests(&fix, "DELETE", "/personal_access_tokens/901")
+            .await
+            .len(),
+        1
+    );
+}
+
+/// Without git grants the PAT carries `read_api` alone and the agent's user
+/// gets no membership; its API reads see what any signed-in user sees.
+#[tokio::test]
+async fn gitlab_api_grant_alone_mints_a_read_api_only_pat() {
+    let mut fix = fixture(true).await;
+    mint(&fix, &context(), &[gitlab_api("gitlab", &fix.gitlab.uri())]).await;
+    assert_eq!(pat_scopes(&fix).await, vec![json!("read_api")]);
+    let tracked: i64 = sqlx::query_scalar("SELECT count(*) FROM git_memberships")
+        .fetch_one(&mut fix.conn)
+        .await
+        .unwrap();
+    assert_eq!(tracked, 0);
+}
+
+async fn refused(fix: &Fixture, grants: &[GrantSpec]) -> String {
+    fix.broker
+        .mint(
+            &fix.store,
+            &mint_context(&context()),
+            None,
+            grants,
+            &"shape".parse().unwrap(),
+            None,
+        )
+        .await
+        .expect_err("refused")
+        .to_string()
+}
+
+/// The PAT may only reach the server's GitLab, and an `orgToken` org has no
+/// agent user to mint it for; both refuse before any GitLab call.
+#[tokio::test]
+async fn gitlab_api_grant_refuses_another_host_and_an_org_token_org() {
+    let mut fix = fixture(true).await;
+    let error = refused(&fix, &[gitlab_api("gitlab", "https://other.test")]).await;
+    assert!(error.contains("git.defaultBaseUrl"), "{error}");
+    assert!(fix.gitlab.received_requests().await.unwrap().is_empty());
+
+    daimyo_store::orgs::upsert(
+        &mut fix.conn,
+        "seven30",
+        &json!({"git": {"identity": "orgToken", "allowedRepos": []}}),
+        2,
+    )
+    .await
+    .expect("org token org");
+    let error = refused(&fix, &[gitlab_api("gitlab", &fix.gitlab.uri())]).await;
+    assert!(error.contains("perAgent"), "{error}");
+    assert!(fix.gitlab.received_requests().await.unwrap().is_empty());
+}
