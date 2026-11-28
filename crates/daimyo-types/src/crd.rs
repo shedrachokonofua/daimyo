@@ -1367,18 +1367,22 @@ pub enum HarnessKind {
     /// The molecule agent: a wasm component run by the molecule runner pool,
     /// one instance per task or session turn, no pod (SPEC-0003).
     Molecule,
+    /// AWS Strands (`@strands-agents/harness`), running in-process on Bun with
+    /// native MCP, Monty programmatic tool calling, interventions and sessions.
+    Strands,
 }
 
 impl HarnessKind {
     /// Every harness kind, in declaration order.
-    pub const ALL: [HarnessKind; 3] = [Self::ClaudeCode, Self::Omp, Self::Molecule];
+    pub const ALL: [HarnessKind; 4] = [Self::ClaudeCode, Self::Omp, Self::Molecule, Self::Strands];
 
-    /// The wire name: `claude-code`, `omp` or `molecule`.
+    /// The wire name: `claude-code`, `omp`, `molecule` or `strands`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Omp => "omp",
             Self::Molecule => "molecule",
+            Self::Strands => "strands",
         }
     }
 
@@ -1388,18 +1392,19 @@ impl HarnessKind {
         self == Self::Molecule
     }
 
-    /// Whether the kind's pinned CLI has a dial for `slot` (§6.3): Claude
+    /// Whether the kind's pinned runtime has a dial for `slot` (§6.3): Claude
     /// Code 2.1.123 reads `ANTHROPIC_SMALL_FAST_MODEL` /
     /// `ANTHROPIC_DEFAULT_HAIKU_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL` and
     /// compacts on the conversation model; omp 18.8.7 has `smol` and `task`
-    /// model roles and a per-model `compactionModel`.
+    /// model roles and a per-model `compactionModel`; strands supports `auxModel`
+    /// (`small`/`compaction`) and subagent model selection.
     pub fn supports(self, slot: HarnessModelSlot) -> bool {
         matches!(
             (self, slot),
             (
                 Self::ClaudeCode,
                 HarnessModelSlot::Small | HarnessModelSlot::Subagent
-            ) | (Self::Omp, _)
+            ) | (Self::Omp | Self::Strands, _)
         )
     }
 }
@@ -3069,6 +3074,12 @@ spec:
             "omp 18.8.7 has smol/task roles and compactionModel"
         );
         assert!(
+            HarnessKind::Strands.supports(HarnessModelSlot::Small)
+                && HarnessKind::Strands.supports(HarnessModelSlot::Subagent)
+                && HarnessKind::Strands.supports(HarnessModelSlot::Compaction),
+            "strands supports small, subagent and compaction slots"
+        );
+        assert!(
             HarnessModelSlot::ALL
                 .iter()
                 .all(|slot| !HarnessKind::Molecule.supports(*slot)),
@@ -3091,7 +3102,7 @@ spec:
         let harness = &spec["properties"]["harness"];
         assert_eq!(
             harness["properties"]["kind"]["enum"],
-            json!(["claude-code", "omp", "molecule"])
+            json!(["claude-code", "omp", "molecule", "strands"])
         );
         assert_eq!(
             harness["properties"]["systemPrompt"]["x-kubernetes-preserve-unknown-fields"],

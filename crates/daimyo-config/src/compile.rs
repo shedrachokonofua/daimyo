@@ -2002,7 +2002,23 @@ mod tests {
         assert_eq!(rendered["systemPromptMode"], "replace");
         assert_eq!(rendered["timezone"], "America/Toronto");
 
-        // Non-omp harnesses reject replace mode.
+        // Strands also compiles with systemPromptMode: replace and timezone.
+        let mut strands = spec.clone();
+        strands.harness.as_mut().unwrap().kind = HarnessKind::Strands;
+        strands.harness.as_mut().unwrap().image =
+            Some(format!("registry.example/daimyo-harness-strands@{DIGEST}"));
+        let strands_compiled = compile(&strands).await.expect("strands compiles");
+        assert_eq!(strands_compiled.harness, Some(HarnessKind::Strands));
+        assert_eq!(
+            strands_compiled.config_contents["harness"]["kind"],
+            "strands"
+        );
+        assert_eq!(
+            strands_compiled.config_contents["harness"]["systemPromptMode"],
+            "replace"
+        );
+
+        // Non-omp/strands harnesses reject replace mode.
         let mut claude = spec.clone();
         claude.harness.as_mut().unwrap().kind = HarnessKind::ClaudeCode;
         claude.harness.as_mut().unwrap().image = None;

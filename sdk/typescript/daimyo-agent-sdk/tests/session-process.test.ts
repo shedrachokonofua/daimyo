@@ -5,9 +5,11 @@ import { join } from "node:path";
 import type { AdapterOutput } from "../src/adapters.ts";
 import { createClaudeSession } from "../src/harness/claude-session.ts";
 import { createOmpSession } from "../src/harness/omp-session.ts";
-import { parseHarnessConfig, type HarnessKind } from "../src/harness/config.ts";
+import { parseHarnessConfig } from "../src/harness/config.ts";
 import { createDriver, newObservation, type HarnessDriver, type Turn } from "../src/harness/drivers.ts";
 import { SessionProcess } from "../src/harness/session-process.ts";
+
+type CliHarnessKind = "claude-code" | "omp";
 
 let dir: string;
 let binary: string;
@@ -26,7 +28,7 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function driverFor(kind: HarnessKind) {
+function driverFor(kind: CliHarnessKind) {
   return createDriver({
     config: parseHarnessConfig({ harness: { kind, model: "moira/strong", systemPrompt: "Answer briefly.", tools: { bash: false, files: false, web: false }, operations: [{ name: "ask", inputSchema: { type: "object" }, outputSchema: { type: "object" }, structured: false }] } }),
     workspace: dir, stateDir: join(dir, "state"), modelBaseUrl: "http://127.0.0.1:15001/v1", mcpServers: [], binary,
@@ -34,7 +36,7 @@ function driverFor(kind: HarnessKind) {
   });
 }
 const factories = { "claude-code": createClaudeSession, omp: createOmpSession };
-function spawnSession(kind: HarnessKind, driver: HarnessDriver, turn: Turn) {
+function spawnSession(kind: CliHarnessKind, driver: HarnessDriver, turn: Turn) {
   const child = new SessionProcess(factories[kind](driver.invocation(turn), turn));
   children.push(child);
   return child;

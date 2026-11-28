@@ -1252,7 +1252,7 @@ describe("tool permission policies (§9.4)", () => {
       tools: { bash: false, files: false, web: false },
       operations: [{ name: "ask", inputSchema: ASK_INPUT, outputSchema: TEXT_OUTPUT, structured: false }],
     };
-    expect(() => parseHarnessConfig({ harness: base })).toThrow(/only supported by the omp harness/);
+    expect(() => parseHarnessConfig({ harness: base })).toThrow(/only supported by the omp and strands harnesses/);
     expect(() =>
       parseHarnessConfig({ harness: { ...base, kind: "omp", systemPrompt: undefined } }),
     ).toThrow(/requires systemPrompt/);

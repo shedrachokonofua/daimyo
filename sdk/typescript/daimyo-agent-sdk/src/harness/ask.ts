@@ -22,7 +22,7 @@ function details(raw: unknown): AskDetails | undefined {
 }
 
 export function askArgs(name: string, args: unknown): AskDetails | undefined {
-  if (name === "mcp__daimyo__ask_user" || name === "mcp__daimyo_ask_user") return details(args);
+  if (name === "mcp__daimyo__ask_user" || name === "mcp__daimyo_ask_user" || name === "daimyo_ask_user" || name === "ask_user") return details(args);
   const r = record(args);
   if (name !== "write" || r?.["path"] !== DEVICE) return undefined;
   const content = r["content"];

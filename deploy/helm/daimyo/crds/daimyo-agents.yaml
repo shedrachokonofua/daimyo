@@ -521,6 +521,7 @@ spec:
                     - claude-code
                     - omp
                     - molecule
+                    - strands
                     type: string
                   maxTurns:
                     description: Maximum agent turns per task.

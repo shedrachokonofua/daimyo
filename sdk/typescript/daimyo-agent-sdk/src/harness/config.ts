@@ -13,8 +13,8 @@
  * CLI's native permission hook calls.
  */
 
-/** The coding-agent CLI the harness runs. */
-export type HarnessKind = "claude-code" | "omp";
+/** The agent harness runtime the agent runs on. */
+export type HarnessKind = "claude-code" | "omp" | "strands";
 
 /** The policy a built-in tool group carries (§9.4). */
 export type ToolPolicyName = "allow" | "deny" | "ask" | "auto";
@@ -88,7 +88,7 @@ export type HarnessConfig = {
   operations: HarnessOperation[];
 };
 
-const KINDS: readonly HarnessKind[] = ["claude-code", "omp"];
+const KINDS: readonly HarnessKind[] = ["claude-code", "omp", "strands"];
 
 function object(value: unknown, what: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -194,8 +194,8 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     if (mode !== "append" && mode !== "replace") {
       throw new Error(`harness config: unknown systemPromptMode ${JSON.stringify(mode)}`);
     }
-    if (mode === "replace" && kind !== "omp") {
-      throw new Error(`harness config: systemPromptMode "replace" is only supported by the omp harness, not ${kind}`);
+    if (mode === "replace" && kind !== "omp" && kind !== "strands") {
+      throw new Error(`harness config: systemPromptMode "replace" is only supported by the omp and strands harnesses, not ${kind}`);
     }
     if (mode === "replace" && systemPrompt === undefined) {
       throw new Error('harness config: systemPromptMode "replace" requires systemPrompt');

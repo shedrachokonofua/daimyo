@@ -1069,7 +1069,8 @@ pub fn capability(compiled: &daimyo_config::CompiledRevision) -> BackgroundJobCa
         Some(
             daimyo_types::crd::HarnessKind::ClaudeCode
             | daimyo_types::crd::HarnessKind::Omp
-            | daimyo_types::crd::HarnessKind::Molecule,
+            | daimyo_types::crd::HarnessKind::Molecule
+            | daimyo_types::crd::HarnessKind::Strands,
         ) => JobKind::NATIVE.to_vec(),
         None => return unsupported,
     };
@@ -2057,6 +2058,15 @@ mod tests {
         );
         assert_eq!(
             capability(&claude).kinds,
+            vec![JobKind::Subagent, JobKind::Command]
+        );
+        let strands = compiled_with(
+            Some(daimyo_types::crd::HarnessKind::Strands),
+            false,
+            spec.clone(),
+        );
+        assert_eq!(
+            capability(&strands).kinds,
             vec![JobKind::Subagent, JobKind::Command]
         );
         // A custom image never advertises support from its kind alone.

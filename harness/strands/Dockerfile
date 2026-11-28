@@ -1,0 +1,63 @@
+# daimyo-harness-strands: the in-process AWS Strands harness runner
+# (`@strands-agents/harness` + `@strands-agents/sdk` on Bun) for declarative
+# agents (spec §6.3).
+#
+# Build from the repository root:
+#   buildah bud -f harness/strands/Dockerfile .
+#
+# Strands talks to the sidecar's model grant through a pass-through proxy on
+# the OpenAI Chat Completions API; no key is ever in the image or the VM.
+# Task pods run as uid 65534 with a read-only root filesystem, so session
+# snapshots, skills and temp files live under /workspace/.daimyo/harness.
+# The `verify` stage runs the real Strands runner end to end against a fake
+# OpenAI Chat Completions server and a fake MCP server.
+
+FROM docker.io/oven/bun:1.4.4-slim AS runtime
+ARG KUBECTL_VERSION=v1.36.5
+ARG TARGETARCH=amd64
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq procps ripgrep \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl"; \
+    curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256"; \
+    echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum -c -; \
+    chmod 0755 /usr/local/bin/kubectl; \
+    kubectl version --client
+
+WORKDIR /opt/daimyo/sdk/typescript/daimyo-agent-sdk
+COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
+RUN bun install --frozen-lockfile --production
+COPY sdk/typescript/daimyo-agent-sdk/src ./src
+
+WORKDIR /opt/daimyo/harness/strands
+COPY harness/strands/package.json harness/strands/bun.lock ./
+RUN bun install --frozen-lockfile --production
+COPY harness/strands/main.ts harness/strands/strands-runner.ts ./
+
+# `tool`: the task's MCP tools from the shell, files by path (spec §9.6).
+RUN printf '#!/bin/sh\nexec bun /opt/daimyo/sdk/typescript/daimyo-agent-sdk/src/tool.ts "$@"\n' > /usr/local/bin/tool \
+    && chmod 0755 /usr/local/bin/tool
+
+RUN mkdir -p /workspace && chown 65534:65534 /workspace
+USER 65534:65534
+ENV HOME=/workspace/.daimyo/harness/home \
+    DAIMYO_WORKSPACE=/workspace \
+    BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+WORKDIR /workspace
+EXPOSE 8080
+CMD ["bun", "/opt/daimyo/harness/strands/main.ts"]
+
+FROM runtime AS verify
+USER root
+COPY sdk/typescript/daimyo-agent-sdk/tests/frames.ts /opt/daimyo/sdk/typescript/daimyo-agent-sdk/tests/frames.ts
+COPY sdk/typescript/daimyo-agent-sdk/tests/fake-openai.ts /opt/daimyo/sdk/typescript/daimyo-agent-sdk/tests/fake-openai.ts
+COPY sdk/typescript/daimyo-agent-sdk/tests/fake-mcp.ts /opt/daimyo/sdk/typescript/daimyo-agent-sdk/tests/fake-mcp.ts
+COPY sdk/typescript/daimyo-agent-sdk/tests/harness-run.ts /opt/daimyo/sdk/typescript/daimyo-agent-sdk/tests/harness-run.ts
+COPY harness/strands/strands-runner.test.ts /opt/daimyo/harness/strands/strands-runner.test.ts
+WORKDIR /opt/daimyo/harness/strands
+RUN HOME=/tmp bun test strands-runner.test.ts \
+    && echo "strands-0.6.0" > /strands-verified
+
+FROM runtime
+COPY --from=verify /strands-verified /opt/daimyo/strands-verified

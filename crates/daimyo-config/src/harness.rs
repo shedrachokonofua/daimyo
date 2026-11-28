@@ -241,11 +241,11 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
     }
 
     if harness.system_prompt_mode == SystemPromptMode::Replace {
-        if harness.kind != HarnessKind::Omp {
+        if !matches!(harness.kind, HarnessKind::Omp | HarnessKind::Strands) {
             conditions.push(not_ready(
                 ConditionReason::HarnessUnsupported,
                 format!(
-                    "harness.systemPromptMode: replace is not supported by the {} harness; only omp supports replacing its built-in template",
+                    "harness.systemPromptMode: replace is not supported by the {} harness; only omp and strands support replacing their built-in prompt",
                     harness.kind
                 ),
             ));

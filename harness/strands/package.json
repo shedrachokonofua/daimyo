@@ -1,0 +1,18 @@
+{
+  "name": "@daimyo/harness-strands",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@strands-agents/harness": "0.6.0",
+    "@strands-agents/sdk": "1.27.0",
+    "ajv": "^8.20.0",
+    "openai": "^6.45.0",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.2",
+    "@types/node": "^26.6.4",
+    "typescript": "^7.0.2"
+  }
+}

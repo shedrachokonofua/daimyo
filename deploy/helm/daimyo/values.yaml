@@ -342,7 +342,7 @@ config:
     runtimeClass: ""
   harness:
     # -- Built-in harness images declarative agents compile onto (spec §6.3),
-    # keyed by kind (`claude-code`, `omp`), each pinned to a digest.
+    # keyed by kind (`claude-code`, `omp`, `strands`), each pinned to a digest.
     # CI publishes `daimyo-harness-<kind>` from `harness/<kind>/Dockerfile`;
     # set the digest of the build to deploy, e.g.
     # `claude-code: registry.gitlab.home.shdr.ch/so/daimyo/daimyo-harness-claude-code@sha256:<hex>`.

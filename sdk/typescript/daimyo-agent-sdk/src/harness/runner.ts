@@ -487,7 +487,7 @@ export async function fetchModelLimits(base: string, timeoutMs: number = MODEL_L
  * is built; `base` defaults to `DAIMYO_MODEL_BASE_URL`.
  */
 export async function resolveModelLimits(config: HarnessConfig, base: string | undefined = modelBaseUrl()): Promise<Map<string, ModelLimits>> {
-  if (config.kind !== "omp" || base === undefined) return new Map();
+  if ((config.kind !== "omp" && config.kind !== "strands") || base === undefined) return new Map();
   return fetchModelLimits(base);
 }
 

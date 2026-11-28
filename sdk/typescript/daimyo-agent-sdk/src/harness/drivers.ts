@@ -150,6 +150,9 @@ export type HarnessDriver = {
 
 /** Builds the driver for `ctx.config.kind`. */
 export function createDriver(ctx: DriverContext): HarnessDriver {
+  if (ctx.config.kind === "strands") {
+    throw new Error('harness kind "strands" runs in-process via harness/strands, not a CLI driver');
+  }
   const driver = ctx.config.kind === "claude-code" ? claudeDriver(ctx) : ompDriver(ctx);
   driver.sessionProtocol = (turn) => ctx.config.kind === "claude-code"
     ? createClaudeSession(driver.invocation(turn), turn, ctx.config.backgroundJobs?.enabled === true)
