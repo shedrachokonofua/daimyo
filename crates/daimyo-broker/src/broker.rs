@@ -467,9 +467,12 @@ impl Broker {
                 &spec.kubernetes,
             ) {
                 (Some(model), None, None, None, None, None, None) => {
-                    let shared_user = {
+                    let (shared_user, team_id) = {
                         let mut conn = store.engine_conn().await?;
-                        session_model_budget(&mut conn, context).await?
+                        (
+                            session_model_budget(&mut conn, context).await?,
+                            org_litellm_team(&mut conn, &context.org).await?,
+                        )
                     };
                     let mut request = ModelKeyRequest::new(
                         model.budget_usd,
@@ -478,6 +481,7 @@ impl Broker {
                         workload_metadata(context),
                     );
                     request.shared_user = shared_user;
+                    request.team_id = team_id;
                     let (key_id, token) = self.models.create(request).await?;
                     recorder
                         .record(store, &spec.name, KIND_MODEL, Some(key_id))
@@ -1053,6 +1057,27 @@ async fn org_git_base_url(conn: &mut PgConnection, org: &OrgName) -> Result<Opti
         .transpose()
         .map_err(|err| BrokerError::Grant(format!("org git baseUrl does not parse: {err}")))?;
     Ok(base)
+}
+
+/// The org's `spec.litellm.team` from the mirrored org row, if it sets one.
+///
+/// Every model key minted for the org's workloads joins that LiteLLM team.
+/// A missing org row or an absent `litellm` section means no team. A
+/// `litellm` section whose team is not a non-empty string fails the mint:
+/// quietly minting without the team would lift the team's model bound.
+async fn org_litellm_team(conn: &mut PgConnection, org: &OrgName) -> Result<Option<String>> {
+    let Some(row) = daimyo_store::orgs::get(conn, org.as_str()).await? else {
+        return Ok(None);
+    };
+    let Some(litellm) = row.spec.get("litellm").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    match litellm.get("team").and_then(serde_json::Value::as_str) {
+        Some(team) if !team.is_empty() => Ok(Some(team.to_owned())),
+        _ => Err(BrokerError::Grant(format!(
+            "org {org} spec.litellm.team is not a non-empty string"
+        ))),
+    }
 }
 
 /// The org's `spec.toolPolicies` from the mirrored org row (§9.4).

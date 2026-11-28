@@ -427,6 +427,82 @@ fn model_grant() -> GrantSpec {
     }
 }
 
+/// Model gateway double that keeps the team of every request it receives.
+#[derive(Default)]
+struct TeamRecordingModels {
+    teams: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+#[async_trait]
+impl ModelKeys for TeamRecordingModels {
+    async fn create(
+        &self,
+        request: ModelKeyRequest,
+    ) -> daimyo_broker::Result<(String, daimyo_broker::SecretString)> {
+        self.teams
+            .lock()
+            .expect("teams")
+            .push(request.team_id.clone());
+        Ok((
+            "model-key".to_owned(),
+            daimyo_broker::SecretString::new("sk-test"),
+        ))
+    }
+
+    async fn delete(&self, _key_id: &str) -> daimyo_broker::Result<()> {
+        Ok(())
+    }
+
+    async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
+
+    async fn user_spend(&self, _user_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
+}
+
+/// The team the broker asked the gateway for when minting one model grant for
+/// an org whose mirrored spec is `spec` (`None`: no org row at all).
+async fn minted_team(spec: Option<Value>) -> Option<String> {
+    let models = Arc::new(TeamRecordingModels::default());
+    let broker = broker_with_providers(models.clone(), Arc::new(secrets()));
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    if let Some(spec) = spec {
+        let mut conn = db.connect().await;
+        daimyo_store::orgs::upsert(&mut conn, "seven30", &spec, 1)
+            .await
+            .expect("org row");
+    }
+    broker
+        .mint(
+            &store,
+            &context(),
+            None,
+            &[model_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .expect("mint");
+    let teams = models.teams.lock().expect("teams").clone();
+    assert_eq!(teams.len(), 1, "one model key is minted");
+    teams.into_iter().next().flatten()
+}
+
+#[tokio::test]
+async fn a_model_key_joins_the_orgs_litellm_team() {
+    let spec = json!({"litellm": {"team": "seven30"}});
+    assert_eq!(minted_team(Some(spec)).await.as_deref(), Some("seven30"));
+}
+
+#[tokio::test]
+async fn an_org_without_a_litellm_team_mints_a_key_without_one() {
+    assert_eq!(minted_team(Some(json!({}))).await, None);
+    assert_eq!(minted_team(None).await, None);
+}
+
 fn broker_with_providers(
     models: Arc<dyn ModelKeys>,
     secrets: Arc<dyn daimyo_broker::SecretStore>,

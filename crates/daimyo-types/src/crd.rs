@@ -401,6 +401,19 @@ pub struct OrgSpec {
     /// token endpoint (§7.6). Absent or empty refuses every exchange.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub token_exchange: Vec<TokenExchangeRule>,
+    /// The org's model-gateway settings (§9.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub litellm: Option<OrgLitellm>,
+}
+
+/// How the org's model keys are minted at LiteLLM (§9.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgLitellm {
+    /// LiteLLM team every model key minted for this org's workloads joins; the
+    /// team's model list bounds what the key can reach. Absent: keys join no
+    /// team.
+    pub team: String,
 }
 
 /// The audience of the Daimyo API's own workload tokens (§7.2). No token is
@@ -2559,6 +2572,31 @@ mod tests {
         // An invalid rule permits nothing, its other audiences included.
         assert!(!into_daimyo.permits("meridian", "daimyo"));
         assert!(!into_daimyo.permits("meridian", "pop"));
+    }
+
+    #[test]
+    fn org_spec_litellm_team_is_optional() {
+        let mut value = json!({
+            "issuers": [],
+            "namespaces": { "config": "org-seven30", "tasks": "seven30-tasks" },
+            "storage": { "bucket": "daimyo-seven30" },
+            "secrets": { "openbaoPath": "orgs/seven30" }
+        });
+        let spec: OrgSpec = serde_json::from_value(value.clone()).unwrap();
+        assert!(spec.litellm.is_none());
+        let rendered = serde_json::to_value(&spec).unwrap();
+        assert!(
+            rendered.get("litellm").is_none(),
+            "litellm must be omitted when unset"
+        );
+
+        value["litellm"] = json!({ "team": "seven30" });
+        let spec: OrgSpec = serde_json::from_value(value).unwrap();
+        assert_eq!(spec.litellm.unwrap().team, "seven30");
+        assert!(
+            serde_json::from_value::<OrgLitellm>(json!({})).is_err(),
+            "litellm without a team is not a configuration"
+        );
     }
 
     #[test]

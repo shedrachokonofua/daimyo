@@ -152,7 +152,7 @@ The controller derives the org from the canonical `org-<org>` config namespace. 
 
 Agent `PUT` supplies the complete existing camelCase `AgentSpec`; `PATCH` applies RFC 7396 JSON Merge Patch to the existing spec. Both flow through the same controller compilation and revision validation as GitOps changes. Accepted writes return `202`, not a promise that compilation succeeded: Agent PUT/PATCH return the same `AgentView` as GET, and callers poll GET for revisions/readiness; Agent DELETE returns an `AgentView` snapshot, while Project DELETE returns `{deleted: true}`. Image digest and attestation requirements are unchanged.
 
-The current `OrgSpec` has no dedicated model allowlist field. Model grant guardrails therefore use the union of `spec.grants[].model.models` from live Agent CRs in the org's config namespace as the fallback allowlist until an authoritative model source is available. An empty union permits no model grants; this is not an unrestricted model catalogue. A requested model grant's `budgetUsd` must be finite, nonnegative, and no greater than `Org.spec.budget.monthlyUsd` when that org limit is set. These checks do not replace controller grant validation or the task admission budget ledger.
+`Org.spec.litellm.team` names the LiteLLM team every model key minted for the org's workloads joins (§9.1); the team's model list, kept at the gateway outside Daimyo, bounds what those keys can reach. Absent, keys join no team. The field is not read by the grant guardrails below. The current `OrgSpec` has no dedicated model allowlist field. Model grant guardrails therefore use the union of `spec.grants[].model.models` from live Agent CRs in the org's config namespace as the fallback allowlist until an authoritative model source is available. An empty union permits no model grants; this is not an unrestricted model catalogue. A requested model grant's `budgetUsd` must be finite, nonnegative, and no greater than `Org.spec.budget.monthlyUsd` when that org limit is set. These checks do not replace controller grant validation or the task admission budget ledger.
 
 Example `Org`:
 
@@ -188,6 +188,9 @@ spec:
   tokenExchange:
     - from: meridian
       to: [deskplane, pop]
+  # Optional (§9.1): the LiteLLM team every model key minted for this org's
+  # workloads joins. Absent, keys join no team.
+  litellm: { team: seven30 }
 ```
 
 Example `Agent`:
@@ -595,6 +598,8 @@ The grants file names the workload it serves: `workload: {kind: "task", id: "<ta
 | `tunnel` | A task token with `aud: <audience>` (`auth: {taskToken: {audience}}`), expiring at task deadline + 5 min | Outbound WebSocket client dialing the tunnel server; no agent-facing endpoint or env var. Reserved loopback ports (15000–15009, 8080) are always refused; optional `ports` allowlist enforced. On stream open, connects `127.0.0.1:<port>` over TCP and pumps data |
 | Daimyo API (implicit) | The task token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <task token>` |
 | `agents` (implicit) | Resolved `calls` from the caller's pinned revision, with the target endpoint's current operation schema and deadline | Built-in MCP server `http://localhost:15006/agents/mcp`, exposed only when at least one call resolves; creates child tasks through the loopback Daimyo API and returns their answers (§11a.8) |
+
+When the org sets `Org.spec.litellm.team`, every `model` key minted for its workloads, tasks and sessions alike, is created with `team_id` set to that team, so LiteLLM enforces the team's model list and the quota router behind it routes only to models the team allows; an org without the field sends no `team_id`. Only the key joins the team: a session's shared budget user (§11a.9) is created without one, and its keys still attach to it. The org row is read from the mirrored `orgs` table at mint time, so a change reaches keys minted after the mirror updates, not keys already issued.
 
 An `mcp` grant may not be named `daimyo` or `agents` (`GrantNameReserved`):
 the sidecar serves its built-in memory MCP server (`memory_search`, §11c.3)

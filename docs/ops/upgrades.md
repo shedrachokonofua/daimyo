@@ -28,6 +28,23 @@ changes; the sidecar and the harness images do not. In order:
    have the origin of `git.defaultBaseUrl`; otherwise the mint fails before
    any GitLab call.
 
+## Org LiteLLM team
+
+Branch `feat/org-litellm-team`, 2026-11-28. SPEC-0001 §9.1: the new optional
+`Org.spec.litellm.team` makes every model key minted for the org's workloads
+join that LiteLLM team (`team_id` on `POST /key/generate`), so the gateway
+enforces the team's model list. No migration, no new configuration value, no
+chart change besides the Org CRD. The server alone changes. In order:
+
+1. **The Org CRD first.** `deploy/helm/daimyo/crds/daimyo-orgs.yaml` gains
+   `spec.litellm`. Apply it as "CRDs" below says. Without it the apiserver
+   prunes the field from an `Org` that sets it.
+2. **The server.** An ordinary rolling upgrade. An older replica ignores the
+   field and mints keys without a team, so set it on an `Org` after the roll
+   completes. The team must already exist in LiteLLM: a key minted for an
+   unknown team is refused by the gateway and the mint fails. Keys already
+   issued keep the team they were minted with.
+
 ## Token exchange
 
 Not released when this was written (branch `feat/token-exchange`,

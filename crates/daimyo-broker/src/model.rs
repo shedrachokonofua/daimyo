@@ -26,6 +26,12 @@ pub struct ModelKeyRequest {
     /// creates that user once and every key of the session attaches to it, so
     /// a renewal cannot reset the cap. The per-key budget still applies.
     pub shared_user: Option<SharedUserBudget>,
+    /// LiteLLM team the key joins (`team_id`).
+    ///
+    /// `None` mints a key outside any team. The team's model list then bounds
+    /// what the key can reach. Only the key joins the team: the shared user
+    /// never does.
+    pub team_id: Option<String>,
 }
 
 impl ModelKeyRequest {
@@ -42,6 +48,7 @@ impl ModelKeyRequest {
             models,
             metadata,
             shared_user: None,
+            team_id: None,
         }
     }
 }
@@ -95,6 +102,8 @@ struct GenerateBody<'a> {
     metadata: &'a BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    team_id: Option<&'a str>,
 }
 /// Body of `POST /user/new` for a budget shared by a session's keys.
 ///
@@ -378,6 +387,7 @@ impl ModelKeys for LiteLlm {
             models: &req.models,
             metadata: &req.metadata,
             user_id: req.shared_user.as_ref().map(|shared| shared.id.as_str()),
+            team_id: req.team_id.as_deref(),
         };
         let response = self
             .http
@@ -726,6 +736,59 @@ mod tests {
             .expect(1)
             .mount(server)
             .await;
+    }
+
+    /// An org's team rides on the key alone: the key attaches to the session
+    /// user, whose `/user/new` body carries no team, and a request without a
+    /// team sends no `team_id` field at all.
+    #[tokio::test]
+    async fn a_team_joins_the_key_and_never_the_shared_user() {
+        let server = MockServer::start().await;
+        let shared = SharedUserBudget {
+            id: "daimyo-session:seven30:ses-1".into(),
+            max_budget: 2.5,
+        };
+        mount_creation(&server, &shared, user(&shared.id, 2.5, 0.0)).await;
+        Mock::given(method("POST"))
+            .and(path("/key/generate"))
+            .and(body_json(json!({
+                "max_budget": 1.0, "duration": "3900s", "models": ["model"], "metadata": {},
+                "user_id": shared.id, "team_id": "seven30"
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"key": "sk-a", "token_id": "tok-a"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
+        let mut team_request = request(Some(shared));
+        team_request.team_id = Some("seven30".into());
+        gateway.create(team_request).await.unwrap();
+    }
+
+    /// Without a team the body has no `team_id` key, not a null one.
+    #[tokio::test]
+    async fn a_request_without_a_team_sends_no_team_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/key/generate"))
+            .and(body_json(json!({
+                "max_budget": 1.0, "duration": "3900s", "models": ["model"], "metadata": {}
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"key": "sk-a", "token_id": "tok-a"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
+        gateway.create(request(None)).await.unwrap();
+        let received = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert!(body.get("team_id").is_none(), "{body}");
     }
 
     /// Two keys of one session create the user once and attach to that same cap.

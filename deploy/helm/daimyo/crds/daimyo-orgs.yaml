@@ -149,6 +149,19 @@ spec:
                       type: string
                     type: array
                 type: object
+              litellm:
+                description: The org's model-gateway settings (§9.1).
+                nullable: true
+                properties:
+                  team:
+                    description: |-
+                      LiteLLM team every model key minted for this org's workloads joins; the
+                      team's model list bounds what the key can reach. Absent: keys join no
+                      team.
+                    type: string
+                required:
+                - team
+                type: object
               namespaces:
                 description: Config and task namespaces.
                 properties:
