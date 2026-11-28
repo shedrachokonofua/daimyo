@@ -335,7 +335,7 @@ export function sanitizeToolName(raw: string): string {
 /**
  * McpClient subclass that:
  * 1. Raises the default 60s request timeout so long approval waits succeed.
- * 2. Raises `listMaxPages` so large paginated gateways (e.g. Meridian) list completely.
+ * 2. Raises `listMaxPages` so large paginated MCP gateways list completely.
  * 3. Sanitizes agent-facing tool names (dots, illegal chars, >64-char names)
  *    in place on the returned `McpTool` instances so `McpClient._serverToolNames`
  *    (keyed by `McpTool` object identity) still dispatches the exact original
@@ -441,9 +441,9 @@ export class OnDemandMcpCatalog {
 
   /**
    * Resolve `(server, tool)` for `mcp_call`. Checks exact `server` first, and if
-   * `server` isn't a catalog server name (e.g. a gateway source name like `"instacart"`
-   * instead of `"meridian"`), falls back to a unique exact match on `tool` or
-   * `${server}_${tool}` across catalog servers.
+   * `server` isn't a catalog server name (e.g. an aggregated upstream source prefix
+   * rather than the gateway grant name), falls back to a unique exact match on
+   * `tool` or `${server}_${tool}` across catalog servers.
    */
   resolve(server: string, toolName: string): OnDemandMcpEntry | undefined {
     const cleanServer = server.trim();
@@ -684,7 +684,7 @@ export class McpCallTool extends Tool {
       properties: {
         server: {
           type: "string",
-          description: `MCP server name as listed by ${MCP_SEARCH_TOOL_NAME} (for example, 'meridian').`,
+          description: `MCP server name as listed by ${MCP_SEARCH_TOOL_NAME}.`,
         },
         tool: {
           type: "string",
@@ -813,8 +813,8 @@ export type BuildStrandsMcpOptions = {
  * - Servers within `directServerMax` (default 45) and the remaining
  *   `directTotalMax` budget (default 115, prioritizing Daimyo's built-in
  *   `daimyo` server first) are registered directly with collision-free naming.
- * - Larger servers (e.g. Meridian) or overflow servers stay live in
- *   `onDemand` and are discovered/invoked via `mcp_search` + `mcp_call`.
+ * - Larger servers or overflow servers stay live in `onDemand` and are
+ *   discovered/invoked via `mcp__daimyo__search_tools` + `mcp__daimyo__call_tool`.
  */
 export async function buildStrandsMcpClients(
   servers: readonly McpServer[],
