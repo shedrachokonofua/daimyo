@@ -1585,6 +1585,30 @@ impl HarnessTools {
     }
 }
 
+/// How [`HarnessSpec::system_prompt`] combines with the harness CLI's built-in
+/// system prompt (§6.3).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum SystemPromptMode {
+    /// Append `systemPrompt` after the harness CLI's built-in prompt (default).
+    #[default]
+    Append,
+    /// Replace the harness CLI's built-in coding persona with `systemPrompt`
+    /// plus a minimal runtime frame (supported by the `omp` harness).
+    Replace,
+}
+
+impl SystemPromptMode {
+    /// True for the default [`SystemPromptMode::Append`] variant, used to omit
+    /// the field when serializing default specs.
+    #[must_use]
+    pub fn is_append(&self) -> bool {
+        matches!(self, Self::Append)
+    }
+}
+
 /// A declarative agent running a coding-agent CLI on a harness image (§6.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1600,9 +1624,18 @@ pub struct HarnessSpec {
     pub image: Option<String>,
     /// Model alias resolved by the agent's model grant (LiteLLM).
     pub model: String,
-    /// System prompt appended to the harness's own.
+    /// System prompt appended to (or, with `systemPromptMode: replace`,
+    /// replacing) the harness's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<PromptSource>,
+    /// How `systemPrompt` combines with the harness's built-in prompt
+    /// (`append` or `replace`); defaults to `append`.
+    #[serde(default, skip_serializing_if = "SystemPromptMode::is_append")]
+    pub system_prompt_mode: SystemPromptMode,
+    /// IANA timezone (e.g. `America/Toronto`) exposed as `TZ` to the harness
+    /// process; defaults to the container timezone (UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     /// Skills: directories under `skills/` in the pinned ConfigBundle version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
@@ -2950,7 +2983,34 @@ spec:
                 key: "prompt.md".to_owned(),
             }))
         );
+        assert_eq!(harness.system_prompt_mode, SystemPromptMode::Append);
+        assert_eq!(harness.timezone, None);
         assert_eq!(harness.tools, HarnessTools::default(), "tools default off");
+        let serialized = serde_json::to_value(&harness).unwrap();
+        assert!(
+            serialized.get("systemPromptMode").is_none(),
+            "default append mode is omitted when serializing"
+        );
+        assert!(serialized.get("timezone").is_none());
+    }
+
+    #[test]
+    fn harness_system_prompt_mode_replace_and_timezone_round_trip() {
+        let harness: HarnessSpec = serde_json::from_value(json!({
+            "kind": "omp",
+            "model": "moira/strong",
+            "systemPrompt": "You are Orion.",
+            "systemPromptMode": "replace",
+            "timezone": "America/Toronto"
+        }))
+        .unwrap();
+        assert_eq!(harness.system_prompt_mode, SystemPromptMode::Replace);
+        assert_eq!(harness.timezone.as_deref(), Some("America/Toronto"));
+        let serialized = serde_json::to_value(&harness).unwrap();
+        assert_eq!(serialized["systemPromptMode"], "replace");
+        assert_eq!(serialized["timezone"], "America/Toronto");
+        let reparsed: HarnessSpec = serde_json::from_value(serialized).unwrap();
+        assert_eq!(reparsed, harness);
     }
 
     #[test]

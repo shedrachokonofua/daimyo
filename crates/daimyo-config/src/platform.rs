@@ -213,6 +213,8 @@ fn memory_agent_spec(
             image: None,
             model: model.to_owned(),
             system_prompt: Some(PromptSource::Inline(prompt.to_owned())),
+            system_prompt_mode: Default::default(),
+            timezone: None,
             skills: Vec::new(),
             agents: Vec::new(),
             tools: HarnessTools {

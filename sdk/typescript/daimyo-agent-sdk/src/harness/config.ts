@@ -62,6 +62,9 @@ export type HarnessOperation = {
   promptTemplate?: string;
 };
 
+/** How `systemPrompt` combines with the harness CLI's built-in prompt. */
+export type SystemPromptMode = "append" | "replace";
+
 /** The rendered harness config. */
 export type HarnessConfig = {
   kind: HarnessKind;
@@ -70,6 +73,10 @@ export type HarnessConfig = {
   /** Model slots the revision pins (§6.3); unset slots stay on `model`. */
   models?: HarnessModelSlots;
   systemPrompt?: string;
+  /** Whether `systemPrompt` appends to or replaces the built-in coding prompt (default `append`). */
+  systemPromptMode?: SystemPromptMode;
+  /** IANA timezone exposed as `TZ` to the harness process. */
+  timezone?: string;
   /** Skill name → relative path → file text; each has a `SKILL.md`. */
   skills: Record<string, Record<string, string>>;
   /** omp task-agent definition name → markdown (`agents/<name>.md` of the bundle); omp only. */
@@ -180,6 +187,28 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     throw new Error("harness config: maxTurns must be a positive integer");
   }
   const systemPrompt = harness["systemPrompt"];
+  const rawSystemPromptMode = harness["systemPromptMode"];
+  let systemPromptMode: SystemPromptMode | undefined;
+  if (rawSystemPromptMode !== undefined) {
+    const mode = string(rawSystemPromptMode, "systemPromptMode");
+    if (mode !== "append" && mode !== "replace") {
+      throw new Error(`harness config: unknown systemPromptMode ${JSON.stringify(mode)}`);
+    }
+    if (mode === "replace" && kind !== "omp") {
+      throw new Error(`harness config: systemPromptMode "replace" is only supported by the omp harness, not ${kind}`);
+    }
+    if (mode === "replace" && systemPrompt === undefined) {
+      throw new Error('harness config: systemPromptMode "replace" requires systemPrompt');
+    }
+    systemPromptMode = mode;
+  }
+  const rawTimezone = harness["timezone"];
+  let timezone: string | undefined;
+  if (rawTimezone !== undefined) {
+    const tz = string(rawTimezone, "timezone");
+    if (tz.trim() === "") throw new Error("harness config: timezone must be a non-empty string");
+    timezone = tz;
+  }
   let models: HarnessModelSlots | undefined;
   if (harness["models"] !== undefined) {
     const slots = object(harness["models"], "models");
@@ -208,6 +237,8 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     model: string(harness["model"], "model"),
     models,
     systemPrompt: systemPrompt === undefined ? undefined : string(systemPrompt, "systemPrompt"),
+    systemPromptMode,
+    timezone,
     skills,
     agents,
     backgroundJobs: parsedBackgroundJobs,

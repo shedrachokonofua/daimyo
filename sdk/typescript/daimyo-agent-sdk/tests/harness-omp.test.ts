@@ -107,6 +107,41 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
     expect(JSON.stringify((fake as FakeOpenAI).calls()[0]?.body["messages"])).toContain("You research topics and write cited reports.");
   }, 60_000);
 
+  test("systemPromptMode replace puts the prompt at position 0 without coding instructions or duplication", async () => {
+    fake = startFakeOpenAI(() => ({ kind: "text", text: "done" }));
+    workspace = mkdtempSync(join(tmpdir(), "daimyo-harness-omp-"));
+    const customPrompt = 'You are Orion. Literal braces stay verbatim: {"a":{"b":1}}.';
+    const agent = createHarnessAgent({
+      config: parseHarnessConfig({
+        harness: {
+          kind: "omp",
+          systemPrompt: customPrompt,
+          systemPromptMode: "replace",
+          timezone: "America/Toronto",
+          model: "moira/flash",
+          tools: { bash: true, files: true, web: false },
+          maxTurns: 3,
+          operations: [{ name: "ask", inputSchema: { type: "object" }, outputSchema: { type: "object" }, structured: false }],
+        },
+      }),
+      workspace,
+      modelBaseUrl: fake.url,
+      env: { PATH: process.env["PATH"], HOME: workspace },
+    });
+    const outcome = await runTask(agent, "ask", { prompt: "hi" });
+    expect(outcome.state).toBe("completed");
+    const messages = (fake.calls()[0]?.body["messages"] ?? []) as Array<{ role?: string; content?: unknown }>;
+    const systemText = messages
+      .filter((m) => m.role === "system" || m.role === "developer")
+      .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+      .join("\n");
+    expect(systemText.trimStart().startsWith(customPrompt)).toBe(true);
+    expect(systemText.split(customPrompt).length - 1).toBe(1);
+    expect(systemText).not.toContain("You are omp's trusted coding assistant");
+    expect(systemText).not.toContain("MUST verify significant behavioral changes");
+    expect(systemText).not.toContain("report_tool_issue");
+  }, 60_000);
+
   /** A review verdict, the way Cicada's lenses declare theirs. */
   const VERDICT = {
     type: "object",

@@ -57,6 +57,9 @@ type Overrides = {
   tools?: { bash?: unknown; files?: unknown; web?: unknown };
   maxTurns?: number;
   backgroundJobs?: { enabled: boolean; budgetUsd: number };
+  systemPrompt?: string;
+  systemPromptMode?: "append" | "replace";
+  timezone?: string;
 };
 
 /** The rendered §6.3 researcher config for `kind`. */
@@ -65,7 +68,9 @@ function harnessConfig(kind: HarnessKind = "claude-code", overrides: Overrides =
     harness: {
       kind,
       model: "moira/strong",
-      systemPrompt: "You research topics and write cited reports.",
+      systemPrompt: overrides.systemPrompt ?? "You research topics and write cited reports.",
+      ...(overrides.systemPromptMode === undefined ? {} : { systemPromptMode: overrides.systemPromptMode }),
+      ...(overrides.timezone === undefined ? {} : { timezone: overrides.timezone }),
       skills: { "deep-research": { "SKILL.md": "---\nname: deep-research\n---\nSearch widely.", "refs/a.md": "a" } },
       tools: overrides.tools ?? { bash: true, files: true, web: true },
       maxTurns: overrides.maxTurns ?? 200,
@@ -1204,5 +1209,52 @@ describe("tool permission policies (§9.4)", () => {
       web: { enabled: true, policy: "allow" },
     });
     expect(call?.env["DAIMYO_PERMISSION_URL"]).toBeUndefined();
+  });
+
+  test("omp systemPromptMode replace swaps the template, disables coding defaults, and sets TZ", async () => {
+    await run(
+      agentFor(`${FIXTURES}/pi-omp.jsonl`, {
+        kind: "omp",
+        systemPrompt: "You are Orion, a personal assistant.",
+        systemPromptMode: "replace",
+        timezone: "America/Toronto",
+      }),
+      { prompt: "Hello" },
+    );
+    const [call] = recorded();
+    const templateFlag = call?.argv.find((arg) => arg.startsWith("--system-prompt-template="));
+    const appendFlag = call?.argv.find((arg) => arg.startsWith("--append-system-prompt="));
+    expect(templateFlag).toBeDefined();
+    expect(appendFlag).toBeDefined();
+    const templateText = readFileSync(templateFlag!.slice("--system-prompt-template=".length), "utf-8");
+    expect(templateText.startsWith("{{appendPrompt}}")).toBe(true);
+    expect(templateText).toContain("xd://");
+    expect(templateText).not.toContain("trusted coding assistant");
+    expect(readFileSync(appendFlag!.slice("--append-system-prompt=".length), "utf-8")).toBe(
+      "You are Orion, a personal assistant.",
+    );
+    const configYml = readFileSync(join(dir, "workspace", ".daimyo", "harness", "omp", "config.yml"), "utf-8");
+    expect(configYml).toContain("personality: none");
+    expect(configYml).toContain("encourageEdits: false");
+    expect(configYml).toContain("autoqa: false");
+    expect(configYml).toContain('- "reviewer"');
+    expect(configYml).toContain('- "security-reviewer"');
+    expect(call?.env["PI_AUTO_QA"]).toBe("0");
+    expect(call?.env["TZ"]).toBe("America/Toronto");
+  });
+
+  test("parseHarnessConfig rejects replace mode on claude-code or without systemPrompt", () => {
+    const base = {
+      kind: "claude-code",
+      model: "moira/strong",
+      systemPrompt: "Custom prompt",
+      systemPromptMode: "replace",
+      tools: { bash: false, files: false, web: false },
+      operations: [{ name: "ask", inputSchema: ASK_INPUT, outputSchema: TEXT_OUTPUT, structured: false }],
+    };
+    expect(() => parseHarnessConfig({ harness: base })).toThrow(/only supported by the omp harness/);
+    expect(() =>
+      parseHarnessConfig({ harness: { ...base, kind: "omp", systemPrompt: undefined } }),
+    ).toThrow(/requires systemPrompt/);
   });
 });

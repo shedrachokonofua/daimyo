@@ -41,7 +41,7 @@ const persistentKind: "claude" | "omp" | undefined = argv.includes("rpc") ? "omp
 // records carry is computed once and shared by the boot and prompt records.
 const recordedEnv: Record<string, string> = {};
 for (const [key, value] of Object.entries(process.env)) {
-  if (value !== undefined && /^(ANTHROPIC_|CLAUDE_|MCP_|PI_|DAIMYO_|DISABLE_|HOME$|TMPDIR$)/.test(key)) recordedEnv[key] = value;
+  if (value !== undefined && /^(ANTHROPIC_|CLAUDE_|MCP_|PI_|DAIMYO_|DISABLE_|HOME$|TMPDIR$|TZ$)/.test(key)) recordedEnv[key] = value;
 }
 if (persistentKind !== undefined) {
   const emit = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);

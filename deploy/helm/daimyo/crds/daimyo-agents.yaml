@@ -561,8 +561,24 @@ spec:
                       type: string
                     type: array
                   systemPrompt:
-                    description: System prompt appended to the harness's own.
+                    description: |-
+                      System prompt appended to (or, with `systemPromptMode: replace`,
+                      replacing) the harness's own.
                     x-kubernetes-preserve-unknown-fields: true
+                  systemPromptMode:
+                    description: |-
+                      How `systemPrompt` combines with the harness's built-in prompt
+                      (`append` or `replace`); defaults to `append`.
+                    enum:
+                    - append
+                    - replace
+                    type: string
+                  timezone:
+                    description: |-
+                      IANA timezone (e.g. `America/Toronto`) exposed as `TZ` to the harness
+                      process; defaults to the container timezone (UTC).
+                    nullable: true
+                    type: string
                   tools:
                     default:
                       bash: false

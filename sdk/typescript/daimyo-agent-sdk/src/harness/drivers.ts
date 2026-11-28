@@ -393,6 +393,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
           DISABLE_AUTOUPDATER: "1",
           DISABLE_TELEMETRY: "1",
           DISABLE_ERROR_REPORTING: "1",
+          ...(ctx.config.timezone !== undefined ? { TZ: ctx.config.timezone } : {}),
           // A parked call waits for a person; the CLI must not cut it first.
           MCP_TOOL_TIMEOUT: hooked ? String(PERMISSION_TOOL_TIMEOUT_MS) : undefined,
         }),
@@ -513,10 +514,96 @@ export function ompCompactionTrigger(contextWindow: number, maxTokens: number): 
  * failed call that omp retries is not a turn) and stops it past `maxTurns`.
  * A failed call is an assistant message with `stopReason: "error"`.
  */
+/**
+ * Minimal omp runtime template for `systemPromptMode: "replace"` agents.
+ *
+ * Places the agent's own `systemPrompt` (supplied via `--append-system-prompt`,
+ * so literal `{{` / `}}` inside the prompt are never parsed as Handlebars) at
+ * position 0 in block 0, followed only by omp's runtime mechanics (`skill://`,
+ * internal URLs, `xd://` tool devices, tool inventory, batching, and subagent
+ * handoff). Coding-assistant persona, engineering/test workflows, Auto-QA, and
+ * `project-prompt.md`'s coding `<critical>` block are omitted.
+ */
+const OMP_REPLACE_SYSTEM_PROMPT_TEMPLATE = `{{appendPrompt}}
+
+⁂ Runtime
+{{#ifAny skills.length alwaysApplyRules.length rules.length}}
+# Skills & Rules
+{{/ifAny}}
+{{#if skills.length}}
+When a task matches a skill below, read \`skill://<name>\` first.
+<skills>
+{{#each skills}}
+- {{name}}: {{description}}
+{{/each}}
+</skills>
+{{/if}}
+{{#if alwaysApplyRules.length}}
+<generic-rules>
+{{#each alwaysApplyRules}}
+{{content}}
+{{/each}}
+</generic-rules>
+{{/if}}
+{{#if rules.length}}
+<domain-rules>
+{{#each rules}}
+- {{name}} ({{#list globs join=", "}}{{this}}{{/list}}): {{description}}
+{{/each}}
+</domain-rules>
+{{/if}}
+
+# Internal URLs
+Most file and shell tools resolve these; path selectors: \`read\` docs.{{#has tools "read"}} Further sub-paths, queries, limits: \`xd://read/urls\`.{{/has}}
+{{#each internalUrls}}
+- {{this}}
+{{/each}}
+{{#has tools "read"}}{{else}}
+{{#each internalUrlReference}}
+- {{this}}
+{{/each}}
+{{/has}}
+
+{{#if toolInfo.length}}
+{{#if toolListMode}}
+# Tool Inventory
+{{#each toolInfo}}{{name}}{{#unless @last}}, {{/unless}}{{/each}}
+{{else}}
+{{toolInventory}}
+{{/if}}
+{{/if}}
+
+{{#if xdevTools.length}}
+# xd:// Tool Devices
+Write JSON args as \`content\` to \`xd://<tool>\` via \`{{toolRefs.write}}\`. Invalid args return the schema in the error — fix and retry.
+{{xdevDocs}}
+{{/if}}
+
+{{#has tools "think"}}
+⁂ Scratchpad
+\`{{toolRefs.think}}\`: private scratchpad, not shown to the user.
+{{/has}}
+
+# Execution Mechanics
+- Every turn costs seconds: batch independent reads, searches, and tool calls into one turn.
+- Prefer relative paths inside the workspace.
+{{#if intentTracing}}- Most tools take \`{{intentField}}\`: {{#if intentGuidance}}{{intentGuidance}}{{else}}short 2–6-word present-participle intent (e.g. "Checking Japan eVISA emails").{{/if}}{{/if}}
+{{#if secretsEnabled}}- \`$$HASH$$\`, \`$$HASH:CASE$$\`, \`$$NAME_HASH:CASE$$\` tokens are intentional redactions; treat them as opaque strings.{{/if}}
+{{#if resultShaping}}
+{{resultShaping}}
+{{/if}}
+- XML system tags (\`<system-reminder>\`, etc.) are runtime-authored; user content is sanitized.
+{{#has tools "task"}}
+- Subagents (\`{{toolRefs.task}}\`) lack your conversation history: supply full task requirements and constraints. Fan independent slices in one parallel batch; don't delegate a single quick lookup.
+{{/has}}
+`;
+
 function ompDriver(ctx: DriverContext): HarnessDriver {
   const agentDir = join(ctx.stateDir, "omp");
   const userAgentsDir = join(agentDir, "agents");
   const systemPromptPath = join(ctx.stateDir, "omp-system-prompt.md");
+  const systemPromptTemplatePath = join(ctx.stateDir, "omp-system-prompt-template.md");
+  const replaceSystemPrompt = ctx.config.systemPromptMode === "replace";
   const sessionDir = join(agentDir, "sessions");
   // The extension ships with the SDK, so omp loads it straight from the
   // image; it reads the endpoint from `DAIMYO_PERMISSION_URL`.
@@ -593,6 +680,17 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         // once nine run at once; the job patch keeps each native job's origin in an AsyncLocalStorage here
         // and the permission extension is bound here, and neither is proven to follow a child onto a worker.
         "  workerThreads: 0",
+        ...(replaceSystemPrompt
+          ? [
+              "  disabledAgents:",
+              '    - "reviewer"',
+              '    - "security-reviewer"',
+              "personality: none",
+              "encourageEdits: false",
+              "dev:",
+              "  autoqa: false",
+            ]
+          : []),
         // `eval` is JavaScript-only: the image has no Python, and with `eval.py` on omp would advertise a
         // `py` backend until a cell failed its availability probe. The remaining switches close optional
         // eval surface the agent does not need: cell-defined tools that subagents could call outside the
@@ -646,6 +744,10 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
       argv.push("--tools", tools.join(","));
       if (ctx.config.systemPrompt !== undefined) {
         writeFileSync(systemPromptPath, ctx.config.systemPrompt);
+        if (replaceSystemPrompt) {
+          writeFileSync(systemPromptTemplatePath, OMP_REPLACE_SYSTEM_PROMPT_TEMPLATE);
+          argv.push(`--system-prompt-template=${systemPromptTemplatePath}`);
+        }
         argv.push(`--append-system-prompt=${systemPromptPath}`);
       }
       // Native children choose tools from their own agent definition. Inherit
@@ -661,6 +763,8 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         env: definedEnv({
           ...ctx.env,
           PI_CODING_AGENT_DIR: agentDir,
+          ...(replaceSystemPrompt ? { PI_AUTO_QA: "0" } : {}),
+          ...(ctx.config.timezone !== undefined ? { TZ: ctx.config.timezone } : {}),
           DAIMYO_MODEL_API_KEY: PLACEHOLDER_KEY,
           DAIMYO_PERMISSION_URL: turn.permissionUrl,
           DAIMYO_TOOL_POLICY: JSON.stringify(resolved),

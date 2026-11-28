@@ -1499,6 +1499,8 @@ mod tests {
             system_prompt: Some(PromptSource::Inline(
                 "You research topics and write cited reports.".to_owned(),
             )),
+            system_prompt_mode: Default::default(),
+            timezone: None,
             skills: Vec::new(),
             agents: Vec::new(),
             tools: HarnessTools {
@@ -1982,6 +1984,56 @@ mod tests {
             prompt_ref_message(&forbidden),
             "system prompt configmap d-no-such-cm/prompt.md could not be read: \
              org qa has no config-namespace RBAC; add it to orgs[] (daimyo-server may not read ConfigMaps in org-qa: 403 Forbidden)"
+        );
+    }
+
+    #[tokio::test]
+    async fn system_prompt_mode_replace_and_timezone_compile_and_validate() {
+        let mut spec = harness_agent();
+        let harness = spec.harness.as_mut().unwrap();
+        harness.kind = HarnessKind::Omp;
+        harness.image = Some(format!("registry.example/daimyo-harness-omp@{DIGEST}"));
+        harness.system_prompt_mode = daimyo_types::crd::SystemPromptMode::Replace;
+        harness.timezone = Some("America/Toronto".to_owned());
+        let compiled = compile(&spec)
+            .await
+            .expect("omp replace + valid timezone compiles");
+        let rendered = &compiled.config_contents["harness"];
+        assert_eq!(rendered["systemPromptMode"], "replace");
+        assert_eq!(rendered["timezone"], "America/Toronto");
+
+        // Non-omp harnesses reject replace mode.
+        let mut claude = spec.clone();
+        claude.harness.as_mut().unwrap().kind = HarnessKind::ClaudeCode;
+        claude.harness.as_mut().unwrap().image = None;
+        let err = compile(&claude)
+            .await
+            .expect_err("claude-code rejects replace");
+        assert!(
+            err.iter()
+                .any(|c| c.message.contains("systemPromptMode: replace"))
+        );
+
+        // Replace mode requires systemPrompt.
+        let mut no_prompt = spec.clone();
+        no_prompt.harness.as_mut().unwrap().system_prompt = None;
+        let err = compile(&no_prompt)
+            .await
+            .expect_err("replace requires systemPrompt");
+        assert!(
+            err.iter()
+                .any(|c| c.message.contains("requires harness.systemPrompt"))
+        );
+
+        // Invalid IANA timezone is rejected.
+        let mut bad_tz = spec;
+        bad_tz.harness.as_mut().unwrap().timezone = Some("Not/AZone".to_owned());
+        let err = compile(&bad_tz)
+            .await
+            .expect_err("invalid timezone rejected");
+        assert!(
+            err.iter()
+                .any(|c| c.message.contains("not an IANA timezone"))
         );
     }
 

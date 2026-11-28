@@ -923,3 +923,33 @@
  	/** Drop queued entries. With `kind`, drop only that kind's entries (leaving
  	 *  any pending idle-flush for other kinds intact); otherwise drop everything. */
  	clear(kind?: string): void {
+--- a/src/prompts/system/project-prompt.md
++++ b/src/prompts/system/project-prompt.md
+@@ -51,6 +51,7 @@
+ {{/if}}
+ </project-context>
+ 
++{{#unless customSystemPromptTemplate}}
+ <critical>
+ - Each response MUST advance the task; completion only stopping condition.
+ - MUST default to informed action; do not ask for confirmation when tools or repo context can answer.
+@@ -64,3 +65,4 @@
+ {{#if appendPrompt}}
+ {{appendPrompt}}
+ {{/if}}
++{{/unless}}
+--- a/src/system-prompt.ts
++++ b/src/system-prompt.ts
+@@ -1184,7 +1184,11 @@
+ 	// different directories share the static prefix and the Anthropic head
+ 	// cache breakpoint lands right before this block.
+ 	const projectPrompt = trimTracked(
+-		prompt.renderTracked(projectPromptTemplate, { ...data, activeRepoContext: activeRepoContextPrompt }, sourceItems),
++		prompt.renderTracked(
++			projectPromptTemplate,
++			{ ...data, activeRepoContext: activeRepoContextPrompt, customSystemPromptTemplate: resolvedSystemPromptTemplate !== undefined },
++			sourceItems,
++		),
+ 	);
+ 	if (projectPrompt.text) {
+ 		sources.push(...trackedSources(projectPrompt, systemPrompt.length, sourceIdentities));

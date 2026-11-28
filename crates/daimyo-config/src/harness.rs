@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use daimyo_types::crd::{AgentSpec, Condition, HarnessKind, HarnessSpec, PromptSource};
+use daimyo_types::crd::{
+    AgentSpec, Condition, HarnessKind, HarnessSpec, PromptSource, SystemPromptMode,
+};
 
 use crate::compile::{CompiledOperation, ConditionReason, SchemaResolver, not_ready};
 
@@ -238,6 +240,33 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
         ));
     }
 
+    if harness.system_prompt_mode == SystemPromptMode::Replace {
+        if harness.kind != HarnessKind::Omp {
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                format!(
+                    "harness.systemPromptMode: replace is not supported by the {} harness; only omp supports replacing its built-in template",
+                    harness.kind
+                ),
+            ));
+        }
+        if harness.system_prompt.is_none() {
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                "harness.systemPromptMode: replace requires harness.systemPrompt".to_owned(),
+            ));
+        }
+    }
+
+    if let Some(timezone) = &harness.timezone
+        && daimyo_cron::Schedule::parse("0 0 * * *", timezone).is_err()
+    {
+        conditions.push(not_ready(
+            ConditionReason::HarnessUnsupported,
+            format!("harness.timezone {timezone:?} is not an IANA timezone"),
+        ));
+    }
+
     if harness.kind.is_molecule() {
         conditions.extend(
             molecule_unsupported(agent, harness)
@@ -396,6 +425,12 @@ fn document(
     };
     if let Some(prompt) = prompt {
         document["systemPrompt"] = Value::String(prompt);
+    }
+    if harness.system_prompt_mode == SystemPromptMode::Replace {
+        document["systemPromptMode"] = Value::String("replace".to_owned());
+    }
+    if let Some(timezone) = &harness.timezone {
+        document["timezone"] = Value::String(timezone.clone());
     }
     if !skills.is_empty() {
         document["skills"] = Value::Object(skills);
