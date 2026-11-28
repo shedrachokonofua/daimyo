@@ -10,6 +10,7 @@ pub mod datasets;
 pub mod files;
 pub mod managed;
 pub mod mcp;
+pub mod me;
 pub mod memory;
 pub mod meta;
 pub mod metrics;
@@ -366,6 +367,12 @@ fn mcp_routes() -> Routes {
     )
 }
 
+/// `/v1/me/orgs` names no org, so it cannot go through the per-org bearer
+/// check: it runs that check itself against every org.
+fn me_routes() -> Routes {
+    Routes::new().route("/v1/me/orgs", get(me::list_my_orgs))
+}
+
 /// The routes outside the authentication layer.
 fn public_routes() -> Routes {
     Routes::new()
@@ -397,6 +404,7 @@ pub fn mounted_paths() -> Vec<&'static str> {
     [
         authenticated_routes(std::time::Duration::from_secs(15), sessions::LOG_BACKSTOP),
         mcp_routes(),
+        me_routes(),
         public_routes(),
     ]
     .into_iter()
@@ -436,6 +444,7 @@ pub fn router_with_session_ping(
     let routes = Router::new()
         .merge(api)
         .merge(mcp_routes().router)
+        .merge(me_routes().router)
         .merge(public_routes().router)
         .fallback(no_route)
         .with_state(shared);

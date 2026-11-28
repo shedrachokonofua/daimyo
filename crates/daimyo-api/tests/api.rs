@@ -157,6 +157,11 @@ impl TestIssuer {
 
     /// Mints a token for `user` with `groups`.
     fn token(&self, user: &str, groups: &[&str]) -> String {
+        self.token_expiring(user, groups, chrono::Utc::now().timestamp() + 600)
+    }
+
+    /// Mints a token for `user` with `groups` that expires at `exp`.
+    fn token_expiring(&self, user: &str, groups: &[&str], exp: i64) -> String {
         let header = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&json!({"alg": "ES256", "typ": "JWT", "kid": "test"})).unwrap(),
         );
@@ -166,7 +171,7 @@ impl TestIssuer {
                 "aud": "daimyo",
                 "sub": format!("user:{user}"),
                 "preferred_username": user,
-                "exp": chrono::Utc::now().timestamp() + 600,
+                "exp": exp,
                 "groups": groups,
             }))
             .unwrap(),
@@ -7729,4 +7734,119 @@ fn standalone_schedule_openapi_overlap_is_optional() {
     assert!(required.contains(&json!("target")));
     assert!(required.contains(&json!("cron")));
     assert!(!required.contains(&json!("overlap")));
+}
+
+/// Writes `org`, trusting the fixture issuer; `required` is the issuer's
+/// `requiredClaims`, when it has any.
+async fn put_org_requiring(fixture: &Fixture, org: &str, required: Option<Value>) {
+    let name = OrgName::new(org).unwrap();
+    let mut issuer = json!({
+        "issuer": fixture.issuer_url().as_str(),
+        "audiences": ["daimyo"],
+        "principal": { "claim": "preferred_username", "prefix": "user:" },
+        "groups": { "claim": "groups" },
+    });
+    if let Some(required) = required {
+        issuer["requiredClaims"] = required;
+    }
+    let mut tx = fixture.store.org_tx(&name).await.expect("org tx");
+    daimyo_store::orgs::upsert(
+        &mut tx,
+        org,
+        &json!({
+            "issuers": [issuer],
+            "namespaces": { "config": format!("org-{org}"), "tasks": format!("{org}-tasks") },
+            "quotas": { "concurrentTasks": 10 },
+            "storage": { "bucket": "daimyo-dev" },
+            "secrets": { "openbaoPath": format!("kv/daimyo/{org}") },
+        }),
+        2,
+    )
+    .await
+    .expect("the org is written");
+    tx.commit().await.expect("commit");
+}
+
+/// Three orgs trust one issuer, scoped by the `groups` claim: `seven30` to
+/// `devs`, `other` to the glob `dev*`, `third` to `ops`.
+async fn scoped_orgs(fixture: &Fixture) {
+    put_org_requiring(fixture, ORG, Some(json!({ "groups": "devs" }))).await;
+    put_org_requiring(fixture, OTHER, Some(json!({ "groups": "dev*" }))).await;
+    put_org_requiring(fixture, "third", Some(json!({ "groups": "ops" }))).await;
+}
+
+const ME_ORGS: &str = "/v1/me/orgs";
+
+#[tokio::test]
+async fn me_orgs_lists_exactly_the_orgs_that_admit_the_token() {
+    let fixture = Fixture::new().await;
+    scoped_orgs(&fixture).await;
+    let token = fixture.issuer.token("alice", &["offline_access", "devs"]);
+    let response = fixture
+        .call(request("GET", ME_ORGS, Some(&token), None))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await,
+        json!({ "orgs": [
+            { "name": "other", "principal": "user:alice" },
+            { "name": "seven30", "principal": "user:alice" },
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn me_orgs_is_empty_when_no_org_admits_the_token() {
+    let fixture = Fixture::new().await;
+    scoped_orgs(&fixture).await;
+    let token = fixture.issuer.token("alice", &["nobody"]);
+    let response = fixture
+        .call(request("GET", ME_ORGS, Some(&token), None))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await, json!({ "orgs": [] }));
+}
+
+#[tokio::test]
+async fn me_orgs_refuses_a_token_that_is_missing_malformed_expired_or_badly_signed() {
+    let fixture = Fixture::new().await;
+    let good = fixture.issuer.token("alice", &[]);
+    let expired =
+        fixture
+            .issuer
+            .token_expiring("alice", &[], chrono::Utc::now().timestamp() - 3600);
+    let mut forged = good.clone();
+    forged.truncate(forged.len() - 4);
+    forged.push_str("AAAA");
+    for token in [None, Some("not-a-jwt"), Some(&*expired), Some(&*forged)] {
+        assert_problem(
+            fixture.call(request("GET", ME_ORGS, token, None)).await,
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+        )
+        .await;
+    }
+    // The untampered token is admitted by both seeded orgs.
+    let response = fixture
+        .call(request("GET", ME_ORGS, Some(&good), None))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await["orgs"].as_array().map(Vec::len),
+        Some(2)
+    );
+}
+
+#[tokio::test]
+async fn me_orgs_lists_only_the_org_of_a_workload_token() {
+    let fixture = Fixture::new().await;
+    let token = fixture.task_token(OTHER, &TaskId::generate()).await;
+    let response = fixture
+        .call(request("GET", ME_ORGS, Some(&token), None))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let orgs = body["orgs"].as_array().expect("orgs");
+    assert_eq!(orgs.len(), 1, "{body}");
+    assert_eq!(orgs[0]["name"], OTHER);
 }

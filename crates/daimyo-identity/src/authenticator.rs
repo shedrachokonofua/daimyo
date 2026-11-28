@@ -539,16 +539,26 @@ fn map_external(
 ///
 /// A pattern without wildcards requires an exact match; `*` matches any task
 /// of characters and `?` any single character, so one shared issuer (e.g.
-/// GitLab) can be scoped per org (`namespace_path: "seven30*"`). A missing
-/// or non-string claim, or a value the pattern does not match, rejects the
-/// token as if the issuer were untrusted.
+/// GitLab) can be scoped per org (`namespace_path: "seven30*"`). When the
+/// claim is an array of strings (e.g. `groups`), the entry matches if ANY
+/// element matches the pattern. A missing claim, a claim that is neither a
+/// string nor an array of strings, or a value the pattern does not match,
+/// rejects the token as if the issuer were untrusted.
 fn check_required_claims(claims: &Value, required: &[(String, String)]) -> Result<(), AuthError> {
     for (claim, pattern) in required {
-        let value = claims
-            .get(claim)
-            .and_then(Value::as_str)
-            .ok_or(AuthError::UntrustedIssuer)?;
-        if !glob_match(pattern, value) {
+        let matched = match claims.get(claim).ok_or(AuthError::UntrustedIssuer)? {
+            Value::String(value) => glob_match(pattern, value),
+            Value::Array(values) => {
+                let strings = values
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(AuthError::UntrustedIssuer)?;
+                strings.into_iter().any(|value| glob_match(pattern, value))
+            }
+            _ => return Err(AuthError::UntrustedIssuer),
+        };
+        if !matched {
             return Err(AuthError::UntrustedIssuer);
         }
     }

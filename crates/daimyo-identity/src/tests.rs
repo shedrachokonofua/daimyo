@@ -436,6 +436,77 @@ async fn required_claims_reject_a_missing_claim_and_exact_values_match() {
     ));
 }
 
+/// A GitLab CI token whose `groups` claim is `groups` (any JSON value).
+fn group_claims(groups: Value) -> Value {
+    let mut claims = ci_claims("seven30");
+    claims["groups"] = groups;
+    claims
+}
+
+#[tokio::test]
+async fn required_claims_match_an_array_claim_when_any_element_matches() {
+    let minted = mint_key("gitlab-key");
+    let server = MockServer::start().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![minted.jwk.clone()],
+        },
+    )
+    .await;
+    let auth = authenticator();
+    let issuer = ci_issuer(&server, vec![("groups", "seven30-developer")]);
+    let token = |groups: Value| compact(&minted.key, "gitlab-key", &group_claims(groups));
+
+    // One element matches: accepted.
+    auth.authenticate(
+        &org(),
+        std::slice::from_ref(&issuer),
+        &token(json!(["offline_access", "seven30-developer"])),
+    )
+    .await
+    .expect("an element matches");
+    // No element matches: rejected.
+    assert!(matches!(
+        auth.authenticate(
+            &org(),
+            std::slice::from_ref(&issuer),
+            &token(json!(["offline_access", "other"]))
+        )
+        .await,
+        Err(AuthError::UntrustedIssuer)
+    ));
+    // An empty array matches nothing.
+    assert!(matches!(
+        auth.authenticate(&org(), std::slice::from_ref(&issuer), &token(json!([])))
+            .await,
+        Err(AuthError::UntrustedIssuer)
+    ));
+    // An array with a non-string element is rejected even when another
+    // element would match.
+    assert!(matches!(
+        auth.authenticate(
+            &org(),
+            std::slice::from_ref(&issuer),
+            &token(json!(["seven30-developer", 7]))
+        )
+        .await,
+        Err(AuthError::UntrustedIssuer)
+    ));
+    // A claim that is neither a string nor an array is rejected.
+    assert!(matches!(
+        auth.authenticate(&org(), std::slice::from_ref(&issuer), &token(json!(true)))
+            .await,
+        Err(AuthError::UntrustedIssuer)
+    ));
+    // Globs apply per element.
+    let glob = ci_issuer(&server, vec![("groups", "seven30-*")]);
+    auth.authenticate(&org(), &[glob], &token(json!(["x", "seven30-admin"])))
+        .await
+        .expect("a glob matches an element");
+}
+
 #[tokio::test]
 async fn rejects_wrong_audience_untrusted_issuer_expired_nbf_and_bad_signature() {
     let minted = mint_key("user-key");

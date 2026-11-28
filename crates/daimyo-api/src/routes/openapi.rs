@@ -142,6 +142,7 @@ use crate::state::ApiState;
         crate::routes::a2a_facade::agent_card,
         crate::routes::a2a_facade::jsonrpc,
         crate::routes::mcp::mcp,
+        crate::routes::me::list_my_orgs,
         crate::routes::mcp::protected_resource,
         crate::routes::openapi::openapi,
         crate::routes::meta::openid_configuration,
@@ -186,6 +187,8 @@ use crate::state::ApiState;
         CreateAttestationRequest,
         RevokeAttestationRequest,
         CreateTaskRequest,
+        crate::routes::me::MeOrgs,
+        crate::routes::me::MeOrg,
         ListTasksQuery, JsonDoc, ProblemDoc,
         crate::routes::token::TokenExchangeRequestDoc,
         crate::routes::token::TokenExchangeDoc,
@@ -259,6 +262,7 @@ use crate::state::ApiState;
         (name = "sandboxes", description = "Create sandboxes, execute in them and transfer files."),
         (name = "a2a", description = "Agents as A2A 0.3.0 endpoints (§14.2)."),
         (name = "mcp", description = "The MCP Streamable HTTP endpoint and its OAuth metadata (§14.3)."),
+        (name = "me", description = "The caller's own identity across orgs."),
         (name = "meta", description = "Discovery, keys and probes."),
     )
 )]

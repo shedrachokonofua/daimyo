@@ -199,7 +199,8 @@ pub struct Issuer {
     pub principal: PrincipalMapping,
     /// Exact or glob claim values the token must carry to authenticate for
     /// this org (`*` and `?` wildcards; e.g. a shared GitLab issuer requires
-    /// `namespace_path: "seven30*"`).
+    /// `namespace_path: "seven30*"`). When the token's claim is an array of
+    /// strings (e.g. `groups`), the entry matches if any element matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_claims: Option<BTreeMap<String, String>>,
     /// Optional group claim.

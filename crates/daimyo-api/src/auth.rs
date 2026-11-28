@@ -56,7 +56,7 @@ pub async fn authenticate(
 }
 
 /// Authenticates `token` for `org` against the org's trusted issuers.
-async fn authenticate_in(
+pub(crate) async fn authenticate_in(
     state: &ApiState,
     org: &OrgName,
     token: &str,
@@ -125,6 +125,39 @@ pub(crate) async fn orgs_trusting(state: &ApiState, issuer: &str) -> Vec<OrgName
         .collect()
 }
 
+/// The orgs whose spec lists `issuer` among its trusted issuers, sorted by
+/// name.
+///
+/// Unlike [`orgs_trusting`], a store failure is reported, so a caller that
+/// must not mistake "could not look" for "no orgs" can tell the two apart.
+pub(crate) async fn orgs_trusting_checked(
+    state: &ApiState,
+    issuer: &str,
+) -> Result<Vec<OrgName>, Problem> {
+    let unavailable =
+        |err: daimyo_store::StoreError| crate::state::unavailable(format!("database error: {err}"));
+    let mut tx = state.store().engine_tx().await.map_err(unavailable)?;
+    let rows = daimyo_store::orgs::list(&mut tx)
+        .await
+        .map_err(unavailable)?;
+    drop(tx);
+    let issuer = issuer.trim_end_matches('/');
+    // `daimyo_store::orgs::list` orders by `org_id`.
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            serde_json::from_value::<daimyo_types::crd::OrgSpec>(row.spec.clone()).is_ok_and(
+                |spec| {
+                    spec.issuers
+                        .iter()
+                        .any(|trusted| trusted.issuer.as_str().trim_end_matches('/') == issuer)
+                },
+            )
+        })
+        .filter_map(|row| OrgName::new(row.org_id).ok())
+        .collect())
+}
+
 /// The `org` query parameter of a list request, when it names a valid org.
 fn query_org(request: &Request) -> Option<OrgName> {
     request.uri().query().and_then(|query| {
@@ -150,8 +183,12 @@ enum OrgSource {
 
 /// The bearer token of `request`, without the scheme.
 fn bearer(request: &Request) -> Result<String, Problem> {
-    let header = request
-        .headers()
+    bearer_header(request.headers())
+}
+
+/// The bearer token of a request's headers, without the scheme.
+pub(crate) fn bearer_header(headers: &axum::http::HeaderMap) -> Result<String, Problem> {
+    let header = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| {
@@ -194,7 +231,7 @@ fn org_source(state: &ApiState, request: &Request, token: &str) -> OrgSource {
 /// The claim is read without verification; the authenticator verifies the
 /// signature and the org afterwards, so a forged `iss` only changes which
 /// issuer list is consulted, never what is accepted.
-fn task_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
+pub(crate) fn task_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
     let claims = unverified_claims(token)?;
     let issuer = claims.get("iss").and_then(Value::as_str)?;
     let base = format!(
@@ -264,7 +301,7 @@ fn path_task(request: &Request) -> Option<daimyo_types::ids::TaskId> {
     daimyo_types::ids::TaskId::new(&id).ok()
 }
 /// Decodes a JWT payload without verifying it.
-fn unverified_claims(token: &str) -> Option<serde_json::Value> {
+pub(crate) fn unverified_claims(token: &str) -> Option<serde_json::Value> {
     use base64::Engine;
 
     let payload = token.split('.').nth(1)?;
@@ -275,7 +312,7 @@ fn unverified_claims(token: &str) -> Option<serde_json::Value> {
 }
 
 /// Maps an authentication failure onto its problem (§16).
-fn auth_problem(error: AuthError) -> Problem {
+pub(crate) fn auth_problem(error: AuthError) -> Problem {
     let detail = match error {
         AuthError::JwksUnavailable(_) => {
             return Problem::new(ProblemKind::Unavailable)

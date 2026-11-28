@@ -350,7 +350,7 @@ Migrations are forward-only (`sqlx migrate`). API request handlers run queries u
 
 ### 7.1 Inbound authentication
 
-Every request carries a bearer JWT. The API accepts a token only if its `iss` is listed in the target org's `Org.spec.issuers`, its signature verifies against that issuer's JWKS (cached, refreshed on unknown `kid`), `aud` contains `daimyo`, and `exp`/`nbf` hold. When the matched issuer entry sets `requiredClaims`, every entry must match the token's claim value — an exact value, or a glob where `*` matches any task of characters and `?` any single character — so one shared issuer (e.g. GitLab) is scoped per org. Principals:
+Every request carries a bearer JWT. The API accepts a token only if its `iss` is listed in the target org's `Org.spec.issuers`, its signature verifies against that issuer's JWKS (cached, refreshed on unknown `kid`), `aud` contains `daimyo`, and `exp`/`nbf` hold. When the matched issuer entry sets `requiredClaims`, every entry must match the token's claim value — an exact value, or a glob where `*` matches any task of characters and `?` any single character — so one shared issuer (e.g. GitLab) is scoped per org. When the claim is an array of strings (e.g. `groups`), the entry matches if any element matches; an array with a non-string element rejects the token. Principals:
 
 | Principal type | Source | Example |
 |---|---|---|
@@ -1487,6 +1487,7 @@ Task documents, including `GET /v1/tasks/{id}`, task list items, and tasks neste
 | `DELETE` | `/v1/orgs/{org}/projects/{project}/agents/{agent}` (API-managed only; `202` with an `AgentView` snapshot) |
 | `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks` |
 | `GET` | `/v1/tasks?org=&project=&agent=&state=&parent=&limit=&cursor=` (`parent` restricts to immediate delegated children without widening authorization) |
+| `GET` | `/v1/me/orgs` (bearer auth, no org in the path: `{orgs: [{name, principal}]}` sorted by name, every org whose `Org.spec.issuers` authenticate the token, `principal` as rendered, e.g. `user:gh057`; a workload token lists only its own org; none admit it → `{orgs: []}`; a malformed, expired or badly signed token → `401`; no side effects) |
 | `GET` | `/v1/tasks/{id}` |
 | `GET` | `/v1/workload/parent` (workload identity only; active task and persisted child-call counts, §11a.8) |
 | `GET` | `/v1/tasks/{id}/events` (SSE) |
