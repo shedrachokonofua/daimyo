@@ -29,7 +29,6 @@
 FROM docker.io/library/rust:1.97-bookworm AS molecule-source
 WORKDIR /src
 COPY scripts/prepare-molecule.sh scripts/prepare-molecule.sh
-COPY harness/molecule/patches/ harness/molecule/patches/
 RUN bash scripts/prepare-molecule.sh
 
 # ---------------------------------------------------------------------------
@@ -105,7 +104,7 @@ RUN cargo build --release --bin daimyoctl \
 FROM docker.io/library/rust:1.99.0-trixie AS components
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       ca-certificates curl perl pkg-config unzip \
+       ca-certificates curl perl pkg-config unzip xz-utils \
     && rm -rf /var/lib/apt/lists/*
 RUN rustup target add wasm32-wasip1 wasm32-wasip2
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ /molecule/
@@ -118,8 +117,8 @@ RUN cd /molecule \
     && bash tools/fetch-tool.sh cmake \
     && scripts/build-components.sh \
     && mv target/components /tmp/components \
-    && rm -rf target .tools commands/*/target commands/*/.tools \
-       "$CARGO_HOME/registry" "$CARGO_HOME/git" /root/.cache \
+    && rm -rf target .tools commands/*/target commands/*/.tools commands/*/node_modules \
+       "$CARGO_HOME/registry" "$CARGO_HOME/git" /root/.cache /root/.npm \
     && mkdir target \
     && mv /tmp/components target/components
 # The agent is not a command: molecule's Registry loads every top-level
