@@ -85,6 +85,14 @@ maxRuns = {{ .Values.molecule.maxRuns }}
 contextWindow = {{ .Values.molecule.contextWindow }}
 spawnMaxDepth = {{ .Values.molecule.spawnMaxDepth }}
 spawnMaxConcurrency = {{ .Values.molecule.spawnMaxConcurrency }}
+{{- range .Values.molecule.mounts }}
+
+[[mounts]]
+org = {{ .org | quote }}
+claim = {{ .claim | quote }}
+path = {{ .path | quote }}
+readOnly = {{ if hasKey . "readOnly" }}{{ .readOnly }}{{ else }}true{{ end }}
+{{- end }}
 {{- end -}}
 
 {{- define "daimyo.configNamespace" -}}

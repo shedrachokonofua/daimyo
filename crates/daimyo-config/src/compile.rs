@@ -2710,14 +2710,20 @@ mod tests {
             );
         }
 
-        // A wasm run has no pod to mount into, and an external agent no claim.
+        // A wasm run supports read-only PVC mounts and memory mounts, but refuses read-write PVC mounts.
         let mut molecule = molecule_agent();
         molecule.mounts = vec![mount("media")];
+        compile_molecule(&molecule)
+            .await
+            .expect("read-only mounts compile on molecule");
+        let mut rw_mount = mount("media");
+        rw_mount.read_only = false;
+        molecule.mounts = vec![rw_mount];
         let failure = compile_molecule(&molecule).await.expect_err("refused");
         assert!(
             failure.iter().any(|condition| {
                 condition.reason == reason::HARNESS_UNSUPPORTED
-                    && condition.message.contains("does not support mounts")
+                    && condition.message.contains("read-write mounts")
             }),
             "{failure:?}"
         );

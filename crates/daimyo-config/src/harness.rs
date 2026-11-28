@@ -328,13 +328,8 @@ fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String>
             ));
         }
     }
-    if !agent.memory.is_empty() {
-        refused.push("does not support memory mounts".to_owned());
-    }
-    // A wasm run has no pod to mount a claim into (§11c.4). File rules need
-    // no line of their own: their `via` is an http grant, refused above.
-    if !agent.mounts.is_empty() {
-        refused.push("does not support mounts".to_owned());
+    if agent.mounts.iter().any(|mount| !mount.read_only) {
+        refused.push("does not support read-write mounts (only read-only mounts)".to_owned());
     }
     // Calls and sandboxes go through the Daimyo API grant a sidecar serves
     // at a localhost port; a wasm run has neither.

@@ -334,10 +334,12 @@ pub struct ExecOutput {
 }
 
 /// Runs one sidecar subcommand against the run (`snapshot --url <PUT>
-/// [--dir /workspace]`); anything else is refused like an unknown command.
+/// [--dir /workspace]` or `memory-sync`); anything else is refused like an
+/// unknown command.
 pub async fn exec(run: &Run, args: &[String]) -> ExecOutput {
     let result = match args.first().map(String::as_str) {
         Some("snapshot") => snapshot(run, &args[1..]).await,
+        Some("memory-sync") => memory_sync(run).await,
         Some(other) => Err(format!("{other} is not supported by the molecule runner")),
         None => Err("no command".to_owned()),
     };
@@ -374,6 +376,8 @@ async fn snapshot(run: &Run, args: &[String]) -> Result<String, String> {
         .ok_or("snapshot requires --url <presigned URL>")?
         .parse()
         .map_err(|error: url::ParseError| error.to_string())?;
+    // Flush any modified attached memory stores before snapshotting /work.
+    let _ = run.sync_memory().await;
     let before = position(run).await;
     let work = run.dirs.work.clone();
     let spool = run.dirs.spool.join("snapshot");
@@ -398,6 +402,12 @@ async fn snapshot(run: &Run, args: &[String]) -> Result<String, String> {
         changed_files: packed.changed_files.len() as u64,
         journal_position: before.filter(|position| after.as_ref() == Some(position)),
     };
+    serde_json::to_string(&result).map_err(|error| error.to_string())
+}
+
+/// Flushes modified attached memory stores to S3 and reports them to the Daimyo API.
+async fn memory_sync(run: &Run) -> Result<String, String> {
+    let result = run.sync_memory().await;
     serde_json::to_string(&result).map_err(|error| error.to_string())
 }
 

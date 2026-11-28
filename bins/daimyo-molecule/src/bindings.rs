@@ -129,10 +129,15 @@ pub fn classify(name: &str) -> ToolKind {
     match name {
         "bash" | MCP_CODE_MODE => ToolKind::Builtin("bash"),
         "read_file" | "write_file" | "edit_file" | "glob" | "grep" => ToolKind::Builtin("files"),
-        // Meta-tools spelled like MCP tools that inspect or access granted MCP capabilities.
-        MCP_SEARCH | MCP_RESOURCES | MCP_PROMPTS | MCP_EVENTS | MCP_SKILLS => {
-            ToolKind::Orchestration
-        }
+        // Meta-tools spelled like MCP tools that inspect or access granted MCP capabilities
+        // or attached memory/recall stores.
+        MCP_SEARCH
+        | MCP_RESOURCES
+        | MCP_PROMPTS
+        | MCP_EVENTS
+        | MCP_SKILLS
+        | crate::memory::MEMORY_SEARCH_TOOL
+        | crate::memory::RECALL_SEARCH_TOOL => ToolKind::Orchestration,
         _ => match mcp_name(name) {
             Some((server, tool)) => ToolKind::Mcp {
                 server: server.to_owned(),
@@ -154,6 +159,8 @@ fn is_meta_tool(name: &str) -> bool {
             | MCP_EVENTS
             | MCP_SKILLS
             | MCP_CODE_MODE
+            | crate::memory::MEMORY_SEARCH_TOOL
+            | crate::memory::RECALL_SEARCH_TOOL
     )
 }
 
@@ -1027,21 +1034,25 @@ impl McpTools {
         &self.event_hub
     }
 
-    /// Whether the run holds any MCP grant or Code Mode is attached.
+    /// Whether the run holds any MCP grant, attached memory stores, or Code Mode.
     pub fn any(&self) -> bool {
-        let has_mcp = self
-            .grants
-            .current()
+        let current = self.grants.current();
+        let has_mcp = current
             .file
             .grants
             .iter()
             .any(|grant| matches!(grant, IssuedGrant::Mcp { .. }));
+        let has_memory = current
+            .file
+            .memory
+            .as_ref()
+            .is_some_and(|m| !m.mounts.is_empty());
         let has_code_mode = self
             .code_mode
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some();
-        has_mcp || has_code_mode
+        has_mcp || has_memory || has_code_mode
     }
 
     fn targets(current: &Current) -> Vec<McpTarget> {
@@ -1204,7 +1215,19 @@ impl McpTools {
     /// inspect all tools even when > 24 exist).
     pub async fn list_all_direct(&self) -> anyhow::Result<Vec<ToolSpec>> {
         let granted = self.granted().await;
-        Ok(granted.iter().map(mcp_direct_spec).collect())
+        let mut specs: Vec<ToolSpec> = granted.iter().map(mcp_direct_spec).collect();
+        if self
+            .grants
+            .current()
+            .file
+            .memory
+            .as_ref()
+            .is_some_and(|m| !m.mounts.is_empty())
+        {
+            specs.push(crate::memory::memory_search_spec());
+            specs.push(crate::memory::recall_search_spec());
+        }
+        Ok(specs)
     }
 
     fn capability_servers(&self) -> CapabilityServers {
@@ -2508,6 +2531,17 @@ impl ToolProvider for McpTools {
             specs.push(mcp_skills_spec(&caps.skills));
         }
         if self
+            .grants
+            .current()
+            .file
+            .memory
+            .as_ref()
+            .is_some_and(|m| !m.mounts.is_empty())
+        {
+            specs.push(crate::memory::memory_search_spec());
+            specs.push(crate::memory::recall_search_spec());
+        }
+        if self
             .code_mode
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2537,6 +2571,12 @@ impl ToolProvider for McpTools {
             MCP_PROMPTS => self.handle_prompts(&args_json).await,
             MCP_EVENTS => self.handle_events(&args_json).await,
             MCP_SKILLS => self.handle_skills(&args_json).await,
+            crate::memory::MEMORY_SEARCH_TOOL => {
+                crate::memory::exec_memory_search(&self.grants, &args_json).await
+            }
+            crate::memory::RECALL_SEARCH_TOOL => {
+                crate::memory::exec_recall_search(&self.grants, &args_json).await
+            }
             MCP_CODE_MODE => {
                 anyhow::bail!("{MCP_CODE_MODE} requires SharedMcpTools wrapper")
             }

@@ -37,6 +37,10 @@ use crate::grants::GrantsCell;
 use crate::harness::{HarnessDoc, render_prompt, result_of};
 use crate::http_egress::{GrantHttpHandler, http_grant_env};
 use crate::mcp_cache::{McpScope, McpToolCache};
+use crate::memory::{
+    IndexShown, MoleculeMemorySyncer, ResolvedMemoryMount, ResolvedPvcMount, SyncResult,
+    memory_env_var, render_memory_brief, resolve_memory_mounts,
+};
 
 /// Where a run keeps molecule's serialized session state, inside its
 /// workspace so the journal and snapshots carry it (SPEC-0003 §7).
@@ -656,6 +660,8 @@ pub struct RunDirs {
     pub work: PathBuf,
     /// Staging for the journal, snapshots and restores; never the workspace.
     pub spool: PathBuf,
+    /// Hydrated attached memory stores (`/memory/<store>`), strictly outside `/work`.
+    pub memory: PathBuf,
     /// The bundle's skills, molecule's read-only `/skills`.
     pub skills: Option<PathBuf>,
 }
@@ -666,6 +672,7 @@ impl RunDirs {
         Self {
             work: root.join("work"),
             spool: root.join("spool"),
+            memory: root.join("memory"),
             skills: None,
             root,
         }
@@ -735,6 +742,14 @@ pub struct Run {
     /// Posts job snapshots through the run's Daimyo API grant.
     reporter: Option<JobReporter>,
     report_retry: Option<tokio::task::JoinHandle<()>>,
+    /// Validated read-only PVC mounts (`/mnt/<name>`).
+    pvc_mounts: Vec<ResolvedPvcMount>,
+    /// Tracks which memory store indexes were already injected into the prompt.
+    memory_shown: Mutex<IndexShown>,
+    /// Direct S3 + Daimyo API memory store syncer, resolving stores from live grants.
+    memory_syncer: Arc<Mutex<MoleculeMemorySyncer>>,
+    /// Periodic background sync handle for attached memory stores.
+    memory_sync_task: Option<tokio::task::JoinHandle<()>>,
     /// Set once the run is being torn down: a turn still finishing must not
     /// journal the workspace its teardown is about to delete.
     removed: std::sync::atomic::AtomicBool,
@@ -759,6 +774,9 @@ impl Drop for Run {
         if let Some(retry) = &self.report_retry {
             retry.abort();
         }
+        if let Some(sync_task) = &self.memory_sync_task {
+            sync_task.abort();
+        }
     }
 }
 
@@ -773,6 +791,7 @@ impl Run {
         dirs: RunDirs,
         journal: Option<Journal>,
         secret: String,
+        pvc_mounts: Vec<ResolvedPvcMount>,
     ) -> Result<Self, crate::pool::CreateError> {
         let grants = Arc::new(GrantsCell::new(spec.grants.clone()));
         let jobs = session_jobs(&spec, &doc);
@@ -805,9 +824,34 @@ impl Run {
             .as_ref()
             .filter(|_| jobs.is_some())
             .map(|reporter| reporter.retry(Duration::from_secs(2)));
+        let file_mount_roots = pvc_mounts
+            .iter()
+            .map(ResolvedPvcMount::to_file_root)
+            .collect();
+        let memory_syncer = Arc::new(Mutex::new(MoleculeMemorySyncer::new(
+            dirs.memory.clone(),
+            grants.clone(),
+        )));
+        let memory_sync_task = {
+            let syncer = memory_syncer.clone();
+            let grants_for_task = grants.clone();
+            Some(tokio::spawn(async move {
+                loop {
+                    let period = syncer.lock().await.interval();
+                    tokio::time::sleep(period).await;
+                    if grants_for_task.current().file.memory.is_some() {
+                        let _ = syncer.lock().await.sync_once().await;
+                    }
+                }
+            }))
+        };
 
         Ok(Self {
             report_retry,
+            pvc_mounts,
+            memory_shown: Mutex::new(IndexShown::default()),
+            memory_syncer,
+            memory_sync_task,
             workload: spec.target.workload.to_string(),
             secret,
             deadline: spec.deadline,
@@ -819,7 +863,10 @@ impl Run {
                 )
                 .with_files(
                     shared.files_client.clone(),
-                    daimyo_sidecar::files::FileRoots::new(Some(dirs.work.clone()), Vec::new()),
+                    daimyo_sidecar::files::FileRoots::new(
+                        Some(dirs.work.clone()),
+                        file_mount_roots,
+                    ),
                 )
                 .with_dirs(dirs.work.clone(), dirs.skills.clone()),
             ),
@@ -887,11 +934,24 @@ impl Run {
         if let Some(retry) = &self.report_retry {
             retry.abort();
         }
+        if let Some(sync_task) = &self.memory_sync_task {
+            sync_task.abort();
+        }
         self.cancel_all().await;
         let bound = CANCEL_GRACE + Duration::from_secs(10);
         if tokio::time::timeout(bound, self.turn.lock()).await.is_err() {
             tracing::warn!(workload = %self.workload, "a turn outlived its cancel; removing the run anyway");
         }
+        // Final memory flush once no turn is writing to /memory.
+        if self.grants.current().file.memory.is_some() {
+            let _ = self.sync_memory().await;
+        }
+    }
+
+    /// Synchronizes all attached writable memory stores to S3 and reports
+    /// updates to the Daimyo API.
+    pub async fn sync_memory(&self) -> SyncResult {
+        self.memory_syncer.lock().await.sync_once().await
     }
 
     /// Whether the run is being torn down.
@@ -1211,7 +1271,7 @@ impl Run {
     /// The environment the agent starts with: git attribution only, never a
     /// credential. A per-agent identity's launch env sets it (§9.1); without
     /// one, commits name the agent so `git commit` works at all.
-    fn agent_env(&self) -> Vec<(String, String)> {
+    fn agent_env(&self, mem_mounts: &[ResolvedMemoryMount]) -> Vec<(String, String)> {
         let target = &self.spec.target;
         let name = format!("daimyo-{}-{}", target.org, target.agent);
         let email = format!("{}.{}@daimyo.invalid", target.agent, target.org);
@@ -1243,6 +1303,9 @@ impl Run {
         }
         let current = self.grants.current();
         env.extend(http_grant_env(&current.file));
+        if let Some((k, v)) = memory_env_var(mem_mounts) {
+            env.push((k, v));
+        }
         env
     }
 }
@@ -1427,11 +1490,6 @@ impl Turn {
         }
 
         let (state, history) = run.session_start(session).await;
-        let input =
-            match render_prompt(&operation, &message.input, &history, deliveries, job_origin) {
-                Ok(prompt) => prompt,
-                Err(error) => return failed(error),
-            };
         let remaining = (message.task.deadline - Utc::now())
             .to_std()
             .unwrap_or(Duration::ZERO);
@@ -1441,6 +1499,49 @@ impl Turn {
         let current = run.grants.current();
         let Some((model_url, model_key)) = current.model() else {
             return failed("the run holds no model grant".to_owned());
+        };
+        // Resolve attached memory stores dynamically on every turn from live grants,
+        // never fixed at pool or session creation.
+        let mem_mounts = match resolve_memory_mounts(&run.dirs.memory, &current.file) {
+            Ok(mounts) => mounts,
+            Err(error) => return failed(format!("resolving memory mounts: {error}")),
+        };
+        for m in &mem_mounts {
+            if let Err(error) = std::fs::create_dir_all(&m.host_dir) {
+                return failed(format!(
+                    "creating memory mount directory {}: {error}",
+                    m.guest_path
+                ));
+            }
+        }
+        let mut extra_mounts = Vec::with_capacity(mem_mounts.len() + run.pvc_mounts.len());
+        for m in &mem_mounts {
+            match m.to_extra_mount() {
+                Ok(em) => extra_mounts.push(em),
+                Err(error) => return failed(format!("memory mount {}: {error}", m.guest_path)),
+            }
+        }
+        for pvc in &run.pvc_mounts {
+            match pvc.to_extra_mount() {
+                Ok(em) => extra_mounts.push(em),
+                Err(error) => return failed(format!("pvc mount /mnt/{}: {error}", pvc.name)),
+            }
+        }
+        let base_input =
+            match render_prompt(&operation, &message.input, &history, deliveries, job_origin) {
+                Ok(prompt) => prompt,
+                Err(error) => return failed(error),
+            };
+        let input = {
+            let mut shown = run.memory_shown.lock().await;
+            match render_memory_brief(&mem_mounts, &mut shown) {
+                Some(brief) => format!(
+                    "{brief}
+
+{base_input}"
+                ),
+                None => base_input,
+            }
         };
         let request = RunRequest {
             input,
@@ -1494,12 +1595,12 @@ impl Turn {
         let control_source: Arc<dyn molecule_host::hooks::ControlSource> =
             Arc::new(control.clone());
         let http_handler = Arc::new(GrantHttpHandler::new(run.grants.clone()));
-        let agent_env = run.agent_env();
+        let agent_env = run.agent_env(&mem_mounts);
         let code_mode = (run.shared.registry.get("js").is_some() && run.doc.tools.bash.enabled())
             .then(|| CodeModeContext {
                 registry: run.shared.registry.clone(),
                 work_dir: run.dirs.work.clone(),
-                extra_mounts: Vec::new(),
+                extra_mounts: extra_mounts.clone(),
                 env: agent_env.clone(),
                 limits,
                 policy: policy.clone(),
@@ -1577,7 +1678,8 @@ impl Turn {
             );
         }
         let workspace = Workspace::new(run.dirs.work.clone(), WorkspaceMode::ReadWrite)
-            .with_workspace_alias(true);
+            .with_workspace_alias(true)
+            .with_mounts(extra_mounts);
         let mut handle = Host::new(config).run_agent_with_control(
             &run.agent,
             workspace,
@@ -1639,6 +1741,9 @@ impl Turn {
         }
         let outcome = handle.join().await;
         run.mcp.clear_turn_context();
+        if !mem_mounts.is_empty() && !run.retired() {
+            let _ = run.sync_memory().await;
+        }
         if !admission.seen.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(jobs) = &run.jobs
         {

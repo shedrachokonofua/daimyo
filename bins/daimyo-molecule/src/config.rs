@@ -38,6 +38,28 @@ pub struct RunnerConfig {
     /// How many subagents of one run execute at once.
     #[serde(default = "default_spawn_max_concurrency")]
     pub spawn_max_concurrency: u32,
+    /// Org-scoped host directories exposed as read-only PVC mounts (`spec.mounts`).
+    #[serde(default)]
+    pub mounts: Vec<RunnerMount>,
+}
+
+/// One org-scoped host directory allowed to back a read-only `AgentMount`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RunnerMount {
+    /// Organization permitted to mount this claim (never cross-org).
+    pub org: String,
+    /// PersistentVolumeClaim name matching `AgentMount.claim`.
+    pub claim: String,
+    /// Host path inside the runner container where the PVC is mounted.
+    pub path: PathBuf,
+    /// Whether the mount is read-only; molecule refuses read-write mounts.
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_listen() -> SocketAddr {

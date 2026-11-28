@@ -56,6 +56,13 @@ prepull:
   # -- Node selector for the DaemonSet. Task pods set none, so the default
   # pulls onto every schedulable node. Set it to the nodes agents run on.
   nodeSelector: {}
+  # -- Org-scoped read-only PVC allowlist entries rendered as `[[mounts]]` in config.toml.
+  # Each item: `{ org, claim, path, readOnly: true }`.
+  mounts: []
+  # -- Extra Kubernetes volumes attached to the molecule runner StatefulSet (e.g. read-only PVCs).
+  extraVolumes: []
+  # -- Extra volumeMounts attached to the molecule runner container.
+  extraVolumeMounts: []
   # -- Tolerations for the DaemonSet. Task pods set none.
   tolerations: []
 

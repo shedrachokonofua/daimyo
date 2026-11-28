@@ -36,6 +36,7 @@ chrono.workspace = true
 clap.workspace = true
 futures.workspace = true
 hex.workspace = true
+hmac.workspace = true
 http.workspace = true
 rand.workspace = true
 reqwest.workspace = true

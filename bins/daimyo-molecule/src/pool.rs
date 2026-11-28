@@ -13,8 +13,9 @@ use molecule_host::registry::Registry;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
-use crate::config::RunnerConfig;
+use crate::config::{RunnerConfig, RunnerMount};
 use crate::harness::HarnessDoc;
+use crate::memory::resolve_pvc_mounts;
 use crate::run::{Run, RunDirs, Shared};
 
 /// How long past its deadline a run is kept before the reaper removes it:
@@ -60,6 +61,7 @@ pub struct Pool {
     agents: HashMap<String, Arc<[u8]>>,
     runs_dir: PathBuf,
     max_runs: usize,
+    runner_mounts: Vec<RunnerMount>,
     runs: RwLock<HashMap<String, Arc<Run>>>,
 }
 
@@ -96,6 +98,7 @@ impl Pool {
             agents,
             runs_dir: config.runs.clone(),
             max_runs: config.max_runs,
+            runner_mounts: config.mounts.clone(),
             runs: RwLock::new(HashMap::new()),
         })
     }
@@ -128,6 +131,9 @@ impl Pool {
         let agent = self.agent(&spec.image)?;
         let workload = spec.target.workload.to_string();
         validate_segment(&workload).map_err(CreateError::Invalid)?;
+        let pvc_mounts =
+            resolve_pvc_mounts(spec.target.org.as_ref(), &spec.mounts, &self.runner_mounts)
+                .map_err(CreateError::Invalid)?;
         {
             let runs = self.runs.read().await;
             if !runs.contains_key(&workload) && runs.len() >= self.max_runs {
@@ -147,7 +153,16 @@ impl Pool {
         };
         let secret = hex::encode(rand::random::<[u8; 24]>());
         let root = dirs.root.clone();
-        let run = match Run::new(spec, doc, agent, self.shared.clone(), dirs, journal, secret) {
+        let run = match Run::new(
+            spec,
+            doc,
+            agent,
+            self.shared.clone(),
+            dirs,
+            journal,
+            secret,
+            pvc_mounts,
+        ) {
             Ok(run) => Arc::new(run),
             Err(error) => {
                 let _ = tokio::fs::remove_dir_all(&root).await;
@@ -265,7 +280,7 @@ async fn prepare(
         CreateError::Prepare(format!("{what}: {error}"))
     };
     let work_tmp = dirs.work.join("tmp");
-    for dir in [&dirs.work, &work_tmp, &dirs.spool] {
+    for dir in [&dirs.work, &work_tmp, &dirs.spool, &dirs.memory] {
         tokio::fs::create_dir_all(dir)
             .await
             .map_err(|error| prepare_error("creating the run directory", &error))?;
@@ -291,6 +306,22 @@ async fn prepare(
         crate::files::fetch_inputs(&dirs.work, &files)
             .await
             .map_err(|error| prepare_error("fetching the file inputs", &error))?;
+    }
+    if let Some(memory) = &spec.grants.memory {
+        for mount in &memory.mounts {
+            if daimyo_types::memory::validate_store(&mount.store).is_ok() {
+                tokio::fs::create_dir_all(dirs.memory.join(&mount.store))
+                    .await
+                    .map_err(|error| prepare_error("creating memory store directory", &error))?;
+            }
+        }
+    }
+    if let Some(memory_fetch) = &spec.memory_fetch {
+        let files: Vec<InputFile> = serde_json::from_str(memory_fetch)
+            .map_err(|error| CreateError::Invalid(format!("memory fetch inputs: {error}")))?;
+        daimyo_sidecar::inputs::fetch_all(&files, &dirs.memory)
+            .await
+            .map_err(|error| prepare_error("fetching memory documents", &error))?;
     }
     if !doc.skills.is_empty() {
         let skills = dirs.root.join("skills");
