@@ -21,6 +21,7 @@ daimyo-archive.workspace = true
 daimyo-telemetry.workspace = true
 molecule-host.workspace = true
 molecule-cli.workspace = true
+molecule-mcp.workspace = true
 # molecule-cli's model provider and git transport take reqwest 0.12 clients;
 # this names that same crate (no features of its own) so the runner can hold them.
 molecule-reqwest = { package = "reqwest", version = "0.12", default-features = false }
@@ -44,7 +45,6 @@ rmcp.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sse-stream.workspace = true
 sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true

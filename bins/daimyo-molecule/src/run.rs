@@ -36,7 +36,7 @@ use crate::bindings::{
 use crate::grants::GrantsCell;
 use crate::harness::{HarnessDoc, render_prompt, result_of};
 use crate::http_egress::{GrantHttpHandler, http_grant_env};
-use crate::mcp_cache::{McpScope, McpToolCache};
+use crate::mcp_cache::{McpToolCache, scope_of};
 use crate::memory::{
     IndexShown, MoleculeMemorySyncer, ResolvedMemoryMount, ResolvedPvcMount, SyncResult,
     memory_env_var, render_memory_brief, resolve_memory_mounts,
@@ -858,7 +858,7 @@ impl Run {
             mcp: Arc::new(
                 McpTools::new(
                     grants.clone(),
-                    McpScope::of(&spec.target),
+                    scope_of(&spec.target),
                     shared.mcp_tools.clone(),
                 )
                 .with_files(
@@ -1572,6 +1572,7 @@ impl Turn {
                 policy: policy.clone(),
                 control: control_source.clone(),
                 http_handler: http_handler.clone(),
+                workspace_alias: true,
             });
         let traceparent = run
             .spec

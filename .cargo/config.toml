@@ -1,6 +1,7 @@
 [patch."https://gitlab.home.shdr.ch/so/molecule.git"]
 molecule-host = { path = ".daimyo-sources/molecule/crates/molecule-host" }
 molecule-cli = { path = ".daimyo-sources/molecule/crates/molecule-cli" }
+molecule-mcp = { path = ".daimyo-sources/molecule/crates/molecule-mcp" }
 
 # Test threads get 8 MiB. `#[tokio::test]` polls the whole engine on the test
 # thread, and in unoptimized builds the durable outcome-retry test needs

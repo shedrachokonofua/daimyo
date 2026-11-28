@@ -1602,6 +1602,7 @@ dependencies = [
  "http",
  "molecule-cli",
  "molecule-host",
+ "molecule-mcp",
  "rand 0.10.3",
  "reqwest 0.12.28",
  "reqwest 0.13.5",
@@ -1610,7 +1611,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "sse-stream",
  "tar",
  "thiserror 2.0.21",
  "tokio",
@@ -3885,6 +3885,7 @@ dependencies = [
  "dirs",
  "futures",
  "molecule-host",
+ "molecule-mcp",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -3892,6 +3893,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "url",
 ]
 
 [[package]]
@@ -3921,6 +3923,27 @@ dependencies = [
  "wasmtime-wasi-http",
  "wasmtime-wasi-io",
  "wit-parser",
+]
+
+[[package]]
+name = "molecule-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "hex",
+ "http",
+ "molecule-host",
+ "reqwest 0.13.5",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sse-stream",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

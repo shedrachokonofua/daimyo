@@ -5,49 +5,28 @@
 //! git grants, and the event sink that turns molecule events into the agent
 //! contract's vocabulary.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use daimyo_sidecar::files::{Broker, FileRoots, FilesClient, Plan};
 use daimyo_sidecar::mcp::{Parked, audit, park};
 use daimyo_types::contract::{AgentEvent, DeltaKind as ContractDeltaKind};
 use daimyo_types::crd::GitAccess;
 use daimyo_types::git_pattern::RepoPattern;
-use daimyo_types::grants::{GrantCredential, IssuedGrant};
+use daimyo_types::grants::IssuedGrant;
 use daimyo_types::tool_files::{FILE_KEY, McpFileRule, OUT_KEY};
 use daimyo_types::tool_policy::ToolDecision;
-use futures::future::Either;
 use molecule_host::hooks::{
-    ApprovalPayload, CommandCapabilities, Control, ControlSource, DeltaKind, Event, EventSink,
-    GitConnection, GitRemote, GitService, PolicyHook, PolicyVerdict, ToolCall, ToolOutput,
-    ToolProvider, ToolSpec,
+    ApprovalPayload, Control, ControlSource, DeltaKind, Event, EventSink, GitConnection, GitRemote,
+    GitService, PolicyHook, PolicyVerdict, ToolCall, ToolOutput, ToolProvider, ToolSpec,
 };
-use molecule_host::limits::Limits;
-use molecule_host::process::{
-    CommandHostContext, CommandSpec, OUTPUT_CAP_BYTES, run_command_with_context,
-};
-use molecule_host::registry::Registry;
-use molecule_host::workspace::{Workspace, WorkspaceMode};
-use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CancelTaskParams, ClientCapabilities,
-    ClientConfig, ClientRequest, CustomRequest, DEFAULT_MRTR_MAX_ROUNDS, ElicitRequestParams,
-    ElicitationCapability, ExtensionCapabilities, FormElicitationCapability,
-    GetPromptRequestParams, GetSkillRequestParams, GetTaskParams, InputRequest, InputResponses,
-    ProtocolVersion, ReadResourceRequestParams, RequestParamsMeta, ResourceContents,
-    SKILLS_EXTENSION_ID, ServerCapabilities, ServerNotification, SubscriptionFilter, TaskPayload,
-    UrlElicitationCapability,
-};
-use rmcp::service::{NotificationContext, RoleClient};
-use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::transport::streamable_http_client::{
-    StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
-    StreamableHttpPostResponse,
+use molecule_mcp::{
+    CallInterceptor, McpCredential, McpServerConfig, McpToolProvider, MetaToolNames,
+    ProgressCallback, ProgressEvent, ServerSource,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
-
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::{
@@ -55,13 +34,13 @@ use crate::agents::{
     agent_tool_specs, ask_user_spec, is_memory_agent,
 };
 use crate::grants::{Current, GrantsCell};
-use crate::http_egress::GrantHttpHandler;
-use crate::mcp_cache::{McpCacheKey, McpScope, McpToolCache};
+use crate::mcp_cache::{McpScope, McpToolCache};
 use crate::mcp_ext::{
-    EVENTS_EXTENSION_ID, EventsListResult, EventsPollResult, McpEvent, McpEventHub,
-    PendingElicitation, PendingMrtr, TASKS_EXTENSION_ID, build_contract_tool_result,
-    materialize_mcp_skill, rmcp_result_to_tool_output, save_pending_mrtr,
+    McpEventHub, PendingMrtr, build_contract_tool_result, rmcp_result_to_tool_output,
+    save_pending_mrtr,
 };
+
+pub use molecule_mcp::{CodeModeContext, ElicitationCallback};
 
 /// Prefix of an MCP tool's name inside the runner: `mcp__<grant>__<tool>`,
 /// the spelling the sidecar's journal already splits (§8.7). Policy, audit
@@ -97,22 +76,8 @@ pub const MCP_SKILLS: &str = "mcp__daimyo__mcp_skills";
 /// `js.wasm` with `tools` and `mcp.<server>.<tool>(args)` proxies.
 pub const MCP_CODE_MODE: &str = "mcp__daimyo__code_mode";
 
-/// The most tools one [`MCP_SEARCH`] describes.
-const MCP_SEARCH_MAX: usize = 10;
-
-/// Up to this many granted MCP tools are given to the model directly, each
-/// with its own schema, under its `mcp__<grant>__<tool>` name.
-const MCP_DIRECT_MAX: usize = 24;
-
 /// The longest tool result summary a `tool_result` event carries.
 const SUMMARY_MAX_BYTES: usize = 4096;
-
-/// Approval-safe MCP HTTP call timeout (65 minutes: human approvals may park up to 60 min).
-const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
-
-/// Default and ceiling polling intervals for SEP-2663 MCP Tasks.
-const MCP_TASK_DEFAULT_POLL: Duration = Duration::from_secs(1);
-const MCP_TASK_MAX_POLL: Duration = Duration::from_secs(10);
 
 /// What a tool call is, for the policy engine (SPEC-0003 §6.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,533 +399,187 @@ fn allowed(current: &Current, server: &str, tool: &str) -> bool {
     listed && !hidden
 }
 
-#[derive(Clone)]
-struct McpClientHandler {
-    scope: McpScope,
-    grant: String,
-    cache: Arc<McpToolCache>,
-    event_hub: Arc<McpEventHub>,
-    progress_tx: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>>,
+/// Bridges Daimyo's live [`GrantsCell`] and Cedar `hides_mcp` policy into
+/// [`molecule_mcp::ServerSource`], rewriting tool schemas with `$file`/`$out`
+/// file-brokering annotations when the grant declares [`McpFileRule`]s.
+struct GrantsServerSource {
+    grants: Arc<GrantsCell>,
 }
 
-impl McpClientHandler {
-    fn emit_progress(&self, text: String) {
-        let tx = self
-            .progress_tx
-            .lock()
+impl ServerSource for GrantsServerSource {
+    fn servers(&self) -> Vec<McpServerConfig> {
+        let current = self.grants.current();
+        current
+            .file
+            .grants
+            .iter()
+            .filter_map(|grant| match grant {
+                IssuedGrant::Mcp {
+                    name,
+                    upstream,
+                    credential,
+                    ..
+                } => Some(McpServerConfig {
+                    name: name.clone(),
+                    upstream: upstream.clone(),
+                    credential: credential.as_ref().map(|c| McpCredential {
+                        header: c.header.clone(),
+                        value: c.token.expose().to_owned(),
+                    }),
+                    allowed_tools: None,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_tool_allowed(&self, server: &str, tool: &str) -> bool {
+        allowed(&self.grants.current(), server, tool)
+    }
+
+    fn transform_tool(&self, server: &str, tool: rmcp::model::Tool) -> rmcp::model::Tool {
+        let current = self.grants.current();
+        let rules = current.file.grants.iter().find_map(|grant| match grant {
+            IssuedGrant::Mcp { name, files, .. } if name == server => files.as_deref(),
+            _ => None,
+        });
+        advertise_file_rules(&tool, rules)
+    }
+}
+
+/// Intercepts `tools/call` requests whose MCP grant declares `$file`/`$out`
+/// [`McpFileRule`]s, streaming binary payloads directly through
+/// [`daimyo_sidecar::files::Broker`] without passing bytes through the guest.
+struct SidecarFileInterceptor {
+    grants: Arc<GrantsCell>,
+    files_client: FilesClient,
+    file_roots: Arc<std::sync::RwLock<Arc<FileRoots>>>,
+}
+
+#[async_trait::async_trait]
+impl CallInterceptor for SidecarFileInterceptor {
+    async fn intercept(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: &rmcp::model::JsonObject,
+        traceparent: Option<&str>,
+    ) -> anyhow::Result<Option<ToolOutput>> {
+        let current = self.grants.current();
+        let rules = current.file.grants.iter().find_map(|grant| match grant {
+            IssuedGrant::Mcp { name, files, .. } if name == server => {
+                files.as_deref().filter(|r| !r.is_empty())
+            }
+            _ => None,
+        });
+        let Some(rules) = rules else {
+            return Ok(None);
+        };
+        let normalized = normalize_work_paths_in_args(arguments);
+        let rpc_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": tool,
+                "arguments": normalized,
+            }
+        }))?;
+        let plan = daimyo_sidecar::files::plan(rules, &rpc_body);
+        let roots = self
+            .file_roots
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some(tx) = tx {
-            let _ = tx.send(AgentEvent::TextDelta {
-                msg: format!("mcp:{}", self.grant),
-                block: 0,
-                kind: ContractDeltaKind::ToolOutput,
-                offset: 0,
-                text,
-            });
-        }
-    }
-}
-
-impl rmcp::ClientHandler for McpClientHandler {
-    fn get_info(&self) -> ClientConfig {
-        let mut extensions: ExtensionCapabilities = BTreeMap::new();
-        extensions.insert(TASKS_EXTENSION_ID.to_owned(), Default::default());
-        extensions.insert(SKILLS_EXTENSION_ID.to_owned(), Default::default());
-        extensions.insert(EVENTS_EXTENSION_ID.to_owned(), Default::default());
-        let mut caps = ClientCapabilities::default();
-        caps.elicitation = Some(
-            ElicitationCapability::new()
-                .with_form(FormElicitationCapability::default())
-                .with_url(UrlElicitationCapability::default()),
-        );
-        caps.extensions = Some(extensions);
-        ClientConfig::new(
-            caps,
-            rmcp::model::Implementation::new("daimyo-molecule", env!("CARGO_PKG_VERSION")),
-        )
-    }
-
-    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
-        self.cache.invalidate_grant(&self.scope, &self.grant);
-    }
-
-    async fn on_progress(
-        &self,
-        params: rmcp::model::ProgressNotificationParam,
-        _context: NotificationContext<RoleClient>,
-    ) {
-        let line = match (&params.message, params.total) {
-            (Some(msg), Some(total)) => format!("[progress {}/{}] {msg}\n", params.progress, total),
-            (Some(msg), None) => format!("[progress {}] {msg}\n", params.progress),
-            (None, Some(total)) => format!("[progress {}/{}]\n", params.progress, total),
-            (None, None) => format!("[progress {}]\n", params.progress),
+        let trace = traceparent.and_then(|tp| http::HeaderValue::from_str(tp).ok());
+        let broker = Broker {
+            rules,
+            grants: &current.file,
+            client: &self.files_client,
+            roots: &roots,
         };
-        self.emit_progress(line);
-    }
-
-    async fn on_task_status(
-        &self,
-        params: rmcp::model::TaskStatusNotificationParams,
-        _context: NotificationContext<RoleClient>,
-    ) {
-        let msg = params
-            .task
-            .task
-            .status_message
-            .as_deref()
-            .unwrap_or_default();
-        self.emit_progress(format!(
-            "[task {} {:?}] {}\n",
-            params.task.task.task_id, params.task.task.status, msg
-        ));
-    }
-
-    async fn on_custom_notification(
-        &self,
-        notification: rmcp::model::CustomNotification,
-        _context: NotificationContext<RoleClient>,
-    ) {
-        if notification.method.starts_with("notifications/events")
-            && let Some(params) = notification.params
-            && let Ok(event) = serde_json::from_value::<McpEvent>(params)
+        let raw_bytes = match plan {
+            Plan::Forward => return Ok(None),
+            Plan::Upload(upload) => broker.upload(upload, trace).await,
+            Plan::Download(download) => broker.download(download, trace).await,
+            Plan::Refuse(bytes) => bytes,
+        };
+        let parsed: Value = serde_json::from_slice(&raw_bytes)?;
+        if let Some(err) = parsed.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("file transfer refused");
+            return Ok(Some(ToolOutput {
+                text: msg.to_owned(),
+                blocks: Vec::new(),
+                structured_json: None,
+                meta_json: None,
+                is_error: true,
+            }));
+        }
+        if let Some(result_val) = parsed.get("result")
+            && let Ok(call_result) =
+                serde_json::from_value::<rmcp::model::CallToolResult>(result_val.clone())
         {
-            self.event_hub.push(self.grant.clone(), event);
+            return Ok(Some(rmcp_result_to_tool_output(&call_result)));
         }
+        Ok(Some(text_output(
+            String::from_utf8_lossy(&raw_bytes).into_owned(),
+        )))
     }
 }
 
-type McpClient = rmcp::service::RunningService<RoleClient, McpClientHandler>;
-
-const MCP_REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
-const MCP_CLIENT_IDLE: Duration = Duration::from_secs(60);
-
-#[derive(Clone)]
-struct NoStandaloneStream<C>(C);
-
-impl<C: StreamableHttpClient> StreamableHttpClient for NoStandaloneStream<C> {
-    type Error = C::Error;
-
-    fn post_message(
-        &self,
-        uri: Arc<str>,
-        message: rmcp::model::ClientJsonRpcMessage,
-        session_id: Option<Arc<str>>,
-        auth_header: Option<String>,
-        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
-    ) -> impl Future<Output = Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>>>
-    + Send
-    + '_ {
-        self.0
-            .post_message(uri, message, session_id, auth_header, custom_headers)
+fn advertise_file_rules(
+    tool: &rmcp::model::Tool,
+    rules: Option<&[McpFileRule]>,
+) -> rmcp::model::Tool {
+    let Some(rules) = rules.filter(|r| !r.is_empty()) else {
+        return tool.clone();
+    };
+    let Ok(mut val) = serde_json::to_value(tool) else {
+        return tool.clone();
+    };
+    if daimyo_sidecar::files::advertise(rules, &mut val)
+        && let Ok(updated) = serde_json::from_value::<rmcp::model::Tool>(val)
+    {
+        return updated;
     }
-
-    fn post_message_with_max_sse_event_size(
-        &self,
-        uri: Arc<str>,
-        message: rmcp::model::ClientJsonRpcMessage,
-        session_id: Option<Arc<str>>,
-        auth_header: Option<String>,
-        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
-        max_sse_event_size: usize,
-    ) -> impl Future<Output = Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>>>
-    + Send
-    + '_ {
-        self.0.post_message_with_max_sse_event_size(
-            uri,
-            message,
-            session_id,
-            auth_header,
-            custom_headers,
-            max_sse_event_size,
-        )
-    }
-
-    fn delete_session(
-        &self,
-        uri: Arc<str>,
-        session_id: Arc<str>,
-        auth_header: Option<String>,
-        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
-    ) -> impl Future<Output = Result<(), StreamableHttpError<Self::Error>>> + Send + '_ {
-        self.0
-            .delete_session(uri, session_id, auth_header, custom_headers)
-    }
-
-    fn get_stream(
-        &self,
-        uri: Arc<str>,
-        session_id: Option<Arc<str>>,
-        last_event_id: Option<String>,
-        auth_header: Option<String>,
-        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
-    ) -> impl Future<Output = Result<SseStream, StreamableHttpError<Self::Error>>> + Send + '_ {
-        if last_event_id.is_none() {
-            return Either::Left(futures::future::ready(Err(
-                StreamableHttpError::ServerDoesNotSupportSse,
-            )));
-        }
-        Either::Right(self.0.get_stream(
-            uri,
-            session_id,
-            last_event_id,
-            auth_header,
-            custom_headers,
-        ))
-    }
-
-    fn get_stream_with_max_sse_event_size(
-        &self,
-        uri: Arc<str>,
-        session_id: Option<Arc<str>>,
-        last_event_id: Option<String>,
-        auth_header: Option<String>,
-        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
-        max_sse_event_size: usize,
-    ) -> impl Future<Output = Result<SseStream, StreamableHttpError<Self::Error>>> + Send + '_ {
-        if last_event_id.is_none() {
-            return Either::Left(futures::future::ready(Err(
-                StreamableHttpError::ServerDoesNotSupportSse,
-            )));
-        }
-        Either::Right(self.0.get_stream_with_max_sse_event_size(
-            uri,
-            session_id,
-            last_event_id,
-            auth_header,
-            custom_headers,
-            max_sse_event_size,
-        ))
-    }
+    tool.clone()
 }
 
-type SseStream = futures::stream::BoxStream<
-    'static,
-    Result<sse_stream::Sse, rmcp::transport::streamable_http_client::SseError>,
->;
-
-#[derive(Clone)]
-struct McpTarget {
-    name: String,
-    upstream: url::Url,
-    credential: Option<GrantCredential>,
-    files: Option<Vec<McpFileRule>>,
-}
-
-struct McpState {
-    upstream: url::Url,
-    credential: Option<GrantCredential>,
-    client: Option<Arc<McpClient>>,
-}
-
-struct PrivateCache {
-    tools: Arc<Vec<rmcp::model::Tool>>,
-    fetched: Instant,
-    ttl: Duration,
-}
-
-struct Usage {
-    in_flight: usize,
-    last_used: tokio::time::Instant,
-}
-
-struct McpSlot {
-    state: Mutex<McpState>,
-    listing: Mutex<()>,
-    key: std::sync::Mutex<McpCacheKey>,
-    capabilities: std::sync::Mutex<Option<ServerCapabilities>>,
-    private_tools: std::sync::Mutex<Option<PrivateCache>>,
-    usage: std::sync::Mutex<Usage>,
-    idle: Duration,
-    handler: McpClientHandler,
-}
-
-struct Lease {
-    slot: Arc<McpSlot>,
-    client: Arc<McpClient>,
-}
-
-impl std::ops::Deref for Lease {
-    type Target = McpClient;
-
-    fn deref(&self) -> &McpClient {
-        &self.client
-    }
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        {
-            let mut usage = self.slot.usage();
-            usage.in_flight -= 1;
-            usage.last_used = tokio::time::Instant::now();
-        }
-        McpSlot::release_when_idle(self.slot.clone(), self.client.clone());
-    }
-}
-
-impl McpSlot {
-    fn key(&self) -> McpCacheKey {
-        self.key
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn usage(&self) -> std::sync::MutexGuard<'_, Usage> {
-        self.usage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn capabilities(&self) -> Option<ServerCapabilities> {
-        self.capabilities
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn sync(state: &mut McpState, target: &McpTarget) {
-        if state.upstream != target.upstream {
-            state.upstream = target.upstream.clone();
-            state.credential = target.credential.clone();
-            state.client = None;
-        } else if state.credential != target.credential {
-            state.credential = target.credential.clone();
-            state.client = None;
-        }
-    }
-
-    async fn lease(self: &Arc<Self>, target: &McpTarget) -> anyhow::Result<Lease> {
-        let mut state = self.state.lock().await;
-        Self::sync(&mut state, target);
-        let client = match &state.client {
-            Some(client) => client.clone(),
-            None => {
-                let client = Arc::new(Self::connect(target, self.handler.clone()).await?);
-                if let Some(info) = client.peer_info() {
-                    *self
-                        .capabilities
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(info.capabilities.clone());
-                    let supports_list_changed = info
-                        .capabilities
-                        .tools
-                        .as_ref()
-                        .and_then(|t| t.list_changed)
-                        .unwrap_or(false);
-                    if supports_list_changed
-                        && info.protocol_version >= ProtocolVersion::V_2026_07_28
-                    {
-                        let key = self.key();
-                        if let Some(claim) = self.handler.cache.claim_subscription(key.clone()) {
-                            let peer = client.peer().clone();
-                            let cache = self.handler.cache.clone();
-                            let server_name = target.name.clone();
-                            tokio::spawn(async move {
-                                let _claim = claim;
-                                let filter =
-                                    SubscriptionFilter::builder().tools_list_changed().build();
-                                match peer.listen(filter).await {
-                                    Ok(mut sub) => {
-                                        while let Ok(Some(note)) = sub.next().await {
-                                            if matches!(
-                                                note,
-                                                ServerNotification::ToolListChangedNotification(_)
-                                            ) {
-                                                cache.remove(&key);
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::debug!(
-                                            server = %server_name,
-                                            %err,
-                                            "subscriptions/listen unavailable; relying on TTL"
-                                        );
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-                state.client = Some(client.clone());
-                client
-            }
-        };
-        self.usage().in_flight += 1;
-        Ok(Lease {
-            slot: self.clone(),
-            client,
-        })
-    }
-
-    async fn connect(target: &McpTarget, handler: McpClientHandler) -> anyhow::Result<McpClient> {
-        let mut headers = HashMap::new();
-        if let Some(credential) = &target.credential {
-            headers.insert(
-                http::HeaderName::try_from(credential.header.as_str())?,
-                http::HeaderValue::try_from(credential.token.expose())?,
-            );
-        }
-        let http = reqwest::Client::builder()
-            .pool_max_idle_per_host(0)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(MCP_CALL_TIMEOUT)
-            .build()?;
-        let config = StreamableHttpClientTransportConfig::with_uri(target.upstream.to_string())
-            .custom_headers(headers);
-        let transport =
-            StreamableHttpClientTransport::with_client(NoStandaloneStream(http), config);
-        rmcp::service::serve_client(handler, transport)
-            .await
-            .map_err(|error| anyhow::anyhow!("connecting to MCP grant {}: {error}", target.name))
-    }
-
-    fn release_when_idle(slot: Arc<Self>, client: Arc<McpClient>) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        runtime.spawn(async move {
-            tokio::time::sleep(slot.idle).await;
-            let mut state = slot.state.lock().await;
+fn normalize_work_paths_in_args(args: &rmcp::model::JsonObject) -> rmcp::model::JsonObject {
+    let mut out = args.clone();
+    for (k, v) in out.iter_mut() {
+        if k == OUT_KEY {
+            if let Some(s) = v.as_str()
+                && let Some(rest) = s.strip_prefix("/work/")
             {
-                let usage = slot.usage();
-                if usage.in_flight > 0 || usage.last_used.elapsed() < slot.idle {
-                    return;
-                }
+                *v = Value::String(format!("/workspace/{rest}"));
             }
-            if state
-                .client
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &client))
-            {
-                state.client = None;
-                drop(state);
-                client.cancellation_token().cancel();
-            }
-        });
-    }
-
-    async fn evict(&self, failed: &Arc<McpClient>) {
-        let mut state = self.state.lock().await;
-        if state
-            .client
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, failed))
+        } else if let Some(obj) = v.as_object_mut()
+            && obj.len() == 1
+            && let Some(Value::String(path)) = obj.get_mut(FILE_KEY)
+            && let Some(rest) = path.strip_prefix("/work/")
         {
-            state.client = None;
+            *path = format!("/workspace/{rest}");
         }
     }
-
-    async fn fetch(
-        self: &Arc<Self>,
-        cache: &McpToolCache,
-        target: &McpTarget,
-        key: &McpCacheKey,
-        reuse: bool,
-    ) -> anyhow::Result<Arc<Vec<rmcp::model::Tool>>> {
-        let client = match self.lease(target).await {
-            Ok(client) => client,
-            Err(error) => {
-                cache.remove(key);
-                return Err(error);
-            }
-        };
-        let _listing = self.listing.lock().await;
-        if reuse && let Some(tools) = cache.peek(key) {
-            return Ok(tools);
-        }
-        match client.list_all_tools_with_cache_hint().await {
-            Ok(merged) => {
-                let tools = Arc::new(merged.items);
-                if merged.cache_scope == Some(CacheScope::Private) {
-                    cache.remove(key);
-                    let ttl = merged
-                        .ttl_ms
-                        .map(Duration::from_millis)
-                        .unwrap_or(crate::mcp_cache::MCP_TOOLS_TTL);
-                    *self
-                        .private_tools
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PrivateCache {
-                        tools: tools.clone(),
-                        fetched: Instant::now(),
-                        ttl,
-                    });
-                } else {
-                    *self
-                        .private_tools
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    cache.put_with_hint(
-                        key.clone(),
-                        tools.clone(),
-                        merged.ttl_ms,
-                        merged.cache_scope,
-                    );
-                }
-                Ok(tools)
-            }
-            Err(error) => {
-                cache.remove(key);
-                *self
-                    .private_tools
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                self.evict(&client.client).await;
-                Err(error.into())
-            }
-        }
-    }
+    out
 }
 
-/// Execution context needed by `mcp__daimyo__code_mode` to run `js.wasm` with
-/// full `tools` + `mcp.<server>.<tool>(args)` proxies and policy enforcement.
-#[derive(Clone)]
-pub struct CodeModeContext {
-    /// Component registry holding `js.wasm`.
-    pub registry: Registry,
-    /// Run workspace directory.
-    pub work_dir: PathBuf,
-    /// Extra mounts attached to the workspace.
-    pub extra_mounts: Vec<molecule_host::workspace::ExtraMount>,
-    /// Agent environment variables (`HOME`, `DAIMYO_HTTP_*_URL`, `TZ`, etc.).
-    pub env: Vec<(String, String)>,
-    /// Execution limits for one Code Mode invocation.
-    pub limits: Limits,
-    /// Policy hook enforcing tool allowlists, deny rules, and approvals.
-    pub policy: Arc<dyn PolicyHook>,
-    /// Control source delivering approval resolutions and cancels.
-    pub control: Arc<dyn ControlSource>,
-    /// Dynamic HTTP egress handler backed by `GrantsCell`.
-    pub http_handler: Arc<GrantHttpHandler>,
-}
-
-/// Callback notified when an MCP tool or task pauses awaiting human elicitation.
-pub type ElicitationCallback = Arc<dyn Fn(PendingMrtr) + Send + Sync>;
-
-/// `molecule:tools`: the run's MCP grants, `$file`/`$out` brokering,
-/// MCP `2026-07-28` extensions (Tasks, MRTR, Events, Skills, Resources,
-/// Prompts), and harness-side JS Code Mode.
+/// `molecule:tools`: Daimyo's adapter over [`molecule_mcp::McpToolProvider`].
+///
+/// Delegates generic MCP `2025-11-25` + `2026-07-28` transport, shared caching,
+/// Tasks, MRTR, Events, Skills, Resources, Prompts, and JS Code Mode to
+/// `molecule-mcp`, layering Daimyo-specific `$file`/`$out` brokering, cross-turn
+/// MRTR workspace persistence, `spec.calls` (`mcp__agents__*`), memory search,
+/// and `mcp__daimyo__ask_user` on top.
 pub struct McpTools {
+    inner: Arc<McpToolProvider>,
     grants: Arc<GrantsCell>,
-    scope: McpScope,
-    cache: Arc<McpToolCache>,
-    client_idle: Duration,
-    direct_max: usize,
-    slots: std::sync::Mutex<HashMap<String, Arc<McpSlot>>>,
-    exclusive: Arc<Mutex<()>>,
-    files_client: Option<FilesClient>,
     file_roots: Arc<std::sync::RwLock<Arc<FileRoots>>>,
     work_dir: Option<PathBuf>,
-    skills_dir: Option<PathBuf>,
-    progress_tx: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>>,
-    traceparent: std::sync::Mutex<Option<String>>,
-    code_mode: std::sync::Mutex<Option<CodeModeContext>>,
-    elicitation_cb: std::sync::Mutex<Option<ElicitationCallback>>,
-    event_hub: Arc<McpEventHub>,
     agent_name: String,
     agent_caller: Arc<AgentCaller>,
     turn_parent_task: std::sync::Mutex<String>,
@@ -973,24 +592,20 @@ impl McpTools {
     /// Serves the MCP grants in `grants` for the agent `scope`, sharing tool
     /// lists through `cache`.
     pub fn new(grants: Arc<GrantsCell>, scope: McpScope, cache: Arc<McpToolCache>) -> Self {
+        let source = Arc::new(GrantsServerSource {
+            grants: Arc::clone(&grants),
+        });
+        let inner = Arc::new(
+            McpToolProvider::new(source, scope, cache)
+                .with_meta_names(MetaToolNames::with_namespace("daimyo"))
+                .with_client_name("daimyo-molecule"),
+        );
         let agent_caller = Arc::new(AgentCaller::new(Arc::clone(&grants)));
         Self {
+            inner,
             grants,
-            scope,
-            cache,
-            client_idle: MCP_CLIENT_IDLE,
-            direct_max: MCP_DIRECT_MAX,
-            slots: std::sync::Mutex::new(HashMap::new()),
-            exclusive: Arc::new(Mutex::new(())),
-            files_client: None,
             file_roots: Arc::new(std::sync::RwLock::new(Arc::new(FileRoots::default()))),
             work_dir: None,
-            skills_dir: None,
-            progress_tx: Arc::new(std::sync::Mutex::new(None)),
-            traceparent: std::sync::Mutex::new(None),
-            code_mode: std::sync::Mutex::new(None),
-            elicitation_cb: std::sync::Mutex::new(None),
-            event_hub: Arc::new(McpEventHub::new()),
             agent_name: String::new(),
             agent_caller,
             turn_parent_task: std::sync::Mutex::new(String::new()),
@@ -1000,14 +615,26 @@ impl McpTools {
         }
     }
 
+    fn map_inner(mut self, f: impl FnOnce(McpToolProvider) -> McpToolProvider) -> Self {
+        let provider = Arc::try_unwrap(self.inner)
+            .ok()
+            .expect("McpTools builder called after Arc clone");
+        self.inner = Arc::new(f(provider));
+        self
+    }
+
     /// Attaches the streaming HTTP client and roots used for `$file`/`$out` rules.
-    pub fn with_files(mut self, client: FilesClient, roots: FileRoots) -> Self {
-        self.files_client = Some(client);
+    pub fn with_files(self, client: FilesClient, roots: FileRoots) -> Self {
         *self
             .file_roots
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(roots);
-        self
+        let interceptor = Arc::new(SidecarFileInterceptor {
+            grants: Arc::clone(&self.grants),
+            files_client: client,
+            file_roots: Arc::clone(&self.file_roots),
+        });
+        self.map_inner(|p| p.with_interceptor(interceptor))
     }
 
     /// Updates the active `$file`/`$out` roots (e.g. when mounts are resolved).
@@ -1022,8 +649,34 @@ impl McpTools {
     /// and SEP-2640 skill materialization.
     pub fn with_dirs(mut self, work_dir: PathBuf, skills_dir: Option<PathBuf>) -> Self {
         self.work_dir = Some(work_dir);
-        self.skills_dir = skills_dir;
-        self
+        let this = self.map_inner(|p| p.with_skills_dir(skills_dir));
+        this.install_default_elicitation_hook();
+        this
+    }
+
+    fn wrap_elicitation_cb(
+        &self,
+        downstream: Option<ElicitationCallback>,
+    ) -> Option<ElicitationCallback> {
+        let work_dir = self.work_dir.clone();
+        if work_dir.is_none() && downstream.is_none() {
+            return None;
+        }
+        Some(Arc::new(move |pending: PendingMrtr| {
+            if let Some(work) = &work_dir
+                && let Err(err) = save_pending_mrtr(work, &pending)
+            {
+                tracing::warn!(error = %err, "failed to persist pending MRTR state");
+            }
+            if let Some(cb) = &downstream {
+                cb(pending);
+            }
+        }))
+    }
+
+    fn install_default_elicitation_hook(&self) {
+        let cb = self.wrap_elicitation_cb(None);
+        self.inner.set_turn_context(None, None, None, cb);
     }
 
     /// Sets per-turn hooks (live progress sink, W3C `traceparent`, Code Mode
@@ -1035,22 +688,20 @@ impl McpTools {
         code_mode: Option<CodeModeContext>,
         elicitation_cb: Option<ElicitationCallback>,
     ) {
-        *self
-            .progress_tx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = progress_tx;
-        *self
-            .traceparent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = traceparent;
-        *self
-            .code_mode
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = code_mode;
-        *self
-            .elicitation_cb
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = elicitation_cb;
+        let progress_cb: Option<ProgressCallback> = progress_tx.map(|tx| {
+            Arc::new(move |ev: ProgressEvent| {
+                let _ = tx.send(AgentEvent::TextDelta {
+                    msg: ev.source,
+                    block: 0,
+                    kind: ContractDeltaKind::ToolOutput,
+                    offset: 0,
+                    text: ev.text,
+                });
+            }) as ProgressCallback
+        });
+        let wrapped_elicit = self.wrap_elicitation_cb(elicitation_cb);
+        self.inner
+            .set_turn_context(progress_cb, traceparent, code_mode, wrapped_elicit);
     }
 
     /// Sets the running agent's name (used to exclude built-in memory agents
@@ -1110,192 +761,25 @@ impl McpTools {
 
     /// Access to the run's SEP-3415 event hub.
     pub fn event_hub(&self) -> &Arc<McpEventHub> {
-        &self.event_hub
+        self.inner.event_hub()
     }
 
-    /// Whether the run holds any MCP grant, attached memory stores, or Code Mode.
+    /// Whether the run holds any MCP grant, attached memory stores, delegated
+    /// agents, `ask_user`, or Code Mode.
     pub fn any(&self) -> bool {
+        if self.inner.has_servers_or_code_mode() || self.offers_ask_user() {
+            return true;
+        }
         let current = self.grants.current();
-        let has_mcp = current
-            .file
-            .grants
-            .iter()
-            .any(|grant| matches!(grant, IssuedGrant::Mcp { .. }));
         let has_memory = current
             .file
             .memory
             .as_ref()
             .is_some_and(|m| !m.mounts.is_empty());
-        let has_calls = !current.file.calls.is_empty();
-        let has_code_mode = self
-            .code_mode
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
-        has_mcp || has_memory || has_calls || self.offers_ask_user() || has_code_mode
+        has_memory || !current.file.calls.is_empty()
     }
 
-    fn targets(current: &Current) -> Vec<McpTarget> {
-        current
-            .file
-            .grants
-            .iter()
-            .filter_map(|grant| match grant {
-                IssuedGrant::Mcp {
-                    name,
-                    upstream,
-                    credential,
-                    files,
-                    ..
-                } => Some(McpTarget {
-                    name: name.clone(),
-                    upstream: upstream.clone(),
-                    credential: credential.clone(),
-                    files: files.clone(),
-                }),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn key(&self, target: &McpTarget) -> McpCacheKey {
-        McpCacheKey::new(&self.scope, &target.name, &target.upstream)
-    }
-
-    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<McpSlot>>> {
-        self.slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn slot(&self, target: &McpTarget, key: &McpCacheKey) -> Arc<McpSlot> {
-        let slot = self
-            .slots()
-            .entry(target.name.clone())
-            .or_insert_with(|| {
-                Arc::new(McpSlot {
-                    state: Mutex::new(McpState {
-                        upstream: target.upstream.clone(),
-                        credential: target.credential.clone(),
-                        client: None,
-                    }),
-                    listing: Mutex::new(()),
-                    key: std::sync::Mutex::new(key.clone()),
-                    capabilities: std::sync::Mutex::new(None),
-                    private_tools: std::sync::Mutex::new(None),
-                    usage: std::sync::Mutex::new(Usage {
-                        in_flight: 0,
-                        last_used: tokio::time::Instant::now(),
-                    }),
-                    idle: self.client_idle,
-                    handler: McpClientHandler {
-                        scope: self.scope.clone(),
-                        grant: target.name.clone(),
-                        cache: self.cache.clone(),
-                        event_hub: self.event_hub.clone(),
-                        progress_tx: self.progress_tx.clone(),
-                    },
-                })
-            })
-            .clone();
-        *slot
-            .key
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = key.clone();
-        slot
-    }
-
-    fn retain_granted(&self, targets: &[McpTarget]) {
-        self.slots().retain(|name, slot| {
-            let granted = targets.iter().any(|target| target.name == *name);
-            if !granted {
-                self.cache.remove(&slot.key());
-            }
-            granted
-        });
-    }
-
-    async fn tools(&self, target: &McpTarget) -> anyhow::Result<Arc<Vec<rmcp::model::Tool>>> {
-        let key = self.key(target);
-        let slot = self.slot(target, &key);
-        if let Some(priv_hit) = {
-            let guard = slot
-                .private_tools
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard
-                .as_ref()
-                .filter(|p| p.fetched.elapsed() < p.ttl)
-                .map(|p| p.tools.clone())
-        } {
-            return Ok(priv_hit);
-        }
-        if let Some(hit) = self.cache.get(&key) {
-            if hit.refresh {
-                Self::refresh(slot, self.cache.clone(), target.clone(), key);
-            }
-            return Ok(hit.tools);
-        }
-        slot.fetch(&self.cache, target, &key, true).await
-    }
-
-    fn refresh(slot: Arc<McpSlot>, cache: Arc<McpToolCache>, target: McpTarget, key: McpCacheKey) {
-        tokio::spawn(async move {
-            match tokio::time::timeout(
-                MCP_REFRESH_TIMEOUT,
-                slot.fetch(&cache, &target, &key, false),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(server = %target.name, %error, "an MCP tool list could not be refreshed");
-                }
-                Err(_) => {
-                    cache.remove(&key);
-                    tracing::warn!(server = %target.name, "an MCP tool list refresh timed out");
-                }
-            }
-        });
-    }
-
-    async fn granted(&self) -> Vec<GrantedTool> {
-        let current = self.grants.current();
-        let targets = Self::targets(&current);
-        self.retain_granted(&targets);
-        let listed =
-            futures::future::join_all(targets.iter().map(|target| self.tools(target))).await;
-        let mut granted = Vec::new();
-        for (target, tools) in targets.iter().zip(listed) {
-            let tools = match tools {
-                Ok(tools) => tools,
-                Err(error) => {
-                    tracing::warn!(server = %target.name, %error, "an MCP grant could not be listed");
-                    continue;
-                }
-            };
-            granted.extend(
-                tools
-                    .iter()
-                    .filter(|tool| allowed(&current, &target.name, &tool.name))
-                    .map(|tool| {
-                        let tool = advertise_file_rules(tool, target.files.as_deref());
-                        GrantedTool {
-                            server: target.name.clone(),
-                            tool,
-                        }
-                    }),
-            );
-        }
-        granted
-    }
-
-    /// Lists every granted MCP tool directly (used by `CommandMcpTools` inside
-    /// `js.wasm` so `tool list` / `tool describe` / `mcp.<server>.<tool>` can
-    /// inspect all tools even when > 24 exist).
-    pub async fn list_all_direct(&self) -> anyhow::Result<Vec<ToolSpec>> {
-        let granted = self.granted().await;
-        let mut specs: Vec<ToolSpec> = granted.iter().map(mcp_direct_spec).collect();
+    fn append_daimyo_specs(&self, specs: &mut Vec<ToolSpec>) {
         let current = self.grants.current();
         if !current.file.calls.is_empty() {
             specs.extend(agent_tool_specs(&current.file));
@@ -1309,1016 +793,32 @@ impl McpTools {
             specs.push(crate::memory::memory_search_spec());
             specs.push(crate::memory::recall_search_spec());
         }
+        if self.offers_ask_user() {
+            specs.push(ask_user_spec());
+        }
+    }
+
+    /// Returns every granted MCP tool directly (bypassing the 24-tool collapse)
+    /// plus Daimyo's agent delegation, memory search, and `ask_user` tools —
+    /// used by `js.wasm` Code Mode's `tools` / `mcp.*` bridge.
+    pub async fn list_all_direct(&self) -> anyhow::Result<Vec<ToolSpec>> {
+        let mut specs = self.inner.list_all_direct().await?;
+        self.append_daimyo_specs(&mut specs);
         Ok(specs)
     }
 
-    fn capability_servers(&self) -> CapabilityServers {
-        let mut out = CapabilityServers::default();
-        let slots = self.slots();
-        for (name, slot) in slots.iter() {
-            let Some(caps) = slot.capabilities() else {
-                continue;
-            };
-            if caps.resources.is_some() {
-                out.resources.push(name.clone());
-            }
-            if caps.prompts.is_some() {
-                out.prompts.push(name.clone());
-            }
-            if caps.supports_skills() {
-                out.skills.push(name.clone());
-            }
-            if caps
-                .extensions
-                .as_ref()
-                .is_some_and(|ext| ext.contains_key(EVENTS_EXTENSION_ID))
-            {
-                out.events.push(name.clone());
-            }
-        }
-        out.resources.sort();
-        out.prompts.sort();
-        out.skills.sort();
-        out.events.sort();
-        out
-    }
-
-    async fn search(&self, args_json: &str) -> anyhow::Result<String> {
-        #[derive(serde::Deserialize)]
-        struct Search {
-            query: String,
-        }
-        let Search { query } = serde_json::from_str(args_json).map_err(|error| {
-            anyhow::anyhow!("{MCP_SEARCH} takes {{\"query\": \"tool names or keywords\"}}: {error}")
-        })?;
-        let granted = self.granted().await;
-        let found = search(&granted, &query);
-        if found.is_empty() {
-            return Ok(format!(
-                "No MCP tool matches {query:?}. The tools are listed by server in {MCP_SEARCH}'s description."
-            ));
-        }
-        let found: Vec<Value> = found
-            .into_iter()
-            .map(|granted| {
-                let mut obj = serde_json::Map::new();
-                obj.insert("server".to_owned(), Value::String(granted.server.clone()));
-                obj.insert(
-                    "tool".to_owned(),
-                    Value::String(granted.tool.name.to_string()),
-                );
-                if let Some(title) = &granted.tool.title {
-                    obj.insert("title".to_owned(), Value::String(title.clone()));
-                }
-                obj.insert(
-                    "description".to_owned(),
-                    granted
-                        .tool
-                        .description
-                        .as_deref()
-                        .map(|d| Value::String(d.to_owned()))
-                        .unwrap_or(Value::Null),
-                );
-                obj.insert(
-                    "parameters".to_owned(),
-                    Value::Object((*granted.tool.input_schema).clone()),
-                );
-                if let Some(out_schema) = &granted.tool.output_schema {
-                    obj.insert(
-                        "outputSchema".to_owned(),
-                        Value::Object((**out_schema).clone()),
-                    );
-                }
-                if let Some(ann) = &granted.tool.annotations
-                    && let Ok(v) = serde_json::to_value(ann)
-                {
-                    obj.insert("annotations".to_owned(), v);
-                }
-                Value::Object(obj)
-            })
-            .collect();
-        Ok(serde_json::to_string_pretty(&found)?)
-    }
-
-    fn is_explicitly_mutating(&self, key: &McpCacheKey, slot: &McpSlot, tool: &str) -> bool {
-        let check = |tools: &[rmcp::model::Tool]| {
-            tools.iter().find(|t| t.name == tool).is_some_and(|t| {
-                t.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(false)
-            })
-        };
-        if let Some(tools) = self.cache.peek(key) {
-            return check(&tools);
-        }
-        let priv_guard = slot
-            .private_tools
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        priv_guard.as_ref().is_some_and(|p| check(&p.tools))
-    }
-
-    async fn lease_server(
-        &self,
-        server: &str,
-    ) -> anyhow::Result<(McpTarget, McpCacheKey, Arc<McpSlot>, Lease)> {
-        let current = self.grants.current();
-        let target = Self::targets(&current)
-            .into_iter()
-            .find(|t| t.name == server)
-            .ok_or_else(|| anyhow::anyhow!("no MCP grant named {server}"))?;
-        let key = self.key(&target);
-        let slot = self.slot(&target, &key);
-        let client = match slot.lease(&target).await {
-            Ok(client) => client,
-            Err(error) => {
-                self.cache.remove(&key);
-                return Err(error);
-            }
-        };
-        Ok((target, key, slot, client))
-    }
-
-    async fn handle_resources(&self, args_json: &str) -> anyhow::Result<ToolOutput> {
-        #[derive(serde::Deserialize)]
-        struct Args {
-            action: String,
-            server: String,
-            #[serde(default)]
-            uri: Option<String>,
-        }
-        let args: Args = serde_json::from_str(args_json)?;
-        let (_target, _key, _slot, client) = self.lease_server(&args.server).await?;
-        match args.action.as_str() {
-            "list" => {
-                let resources = client.list_all_resources().await?;
-                Ok(text_output(serde_json::to_string_pretty(&resources)?))
-            }
-            "read" => {
-                let uri = args
-                    .uri
-                    .ok_or_else(|| anyhow::anyhow!("resources read requires \"uri\""))?;
-                let res = client
-                    .read_resource(ReadResourceRequestParams::new(uri))
-                    .await?;
-                let mut texts = Vec::new();
-                let mut blocks = Vec::new();
-                for content in res.contents {
-                    match content {
-                        ResourceContents::TextResourceContents { text, .. } => {
-                            texts.push(text.clone());
-                            blocks.push(molecule_host::hooks::ContentBlock::Text(text));
-                        }
-                        ResourceContents::BlobResourceContents {
-                            blob,
-                            mime_type,
-                            uri,
-                            ..
-                        } => {
-                            let mime =
-                                mime_type.unwrap_or_else(|| "application/octet-stream".to_owned());
-                            if mime.starts_with("image/") {
-                                blocks.push(molecule_host::hooks::ContentBlock::Image(
-                                    molecule_host::hooks::ImageBlock {
-                                        mime_type: mime,
-                                        data_base64: blob,
-                                    },
-                                ));
-                            } else if mime.starts_with("audio/") {
-                                blocks.push(molecule_host::hooks::ContentBlock::Audio(
-                                    molecule_host::hooks::AudioBlock {
-                                        mime_type: mime,
-                                        data_base64: blob,
-                                    },
-                                ));
-                            } else {
-                                let s = format!(
-                                    "[binary resource {uri} ({mime}, {} base64 chars)]",
-                                    blob.len()
-                                );
-                                texts.push(s.clone());
-                                blocks.push(molecule_host::hooks::ContentBlock::Text(s));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(ToolOutput {
-                    text: if texts.is_empty() {
-                        format!("[{} resource content block(s)]", blocks.len())
-                    } else {
-                        texts.join("\n")
-                    },
-                    blocks,
-                    structured_json: None,
-                    meta_json: None,
-                    is_error: false,
-                })
-            }
-            other => anyhow::bail!("unknown resources action {other:?}; use \"list\" or \"read\""),
-        }
-    }
-
-    async fn handle_prompts(&self, args_json: &str) -> anyhow::Result<ToolOutput> {
-        #[derive(serde::Deserialize)]
-        struct Args {
-            action: String,
-            server: String,
-            #[serde(default)]
-            name: Option<String>,
-            #[serde(default)]
-            arguments: Option<rmcp::model::JsonObject>,
-        }
-        let args: Args = serde_json::from_str(args_json)?;
-        let (_target, _key, _slot, client) = self.lease_server(&args.server).await?;
-        match args.action.as_str() {
-            "list" => {
-                let prompts = client.list_all_prompts().await?;
-                Ok(text_output(serde_json::to_string_pretty(&prompts)?))
-            }
-            "get" => {
-                let name = args
-                    .name
-                    .ok_or_else(|| anyhow::anyhow!("prompts get requires \"name\""))?;
-                let mut params = GetPromptRequestParams::new(name);
-                if let Some(a) = args.arguments {
-                    params = params.with_arguments(a);
-                }
-                let result = client.get_prompt(params).await?;
-                Ok(text_output(serde_json::to_string_pretty(&result)?))
-            }
-            other => anyhow::bail!("unknown prompts action {other:?}; use \"list\" or \"get\""),
-        }
-    }
-
-    async fn handle_events(&self, args_json: &str) -> anyhow::Result<ToolOutput> {
-        #[derive(serde::Deserialize)]
-        struct Args {
-            action: String,
-            #[serde(default)]
-            server: Option<String>,
-            #[serde(default)]
-            channel: Option<String>,
-            #[serde(default)]
-            cursor: Option<String>,
-            #[serde(default)]
-            limit: Option<u32>,
-        }
-        let args: Args = serde_json::from_str(args_json)?;
-        if args.action == "drain" {
-            let delivered = self.event_hub.drain();
-            return Ok(text_output(serde_json::to_string_pretty(&delivered)?));
-        }
-        let server = args
-            .server
-            .ok_or_else(|| anyhow::anyhow!("events {} requires \"server\"", args.action))?;
-        let (_target, _key, _slot, client) = self.lease_server(&server).await?;
-        match args.action.as_str() {
-            "list" => {
-                let params = args.cursor.map(|c| json!({ "cursor": c }));
-                let resp = client
-                    .peer()
-                    .send_request(ClientRequest::CustomRequest(CustomRequest::new(
-                        "events/list",
-                        params,
-                    )))
-                    .await?;
-                let val = serde_json::to_value(resp)?;
-                let parsed: EventsListResult =
-                    serde_json::from_value(val.clone()).unwrap_or_default();
-                let out = if parsed.channels.is_empty() && val.is_object() {
-                    serde_json::to_string_pretty(&val)?
-                } else {
-                    serde_json::to_string_pretty(&parsed)?
-                };
-                Ok(text_output(out))
-            }
-            "poll" => {
-                let mut p = serde_json::Map::new();
-                if let Some(ch) = args.channel {
-                    p.insert("channel".to_owned(), Value::String(ch));
-                }
-                if let Some(cur) = args.cursor {
-                    p.insert("cursor".to_owned(), Value::String(cur));
-                }
-                if let Some(lim) = args.limit {
-                    p.insert("limit".to_owned(), Value::from(lim));
-                }
-                let resp = client
-                    .peer()
-                    .send_request(ClientRequest::CustomRequest(CustomRequest::new(
-                        "events/poll",
-                        Some(Value::Object(p)),
-                    )))
-                    .await?;
-                let val = serde_json::to_value(resp)?;
-                let parsed: EventsPollResult =
-                    serde_json::from_value(val.clone()).unwrap_or_default();
-                let out = if parsed.events.is_empty() && val.is_object() {
-                    serde_json::to_string_pretty(&val)?
-                } else {
-                    serde_json::to_string_pretty(&parsed)?
-                };
-                Ok(text_output(out))
-            }
-            "subscribe" => {
-                let mut p = serde_json::Map::new();
-                if let Some(ch) = args.channel {
-                    p.insert("channel".to_owned(), Value::String(ch));
-                }
-                if let Some(cur) = args.cursor {
-                    p.insert("cursor".to_owned(), Value::String(cur));
-                }
-                let resp = client
-                    .peer()
-                    .send_request(ClientRequest::CustomRequest(CustomRequest::new(
-                        "events/stream",
-                        Some(Value::Object(p)),
-                    )))
-                    .await?;
-                Ok(text_output(serde_json::to_string_pretty(&resp)?))
-            }
-            other => anyhow::bail!(
-                "unknown events action {other:?}; use \"list\", \"poll\", \"subscribe\", or \"drain\""
-            ),
-        }
-    }
-
-    async fn handle_skills(&self, args_json: &str) -> anyhow::Result<ToolOutput> {
-        #[derive(serde::Deserialize)]
-        struct Args {
-            action: String,
-            server: String,
-            #[serde(default)]
-            uri: Option<String>,
-        }
-        let args: Args = serde_json::from_str(args_json)?;
-        let (_target, key, _slot, client) = self.lease_server(&args.server).await?;
-        match args.action.as_str() {
-            "list" => {
-                let merged = client.list_all_skills_with_cache_hint().await?;
-                let summaries: Vec<Value> = merged
-                    .items
-                    .iter()
-                    .map(|s| {
-                        json!({
-                            "uri": s.uri,
-                            "name": s.name(),
-                            "description": s.frontmatter.description,
-                            "fileCount": match &s.resources { rmcp::model::SkillResources::Files(f) => Value::from(f.len()), rmcp::model::SkillResources::Dynamic => Value::String("dynamic".to_owned()), _ => Value::Null },
-                        })
-                    })
-                    .collect();
-                Ok(text_output(serde_json::to_string_pretty(&summaries)?))
-            }
-            "get" | "materialize" => {
-                let uri = args
-                    .uri
-                    .ok_or_else(|| anyhow::anyhow!("skills {} requires \"uri\"", args.action))?;
-                let result = client.get_skill(GetSkillRequestParams::new(uri)).await?;
-                let skill = &result.skill;
-                let mut verified_files: Vec<(String, Vec<u8>)> = Vec::new();
-                let mut skill_md = None;
-                let skill_files = match &skill.resources {
-                    rmcp::model::SkillResources::Files(f) => f.as_slice(),
-                    _ => &[],
-                };
-                for res in skill_files {
-                    let bytes = if let Some(cached) =
-                        self.cache.skills().get(&key, &res.uri, &res.digest)
-                    {
-                        cached.to_vec()
-                    } else {
-                        let read = client
-                            .read_resource(ReadResourceRequestParams::new(res.uri.clone()))
-                            .await?;
-                        let raw = extract_resource_bytes(&read.contents)?;
-                        self.cache.skills().verify_and_put(&key, res, raw)?.to_vec()
-                    };
-                    let rel = res
-                        .uri
-                        .strip_prefix(&skill.uri)
-                        .unwrap_or(&res.uri)
-                        .trim_start_matches('/')
-                        .to_owned();
-                    let rel = if rel.is_empty() {
-                        "SKILL.md".to_owned()
-                    } else {
-                        rel
-                    };
-                    if rel == "SKILL.md" {
-                        skill_md = Some(String::from_utf8_lossy(&bytes).into_owned());
-                    }
-                    verified_files.push((rel, bytes));
-                }
-                if args.action == "materialize" {
-                    let Some(skills_dir) = &self.skills_dir else {
-                        anyhow::bail!("no skills directory is configured for this run");
-                    };
-                    let path = materialize_mcp_skill(
-                        skills_dir,
-                        &args.server,
-                        skill.name(),
-                        &verified_files,
-                    )?;
-                    return Ok(text_output(
-                        json!({
-                            "skill": skill.name(),
-                            "uri": skill.uri,
-                            "materializedAt": format!("/skills/mcp/{}/{}", args.server, skill.name()),
-                            "hostFiles": verified_files.len(),
-                            "ok": path.exists(),
-                        })
-                        .to_string(),
-                    ));
-                }
-                Ok(text_output(serde_json::to_string_pretty(&json!({
-                    "uri": skill.uri,
-                    "name": skill.name(),
-                    "description": skill.frontmatter.description,
-                    "files": verified_files.iter().map(|(r, b)| json!({"path": r, "bytes": b.len()})).collect::<Vec<_>>(),
-                    "skillMd": skill_md,
-                }))?))
-            }
-            other => anyhow::bail!(
-                "unknown skills action {other:?}; use \"list\", \"get\", or \"materialize\""
-            ),
-        }
-    }
-
-    async fn handle_code_mode(self: &Arc<Self>, args_json: &str) -> anyhow::Result<ToolOutput> {
-        #[derive(serde::Deserialize)]
-        struct Args {
-            code: String,
-            #[serde(default)]
-            args: Vec<String>,
-        }
-        let args: Args = serde_json::from_str(args_json).map_err(|error| {
-            anyhow::anyhow!("{MCP_CODE_MODE} takes {{\"code\": \"<js/ts code>\"}}: {error}")
-        })?;
-        let cm = self
-            .code_mode
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("{MCP_CODE_MODE} is not enabled on this runner"))?;
-        let mut ws = Workspace::new(cm.work_dir.clone(), WorkspaceMode::ReadWrite)
-            .with_workspace_alias(true)
-            .with_mounts(cm.extra_mounts.clone());
-        if let Some(skills) = &self.skills_dir
-            && let Ok(mount) = molecule_host::workspace::ExtraMount::new(
-                "/skills",
-                skills.clone(),
-                WorkspaceMode::ReadOnly,
-            )
-        {
-            ws = ws.with_mount(mount);
-        }
-        let mut cmd_args = vec!["-e".to_owned(), args.code];
-        cmd_args.extend(args.args);
-        let mut spec = CommandSpec::new("js", cmd_args);
-        spec.env = cm.env.clone();
-
-        let caps = CommandCapabilities {
-            http_outgoing: true,
-            tools_call: true,
-            ..CommandCapabilities::default()
-        };
-        let mut command_capabilities = HashMap::new();
-        for name in ["js", "bun", "node", "tool"] {
-            command_capabilities.insert(name.to_owned(), caps);
-        }
-        let ctx = CommandHostContext {
-            http_handler: cm.http_handler.clone(),
-            tool_provider: Some(Arc::new(CommandMcpTools(Arc::clone(self)))),
-            policy_hook: cm.policy.clone(),
-            control_source: cm.control.clone(),
-            command_capabilities,
-            ..CommandHostContext::default()
-        };
-        let out = run_command_with_context(
-            &cm.registry,
-            &ws,
-            &spec,
-            &cm.limits,
-            None,
-            OUTPUT_CAP_BYTES,
-            ctx,
-        )
-        .await?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        if out.code != 0 {
-            let msg = if stderr.is_empty() {
-                format!("code_mode exited with status {}:\n{stdout}", out.code)
-            } else if stdout.is_empty() {
-                stderr
-            } else {
-                format!("{stdout}\n{stderr}")
-            };
-            return Ok(ToolOutput {
-                text: msg,
-                blocks: Vec::new(),
-                structured_json: None,
-                meta_json: None,
-                is_error: true,
-            });
-        }
-        let text = if stderr.is_empty() {
-            stdout
-        } else if stdout.is_empty() {
-            stderr
-        } else {
-            format!("{stdout}\n[stderr]\n{stderr}")
-        };
-        Ok(text_output(text))
-    }
-
-    async fn try_broker_file_call(
-        &self,
-        current: &Current,
-        target: &McpTarget,
-        tool: &str,
-        arguments: &rmcp::model::JsonObject,
-    ) -> anyhow::Result<Option<ToolOutput>> {
-        let Some(rules) = target.files.as_deref().filter(|r| !r.is_empty()) else {
-            return Ok(None);
-        };
-        let Some(client) = &self.files_client else {
-            return Ok(None);
-        };
-        let normalized = normalize_work_paths_in_args(arguments);
-        let rpc_body = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": tool,
-                "arguments": normalized,
-            }
-        }))?;
-        let plan = daimyo_sidecar::files::plan(rules, &rpc_body);
-        let roots = self
-            .file_roots
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let trace = self
-            .traceparent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_deref()
-            .and_then(|tp| http::HeaderValue::from_str(tp).ok());
-        let broker = Broker {
-            rules,
-            grants: &current.file,
-            client,
-            roots: &roots,
-        };
-        let raw_bytes = match plan {
-            Plan::Forward => return Ok(None),
-            Plan::Upload(upload) => broker.upload(upload, trace).await,
-            Plan::Download(download) => broker.download(download, trace).await,
-            Plan::Refuse(bytes) => bytes,
-        };
-        let parsed: Value = serde_json::from_slice(&raw_bytes)?;
-        if let Some(err) = parsed.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("file transfer refused");
-            return Ok(Some(ToolOutput {
-                text: msg.to_owned(),
-                blocks: Vec::new(),
-                structured_json: None,
-                meta_json: None,
-                is_error: true,
-            }));
-        }
-        if let Some(result_val) = parsed.get("result")
-            && let Ok(call_result) =
-                serde_json::from_value::<rmcp::model::CallToolResult>(result_val.clone())
-        {
-            return Ok(Some(rmcp_result_to_tool_output(&call_result)));
-        }
-        Ok(Some(text_output(
-            String::from_utf8_lossy(&raw_bytes).into_owned(),
-        )))
-    }
-
-    async fn poll_task(
-        &self,
-        client: &Lease,
-        server: &str,
-        tool: &str,
-        arguments: &Value,
-        initial: rmcp::model::Task,
-    ) -> anyhow::Result<ToolOutput> {
-        let task_id = initial.task_id.clone();
-        let mut poll_ms = initial.poll_interval_ms;
-        let started = Instant::now();
-        let mut last_status = initial.status_message.clone().unwrap_or_default();
-        loop {
-            let sleep_dur = poll_ms
-                .map(Duration::from_millis)
-                .unwrap_or(MCP_TASK_DEFAULT_POLL)
-                .clamp(Duration::from_millis(50), MCP_TASK_MAX_POLL);
-            tokio::time::sleep(sleep_dur).await;
-            if started.elapsed() > MCP_CALL_TIMEOUT {
-                let _ = client
-                    .cancel_task(CancelTaskParams::new(task_id.clone()))
-                    .await;
-                anyhow::bail!("MCP task {task_id} on {server}/{tool} timed out");
-            }
-            let fetched = client.get_task(GetTaskParams::new(task_id.clone())).await?;
-            let detailed = fetched.task;
-            poll_ms = detailed.task.poll_interval_ms;
-            if let Some(msg) = &detailed.task.status_message
-                && msg != &last_status
-            {
-                last_status = msg.clone();
-                if let Some(tx) = self
-                    .progress_tx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone()
-                {
-                    let _ = tx.send(AgentEvent::TextDelta {
-                        msg: format!("mcp-task:{task_id}"),
-                        block: 0,
-                        kind: ContractDeltaKind::ToolOutput,
-                        offset: 0,
-                        text: format!("[task {task_id}] {msg}\n"),
-                    });
-                }
-            }
-            match detailed.payload {
-                TaskPayload::Working => continue,
-                TaskPayload::Completed { result } => {
-                    let call_result: rmcp::model::CallToolResult =
-                        serde_json::from_value(Value::Object(result))?;
-                    return Ok(rmcp_result_to_tool_output(&call_result));
-                }
-                TaskPayload::Failed { error } => {
-                    let msg = error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("MCP task failed");
-                    return Ok(ToolOutput {
-                        text: msg.to_owned(),
-                        blocks: Vec::new(),
-                        structured_json: Some(Value::Object(error).to_string()),
-                        meta_json: None,
-                        is_error: true,
-                    });
-                }
-                TaskPayload::Cancelled => {
-                    return Ok(ToolOutput {
-                        text: format!("MCP task {task_id} was cancelled"),
-                        blocks: Vec::new(),
-                        structured_json: None,
-                        meta_json: None,
-                        is_error: true,
-                    });
-                }
-                TaskPayload::InputRequired { input_requests } => {
-                    let (auto, elicitations) = split_input_requests(&input_requests);
-                    if elicitations.is_empty() && !auto.is_empty() {
-                        client
-                            .update_task(rmcp::model::UpdateTaskParams::new(task_id.clone(), auto))
-                            .await?;
-                        continue;
-                    }
-                    let pending = PendingMrtr {
-                        server: server.to_owned(),
-                        tool: tool.to_owned(),
-                        arguments: arguments.clone(),
-                        request_state: None,
-                        task_id: Some(task_id.clone()),
-                        resolved_responses: auto,
-                        elicitations,
-                    };
-                    return Ok(self.record_pending_elicitation(pending));
-                }
-                _ => {
-                    anyhow::bail!("unexpected MCP task payload for {task_id}");
-                }
-            }
-        }
-    }
-
-    fn record_pending_elicitation(&self, pending: PendingMrtr) -> ToolOutput {
-        if let Some(work) = &self.work_dir
-            && let Err(err) = save_pending_mrtr(work, &pending)
-        {
-            tracing::warn!(%err, "could not persist pending MRTR elicitation");
-        }
-        let summary = pending
-            .elicitations
-            .iter()
-            .map(|e| match &e.url {
-                Some(url) => format!("{} ({url})", e.message),
-                None => e.message.clone(),
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        if let Some(cb) = self
-            .elicitation_cb
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            cb(pending);
-        }
-        text_output(format!(
-            "Recorded elicitation awaiting user input: {summary}. End your turn now; the user's answer will resume this request on the next turn."
-        ))
-    }
-
-    /// Resumes a host-persisted [`PendingMrtr`] elicitation (either MRTR
-    /// `requestState` or SEP-2663 `tasks/update`) using the user's next-turn
-    /// input, returning the resumed tool output.
+    /// Resumes a paused MRTR / task elicitation using the user's next-turn reply.
     pub async fn resume_pending_mrtr(
         &self,
         pending: &PendingMrtr,
         user_input: &Value,
     ) -> anyhow::Result<ToolOutput> {
-        let current = self.grants.current();
-        anyhow::ensure!(
-            allowed(&current, &pending.server, &pending.tool),
-            "tool {} is no longer granted on {}",
-            pending.tool,
-            pending.server
-        );
-        let target = Self::targets(&current)
-            .into_iter()
-            .find(|t| t.name == pending.server)
-            .ok_or_else(|| anyhow::anyhow!("no MCP grant named {}", pending.server))?;
-        let key = self.key(&target);
-        let slot = self.slot(&target, &key);
-        let client = slot.lease(&target).await?;
-
-        let mut responses: InputResponses = pending.resolved_responses.clone();
-        for elicit in &pending.elicitations {
-            responses.insert(
-                elicit.request_key.clone(),
-                build_elicitation_response(elicit, user_input),
-            );
-        }
-
-        if let Some(task_id) = &pending.task_id {
-            client
-                .update_task(rmcp::model::UpdateTaskParams::new(
-                    task_id.clone(),
-                    responses,
-                ))
-                .await?;
-            let fetched = client.get_task(GetTaskParams::new(task_id.clone())).await?;
-            let detailed = fetched.task;
-            return match detailed.payload {
-                TaskPayload::Completed { result } => {
-                    let call_result: rmcp::model::CallToolResult =
-                        serde_json::from_value(Value::Object(result))?;
-                    Ok(rmcp_result_to_tool_output(&call_result))
-                }
-                TaskPayload::Failed { error } => {
-                    let msg = error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("MCP task failed");
-                    Ok(ToolOutput {
-                        text: msg.to_owned(),
-                        blocks: Vec::new(),
-                        structured_json: Some(Value::Object(error).to_string()),
-                        meta_json: None,
-                        is_error: true,
-                    })
-                }
-                TaskPayload::Cancelled => Ok(ToolOutput {
-                    text: format!("MCP task {task_id} was cancelled"),
-                    blocks: Vec::new(),
-                    structured_json: None,
-                    meta_json: None,
-                    is_error: true,
-                }),
-                TaskPayload::InputRequired { input_requests } => {
-                    let (auto, elicitations) = split_input_requests(&input_requests);
-                    if elicitations.is_empty() && !auto.is_empty() {
-                        client
-                            .update_task(rmcp::model::UpdateTaskParams::new(task_id.clone(), auto))
-                            .await?;
-                        return self
-                            .poll_task(
-                                &client,
-                                &pending.server,
-                                &pending.tool,
-                                &pending.arguments,
-                                detailed.task,
-                            )
-                            .await;
-                    }
-                    Ok(self.record_pending_elicitation(PendingMrtr {
-                        server: pending.server.clone(),
-                        tool: pending.tool.clone(),
-                        arguments: pending.arguments.clone(),
-                        request_state: None,
-                        task_id: Some(task_id.clone()),
-                        resolved_responses: auto,
-                        elicitations,
-                    }))
-                }
-                _ => {
-                    self.poll_task(
-                        &client,
-                        &pending.server,
-                        &pending.tool,
-                        &pending.arguments,
-                        detailed.task,
-                    )
-                    .await
-                }
-            };
-        }
-
-        let arguments: rmcp::model::JsonObject =
-            pending.arguments.as_object().cloned().unwrap_or_default();
-        let traceparent = self
-            .traceparent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let mut request_state: Option<String> = pending
-            .request_state
-            .as_ref()
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let mut input_responses: Option<InputResponses> = Some(responses);
-
-        for _round in 0..=DEFAULT_MRTR_MAX_ROUNDS {
-            let mut params =
-                CallToolRequestParams::new(pending.tool.clone()).with_arguments(arguments.clone());
-            if let Some(tp) = &traceparent {
-                params.set_traceparent(tp);
-            }
-            if let Some(rs) = request_state.take() {
-                params = params.with_request_state(rs);
-            }
-            if let Some(ir) = input_responses.take() {
-                params = params.with_input_responses(ir);
-            }
-            match client.call_tool_once(params).await? {
-                CallToolResponse::Complete(result) => {
-                    return Ok(rmcp_result_to_tool_output(&result));
-                }
-                CallToolResponse::Task(created) => {
-                    return self
-                        .poll_task(
-                            &client,
-                            &pending.server,
-                            &pending.tool,
-                            &pending.arguments,
-                            created.task,
-                        )
-                        .await;
-                }
-                CallToolResponse::InputRequired(req) => {
-                    let empty = rmcp::model::InputRequests::new();
-                    let (auto, elicitations) =
-                        split_input_requests(req.input_requests.as_ref().unwrap_or(&empty));
-                    if elicitations.is_empty() && !auto.is_empty() {
-                        request_state = req.request_state;
-                        input_responses = Some(auto);
-                        continue;
-                    }
-                    return Ok(self.record_pending_elicitation(PendingMrtr {
-                        server: pending.server.clone(),
-                        tool: pending.tool.clone(),
-                        arguments: pending.arguments.clone(),
-                        request_state: req.request_state.map(Value::String),
-                        task_id: None,
-                        resolved_responses: auto,
-                        elicitations,
-                    }));
-                }
-                _ => {
-                    anyhow::bail!(
-                        "unexpected MCP call_tool_once response while resuming {}/{}",
-                        pending.server,
-                        pending.tool
-                    );
-                }
-            }
-        }
-        anyhow::bail!(
-            "MCP MRTR resume on {}/{} exceeded {} rounds",
-            pending.server,
-            pending.tool,
-            DEFAULT_MRTR_MAX_ROUNDS
-        )
+        self.inner.resume_pending_mrtr(pending, user_input).await
     }
 
-    async fn call_rich(&self, name: &str, args_json: &str) -> anyhow::Result<ToolOutput> {
-        let Some((server, tool)) = mcp_name(name) else {
-            anyhow::bail!("{name} is not an MCP tool");
-        };
-        let current = self.grants.current();
-        anyhow::ensure!(
-            allowed(&current, server, tool),
-            "tool {tool} is not granted on {server}"
-        );
-        let arguments: rmcp::model::JsonObject = if args_json.trim().is_empty() {
-            Default::default()
-        } else {
-            serde_json::from_str(args_json)?
-        };
-        let target = Self::targets(&current)
-            .into_iter()
-            .find(|target| target.name == server)
-            .ok_or_else(|| anyhow::anyhow!("no MCP grant named {server}"))?;
-        let key = self.key(&target);
-        let slot = self.slot(&target, &key);
-
-        let _exclusive_guard = if self.is_explicitly_mutating(&key, &slot, tool) {
-            Some(self.exclusive.lock().await)
-        } else {
-            None
-        };
-
-        if let Some(brokered) = self
-            .try_broker_file_call(&current, &target, tool, &arguments)
-            .await?
-        {
-            return Ok(brokered);
-        }
-
-        let client = match slot.lease(&target).await {
-            Ok(client) => client,
-            Err(error) => {
-                self.cache.remove(&key);
-                return Err(error);
-            }
-        };
-
-        let traceparent = self
-            .traceparent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let args_value = Value::Object(arguments.clone());
-        let mut request_state: Option<String> = None;
-        let mut input_responses: Option<InputResponses> = None;
-
-        for _round in 0..=DEFAULT_MRTR_MAX_ROUNDS {
-            let mut params =
-                CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments.clone());
-            if let Some(tp) = &traceparent {
-                params.set_traceparent(tp);
-            }
-            if let Some(rs) = request_state.take() {
-                params = params.with_request_state(rs);
-            }
-            if let Some(ir) = input_responses.take() {
-                params = params.with_input_responses(ir);
-            }
-            let response = match client.call_tool_once(params).await {
-                Ok(resp) => resp,
-                Err(error) => {
-                    self.cache.remove(&key);
-                    slot.evict(&client.client).await;
-                    return Err(error.into());
-                }
-            };
-            match response {
-                CallToolResponse::Complete(result) => {
-                    return Ok(rmcp_result_to_tool_output(&result));
-                }
-                CallToolResponse::Task(created) => {
-                    return self
-                        .poll_task(&client, server, tool, &args_value, created.task)
-                        .await;
-                }
-                CallToolResponse::InputRequired(req) => {
-                    let empty = rmcp::model::InputRequests::new();
-                    let (auto, elicitations) =
-                        split_input_requests(req.input_requests.as_ref().unwrap_or(&empty));
-                    if elicitations.is_empty() && !auto.is_empty() {
-                        request_state = req.request_state;
-                        input_responses = Some(auto);
-                        continue;
-                    }
-                    let pending = PendingMrtr {
-                        server: server.to_owned(),
-                        tool: tool.to_owned(),
-                        arguments: args_value,
-                        request_state: req.request_state.map(Value::String),
-                        task_id: None,
-                        resolved_responses: auto,
-                        elicitations,
-                    };
-                    return Ok(self.record_pending_elicitation(pending));
-                }
-                _ => anyhow::bail!("unsupported CallToolResponse variant from {server}/{tool}"),
-            }
-        }
-        anyhow::bail!("MCP tool {server}/{tool} exceeded {DEFAULT_MRTR_MAX_ROUNDS} MRTR rounds")
+    #[cfg(test)]
+    async fn granted(&self) -> Vec<molecule_mcp::GrantedTool> {
+        self.inner.granted_tools().await
     }
 }
 
@@ -2349,449 +849,8 @@ impl ToolProvider for CommandMcpTools {
     }
 }
 
-#[derive(Default)]
-struct CapabilityServers {
-    resources: Vec<String>,
-    prompts: Vec<String>,
-    skills: Vec<String>,
-    events: Vec<String>,
-}
-
-struct GrantedTool {
-    server: String,
-    tool: rmcp::model::Tool,
-}
-
-fn advertise_file_rules(
-    tool: &rmcp::model::Tool,
-    rules: Option<&[McpFileRule]>,
-) -> rmcp::model::Tool {
-    let Some(rules) = rules.filter(|r| !r.is_empty()) else {
-        return tool.clone();
-    };
-    let Ok(mut val) = serde_json::to_value(tool) else {
-        return tool.clone();
-    };
-    if daimyo_sidecar::files::advertise(rules, &mut val)
-        && let Ok(updated) = serde_json::from_value::<rmcp::model::Tool>(val)
-    {
-        return updated;
-    }
-    tool.clone()
-}
-
-fn normalize_work_paths_in_args(args: &rmcp::model::JsonObject) -> rmcp::model::JsonObject {
-    let mut out = args.clone();
-    for (k, v) in out.iter_mut() {
-        if k == OUT_KEY {
-            if let Some(s) = v.as_str()
-                && let Some(rest) = s.strip_prefix("/work/")
-            {
-                *v = Value::String(format!("/workspace/{rest}"));
-            }
-        } else if let Some(obj) = v.as_object_mut()
-            && obj.len() == 1
-            && let Some(Value::String(path)) = obj.get_mut(FILE_KEY)
-            && let Some(rest) = path.strip_prefix("/work/")
-        {
-            *path = format!("/workspace/{rest}");
-        }
-    }
-    out
-}
-
-fn split_input_requests(
-    requests: &rmcp::model::InputRequests,
-) -> (InputResponses, Vec<PendingElicitation>) {
-    let mut auto = InputResponses::new();
-    let mut elicitations = Vec::new();
-    for (key, req) in requests {
-        match req {
-            InputRequest::ListRoots(_) => {
-                auto.insert(
-                    key.clone(),
-                    json!({
-                        "roots": [
-                            {"uri": "file:///work", "name": "work"},
-                            {"uri": "file:///workspace", "name": "workspace"},
-                        ]
-                    }),
-                );
-            }
-            InputRequest::Elicitation(elicit) => match &elicit.params {
-                ElicitRequestParams::FormElicitationParams {
-                    message,
-                    requested_schema,
-                    ..
-                } => {
-                    elicitations.push(PendingElicitation {
-                        request_key: key.clone(),
-                        message: message.clone(),
-                        mode: "form".to_owned(),
-                        requested_schema: serde_json::to_value(requested_schema).ok(),
-                        url: None,
-                        elicitation_id: None,
-                    });
-                }
-                ElicitRequestParams::UrlElicitationParams {
-                    message,
-                    url,
-                    elicitation_id,
-                    ..
-                } => {
-                    elicitations.push(PendingElicitation {
-                        request_key: key.clone(),
-                        message: message.clone(),
-                        mode: "url".to_owned(),
-                        requested_schema: None,
-                        url: Some(url.clone()),
-                        elicitation_id: (!elicitation_id.is_empty())
-                            .then(|| elicitation_id.clone()),
-                    });
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    (auto, elicitations)
-}
-
-/// Maps the user's next-turn message into an MCP `ElicitResult` JSON object
-/// (`{action: "accept", content?: ...}` or `{action: "decline"}`).
-fn build_elicitation_response(elicit: &PendingElicitation, user_input: &Value) -> Value {
-    let prompt_text = user_input
-        .get("prompt")
-        .and_then(Value::as_str)
-        .or_else(|| user_input.as_str())
-        .map(str::trim);
-    if let Some(text) = prompt_text {
-        let lower = text.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "cancel" | "decline" | "deny" | "no" | "abort"
-        ) {
-            return json!({ "action": "decline" });
-        }
-    }
-    if elicit.mode == "url" {
-        return json!({ "action": "accept" });
-    }
-    let content = if let Some(text) = prompt_text
-        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text)
-    {
-        Value::Object(map)
-    } else if let Some(obj) = user_input.as_object()
-        && !(obj.len() == 1 && obj.contains_key("prompt"))
-    {
-        Value::Object(obj.clone())
-    } else {
-        let answer = prompt_text
-            .map(str::to_owned)
-            .unwrap_or_else(|| user_input.to_string());
-        let single_prop = elicit
-            .requested_schema
-            .as_ref()
-            .and_then(|s| s.get("properties"))
-            .and_then(Value::as_object)
-            .filter(|props| props.len() == 1)
-            .and_then(|props| props.keys().next().cloned());
-        let key = single_prop.unwrap_or_else(|| "answer".to_owned());
-        let mut map = serde_json::Map::new();
-        map.insert(key, Value::String(answer));
-        Value::Object(map)
-    };
-    json!({ "action": "accept", "content": content })
-}
-
-fn extract_resource_bytes(contents: &[ResourceContents]) -> anyhow::Result<Vec<u8>> {
-    let Some(first) = contents.first() else {
-        anyhow::bail!("empty resource response");
-    };
-    match first {
-        ResourceContents::TextResourceContents { text, .. } => Ok(text.as_bytes().to_vec()),
-        ResourceContents::BlobResourceContents { blob, .. } => {
-            decode_base64(blob).map_err(|e| anyhow::anyhow!("decoding base64 skill resource: {e}"))
-        }
-        _ => anyhow::bail!("unsupported MCP resource content variant"),
-    }
-}
-
-fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let val = |b: u8| -> Result<u8, String> {
-        match b {
-            b'A'..=b'Z' => Ok(b - b'A'),
-            b'a'..=b'z' => Ok(b - b'a' + 26),
-            b'0'..=b'9' => Ok(b - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            other => Err(format!("invalid base64 byte {other}")),
-        }
-    };
-    if !clean.len().is_multiple_of(4) {
-        return Err("invalid base64 length".to_owned());
-    }
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.chunks_exact(4) {
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn search<'a>(granted: &'a [GrantedTool], query: &str) -> Vec<&'a GrantedTool> {
-    let terms: Vec<String> = query
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|term| !term.is_empty())
-        .map(|term| term.trim_start_matches(MCP_PREFIX).to_lowercase())
-        .collect();
-    let mut scored: Vec<(bool, usize, &GrantedTool)> = granted
-        .iter()
-        .filter_map(|granted| {
-            let server = granted.server.to_lowercase();
-            let tool = granted.tool.name.to_lowercase();
-            let description = granted
-                .tool
-                .description
-                .as_deref()
-                .unwrap_or_default()
-                .to_lowercase();
-            let exact = terms.iter().any(|term| {
-                *term == tool
-                    || ["__", ".", "/"]
-                        .iter()
-                        .any(|sep| *term == format!("{server}{sep}{tool}"))
-            });
-            let score = terms
-                .iter()
-                .map(|term| {
-                    if server.contains(term.as_str()) || tool.contains(term.as_str()) {
-                        2
-                    } else if description.contains(term.as_str()) {
-                        1
-                    } else {
-                        0
-                    }
-                })
-                .sum::<usize>();
-            (exact || score > 0).then_some((exact, score, granted))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    scored
-        .into_iter()
-        .take(MCP_SEARCH_MAX)
-        .map(|(_, _, granted)| granted)
-        .collect()
-}
-
-fn mcp_search_spec(granted: &[GrantedTool]) -> ToolSpec {
-    let mut description = format!(
-        "Look MCP tools up before calling them with {MCP_CALL}: returns each matching tool's server, name, description, JSON Schema parameters, outputSchema and annotations. Query with tool names from the list below (several at once, space-separated) or with keywords.\n\nMCP tools by server:",
-    );
-    let mut server: Option<&str> = None;
-    for granted in granted {
-        if server == Some(granted.server.as_str()) {
-            description.push_str(", ");
-        } else {
-            description.push_str("\n- ");
-            description.push_str(&granted.server);
-            description.push_str(": ");
-            server = Some(&granted.server);
-        }
-        description.push_str(&granted.tool.name);
-    }
-    ToolSpec {
-        name: MCP_SEARCH.to_owned(),
-        title: Some("Search MCP Tools".to_owned()),
-        description,
-        parameters_json: json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Tool names or keywords, space-separated."
-                }
-            },
-            "required": ["query"]
-        })
-        .to_string(),
-        output_schema_json: None,
-        annotations_json: Some(json!({"readOnlyHint": true}).to_string()),
-    }
-}
-
-fn mcp_direct_spec(granted: &GrantedTool) -> ToolSpec {
-    ToolSpec {
-        name: format!("{MCP_PREFIX}{}__{}", granted.server, granted.tool.name),
-        title: granted.tool.title.clone(),
-        description: granted
-            .tool
-            .description
-            .as_deref()
-            .unwrap_or_default()
-            .to_owned(),
-        parameters_json: Value::Object((*granted.tool.input_schema).clone()).to_string(),
-        output_schema_json: granted
-            .tool
-            .output_schema
-            .as_ref()
-            .map(|s| Value::Object((**s).clone()).to_string()),
-        annotations_json: granted
-            .tool
-            .annotations
-            .as_ref()
-            .and_then(|a| serde_json::to_string(a).ok()),
-    }
-}
-
-fn mcp_call_spec() -> ToolSpec {
-    ToolSpec {
-        name: MCP_CALL.to_owned(),
-        title: Some("Call MCP Tool".to_owned()),
-        description: format!("Call an MCP tool. Look its parameters up with {MCP_SEARCH} first."),
-        parameters_json: json!({
-            "type": "object",
-            "properties": {
-                "server": {"type": "string", "description": format!("The tool's server, as {MCP_SEARCH} lists it.")},
-                "tool": {"type": "string", "description": "The tool's name."},
-                "arguments": {"type": "object", "description": "The tool's arguments, matching its parameters."}
-            },
-            "required": ["server", "tool", "arguments"]
-        })
-        .to_string(),
-        output_schema_json: None,
-        annotations_json: None,
-    }
-}
-
-fn mcp_resources_spec(servers: &[String]) -> ToolSpec {
-    ToolSpec {
-        name: MCP_RESOURCES.to_owned(),
-        title: Some("MCP Resources".to_owned()),
-        description: format!(
-            "List or read MCP resources from servers supporting resources ({}).",
-            servers.join(", ")
-        ),
-        parameters_json: json!({
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["list", "read"]},
-                "server": {"type": "string"},
-                "uri": {"type": "string", "description": "Resource URI (required for action=\"read\")."}
-            },
-            "required": ["action", "server"]
-        })
-        .to_string(),
-        output_schema_json: None,
-        annotations_json: Some(json!({"readOnlyHint": true}).to_string()),
-    }
-}
-
-fn mcp_prompts_spec(servers: &[String]) -> ToolSpec {
-    ToolSpec {
-        name: MCP_PROMPTS.to_owned(),
-        title: Some("MCP Prompts".to_owned()),
-        description: format!(
-            "List or fetch MCP prompt templates from servers supporting prompts ({}).",
-            servers.join(", ")
-        ),
-        parameters_json: json!({
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["list", "get"]},
-                "server": {"type": "string"},
-                "name": {"type": "string", "description": "Prompt name (required for action=\"get\")."},
-                "arguments": {"type": "object"}
-            },
-            "required": ["action", "server"]
-        })
-        .to_string(),
-        output_schema_json: None,
-        annotations_json: Some(json!({"readOnlyHint": true}).to_string()),
-    }
-}
-
-fn mcp_events_spec(servers: &[String]) -> ToolSpec {
-    ToolSpec {
-        name: MCP_EVENTS.to_owned(),
-        title: Some("MCP Events".to_owned()),
-        description: format!(
-            "List, poll, subscribe, or drain typed MCP events (SEP-3415) from servers supporting events ({}).",
-            servers.join(", ")
-        ),
-        parameters_json: json!({
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["list", "poll", "subscribe", "drain"]},
-                "server": {"type": "string"},
-                "channel": {"type": "string"},
-                "cursor": {"type": "string"},
-                "limit": {"type": "integer"}
-            },
-            "required": ["action"]
-        })
-        .to_string(),
-        output_schema_json: None,
-        annotations_json: Some(json!({"readOnlyHint": true}).to_string()),
-    }
-}
-
-fn mcp_skills_spec(servers: &[String]) -> ToolSpec {
-    ToolSpec {
-        name: MCP_SKILLS.to_owned(),
-        title: Some("MCP Skills".to_owned()),
-        description: format!(
-            "Discover, verify, and optionally materialize remote skills (SEP-2640) from servers supporting skills ({}).",
-            servers.join(", ")
-        ),
-        parameters_json: json!({
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["list", "get", "materialize"]},
-                "server": {"type": "string"},
-                "uri": {"type": "string", "description": "Skill URI (required for action=\"get\" or \"materialize\")."}
-            },
-            "required": ["action", "server"]
-        })
-        .to_string(),
-        output_schema_json: None,
-        annotations_json: Some(json!({"readOnlyHint": true}).to_string()),
-    }
-}
-
-fn mcp_code_mode_spec() -> ToolSpec {
-    ToolSpec {
-        name: MCP_CODE_MODE.to_owned(),
-        title: Some("Code Mode (TypeScript/JS)".to_owned()),
-        description: "Run sandboxed TypeScript/JavaScript inside the Wasm JS runtime with `mcp.<server>.<tool>(args)` proxies, `tools.list()`, `tools.describe(name)`, `fetch()` (subject to HTTP grants), and `/work` filesystem access. Ideal for chaining multiple MCP calls, filtering large results in code, and returning a compact summary.".to_owned(),
-        parameters_json: json!({
-            "type": "object",
-            "properties": {
-                "code": {"type": "string", "description": "TypeScript or JavaScript body (top-level await and return supported)."},
-                "args": {"type": "array", "items": {"type": "string"}, "description": "Optional argv passed to process.argv."}
-            },
-            "required": ["code"]
-        })
-        .to_string(),
-        output_schema_json: None,
-        annotations_json: None,
-    }
-}
-
-/// Wrapper implementing [`ToolProvider`] for `Arc<McpTools>` so `mcp__daimyo__code_mode`
-/// can hand a [`CommandMcpTools`] handle to nested `js.wasm` invocations.
-#[derive(Clone)]
+/// Shareable handle to [`McpTools`] implementing [`ToolProvider`] and enabling
+/// `mcp__daimyo__code_mode` (which needs an `Arc<McpTools>` for `CommandMcpTools`).
 pub struct SharedMcpTools(pub Arc<McpTools>);
 
 #[async_trait::async_trait]
@@ -2810,7 +869,11 @@ impl ToolProvider for SharedMcpTools {
 
     async fn invoke_rich(&self, name: String, args_json: String) -> anyhow::Result<ToolOutput> {
         if name == MCP_CODE_MODE {
-            return self.0.handle_code_mode(&args_json).await;
+            return self
+                .0
+                .inner
+                .handle_code_mode(&args_json, Some(Arc::new(CommandMcpTools(self.0.clone()))))
+                .await;
         }
         self.0.invoke_rich(name, args_json).await
     }
@@ -2819,52 +882,8 @@ impl ToolProvider for SharedMcpTools {
 #[async_trait::async_trait]
 impl ToolProvider for McpTools {
     async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
-        let granted = self.granted().await;
-        let mut specs = if granted.is_empty() {
-            Vec::new()
-        } else if granted.len() <= self.direct_max {
-            granted.iter().map(mcp_direct_spec).collect()
-        } else {
-            vec![mcp_search_spec(&granted), mcp_call_spec()]
-        };
-
-        let caps = self.capability_servers();
-        if !caps.resources.is_empty() {
-            specs.push(mcp_resources_spec(&caps.resources));
-        }
-        if !caps.prompts.is_empty() {
-            specs.push(mcp_prompts_spec(&caps.prompts));
-        }
-        if !caps.events.is_empty() {
-            specs.push(mcp_events_spec(&caps.events));
-        }
-        if !caps.skills.is_empty() {
-            specs.push(mcp_skills_spec(&caps.skills));
-        }
-        let current = self.grants.current();
-        if !current.file.calls.is_empty() {
-            specs.extend(agent_tool_specs(&current.file));
-        }
-        if current
-            .file
-            .memory
-            .as_ref()
-            .is_some_and(|m| !m.mounts.is_empty())
-        {
-            specs.push(crate::memory::memory_search_spec());
-            specs.push(crate::memory::recall_search_spec());
-        }
-        if self.offers_ask_user() {
-            specs.push(ask_user_spec());
-        }
-        if self
-            .code_mode
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-        {
-            specs.push(mcp_code_mode_spec());
-        }
+        let mut specs = self.inner.list().await?;
+        self.append_daimyo_specs(&mut specs);
         Ok(specs)
     }
 
@@ -2878,15 +897,6 @@ impl ToolProvider for McpTools {
 
     async fn invoke_rich(&self, name: String, args_json: String) -> anyhow::Result<ToolOutput> {
         match name.as_str() {
-            MCP_SEARCH => Ok(text_output(self.search(&args_json).await?)),
-            MCP_CALL => {
-                let (name, args_json) = unwrap_mcp_call(&args_json).map_err(anyhow::Error::msg)?;
-                self.call_rich(&name, &args_json).await
-            }
-            MCP_RESOURCES => self.handle_resources(&args_json).await,
-            MCP_PROMPTS => self.handle_prompts(&args_json).await,
-            MCP_EVENTS => self.handle_events(&args_json).await,
-            MCP_SKILLS => self.handle_skills(&args_json).await,
             crate::memory::MEMORY_SEARCH_TOOL => {
                 crate::memory::exec_memory_search(&self.grants, &args_json).await
             }
@@ -2926,7 +936,7 @@ impl ToolProvider for McpTools {
                     .invoke(&name, &args_json, &parent, seq, cancel)
                     .await
             }
-            _ => self.call_rich(&name, &args_json).await,
+            _ => self.inner.invoke_rich(name, args_json).await,
         }
     }
 }
@@ -3206,6 +1216,11 @@ fn truncate(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use daimyo_types::grants::GrantCredential;
+    use molecule_mcp::{GrantedTool, MCP_SEARCH_MAX, search_tools as search};
+
     use super::*;
     use daimyo_types::grants::SecretString;
 
@@ -3487,10 +1502,10 @@ mod tests {
     }
 
     fn test_scope(org: &str, project: &str, agent: &str) -> McpScope {
-        McpScope::new(
-            org.parse().unwrap(),
-            project.parse().unwrap(),
-            agent.parse().unwrap(),
+        crate::mcp_cache::scope_for(
+            &org.parse().unwrap(),
+            &project.parse().unwrap(),
+            &agent.parse().unwrap(),
         )
     }
 
@@ -3502,16 +1517,14 @@ mod tests {
     }
 
     impl McpTools {
-        /// Lists up to `max` tools directly instead of [`MCP_DIRECT_MAX`].
-        fn with_direct_max(mut self, max: usize) -> Self {
-            self.direct_max = max;
-            self
+        /// Lists up to `max` tools directly instead of the default cap.
+        fn with_direct_max(self, max: usize) -> Self {
+            self.map_inner(|p| p.with_direct_max(max))
         }
 
-        /// Releases unused clients after `idle` instead of [`MCP_CLIENT_IDLE`].
-        fn with_client_idle(mut self, idle: std::time::Duration) -> Self {
-            self.client_idle = idle;
-            self
+        /// Releases unused clients after `idle` instead of the default timeout.
+        fn with_client_idle(self, idle: std::time::Duration) -> Self {
+            self.map_inner(|p| p.with_client_idle(idle))
         }
     }
 
@@ -4156,7 +2169,7 @@ mod tests {
     async fn a_stale_entry_is_served_and_refreshed_once_in_the_background() {
         bounded(async {
             let (fake, url) = fake_mcp("search", std::time::Duration::from_millis(150)).await;
-            let cache = Arc::new(McpToolCache::with_limits(std::time::Duration::ZERO, 8));
+            let cache = Arc::new(McpToolCache::new(std::time::Duration::ZERO, 8));
             let scope = test_scope("acme", "web", "bot");
             let first = session(&url, "first", scope.clone(), &cache);
             first.list().await.unwrap();
@@ -4212,7 +2225,7 @@ mod tests {
         bounded(async {
             use std::sync::atomic::Ordering::SeqCst;
             let (fake, url) = fake_mcp("search", std::time::Duration::ZERO).await;
-            let cache = Arc::new(McpToolCache::with_limits(std::time::Duration::ZERO, 8));
+            let cache = Arc::new(McpToolCache::new(std::time::Duration::ZERO, 8));
             let scope = test_scope("acme", "web", "bot");
             session(&url, "first", scope.clone(), &cache)
                 .list()
