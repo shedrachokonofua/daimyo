@@ -10,6 +10,7 @@
 //! persisted exactly as a pod would be.
 #![warn(missing_docs)]
 
+pub mod agents;
 pub mod api;
 pub mod bindings;
 pub mod config;

@@ -2767,6 +2767,7 @@ mod tests {
         spec.harness.as_mut().unwrap().system_prompt_mode =
             daimyo_types::crd::SystemPromptMode::Replace;
         spec.harness.as_mut().unwrap().timezone = Some("America/Toronto".to_owned());
+        spec.calls.push("helper.ask".to_owned());
         let compiled = compile_molecule(&spec)
             .await
             .expect("git, http, mcp, replace prompt and timezone reach a molecule run");
@@ -2778,5 +2779,6 @@ mod tests {
             compiled.config_contents["harness"]["timezone"],
             "America/Toronto"
         );
+        assert_eq!(compiled.calls, vec!["helper.ask".to_owned()]);
     }
 }

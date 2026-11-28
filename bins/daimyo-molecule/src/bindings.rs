@@ -48,6 +48,12 @@ use rmcp::transport::streamable_http_client::{
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 
+use tokio_util::sync::CancellationToken;
+
+use crate::agents::{
+    AGENTS_PREFIX, ASK_USER_TOOL, AgentCaller, TurnAskState, agent_tool_short_name,
+    agent_tool_specs, ask_user_spec, is_memory_agent,
+};
 use crate::grants::{Current, GrantsCell};
 use crate::http_egress::GrantHttpHandler;
 use crate::mcp_cache::{McpCacheKey, McpScope, McpToolCache};
@@ -137,7 +143,8 @@ pub fn classify(name: &str) -> ToolKind {
         | MCP_EVENTS
         | MCP_SKILLS
         | crate::memory::MEMORY_SEARCH_TOOL
-        | crate::memory::RECALL_SEARCH_TOOL => ToolKind::Orchestration,
+        | crate::memory::RECALL_SEARCH_TOOL
+        | ASK_USER_TOOL => ToolKind::Orchestration,
         _ => match mcp_name(name) {
             Some((server, tool)) => ToolKind::Mcp {
                 server: server.to_owned(),
@@ -161,6 +168,7 @@ fn is_meta_tool(name: &str) -> bool {
             | MCP_CODE_MODE
             | crate::memory::MEMORY_SEARCH_TOOL
             | crate::memory::RECALL_SEARCH_TOOL
+            | ASK_USER_TOOL
     )
 }
 
@@ -401,16 +409,24 @@ fn mcp_allowed(grants: &GrantsCell, server: &str, tool: &str) -> bool {
 }
 
 fn allowed(current: &Current, server: &str, tool: &str) -> bool {
-    let listed = current.file.grants.iter().any(|grant| match grant {
-        IssuedGrant::Mcp { name, tools, .. } if name == server => {
-            tools.as_ref().is_none_or(|tools| {
-                tools
-                    .iter()
-                    .any(|entry| daimyo_types::tool_policy::glob_matches(entry.name(), tool))
-            })
-        }
-        _ => false,
-    });
+    let listed = if server == "agents" {
+        current
+            .file
+            .calls
+            .iter()
+            .any(|call| agent_tool_short_name(call) == tool)
+    } else {
+        current.file.grants.iter().any(|grant| match grant {
+            IssuedGrant::Mcp { name, tools, .. } if name == server => {
+                tools.as_ref().is_none_or(|tools| {
+                    tools
+                        .iter()
+                        .any(|entry| daimyo_types::tool_policy::glob_matches(entry.name(), tool))
+                })
+            }
+            _ => false,
+        })
+    };
     let hidden = current
         .policy
         .as_ref()
@@ -945,12 +961,19 @@ pub struct McpTools {
     code_mode: std::sync::Mutex<Option<CodeModeContext>>,
     elicitation_cb: std::sync::Mutex<Option<ElicitationCallback>>,
     event_hub: Arc<McpEventHub>,
+    agent_name: String,
+    agent_caller: Arc<AgentCaller>,
+    turn_parent_task: std::sync::Mutex<String>,
+    turn_cancel: std::sync::Mutex<CancellationToken>,
+    turn_ask: std::sync::Mutex<Option<Arc<TurnAskState>>>,
+    call_seq: std::sync::atomic::AtomicU64,
 }
 
 impl McpTools {
     /// Serves the MCP grants in `grants` for the agent `scope`, sharing tool
     /// lists through `cache`.
     pub fn new(grants: Arc<GrantsCell>, scope: McpScope, cache: Arc<McpToolCache>) -> Self {
+        let agent_caller = Arc::new(AgentCaller::new(Arc::clone(&grants)));
         Self {
             grants,
             scope,
@@ -968,6 +991,12 @@ impl McpTools {
             code_mode: std::sync::Mutex::new(None),
             elicitation_cb: std::sync::Mutex::new(None),
             event_hub: Arc::new(McpEventHub::new()),
+            agent_name: String::new(),
+            agent_caller,
+            turn_parent_task: std::sync::Mutex::new(String::new()),
+            turn_cancel: std::sync::Mutex::new(CancellationToken::new()),
+            turn_ask: std::sync::Mutex::new(None),
+            call_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1024,9 +1053,59 @@ impl McpTools {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = elicitation_cb;
     }
 
+    /// Sets the running agent's name (used to exclude built-in memory agents
+    /// from `mcp__daimyo__ask_user`).
+    pub fn with_agent_name(mut self, name: impl Into<String>) -> Self {
+        self.agent_name = name.into();
+        self
+    }
+
+    /// Installs per-turn delegation and `ask_user` state.
+    pub fn set_turn_extras(
+        &self,
+        parent_task_id: String,
+        cancel: CancellationToken,
+        ask_state: Arc<TurnAskState>,
+    ) {
+        *self
+            .turn_parent_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = parent_task_id;
+        *self
+            .turn_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cancel;
+        *self
+            .turn_ask
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ask_state);
+    }
+
+    /// Whether `mcp__daimyo__ask_user` is offered on this turn.
+    fn offers_ask_user(&self) -> bool {
+        !is_memory_agent(&self.agent_name)
+            && self
+                .turn_ask
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+    }
+
     /// Clears per-turn hooks when a turn ends so closed channels are dropped.
     pub fn clear_turn_context(&self) {
         self.set_turn_context(None, None, None, None);
+        *self
+            .turn_parent_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = String::new();
+        *self
+            .turn_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CancellationToken::new();
+        *self
+            .turn_ask
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Access to the run's SEP-3415 event hub.
@@ -1047,12 +1126,13 @@ impl McpTools {
             .memory
             .as_ref()
             .is_some_and(|m| !m.mounts.is_empty());
+        let has_calls = !current.file.calls.is_empty();
         let has_code_mode = self
             .code_mode
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some();
-        has_mcp || has_memory || has_code_mode
+        has_mcp || has_memory || has_calls || self.offers_ask_user() || has_code_mode
     }
 
     fn targets(current: &Current) -> Vec<McpTarget> {
@@ -1216,9 +1296,11 @@ impl McpTools {
     pub async fn list_all_direct(&self) -> anyhow::Result<Vec<ToolSpec>> {
         let granted = self.granted().await;
         let mut specs: Vec<ToolSpec> = granted.iter().map(mcp_direct_spec).collect();
-        if self
-            .grants
-            .current()
+        let current = self.grants.current();
+        if !current.file.calls.is_empty() {
+            specs.extend(agent_tool_specs(&current.file));
+        }
+        if current
             .file
             .memory
             .as_ref()
@@ -1951,6 +2033,188 @@ impl McpTools {
         ))
     }
 
+    /// Resumes a host-persisted [`PendingMrtr`] elicitation (either MRTR
+    /// `requestState` or SEP-2663 `tasks/update`) using the user's next-turn
+    /// input, returning the resumed tool output.
+    pub async fn resume_pending_mrtr(
+        &self,
+        pending: &PendingMrtr,
+        user_input: &Value,
+    ) -> anyhow::Result<ToolOutput> {
+        let current = self.grants.current();
+        anyhow::ensure!(
+            allowed(&current, &pending.server, &pending.tool),
+            "tool {} is no longer granted on {}",
+            pending.tool,
+            pending.server
+        );
+        let target = Self::targets(&current)
+            .into_iter()
+            .find(|t| t.name == pending.server)
+            .ok_or_else(|| anyhow::anyhow!("no MCP grant named {}", pending.server))?;
+        let key = self.key(&target);
+        let slot = self.slot(&target, &key);
+        let client = slot.lease(&target).await?;
+
+        let mut responses: InputResponses = pending.resolved_responses.clone();
+        for elicit in &pending.elicitations {
+            responses.insert(
+                elicit.request_key.clone(),
+                build_elicitation_response(elicit, user_input),
+            );
+        }
+
+        if let Some(task_id) = &pending.task_id {
+            client
+                .update_task(rmcp::model::UpdateTaskParams::new(
+                    task_id.clone(),
+                    responses,
+                ))
+                .await?;
+            let fetched = client.get_task(GetTaskParams::new(task_id.clone())).await?;
+            let detailed = fetched.task;
+            return match detailed.payload {
+                TaskPayload::Completed { result } => {
+                    let call_result: rmcp::model::CallToolResult =
+                        serde_json::from_value(Value::Object(result))?;
+                    Ok(rmcp_result_to_tool_output(&call_result))
+                }
+                TaskPayload::Failed { error } => {
+                    let msg = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("MCP task failed");
+                    Ok(ToolOutput {
+                        text: msg.to_owned(),
+                        blocks: Vec::new(),
+                        structured_json: Some(Value::Object(error).to_string()),
+                        meta_json: None,
+                        is_error: true,
+                    })
+                }
+                TaskPayload::Cancelled => Ok(ToolOutput {
+                    text: format!("MCP task {task_id} was cancelled"),
+                    blocks: Vec::new(),
+                    structured_json: None,
+                    meta_json: None,
+                    is_error: true,
+                }),
+                TaskPayload::InputRequired { input_requests } => {
+                    let (auto, elicitations) = split_input_requests(&input_requests);
+                    if elicitations.is_empty() && !auto.is_empty() {
+                        client
+                            .update_task(rmcp::model::UpdateTaskParams::new(task_id.clone(), auto))
+                            .await?;
+                        return self
+                            .poll_task(
+                                &client,
+                                &pending.server,
+                                &pending.tool,
+                                &pending.arguments,
+                                detailed.task,
+                            )
+                            .await;
+                    }
+                    Ok(self.record_pending_elicitation(PendingMrtr {
+                        server: pending.server.clone(),
+                        tool: pending.tool.clone(),
+                        arguments: pending.arguments.clone(),
+                        request_state: None,
+                        task_id: Some(task_id.clone()),
+                        resolved_responses: auto,
+                        elicitations,
+                    }))
+                }
+                _ => {
+                    self.poll_task(
+                        &client,
+                        &pending.server,
+                        &pending.tool,
+                        &pending.arguments,
+                        detailed.task,
+                    )
+                    .await
+                }
+            };
+        }
+
+        let arguments: rmcp::model::JsonObject =
+            pending.arguments.as_object().cloned().unwrap_or_default();
+        let traceparent = self
+            .traceparent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut request_state: Option<String> = pending
+            .request_state
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut input_responses: Option<InputResponses> = Some(responses);
+
+        for _round in 0..=DEFAULT_MRTR_MAX_ROUNDS {
+            let mut params =
+                CallToolRequestParams::new(pending.tool.clone()).with_arguments(arguments.clone());
+            if let Some(tp) = &traceparent {
+                params.set_traceparent(tp);
+            }
+            if let Some(rs) = request_state.take() {
+                params = params.with_request_state(rs);
+            }
+            if let Some(ir) = input_responses.take() {
+                params = params.with_input_responses(ir);
+            }
+            match client.call_tool_once(params).await? {
+                CallToolResponse::Complete(result) => {
+                    return Ok(rmcp_result_to_tool_output(&result));
+                }
+                CallToolResponse::Task(created) => {
+                    return self
+                        .poll_task(
+                            &client,
+                            &pending.server,
+                            &pending.tool,
+                            &pending.arguments,
+                            created.task,
+                        )
+                        .await;
+                }
+                CallToolResponse::InputRequired(req) => {
+                    let empty = rmcp::model::InputRequests::new();
+                    let (auto, elicitations) =
+                        split_input_requests(req.input_requests.as_ref().unwrap_or(&empty));
+                    if elicitations.is_empty() && !auto.is_empty() {
+                        request_state = req.request_state;
+                        input_responses = Some(auto);
+                        continue;
+                    }
+                    return Ok(self.record_pending_elicitation(PendingMrtr {
+                        server: pending.server.clone(),
+                        tool: pending.tool.clone(),
+                        arguments: pending.arguments.clone(),
+                        request_state: req.request_state.map(Value::String),
+                        task_id: None,
+                        resolved_responses: auto,
+                        elicitations,
+                    }));
+                }
+                _ => {
+                    anyhow::bail!(
+                        "unexpected MCP call_tool_once response while resuming {}/{}",
+                        pending.server,
+                        pending.tool
+                    );
+                }
+            }
+        }
+        anyhow::bail!(
+            "MCP MRTR resume on {}/{} exceeded {} rounds",
+            pending.server,
+            pending.tool,
+            DEFAULT_MRTR_MAX_ROUNDS
+        )
+    }
+
     async fn call_rich(&self, name: &str, args_json: &str) -> anyhow::Result<ToolOutput> {
         let Some((server, tool)) = mcp_name(name) else {
             anyhow::bail!("{name} is not an MCP tool");
@@ -2191,6 +2455,53 @@ fn split_input_requests(
         }
     }
     (auto, elicitations)
+}
+
+/// Maps the user's next-turn message into an MCP `ElicitResult` JSON object
+/// (`{action: "accept", content?: ...}` or `{action: "decline"}`).
+fn build_elicitation_response(elicit: &PendingElicitation, user_input: &Value) -> Value {
+    let prompt_text = user_input
+        .get("prompt")
+        .and_then(Value::as_str)
+        .or_else(|| user_input.as_str())
+        .map(str::trim);
+    if let Some(text) = prompt_text {
+        let lower = text.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "cancel" | "decline" | "deny" | "no" | "abort"
+        ) {
+            return json!({ "action": "decline" });
+        }
+    }
+    if elicit.mode == "url" {
+        return json!({ "action": "accept" });
+    }
+    let content = if let Some(text) = prompt_text
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text)
+    {
+        Value::Object(map)
+    } else if let Some(obj) = user_input.as_object()
+        && !(obj.len() == 1 && obj.contains_key("prompt"))
+    {
+        Value::Object(obj.clone())
+    } else {
+        let answer = prompt_text
+            .map(str::to_owned)
+            .unwrap_or_else(|| user_input.to_string());
+        let single_prop = elicit
+            .requested_schema
+            .as_ref()
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object)
+            .filter(|props| props.len() == 1)
+            .and_then(|props| props.keys().next().cloned());
+        let key = single_prop.unwrap_or_else(|| "answer".to_owned());
+        let mut map = serde_json::Map::new();
+        map.insert(key, Value::String(answer));
+        Value::Object(map)
+    };
+    json!({ "action": "accept", "content": content })
 }
 
 fn extract_resource_bytes(contents: &[ResourceContents]) -> anyhow::Result<Vec<u8>> {
@@ -2530,9 +2841,11 @@ impl ToolProvider for McpTools {
         if !caps.skills.is_empty() {
             specs.push(mcp_skills_spec(&caps.skills));
         }
-        if self
-            .grants
-            .current()
+        let current = self.grants.current();
+        if !current.file.calls.is_empty() {
+            specs.extend(agent_tool_specs(&current.file));
+        }
+        if current
             .file
             .memory
             .as_ref()
@@ -2540,6 +2853,9 @@ impl ToolProvider for McpTools {
         {
             specs.push(crate::memory::memory_search_spec());
             specs.push(crate::memory::recall_search_spec());
+        }
+        if self.offers_ask_user() {
+            specs.push(ask_user_spec());
         }
         if self
             .code_mode
@@ -2577,8 +2893,38 @@ impl ToolProvider for McpTools {
             crate::memory::RECALL_SEARCH_TOOL => {
                 crate::memory::exec_recall_search(&self.grants, &args_json).await
             }
+            ASK_USER_TOOL => {
+                let ask = self
+                    .turn_ask
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                match ask {
+                    Some(state) => Ok(state.call_ask_user(&args_json)),
+                    None => anyhow::bail!("{ASK_USER_TOOL} is not enabled for this agent"),
+                }
+            }
             MCP_CODE_MODE => {
                 anyhow::bail!("{MCP_CODE_MODE} requires SharedMcpTools wrapper")
+            }
+            other if other.starts_with(AGENTS_PREFIX) => {
+                let parent = self
+                    .turn_parent_task
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let cancel = self
+                    .turn_cancel
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let seq = self
+                    .call_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                self.agent_caller
+                    .invoke(&name, &args_json, &parent, seq, cancel)
+                    .await
             }
             _ => self.call_rich(&name, &args_json).await,
         }
@@ -4339,5 +4685,202 @@ mod tests {
         assert_eq!(classify(MCP_PROMPTS), ToolKind::Orchestration);
         assert_eq!(classify(MCP_EVENTS), ToolKind::Orchestration);
         assert_eq!(classify(MCP_SKILLS), ToolKind::Orchestration);
+        assert_eq!(classify(ASK_USER_TOOL), ToolKind::Orchestration);
+    }
+
+    #[tokio::test]
+    async fn phase5_cross_turn_mrtr_elicitation_resumes_with_user_answer() {
+        use axum::response::IntoResponse;
+        bounded(async {
+            let app = axum::Router::new().route(
+                "/mcp",
+                axum::routing::post(|body: bytes::Bytes| async move {
+                    let msg: Value = serde_json::from_slice(&body).unwrap();
+                    let id = msg["id"].clone();
+                    let method = msg["method"].as_str();
+                    let result = match method {
+                        Some("initialize") => json!({
+                            "protocolVersion": "2026-07-28",
+                            "capabilities": {
+                                "tools": {},
+                                "extensions": { "io.modelcontextprotocol/tasks": {} }
+                            },
+                            "serverInfo": { "name": "elicit", "version": "1.0" }
+                        }),
+                        Some("tools/list") => json!({
+                            "tools": [{
+                                "name": "book_flight",
+                                "description": "Books a flight",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        }),
+                        Some("tools/call") => {
+                            let params = &msg["params"];
+                            if let Some(ir) = params.get("inputResponses") {
+                                assert_eq!(params["requestState"], "rs-flight");
+                                let seat = ir["seat_pref"]["content"]["seat"].as_str().unwrap();
+                                json!({
+                                    "resultType": "complete",
+                                    "content": [{ "type": "text", "text": format!("Booked seat {seat}") }]
+                                })
+                            } else {
+                                json!({
+                                    "resultType": "input_required",
+                                    "requestState": "rs-flight",
+                                    "inputRequests": {
+                                        "seat_pref": {
+                                            "method": "elicitation/create",
+                                            "params": {
+                                                "mode": "form",
+                                                "message": "Window or aisle?",
+                                                "requestedSchema": {
+                                                    "type": "object",
+                                                    "properties": { "seat": { "type": "string" } },
+                                                    "required": ["seat"]
+                                                }
+                                            }
+                                        }
+                                    }
+                                })
+                            }
+                        }
+                        _ => json!({}),
+                    };
+                    let mut resp = axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                        .into_response();
+                    resp.headers_mut().insert(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("application/json"),
+                    );
+                    resp
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+
+            let work = std::env::temp_dir().join(format!("p5-mrtr-{}", ulid::Ulid::generate()));
+            std::fs::create_dir_all(&work).unwrap();
+            let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![IssuedGrant::Mcp {
+                name: "travel".to_owned(),
+                upstream: format!("http://{addr}/mcp").parse().unwrap(),
+                credential: None,
+                tools: None,
+                files: None,
+            }])));
+            let mcp = Arc::new(
+                McpTools::new(grants, test_scope("acme", "proj", "orion"), Arc::default())
+                    .with_dirs(work.clone(), None)
+                    .with_agent_name("orion-molecule"),
+            );
+            let ask_state = Arc::new(TurnAskState::new());
+            let ask_cb = ask_state.clone();
+            mcp.set_turn_context(
+                None,
+                None,
+                None,
+                Some(Arc::new(move |pending| ask_cb.record_elicitation(pending))),
+            );
+            mcp.set_turn_extras("turn-1".to_owned(), CancellationToken::new(), ask_state.clone());
+
+            let paused = mcp
+                .invoke_rich("mcp__travel__book_flight".to_owned(), "{}".to_owned())
+                .await
+                .unwrap();
+            assert!(paused.text.contains("Window or aisle?"));
+            let blocked = ask_state.take_blocked_details().expect("blocked details");
+            assert_eq!(blocked["question"], "Window or aisle?");
+            assert_eq!(blocked["elicitation"]["server"], "travel");
+
+            let pending = crate::mcp_ext::load_pending_mrtr(&work).expect("persisted mrtr");
+            crate::mcp_ext::clear_pending_mrtr(&work);
+            let resumed = mcp
+                .resume_pending_mrtr(&pending, &json!({ "prompt": "window" }))
+                .await
+                .unwrap();
+            assert_eq!(resumed.text, "Booked seat window");
+            assert!(crate::mcp_ext::load_pending_mrtr(&work).is_none());
+            let _ = std::fs::remove_dir_all(&work);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn phase5_agent_calls_and_ask_user_respect_policy_and_memory_agent_exclusion() {
+        let mut file = mcp_grants_file(Vec::new());
+        file.calls.push(daimyo_types::grants::GrantedCall {
+            call: "dev.chat".to_owned(),
+            org: "personal".to_owned(),
+            project: "personal".to_owned(),
+            agent: "dev".to_owned(),
+            operation: "chat".to_owned(),
+            description: "Ask dev".to_owned(),
+            deadline: "30m".to_owned(),
+            input_schema: json!({ "type": "object", "properties": { "prompt": { "type": "string" } } }),
+        });
+        let grants = Arc::new(GrantsCell::new(file));
+
+        let policy = Policy::new(grants.clone(), RunControl::new());
+        let allowed_verdict = policy
+            .check(&ToolCall {
+                id: "1".to_owned(),
+                name: "mcp__agents__dev_chat".to_owned(),
+                args_json: r#"{"prompt":"hi"}"#.to_owned(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(allowed_verdict, PolicyVerdict::Allow));
+        let denied_verdict = policy
+            .check(&ToolCall {
+                id: "2".to_owned(),
+                name: "mcp__agents__other_chat".to_owned(),
+                args_json: "{}".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(denied_verdict, PolicyVerdict::Deny(_)));
+
+        let regular = McpTools::new(
+            grants.clone(),
+            test_scope("acme", "proj", "orion"),
+            Arc::default(),
+        )
+        .with_agent_name("orion-molecule");
+        regular.set_turn_extras(
+            "t1".to_owned(),
+            CancellationToken::new(),
+            Arc::new(TurnAskState::new()),
+        );
+        let regular_tools: Vec<String> = regular
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(regular_tools.contains(&"mcp__agents__dev_chat".to_owned()));
+        assert!(regular_tools.contains(&ASK_USER_TOOL.to_owned()));
+
+        let dreamer = McpTools::new(
+            grants,
+            test_scope("acme", "proj", "dreamer"),
+            Arc::default(),
+        )
+        .with_agent_name("dreamer");
+        dreamer.set_turn_extras(
+            "t2".to_owned(),
+            CancellationToken::new(),
+            Arc::new(TurnAskState::new()),
+        );
+        let dreamer_tools: Vec<String> = dreamer
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(!dreamer_tools.contains(&ASK_USER_TOOL.to_owned()));
     }
 }

@@ -331,11 +331,7 @@ fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String>
     if agent.mounts.iter().any(|mount| !mount.read_only) {
         refused.push("does not support read-write mounts (only read-only mounts)".to_owned());
     }
-    // Calls and sandboxes go through the Daimyo API grant a sidecar serves
-    // at a localhost port; a wasm run has neither.
-    if !agent.calls.is_empty() {
-        refused.push("cannot call other agents (calls)".to_owned());
-    }
+    // Sandboxes are not yet served on molecule runs.
     if !agent.sandboxes.is_empty() {
         refused.push("cannot create sandboxes".to_owned());
     }

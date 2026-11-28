@@ -868,7 +868,8 @@ impl Run {
                         file_mount_roots,
                     ),
                 )
-                .with_dirs(dirs.work.clone(), dirs.skills.clone()),
+                .with_dirs(dirs.work.clone(), dirs.skills.clone())
+                .with_agent_name(spec.target.agent.to_string()),
             ),
             grants,
             doc,
@@ -1431,18 +1432,12 @@ impl Turn {
         deliveries: &[daimyo_types::jobs::JobDelivery],
         engine_task: &daimyo_types::ids::TaskId,
     ) -> Result<(), String> {
-        if deliveries.is_empty() {
-            return Ok(());
-        }
-        let Some(jobs) = &self.run.jobs else {
-            return Err(
-                "background job deliveries arrived on a run without session jobs".to_string(),
-            );
-        };
-        // The runtime acknowledges by its own `{id, native-id}` pair; an
-        // engine receipt carries the whole snapshot.
-        let acknowledged: Vec<_> = deliveries
+        // Only native jobs (command, subagent) live in SessionJobs. Engine-owned
+        // `agent_call` deliveries are admitted directly in the prompt and receipted
+        // through DeliveryAdmission without touching SessionJobs.
+        let native: Vec<_> = deliveries
             .iter()
+            .filter(|delivery| delivery.job.kind != daimyo_types::jobs::JobKind::AgentCall)
             .map(
                 |delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
                     id: delivery.id.clone(),
@@ -1450,7 +1445,15 @@ impl Turn {
                 },
             )
             .collect();
-        jobs.deliver(&acknowledged, engine_task.as_ref())
+        if native.is_empty() {
+            return Ok(());
+        }
+        let Some(jobs) = &self.run.jobs else {
+            return Err(
+                "background job deliveries arrived on a run without session jobs".to_string(),
+            );
+        };
+        jobs.deliver(&native, engine_task.as_ref())
             .await
             .map(|_| ())
     }
@@ -1532,43 +1535,6 @@ impl Turn {
                 Ok(prompt) => prompt,
                 Err(error) => return failed(error),
             };
-        let input = {
-            let mut shown = run.memory_shown.lock().await;
-            match render_memory_brief(&mem_mounts, &mut shown) {
-                Some(brief) => format!(
-                    "{brief}
-
-{base_input}"
-                ),
-                None => base_input,
-            }
-        };
-        let request = RunRequest {
-            input,
-            config: AgentConfig {
-                system_prompt: run.system_prompt(),
-                action_space: if run.doc.files_enabled() {
-                    ActionSpace::Tools
-                } else {
-                    ActionSpace::Bash
-                },
-                limits: AgentLimits {
-                    max_turns: run.doc.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
-                    deadline_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
-                    context_window: run.shared.context_window,
-                    spawn_depth_remaining: run.shared.spawn.max_depth,
-                    spawn_max_concurrency: run.shared.spawn.max_concurrency,
-                },
-                answer_schema: operation
-                    .structured
-                    .then(|| operation.output_schema.as_ref().map(Value::to_string))
-                    .flatten(),
-                plan: true,
-                reasoning_effort: None,
-            },
-            session: state,
-        };
-
         if let Err(error) = self.place_deliveries(deliveries, &message.task.id).await {
             return failed(error);
         }
@@ -1612,8 +1578,80 @@ impl Turn {
             .env
             .get(daimyo_types::contract::env::TRACEPARENT)
             .cloned();
-        run.mcp
-            .set_turn_context(Some(events_tx.clone()), traceparent, code_mode, None);
+        let turn_ask = Arc::new(crate::agents::TurnAskState::new());
+        let turn_cancel = tokio_util::sync::CancellationToken::new();
+        let elicit_ask = turn_ask.clone();
+        let elicitation_cb: crate::bindings::ElicitationCallback = Arc::new(move |pending| {
+            elicit_ask.record_elicitation(pending);
+        });
+        run.mcp.set_turn_context(
+            Some(events_tx.clone()),
+            traceparent,
+            code_mode,
+            Some(elicitation_cb),
+        );
+        run.mcp.set_turn_extras(
+            message.task.id.to_string(),
+            turn_cancel.clone(),
+            turn_ask.clone(),
+        );
+
+        // If the previous turn paused on an MCP MRTR / task elicitation, resume it
+        // host-side with the user's reply before starting this turn's model call.
+        let resumed_note = if !job_origin
+            && let Some(pending) = crate::mcp_ext::load_pending_mrtr(&run.dirs.work)
+        {
+            crate::mcp_ext::clear_pending_mrtr(&run.dirs.work);
+            match run.mcp.resume_pending_mrtr(&pending, &message.input).await {
+                Ok(out) => Some(format!(
+                    "[Resumed MCP tool call {}/{} with the user's elicitation response]\n{}",
+                    pending.server, pending.tool, out.text
+                )),
+                Err(err) => Some(format!(
+                    "[Resuming MCP tool call {}/{} after elicitation failed: {err}]",
+                    pending.server, pending.tool
+                )),
+            }
+        } else {
+            None
+        };
+
+        let mut input = base_input;
+        if let Some(note) = resumed_note {
+            input = format!("{note}\n\n{input}");
+        }
+        {
+            let mut shown = run.memory_shown.lock().await;
+            if let Some(brief) = render_memory_brief(&mem_mounts, &mut shown) {
+                input = format!("{brief}\n\n{input}");
+            }
+        }
+
+        let request = RunRequest {
+            input,
+            config: AgentConfig {
+                system_prompt: run.system_prompt(),
+                action_space: if run.doc.files_enabled() {
+                    ActionSpace::Tools
+                } else {
+                    ActionSpace::Bash
+                },
+                limits: AgentLimits {
+                    max_turns: run.doc.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
+                    deadline_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+                    context_window: run.shared.context_window,
+                    spawn_depth_remaining: run.shared.spawn.max_depth,
+                    spawn_max_concurrency: run.shared.spawn.max_concurrency,
+                },
+                answer_schema: operation
+                    .structured
+                    .then(|| operation.output_schema.as_ref().map(Value::to_string))
+                    .flatten(),
+                plan: true,
+                reasoning_effort: None,
+            },
+            session: state,
+        };
 
         let js_caps = molecule_host::hooks::CommandCapabilities {
             http_outgoing: true,
@@ -1727,6 +1765,7 @@ impl Turn {
                 changed = cancel.changed() => {
                     if changed.is_ok() && *cancel.borrow() {
                         foreground.store(true, std::sync::atomic::Ordering::SeqCst);
+                        turn_cancel.cancel();
                         handle.cancel("canceled by daimyo");
                         if let Some(jobs) = &run.jobs {
                             jobs.end_reply().await;
@@ -1749,6 +1788,7 @@ impl Turn {
         {
             let placed: Vec<_> = deliveries
                 .iter()
+                .filter(|delivery| delivery.job.kind != daimyo_types::jobs::JobKind::AgentCall)
                 .map(
                     |delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
                         id: delivery.id.clone(),
@@ -1756,7 +1796,9 @@ impl Turn {
                     },
                 )
                 .collect();
-            jobs.unplace(&placed, message.task.id.as_ref()).await;
+            if !placed.is_empty() {
+                jobs.unplace(&placed, message.task.id.as_ref()).await;
+            }
         }
         while let Ok(event) = events_rx.try_recv() {
             self.forward(event, turn_number).await;
@@ -1769,7 +1811,10 @@ impl Turn {
             total_ms = started.elapsed().as_millis() as u64, "turn ended");
 
         let terminal = match outcome {
-            Ok(outcome) => self.settle(outcome, turn_number, &operation).await,
+            Ok(outcome) => {
+                self.settle(outcome, turn_number, &operation, &turn_ask)
+                    .await
+            }
             Err(error) if *cancel.borrow() => {
                 tracing::info!(workload = %run.workload, %error, "the canceled turn was stopped");
                 Terminal::Canceled
@@ -1793,6 +1838,7 @@ impl Turn {
         outcome: Outcome,
         turn: Option<u32>,
         operation: &crate::harness::Operation,
+        turn_ask: &crate::agents::TurnAskState,
     ) -> Terminal {
         if let Some(turn) = turn
             && !outcome.session.is_empty()
@@ -1801,9 +1847,17 @@ impl Turn {
             return failed(format!("the session state could not be saved: {error}"));
         }
         match outcome.status {
-            Status::Completed => Terminal::Completed(json!({
-                "result": result_of(operation, &outcome.answer),
-            })),
+            Status::Completed => {
+                if let Some(details) = turn_ask.take_blocked_details() {
+                    Terminal::Completed(json!({
+                        "blocked": { "reason": "awaiting_input", "details": details },
+                    }))
+                } else {
+                    Terminal::Completed(json!({
+                        "result": result_of(operation, &outcome.answer),
+                    }))
+                }
+            }
             Status::Stuck => Terminal::Completed(json!({
                 "blocked": {"reason": "stuck", "details": {"answer": outcome.answer}},
             })),

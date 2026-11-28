@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use daimyo_types::contract::{SessionHistoryEntry, SessionRole};
-use daimyo_types::jobs::{JobDelivery, JobMode, JobState};
+use daimyo_types::jobs::{JobDelivery, JobKind, JobMode, JobState};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -186,14 +186,8 @@ pub fn render_prompt(
     }
 
     if !completions.is_empty() {
-        prompt.push_str("\n\nBackground job completions admitted into this turn:\n");
-        prompt.push_str(
-            &completions
-                .iter()
-                .map(rendered_completion)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+        prompt.push_str("\n\n");
+        prompt.push_str(&render_completions_notice(completions));
     }
 
     if history.is_empty() {
@@ -220,15 +214,65 @@ pub fn render_prompt(
     ))
 }
 
-/// One admitted completion as prompt text: identity, outcome and the bounded
-/// result the engine attached. The full stream stays behind `jobs output`.
-fn rendered_completion(delivery: &JobDelivery) -> String {
+/// Bytes of one job's retained output tail carried inline in a completion notice.
+const JOB_NOTICE_TAIL_LIMIT: usize = 4 * 1024;
+/// Bytes of one job's result carried inline in a completion notice.
+const JOB_NOTICE_RESULT_LIMIT: usize = 4 * 1024;
+/// Total byte budget across all completions in one admitted turn.
+const JOB_NOTICE_TOTAL_LIMIT: usize = 64 * 1024;
+
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes < 3 {
+        return String::new();
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+fn truncate_utf8_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+fn render_completions_notice(completions: &[JobDelivery]) -> String {
+    let header =
+        "Background job completions admitted into this turn (do not repeat completed work):\n";
+    let count = completions.len().max(1);
+    let share = JOB_NOTICE_TOTAL_LIMIT
+        .saturating_sub(header.len())
+        .saturating_sub(count.saturating_sub(1))
+        / count;
+    let body = completions
+        .iter()
+        .map(|delivery| rendered_completion(delivery, share.max(512)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{header}{body}")
+}
+
+/// One admitted completion as bounded prompt text: identity, outcome, summary,
+/// bounded inline result (4 KiB), retained output tail (4 KiB), command/cwd,
+/// and delivery errors. Engine-owned `agent_call` jobs carry their result inline
+/// without pointing at the native `jobs output` tool.
+fn rendered_completion(delivery: &JobDelivery, budget: usize) -> String {
     let job = &delivery.job;
     let mut line = format!(
         "- job {} ({} \"{}\") ended {}",
         job.native_id,
         job.kind.as_str(),
-        job.label,
+        truncate_utf8_prefix(&job.label, 128),
         match job.state {
             JobState::Succeeded => "succeeded".to_string(),
             JobState::Failed => "failed".to_string(),
@@ -243,15 +287,63 @@ fn rendered_completion(delivery: &JobDelivery) -> String {
         line.push_str(&format!(", exit code {code}"));
     }
     if let Some(summary) = &job.summary {
-        line.push_str(&format!(": {summary}"));
+        line.push_str(&format!(": {}", truncate_utf8_prefix(summary, 512)));
     }
+    let mut remaining = budget.saturating_sub(line.len());
     if let Some(result) = &job.result {
-        line.push_str(&format!("\n  result: {result}"));
+        let raw = match result {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let cap = JOB_NOTICE_RESULT_LIMIT.min(remaining.saturating_sub(12));
+        if cap > 0 {
+            let chunk = format!("\n  result: {}", truncate_utf8_prefix(&raw, cap));
+            remaining = remaining.saturating_sub(chunk.len());
+            line.push_str(&chunk);
+        }
     }
-    line.push_str(&format!(
-        "\n  output: call the jobs tool with action \"output\" and native job id {} (delivery {}).",
-        job.native_id, delivery.id
-    ));
+    if let Some(snapshot) = &job.output_snapshot
+        && !snapshot.text.is_empty()
+    {
+        let cap = JOB_NOTICE_TAIL_LIMIT.min(remaining.saturating_sub(17));
+        if cap > 0 {
+            let chunk = format!(
+                "\n  output tail: {}",
+                truncate_utf8_tail(&snapshot.text, cap)
+            );
+            remaining = remaining.saturating_sub(chunk.len());
+            line.push_str(&chunk);
+        }
+    }
+    if let Some(cmd) = &job.command {
+        let cap = 256.min(remaining.saturating_sub(14));
+        if cap > 0 {
+            let chunk = format!("\n  command: {}", truncate_utf8_prefix(cmd, cap));
+            remaining = remaining.saturating_sub(chunk.len());
+            line.push_str(&chunk);
+        }
+    }
+    if let Some(cwd) = &job.cwd {
+        let cap = 256.min(remaining.saturating_sub(10));
+        if cap > 0 {
+            let chunk = format!("\n  cwd: {}", truncate_utf8_prefix(cwd, cap));
+            remaining = remaining.saturating_sub(chunk.len());
+            line.push_str(&chunk);
+        }
+    }
+    if let Some(err) = &job.delivery_error {
+        let cap = 256.min(remaining.saturating_sub(14));
+        if cap > 0 {
+            let chunk = format!("\n  delivery: {}", truncate_utf8_prefix(err, cap));
+            line.push_str(&chunk);
+        }
+    }
+    if job.kind != JobKind::AgentCall {
+        line.push_str(&format!(
+            "\n  output: call the jobs tool with action \"output\" and native job id {} (delivery {}).",
+            job.native_id, delivery.id
+        ));
+    }
     line
 }
 
@@ -399,7 +491,7 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains("Background job completions admitted into this turn:"),
+            prompt.contains("Background job completions admitted into this turn"),
             "{prompt}"
         );
         assert!(
@@ -421,5 +513,45 @@ mod tests {
         op.structured = true;
         assert_eq!(result_of(&op, " {\"ok\": true} "), json!({"ok": true}));
         assert_eq!(result_of(&op, "not json"), json!("not json"));
+    }
+
+    #[test]
+    fn agent_call_completion_renders_inline_without_native_jobs_hint_and_caps_size() {
+        let big_result = "R".repeat(8192);
+        let big_tail = format!("{}TAIL_END", "T".repeat(8192));
+        let delivery: JobDelivery = serde_json::from_value(json!({
+            "id": "d-agent-1",
+            "job": {
+                "id": "session:engine:child-1",
+                "session": "01JA0EXK2CHVARG90P8QW3S7D5",
+                "generation": "engine",
+                "nativeId": "child-1",
+                "revision": 1,
+                "kind": "agent_call",
+                "mode": null,
+                "originTask": "01JA0EXK2CHVARG90P8QW3S7D6",
+                "originTurn": 1,
+                "parentToolCallId": "call-1",
+                "parentJobId": null,
+                "label": "trip-planner.ask",
+                "state": "succeeded",
+                "createdAt": "2026-10-26T12:00:00Z",
+                "endedAt": "2026-10-26T12:01:00Z",
+                "summary": "Found flights",
+                "result": { "text": big_result },
+                "outputSnapshot": { "baseCursor": 0, "text": big_tail, "eof": true },
+                "deliveryError": null
+            }
+        }))
+        .unwrap();
+        let prompt = render_prompt(&ask(), &json!({}), &[], &[delivery], true).unwrap();
+        assert!(prompt.contains("agent_call"), "{prompt}");
+        assert!(prompt.contains("Found flights"), "{prompt}");
+        assert!(prompt.contains("TAIL_END"), "{prompt}");
+        assert!(
+            !prompt.contains("call the jobs tool with action \"output\""),
+            "engine-owned agent_call should not reference native jobs output tool"
+        );
+        assert!(prompt.len() < JOB_NOTICE_TOTAL_LIMIT + 512);
     }
 }
