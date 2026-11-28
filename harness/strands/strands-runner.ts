@@ -130,6 +130,10 @@ const BUILTIN_GROUPS: Record<string, ToolGroup> = {
   web_search: "web",
 };
 
+/** Claude-Code-compatible meta-tool names for on-demand MCP discovery/invocation. */
+export const MCP_SEARCH_TOOL_NAME = "mcp__daimyo__search_tools";
+export const MCP_CALL_TOOL_NAME = "mcp__daimyo__call_tool";
+
 /** Orchestration / plugin / on-demand MCP proxy tools always allowed without a group policy. */
 const NATIVE_TOOLS = new Set([
   "subagent",
@@ -140,8 +144,8 @@ const NATIVE_TOOLS = new Set([
   "load_tools",
   "skills",
   "todo_write",
-  "mcp_search",
-  "mcp_call",
+  MCP_SEARCH_TOOL_NAME,
+  MCP_CALL_TOOL_NAME,
 ]);
 
 /** Names reserved by Strands built-ins & plugins (used for MCP prefix collision detection). */
@@ -537,7 +541,7 @@ export class OnDemandMcpCatalog {
    */
   describe(): string {
     const header =
-      "Look up on-demand MCP tools before calling them with mcp_call: returns each matching tool's server, exact name, description, and JSON Schema parameters. Query with tool names from the list below (several at once, space-separated) or with keywords.\n\nOn-demand MCP tools by server:";
+      `Look up on-demand MCP tools before calling them with ${MCP_CALL_TOOL_NAME}: returns each matching tool's server, exact name, description, and JSON Schema parameters. Query with tool names from the list below (several at once, space-separated) or with keywords.\n\nOn-demand MCP tools by server:`;
     const formatFlat = () => {
       const lines = [header];
       for (const [server, entries] of this.servers) {
@@ -580,7 +584,7 @@ export class OnDemandMcpCatalog {
 
 /** Tool exposing on-demand MCP tool discovery without loading every JSON schema upfront. */
 export class McpSearchTool extends Tool {
-  readonly name = "mcp_search";
+  readonly name = MCP_SEARCH_TOOL_NAME;
 
   constructor(private readonly catalog: OnDemandMcpCatalog) {
     super();
@@ -669,22 +673,22 @@ export class McpSearchTool extends Tool {
  * to directly-registered MCP tools).
  */
 export class McpCallTool extends Tool {
-  readonly name = "mcp_call";
+  readonly name = MCP_CALL_TOOL_NAME;
   readonly description =
-    "Call an on-demand MCP tool. Look up its server, exact tool name, and parameter schema with mcp_search first.";
+    `Call an on-demand MCP tool. Look up its server, exact tool name, and parameter schema with ${MCP_SEARCH_TOOL_NAME} first.`;
   readonly toolSpec: ToolSpec = {
-    name: "mcp_call",
+    name: MCP_CALL_TOOL_NAME,
     description: this.description,
     inputSchema: {
       type: "object",
       properties: {
         server: {
           type: "string",
-          description: "MCP server name as listed by mcp_search (for example, 'meridian').",
+          description: `MCP server name as listed by ${MCP_SEARCH_TOOL_NAME} (for example, 'meridian').`,
         },
         tool: {
           type: "string",
-          description: "Exact tool name as listed by mcp_search.",
+          description: `Exact tool name as listed by ${MCP_SEARCH_TOOL_NAME}.`,
         },
         arguments: {
           type: "object",
@@ -713,7 +717,7 @@ export class McpCallTool extends Tool {
         status: "error",
         content: [
           new TextBlock(
-            'mcp_call requires {"server", "tool", "arguments"} with server and tool as listed by mcp_search.',
+            `${MCP_CALL_TOOL_NAME} requires {"server", "tool", "arguments"} with server and tool as listed by ${MCP_SEARCH_TOOL_NAME}.`,
           ),
         ],
       });
@@ -733,7 +737,7 @@ export class McpCallTool extends Tool {
         return new ToolResultBlock({
           toolUseId,
           status: "error",
-          content: [new TextBlock("mcp_call arguments must be a JSON object.")],
+          content: [new TextBlock(`${MCP_CALL_TOOL_NAME} arguments must be a JSON object.`)],
         });
       }
     } else if (typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
@@ -742,7 +746,7 @@ export class McpCallTool extends Tool {
       return new ToolResultBlock({
         toolUseId,
         status: "error",
-        content: [new TextBlock("mcp_call arguments must be a JSON object.")],
+        content: [new TextBlock(`${MCP_CALL_TOOL_NAME} arguments must be a JSON object.`)],
       });
     }
 
@@ -753,7 +757,7 @@ export class McpCallTool extends Tool {
         status: "error",
         content: [
           new TextBlock(
-            `Unknown on-demand MCP tool ${JSON.stringify(toolName)} on server ${JSON.stringify(server)}. Call mcp_search to find the exact server and tool name (available servers: ${this.catalog.serverNames().join(", ")}).`,
+            `Unknown on-demand MCP tool ${JSON.stringify(toolName)} on server ${JSON.stringify(server)}. Call ${MCP_SEARCH_TOOL_NAME} to find the exact server and tool name (available servers: ${this.catalog.serverNames().join(", ")}).`,
           ),
         ],
       });
@@ -1083,8 +1087,8 @@ function convertToolResult(
 ): { summary: string; blocks: ToolResultContentBlock[]; truncated: boolean } {
   const full =
     isMcp ||
-    toolName === "mcp_call" ||
-    toolName === "mcp_search" ||
+    toolName === MCP_CALL_TOOL_NAME ||
+    toolName === MCP_SEARCH_TOOL_NAME ||
     toolName === "subagent" ||
     toolName === "programmatic_tool_caller";
   const limit = full ? FULL_RESULT_LIMIT : BUILTIN_RESULT_LIMIT;

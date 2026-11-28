@@ -757,18 +757,18 @@ describe("daimyo strands harness", () => {
         let out = chunk({ role: "assistant", content: "" }, null);
         if (callNum === 1) {
           out +=
-            chunk({ tool_calls: [{ index: 0, id: "s1", type: "function", function: { name: "mcp_search", arguments: JSON.stringify({ query: "instacart_get_cart instacart_add_to_cart" }) } }] }, null) +
+            chunk({ tool_calls: [{ index: 0, id: "s1", type: "function", function: { name: "mcp__daimyo__search_tools", arguments: JSON.stringify({ query: "instacart_get_cart instacart_add_to_cart" }) } }] }, null) +
             chunk({}, "tool_calls");
         } else if (callNum === 2) {
           // Verify forgiving source-prefix server name + stringified JSON arguments
           out +=
-            chunk({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "mcp_call", arguments: JSON.stringify({ server: "instacart", tool: "instacart_get_cart", arguments: '{"store":"healthy-planet"}' }) } }] }, null) +
+            chunk({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "mcp__daimyo__call_tool", arguments: JSON.stringify({ server: "instacart", tool: "instacart_get_cart", arguments: '{"store":"healthy-planet"}' }) } }] }, null) +
             chunk({}, "tool_calls");
         } else if (callNum === 3) {
-          // Parallel non-read-only calls through mcp_call must still serialize FIFO
+          // Parallel non-read-only calls through mcp__daimyo__call_tool must still serialize FIFO
           out +=
-            chunk({ tool_calls: [{ index: 0, id: "w1", type: "function", function: { name: "mcp_call", arguments: JSON.stringify({ server: "meridian", tool: "instacart_add_to_cart", arguments: { item: "first" } }) } }] }, null) +
-            chunk({ tool_calls: [{ index: 1, id: "w2", type: "function", function: { name: "mcp_call", arguments: JSON.stringify({ server: "meridian", tool: "instacart_add_to_cart", arguments: { item: "second" } }) } }] }, null) +
+            chunk({ tool_calls: [{ index: 0, id: "w1", type: "function", function: { name: "mcp__daimyo__call_tool", arguments: JSON.stringify({ server: "meridian", tool: "instacart_add_to_cart", arguments: { item: "first" } }) } }] }, null) +
+            chunk({ tool_calls: [{ index: 1, id: "w2", type: "function", function: { name: "mcp__daimyo__call_tool", arguments: JSON.stringify({ server: "meridian", tool: "instacart_add_to_cart", arguments: { item: "second" } }) } }] }, null) +
             chunk({}, "tool_calls");
         } else {
           out += chunk({ content: "Cart checked and updated." }, null) + chunk({}, "stop");
@@ -793,18 +793,18 @@ describe("daimyo strands harness", () => {
     expect(outcome.state).toBe("completed");
     expect(outcome.terminal).toEqual({ result: { text: "Cart checked and updated." } });
 
-    // First model call has `ping` (small server direct) + `mcp_search` + `mcp_call`,
+    // First model call has `ping` (small server direct) + `mcp__daimyo__search_tools` + `mcp__daimyo__call_tool`,
     // and does NOT bloat `tools` with Meridian's schemas.
     const firstTools = (recordedBodies[0]?.["tools"] ?? []) as Array<{ function?: { name?: string; description?: string } }>;
     const modelTools = firstTools.map((t) => t.function?.name);
     expect(modelTools).toContain("ping");
-    expect(modelTools).toContain("mcp_search");
-    expect(modelTools).toContain("mcp_call");
+    expect(modelTools).toContain("mcp__daimyo__search_tools");
+    expect(modelTools).toContain("mcp__daimyo__call_tool");
     expect(modelTools).not.toContain("instacart_get_cart");
     expect(modelTools).not.toContain("instacart_place_order");
 
-    // `mcp_search` description lists every paginated Meridian tool name.
-    const searchSpec = firstTools.find((t) => t.function?.name === "mcp_search");
+    // `mcp__daimyo__search_tools` description lists every paginated Meridian tool name.
+    const searchSpec = firstTools.find((t) => t.function?.name === "mcp__daimyo__search_tools");
     expect(searchSpec?.function?.description).toContain("instacart_get_cart");
     expect(searchSpec?.function?.description).toContain("instacart_add_to_cart");
 
