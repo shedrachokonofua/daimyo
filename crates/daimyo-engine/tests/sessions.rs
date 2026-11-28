@@ -403,6 +403,7 @@ async fn seed(
         content_hash: "hash".into(),
         memory: mounts,
         mounts: Vec::new(),
+        git_author: None,
     };
     daimyo_store::agents::upsert(
         conn,
@@ -440,6 +441,7 @@ async fn seed(
             }),
             memory: Vec::new(),
             mounts: Vec::new(),
+            git: None,
         })
         .unwrap(),
         1,
@@ -498,6 +500,7 @@ async fn seed_grader(conn: &mut PgConnection, org: &OrgName, project: &ProjectNa
         content_hash: "hash-grader".into(),
         memory: Vec::new(),
         mounts: Vec::new(),
+        git_author: None,
     };
     daimyo_store::agents::upsert(
         conn,

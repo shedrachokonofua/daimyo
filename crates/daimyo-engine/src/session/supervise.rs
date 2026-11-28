@@ -1045,7 +1045,7 @@ impl Guard {
             memory,
             generation.as_deref(),
         )?;
-        crate::config::configure_git_identity(&self.deps, &mut spec).await?;
+        crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec).await?;
         let (handle, url) = match self.deps.backend.start(&spec).await {
             Ok(started) => started,
             Err(err @ daimyo_launcher::LaunchError::Restore { .. }) => {

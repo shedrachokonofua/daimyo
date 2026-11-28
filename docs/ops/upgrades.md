@@ -5,6 +5,29 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Agent git author
+
+Branch `feat/agent-git-author`, 2026-11-28. SPEC-0001 §6.1, §9.1: the new
+optional `Agent.spec.git.author` (`{name, email}`) sets the commit author and
+committer of that agent's task and session pods, over the org's `git.author`
+and the per-agent GitLab user. Push authentication does not change. The org's
+`git.author` now also applies in a `perAgent` org (it applied only under
+`orgToken`), so a `perAgent` org that already sets one starts committing as it
+instead of as the agent's user. No migration, no new configuration value, no
+chart change besides the Agent and Org CRDs (the Org CRD only changes a field
+description). In order:
+
+1. **The Agent CRD first.** `deploy/helm/daimyo/crds/daimyo-agents.yaml` gains
+   `spec.git`. Apply it as "CRDs" below says. Without it the apiserver prunes
+   the field from an `Agent` that sets it, and the Agent API refuses it as an
+   unknown field.
+2. **The server.** An ordinary rolling upgrade. An older replica ignores the
+   field and attributes commits as before, so set it on an `Agent` after the
+   roll completes: an older replica's controller would compile the Agent
+   into a revision without the author. The author is part of the revision, so
+   changing it creates a new revision; a running pod keeps the author it
+   launched with.
+
 ## GitLab API grants
 
 Branch `gitlab-api-grant`, 2026-11-26. SPEC-0001 §9.1: `auth: {gitlab: {}}`

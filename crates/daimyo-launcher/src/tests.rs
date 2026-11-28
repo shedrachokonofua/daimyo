@@ -103,7 +103,7 @@ fn the_task_pod_matches_the_spec() {
 }
 
 #[test]
-fn git_attribution_is_the_agent_user_or_the_org_author() {
+fn git_attribution_follows_agent_then_org_then_the_per_agent_user() {
     use daimyo_types::crd::{GitAuthor, GitConfig, GitIdentityMode};
 
     let git = |identity, author: Option<(&str, &str)>| GitConfig {
@@ -115,30 +115,79 @@ fn git_attribution_is_the_agent_user_or_the_org_author() {
             email: email.to_owned(),
         }),
     };
-    let org_author = Some(("Cicada", "cicada@noreply.example"));
-    for (git, domain, expected) in [
-        (None, None, None),
-        (Some(git(GitIdentityMode::OrgToken, None)), None, None),
+    let org_author = Some(("Org Bot", "org@noreply.example"));
+    let agent_author = || {
+        Some(GitAuthor {
+            name: "Cicada".to_owned(),
+            email: "cicada@noreply.example".to_owned(),
+        })
+    };
+    for (git, agent_author, domain, expected) in [
+        // No git config and no agent author: nothing is set.
+        (None, None, None, None),
+        (Some(git(GitIdentityMode::OrgToken, None)), None, None, None),
+        // The agent's author applies with or without an org git config.
+        (
+            None,
+            agent_author(),
+            None,
+            Some(("Cicada", "cicada@noreply.example")),
+        ),
+        // The agent's author wins over the org's, in both modes.
         (
             Some(git(GitIdentityMode::OrgToken, org_author)),
+            agent_author(),
             None,
             Some(("Cicada", "cicada@noreply.example")),
         ),
         (
+            Some(git(GitIdentityMode::PerAgent, org_author)),
+            agent_author(),
+            None,
+            Some(("Cicada", "cicada@noreply.example")),
+        ),
+        // The agent's author wins over the per-agent user.
+        (
             Some(git(GitIdentityMode::PerAgent, None)),
+            agent_author(),
+            Some("bots.example"),
+            Some(("Cicada", "cicada@noreply.example")),
+        ),
+        // The org's author applies in both modes without an agent author.
+        (
+            Some(git(GitIdentityMode::OrgToken, org_author)),
+            None,
+            None,
+            Some(("Org Bot", "org@noreply.example")),
+        ),
+        (
+            Some(git(GitIdentityMode::PerAgent, org_author)),
+            None,
+            Some("bots.example"),
+            Some(("Org Bot", "org@noreply.example")),
+        ),
+        // A per-agent org with no author commits as the agent's user.
+        (
+            Some(git(GitIdentityMode::PerAgent, None)),
+            None,
             None,
             Some(("daimyo_seven30_marrow", "marrow.seven30@daimyo.invalid")),
         ),
         (
-            // A per-agent identity is the agent's user, whatever author the
-            // org names for the shared token.
-            Some(git(GitIdentityMode::PerAgent, org_author)),
+            Some(git(GitIdentityMode::PerAgent, None)),
+            None,
             Some("bots.example"),
             Some(("daimyo_seven30_marrow", "marrow.seven30@bots.example")),
         ),
     ] {
         let mut spec = spec();
-        crate::git_identity_env(&mut spec.env, &spec.target, git.as_ref(), domain);
+        crate::git_identity_env(
+            &mut spec.env,
+            &spec.target,
+            git.as_ref(),
+            agent_author.as_ref(),
+            domain,
+        );
         let pod = manifest::task_objects(&spec, &config()).pod;
         let containers = pod.spec.unwrap().containers;
         let agent = containers
@@ -153,10 +202,18 @@ fn git_attribution_is_the_agent_user_or_the_org_author() {
             .map(|v| (v.name.as_str(), v.value.as_deref().unwrap()))
             .collect();
         for name in ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"] {
-            assert_eq!(vars.get(name).copied(), expected.map(|(n, _)| n), "{git:?}");
+            assert_eq!(
+                vars.get(name).copied(),
+                expected.map(|(n, _)| n),
+                "{git:?} {agent_author:?}"
+            );
         }
         for name in ["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"] {
-            assert_eq!(vars.get(name).copied(), expected.map(|(_, e)| e), "{git:?}");
+            assert_eq!(
+                vars.get(name).copied(),
+                expected.map(|(_, e)| e),
+                "{git:?} {agent_author:?}"
+            );
         }
     }
 }

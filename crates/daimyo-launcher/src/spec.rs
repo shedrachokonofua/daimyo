@@ -11,17 +11,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-/// Adds non-secret Git attribution: a per-agent GitLab identity's user, or,
-/// under the org's shared token, the org's configured `git.author`. The
-/// variables override any git config the agent writes.
+/// Adds non-secret Git attribution: the commit author and committer.
+///
+/// The first of these that exists names them: the agent's own `git.author`
+/// (`agent_author`), the org's `git.author`, and, in a `perAgent` org, the
+/// agent's GitLab user with its `<agent>.<org>@<domain>` email. With none,
+/// nothing is set. Push authentication is unaffected: a `perAgent` org still
+/// pushes as the agent's user whatever the attribution. The variables
+/// override any git config the agent writes.
 pub fn git_identity_env(
     env: &mut BTreeMap<String, String>,
     target: &LaunchTarget,
     git: Option<&daimyo_types::crd::GitConfig>,
+    agent_author: Option<&daimyo_types::crd::GitAuthor>,
     email_domain: Option<&str>,
 ) {
-    let (name, email) = match git {
-        Some(git) if git.identity == daimyo_types::crd::GitIdentityMode::PerAgent => (
+    let (name, email) = if let Some(author) = agent_author {
+        (author.name.clone(), author.email.clone())
+    } else if let Some(author) = git.and_then(|git| git.author.as_ref()) {
+        (author.name.clone(), author.email.clone())
+    } else if git.is_some_and(|git| git.identity == daimyo_types::crd::GitIdentityMode::PerAgent) {
+        (
             format!("daimyo_{}_{}", target.org, target.agent),
             format!(
                 "{}.{}@{}",
@@ -29,12 +39,9 @@ pub fn git_identity_env(
                 target.org,
                 email_domain.unwrap_or("daimyo.invalid")
             ),
-        ),
-        Some(daimyo_types::crd::GitConfig {
-            author: Some(author),
-            ..
-        }) => (author.name.clone(), author.email.clone()),
-        _ => return,
+        )
+    } else {
+        return;
     };
     env.insert("GIT_AUTHOR_NAME".to_owned(), name.clone());
     env.insert("GIT_COMMITTER_NAME".to_owned(), name);

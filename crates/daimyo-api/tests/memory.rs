@@ -735,6 +735,7 @@ fn agent_spec(project: &str, operation: &str, mounts: &[MemoryMount]) -> AgentSp
         durability: None,
         memory: mounts.to_vec(),
         mounts: Vec::new(),
+        git: None,
     }
 }
 

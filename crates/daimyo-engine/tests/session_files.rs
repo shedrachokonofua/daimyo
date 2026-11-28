@@ -376,6 +376,7 @@ async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
         content_hash: "hash".into(),
         memory: Vec::new(),
         mounts: Vec::new(),
+        git_author: None,
     };
     daimyo_store::agents::upsert(
         conn,
@@ -408,6 +409,7 @@ async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
             }),
             memory: Vec::new(),
             mounts: Vec::new(),
+            git: None,
         })
         .unwrap(),
         1,

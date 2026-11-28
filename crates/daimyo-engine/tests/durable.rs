@@ -841,6 +841,7 @@ async fn seed_agent(
         content_hash: format!("hash-{AGENT}"),
         memory: Vec::new(),
         mounts: Vec::new(),
+        git_author: None,
     };
     daimyo_store::agents::upsert(
         conn,
@@ -873,6 +874,7 @@ async fn seed_agent(
             }),
             memory: Vec::new(),
             mounts: Vec::new(),
+            git: None,
         })
         .expect("session-enabled agent spec"),
         1,
@@ -2319,6 +2321,7 @@ async fn seed_grader(conn: &mut sqlx::PgConnection, org: &OrgName, project: &Pro
         content_hash: "hash-grader".into(),
         memory: Vec::new(),
         mounts: Vec::new(),
+        git_author: None,
     };
     daimyo_store::agents::upsert(
         conn,

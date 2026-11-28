@@ -87,6 +87,7 @@ fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
         durability: None,
         memory: Vec::new(),
         mounts: Vec::new(),
+        git: None,
     }
 }
 

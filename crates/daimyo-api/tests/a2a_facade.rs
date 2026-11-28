@@ -471,6 +471,7 @@ fn agent_spec() -> AgentSpec {
         durability: None,
         memory: Vec::new(),
         mounts: Vec::new(),
+        git: None,
     }
 }
 

@@ -163,9 +163,12 @@ fn default_replica_id() -> String {
     format!("{host}-{}", std::process::id())
 }
 
-/// Resolve org mode before a task or session pod is launched.
+/// Resolve the commit attribution of a task or session pod before it is
+/// launched: the agent's `git.author` (from its compiled revision), else the
+/// org's Git config.
 pub(crate) async fn configure_git_identity(
     deps: &crate::EngineDeps,
+    compiled: &daimyo_config::CompiledRevision,
     launch: &mut daimyo_launcher::LaunchSpec,
 ) -> Result<(), String> {
     let mut tx = deps
@@ -184,6 +187,7 @@ pub(crate) async fn configure_git_identity(
         &mut launch.env,
         &launch.target,
         org.git.as_ref(),
+        compiled.git_author.as_ref(),
         deps.cfg.git_identity_email_domain.as_deref(),
     );
     Ok(())

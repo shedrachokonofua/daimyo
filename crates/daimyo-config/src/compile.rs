@@ -473,6 +473,10 @@ pub struct CompiledRevision {
     /// when empty, so a revision compiled before mounts hashes the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<AgentMount>,
+    /// The agent's `git.author`, the commit attribution of its pods. Absent
+    /// when unset, so a revision compiled before it hashes the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_author: Option<daimyo_types::crd::GitAuthor>,
     /// SHA-256 hex of the canonical JSON of the fields above.
     pub content_hash: String,
 }
@@ -722,6 +726,7 @@ pub async fn compile_revision(
         durability: agent.durability,
         memory: agent.memory.clone(),
         mounts: agent.mounts.clone(),
+        git_author: agent.git.as_ref().and_then(|git| git.author.clone()),
         config: agent.config.clone(),
         config_contents,
         // One entry per enabled harness group (§9.4); image agents and a
@@ -1483,6 +1488,7 @@ mod tests {
             durability: None,
             memory: Vec::new(),
             mounts: Vec::new(),
+            git: None,
         }
     }
 
@@ -2627,6 +2633,30 @@ mod tests {
                 .await
                 .expect("the rules' tools are forwarded");
         }
+    }
+
+    #[tokio::test]
+    async fn git_author_is_recorded_in_the_revision_and_changes_its_hash() {
+        let mut spec = harness_agent();
+        let before = compile(&spec).await.unwrap();
+        assert_eq!(before.git_author, None);
+        assert!(
+            serde_json::to_value(&before)
+                .unwrap()
+                .get("gitAuthor")
+                .is_none(),
+            "a revision without an author hashes as it did before it"
+        );
+        let author = daimyo_types::crd::GitAuthor {
+            name: "Cicada".to_owned(),
+            email: "cicada@noreply.shdr.ch".to_owned(),
+        };
+        spec.git = Some(daimyo_types::crd::AgentGit {
+            author: Some(author.clone()),
+        });
+        let compiled = compile(&spec).await.unwrap();
+        assert_eq!(compiled.git_author, Some(author));
+        assert_ne!(compiled.content_hash, before.content_hash);
     }
 
     #[tokio::test]

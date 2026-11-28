@@ -975,6 +975,7 @@ async fn seed_operation(
         content_hash: format!("hash-{agent}"),
         memory: Vec::new(),
         mounts: Vec::new(),
+        git_author: None,
     };
     let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
     daimyo_store::agents::upsert(
@@ -3962,6 +3963,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
         content_hash: "hash-mcp-2".to_owned(),
         memory: Vec::new(),
         mounts: Vec::new(),
+        git_author: None,
     };
     let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
     daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-2", "hash-mcp-2", &compiled)

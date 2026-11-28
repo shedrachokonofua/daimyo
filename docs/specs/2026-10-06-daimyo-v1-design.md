@@ -233,6 +233,8 @@ spec:
 
 `spec.resources.workspace` sizes the `/workspace` volume. `spec.resources.cpu` and `.memory` are the agent container's limits; `spec.resources.requests` (optional `cpu` and `memory`) lowers what the scheduler reserves, each request defaulting to its limit, and a request above its limit is refused. Each trigger names a NATS `subject`, a CEL `filter`, the `operation` to run, and a CEL `input` expression. `spec.endpoints` maps endpoint names to revisions; `canary` may carry `weight` (0–100) to split new tasks between two revisions (§15.3). `revision: latest` resolves to the newest `Ready` revision.
 
+`spec.git.author` (`{name, email}`, optional) names the commit author of this agent's pods, over the org's `git.author` and the per-agent GitLab user (§9.1). The launcher sets `GIT_AUTHOR_*` and `GIT_COMMITTER_*` to it on the agent's task and session pods; it changes attribution only, never push authentication, so a `perAgent` org still pushes as the agent's user with its own token. The revision records it (`gitAuthor`), so changing it creates a new revision, and a running pod keeps the author it launched with. The Agent API (`PUT /v1/orgs/{org}/projects/{project}/agents/{agent}`) accepts and stores it like any other spec field.
+
 ### 6.2 Revisions
 
 The controller compiles each change to an `Agent` or its referenced `ConfigBundle` version into an immutable revision row: image digest, contract version, resolved schemas, resolved bundle contents, resources, lifecycle limits, grants, permitted sandbox classes and callees, and a content hash. A revision becomes `Ready` after validation (schemas compile, image reference is a digest, grants reference existing secrets, Cedar policies parse). Tasks always pin one revision.
@@ -612,7 +614,7 @@ kind is fine: only `mcp` grants take a `/<grant-name>/mcp` path.
 
 `auth: {gitlab: {}}` on an `http` or `mcp` grant sends that same per-task PAT as `Authorization: Bearer <token>`, with `read_api` added to its scopes (`write_repository` or `read_repository` when the set has git grants, `read_api` alone otherwise); a task still gets one PAT, and every git, `http` and `mcp` row that uses it records its `gitlab-pat:<id>` reference, so revocation, rollback and the orphan sweep delete it once. GitLab enforces `read_api`, so the grant reads but never writes, whatever its `pathPrefixes`. What the token sees is what the agent's user sees: the memberships its git grants reconcile, plus anything public or internal. The mint refuses the grant, before any GitLab call, in an `orgToken` org (there is no agent user to mint for) and when the grant's upstream origin is not the server's `git.defaultBaseUrl`, so the token only ever reaches the configured GitLab host.
 
-For `perAgent`, task and session launch environments set `GIT_AUTHOR_NAME` and `GIT_COMMITTER_NAME` to that username, and `GIT_AUTHOR_EMAIL` and `GIT_COMMITTER_EMAIL` to `<agent>.<org>@daimyo.invalid`. Server `git.identityEmailDomain` optionally replaces the email domain for both provisioning and commit attribution. An `orgToken` org may name `Org.spec.git.author` (`{name, email}`); its launches then set the same four variables to that name and email, so every commit made under the shared token records one author whatever git config an agent writes. Without it, `orgToken` launches add no Git attribution variables.
+Task and session launch environments set `GIT_AUTHOR_NAME` and `GIT_COMMITTER_NAME`, and `GIT_AUTHOR_EMAIL` and `GIT_COMMITTER_EMAIL`, from the first of these that exists: the agent's `spec.git.author` (`{name, email}`), the org's `Org.spec.git.author` (`{name, email}`, in either identity mode), and, in a `perAgent` org, the agent's GitLab user `daimyo_<org>_<agent>` with the email `<agent>.<org>@daimyo.invalid`. Server `git.identityEmailDomain` optionally replaces that email domain for both provisioning and commit attribution. So one author can be set for every commit of an org or of one agent whatever git config an agent writes, and only the attribution changes: a `perAgent` org still authenticates every push as the agent's user. With none of the three, the launch adds no Git attribution variables.
 
 Example `http` grant (Siege filing issues):
 
@@ -1418,8 +1420,8 @@ No variable contains a secret.
 | `DAIMYO_WORKSPACE` | `/workspace` |
 | `DAIMYO_CONFIG` | `/run/config/bundle.json` |
 | `KUBECONFIG` | `/run/daimyo/kubeconfig` only with a `kubernetes` grant; one cluster at `http://127.0.0.1:15009`, no user credentials |
-| `GIT_AUTHOR_NAME` | `daimyo_<org>_<agent>` for a `perAgent` org; `git.author.name` for an `orgToken` org that sets it; absent otherwise |
-| `GIT_AUTHOR_EMAIL` | `<agent>.<org>@daimyo.invalid` for a `perAgent` org, or `git.identityEmailDomain` when set; `git.author.email` for an `orgToken` org that sets it; absent otherwise |
+| `GIT_AUTHOR_NAME` | The agent's `git.author.name`, else the org's `git.author.name`, else `daimyo_<org>_<agent>` for a `perAgent` org; absent otherwise |
+| `GIT_AUTHOR_EMAIL` | The agent's `git.author.email`, else the org's `git.author.email`, else `<agent>.<org>@daimyo.invalid` for a `perAgent` org (`git.identityEmailDomain` replaces the domain when set); absent otherwise |
 | `GIT_COMMITTER_NAME` | Same as `GIT_AUTHOR_NAME` |
 | `GIT_COMMITTER_EMAIL` | Same as `GIT_AUTHOR_EMAIL` |
 | `DAIMYO_JOURNAL` | `1` when the pod journals its progress (§8.7); absent otherwise |

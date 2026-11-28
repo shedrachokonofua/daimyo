@@ -453,7 +453,7 @@ impl Supervisor {
             return self.cancel_unlaunched().await;
         }
         let mut spec = self.launch_spec(grants, files, None, memory);
-        crate::config::configure_git_identity(&self.deps, &mut spec)
+        crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec)
             .await
             .map_err(StepError::Failed)?;
         let prepared = std::time::Instant::now();
@@ -1627,7 +1627,7 @@ impl Supervisor {
             restore,
             crate::memory::ResolvedMounts::default(),
         );
-        crate::config::configure_git_identity(&self.deps, &mut spec)
+        crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec)
             .await
             .map_err(StepError::Failed)?;
         let (handle, url) = match self.start_instance(&spec, shutdown).await? {

@@ -93,6 +93,30 @@ spec:
                 default: {}
                 description: Named endpoints.
                 type: object
+              git:
+                description: |-
+                  Commit attribution for this agent's pods, over the org's `git.author`
+                  and the per-agent GitLab user. Push authentication is unchanged.
+                nullable: true
+                properties:
+                  author:
+                    description: |-
+                      The author and committer of every commit the agent makes, set as
+                      `GIT_AUTHOR_*` and `GIT_COMMITTER_*` on its pods; absent, the org's
+                      `git.author` applies, then the per-agent user.
+                    nullable: true
+                    properties:
+                      email:
+                        description: '`user.email` of every commit.'
+                        type: string
+                      name:
+                        description: '`user.name` of every commit.'
+                        type: string
+                    required:
+                    - email
+                    - name
+                    type: object
+                type: object
               grants:
                 default: []
                 description: Grants the agent may request.

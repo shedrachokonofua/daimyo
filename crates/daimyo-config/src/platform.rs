@@ -130,6 +130,7 @@ pub fn runner_spec(image: &str) -> AgentSpec {
         durability: None,
         memory: Vec::new(),
         mounts: Vec::new(),
+        git: None,
     }
 }
 
@@ -271,6 +272,7 @@ fn memory_agent_spec(
         durability: None,
         memory: Vec::new(),
         mounts: Vec::new(),
+        git: None,
     }
 }
 

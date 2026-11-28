@@ -1588,6 +1588,35 @@ mod tests {
         );
         assert!(reject_unknown(&json!({"project":"research","grants":[{"name":"model","model":{"models":["known"],"mystery":true}}]}), schema, "spec").is_err());
     }
+
+    #[test]
+    fn a_managed_agent_accepts_and_keeps_git_author() {
+        let crd = serde_json::to_value(Agent::crd()).unwrap();
+        let schema = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"];
+        let spec = json!({
+            "project": "research",
+            "git": {"author": {"name": "Cicada", "email": "cicada@noreply.shdr.ch"}},
+        });
+        reject_unknown(&spec, schema, "spec").unwrap();
+        let typed: AgentSpec = serde_json::from_value(spec.clone()).unwrap();
+        let author = typed.git.unwrap().author.unwrap();
+        assert_eq!(
+            (author.name.as_str(), author.email.as_str()),
+            ("Cicada", "cicada@noreply.shdr.ch")
+        );
+        assert!(
+            reject_unknown(
+                &json!({"project":"research","git":{"mystery":true}}),
+                schema,
+                "spec"
+            )
+            .is_err()
+        );
+        // A merge patch sets and clears the author like any other field.
+        let mut merged = spec;
+        merge(&mut merged, json!({"git": {"author": null}}));
+        assert_eq!(merged["git"], json!({}));
+    }
 }
 
 #[cfg(test)]

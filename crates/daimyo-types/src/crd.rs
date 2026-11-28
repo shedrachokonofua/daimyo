@@ -301,10 +301,11 @@ pub struct GitConfig {
     /// Permitted repository patterns; empty allows any valid pattern.
     #[serde(default)]
     pub allowed_repos: Vec<String>,
-    /// The author and committer of every commit the org's agents make under
-    /// the shared token (`identity: orgToken`), set as `GIT_AUTHOR_*` and
-    /// `GIT_COMMITTER_*` on their pods; absent, each agent's own git config
-    /// decides. `perAgent` identities always commit as the agent's user.
+    /// The author and committer of every commit the org's agents make, set as
+    /// `GIT_AUTHOR_*` and `GIT_COMMITTER_*` on their pods, in both identity
+    /// modes; an agent's own `git.author` overrides it. Absent, a `perAgent`
+    /// org's agents commit as their GitLab user and an `orgToken` org's
+    /// agents' own git config decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<GitAuthor>,
 }
@@ -1820,6 +1821,21 @@ pub struct AgentSpec {
     /// agent's tasks and sessions at `/mnt/<name>` (§11c.4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<crate::mounts::AgentMount>,
+    /// Commit attribution for this agent's pods, over the org's `git.author`
+    /// and the per-agent GitLab user. Push authentication is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<AgentGit>,
+}
+
+/// An agent's Git settings (`Agent.spec.git`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGit {
+    /// The author and committer of every commit the agent makes, set as
+    /// `GIT_AUTHOR_*` and `GIT_COMMITTER_*` on its pods; absent, the org's
+    /// `git.author` applies, then the per-agent user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<GitAuthor>,
 }
 
 /// The contract version an `Agent` without `contract` runs (§13).
@@ -2953,6 +2969,39 @@ spec:
         assert!(json.get("image").is_none(), "an absent image stays absent");
         assert_eq!(json["harness"]["kind"], "claude-code");
         assert_eq!(json["harness"]["maxTurns"], 200);
+    }
+
+    #[test]
+    fn git_author_round_trips_and_stays_absent_when_unset() {
+        let mut agent = agent_from_yaml(RESEARCHER);
+        assert_eq!(agent.spec.git, None);
+        let json = serde_json::to_value(&agent.spec).unwrap();
+        assert!(json.get("git").is_none(), "an unset git stays absent");
+
+        let json = {
+            let mut json = json;
+            json["git"] = serde_json::json!({
+                "author": {"name": "Cicada", "email": "cicada@noreply.shdr.ch"}
+            });
+            json
+        };
+        let reparsed: AgentSpec = serde_json::from_value(json.clone()).unwrap();
+        agent.spec.git = Some(AgentGit {
+            author: Some(GitAuthor {
+                name: "Cicada".to_owned(),
+                email: "cicada@noreply.shdr.ch".to_owned(),
+            }),
+        });
+        assert_eq!(reparsed, agent.spec);
+        assert_eq!(serde_json::to_value(&reparsed).unwrap(), json);
+
+        let empty: AgentGit = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty.author, None);
+        assert_eq!(
+            serde_json::to_value(&empty).unwrap(),
+            serde_json::json!({}),
+            "an unset author stays absent"
+        );
     }
 
     #[test]

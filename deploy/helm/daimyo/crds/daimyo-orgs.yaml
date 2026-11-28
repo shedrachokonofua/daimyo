@@ -57,10 +57,11 @@ spec:
                     type: array
                   author:
                     description: |-
-                      The author and committer of every commit the org's agents make under
-                      the shared token (`identity: orgToken`), set as `GIT_AUTHOR_*` and
-                      `GIT_COMMITTER_*` on their pods; absent, each agent's own git config
-                      decides. `perAgent` identities always commit as the agent's user.
+                      The author and committer of every commit the org's agents make, set as
+                      `GIT_AUTHOR_*` and `GIT_COMMITTER_*` on their pods, in both identity
+                      modes; an agent's own `git.author` overrides it. Absent, a `perAgent`
+                      org's agents commit as their GitLab user and an `orgToken` org's
+                      agents' own git config decides.
                     nullable: true
                     properties:
                       email:
