@@ -2497,8 +2497,8 @@ mod tests {
         refused(|spec| {
             spec.grants.push(
                 serde_json::from_value(json!({
-                    "name": "api",
-                    "http": {"baseUrl": "https://api.example", "pathPrefixes": ["/"]}
+                    "name": "bucket",
+                    "s3": {"prefixes": [{"prefix": "data/", "access": "read"}]}
                 }))
                 .unwrap(),
             );
@@ -2748,8 +2748,29 @@ mod tests {
             serde_json::from_value(json!({"name": "web", "mcp": {"url": "http://mcp.example/mcp", "tools": ["search"]}}))
                 .unwrap(),
         );
-        compile_molecule(&spec)
+        spec.grants.push(
+            serde_json::from_value(json!({
+                "name": "api",
+                "http": {"baseUrl": "https://api.example", "pathPrefixes": ["/v1"]}
+            }))
+            .unwrap(),
+        );
+        spec.harness.as_mut().unwrap().system_prompt = Some(
+            daimyo_types::crd::PromptSource::Inline("Custom system prompt".to_owned()),
+        );
+        spec.harness.as_mut().unwrap().system_prompt_mode =
+            daimyo_types::crd::SystemPromptMode::Replace;
+        spec.harness.as_mut().unwrap().timezone = Some("America/Toronto".to_owned());
+        let compiled = compile_molecule(&spec)
             .await
-            .expect("git and mcp grants reach a molecule run");
+            .expect("git, http, mcp, replace prompt and timezone reach a molecule run");
+        assert_eq!(
+            compiled.config_contents["harness"]["systemPromptMode"],
+            "replace"
+        );
+        assert_eq!(
+            compiled.config_contents["harness"]["timezone"],
+            "America/Toronto"
+        );
     }
 }

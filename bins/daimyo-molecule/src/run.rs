@@ -30,9 +30,12 @@ use molecule_host::workspace::{Workspace, WorkspaceMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 
-use crate::bindings::{Events, GrantGit, McpTools, Policy, RunControl};
+use crate::bindings::{
+    CodeModeContext, Events, GrantGit, McpTools, Policy, RunControl, SharedMcpTools,
+};
 use crate::grants::GrantsCell;
 use crate::harness::{HarnessDoc, render_prompt, result_of};
+use crate::http_egress::{GrantHttpHandler, http_grant_env};
 use crate::mcp_cache::{McpScope, McpToolCache};
 
 /// Where a run keeps molecule's serialized session state, inside its
@@ -683,6 +686,8 @@ pub struct Shared {
     pub model_client: molecule_reqwest::Client,
     /// HTTP client for git remotes (never follows redirects).
     pub git_client: molecule_reqwest::Client,
+    /// Streaming HTTP client for `$file`/`$out` tool transfers (§9.6).
+    pub files_client: daimyo_sidecar::files::FilesClient,
     /// MCP tool lists shared by every session of this runner process.
     pub mcp_tools: Arc<McpToolCache>,
 }
@@ -806,11 +811,18 @@ impl Run {
             workload: spec.target.workload.to_string(),
             secret,
             deadline: spec.deadline,
-            mcp: Arc::new(McpTools::new(
-                grants.clone(),
-                McpScope::of(&spec.target),
-                shared.mcp_tools.clone(),
-            )),
+            mcp: Arc::new(
+                McpTools::new(
+                    grants.clone(),
+                    McpScope::of(&spec.target),
+                    shared.mcp_tools.clone(),
+                )
+                .with_files(
+                    shared.files_client.clone(),
+                    daimyo_sidecar::files::FileRoots::new(Some(dirs.work.clone()), Vec::new()),
+                )
+                .with_dirs(dirs.work.clone(), dirs.skills.clone()),
+            ),
             grants,
             doc,
             agent,
@@ -1115,6 +1127,9 @@ impl Run {
         let read = tokio::task::spawn_blocking(move || {
             let root = crate::files::open_root(&work)?;
             crate::files::read_beneath(&root, &state_path(last), "session state")
+                .or_else(|_| {
+                    crate::files::read_beneath(&root, &checkpoint_path(last), "session checkpoint")
+                })
                 .map_err(std::io::Error::other)
         })
         .await;
@@ -1144,9 +1159,15 @@ impl Run {
         Ok(())
     }
 
-    /// The system prompt: a short frame naming the workspace and the git
-    /// remotes the grants allow, then the agent's own prompt.
+    /// The system prompt: replaces the built-in frame when `systemPromptMode:
+    /// replace` is set; otherwise prepends a short frame naming `/work` and
+    /// any granted git remotes before the agent's own prompt.
     fn system_prompt(&self) -> String {
+        if self.doc.system_prompt_mode == daimyo_types::crd::SystemPromptMode::Replace
+            && let Some(own) = &self.doc.system_prompt
+        {
+            return own.clone();
+        }
         let mut prompt = String::from(
             "You are an agent running in Daimyo. Your workspace is /work; files you create there persist for this task or session.",
         );
@@ -1194,23 +1215,35 @@ impl Run {
         let target = &self.spec.target;
         let name = format!("daimyo-{}-{}", target.org, target.agent);
         let email = format!("{}.{}@daimyo.invalid", target.agent, target.org);
-        [
+        let mut env: Vec<(String, String)> = [
+            ("HOME", "/work"),
+            ("TMPDIR", "/work/tmp"),
+            ("PI_CODING_AGENT_DIR", "/"),
+            ("DAIMYO_WORKSPACE", "/workspace"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        if let Some(tz) = &self.doc.timezone {
+            env.push(("TZ".to_owned(), tz.clone()));
+        }
+        for (key, default) in [
             ("GIT_AUTHOR_NAME", &name),
             ("GIT_COMMITTER_NAME", &name),
             ("GIT_AUTHOR_EMAIL", &email),
             ("GIT_COMMITTER_EMAIL", &email),
-        ]
-        .into_iter()
-        .map(|(key, default)| {
+        ] {
             let value = self
                 .spec
                 .env
                 .get(key)
                 .cloned()
                 .unwrap_or_else(|| default.clone());
-            (key.to_owned(), value)
-        })
-        .collect()
+            env.push((key.to_owned(), value));
+        }
+        let current = self.grants.current();
+        env.extend(http_grant_env(&current.file));
+        env
     }
 }
 
@@ -1268,6 +1301,11 @@ impl molecule_host::hooks::ModelProvider for TimedModel {
 /// `.daimyo/molecule/turns/<turn>.bin`, relative to the workspace.
 pub fn state_path(turn: u32) -> PathBuf {
     Path::new(STATE_DIR).join(format!("{turn}.bin"))
+}
+
+/// `.daimyo/molecule/turns/<turn>.checkpoint.bin`, relative to the workspace.
+pub fn checkpoint_path(turn: u32) -> PathBuf {
+    Path::new(STATE_DIR).join(format!("{turn}.checkpoint.bin"))
 }
 
 /// Runs journal I/O (packing, compression, S3 PUTs) off the async workers
@@ -1425,6 +1463,7 @@ impl Turn {
                     .then(|| operation.output_schema.as_ref().map(Value::to_string))
                     .flatten(),
                 plan: true,
+                reasoning_effort: None,
             },
             session: state,
         };
@@ -1441,15 +1480,47 @@ impl Turn {
         });
         let control = RunControl::new();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (checkpoint_tx, mut checkpoint_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let first_call = Arc::new(std::sync::OnceLock::new());
         let memory_bytes = daimyo_types::quantity::value(&run.spec.resources.memory)
             .map(|bytes| bytes as usize)
             .unwrap_or(2 << 30);
+        let limits = Limits {
+            epoch_deadline: remaining,
+            memory_bytes,
+        };
+        let policy: Arc<dyn molecule_host::hooks::PolicyHook> =
+            Arc::new(Policy::new(run.grants.clone(), control.clone()));
+        let control_source: Arc<dyn molecule_host::hooks::ControlSource> =
+            Arc::new(control.clone());
+        let http_handler = Arc::new(GrantHttpHandler::new(run.grants.clone()));
+        let agent_env = run.agent_env();
+        let code_mode = (run.shared.registry.get("js").is_some() && run.doc.tools.bash.enabled())
+            .then(|| CodeModeContext {
+                registry: run.shared.registry.clone(),
+                work_dir: run.dirs.work.clone(),
+                extra_mounts: Vec::new(),
+                env: agent_env.clone(),
+                limits,
+                policy: policy.clone(),
+                control: control_source.clone(),
+                http_handler: http_handler.clone(),
+            });
+        let traceparent = run
+            .spec
+            .env
+            .get(daimyo_types::contract::env::TRACEPARENT)
+            .cloned();
+        run.mcp
+            .set_turn_context(Some(events_tx.clone()), traceparent, code_mode, None);
+
+        let js_caps = molecule_host::hooks::CommandCapabilities {
+            http_outgoing: true,
+            tools_call: true,
+            ..Default::default()
+        };
         let mut config = HostConfig::new(run.shared.registry.clone())
-            .limits(Limits {
-                epoch_deadline: remaining,
-                memory_bytes,
-            })
+            .limits(limits)
             .model_provider(Arc::new(TimedModel {
                 inner: molecule_cli::model::provider_with_key(
                     run.shared.model_client.clone(),
@@ -1462,18 +1533,23 @@ impl Turn {
                 first_call: first_call.clone(),
                 admission: admission.clone(),
             }))
-            .policy_hook(Arc::new(Policy::new(run.grants.clone(), control.clone())))
-            .event_sink(Arc::new(Events::new(events_tx, run.jobs.clone())))
+            .policy_hook(policy)
+            .event_sink(Arc::new(
+                Events::new(events_tx, run.jobs.clone()).with_checkpoints(checkpoint_tx),
+            ))
             .git_remote(Arc::new(GrantGit::new(
                 run.grants.clone(),
                 run.shared.git_client.clone(),
             )))
+            .http_handler(http_handler)
+            .command_capability("js", js_caps)
+            .command_capability("bun", js_caps)
+            .command_capability("node", js_caps)
+            .command_capability("tool", js_caps)
             .spawn_policy(run.shared.spawn)
-            .agent_env(run.agent_env());
+            .agent_env(agent_env);
         let foreground = Arc::new(std::sync::atomic::AtomicBool::new(false));
         config = config.foreground_cancel(foreground.clone());
-        // A job started in this turn is bounded by the run, not by the reply:
-        // the run's deadline is the session's, so the job outlives the turn.
         let job_deadline = (run.deadline - Utc::now())
             .to_std()
             .map(|left| Instant::now() + left)
@@ -1486,13 +1562,11 @@ impl Turn {
             config = config.jobs(jobs.clone());
         }
         if run.mcp.any() {
-            config = config.tool_provider(run.mcp.clone());
+            config = config.tool_provider(Arc::new(SharedMcpTools(run.mcp.clone())));
         }
         if let Some(skills) = &run.dirs.skills {
             config = config.skills_dir(skills.clone());
         }
-        // Bind the reply before the host starts: a job registered by the very
-        // first tool call must already see this turn's origin and cancel flag.
         if let Some(jobs) = &run.jobs {
             jobs.begin_reply(
                 foreground.clone(),
@@ -1502,7 +1576,8 @@ impl Turn {
                 },
             );
         }
-        let workspace = Workspace::new(run.dirs.work.clone(), WorkspaceMode::ReadWrite);
+        let workspace = Workspace::new(run.dirs.work.clone(), WorkspaceMode::ReadWrite)
+            .with_workspace_alias(true);
         let mut handle = Host::new(config).run_agent_with_control(
             &run.agent,
             workspace,
@@ -1533,6 +1608,20 @@ impl Turn {
                         self.publish_jobs(jobs).await;
                     }
                 }
+                Some(bytes) = checkpoint_rx.recv() => {
+                    if let Some(turn) = turn_number {
+                        let work = run.dirs.work.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(root) = crate::files::open_root(&work) {
+                                let path = checkpoint_path(turn);
+                                let partial = path.with_extension("partial");
+                                if crate::files::write_beneath(&root, &partial, &bytes).is_ok() {
+                                    let _ = cap_primitives::fs::rename(&root, &partial, &root, &path);
+                                }
+                            }
+                        }).await;
+                    }
+                }
                 changed = cancel.changed() => {
                     if changed.is_ok() && *cancel.borrow() {
                         foreground.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1549,6 +1638,7 @@ impl Turn {
             self.publish_jobs(jobs).await;
         }
         let outcome = handle.join().await;
+        run.mcp.clear_turn_context();
         if !admission.seen.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(jobs) = &run.jobs
         {
@@ -1928,6 +2018,7 @@ mod tests {
             messages: vec![molecule_host::hooks::Message {
                 role: molecule_host::hooks::Role::User,
                 content: "completion one; completion two".to_owned(),
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -1935,6 +2026,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: None,
             tool_choice: molecule_host::hooks::ToolChoice::Auto,
+            reasoning_effort: None,
         };
         let mut model = TimedModel {
             inner: Arc::new(AdmissionProvider { accept: false }),

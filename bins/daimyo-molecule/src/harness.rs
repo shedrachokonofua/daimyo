@@ -22,6 +22,12 @@ pub struct HarnessDoc {
     /// The agent's system prompt, memory note included.
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// Whether `system_prompt` appends to or replaces the built-in frame.
+    #[serde(default)]
+    pub system_prompt_mode: daimyo_types::crd::SystemPromptMode,
+    /// Optional IANA timezone propagated as `TZ` to the agent and commands.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// Skill name -> (relative path -> text).
     #[serde(default)]
     pub skills: BTreeMap<String, BTreeMap<String, String>>,

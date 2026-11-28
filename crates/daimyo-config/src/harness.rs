@@ -241,11 +241,14 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
     }
 
     if harness.system_prompt_mode == SystemPromptMode::Replace {
-        if !matches!(harness.kind, HarnessKind::Omp | HarnessKind::Strands) {
+        if !matches!(
+            harness.kind,
+            HarnessKind::Omp | HarnessKind::Strands | HarnessKind::Molecule
+        ) {
             conditions.push(not_ready(
                 ConditionReason::HarnessUnsupported,
                 format!(
-                    "harness.systemPromptMode: replace is not supported by the {} harness; only omp and strands support replacing their built-in prompt",
+                    "harness.systemPromptMode: replace is not supported by the {} harness; only omp, strands and molecule support replacing their built-in prompt",
                     harness.kind
                 ),
             ));
@@ -311,8 +314,6 @@ fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String>
     for grant in &agent.grants {
         let kind = if grant.kubernetes.is_some() {
             Some("kubernetes")
-        } else if grant.http.is_some() {
-            Some("http")
         } else if grant.s3.is_some() {
             Some("s3")
         } else if grant.tunnel.is_some() {
@@ -322,7 +323,7 @@ fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String>
         };
         if let Some(kind) = kind {
             refused.push(format!(
-                "cannot use {kind} grant {:?}: only model, git and mcp grants reach a wasm run",
+                "cannot use {kind} grant {:?}: only model, git, http and mcp grants reach a wasm run",
                 grant.name
             ));
         }

@@ -85,6 +85,7 @@ mod tests {
         Message {
             role,
             content: String::new(),
+            blocks: Vec::new(),
             reasoning: None,
             tool_calls: calls,
             tool_call_id: None,
@@ -95,8 +96,11 @@ mod tests {
     fn requests_carry_claude_code_names_for_tools_and_history() {
         let spec = |name: &str| ToolSpec {
             name: name.to_owned(),
+            title: None,
             description: String::new(),
             parameters_json: "{}".to_owned(),
+            output_schema_json: None,
+            annotations_json: None,
         };
         let mut request = ChatRequest {
             messages: vec![message(
@@ -116,6 +120,7 @@ mod tests {
             .collect(),
             max_tokens: None,
             tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
         };
         rename_request(&mut request);
         let tools: Vec<&str> = request

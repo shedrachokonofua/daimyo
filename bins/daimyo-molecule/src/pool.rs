@@ -77,6 +77,8 @@ impl Pool {
         clear_runs(&config.runs)?;
         let model_client = molecule_cli::model::client()?;
         let git_client = molecule_cli::git::client()?;
+        let tls = daimyo_sidecar::proxy::tls_config(None)?;
+        let files_client = daimyo_sidecar::proxy::Clients::new(tls).files;
         Ok(Self {
             boot_id: ulid::Ulid::generate().to_string(),
             shared: Shared {
@@ -88,6 +90,7 @@ impl Pool {
                 },
                 model_client,
                 git_client,
+                files_client,
                 mcp_tools: Arc::default(),
             },
             agents,
@@ -261,7 +264,8 @@ async fn prepare(
     let prepare_error = |what: &str, error: &dyn std::fmt::Display| {
         CreateError::Prepare(format!("{what}: {error}"))
     };
-    for dir in [&dirs.work, &dirs.spool] {
+    let work_tmp = dirs.work.join("tmp");
+    for dir in [&dirs.work, &work_tmp, &dirs.spool] {
         tokio::fs::create_dir_all(dir)
             .await
             .map_err(|error| prepare_error("creating the run directory", &error))?;
