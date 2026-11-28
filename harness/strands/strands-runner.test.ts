@@ -566,4 +566,75 @@ describe("daimyo strands harness", () => {
     expect(firstTurnMsg).toContain("trip-planner.ask");
     expect(firstTurnMsg).toContain("Tokyo itinerary ready");
   }, 30_000);
+
+  test("dotted and overlong MCP tool names are sanitized for ToolRegistry while dispatching exact server names", async () => {
+    const calledNames: string[] = [];
+    const longName = "vendor." + "very_long_segment_".repeat(5) + "query";
+    const dottedMcp = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (req.method !== "POST") return new Response(null, { status: 405 });
+        const msg = (await req.json()) as { id?: unknown; method: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: { tools: {} },
+              serverInfo: { name: "mnemo", version: "1.0" },
+            },
+          });
+        }
+        if (msg.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (msg.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              tools: [
+                {
+                  name: "mnemo.search_messages",
+                  description: "Search email and Matrix archive",
+                  inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+                },
+                {
+                  name: longName,
+                  description: "Overlong dotted tool",
+                  inputSchema: { type: "object", properties: {} },
+                },
+              ],
+            },
+          });
+        }
+        if (msg.method === "tools/call") {
+          const name = String(msg.params?.["name"]);
+          calledNames.push(name);
+          return Response.json({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: `found via ${name}` }] },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "unknown" } });
+      },
+    });
+    cleanups.push(() => dottedMcp.stop(true));
+
+    const agent = makeAgent(
+      ({ n }) =>
+        n === 1
+          ? { kind: "tool", name: "mnemo_search_messages", args: { query: "vyvanse" } }
+          : { kind: "text", text: "Searched archive." },
+      { mcpServers: [{ name: "mnemo", url: `http://127.0.0.1:${dottedMcp.port}/mcp` }] },
+    );
+    const outcome = await runTask(agent, "ask", { prompt: "Check archive" });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: { text: "Searched archive." } });
+    // Dispatched exact original dotted name to upstream MCP server.
+    expect(calledNames).toEqual(["mnemo.search_messages"]);
+    const toolResult = JSON.stringify(fake!.calls()[1]?.body["messages"]);
+    expect(toolResult).toContain("found via mnemo.search_messages");
+  }, 30_000);
 });

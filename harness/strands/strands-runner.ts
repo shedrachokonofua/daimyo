@@ -22,6 +22,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
@@ -290,13 +291,73 @@ class WorkspaceSandbox extends Sandbox {
   }
 }
 
-/** McpClient subclass that raises the default 60s request timeout so long approval waits succeed. */
+/** Strands ToolRegistry maximum tool name length. */
+const MAX_TOOL_NAME_LENGTH = 64;
+
+/**
+ * Sanitize an MCP tool name for Strands' `ToolRegistry` (`^[a-zA-Z0-9_-]{1,64}$`),
+ * e.g. `mnemo.search_messages` -> `mnemo_search_messages`. Overlong names are
+ * shortened with a deterministic 8-hex SHA-256 suffix.
+ */
+export function sanitizeToolName(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, "_") || "tool";
+  if (cleaned.length <= MAX_TOOL_NAME_LENGTH) return cleaned;
+  const suffix = createHash("sha256").update(raw).digest("hex").slice(0, 8);
+  return `${cleaned.slice(0, MAX_TOOL_NAME_LENGTH - suffix.length - 1)}_${suffix}`;
+}
+
+/**
+ * McpClient subclass that:
+ * 1. Raises the default 60s request timeout so long approval waits succeed.
+ * 2. Sanitizes agent-facing tool names (dots, illegal chars, >64-char names)
+ *    in place on the returned `McpTool` instances so `McpClient._serverToolNames`
+ *    (keyed by `McpTool` object identity) still dispatches the exact original
+ *    server-side tool name over the wire.
+ */
 export class LongTimeoutMcpClient extends McpClient {
   constructor(
     config: ConstructorParameters<typeof McpClient>[0],
     private readonly callTimeoutMs: number = MCP_TOOL_TIMEOUT_MS,
   ) {
     super(config);
+  }
+
+  override async listTools(
+    options?: Parameters<McpClient["listTools"]>[0],
+  ): ReturnType<McpClient["listTools"]> {
+    const tools = await super.listTools(options);
+    const used = new Set<string>();
+    for (const tool of tools) {
+      let safe = sanitizeToolName(tool.name);
+      if (used.has(safe.replaceAll("-", "_"))) {
+        let n = 2;
+        for (;;) {
+          const tag = `_${n}`;
+          const candidate = `${safe.slice(0, MAX_TOOL_NAME_LENGTH - tag.length)}${tag}`;
+          if (!used.has(candidate.replaceAll("-", "_"))) {
+            safe = candidate;
+            break;
+          }
+          n += 1;
+        }
+      }
+      used.add(safe.replaceAll("-", "_"));
+      const mutable = tool as unknown as {
+        name: string;
+        description: string;
+        toolSpec: { name: string; description: string };
+      };
+      if (mutable.name !== safe) {
+        mutable.name = safe;
+        mutable.toolSpec = { ...mutable.toolSpec, name: safe };
+      }
+      if (!mutable.description || mutable.description.trim().length === 0) {
+        const desc = `Tool ${safe}`;
+        mutable.description = desc;
+        mutable.toolSpec = { ...mutable.toolSpec, description: desc };
+      }
+    }
+    return tools;
   }
 
   override callTool(tool: McpToolArg, args: JSONValue, options?: McpCallToolOptions): Promise<JSONValue> {
