@@ -1805,3 +1805,51 @@ async fn the_built_in_local_servers_are_unchanged() {
     shutdown.cancel();
     handle.join().unwrap();
 }
+
+#[tokio::test]
+async fn glob_allowlist_filters_tools_list_and_gates_tools_call() {
+    let upstream = McpUpstream::new();
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let tools = Some(vec!["browser_*".into()]);
+    let (shutdown, handle, _server) = start(mcp_grants(&base, tools)).await;
+
+    let (status, json, _) =
+        rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<&str> = json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["browser_open", "browser_scrape"]);
+
+    let (status, allowed_call, _) = rpc(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "browser_open", "arguments": {}}
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(allowed_call.get("error").is_none(), "{allowed_call}");
+    assert_eq!(upstream.request_count().await, 2);
+
+    let (status, denied_call, _) = rpc(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "desktop_delete", "arguments": {}}
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(denied_call["error"]["code"], crate::mcp::TOOL_DENIED);
+    assert_eq!(
+        upstream.request_count().await,
+        2,
+        "denied tool never reached upstream"
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}

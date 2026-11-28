@@ -43,6 +43,7 @@ import {
   SandboxPermissionError,
   SandboxTimeoutError,
   TextBlock,
+  Tool,
   ToolResultBlock,
   type BeforeToolCallEvent,
   type ExecuteOptions,
@@ -51,7 +52,9 @@ import {
   type JSONValue,
   type McpCallToolOptions,
   type StreamChunk,
-  type Tool,
+  type ToolContext,
+  type ToolSpec,
+  type ToolStreamGenerator,
 } from "@strands-agents/sdk";
 import { OpenAIModel } from "@strands-agents/sdk/models/openai";
 
@@ -96,6 +99,17 @@ import { TextDeltaBatcher } from "../../sdk/typescript/daimyo-agent-sdk/src/harn
 const IMAGE_SKILLS_DIR = "/opt/daimyo/skills";
 /** Approval-safe MCP tool timeout (65 min, above the 1-hour approval wait). */
 const MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1000;
+/** Max `tools/list` pagination pages followed per MCP server. */
+const MCP_LIST_MAX_PAGES = 256;
+/** Per-server direct MCP tool cap; larger servers route through `mcp_search` + `mcp_call`. */
+const DEFAULT_MCP_DIRECT_SERVER_MAX = 45;
+/** Total direct MCP tool cap (leaves room for built-ins + proxy tools under 128). */
+const DEFAULT_MCP_DIRECT_TOTAL_MAX = 115;
+/** Default and upper bound for `mcp_search` result counts. */
+const MCP_SEARCH_DEFAULT_LIMIT = 10;
+const MCP_SEARCH_MAX_LIMIT = 25;
+/** Max characters in `mcp_search`'s description before large servers switch to prefix summaries. */
+const MCP_SEARCH_DESC_MAX_CHARS = 24_000;
 /** Default cap on images kept in model context before chunked eviction. */
 const DEFAULT_IMAGE_BUDGET = 10;
 /** Consecutive upstream model errors before failing the task. */
@@ -116,14 +130,18 @@ const BUILTIN_GROUPS: Record<string, ToolGroup> = {
   web_search: "web",
 };
 
-/** Orchestration / plugin tools always allowed without a group policy. */
+/** Orchestration / plugin / on-demand MCP proxy tools always allowed without a group policy. */
 const NATIVE_TOOLS = new Set([
   "subagent",
   "manage_background_task",
   "strands_manage_background_task",
   "retrieve_context",
+  "retrieve_offloaded_content",
+  "load_tools",
   "skills",
   "todo_write",
+  "mcp_search",
+  "mcp_call",
 ]);
 
 /** Names reserved by Strands built-ins & plugins (used for MCP prefix collision detection). */
@@ -140,6 +158,10 @@ export type StrandsRunnerOptions = {
   permission?: { url: string; waitMs?: number };
   maxModelErrors?: number;
   imageBudget?: number;
+  /** Max tools on one MCP server to expose directly; larger servers route via `mcp_search`/`mcp_call`. */
+  mcpDirectServerMax?: number;
+  /** Max total direct MCP tools across all servers; excess servers route via `mcp_search`/`mcp_call`. */
+  mcpDirectTotalMax?: number;
 };
 
 type McpToolArg = Parameters<McpClient["callTool"]>[0];
@@ -309,17 +331,25 @@ export function sanitizeToolName(raw: string): string {
 /**
  * McpClient subclass that:
  * 1. Raises the default 60s request timeout so long approval waits succeed.
- * 2. Sanitizes agent-facing tool names (dots, illegal chars, >64-char names)
+ * 2. Raises `listMaxPages` so large paginated gateways (e.g. Meridian) list completely.
+ * 3. Sanitizes agent-facing tool names (dots, illegal chars, >64-char names)
  *    in place on the returned `McpTool` instances so `McpClient._serverToolNames`
  *    (keyed by `McpTool` object identity) still dispatches the exact original
- *    server-side tool name over the wire.
+ *    server-side tool name over the wire, while preserving `originalNameOf(tool)`.
  */
 export class LongTimeoutMcpClient extends McpClient {
+  private readonly originalNames = new WeakMap<object, string>();
+
   constructor(
     config: ConstructorParameters<typeof McpClient>[0],
     private readonly callTimeoutMs: number = MCP_TOOL_TIMEOUT_MS,
   ) {
-    super(config);
+    super({ listMaxPages: MCP_LIST_MAX_PAGES, ...config });
+  }
+
+  /** Original upstream tool name before `ToolRegistry` sanitization. */
+  originalNameOf(tool: Tool): string {
+    return this.originalNames.get(tool) ?? tool.name;
   }
 
   override async listTools(
@@ -328,6 +358,7 @@ export class LongTimeoutMcpClient extends McpClient {
     const tools = await super.listTools(options);
     const used = new Set<string>();
     for (const tool of tools) {
+      this.originalNames.set(tool, tool.name);
       let safe = sanitizeToolName(tool.name);
       if (used.has(safe.replaceAll("-", "_"))) {
         let n = 2;
@@ -365,9 +396,399 @@ export class LongTimeoutMcpClient extends McpClient {
   }
 }
 
+export type OnDemandMcpEntry = {
+  server: string;
+  /** Exact upstream MCP tool name before ToolRegistry sanitization. */
+  name: string;
+  /** Sanitized alias (for forgiving lookup). */
+  sanitizedName: string;
+  tool: Tool;
+};
+
+/**
+ * Live catalog of MCP servers routed on-demand through `mcp_search` + `mcp_call`
+ * instead of pushing hundreds of JSON schemas into every model request.
+ */
+export class OnDemandMcpCatalog {
+  private readonly servers = new Map<string, OnDemandMcpEntry[]>();
+
+  setServer(server: string, client: LongTimeoutMcpClient, tools: readonly Tool[]): void {
+    this.servers.set(
+      server,
+      tools.map((tool) => ({
+        server,
+        name: client.originalNameOf(tool),
+        sanitizedName: tool.name,
+        tool,
+      })),
+    );
+  }
+
+  get isEmpty(): boolean {
+    for (const entries of this.servers.values()) {
+      if (entries.length > 0) return false;
+    }
+    return true;
+  }
+
+  serverNames(): string[] {
+    return [...this.servers.keys()];
+  }
+
+  /**
+   * Resolve `(server, tool)` for `mcp_call`. Checks exact `server` first, and if
+   * `server` isn't a catalog server name (e.g. a gateway source name like `"instacart"`
+   * instead of `"meridian"`), falls back to a unique exact match on `tool` or
+   * `${server}_${tool}` across catalog servers.
+   */
+  resolve(server: string, toolName: string): OnDemandMcpEntry | undefined {
+    const cleanServer = server.trim();
+    const cleanTool = toolName.trim();
+    const direct = this.servers.get(cleanServer);
+    if (direct !== undefined) {
+      const match = direct.find((e) => e.name === cleanTool || e.sanitizedName === cleanTool);
+      if (match !== undefined) return match;
+      return undefined;
+    }
+    const candidates: OnDemandMcpEntry[] = [];
+    const prefixed = cleanServer ? `${cleanServer}_${cleanTool}` : "";
+    for (const entries of this.servers.values()) {
+      for (const e of entries) {
+        if (
+          e.name === cleanTool ||
+          e.sanitizedName === cleanTool ||
+          (prefixed && (e.name === prefixed || e.sanitizedName === prefixed))
+        ) {
+          candidates.push(e);
+        }
+      }
+    }
+    return candidates.length === 1 ? candidates[0] : undefined;
+  }
+
+  search(
+    query: string,
+    opts?: { server?: string; limit?: number },
+  ): { matches: OnDemandMcpEntry[]; total: number } {
+    const limit = Math.min(
+      MCP_SEARCH_MAX_LIMIT,
+      Math.max(1, Math.floor(opts?.limit ?? MCP_SEARCH_DEFAULT_LIMIT)),
+    );
+    const serverFilter = opts?.server?.trim().toLowerCase();
+    const terms = query
+      .split(/[\s,]+/u)
+      .map((t) => t.replace(/^mcp__/i, "").trim().toLowerCase())
+      .filter((t) => t.length > 0 && t !== "*");
+
+    const pool: OnDemandMcpEntry[] = [];
+    for (const [srv, entries] of this.servers) {
+      if (serverFilter && srv.toLowerCase() !== serverFilter) continue;
+      pool.push(...entries);
+    }
+
+    if (terms.length === 0) {
+      return { matches: pool.slice(0, limit), total: pool.length };
+    }
+
+    const scored: Array<{ exact: boolean; score: number; order: number; entry: OnDemandMcpEntry }> = [];
+    let order = 0;
+    for (const entry of pool) {
+      const srv = entry.server.toLowerCase();
+      const name = entry.name.toLowerCase();
+      const safe = entry.sanitizedName.toLowerCase();
+      const desc = (entry.tool.description ?? "").toLowerCase();
+      const exact = terms.some(
+        (term) =>
+          term === name ||
+          term === safe ||
+          term === `${srv}__${name}` ||
+          term === `${srv}.${name}` ||
+          term === `${srv}/${name}` ||
+          term === `${srv}_${name}`,
+      );
+      let score = 0;
+      for (const term of terms) {
+        if (srv.includes(term) || name.includes(term) || safe.includes(term)) {
+          score += 2;
+        } else if (desc.includes(term)) {
+          score += 1;
+        }
+      }
+      if (exact || score > 0) {
+        scored.push({ exact, score, order, entry });
+      }
+      order += 1;
+    }
+    scored.sort((a, b) => {
+      if (a.exact !== b.exact) return a.exact ? -1 : 1;
+      if (a.score !== b.score) return b.score - a.score;
+      return a.order - b.order;
+    });
+    return {
+      matches: scored.slice(0, limit).map((s) => s.entry),
+      total: scored.length,
+    };
+  }
+
+  /**
+   * Compact inventory for `mcp_search`'s description: lists every on-demand tool
+   * name by server when it fits within `MCP_SEARCH_DESC_MAX_CHARS`, otherwise
+   * summarizes large servers by `<prefix>_* (N)` so every source stays discoverable.
+   */
+  describe(): string {
+    const header =
+      "Look up on-demand MCP tools before calling them with mcp_call: returns each matching tool's server, exact name, description, and JSON Schema parameters. Query with tool names from the list below (several at once, space-separated) or with keywords.\n\nOn-demand MCP tools by server:";
+    const formatFlat = () => {
+      const lines = [header];
+      for (const [server, entries] of this.servers) {
+        if (entries.length === 0) continue;
+        lines.push(`- ${server}: ${entries.map((e) => e.name).join(", ")}`);
+      }
+      return lines.join("\n");
+    };
+    const flat = formatFlat();
+    if (flat.length <= MCP_SEARCH_DESC_MAX_CHARS) return flat;
+
+    const lines = [header];
+    for (const [server, entries] of this.servers) {
+      if (entries.length === 0) continue;
+      if (entries.length <= 50) {
+        lines.push(`- ${server}: ${entries.map((e) => e.name).join(", ")}`);
+        continue;
+      }
+      const groups = new Map<string, number>();
+      const singles: string[] = [];
+      for (const entry of entries) {
+        const sep = entry.name.indexOf("_");
+        if (sep > 0) {
+          const prefix = entry.name.slice(0, sep);
+          groups.set(prefix, (groups.get(prefix) ?? 0) + 1);
+        } else {
+          singles.push(entry.name);
+        }
+      }
+      const parts: string[] = [];
+      for (const [prefix, count] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        parts.push(`${prefix}_* (${count})`);
+      }
+      parts.push(...singles);
+      lines.push(`- ${server} (${entries.length} tools; search by prefix or keyword): ${parts.join(", ")}`);
+    }
+    return lines.join("\n");
+  }
+}
+
+/** Tool exposing on-demand MCP tool discovery without loading every JSON schema upfront. */
+export class McpSearchTool extends Tool {
+  readonly name = "mcp_search";
+
+  constructor(private readonly catalog: OnDemandMcpCatalog) {
+    super();
+  }
+
+  get description(): string {
+    return this.catalog.describe();
+  }
+
+  get toolSpec(): ToolSpec {
+    return {
+      name: this.name,
+      description: this.description,
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: "Tool names (space-separated) or keywords to search for.",
+          },
+          server: {
+            type: "string",
+            description: "Optional server name to narrow results.",
+          },
+          limit: {
+            type: "integer",
+            description: `Maximum tools to return (1-${MCP_SEARCH_MAX_LIMIT}, default ${MCP_SEARCH_DEFAULT_LIMIT}).`,
+          },
+        },
+        required: ["query"],
+      },
+    };
+  }
+
+  // eslint-disable-next-line require-yield
+  async *stream(toolContext: ToolContext): ToolStreamGenerator {
+    const { toolUseId, input } = toolContext.toolUse;
+    const raw = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>;
+    const query = typeof raw["query"] === "string" ? raw["query"] : "";
+    const server = typeof raw["server"] === "string" ? raw["server"] : undefined;
+    const limit = typeof raw["limit"] === "number" && Number.isFinite(raw["limit"]) ? raw["limit"] : undefined;
+    const { matches, total } = this.catalog.search(query, { server, limit });
+    if (matches.length === 0) {
+      return new ToolResultBlock({
+        toolUseId,
+        status: "success",
+        content: [
+          new TextBlock(
+            `No on-demand MCP tool matches ${JSON.stringify(query)}. Available servers: ${this.catalog.serverNames().join(", ")}.`,
+          ),
+        ],
+      });
+    }
+    const payload = matches.map((entry) => {
+      const spec = entry.tool.toolSpec as {
+        description?: string;
+        inputSchema?: unknown;
+        outputSchema?: unknown;
+        annotations?: unknown;
+      };
+      return {
+        server: entry.server,
+        tool: entry.name,
+        description: entry.tool.description,
+        parameters: spec.inputSchema ?? { type: "object" },
+        ...(spec.outputSchema !== undefined ? { outputSchema: spec.outputSchema } : {}),
+        ...(spec.annotations !== undefined ? { annotations: spec.annotations } : {}),
+      };
+    });
+    const content = [new TextBlock(JSON.stringify(payload, null, 2))];
+    if (total > matches.length) {
+      content.push(
+        new TextBlock(
+          `Showing ${matches.length} of ${total} matching tools; narrow your query or pass limit up to ${MCP_SEARCH_MAX_LIMIT}.`,
+        ),
+      );
+    }
+    return new ToolResultBlock({ toolUseId, status: "success", content });
+  }
+}
+
+/**
+ * Tool executing an on-demand MCP tool through its underlying `McpTool` (so
+ * sidecar `ask`/`deny`/`$file`/`$out`, 65m approval timeout, `ImageBlock`s,
+ * and `readOnlyHint: false` FIFO write serialization all behave identically
+ * to directly-registered MCP tools).
+ */
+export class McpCallTool extends Tool {
+  readonly name = "mcp_call";
+  readonly description =
+    "Call an on-demand MCP tool. Look up its server, exact tool name, and parameter schema with mcp_search first.";
+  readonly toolSpec: ToolSpec = {
+    name: "mcp_call",
+    description: this.description,
+    inputSchema: {
+      type: "object",
+      properties: {
+        server: {
+          type: "string",
+          description: "MCP server name as listed by mcp_search (for example, 'meridian').",
+        },
+        tool: {
+          type: "string",
+          description: "Exact tool name as listed by mcp_search.",
+        },
+        arguments: {
+          type: "object",
+          description: "Tool arguments object matching the tool's parameter schema.",
+        },
+      },
+      required: ["server", "tool", "arguments"],
+    },
+  };
+
+  constructor(
+    private readonly catalog: OnDemandMcpCatalog,
+    private readonly writeQueue: ExclusiveQueue,
+  ) {
+    super();
+  }
+
+  async *stream(toolContext: ToolContext): ToolStreamGenerator {
+    const { toolUseId, input } = toolContext.toolUse;
+    const raw = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>;
+    const server = typeof raw["server"] === "string" ? raw["server"].trim() : "";
+    const toolName = typeof raw["tool"] === "string" ? raw["tool"].trim() : "";
+    if (!server || !toolName) {
+      return new ToolResultBlock({
+        toolUseId,
+        status: "error",
+        content: [
+          new TextBlock(
+            'mcp_call requires {"server", "tool", "arguments"} with server and tool as listed by mcp_search.',
+          ),
+        ],
+      });
+    }
+    let parsedArgs: JSONValue = {};
+    const rawArgs = raw["arguments"];
+    if (rawArgs === undefined || rawArgs === null) {
+      parsedArgs = {};
+    } else if (typeof rawArgs === "string") {
+      try {
+        const decoded: unknown = JSON.parse(rawArgs);
+        if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded)) {
+          throw new Error("arguments must be a JSON object");
+        }
+        parsedArgs = decoded as JSONValue;
+      } catch {
+        return new ToolResultBlock({
+          toolUseId,
+          status: "error",
+          content: [new TextBlock("mcp_call arguments must be a JSON object.")],
+        });
+      }
+    } else if (typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+      parsedArgs = rawArgs as JSONValue;
+    } else {
+      return new ToolResultBlock({
+        toolUseId,
+        status: "error",
+        content: [new TextBlock("mcp_call arguments must be a JSON object.")],
+      });
+    }
+
+    const entry = this.catalog.resolve(server, toolName);
+    if (entry === undefined) {
+      return new ToolResultBlock({
+        toolUseId,
+        status: "error",
+        content: [
+          new TextBlock(
+            `Unknown on-demand MCP tool ${JSON.stringify(toolName)} on server ${JSON.stringify(server)}. Call mcp_search to find the exact server and tool name (available servers: ${this.catalog.serverNames().join(", ")}).`,
+          ),
+        ],
+      });
+    }
+
+    const annotations = (entry.tool.toolSpec as { annotations?: Record<string, unknown> } | undefined)?.annotations;
+    const forwardedContext: ToolContext = {
+      ...toolContext,
+      toolUse: {
+        ...toolContext.toolUse,
+        name: entry.tool.name,
+        input: parsedArgs,
+      },
+    };
+    if (annotations?.["readOnlyHint"] === false) {
+      const release = await this.writeQueue.acquire();
+      try {
+        return yield* entry.tool.stream(forwardedContext);
+      } finally {
+        release();
+      }
+    }
+    return yield* entry.tool.stream(forwardedContext);
+  }
+}
+
 export type StrandsMcpBundle = {
+  /** Clients whose tools are registered directly on the Strands agent. */
   clients: McpClient[];
+  /** Every connected MCP client (direct + on-demand) for shutdown cleanup. */
+  allClients: McpClient[];
+  /** Direct MCP tool names (used by `DaimyoPermissionIntervention` & result limits). */
   toolNames: Set<string>;
+  /** On-demand catalog served through `mcp_search` + `mcp_call` when non-empty. */
+  onDemand: OnDemandMcpCatalog;
 };
 
 function recordToolNames(target: Set<string>, tools: ReadonlyArray<{ name: string }>): void {
@@ -377,48 +798,103 @@ function recordToolNames(target: Set<string>, tools: ReadonlyArray<{ name: strin
   }
 }
 
+export type BuildStrandsMcpOptions = {
+  timeoutMs?: number;
+  directServerMax?: number;
+  directTotalMax?: number;
+};
+
 /**
- * Connect Daimyo MCP servers with collision-free naming: keep clean unprefixed
- * tool names when a server's tools do not collide with built-ins or earlier
- * servers, and fall back to `<server>_<tool>` only on a collision.
+ * Connect Daimyo MCP servers in parallel with bounded direct registration:
+ * - Servers within `directServerMax` (default 45) and the remaining
+ *   `directTotalMax` budget (default 115, prioritizing Daimyo's built-in
+ *   `daimyo` server first) are registered directly with collision-free naming.
+ * - Larger servers (e.g. Meridian) or overflow servers stay live in
+ *   `onDemand` and are discovered/invoked via `mcp_search` + `mcp_call`.
  */
 export async function buildStrandsMcpClients(
   servers: readonly McpServer[],
-  timeoutMs: number = MCP_TOOL_TIMEOUT_MS,
+  timeoutOrOpts: number | BuildStrandsMcpOptions = MCP_TOOL_TIMEOUT_MS,
 ): Promise<StrandsMcpBundle> {
+  const opts: BuildStrandsMcpOptions =
+    typeof timeoutOrOpts === "number" ? { timeoutMs: timeoutOrOpts } : timeoutOrOpts;
+  const timeoutMs = opts.timeoutMs ?? MCP_TOOL_TIMEOUT_MS;
+  const directServerMax = opts.directServerMax ?? DEFAULT_MCP_DIRECT_SERVER_MAX;
+  const directTotalMax = opts.directTotalMax ?? DEFAULT_MCP_DIRECT_TOTAL_MAX;
+
+  const probed = await Promise.all(
+    servers.map(async (server) => {
+      const probe = new LongTimeoutMcpClient(
+        { url: server.url, prefix: "", continueOnError: true },
+        timeoutMs,
+      );
+      try {
+        const tools = await probe.listTools();
+        return { server, probe, tools };
+      } catch {
+        await probe.disconnect().catch(() => {});
+        return undefined;
+      }
+    }),
+  );
+
+  const ordered = probed.filter((item): item is NonNullable<typeof item> => item !== undefined);
+  // Prioritize Daimyo's built-in `daimyo` server (`ask_user`, `memory_*`) for direct slots.
+  ordered.sort((a, b) => {
+    const aBuiltIn = a.server.name === "daimyo" ? 0 : 1;
+    const bBuiltIn = b.server.name === "daimyo" ? 0 : 1;
+    return aBuiltIn - bBuiltIn;
+  });
+
   const claimed = new Set<string>(RESERVED_TOOL_NAMES);
   const toolNames = new Set<string>();
   const clients: McpClient[] = [];
-  for (const server of servers) {
-    const probe = new LongTimeoutMcpClient(
-      { url: server.url, prefix: "", continueOnError: true },
-      timeoutMs,
-    );
-    try {
-      const tools = await probe.listTools();
-      const collides = tools.some((t) => claimed.has(t.name.replaceAll("-", "_")));
-      if (collides) {
-        await probe.disconnect().catch(() => {});
-        const prefixed = new LongTimeoutMcpClient(
-          { url: server.url, prefix: server.name, continueOnError: true },
-          timeoutMs,
-        );
+  const allClients: McpClient[] = [];
+  const onDemand = new OnDemandMcpCatalog();
+  let directCount = 0;
+
+  for (const { server, probe, tools } of ordered) {
+    if (tools.length === 0) {
+      allClients.push(probe);
+      clients.push(probe);
+      continue;
+    }
+    const fitsDirect = tools.length <= directServerMax && directCount + tools.length <= directTotalMax;
+    if (!fitsDirect) {
+      onDemand.setServer(server.name, probe, tools);
+      probe.onToolsChanged = (_oldTools, newTools) => onDemand.setServer(server.name, probe, newTools);
+      allClients.push(probe);
+      continue;
+    }
+
+    const collides = tools.some((t) => claimed.has(t.name.replaceAll("-", "_")));
+    if (collides) {
+      await probe.disconnect().catch(() => {});
+      const prefixed = new LongTimeoutMcpClient(
+        { url: server.url, prefix: server.name, continueOnError: true },
+        timeoutMs,
+      );
+      try {
         const prefixedTools = await prefixed.listTools();
         for (const t of prefixedTools) claimed.add(t.name.replaceAll("-", "_"));
         recordToolNames(toolNames, prefixedTools);
+        directCount += prefixedTools.length;
         prefixed.onToolsChanged = (_oldTools, newTools) => recordToolNames(toolNames, newTools);
         clients.push(prefixed);
-      } else {
-        for (const t of tools) claimed.add(t.name.replaceAll("-", "_"));
-        recordToolNames(toolNames, tools);
-        probe.onToolsChanged = (_oldTools, newTools) => recordToolNames(toolNames, newTools);
-        clients.push(probe);
+        allClients.push(prefixed);
+      } catch {
+        await prefixed.disconnect().catch(() => {});
       }
-    } catch {
-      await probe.disconnect().catch(() => {});
+    } else {
+      for (const t of tools) claimed.add(t.name.replaceAll("-", "_"));
+      recordToolNames(toolNames, tools);
+      directCount += tools.length;
+      probe.onToolsChanged = (_oldTools, newTools) => recordToolNames(toolNames, newTools);
+      clients.push(probe);
+      allClients.push(probe);
     }
   }
-  return { clients, toolNames };
+  return { clients, allClients, toolNames, onDemand };
 }
 
 /** Materialize revision bundle skills (plus image-bundled skills) under `skillsDir`. */
@@ -605,7 +1081,12 @@ function convertToolResult(
   result: ToolResultBlock,
   isMcp: boolean,
 ): { summary: string; blocks: ToolResultContentBlock[]; truncated: boolean } {
-  const full = isMcp || toolName === "subagent" || toolName === "programmatic_tool_caller";
+  const full =
+    isMcp ||
+    toolName === "mcp_call" ||
+    toolName === "mcp_search" ||
+    toolName === "subagent" ||
+    toolName === "programmatic_tool_caller";
   const limit = full ? FULL_RESULT_LIMIT : BUILTIN_RESULT_LIMIT;
   const blocks: ToolResultContentBlock[] = [];
   let used = 0;
@@ -784,7 +1265,10 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
   const configuredMcp = options.mcpServers ?? mcpServersFromEnv(env["DAIMYO_MCP_SERVERS"]);
   let sharedMcpPromise: Promise<StrandsMcpBundle> | undefined;
   const getMcpBundle = () => {
-    sharedMcpPromise ??= buildStrandsMcpClients(configuredMcp);
+    sharedMcpPromise ??= buildStrandsMcpClients(configuredMcp, {
+      directServerMax: options.mcpDirectServerMax,
+      directTotalMax: options.mcpDirectTotalMax,
+    });
     return sharedMcpPromise;
   };
 
@@ -838,10 +1322,15 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
         ? { instructions: config.systemPrompt }
         : {};
 
+    const mcpTools: Array<McpClient | Tool> = [...mcp.clients];
+    if (!mcp.onDemand.isEmpty) {
+      mcpTools.push(new McpSearchTool(mcp.onDemand), new McpCallTool(mcp.onDemand, writeQueue));
+    }
+
     const strandsAgent = await createHarness({
       model,
       ...promptOption,
-      tools: mcp.clients,
+      tools: mcpTools,
       builtinTools: builtinTools as Parameters<typeof createHarness>[0] extends { builtinTools?: infer B } ? B : never,
       sandbox: workspaceSandbox,
       skills: hasSkills ? skillsDir : false,
@@ -1228,8 +1717,13 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
     }
     liveSessions.clear();
     if (sharedMcpPromise !== undefined) {
-      const bundle = await sharedMcpPromise.catch(() => ({ clients: [], toolNames: new Set<string>() }));
-      for (const client of bundle.clients) {
+      const bundle = await sharedMcpPromise.catch(() => ({
+        clients: [],
+        allClients: [],
+        toolNames: new Set<string>(),
+        onDemand: new OnDemandMcpCatalog(),
+      }));
+      for (const client of bundle.allClients) {
         await client.disconnect().catch(() => {});
       }
     }

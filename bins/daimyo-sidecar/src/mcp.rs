@@ -115,9 +115,11 @@ pub enum RequestDecision {
     NotJson,
 }
 
-/// Whether `name` is in the allowlist.
+/// Whether `name` matches any pattern in the allowlist (§9.1, §9.4).
 fn allowed(tools: &[String], name: &str) -> bool {
-    tools.iter().any(|allowed| allowed == name)
+    tools
+        .iter()
+        .any(|pattern| daimyo_types::tool_policy::glob_matches(pattern, name))
 }
 
 /// Applies the allowlist to one fully-read request body (§9.1).

@@ -967,3 +967,49 @@ fn a_replaced_grants_file_changes_the_next_decision() {
     assert_eq!(decided.policy, "org:fake_lookup=deny");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A grant whose `tools` list ends in `{name: "*", policy: allow}` forwards
+/// every non-denied tool from `tools/list` and `tools/call`, while earlier
+/// `deny` and `ask` entries still hide or gate matching tools (§9.4).
+#[tokio::test]
+async fn wildcard_allowlist_forwards_every_tool_except_policy_denies() {
+    let api = Api::new(Duration::from_secs(60));
+    let upstream = Arc::new(Upstream::default());
+    let (api_url, mcp_url) = (
+        spawn_api(api.clone()).await,
+        spawn_upstream(upstream.clone()).await,
+    );
+    let (policies, tools) = policies(
+        Vec::new(),
+        Some(vec![
+            entry("desktop_delete", ToolPolicy::Deny),
+            entry("desktop_open", ToolPolicy::Ask),
+            entry("*", ToolPolicy::Allow),
+        ]),
+    );
+    let _running = start(grants(&mcp_url, &api_url, policies, tools)).await;
+
+    let listed = rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["desktop_open", "desktop_screenshot"]);
+
+    // Matches the trailing `*` allow rule.
+    let answer = rpc(call(2, "desktop_screenshot")).await;
+    assert_eq!(
+        answer["result"]["content"][0]["text"],
+        json!("done"),
+        "{answer}"
+    );
+    // Matches the earlier `deny` rule before `*`.
+    let denied = rpc(call(3, "desktop_delete")).await;
+    assert_eq!(
+        denied["error"]["code"],
+        json!(crate::mcp::TOOL_POLICY_DENIED),
+        "{denied}"
+    );
+}

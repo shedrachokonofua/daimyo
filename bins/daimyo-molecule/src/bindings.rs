@@ -336,9 +336,13 @@ fn mcp_allowed(grants: &GrantsCell, server: &str, tool: &str) -> bool {
 /// [`mcp_allowed`] against one grants set.
 fn allowed(current: &Current, server: &str, tool: &str) -> bool {
     let listed = current.file.grants.iter().any(|grant| match grant {
-        IssuedGrant::Mcp { name, tools, .. } if name == server => tools
-            .as_ref()
-            .is_none_or(|tools| tools.iter().any(|entry| entry.name() == tool)),
+        IssuedGrant::Mcp { name, tools, .. } if name == server => {
+            tools.as_ref().is_none_or(|tools| {
+                tools
+                    .iter()
+                    .any(|entry| daimyo_types::tool_policy::glob_matches(entry.name(), tool))
+            })
+        }
         _ => false,
     });
     let hidden = current
@@ -2389,5 +2393,52 @@ mod tests {
             assert_eq!(FakeMcp::count(&fake.lists), 4);
         })
         .await;
+    }
+
+    #[test]
+    fn glob_allowlist_and_wildcard_policy_filter_tools() {
+        use daimyo_types::tool_policy::{
+            McpTool, ToolPolicies, ToolPolicy, ToolPolicyContext, ToolPolicyEntry,
+        };
+        let mut file = mcp_grants_file(vec![IssuedGrant::Mcp {
+            name: "meridian".to_owned(),
+            upstream: "http://127.0.0.1:1/mcp".parse().unwrap(),
+            credential: None,
+            tools: Some(vec![
+                McpTool::Entry(ToolPolicyEntry {
+                    name: "shop_submit_feedback".to_owned(),
+                    policy: ToolPolicy::Deny,
+                    when: None,
+                }),
+                McpTool::Entry(ToolPolicyEntry {
+                    name: "instacart_place_order".to_owned(),
+                    policy: ToolPolicy::Ask,
+                    when: None,
+                }),
+                McpTool::Entry(ToolPolicyEntry {
+                    name: "*".to_owned(),
+                    policy: ToolPolicy::Allow,
+                    when: None,
+                }),
+            ]),
+            files: None,
+        }]);
+        file.tool_policies = Some(ToolPolicies {
+            org: Vec::new(),
+            harness: Vec::new(),
+            approval_timeout_secs: 60,
+            context: ToolPolicyContext {
+                org: "personal".to_owned(),
+                project: "default".to_owned(),
+                agent: "orion".to_owned(),
+                id: "t1".to_owned(),
+                workload_kind: daimyo_types::workload::WorkloadKind::Task,
+                session: None,
+            },
+        });
+        let grants = GrantsCell::new(file);
+        assert!(mcp_allowed(&grants, "meridian", "instacart_search"));
+        assert!(mcp_allowed(&grants, "meridian", "instacart_place_order"));
+        assert!(!mcp_allowed(&grants, "meridian", "shop_submit_feedback"));
     }
 }

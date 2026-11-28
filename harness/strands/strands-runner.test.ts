@@ -101,6 +101,8 @@ function makeAgent(
     modelBaseUrl?: string;
     env?: Record<string, string | undefined>;
     backgroundJobs?: { enabled: boolean; budgetUsd?: number };
+    mcpDirectServerMax?: number;
+    mcpDirectTotalMax?: number;
   } = {},
 ) {
   let modelUrl = opts.modelBaseUrl;
@@ -138,6 +140,8 @@ function makeAgent(
     mcpServers: opts.mcpServers ?? [],
     permission: opts.permission,
     env: { PATH: process.env["PATH"], HOME: ws, ...(opts.env ?? {}) },
+    mcpDirectServerMax: opts.mcpDirectServerMax,
+    mcpDirectTotalMax: opts.mcpDirectTotalMax,
   });
   cleanups.push(() => agent.shutdown());
   return agent;
@@ -636,5 +640,188 @@ describe("daimyo strands harness", () => {
     expect(calledNames).toEqual(["mnemo.search_messages"]);
     const toolResult = JSON.stringify(fake!.calls()[1]?.body["messages"]);
     expect(toolResult).toContain("found via mnemo.search_messages");
+  }, 30_000);
+
+  test("large paginated MCP servers route via mcp_search and mcp_call while small servers stay direct", async () => {
+    const smallMcp = startFakeMcp();
+    cleanups.push(() => smallMcp.stop());
+
+    const writeOrder: string[] = [];
+    const called: Array<{ name: string; args: unknown }> = [];
+    const paginatedMeridian = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (req.method !== "POST") return new Response(null, { status: 405 });
+        const msg = (await req.json()) as { id?: unknown; method: string; params?: Record<string, unknown> };
+        if (msg.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: { tools: {} },
+              serverInfo: { name: "meridian", version: "1.0" },
+            },
+          });
+        }
+        if (msg.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (msg.method === "tools/list") {
+          const cursor = msg.params?.["cursor"];
+          if (!cursor) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                tools: [
+                  {
+                    name: "instacart_place_order",
+                    description: "Place grocery order",
+                    inputSchema: { type: "object", properties: { confirm: { type: "boolean" } } },
+                    annotations: { readOnlyHint: false },
+                  },
+                  {
+                    name: "instacart_clear_cart",
+                    description: "Clear cart",
+                    inputSchema: { type: "object", properties: {} },
+                    annotations: { readOnlyHint: false },
+                  },
+                ],
+                nextCursor: "page2",
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              tools: [
+                {
+                  name: "instacart_get_cart",
+                  description: "Inspect the live Instacart shopping cart",
+                  inputSchema: { type: "object", properties: { store: { type: "string" } } },
+                  annotations: { readOnlyHint: true },
+                },
+                {
+                  name: "instacart_add_to_cart",
+                  description: "Add an item to the Instacart shopping cart",
+                  inputSchema: {
+                    type: "object",
+                    properties: { item: { type: "string" } },
+                    required: ["item"],
+                  },
+                  annotations: { readOnlyHint: false },
+                },
+              ],
+            },
+          });
+        }
+        if (msg.method === "tools/call") {
+          const name = String(msg.params?.["name"]);
+          const args = msg.params?.["arguments"];
+          called.push({ name, args });
+          if (name === "instacart_add_to_cart") {
+            const item = String((args as Record<string, unknown>)?.["item"]);
+            writeOrder.push(`start:${item}`);
+            await Bun.sleep(item === "first" ? 80 : 10);
+            writeOrder.push(`end:${item}`);
+            return Response.json({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { content: [{ type: "text", text: `added ${item}` }] },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: `cart for ${JSON.stringify(args)}` }] },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "unknown" } });
+      },
+    });
+    cleanups.push(() => paginatedMeridian.stop(true));
+
+    const recordedBodies: Array<Record<string, unknown>> = [];
+    let callNum = 0;
+    const customOpenAI = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+        recordedBodies.push(body);
+        callNum += 1;
+        const sse = (data: Record<string, unknown>) => `data: ${JSON.stringify(data)}\n\n`;
+        const chunk = (delta: Record<string, unknown>, finish: string | null) =>
+          sse({ id: `m_${callNum}`, object: "chat.completion.chunk", created: 0, model: "moira/strong", choices: [{ index: 0, delta, finish_reason: finish }] });
+        let out = chunk({ role: "assistant", content: "" }, null);
+        if (callNum === 1) {
+          out +=
+            chunk({ tool_calls: [{ index: 0, id: "s1", type: "function", function: { name: "mcp_search", arguments: JSON.stringify({ query: "instacart_get_cart instacart_add_to_cart" }) } }] }, null) +
+            chunk({}, "tool_calls");
+        } else if (callNum === 2) {
+          // Verify forgiving source-prefix server name + stringified JSON arguments
+          out +=
+            chunk({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "mcp_call", arguments: JSON.stringify({ server: "instacart", tool: "instacart_get_cart", arguments: '{"store":"healthy-planet"}' }) } }] }, null) +
+            chunk({}, "tool_calls");
+        } else if (callNum === 3) {
+          // Parallel non-read-only calls through mcp_call must still serialize FIFO
+          out +=
+            chunk({ tool_calls: [{ index: 0, id: "w1", type: "function", function: { name: "mcp_call", arguments: JSON.stringify({ server: "meridian", tool: "instacart_add_to_cart", arguments: { item: "first" } }) } }] }, null) +
+            chunk({ tool_calls: [{ index: 1, id: "w2", type: "function", function: { name: "mcp_call", arguments: JSON.stringify({ server: "meridian", tool: "instacart_add_to_cart", arguments: { item: "second" } }) } }] }, null) +
+            chunk({}, "tool_calls");
+        } else {
+          out += chunk({ content: "Cart checked and updated." }, null) + chunk({}, "stop");
+        }
+        return new Response(`${out}data: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    cleanups.push(() => customOpenAI.stop(true));
+
+    const agent = makeAgent(() => ({ kind: "text", text: "unused" }), {
+      modelBaseUrl: `http://127.0.0.1:${customOpenAI.port}/v1`,
+      mcpServers: [
+        { name: "demo", url: smallMcp.url },
+        { name: "meridian", url: `http://127.0.0.1:${paginatedMeridian.port}/mcp` },
+      ],
+      // Keep `demo` (3 tools) direct, route `meridian` (4 tools) on-demand.
+      mcpDirectServerMax: 3,
+      mcpDirectTotalMax: 10,
+    });
+
+    const outcome = await runTask(agent, "ask", { prompt: "Check and update Instacart cart" });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: { text: "Cart checked and updated." } });
+
+    // First model call has `ping` (small server direct) + `mcp_search` + `mcp_call`,
+    // and does NOT bloat `tools` with Meridian's schemas.
+    const firstTools = (recordedBodies[0]?.["tools"] ?? []) as Array<{ function?: { name?: string; description?: string } }>;
+    const modelTools = firstTools.map((t) => t.function?.name);
+    expect(modelTools).toContain("ping");
+    expect(modelTools).toContain("mcp_search");
+    expect(modelTools).toContain("mcp_call");
+    expect(modelTools).not.toContain("instacart_get_cart");
+    expect(modelTools).not.toContain("instacart_place_order");
+
+    // `mcp_search` description lists every paginated Meridian tool name.
+    const searchSpec = firstTools.find((t) => t.function?.name === "mcp_search");
+    expect(searchSpec?.function?.description).toContain("instacart_get_cart");
+    expect(searchSpec?.function?.description).toContain("instacart_add_to_cart");
+
+    // `mcp_search` returned full parameter schema for page-2 tools.
+    const msgsAfterSearch = (recordedBodies[1]?.["messages"] ?? []) as Array<{ role?: string; content?: string }>;
+    const searchReply = msgsAfterSearch.find((m) => m.role === "tool")?.content ?? "";
+    expect(searchReply).toContain("instacart_get_cart");
+    expect(searchReply).toContain('"store"');
+    expect(searchReply).toContain('"readOnlyHint": true');
+
+    // `mcp_call` dispatched exact upstream names & serialized readOnlyHint=false writes FIFO.
+    expect(called.map((c) => c.name)).toEqual([
+      "instacart_get_cart",
+      "instacart_add_to_cart",
+      "instacart_add_to_cart",
+    ]);
+    expect(called[0]?.args).toEqual({ store: "healthy-planet" });
+    expect(writeOrder).toEqual(["start:first", "end:first", "start:second", "end:second"]);
   }, 30_000);
 });
