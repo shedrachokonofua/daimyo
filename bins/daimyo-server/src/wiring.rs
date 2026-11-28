@@ -228,6 +228,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         workflow: Some(workflow_hook as Arc<dyn daimyo_engine::TaskTerminal>),
     });
 
+    let mcp_webhooks = config.mcp_webhooks.to_api_config().map_err(Error::Usage)?;
     let mut tasks = tokio::task::JoinSet::new();
 
     if roles.api {
@@ -275,6 +276,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             config.harness.harness_images(),
         )
         .with_mcp_allowed_hosts(config.mcp_hosts())
+        .with_mcp_webhooks(mcp_webhooks.clone())
         .with_nats_health(nats_health);
         let router = daimyo_api::router_with_logging(api_state);
         let listener = tokio::net::TcpListener::bind(&config.listen)
@@ -508,6 +510,40 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 Ok(())
             }
         });
+
+        // MCP SEP-3415 webhook event delivery worker under `LockKey::McpWebhooks`.
+        let webhook_state = Arc::new(
+            ApiState::new(
+                deps.clone(),
+                signer.clone(),
+                nats.clone(),
+                config.public_base_url.clone(),
+                sandbox.clone(),
+                daimyo_api::WorkflowSetup {
+                    deps: workflow_deps.clone(),
+                    authz: authz_source(store.share()),
+                    secrets: secrets.clone(),
+                },
+                molecule.clone(),
+            )
+            .await
+            .map_err(|err| {
+                Error::Messaging(format!("the mcp webhook state could not be built: {err:?}"))
+            })?
+            .with_mcp_webhooks(mcp_webhooks),
+        );
+        spawn_supervised(
+            &mut tasks,
+            "mcp webhook worker",
+            &shutdown,
+            move |shutdown| {
+                let worker = daimyo_api::routes::mcp::McpWebhookWorker::new(webhook_state.clone());
+                async move {
+                    worker.run(shutdown).await;
+                    Ok(())
+                }
+            },
+        );
     }
 
     if roles.controller {

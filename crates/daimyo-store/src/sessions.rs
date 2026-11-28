@@ -1179,6 +1179,19 @@ pub async fn log_after(
         .collect()
 }
 
+/// Returns the highest recorded `session_events` sequence for `session` (`0` if none).
+///
+/// Call [`sync_log`] first if turn events may not have been copied yet.
+pub async fn head_log_sequence(conn: &mut PgConnection, session: &SessionId) -> Result<i64> {
+    let seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(sequence), 0) FROM session_events WHERE session_id = $1",
+    )
+    .bind(session.as_str())
+    .fetch_one(conn)
+    .await?;
+    Ok(seq)
+}
+
 /// Locks the session row; returns its org and the log's next sequence.
 async fn lock_log(conn: &mut PgConnection, session: &SessionId) -> Result<(String, i64)> {
     let row = sqlx::query!(

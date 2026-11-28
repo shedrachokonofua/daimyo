@@ -201,3 +201,150 @@ pub async fn next_due(conn: &mut PgConnection) -> Result<Option<DateTime<Utc>>> 
     Ok(sqlx::query_scalar("SELECT min(COALESCE(next_attempt_at, created_at)) FROM outbox WHERE published_at IS NULL AND dead_at IS NULL")
         .fetch_one(conn).await?)
 }
+
+/// Lists outbox rows for `org_id` whose subject starts with `subject_prefix` and `id > after_id`, oldest first.
+pub async fn list_by_subject_prefix_after(
+    conn: &mut PgConnection,
+    org_id: &str,
+    subject_prefix: &str,
+    after_id: i64,
+    limit: i64,
+) -> Result<Vec<OutboxRow>> {
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at, dead_at \
+         FROM outbox \
+         WHERE org_id = $1 AND starts_with(subject, $2) AND id > $3 \
+         ORDER BY id ASC \
+         LIMIT $4",
+    )
+    .bind(org_id)
+    .bind(subject_prefix)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(OutboxRow {
+                id: row.try_get("id")?,
+                org_id: row.try_get("org_id")?,
+                subject: row.try_get("subject")?,
+                event: row.try_get("event")?,
+                created_at: row.try_get("created_at")?,
+                attempts: row.try_get("attempts")?,
+                last_error: row.try_get("last_error")?,
+                next_attempt_at: row.try_get("next_attempt_at")?,
+                dead_at: row.try_get("dead_at")?,
+            })
+        })
+        .collect()
+}
+
+/// Highest outbox row id for `org_id` whose subject starts with `subject_prefix` (`0` if none).
+pub async fn head_id_by_subject_prefix(
+    conn: &mut PgConnection,
+    org_id: &str,
+    subject_prefix: &str,
+) -> Result<i64> {
+    let id: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(id), 0) FROM outbox \
+         WHERE org_id = $1 AND starts_with(subject, $2)",
+    )
+    .bind(org_id)
+    .bind(subject_prefix)
+    .fetch_one(conn)
+    .await?;
+    Ok(id)
+}
+
+/// One workflow event row read from `outbox`, ordered by its per-run CloudEvent `sequence`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowOutboxEvent {
+    /// Per-run CloudEvent sequence (`event->>'sequence'`).
+    pub sequence: i64,
+    /// Raw CloudEvent JSON payload.
+    pub event: Value,
+    /// When the row was committed to `outbox`.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Lists workflow outbox events matching `subject_prefix` with per-run sequence `> after_sequence`, oldest first.
+pub async fn list_workflow_events_after(
+    conn: &mut PgConnection,
+    org_id: &str,
+    subject_prefix: &str,
+    after_sequence: i64,
+    limit: i64,
+) -> Result<Vec<WorkflowOutboxEvent>> {
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT COALESCE((event->>'sequence')::bigint, 0) AS seq, event, created_at \
+         FROM outbox \
+         WHERE org_id = $1 AND starts_with(subject, $2) \
+           AND COALESCE((event->>'sequence')::bigint, 0) > $3 \
+         ORDER BY COALESCE((event->>'sequence')::bigint, 0) ASC, id ASC \
+         LIMIT $4",
+    )
+    .bind(org_id)
+    .bind(subject_prefix)
+    .bind(after_sequence)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(WorkflowOutboxEvent {
+                sequence: row.try_get("seq")?,
+                event: row.try_get("event")?,
+                created_at: row.try_get("created_at")?,
+            })
+        })
+        .collect()
+}
+
+/// Highest per-run CloudEvent sequence for workflow outbox events matching `subject_prefix` (`0` if none).
+pub async fn head_workflow_sequence(
+    conn: &mut PgConnection,
+    org_id: &str,
+    subject_prefix: &str,
+) -> Result<i64> {
+    let seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(COALESCE((event->>'sequence')::bigint, 0)), 0) \
+         FROM outbox \
+         WHERE org_id = $1 AND starts_with(subject, $2)",
+    )
+    .bind(org_id)
+    .bind(subject_prefix)
+    .fetch_one(conn)
+    .await?;
+    Ok(seq)
+}
+
+/// Latest workflow outbox event matching `subject_prefix`, if any.
+pub async fn latest_workflow_event(
+    conn: &mut PgConnection,
+    org_id: &str,
+    subject_prefix: &str,
+) -> Result<Option<WorkflowOutboxEvent>> {
+    use sqlx::Row;
+    let row = sqlx::query(
+        "SELECT COALESCE((event->>'sequence')::bigint, 0) AS seq, event, created_at \
+         FROM outbox \
+         WHERE org_id = $1 AND starts_with(subject, $2) \
+         ORDER BY COALESCE((event->>'sequence')::bigint, 0) DESC, id DESC \
+         LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(subject_prefix)
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| {
+        Ok(WorkflowOutboxEvent {
+            sequence: row.try_get("seq")?,
+            event: row.try_get("event")?,
+            created_at: row.try_get("created_at")?,
+        })
+    })
+    .transpose()
+}

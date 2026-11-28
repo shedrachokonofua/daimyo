@@ -64,6 +64,8 @@ pub enum LockKey {
     /// The memory upkeep loop: what is due for a store, with nobody asking
     /// (§11c.3). Its own key, so a long round never holds up the indexer.
     MemoryUpkeep,
+    /// The MCP SEP-3415 webhook event delivery worker.
+    McpWebhooks,
 }
 
 impl LockKey {
@@ -81,6 +83,7 @@ impl LockKey {
             LockKey::Memory => 9,
             LockKey::DeskplaneCleanup => 10,
             LockKey::MemoryUpkeep => 11,
+            LockKey::McpWebhooks => 12,
         }
     }
 }

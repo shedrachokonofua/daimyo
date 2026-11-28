@@ -44,7 +44,9 @@ base64.workspace = true
 ulid.workspace = true
 sqlx.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 hex.workspace = true
+rand.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
@@ -74,3 +76,5 @@ schemars.workspace = true
 tar.workspace = true
 zstd.workspace = true
 sqlx.workspace = true
+rcgen.workspace = true
+rustls = { workspace = true, features = ["aws-lc-rs", "std", "tls12"] }

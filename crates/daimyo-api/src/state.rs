@@ -74,6 +74,8 @@ pub struct ApiState {
     /// MCP itself is stateless (no `Mcp-Session-Id`), so the server keeps no
     /// per-client MCP state and any replica answers any request.
     mcp_allowed_hosts: Vec<String>,
+    /// Policy and delivery settings for MCP SEP-3415 webhook subscriptions.
+    mcp_webhooks: McpWebhookConfig,
     /// Creates, addresses and closes sessions (§11a, §14.1).
     sessions: daimyo_engine::session::Sessions,
     /// The last NATS probe `/readyz` reports; the server's background
@@ -82,6 +84,81 @@ pub struct ApiState {
     /// Live configuration writes; absent only in read-only test setups.
     pub(crate) managed_store: Option<Arc<dyn crate::routes::managed::ManagedCrStore>>,
     pub(crate) managed_harness_images: daimyo_config::HarnessImages,
+}
+
+/// Configuration for MCP SEP-3415 webhook event subscriptions and delivery.
+///
+/// Defaults enforce strict public-only SSRF protection (blocking all IANA
+/// special-purpose IPv4/IPv6 ranges) and mandatory endpoint verification.
+#[derive(Clone, Debug)]
+pub struct McpWebhookConfig {
+    /// Hostnames or wildcard patterns (e.g. `*.home.shdr.ch`) exempt from
+    /// endpoint verification (SEP-3415 allowlist mode).
+    pub allowed_hosts: Vec<String>,
+    /// Hostnames or wildcard patterns permitted to resolve to private/loopback
+    /// IP addresses (e.g. in-cluster receivers or homelab hosts).
+    pub private_allowed_hosts: Vec<String>,
+    /// When `true`, allows private/loopback IP addresses for any webhook host
+    /// (intended for local tests or explicit private-network deployments).
+    pub allow_private_hosts: bool,
+    /// Optional extra PEM CA bundle trusted for outbound HTTPS webhook calls.
+    pub extra_ca_pem: Option<Vec<u8>>,
+    /// Maximum non-expired subscriptions per `(org, principal)`.
+    pub max_subscriptions_per_principal: usize,
+    /// Default subscription TTL when the client omits `ttlMs`.
+    pub default_ttl: Duration,
+    /// Minimum granted TTL floor when `ttlMs` is specified.
+    pub min_ttl: Duration,
+    /// Maximum granted TTL ceiling when `ttlMs` is specified.
+    pub max_ttl: Duration,
+    /// Whether explicit `ttlMs: null` (no-expiry) subscriptions are allowed.
+    pub allow_no_expiry: bool,
+    /// Per-attempt HTTP timeout for verification and event delivery.
+    pub delivery_timeout: Duration,
+    /// Dual-sign grace period after secret rotation.
+    pub secret_rotation_grace: Duration,
+    /// Duration a verified `(org, principal, callback_url)` stays cached.
+    pub verification_cache_ttl: Duration,
+    /// Duration of sustained failures before suspending a subscription.
+    pub suspend_after: Duration,
+    /// Maximum retry attempts per occurrence before advancing with a gap.
+    pub max_event_attempts: u32,
+    /// Initial exponential retry backoff (`base * 2^(attempt - 1)`).
+    pub retry_base_backoff: Duration,
+    /// Backstop poll interval for the background webhook worker.
+    pub worker_poll_interval: Duration,
+    /// Minimum allowed heartbeat interval for `events/stream` (SEP-3415).
+    pub stream_min_heartbeat: Duration,
+    /// Default heartbeat interval for `events/stream` when omitted by the client.
+    pub stream_default_heartbeat: Duration,
+    /// Maximum allowed heartbeat interval for `events/stream` (SEP-3415).
+    pub stream_max_heartbeat: Duration,
+}
+
+impl Default for McpWebhookConfig {
+    fn default() -> Self {
+        Self {
+            allowed_hosts: Vec::new(),
+            private_allowed_hosts: Vec::new(),
+            allow_private_hosts: false,
+            extra_ca_pem: None,
+            max_subscriptions_per_principal: 100,
+            default_ttl: Duration::from_secs(3_600),
+            min_ttl: Duration::from_secs(60),
+            max_ttl: Duration::from_secs(86_400),
+            allow_no_expiry: true,
+            delivery_timeout: Duration::from_secs(5),
+            secret_rotation_grace: Duration::from_secs(300),
+            verification_cache_ttl: Duration::from_secs(86_400),
+            suspend_after: Duration::from_secs(600),
+            max_event_attempts: 5,
+            retry_base_backoff: Duration::from_secs(1),
+            worker_poll_interval: Duration::from_secs(1),
+            stream_min_heartbeat: Duration::from_secs(5),
+            stream_default_heartbeat: Duration::from_secs(25),
+            stream_max_heartbeat: Duration::from_secs(45),
+        }
+    }
 }
 
 /// The workflow services the HTTP layer needs (M4 Task C).
@@ -168,6 +245,7 @@ impl ApiState {
             ))),
             approval: Some(Arc::new(Approvals::new(workflow.deps, workflow.authz))),
             mcp_allowed_hosts,
+            mcp_webhooks: McpWebhookConfig::default(),
             require_attestations: true,
             sessions: daimyo_engine::session::Sessions::new(engine.clone()).with_live_workspace(
                 std::sync::Arc::new(crate::routes::session_files::SessionPodReader::new(
@@ -263,6 +341,17 @@ impl ApiState {
     /// The `Host` values `/mcp` accepts (§14.3).
     pub fn mcp_allowed_hosts(&self) -> &[String] {
         &self.mcp_allowed_hosts
+    }
+
+    /// Configures MCP SEP-3415 webhook subscription policy and delivery settings.
+    pub fn with_mcp_webhooks(mut self, config: McpWebhookConfig) -> Self {
+        self.mcp_webhooks = config;
+        self
+    }
+
+    /// The MCP SEP-3415 webhook subscription policy and delivery settings.
+    pub fn mcp_webhooks(&self) -> &McpWebhookConfig {
+        &self.mcp_webhooks
     }
 
     /// The session service the session routes, the A2A facade and the MCP

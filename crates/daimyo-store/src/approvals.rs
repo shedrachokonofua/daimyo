@@ -442,6 +442,81 @@ pub async fn list_open_by_run(
     rows.into_iter().map(|row| approval_row!(row)).collect()
 }
 
+/// Decodes one `approvals` row from a dynamic `PgRow`.
+fn decode_dynamic_approval(row: &sqlx::postgres::PgRow) -> Result<ApprovalRow> {
+    use sqlx::Row;
+    let kind: String = row.try_get("kind")?;
+    let state: String = row.try_get("state")?;
+    let workflow_run_id: Option<String> = row.try_get("workflow_run_id")?;
+    let step_path: Option<String> = row.try_get("step_path")?;
+    Ok(ApprovalRow {
+        id: row.try_get("id")?,
+        org_id: row.try_get("org_id")?,
+        project: row.try_get("project")?,
+        kind: crate::store::parse_enum("approval kind", &kind)?,
+        workflow_run_id: workflow_run_id.unwrap_or_default(),
+        step_path: step_path.unwrap_or_default(),
+        title: row.try_get("title")?,
+        description: row.try_get("description")?,
+        assignees: row.try_get("assignees")?,
+        form: row.try_get("form")?,
+        decisions: row.try_get("decisions")?,
+        state: crate::store::parse_enum("approval state", &state)?,
+        decision: row.try_get("decision")?,
+        values: row.try_get("values")?,
+        resolved_by: row.try_get("resolved_by")?,
+        note: row.try_get("note")?,
+        scope: row.try_get("scope")?,
+        task_id: row.try_get("task_id")?,
+        session_id: row.try_get("session_id")?,
+        server: row.try_get("server")?,
+        tool: row.try_get("tool")?,
+        arguments: row.try_get("arguments")?,
+        job_id: row.try_get("job_id")?,
+        job_generation: row.try_get("job_generation")?,
+        expires_at: row.try_get("expires_at")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        resolved_at: row.try_get("resolved_at")?,
+    })
+}
+
+/// Lists the open tool approvals parked on one task, oldest first.
+pub async fn list_open_by_task(conn: &mut PgConnection, task_id: &str) -> Result<Vec<ApprovalRow>> {
+    let rows = sqlx::query(
+        "SELECT id, org_id, project, kind, workflow_run_id, step_path, title, \
+                description, assignees, form, decisions, state, decision, \
+                values, resolved_by, note, scope, task_id, session_id, server, \
+                tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at \
+         FROM approvals \
+         WHERE task_id = $1 AND state = 'open' \
+         ORDER BY id ASC",
+    )
+    .bind(task_id)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode_dynamic_approval).collect()
+}
+
+/// Fetches multiple approvals by id.
+pub async fn get_many(conn: &mut PgConnection, ids: &[String]) -> Result<Vec<ApprovalRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, org_id, project, kind, workflow_run_id, step_path, title, \
+                description, assignees, form, decisions, state, decision, \
+                values, resolved_by, note, scope, task_id, session_id, server, \
+                tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at \
+         FROM approvals \
+         WHERE id = ANY($1::text[])",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode_dynamic_approval).collect()
+}
+
 /// Reserves the approval's next CloudEvent sequence (§12.1).
 ///
 /// One UPDATE in the caller's transaction, so concurrent emitters never share

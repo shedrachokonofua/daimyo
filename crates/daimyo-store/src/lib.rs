@@ -20,6 +20,7 @@ pub mod grants;
 pub mod idempotency;
 pub mod ledger;
 pub mod log_wake;
+pub mod mcp_subscriptions;
 pub mod memory;
 pub mod mirror;
 pub mod orgs;

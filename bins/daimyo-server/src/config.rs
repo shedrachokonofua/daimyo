@@ -53,6 +53,9 @@ pub struct Config {
     /// Service names are always accepted.
     #[serde(default)]
     pub mcp_allowed_hosts: Vec<String>,
+    /// Policy and delivery settings for MCP SEP-3415 webhook event subscriptions.
+    #[serde(default)]
+    pub mcp_webhooks: McpWebhooksSection,
     /// Where task pods come from.
     pub launcher: LauncherSection,
     /// The molecule runner pool (SPEC-0003 §4); absent means this server has
@@ -88,6 +91,58 @@ pub struct Config {
     /// Child-call budgets enforced per parent turn by the agents MCP server.
     #[serde(default)]
     pub agent_calls: daimyo_types::grants::AgentCallLimits,
+}
+
+/// Policy and delivery settings for MCP SEP-3415 webhook event subscriptions.
+///
+/// Defaults enforce strict public-only SSRF protection and mandatory endpoint
+/// verification. Operators in private/homelab networks can explicitly allowlist
+/// internal hosts via `allowedHosts` and `privateAllowedHosts`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct McpWebhooksSection {
+    /// Hostnames or wildcard patterns (e.g. `*.home.shdr.ch`) exempt from
+    /// webhook endpoint challenge verification.
+    pub allowed_hosts: Vec<String>,
+    /// Hostnames or wildcard patterns permitted to resolve to private/loopback
+    /// IP addresses (e.g. in-cluster receivers).
+    pub private_allowed_hosts: Vec<String>,
+    /// When `true`, allows private/loopback IP addresses for any webhook host.
+    pub allow_private_hosts: bool,
+    /// Optional PEM CA certificate file trusted for outbound webhook HTTPS calls.
+    pub ca_file: Option<PathBuf>,
+    /// Maximum active webhook subscriptions per `(org, principal)`.
+    pub max_subscriptions_per_principal: Option<usize>,
+    /// Whether explicit `ttlMs: null` (no-expiry) subscriptions are allowed.
+    pub allow_no_expiry: Option<bool>,
+}
+
+impl McpWebhooksSection {
+    /// Converts this config section into [`daimyo_api::McpWebhookConfig`].
+    pub fn to_api_config(&self) -> Result<daimyo_api::McpWebhookConfig, String> {
+        let mut cfg = daimyo_api::McpWebhookConfig {
+            allowed_hosts: self.allowed_hosts.clone(),
+            private_allowed_hosts: self.private_allowed_hosts.clone(),
+            allow_private_hosts: self.allow_private_hosts,
+            ..daimyo_api::McpWebhookConfig::default()
+        };
+        if let Some(max) = self.max_subscriptions_per_principal {
+            cfg.max_subscriptions_per_principal = max;
+        }
+        if let Some(allow_no_expiry) = self.allow_no_expiry {
+            cfg.allow_no_expiry = allow_no_expiry;
+        }
+        if let Some(path) = &self.ca_file {
+            let pem = std::fs::read(path).map_err(|err| {
+                format!(
+                    "mcpWebhooks.caFile {} could not be read: {err}",
+                    path.display()
+                )
+            })?;
+            cfg.extra_ca_pem = Some(pem);
+        }
+        Ok(cfg)
+    }
 }
 
 /// Kubernetes API configuration; credentials stay in the broker and sidecar.
@@ -1110,6 +1165,35 @@ mod tests {
         );
         config.api_upstream = Url::parse("http://daimyo-api:8080").unwrap();
         assert_eq!(config.mcp_hosts(), ["daimyo-api", "daimyo.lan"]);
+    }
+
+    #[test]
+    fn mcp_webhooks_section_defaults_to_strict_public_and_accepts_overrides() {
+        let default_cfg = dev("").unwrap().mcp_webhooks.to_api_config().unwrap();
+        assert!(default_cfg.allowed_hosts.is_empty());
+        assert!(default_cfg.private_allowed_hosts.is_empty());
+        assert!(!default_cfg.allow_private_hosts);
+        assert!(default_cfg.allow_no_expiry);
+
+        let custom = dev("[mcpWebhooks]\n\
+             allowedHosts = [\"*.home.shdr.ch\"]\n\
+             privateAllowedHosts = [\"*.home.shdr.ch\", \"*.svc.cluster.local\"]\n\
+             allowPrivateHosts = false\n\
+             maxSubscriptionsPerPrincipal = 25\n\
+             allowNoExpiry = false\n")
+        .unwrap()
+        .mcp_webhooks
+        .to_api_config()
+        .unwrap();
+        assert_eq!(custom.allowed_hosts, ["*.home.shdr.ch"]);
+        assert_eq!(
+            custom.private_allowed_hosts,
+            ["*.home.shdr.ch", "*.svc.cluster.local"]
+        );
+        assert!(!custom.allow_private_hosts);
+        assert_eq!(custom.max_subscriptions_per_principal, 25);
+        assert!(!custom.allow_no_expiry);
+        assert!(dev("[mcpWebhooks]\nunknownKey = true\n").is_err());
     }
 
     #[test]

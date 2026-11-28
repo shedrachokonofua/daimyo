@@ -1,48 +1,21 @@
-//! MCP over Streamable HTTP at `/mcp`, bearer-authenticated like REST (F2).
-//!
-//! Tools include the §14.3 configuration and runtime operations: `agents_list`,
-//! `agent_get`, `agent_create`, `agent_update`, `agent_delete`, `project_create`,
-//! `task_create`, `task_get`, `task_cancel`, `task_events_tail`,
-//! `session_create`, `session_send`, `session_events_tail`, `sessions_list`,
-//! `session_close`, `session_warm`, `workflow_start`, `workflow_run_get`, `approvals_list`,
-//! `session_rewind`, `session_fork`,
-//! `approval_resolve`, `attestation_revoke`, `sandbox_create`, `sandbox_exec`,
-//! `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
-//!
-//! Authentication rides the HTTP layer: the axum route checks the bearer
-//! token exactly like the REST middleware and builds one [`DaimyoMcp`]
-//! service clone per request carrying the [`Principal`]. Tools run against
-//! that clone, so no tool ever sees a token.
-//!
-//! The workflow and approval tools call through the same traits the REST
-//! layer would use when the admission APIs are wired into [`ApiState`]. Until
-//! M4 lands the workflow routes, the state carries no workflow admission and
-//! those four tools answer `unavailable` with a problem-shaped payload.
+//! MCP tool definitions, argument schemas, and handlers (§14.3).
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use base64::Engine;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, TaskId};
-use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use futures::StreamExt;
 use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
 use rmcp::handler::server::tool::{ToolCallContext, parse_json_object};
-use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Tool};
-use rmcp::service::RequestContext;
-use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
-use rmcp::transport::streamable_http_server::session::never::NeverSessionManager as McpSessions;
-use rmcp::{RoleServer, ServerHandler};
+use rmcp::model::{
+    CallToolResponse, CallToolResult, CreateTaskResult, ProgressNotificationParam, Tool,
+};
 use serde_json::{Value, json};
 
-use crate::auth::orgs_trusting;
-use crate::state::ApiState;
+use super::DaimyoMcp;
+use super::tasks;
 
 /// Tools the MCP server exposes (§14.3).
 pub const TOOL_NAMES: &[&str] = &[
@@ -93,360 +66,77 @@ pub const TOOL_NAMES: &[&str] = &[
     "memory_dream_resolve",
 ];
 
-/// Longest `task_events_tail`/`session_events_tail` long-poll when no new event arrives (§14.3).
+/// Longest `task_events_tail`/`session_events_tail`/`session_send(wait)` wait (§14.3).
 const MAX_WAIT_SECONDS: u64 = 30;
 /// Page size of one `task_events_tail`/`session_events_tail` answer.
 const TAIL_LIMIT: i64 = 200;
 
-/// `POST /mcp` — the Streamable HTTP endpoint (F2).
-///
-/// The bearer token is verified exactly like REST before the request reaches
-/// rmcp: missing or invalid tokens get 401 with `WWW-Authenticate: Bearer
-/// resource_metadata=…` pointing at the RFC 9728 document, so OAuth-capable
-/// clients (Open WebUI) discover the org issuers.
-#[utoipa::path(
-    post,
-    path = "/mcp",
-    tag = "mcp",
-    request_body(content = crate::dto::JsonDoc, description = "An MCP JSON-RPC 2.0 message (Streamable HTTP)."),
-    responses(
-        (status = 200, description = "The MCP JSON-RPC 2.0 response.", body = crate::dto::JsonDoc),
-        (status = 401, description = "No valid bearer token; `WWW-Authenticate` names the RFC 9728 metadata.", body = crate::dto::ProblemDoc),
-        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
-    ),
-    security(("bearer" = [])),
-)]
-pub async fn mcp(
-    State(state): State<Arc<ApiState>>,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-    body: String,
-) -> Response {
-    let principal = match authenticate_header(&state, &headers, uri.query()).await {
-        Ok(principal) => principal,
-        Err(detail) => return unauthorized(&state, detail),
-    };
-    let service = DaimyoMcp::with_principal(state.clone(), principal);
-    let mut http_service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
-        move || Ok(service.clone()),
-        Arc::new(McpSessions::default()),
-        mcp_config(&state),
-    );
-    let request = match http_request(&headers, body) {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
-    match service_call(&mut http_service, request).await {
-        Ok(response) => axum_response(response).await,
-        Err(response) => response,
-    }
+/// Output of an MCP tool handler: either an immediate structured result or a
+/// SEP-2663 task handle when the client declared task support.
+enum ToolOutput {
+    Complete(Value),
+    Task(CreateTaskResult),
 }
 
-/// The rmcp transport configuration of `/mcp` (§14.3).
-///
-/// Stateless: every tool is request-scoped (the principal comes from the
-/// bearer token of each POST, and tasks, sessions, approvals, sandboxes and
-/// agents are addressed by the ids in the arguments), so no `Mcp-Session-Id`
-/// is issued and any replica answers any request, including a `tools/call`
-/// that never saw the `initialize`. Simple tool answers are plain JSON.
-///
-/// `Host` validation stays on (DNS-rebinding protection) with the hosts the
-/// state allows: the public base URL host, loopback and the in-cluster
-/// Service names.
-fn mcp_config(state: &ApiState) -> StreamableHttpServerConfig {
-    StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_json_response(true)
-        .with_max_request_body_bytes(super::MCP_BODY_LIMIT)
-        .with_allowed_hosts(state.mcp_allowed_hosts().iter().cloned())
-}
-
-/// Calls the rmcp tower service (isolated for its error type).
-async fn service_call(
-    service: &mut rmcp::transport::streamable_http_server::StreamableHttpService<
-        DaimyoMcp,
-        McpSessions,
-    >,
-    request: http::Request<axum::body::Body>,
-) -> Result<
-    http::Response<http_body_util::combinators::BoxBody<bytes::Bytes, std::convert::Infallible>>,
-    Response,
-> {
-    use tower_service::Service as _;
-    service.call(request).await.map_err(|_| {
-        crate::problem_response(
-            Problem::new(ProblemKind::Unavailable).with_detail("the MCP service failed"),
-        )
-    })
-}
-
-/// Rebuilds an http request from the axum parts for the rmcp tower service.
-fn http_request(
-    headers: &HeaderMap,
-    body: String,
-) -> Result<http::Request<axum::body::Body>, Response> {
-    let mut builder = http::Request::builder().method("POST").uri("/mcp");
-    for (name, value) in headers.iter() {
-        if let Ok(value) = http::HeaderValue::from_bytes(value.as_bytes()) {
-            builder = builder.header(name.as_str(), value);
-        }
-    }
-    builder.body(axum::body::Body::from(body)).map_err(|_| {
-        crate::problem_response(
-            Problem::new(ProblemKind::InvalidInput).with_detail("the MCP request is malformed"),
-        )
-    })
-}
-
-/// Converts the rmcp boxed response into an axum response.
-async fn axum_response(
-    response: http::Response<
-        http_body_util::combinators::BoxBody<bytes::Bytes, std::convert::Infallible>,
-    >,
-) -> Response {
-    use http_body_util::BodyExt;
-    let (parts, body) = response.into_parts();
-    let bytes = body
-        .collect()
-        .await
-        .map(|body| body.to_bytes())
-        .unwrap_or_default();
-    let mut response = Response::builder().status(parts.status);
-    for (name, value) in parts.headers.iter() {
-        response = response.header(name.as_str(), value.as_bytes());
-    }
-    response
-        .body(axum::body::Body::from(bytes))
-        .unwrap_or_else(|_| {
-            crate::problem_response(
-                Problem::new(ProblemKind::Unavailable).with_detail("the MCP response failed"),
-            )
-        })
-}
-
-/// The 401 detail when the request names no org and none follows from the token.
-const NO_ORG: &str = "no organization: send X-Daimyo-Org or ?org=";
-/// The 401 detail when the token does not verify for the org.
-const NO_TOKEN: &str =
-    "the request carries no valid bearer token; see resource_metadata for the issuers";
-
-/// Verifies the bearer token exactly like the REST middleware (§14.3).
-///
-/// MCP has no org in its path, so the org is, in order: the `X-Daimyo-Org`
-/// header, the `?org=` query parameter, the org a task token's `iss` names,
-/// and otherwise the one org that trusts the token's issuer and accepts its
-/// claims. Returns the principal, or the 401 detail: [`NO_ORG`] when no org
-/// resolves (none or several accept the token), [`NO_TOKEN`] otherwise.
-async fn authenticate_header(
-    state: &ApiState,
-    headers: &HeaderMap,
-    query: Option<&str>,
-) -> Result<Principal, &'static str> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
-        })
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .ok_or(NO_TOKEN)?
-        .to_owned();
-    let named = headers
-        .get("x-daimyo-org")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().to_owned())
-        .or_else(|| {
-            url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
-                .find(|(key, _)| key == "org")
-                .map(|(_, value)| value.into_owned())
-        });
-    if let Some(named) = named {
-        let org = OrgName::new(named).map_err(|_| NO_ORG)?;
-        return authenticate_for(state, &org, &token).await.ok_or(NO_TOKEN);
-    }
-    if let Some(org) = task_token_org(state, &token) {
-        return authenticate_for(state, &org, &token).await.ok_or(NO_TOKEN);
-    }
-    let issuer = unverified_issuer(&token).ok_or(NO_TOKEN)?;
-    let mut accepted = Vec::new();
-    for org in orgs_trusting(state, &issuer).await {
-        if let Some(principal) = authenticate_for(state, &org, &token).await {
-            accepted.push(principal);
-        }
-    }
-    match accepted.len() {
-        1 => Ok(accepted.remove(0)),
-        _ => Err(NO_ORG),
-    }
-}
-
-/// Authenticates `token` against `org`'s issuers.
-async fn authenticate_for(state: &ApiState, org: &OrgName, token: &str) -> Option<Principal> {
-    let issuers = state.issuers(org).await.ok()?;
-    state
-        .authenticator()
-        .authenticate(org, &issuers, token)
-        .await
-        .ok()
-}
-
-/// The token's `iss`, read without verifying the signature.
-fn unverified_issuer(token: &str) -> Option<String> {
-    let payload = token.split('.').nth(1)?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .ok()?;
-    let claims: Value = serde_json::from_slice(&bytes).ok()?;
-    claims.get("iss").and_then(Value::as_str).map(str::to_owned)
-}
-
-/// The org a Daimyo task token was issued for, from its unverified `iss`.
-fn task_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
-    let issuer = unverified_issuer(token)?;
-    let base = format!(
-        "{}/orgs/",
-        state.public_base_url.as_str().trim_end_matches('/')
-    );
-    OrgName::new(issuer.strip_prefix(&base)?).ok()
-}
-
-/// 401 with the RFC 9728 resource-metadata challenge (§14.3, F2).
-fn unauthorized(state: &ApiState, detail: &str) -> Response {
-    let metadata = format!(
-        "{}/.well-known/oauth-protected-resource",
-        state.public_base_url.as_str().trim_end_matches('/')
-    );
-    (
-        StatusCode::UNAUTHORIZED,
-        [
-            (
-                header::WWW_AUTHENTICATE,
-                format!("Bearer resource_metadata=\"{metadata}\""),
-            ),
-            (header::CONTENT_TYPE, "application/problem+json".to_owned()),
-        ],
-        serde_json::to_string(
-            &Problem::new(ProblemKind::Unauthenticated)
-                .with_detail(detail)
-                .to_json(),
-        )
-        .unwrap_or_else(|_| "{}".to_owned()),
-    )
-        .into_response()
-}
-
-/// `GET /.well-known/oauth-protected-resource` (RFC 9728).
-///
-/// `resource` is the API base; `authorization_servers` are the distinct org
-/// issuer URLs, so OAuth clients learn where to get a token.
-#[utoipa::path(
-    get,
-    path = "/.well-known/oauth-protected-resource",
-    tag = "mcp",
-    responses(
-        (status = 200, description = "The RFC 9728 protected resource metadata.", body = crate::dto::JsonDoc),
-        (status = 503, description = "The org registry could not be read.", body = crate::dto::ProblemDoc),
-    ),
-)]
-pub async fn protected_resource(State(state): State<Arc<ApiState>>) -> Response {
-    let base = state
-        .public_base_url
-        .as_str()
-        .trim_end_matches('/')
-        .to_owned();
-    let mut tx = match state.store().engine_tx().await {
-        Ok(tx) => tx,
-        Err(err) => {
-            return crate::problem_response(
-                Problem::new(ProblemKind::Unavailable).with_detail(err.to_string()),
-            );
-        }
-    };
-    let orgs = daimyo_store::orgs::list(&mut tx).await.unwrap_or_default();
-    drop(tx);
-    let mut servers = BTreeMap::new();
-    for row in orgs {
-        if let Ok(spec) = serde_json::from_value::<daimyo_types::crd::OrgSpec>(row.spec) {
-            for issuer in spec.issuers {
-                servers.insert(
-                    issuer.issuer.to_string(),
-                    Value::String(issuer.issuer.to_string()),
-                );
-            }
-        }
-    }
-    axum::Json(json!({
-        "resource": base,
-        "authorization_servers": servers.into_keys().collect::<Vec<_>>(),
-        "bearer_methods_supported": ["header"],
-    }))
-    .into_response()
-}
-
-/// The MCP server: one clone per request, carrying its principal.
-#[derive(Clone)]
-pub struct DaimyoMcp {
-    /// Shared API state (admission, store, sandbox, issuers).
-    state: Arc<ApiState>,
-    /// The bearer-authenticated caller every tool authorizes as.
-    principal: Principal,
-    /// The tool router, built once per clone.
-    router: ToolRouter<Self>,
-}
-
-/// A tool handler: parsed JSON arguments in, JSON value out.
+/// A tool handler: parsed JSON arguments in, [`ToolOutput`] out.
 type Handler = Arc<
     dyn for<'a> Fn(
             &'a mut ToolCallContext<'a, DaimyoMcp>,
-        ) -> futures::future::BoxFuture<'a, Result<Value, Problem>>
+        ) -> futures::future::BoxFuture<'a, Result<ToolOutput, Problem>>
         + Send
         + Sync,
 >;
 
-impl DaimyoMcp {
-    /// A server answering as `principal`.
-    pub fn with_principal(state: Arc<ApiState>, principal: Principal) -> Self {
-        let router = Self::router(principal.org());
-        Self {
-            state,
-            principal,
-            router,
-        }
-    }
+/// Whether the calling MCP client advertised SEP-2663 `io.modelcontextprotocol/tasks`.
+fn client_supports_tasks(ctx: &ToolCallContext<'_, DaimyoMcp>) -> bool {
+    ctx.request_context
+        .client_capabilities()
+        .is_some_and(|caps| caps.supports_tasks())
+}
 
-    /// The tool router: exactly the §14.3 tools, advertised for a caller of
-    /// `org` (see [`advertised_shape`]).
-    fn router(org: &OrgName) -> ToolRouter<Self> {
-        let mut router = ToolRouter::new();
-        for name in TOOL_NAMES {
-            let handler = handler_for(name);
-            let (description, schema) = advertised_shape(name, org);
-            let schema: rmcp::model::JsonObject =
-                serde_json::from_value(schema).unwrap_or_default();
-            let route = ToolRoute::new_dyn(
-                Tool::new(name.to_string(), description, std::sync::Arc::new(schema)),
-                move |ctx: ToolCallContext<'_, DaimyoMcp>| {
-                    let handler = handler.clone();
-                    Box::pin(async move {
-                        let mut ctx = ctx;
-                        match handler(&mut ctx).await {
-                            Ok(value) => Ok(CallToolResponse::Complete(
-                                CallToolResult::structured(value),
-                            )),
-                            Err(problem) => {
-                                Ok(CallToolResponse::Complete(problem_result(&problem)))
-                            }
-                        }
-                    })
-                },
-            );
-            router.add_route(route);
-        }
-        router
+/// The tool router: exactly the §14.3 tools, advertised for a caller of
+/// `org` (see [`advertised_shape`]).
+pub(super) fn build_router(org: &OrgName) -> ToolRouter<DaimyoMcp> {
+    let mut router = ToolRouter::new();
+    for name in TOOL_NAMES {
+        let handler = handler_for(name);
+        let (description, schema) = advertised_shape(name, org);
+        let schema: rmcp::model::JsonObject = serde_json::from_value(schema).unwrap_or_default();
+        let route = ToolRoute::new_dyn(
+            Tool::new(name.to_string(), description, std::sync::Arc::new(schema)),
+            move |ctx: ToolCallContext<'_, DaimyoMcp>| {
+                let handler = handler.clone();
+                Box::pin(async move {
+                    let mut ctx = ctx;
+                    match handler(&mut ctx).await {
+                        Ok(ToolOutput::Complete(value)) => Ok(CallToolResponse::Complete(
+                            CallToolResult::structured(value),
+                        )),
+                        Ok(ToolOutput::Task(task)) => Ok(CallToolResponse::Task(task)),
+                        Err(problem) => Ok(CallToolResponse::Complete(problem_result(&problem))),
+                    }
+                })
+            },
+        );
+        router.add_route(route);
     }
+    router
+}
+
+/// Wraps a handler returning a plain JSON `Value` into a [`Handler`].
+fn wrap_complete<F>(f: F) -> Handler
+where
+    F: for<'a> Fn(
+            &'a mut ToolCallContext<'a, DaimyoMcp>,
+        ) -> futures::future::BoxFuture<'a, Result<Value, Problem>>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(move |ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+        let fut = f(ctx);
+        Box::pin(async move { fut.await.map(ToolOutput::Complete) })
+    })
 }
 
 /// The shape a connection of `org` advertises for tool `name`: the handler's
@@ -469,56 +159,6 @@ fn advertised_shape(name: &str, org: &OrgName) -> (&'static str, Value) {
     (description, schema)
 }
 
-impl ServerHandler for DaimyoMcp {
-    fn get_info(&self) -> rmcp::model::ServerConfig {
-        rmcp::model::ServerConfig::new(
-            rmcp::model::ServerCapabilities::builder()
-                .enable_tools()
-                .build(),
-        )
-        .with_instructions(format!(
-            "Daimyo agent control plane: start tasks, tail events, manage sandboxes. \
-             This connection is signed in as `{}` in org `{}`: every tool acts in that org, \
-             and each tool's `org` argument defaults to it.",
-            self.principal.sub(),
-            self.principal.org()
-        ))
-    }
-
-    fn list_tools(
-        &self,
-        _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<rmcp::model::ListToolsResult, ErrorData>>
-    + rmcp::service::MaybeSendFuture
-    + '_ {
-        std::future::ready(Ok(rmcp::model::ListToolsResult {
-            tools: self.router.list_all(),
-            ..Default::default()
-        }))
-    }
-
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, ErrorData> {
-        let ctx = ToolCallContext::new(self, request, context);
-        match self.router.call(ctx).await {
-            Ok(response) => Ok(response),
-            Err(error) => {
-                if error.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND {
-                    return Err(ErrorData::invalid_params(
-                        format!("unknown tool: {}", error.message),
-                        None,
-                    ));
-                }
-                Err(error)
-            }
-        }
-    }
-}
-
 /// Parses tool arguments from the context, or a caller-visible problem.
 /// A tool that takes an `org` gets the caller's own when it names none (or
 /// an empty one); arguments are then coerced to the tool's schema (see
@@ -528,7 +168,7 @@ fn parse_args<T: serde::de::DeserializeOwned>(
 ) -> Result<T, Problem> {
     let mut args = ctx.arguments.take().unwrap_or_default();
     let (_, schema) = tool_shape(&ctx.name);
-    default_org(&schema, ctx.service.principal.org(), &mut args);
+    default_org(&schema, ctx.service.parts().1.org(), &mut args);
     coerce_args(&schema, &mut args);
     parse_json_object(args).map_err(|err| {
         Problem::new(ProblemKind::InvalidInput)
@@ -594,152 +234,71 @@ fn coerce_args(schema: &Value, args: &mut serde_json::Map<String, Value>) {
 /// Dispatches a tool name to its handler.
 fn handler_for(name: &str) -> Handler {
     match name {
-        "agents_list" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agents_list(ctx)) as _)
-        }
-        "agent_get" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agent_get(ctx)) as _)
-        }
-        "agent_create" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agent_create(ctx)) as _)
-        }
-        "agent_update" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agent_update(ctx)) as _)
-        }
-        "agent_delete" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agent_delete(ctx)) as _)
-        }
-        "project_create" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(project_create(ctx)) as _)
-        }
+        "agents_list" => wrap_complete(|ctx| Box::pin(agents_list(ctx))),
+        "agent_get" => wrap_complete(|ctx| Box::pin(agent_get(ctx))),
+        "agent_create" => wrap_complete(|ctx| Box::pin(agent_create(ctx))),
+        "agent_update" => wrap_complete(|ctx| Box::pin(agent_update(ctx))),
+        "agent_delete" => wrap_complete(|ctx| Box::pin(agent_delete(ctx))),
+        "project_create" => wrap_complete(|ctx| Box::pin(project_create(ctx))),
         "task_create" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(task_create(ctx)) as _)
         }
-        "task_get" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(task_get(ctx)) as _)
-        }
-        "task_cancel" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(task_cancel(ctx)) as _)
-        }
-        "task_events_tail" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
-            Box::pin(task_events_tail(ctx)) as _
-        }),
-        "session_create" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_create(ctx)) as _)
-        }
+        "task_get" => wrap_complete(|ctx| Box::pin(task_get(ctx))),
+        "task_cancel" => wrap_complete(|ctx| Box::pin(task_cancel(ctx))),
+        "task_events_tail" => wrap_complete(|ctx| Box::pin(task_events_tail(ctx))),
+        "session_create" => wrap_complete(|ctx| Box::pin(session_create(ctx))),
         "session_send" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_send(ctx)) as _)
         }
-        "session_events_tail" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
-            Box::pin(session_events_tail(ctx)) as _
-        }),
-        "sessions_list" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sessions_list(ctx)) as _)
-        }
-        "session_close" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_close(ctx)) as _)
-        }
-        "session_warm" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_warm(ctx)) as _)
-        }
-        "session_rewind" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_rewind(ctx)) as _)
-        }
-        "session_fork" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_fork(ctx)) as _)
-        }
+        "session_events_tail" => wrap_complete(|ctx| Box::pin(session_events_tail(ctx))),
+        "sessions_list" => wrap_complete(|ctx| Box::pin(sessions_list(ctx))),
+        "session_close" => wrap_complete(|ctx| Box::pin(session_close(ctx))),
+        "session_warm" => wrap_complete(|ctx| Box::pin(session_warm(ctx))),
+        "session_rewind" => wrap_complete(|ctx| Box::pin(session_rewind(ctx))),
+        "session_fork" => wrap_complete(|ctx| Box::pin(session_fork(ctx))),
         "workflow_start" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(workflow_start(ctx)) as _)
         }
-        "workflow_run_get" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
-            Box::pin(workflow_run_get(ctx)) as _
-        }),
+        "workflow_run_get" => wrap_complete(|ctx| Box::pin(workflow_run_get(ctx))),
         "workflow_run_script" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
             Box::pin(workflow_run_script(ctx)) as _
         }),
-        "workflow_save" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(workflow_save(ctx)) as _)
-        }
-        "approvals_list" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(approvals_list(ctx)) as _)
-        }
-        "approval_resolve" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
-            Box::pin(approval_resolve(ctx)) as _
-        }),
-        "attestation_revoke" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
-            Box::pin(attestation_revoke(ctx)) as _
-        }),
-        "sandbox_create" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_create(ctx)) as _)
-        }
-        "sandbox_exec" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_exec(ctx)) as _)
-        }
-        "sandbox_read_file" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
-            Box::pin(sandbox_read_file(ctx)) as _
-        }),
-        "sandbox_write_file" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
-            Box::pin(sandbox_write_file(ctx)) as _
-        }),
-
-        "schedules_list" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(schedules_list(ctx)) as _)
-        }
-        "files_upload" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(files_upload(ctx)) as _)
-        }
-        "files_list" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(files_list(ctx)) as _)
-        }
-        "files_get" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(files_get(ctx)) as _)
-        }
-        "memory_list_stores" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
-            Box::pin(memory_list_stores(ctx)) as _
-        }),
-        "memory_list" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_list(ctx)) as _)
-        }
-        "memory_read" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_read(ctx)) as _)
-        }
-        "memory_write" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_write(ctx)) as _)
-        }
-        "memory_delete" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_delete(ctx)) as _)
-        }
-        "memory_versions" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_versions(ctx)) as _)
-        }
-        "memory_restore" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_restore(ctx)) as _)
-        }
-        "memory_search" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_search(ctx)) as _)
-        }
+        "workflow_save" => wrap_complete(|ctx| Box::pin(workflow_save(ctx))),
+        "approvals_list" => wrap_complete(|ctx| Box::pin(approvals_list(ctx))),
+        "approval_resolve" => wrap_complete(|ctx| Box::pin(approval_resolve(ctx))),
+        "attestation_revoke" => wrap_complete(|ctx| Box::pin(attestation_revoke(ctx))),
+        "sandbox_create" => wrap_complete(|ctx| Box::pin(sandbox_create(ctx))),
+        "sandbox_exec" => wrap_complete(|ctx| Box::pin(sandbox_exec(ctx))),
+        "sandbox_read_file" => wrap_complete(|ctx| Box::pin(sandbox_read_file(ctx))),
+        "sandbox_write_file" => wrap_complete(|ctx| Box::pin(sandbox_write_file(ctx))),
+        "schedules_list" => wrap_complete(|ctx| Box::pin(schedules_list(ctx))),
+        "files_upload" => wrap_complete(|ctx| Box::pin(files_upload(ctx))),
+        "files_list" => wrap_complete(|ctx| Box::pin(files_list(ctx))),
+        "files_get" => wrap_complete(|ctx| Box::pin(files_get(ctx))),
+        "memory_list_stores" => wrap_complete(|ctx| Box::pin(memory_list_stores(ctx))),
+        "memory_list" => wrap_complete(|ctx| Box::pin(memory_list(ctx))),
+        "memory_read" => wrap_complete(|ctx| Box::pin(memory_read(ctx))),
+        "memory_write" => wrap_complete(|ctx| Box::pin(memory_write(ctx))),
+        "memory_delete" => wrap_complete(|ctx| Box::pin(memory_delete(ctx))),
+        "memory_versions" => wrap_complete(|ctx| Box::pin(memory_versions(ctx))),
+        "memory_restore" => wrap_complete(|ctx| Box::pin(memory_restore(ctx))),
+        "memory_search" => wrap_complete(|ctx| Box::pin(memory_search(ctx))),
         "memory_dream" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_dream(ctx)) as _)
         }
-        "memory_dream_get" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
-            Box::pin(memory_dream_get(ctx)) as _
-        }),
-        "memory_dream_resolve" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
-            Box::pin(memory_dream_resolve(ctx)) as _
-        }),
-        "sandbox_delete" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_delete(ctx)) as _)
-        }
+        "memory_dream_get" => wrap_complete(|ctx| Box::pin(memory_dream_get(ctx))),
+        "memory_dream_resolve" => wrap_complete(|ctx| Box::pin(memory_dream_resolve(ctx))),
+        "sandbox_delete" => wrap_complete(|ctx| Box::pin(sandbox_delete(ctx))),
         other => {
             let name = other.to_owned();
             Arc::new(move |_ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
                 let name = name.clone();
                 Box::pin(async move {
-                    Err::<Value, Problem>(
+                    Err::<ToolOutput, Problem>(
                         Problem::new(ProblemKind::NotFound)
                             .with_detail(format!("unknown tool {name:?}")),
                     )
-                }) as futures::future::BoxFuture<'_, Result<Value, Problem>>
+                }) as futures::future::BoxFuture<'_, Result<ToolOutput, Problem>>
             })
         }
     }
@@ -1559,7 +1118,7 @@ struct ProjectCreateArgs {
 async fn agent_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: AgentCreateArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    super::managed::write_agent(
+    crate::routes::managed::write_agent(
         state,
         principal,
         args.org,
@@ -1575,7 +1134,7 @@ async fn agent_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
 async fn agent_update(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: AgentWriteArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    super::managed::write_agent(
+    crate::routes::managed::write_agent(
         state,
         principal,
         args.org,
@@ -1591,14 +1150,14 @@ async fn agent_update(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
 async fn agent_delete(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: AgentDeleteArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    super::managed::delete_agent(state, principal, args.org, args.project, args.agent).await
+    crate::routes::managed::delete_agent(state, principal, args.org, args.project, args.agent).await
 }
 
 /// Creates a project with the same idempotency behavior as REST POST.
 async fn project_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: ProjectCreateArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    super::managed::create_project(
+    crate::routes::managed::create_project(
         state,
         principal,
         args.org,
@@ -1707,7 +1266,8 @@ struct TaskCreateArgs {
 }
 
 /// `task_create {org, project, agent, operation, input, endpoint?, files?}`.
-async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<ToolOutput, Problem> {
+    let supports_tasks = client_supports_tasks(ctx);
     let args: TaskCreateArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let outcome = parse_outcome(args.outcome)?;
@@ -1735,7 +1295,12 @@ async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
         parent_tool_call_id: None,
     };
     let view = state.admission().create_task(principal, &request).await?;
-    Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+    if supports_tasks {
+        return Ok(ToolOutput::Task(tasks::create_task_handle_for_task(&view)));
+    }
+    Ok(ToolOutput::Complete(
+        serde_json::to_value(&view).unwrap_or(Value::Null),
+    ))
 }
 
 /// Arguments of `task_get` (advertised by [`tool_shape`]).
@@ -1888,9 +1453,15 @@ struct SessionSendArgs {
 ///
 /// `wait` blocks until the turn's task reaches a terminal state, at most
 /// [`MAX_WAIT_SECONDS`], and returns that task alongside the turn (§14.3).
-/// `waited` echoes `wait`; `timedOut` is true when the wait ran out with the
-/// turn still running, so callers can tell a slow turn from a finished one.
-async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+/// When the client provides a `progressToken` alongside `wait: true`, live
+/// turn events stream as `notifications/progress`. When `wait` is omitted or
+/// `false` and the client supports MCP Tasks (SEP-2663), returns a
+/// `CreateTaskResult` referencing `task:<turn_task_id>`.
+async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<ToolOutput, Problem> {
+    let supports_tasks = client_supports_tasks(ctx);
+    let progress_token = ctx.request_context.meta.get_progress_token();
+    let peer = ctx.request_context.peer.clone();
+    let ct = ctx.request_context.ct.clone();
     let args: SessionSendArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     // A turn's outcome covers that turn only (§6.4); its scope is the
@@ -1921,24 +1492,61 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
         )
         .await?;
     let waited = args.wait.unwrap_or(false);
+    if !waited && supports_tasks {
+        return Ok(ToolOutput::Task(tasks::create_task_handle_for_task(
+            &turn.task,
+        )));
+    }
     if waited {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(MAX_WAIT_SECONDS);
+        let mut wake = daimyo_store::log_wake::LogWake::task(state.store(), turn.task.id.as_str());
+        let mut last_seq: Option<i64> = None;
+        let mut progress = 0.0_f64;
         loop {
+            if let Some(ref token) = progress_token
+                && let Ok(mut tx) = state.store().engine_tx().await
+                && let Ok(rows) =
+                    daimyo_store::task_events::list_after(&mut tx, &turn.task.id, last_seq, 50)
+                        .await
+            {
+                drop(tx);
+                for row in rows {
+                    last_seq = Some(row.sequence);
+                    progress += 1.0;
+                    let msg = tasks::summarize_cloud_event(&row.event);
+                    let _ = peer
+                        .notify_progress(
+                            ProgressNotificationParam::new(token.clone(), progress)
+                                .with_message(msg),
+                        )
+                        .await;
+                }
+            }
             if turn.task.state.is_terminal() || tokio::time::Instant::now() >= deadline {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let step = remaining.min(Duration::from_millis(100));
+            tokio::select! {
+                biased;
+                () = ct.cancelled() => break,
+                () = wake.changed() => {}
+                () = tokio::time::sleep(step) => {}
+            }
+            if ct.is_cancelled() {
+                break;
+            }
             turn.task = state.admission().get(principal, &turn.task.id).await?;
         }
     }
     let timed_out = waited && !turn.task.state.is_terminal();
-    Ok(json!({
+    Ok(ToolOutput::Complete(json!({
         "session": turn.session,
         "task": turn.task,
         "turn": turn.turn,
         "waited": waited,
         "timedOut": timed_out,
-    }))
+    })))
 }
 
 /// Arguments of `session_events_tail` (advertised by [`tool_shape`]).
@@ -2187,7 +1795,8 @@ struct WorkflowStartArgs {
 ///
 /// Calls through the workflow admission the REST layer uses when M4 wires it
 /// into [`ApiState`]; until then the tool answers `unavailable`.
-async fn workflow_start(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+async fn workflow_start(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<ToolOutput, Problem> {
+    let supports_tasks = client_supports_tasks(ctx);
     let args: WorkflowStartArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     match state.workflow_admission() {
@@ -2208,7 +1817,14 @@ async fn workflow_start(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
                     },
                 )
                 .await?;
-            Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+            if supports_tasks {
+                return Ok(ToolOutput::Task(tasks::create_task_handle_for_workflow(
+                    &view,
+                )));
+            }
+            Ok(ToolOutput::Complete(
+                serde_json::to_value(&view).unwrap_or(Value::Null),
+            ))
         }
         None => Err(unavailable_tool(
             "workflow_start",
@@ -2236,7 +1852,10 @@ struct WorkflowRunScriptArgs {
 }
 
 /// `workflow_run_script {org, project, source, language?, name?, input?}` (§11.5).
-async fn workflow_run_script(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+async fn workflow_run_script(
+    ctx: &mut ToolCallContext<'_, DaimyoMcp>,
+) -> Result<ToolOutput, Problem> {
+    let supports_tasks = client_supports_tasks(ctx);
     let args: WorkflowRunScriptArgs = parse_args(ctx)?;
     let language = match args.language.as_deref() {
         None => None,
@@ -2268,7 +1887,14 @@ async fn workflow_run_script(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result
                     },
                 )
                 .await?;
-            Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+            if supports_tasks {
+                return Ok(ToolOutput::Task(tasks::create_task_handle_for_workflow(
+                    &view,
+                )));
+            }
+            Ok(ToolOutput::Complete(
+                serde_json::to_value(&view).unwrap_or(Value::Null),
+            ))
         }
         None => Err(unavailable_tool(
             "workflow_run_script",
@@ -2528,8 +2154,14 @@ struct SandboxExecArgs {
 
 /// `sandbox_exec {sandbox_id, command, cwd?, env?, timeout_seconds?}`.
 ///
-/// Collects the exec stream into `{stdout, stderr, exitCode, timedOut}`.
+/// Collects the exec stream into `{stdout, stderr, exitCode, timedOut}` and
+/// streams live stdout/stderr chunks via `notifications/progress` when the
+/// client provides a `progressToken`. Cancels the exec stream if the client
+/// disconnects.
 async fn sandbox_exec(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let progress_token = ctx.request_context.meta.get_progress_token();
+    let peer = ctx.request_context.peer.clone();
+    let ct = ctx.request_context.ct.clone();
     let args: SandboxExecArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let stream = state
@@ -2551,18 +2183,61 @@ async fn sandbox_exec(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
     let mut stderr = String::new();
     let mut exit_code = None;
     let mut timed_out = false;
-    while let Some(event) = stream.next().await {
+    let mut progress = 0.0_f64;
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = ct.cancelled() => {
+                return Err(Problem::new(ProblemKind::Conflict)
+                    .with_detail("sandbox_exec canceled by client"));
+            }
+            event = stream.next() => event,
+        };
+        let Some(event) = next else {
+            break;
+        };
         let event = event
             .map_err(|err| Problem::new(ProblemKind::Unavailable).with_detail(err.to_string()))?;
         match event {
-            daimyo_sandbox::ExecEvent::Stdout { data, .. } => stdout.push_str(&data),
-            daimyo_sandbox::ExecEvent::Stderr { data, .. } => stderr.push_str(&data),
+            daimyo_sandbox::ExecEvent::Stdout { data, .. } => {
+                stdout.push_str(&data);
+                if let Some(ref token) = progress_token {
+                    progress += 1.0;
+                    let _ = peer
+                        .notify_progress(
+                            ProgressNotificationParam::new(token.clone(), progress)
+                                .with_message(format!("stdout: {data}")),
+                        )
+                        .await;
+                }
+            }
+            daimyo_sandbox::ExecEvent::Stderr { data, .. } => {
+                stderr.push_str(&data);
+                if let Some(ref token) = progress_token {
+                    progress += 1.0;
+                    let _ = peer
+                        .notify_progress(
+                            ProgressNotificationParam::new(token.clone(), progress)
+                                .with_message(format!("stderr: {data}")),
+                        )
+                        .await;
+                }
+            }
             daimyo_sandbox::ExecEvent::Exit {
                 exit_code: code,
                 timed_out: timed,
             } => {
                 exit_code = code;
                 timed_out = timed;
+                if let Some(ref token) = progress_token {
+                    progress += 1.0;
+                    let _ = peer
+                        .notify_progress(
+                            ProgressNotificationParam::new(token.clone(), progress)
+                                .with_message(format!("exit: code={code:?} timedOut={timed}")),
+                        )
+                        .await;
+                }
             }
         }
     }
@@ -2654,13 +2329,6 @@ fn unavailable_tool(tool: &str, detail: &str) -> Problem {
 /// A store failure as a 503 problem.
 fn store_unavailable(err: daimyo_store::StoreError) -> Problem {
     Problem::new(ProblemKind::Unavailable).with_detail(format!("database error: {err}"))
-}
-
-impl DaimyoMcp {
-    /// The state and the principal this clone answers as.
-    fn parts(&self) -> (&ApiState, &Principal) {
-        (&self.state, &self.principal)
-    }
 }
 
 /// A problem as a caller-visible tool error (MCP has no problem documents).
@@ -3302,7 +2970,8 @@ async fn memory_search(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value
 /// `memory_dream {store, since?, instructions?}` — dreams a store: runs the
 /// dreamer over its documents and transcripts and records a candidate
 /// version set (§11c.3).
-async fn memory_dream(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+async fn memory_dream(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<ToolOutput, Problem> {
+    let supports_tasks = client_supports_tasks(ctx);
     let args: MemoryDreamArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let since = args.since.as_deref().map(parse_duration).transpose()?;
@@ -3317,14 +2986,21 @@ async fn memory_dream(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
         args.agent.as_deref(),
     )
     .await?;
-    Ok(json!({
+    if supports_tasks && let Some(ref task_id) = dream.task {
+        return Ok(ToolOutput::Task(tasks::create_task_handle_for_task_id(
+            task_id,
+            dream.created_at,
+            Some(format!("memory dream {} is {}", dream.id, dream.state)),
+        )));
+    }
+    Ok(ToolOutput::Complete(json!({
         "id": dream.id,
         "store": dream.store,
         "namespace": dream.namespace,
         "state": dream.state,
         "createdAt": dream.created_at,
         "task": dream.task.map(|task| task.to_string()),
-    }))
+    })))
 }
 /// Arguments of `memory_dream_get` (advertised by [`tool_shape`]).
 #[derive(serde::Deserialize)]

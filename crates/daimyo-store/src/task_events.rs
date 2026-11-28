@@ -187,3 +187,35 @@ pub async fn last_state_event(
         })
         .transpose()
 }
+
+/// Returns the latest event recorded for `task`, if any.
+pub async fn latest_for_task(conn: &mut PgConnection, task: &TaskId) -> Result<Option<EventRow>> {
+    use sqlx::Row;
+    let row = sqlx::query(
+        "SELECT sequence, event FROM task_events \
+         WHERE task_id = $1 ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(task.as_str())
+    .fetch_optional(conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let sequence: i64 = row.try_get("sequence")?;
+    let raw: serde_json::Value = row.try_get("event")?;
+    let event: CloudEvent = serde_json::from_value(raw).map_err(|_| StoreError::InvalidValue {
+        entity: "task event",
+        value: "not a CloudEvent".to_owned(),
+    })?;
+    Ok(Some(EventRow { sequence, event }))
+}
+
+/// Returns the highest recorded sequence number for `task` (`0` if none).
+pub async fn head_sequence(conn: &mut PgConnection, task: &TaskId) -> Result<i64> {
+    let seq: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM task_events WHERE task_id = $1")
+            .bind(task.as_str())
+            .fetch_one(conn)
+            .await?;
+    Ok(seq)
+}

@@ -28,7 +28,9 @@ pub use dto::{
 };
 pub use health::{NATS_CHECK_EVERY, NatsHealth};
 pub use routes::router;
-pub use state::{ApiState, BaselineAuthz, StoreAuthz, StorePolicies, WorkflowSetup};
+pub use state::{
+    ApiState, BaselineAuthz, McpWebhookConfig, StoreAuthz, StorePolicies, WorkflowSetup,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
