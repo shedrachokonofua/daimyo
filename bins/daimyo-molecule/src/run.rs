@@ -57,8 +57,7 @@ fn session_jobs(spec: &LaunchSpec, doc: &HarnessDoc) -> Option<molecule_host::jo
 struct JobReporter {
     session: daimyo_types::ids::SessionId,
     generation: String,
-    upstream: url::Url,
-    token: daimyo_types::grants::SecretString,
+    grants: Arc<GrantsCell>,
     client: reqwest::Client,
     seen: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
     pending: Arc<Mutex<std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>>>,
@@ -77,8 +76,7 @@ impl Clone for JobReporter {
         Self {
             session: self.session.clone(),
             generation: self.generation.clone(),
-            upstream: self.upstream.clone(),
-            token: self.token.clone(),
+            grants: Arc::clone(&self.grants),
             client: self.client.clone(),
             seen: Arc::clone(&self.seen),
             pending: Arc::clone(&self.pending),
@@ -99,15 +97,11 @@ impl JobReporter {
         work: &Path,
         journal: Option<Arc<Mutex<Journal>>>,
         turn: Arc<Mutex<()>>,
+        grants: Arc<GrantsCell>,
     ) -> Option<Self> {
         let session = spec.target.workload.session()?.clone();
         let generation = spec.env.get("DAIMYO_JOB_GENERATION")?.clone();
-        let (upstream, token) = spec.grants.grants.iter().find_map(|grant| match grant {
-            IssuedGrant::DaimyoApi {
-                upstream, token, ..
-            } => Some((upstream.clone(), token.clone())),
-            _ => None,
-        })?;
+        grants.current().daimyo_api()?;
         let spool = work.join(".daimyo/molecule/job-reports.json");
         let pending: std::collections::BTreeMap<String, daimyo_types::jobs::JobReport> =
             match std::fs::read(&spool) {
@@ -132,8 +126,7 @@ impl JobReporter {
             dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session,
             generation,
-            upstream,
-            token,
+            grants,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
@@ -422,14 +415,17 @@ impl JobReporter {
     }
 
     async fn send_report(&self, report: &daimyo_types::jobs::JobReport) -> Result<String, String> {
-        let url = self
-            .upstream
+        let current = self.grants.current();
+        let (upstream, token) = current
+            .daimyo_api()
+            .ok_or_else(|| "the run holds no Daimyo API grant".to_owned())?;
+        let url = upstream
             .join(&format!("v1/sessions/{}/job-events", self.session))
             .expect("session job URL");
         let response = self
             .client
             .post(url)
-            .bearer_auth(self.token.expose())
+            .bearer_auth(token.expose())
             .json(&report)
             .send()
             .await;
@@ -777,7 +773,13 @@ impl Run {
         let jobs = session_jobs(&spec, &doc);
         let journal = journal.map(|journal| Arc::new(Mutex::new(journal)));
         let turn = Arc::new(Mutex::new(()));
-        let reporter = JobReporter::from_spec(&spec, &dirs.work, journal.clone(), turn.clone());
+        let reporter = JobReporter::from_spec(
+            &spec,
+            &dirs.work,
+            journal.clone(),
+            turn.clone(),
+            grants.clone(),
+        );
         match (&jobs, &reporter) {
             (Some(jobs), Some(reporter)) => {
                 // The observer is installed once, before any turn. Each job's
@@ -1806,11 +1808,19 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+        let session_id = daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap();
+        let test_grants = Arc::new(GrantsCell::new(daimyo_types::grants::GrantsFile::new(
+            daimyo_types::workload::Workload::Session(session_id.clone()),
+            vec![IssuedGrant::DaimyoApi {
+                name: "daimyo_api".to_owned(),
+                upstream: format!("http://{address}/").parse().unwrap(),
+                token: daimyo_types::grants::SecretString::new("test-token"),
+            }],
+        )));
         let reporter = JobReporter {
-            session: daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            session: session_id,
             generation: "generation-1".to_owned(),
-            upstream: format!("http://{address}/").parse().unwrap(),
-            token: daimyo_types::grants::SecretString::new("test-token"),
+            grants: test_grants,
             client: reqwest::Client::new(),
             seen: Arc::new(Mutex::new(Default::default())),
             ids: Arc::new(Mutex::new(Default::default())),

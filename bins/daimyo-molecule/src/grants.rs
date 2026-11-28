@@ -30,6 +30,16 @@ impl Current {
             _ => None,
         })
     }
+
+    /// The Daimyo API grant upstream and task/session token (rotated live via `replace`).
+    pub fn daimyo_api(&self) -> Option<(&url::Url, &SecretString)> {
+        self.file.grants.iter().find_map(|grant| match grant {
+            IssuedGrant::DaimyoApi {
+                upstream, token, ..
+            } => Some((upstream, token)),
+            _ => None,
+        })
+    }
 }
 
 /// The grants of one run.
