@@ -288,4 +288,4 @@ Install via the bundled Helm chart in [`deploy/helm/daimyo`](deploy/helm/daimyo)
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0 (`Cargo.toml`).
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
