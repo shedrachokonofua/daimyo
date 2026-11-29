@@ -202,7 +202,12 @@ pub async fn next_due(conn: &mut PgConnection) -> Result<Option<DateTime<Utc>>> 
         .fetch_one(conn).await?)
 }
 
-/// Lists outbox rows for `org_id` whose subject starts with `subject_prefix` and `id > after_id`, oldest first.
+/// Lists workflow/approval outbox rows for `org_id` whose subject starts with
+/// `subject_prefix` and `id > after_id`, oldest first.
+///
+/// The `split_part(subject, '.', 3) IN ('workflows', 'approvals')` predicate
+/// matches partial index `outbox_mcp_events_idx` so queries never scan audit or
+/// task rows in `outbox`.
 pub async fn list_by_subject_prefix_after(
     conn: &mut PgConnection,
     org_id: &str,
@@ -214,7 +219,10 @@ pub async fn list_by_subject_prefix_after(
     let rows = sqlx::query(
         "SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at, dead_at \
          FROM outbox \
-         WHERE org_id = $1 AND starts_with(subject, $2) AND id > $3 \
+         WHERE org_id = $1 \
+           AND split_part(subject, '.', 3) IN ('workflows', 'approvals') \
+           AND starts_with(subject, $2) \
+           AND id > $3 \
          ORDER BY id ASC \
          LIMIT $4",
     )
@@ -241,7 +249,8 @@ pub async fn list_by_subject_prefix_after(
         .collect()
 }
 
-/// Highest outbox row id for `org_id` whose subject starts with `subject_prefix` (`0` if none).
+/// Highest workflow/approval outbox row id for `org_id` whose subject starts
+/// with `subject_prefix` (`0` if none).
 pub async fn head_id_by_subject_prefix(
     conn: &mut PgConnection,
     org_id: &str,
@@ -249,7 +258,9 @@ pub async fn head_id_by_subject_prefix(
 ) -> Result<i64> {
     let id: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(id), 0) FROM outbox \
-         WHERE org_id = $1 AND starts_with(subject, $2)",
+         WHERE org_id = $1 \
+           AND split_part(subject, '.', 3) IN ('workflows', 'approvals') \
+           AND starts_with(subject, $2)",
     )
     .bind(org_id)
     .bind(subject_prefix)
@@ -281,7 +292,9 @@ pub async fn list_workflow_events_after(
     let rows = sqlx::query(
         "SELECT COALESCE((event->>'sequence')::bigint, 0) AS seq, event, created_at \
          FROM outbox \
-         WHERE org_id = $1 AND starts_with(subject, $2) \
+         WHERE org_id = $1 \
+           AND split_part(subject, '.', 3) IN ('workflows', 'approvals') \
+           AND starts_with(subject, $2) \
            AND COALESCE((event->>'sequence')::bigint, 0) > $3 \
          ORDER BY COALESCE((event->>'sequence')::bigint, 0) ASC, id ASC \
          LIMIT $4",
@@ -312,7 +325,9 @@ pub async fn head_workflow_sequence(
     let seq: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(COALESCE((event->>'sequence')::bigint, 0)), 0) \
          FROM outbox \
-         WHERE org_id = $1 AND starts_with(subject, $2)",
+         WHERE org_id = $1 \
+           AND split_part(subject, '.', 3) IN ('workflows', 'approvals') \
+           AND starts_with(subject, $2)",
     )
     .bind(org_id)
     .bind(subject_prefix)
@@ -331,7 +346,9 @@ pub async fn latest_workflow_event(
     let row = sqlx::query(
         "SELECT COALESCE((event->>'sequence')::bigint, 0) AS seq, event, created_at \
          FROM outbox \
-         WHERE org_id = $1 AND starts_with(subject, $2) \
+         WHERE org_id = $1 \
+           AND split_part(subject, '.', 3) IN ('workflows', 'approvals') \
+           AND starts_with(subject, $2) \
          ORDER BY COALESCE((event->>'sequence')::bigint, 0) DESC, id DESC \
          LIMIT 1",
     )
