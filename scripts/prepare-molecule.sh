@@ -2,7 +2,7 @@
 # Materialize the pinned Molecule source for Cargo and wasm component builds.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-revision=712f313139f86726f8f40de8c828bfab77a1416c
+revision=08d8da723b9f2191c0570f696c231736d9a527f2
 destination="${1:-$root/.daimyo-sources/molecule}"
 if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -d "$destination" ]; }; then
   echo "Refusing non-directory or symlink Molecule source at $destination." >&2
@@ -29,7 +29,8 @@ if [ -d "$destination" ]; then
 fi
 staging="$(mktemp -d "${destination}.XXXXXX")"
 trap 'rm -rf -- "$staging"; rmdir -- "$lock"' EXIT
-git clone --no-checkout https://gitlab.home.shdr.ch/so/molecule.git "$staging"
+repo_url="${MOLECULE_GIT_URL:-https://github.com/shedrachokonofua/molecule.git}"
+git clone --no-checkout "$repo_url" "$staging"
 git -C "$staging" checkout --detach "$revision"
 mv -- "$staging" "$destination"
 rmdir -- "$lock"

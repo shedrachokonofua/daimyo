@@ -168,6 +168,7 @@ build:ci:
   before_script:
     - bash scripts/prepare-molecule.sh
   variables:
+    MOLECULE_GIT_URL: $CI_SERVER_URL/so/molecule.git
     CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
     CARGO_TARGET_DIR: $CI_PROJECT_DIR/.cargo-target
   cache:
@@ -420,7 +421,7 @@ build:daimyo-server:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-server
     DOCKERFILE: Dockerfile
     CONTEXT: .
-    BUILD_ARGS: --target server
+    BUILD_ARGS: --target server --build-arg MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
 build:daimyo-sidecar:
   extends: [.buildah-image, .rust-image-rules]
@@ -428,7 +429,7 @@ build:daimyo-sidecar:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-sidecar
     DOCKERFILE: Dockerfile
     CONTEXT: .
-    BUILD_ARGS: --target sidecar
+    BUILD_ARGS: --target sidecar --build-arg MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
 # The molecule runner (spec 2026-10-25-molecule-runtime-design.md, D-M1): the
 # `molecule` Dockerfile target also builds the wasm components stage from
@@ -444,7 +445,7 @@ build:daimyo-molecule:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-molecule
     DOCKERFILE: Dockerfile
     CONTEXT: .
-    BUILD_ARGS: --target molecule
+    BUILD_ARGS: --target molecule --build-arg MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
 build:daimyoctl:
   extends: [.buildah-image, .isolated-rust-image-rules]
@@ -452,7 +453,7 @@ build:daimyoctl:
     IMAGE: $CI_REGISTRY_IMAGE/daimyoctl
     DOCKERFILE: Dockerfile
     CONTEXT: .
-    BUILD_ARGS: --target ctl --build-arg DAIMYO_GIT_SHA=$CI_COMMIT_SHA
+    BUILD_ARGS: --target ctl --build-arg DAIMYO_GIT_SHA=$CI_COMMIT_SHA --build-arg MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
 # Python example agents: the SDK plus the example's own directory.
 .python-agent:

@@ -2053,11 +2053,15 @@ mod tests {
             names("mcp__web__fetch notes.notes_search"),
             ["notes/notes_search", "web/fetch"]
         );
-        // A term in a name outranks one in a description; at most ten.
-        let pages = names("page web");
+        // A term in a name (and prefix) outranks one in a description; at most ten.
+        let pages = names("page");
         assert_eq!(pages.len(), MCP_SEARCH_MAX);
-        assert_eq!(pages[0], "web/fetch");
-        assert_eq!(pages[1], "docs/page_0");
+        assert_eq!(pages[0], "docs/page_0");
+        // Matching both tool prefix and description outranks a single prefix match.
+        let fetch_pages = names("fetch page");
+        assert_eq!(fetch_pages.len(), MCP_SEARCH_MAX);
+        assert_eq!(fetch_pages[0], "web/fetch");
+        assert_eq!(fetch_pages[1], "docs/page_0");
         assert!(names("nothing").is_empty());
     }
 

@@ -27,9 +27,10 @@
 # ---------------------------------------------------------------------------
 # Both native dependencies and guest WIT come from this one prepared tree.
 FROM docker.io/library/rust:1.97-bookworm AS molecule-source
+ARG MOLECULE_GIT_URL=https://github.com/shedrachokonofua/molecule.git
 WORKDIR /src
 COPY scripts/prepare-molecule.sh scripts/prepare-molecule.sh
-RUN bash scripts/prepare-molecule.sh
+RUN MOLECULE_GIT_URL="$MOLECULE_GIT_URL" bash scripts/prepare-molecule.sh
 
 # ---------------------------------------------------------------------------
 # Planner: dependency recipe for the chef layer.

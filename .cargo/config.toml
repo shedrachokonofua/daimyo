@@ -1,4 +1,4 @@
-[patch."https://gitlab.home.shdr.ch/so/molecule.git"]
+[patch."https://github.com/shedrachokonofua/molecule.git"]
 molecule-host = { path = ".daimyo-sources/molecule/crates/molecule-host" }
 molecule-cli = { path = ".daimyo-sources/molecule/crates/molecule-cli" }
 molecule-mcp = { path = ".daimyo-sources/molecule/crates/molecule-mcp" }
