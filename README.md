@@ -1,30 +1,78 @@
 # Daimyo
 
-**Self-hosted, multi-tenant AI agent control plane written in Rust.**
+**A self-hosted control plane for running AI agents across teams, with credentials kept outside every agent.**
 
-Daimyo gives organizations one declarative control plane to deploy, isolate, authenticate, approve, observe, and operate AI agents at scale — whether they run as custom containers speaking A2A, managed coding harnesses inside Kata microVMs, or ultra-dense WebAssembly components on a shared [Molecule](https://github.com/shedrachokonofua/molecule) runner pool.
+Daimyo runs on your Kubernetes cluster. You declare an agent as a Kubernetes resource: what it runs, which operations it offers, and what it may reach. Daimyo then runs it in isolation, hands it only scoped, short-lived access, pauses risky tool calls for human approval, and records everything it does. It covers the ground a managed service such as AWS Bedrock AgentCore covers, on infrastructure you own.
 
-- **Zero credentials inside agent containers:** Every LLM key, Git token, HTTP secret, MCP credential, S3 prefix, and Kubernetes ServiceAccount stays outside the sandbox in `daimyo-sidecar` (`127.0.0.1:15000–15009`) or the `daimyo-molecule` Wasm host. Compromised prompts and runaway shell commands cannot exfiltrate real secrets.
-- **Two isolation planes, one contract:** Run high-isolation workloads in dedicated **Kata microVMs** (one VM per task/session) and high-density workloads as **WebAssembly components** on [`daimyo-molecule`](https://github.com/shedrachokonofua/molecule) (**~0.39 MiB** marginal RAM per active agent, **1,000 concurrent isolated agents in ~561 MiB**, **0 B RAM** while hibernated between turns).
-- **Multi-tenant by construction:** Every `Org` is isolated independently across Kubernetes namespaces (`org-<org>` / `<org>-tasks`), PostgreSQL 17 Row-Level Security (`org_isolation`), dedicated NATS JetStream accounts, per-org ES256 OIDC issuers, and Cedar authorization policies.
-- **Native MCP `2026-07-28`, A2A `0.3.0`, and REST/SSE:** Stateless Streamable HTTP MCP server with Postgres-backed **MCP Tasks (SEP-2663)**, **MCP Events (SEP-3415)** over Poll / SSE / Standard Webhooks, OpenAPI 3.1 REST, RFC 9457 errors, and CloudEvents 1.0 streams.
-- **Durable orchestration & automatic memory:** Long-lived warm/cold sessions, multi-step CEL & script workflows, human approval gates with structured forms, ephemeral Kata dev sandboxes, cron schedules, versioned Markdown memory stores with Dreamer consolidation, and hash-chained audit logs.
-- **Single Rust binary + Helm chart:** `daimyo-server` runs all control-plane roles (`api`, `engine`, `controller`, `outbox`) in one binary or split horizontally behind PostgreSQL advisory locks.
+An agent is a few lines of YAML:
 
----
+```yaml
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: reviewer
+  namespace: org-acme
+  labels:
+    daimyo.shdr.ch/instance: daimyo
+spec:
+  project: backend
+  contract: v1
+  harness:
+    kind: molecule        # molecule | strands | claude-code | omp | omp-dev
+    model: anthropic/claude-sonnet-5-5
+    systemPrompt:
+      inline: "Review pull requests concisely and cite exact file lines."
+  operations:
+    - name: review
+      inputSchema:
+        inline:
+          type: object
+          required: [prompt]
+          properties:
+            prompt: { type: string }
+  grants:
+    - name: models
+      model: { models: [anthropic/claude-sonnet-5-5], budgetUsd: 2 }
+    - name: code
+      git: { repos: [acme/backend], access: read }
+    - name: tools
+      mcp:
+        url: https://mcp.example.com/mcp
+        auth: { taskToken: { audience: mcp-gateway } }
+        tools: ["git_*", "search_*"]
+  sessions:
+    enabled: true
+    idleTtl: 15m
+    maxLifetime: 24h
+  endpoints:
+    stable: { revision: latest }
+```
 
-## Why Daimyo?
+And you call it from the CLI, the REST API, MCP, or A2A:
 
-| | Ad-hoc agent scripts & single-tenant wrappers | Daimyo |
-|---|---|---|
-| **Secrets & credentials** | API keys & PATs in container env vars | **Zero secrets in guest memory** — localhost sidecar proxies & Wasm host grants |
-| **Isolation & density** | Unsandboxed host shell, or 1 heavy container per turn | **Kata microVMs** for heavy isolation + **Molecule Wasm pools** (~0.39 MiB/active agent) |
-| **Multi-tenancy** | Shared DB tables, shared cluster namespace | **Defense in depth:** K8s namespaces + Postgres 17 RLS + NATS accounts + per-org OIDC + Cedar |
-| **Tool governance** | Trust-the-model prompts or brittle wrappers | **Host/sidecar policy gates** (`allow` / `ask` / `deny`) that park `ask` calls on human approval |
-| **Protocol surface** | Bespoke REST endpoints | **REST + SSE (OpenAPI 3.1)**, **MCP `2026-07-28`** (Tasks + Events + Webhooks), **A2A `0.3.0`** |
-| **Durability & audit** | Ephemeral logs lost on crash | **Crash-recovery journals**, S3 task fingerprints & offline eval, **hash-chained audit log** |
+```bash
+daimyoctl run reviewer --op review --input '{"prompt":"Check PR #42"}' --follow
+```
 
----
+> **Status:** early (0.1, API group `v1alpha1`). Resource schemas and APIs may still change.
+
+## What it does
+
+- **Keeps credentials out of agents.** Model keys, Git tokens, MCP credentials, HTTP secrets, S3 access, and Kubernetes ServiceAccounts never enter the agent's container or memory. The agent talks to a local proxy, and the proxy attaches the real credential. A prompt-injected agent has nothing to leak.
+- **Runs each agent in the sandbox that suits it.** Agents that need a full Linux environment get their own Kata microVM. Lightweight agents run as WebAssembly components on a shared [Molecule](https://github.com/shedrachokonofua/molecule) pool. Callers, grants, and policies are the same either way.
+- **Separates tenants at every layer.** Each org gets its own Kubernetes namespaces, PostgreSQL row-level security, NATS account, OIDC issuer, and Cedar authorization policies.
+- **Puts people in the loop.** Tool policy rules decide `allow`, `ask`, or `deny` for each call. An `ask` call waits until a person approves it. Workflows can include approval steps with forms.
+- **Survives crashes.** Tasks, multi-turn sessions, and multi-step workflows are stored in PostgreSQL and resume after a restart. Idle sessions are archived to S3 and woken on the next message.
+- **Speaks standard protocols.** REST with SSE (OpenAPI 3.1), an MCP `2026-07-28` server, and A2A `0.3.0`.
+- **Leaves a trail you can verify.** Every state change and authorization decision goes into a per-org hash-chained audit log. Completed tasks are fingerprinted and archived for offline evaluation.
+
+### Is it for you?
+
+Daimyo is built for a platform team that runs agents for several teams or customers and has to answer for what those agents can touch.
+
+It is a lot of infrastructure. A deployment needs Kubernetes with the Kata Containers runtime, PostgreSQL 17, NATS JetStream, S3-compatible storage, an OIDC provider, and a LiteLLM gateway. OpenBao is optional. There is no web console; you operate it with `daimyoctl`, the API, or an MCP client.
+
+If you want one agent on one machine, this is more than you need. [Molecule](https://github.com/shedrachokonofua/molecule) on its own, or a plain agent CLI, will serve you better.
 
 ## Architecture
 
@@ -66,78 +114,32 @@ flowchart TB
   ENG --> S3
 ```
 
-**Design split:**
-- **Kubernetes CRDs** hold declarative intent, compiled by the controller into immutable, content-fingerprinted revisions.
-- **PostgreSQL 17** owns transactional invariants — quotas, budgets, leases, approvals, MCP tasks, webhook subscriptions, and per-org hash-chained audit logs (protected by Row-Level Security).
-- **NATS JetStream** carries CloudEvents 1.0 streams for live SSE tailing, triggers, and workflow event waits.
-- **S3** stores immutable task archives, session checkpoints, artifacts, and org files.
 
----
+- **Kubernetes custom resources** hold what you declared. The controller compiles them into immutable, content-fingerprinted revisions.
+- **PostgreSQL 17** owns everything transactional: quotas, budgets, leases, approvals, MCP tasks, webhook subscriptions, and the audit log, all behind row-level security.
+- **NATS JetStream** carries CloudEvents 1.0 streams for live tailing, triggers, and workflow event waits.
+- **S3** stores task archives, session checkpoints, artifacts, and org files.
 
-## Execution Planes & Built-in Harnesses
+`daimyo-server` is one binary with four roles (`api`, `engine`, `controller`, `outbox`). Run them together in one deployment or split them; singleton loops coordinate through PostgreSQL advisory locks.
 
-Pick the isolation boundary per agent — every runtime shares the same CRD spec, grant model, tool policy engine, delegation, memory mounts, and audit trail:
+## Running agents
 
-| Runtime / Harness | Isolation unit | Best for |
+### Where an agent runs
+
+You choose the isolation per agent. Every option shares the same resource spec, grants, tool policies, delegation, memory mounts, and audit trail.
+
+| Runtime | Isolation | Good for |
 |---|---|---|
-| **`molecule`** ([Molecule](https://github.com/shedrachokonofua/molecule) Wasmtime pool) | Fresh Wasmtime store per run & per command inside `daimyo-molecule` | High-density coding, research, triage, and MCP agents (~0.39 MiB/active agent, ms starts, 0 B RAM idle) |
-| **`claude-code`** / **`omp`** / **`omp-dev`** / **`strands`** | Dedicated **Kata microVM** pod (`daimyo-sidecar` + harness) | Heavy native toolchains, Docker/Nix builds, browser automation, full Linux userland |
-| **Custom A2A image** | Dedicated **Kata microVM** pod speaking A2A `0.3.0` (`:8080`) | Bespoke agent frameworks pinned by digest and verified via `daimyoctl conformance` |
-| **Ephemeral `SandboxClass`** | Dedicated **Kata microVM** pod with TTL clamping & auto-reaping | On-demand dev environments (`create`, streaming `exec`, file/tar transfer) for agents or humans |
+| **`molecule`** ([Molecule](https://github.com/shedrachokonofua/molecule) pool) | A fresh WebAssembly instance per run and per command, inside a shared `daimyo-molecule` runner | Many lightweight agents: research, triage, MCP orchestration, scripting. About 0.39 MiB of memory per agent while it waits on the model, and millisecond starts |
+| **`claude-code`**, **`omp`**, **`omp-dev`**, **`strands`** | A dedicated Kata microVM pod (harness plus `daimyo-sidecar`) | Native toolchains, Docker or Nix builds, browser automation, a full Linux userland |
+| **Your own image** | A dedicated Kata microVM pod speaking A2A `0.3.0` on `:8080` | Any agent framework, pinned by digest and checked with `daimyoctl conformance` |
+| **`SandboxClass`** | A dedicated Kata microVM pod with a TTL, reaped automatically | On-demand dev environments for agents or people (`create`, streaming `exec`, file transfer) |
 
----
+Changing `harness.kind` moves an agent between the Wasm pool and a microVM without touching its callers, grants, or policies.
 
-## Declarative Agents at a Glance
+### Resources
 
-Agents, policies, workflows, schedules, and sandbox classes are Kubernetes custom resources (`daimyo.shdr.ch/v1alpha1`) reconciled into immutable revisions:
-
-```yaml
-apiVersion: daimyo.shdr.ch/v1alpha1
-kind: Agent
-metadata:
-  name: reviewer
-  namespace: org-acme
-  labels:
-    daimyo.shdr.ch/instance: daimyo
-spec:
-  project: backend
-  contract: v1
-  harness:
-    kind: molecule        # molecule | strands | claude-code | omp | omp-dev
-    model: anthropic/claude-sonnet-4-5
-    systemPrompt:
-      inline: "Review pull requests concisely and cite exact file lines."
-  operations:
-    - name: review
-      inputSchema:
-        inline:
-          type: object
-          required: [prompt]
-          properties:
-            prompt: { type: string }
-  grants:
-    - name: models
-      model: { models: [anthropic/claude-sonnet-4-5], budgetUsd: 2 }
-    - name: code
-      git: { repos: [acme/backend], access: read }
-    - name: tools
-      mcp:
-        url: https://mcp.example.com/mcp
-        auth: { taskToken: { audience: mcp-gateway } }
-        tools: ["git_*", "search_*"]
-  sessions:
-    enabled: true
-    idleTtl: 15m
-    maxLifetime: 24h
-  endpoints:
-    stable: { revision: latest }
-```
-
-Switch `harness.kind` between `molecule` (shared Wasmtime runner pool) and `strands` / `claude-code` / `omp` (Kata microVM pod with CPU/memory/workspace resources) without changing callers, grants, policies, or memory mounts.
-
-### Declarative CRDs (`daimyo.shdr.ch/v1alpha1`)
-
-Generated directly from `crates/daimyo-types` (`daimyo-server crds`) and bundled in [`deploy/helm/daimyo/crds/`](deploy/helm/daimyo/crds/):
+Everything is a Kubernetes custom resource in `daimyo.shdr.ch/v1alpha1`. The CRDs are generated from `crates/daimyo-types` (`daimyo-server crds`) and shipped in [`deploy/helm/daimyo/crds/`](deploy/helm/daimyo/crds/).
 
 | Kind | Purpose |
 | --- | --- |
@@ -150,11 +152,25 @@ Generated directly from `crates/daimyo-types` (`daimyo-server crds`) and bundled
 | `Schedule` | 5-field cron triggers (IANA timezone + overlap policy) launching agent tasks or workflow runs. |
 | `Policy` | Org-scoped Cedar authorization policies layered atop the compiled baseline (`crates/daimyo-authz/baseline.cedar`). |
 
----
 
-## Zero-Credential Security Model
+More examples are in [`deploy/examples/`](deploy/examples/).
 
-In every Kata task or session pod, **`daimyo-sidecar`** binds loopback-only listeners and terminates/re-signs every outbound grant. On Wasm pools, **`daimyo-molecule`** enforces the identical grant and policy contract directly in the host runtime with zero sockets exposed to guest Wasm memory.
+### Tasks, sessions, workflows, and memory
+
+- **Tasks** run at most once, with JSON Schema validation of input and output, deadlines, cancellation, quotas, and a crash-recovery journal.
+- **Sessions** are multi-turn conversations. The runtime stays warm while active; when idle, the workspace, checkpoint, and transcript are archived to S3. Sessions support `chat`, `warm`, `rewind`, `fork`, `upgrade`, file read and write, and background jobs.
+- **Workflows** chain agent calls, human approvals, event waits, timers, CEL branches, `parallel`/`map`, loops, and sub-workflows. They can be declared as `Workflow` resources or run ad hoc as scripts.
+- **Schedules and triggers** start tasks or workflows from cron, webhooks, or events.
+- **Memory and files** give each org file storage and versioned Markdown memory stores with hybrid search. A daily consolidation pass keeps the stores tidy, and per-user conversation recall is available (`recall:search`, `recall:forget`).
+
+## Security model
+
+### No credentials in the agent
+
+In a Kata pod, **`daimyo-sidecar`** listens on loopback only. The agent sends requests to the sidecar, and the sidecar checks the grant, attaches the real credential, and forwards the request. On the Wasm pool, **`daimyo-molecule`** enforces the same grants and policies in the host runtime, and the guest has no sockets at all.
+
+<details>
+<summary><strong>Sidecar ports and the grant each one serves</strong></summary>
 
 | Sidecar loopback port | Grant / role |
 | --- | --- |
@@ -168,21 +184,22 @@ In every Kata task or session pod, **`daimyo-sidecar`** binds loopback-only list
 | `127.0.0.1:15008` | **Tool-decision hook** — evaluates built-in harness tool calls against agent policy rules. |
 | `127.0.0.1:15009` | **Kubernetes API proxy** (`kubernetes` grant) — Secret-bound ServiceAccount forwarding. |
 
-`tunnel` grants additionally allow the sidecar to dial outbound workload tunnels without touching any reserved platform port (`15000`–`15009`, `8080`).
 
-### Identity, Authorization & Audit
+A `tunnel` grant also lets the sidecar dial outbound workload tunnels, on any port except the reserved platform ports (`15000`–`15009`, `8080`).
 
-- **OIDC everywhere:** Humans and services authenticate with org-configured OIDC issuers; every task receives its own ES256-signed workload JWT minted by Daimyo's per-org issuer (`/orgs/{org}/.well-known/openid-configuration`, `/orgs/{org}/jwks.json`, and RFC 8693 token exchange at `/orgs/{org}/token`), backed by local PEM keys or OpenBao Transit.
-- **Cedar authorization:** Every REST, A2A, MCP, and sandbox action is evaluated against `crates/daimyo-authz/schema.cedarschema`, the non-overridable baseline (`baseline.cedar`), and org `Policy` CRs.
-- **Tamper-evident audit & reproducible evals:** Every state transition and authz decision writes to a per-org hash-chained audit log verifiable via `daimyoctl audit verify`. Completed tasks are fingerprinted and archived to S3 for offline evaluation (`daimyoctl eval compare`).
+</details>
 
----
+### Identity, authorization, and audit
 
-## Full Protocol Support: MCP `2026-07-28`, A2A & REST/SSE
+- **Identity:** people and services sign in through the OIDC issuers an org configures. Each task gets its own ES256-signed workload token from Daimyo's per-org issuer (`/orgs/{org}/.well-known/openid-configuration`, `/orgs/{org}/jwks.json`, and RFC 8693 token exchange at `/orgs/{org}/token`). Signing keys are local PEM files or OpenBao Transit.
+- **Authorization:** every REST, A2A, MCP, and sandbox action is checked with Cedar against the schema (`crates/daimyo-authz/schema.cedarschema`), a baseline that orgs cannot override (`baseline.cedar`), and the org's own `Policy` resources.
+- **Audit:** the per-org log is hash-chained, and `daimyoctl audit verify` checks the chain. `daimyoctl eval compare` compares archived task runs offline.
+
+## Protocols
 
 ### MCP `2026-07-28` (`POST /mcp`)
 
-Stateless Streamable HTTP across `daimyo-server` replicas (no sticky sessions; RFC 9728 OAuth protected resource metadata at `/.well-known/oauth-protected-resource`):
+A stateless Streamable HTTP server. Any `daimyo-server` replica can answer any request, so no sticky sessions are needed. OAuth protected-resource metadata (RFC 9728) is at `/.well-known/oauth-protected-resource`.
 
 | Capability | Details |
 |---|---|
@@ -191,93 +208,83 @@ Stateless Streamable HTTP across `daimyo-server` replicas (no sticky sessions; R
 | **MCP Tasks (SEP-2663)** | Clients advertising `io.modelcontextprotocol/tasks` receive Postgres-backed `CreateTaskResult` handles from `task_create`, async `session_send`, `workflow_start`, `workflow_run_script`, and `memory_dream`; open tool/workflow approvals surface as `input_required` elicitations resolved statelessly via `tasks/update`. |
 | **MCP Events (SEP-3415)** | Catalog of `task.events`, `session.events`, `workflow.events`, and `approval.events` with portable cursors across **Poll** (`events/list`, `events/poll`), **SSE Stream** (`events/stream`), and **Webhooks** (`events/subscribe` / `events/unsubscribe` with `/.well-known/mcp-webhook-receiver.json` verification, Standard Webhooks `v1,` HMAC-SHA256 dual-sign rotation, and DNS/IP SSRF protection). |
 
-### REST + SSE (`/v1/*`) & A2A `0.3.0`
 
-- **REST + SSE:** Full OpenAPI 3.1 specification at `GET /v1/openapi.json` (verified in CI against every mounted Axum route), RFC 9457 `application/problem+json` errors with `Retry-After` headers, and CloudEvents 1.0 SSE with `Last-Event-ID` resume.
-- **A2A facade:** Org-scoped Agent Cards and JSON-RPC endpoints at `/a2a/{org}/{project}/{agent}/.well-known/agent-card.json` and `POST /a2a/{org}/{project}/{agent}`.
+### REST and SSE (`/v1/*`)
 
----
+The OpenAPI 3.1 document is at `GET /v1/openapi.json`, and CI checks it against every mounted route. Errors are RFC 9457 `application/problem+json` with `Retry-After` where it applies. Event streams are CloudEvents 1.0 over SSE and resume with `Last-Event-ID`.
 
-## Durable Execution, Workflows & Memory
+### A2A `0.3.0`
 
-- **Tasks:** At-most-once execution with JSON Schema input/output validation, deadlines, cancellation, quotas, crash-recovery journals, and CloudEvents SSE.
-- **Sessions:** Multi-turn conversations with warm runtimes while active and cold S3 archival (workspace snapshot + checkpoint + transcript) when idle; supports `chat`, `warm`, `rewind`, `fork`, `upgrade`, file read/write, and background jobs.
-- **Workflows & scripts:** Declarative `Workflow` CRs plus ad-hoc script workflows (`workflow-scripts:run`), human approval gates with structured form schemas, CEL expressions, timers, and webhook/event/cron triggers.
-- **Sandboxes:** Ephemeral Kata VMs provisioned from `SandboxClass` definitions (`create`, streaming `exec`, file/tar transfer, TTL clamping, automatic reaping).
-- **Memory & files:** Org file storage (`files`), versioned Markdown memory stores (`memory-stores`) with hybrid semantic + reranked search, automatic daily Dreamer/Observer consolidation upkeep, and per-user conversation Recall (`recall:search`, `recall:forget`).
+Each agent has an org-scoped Agent Card at `/a2a/{org}/{project}/{agent}/.well-known/agent-card.json` and a JSON-RPC endpoint at `POST /a2a/{org}/{project}/{agent}`.
 
----
+## Getting started
 
-## Quickstart
-
-### Operate with `daimyoctl`
+### Use a running Daimyo with `daimyoctl`
 
 ```bash
-# Authenticate via OIDC device flow
+# Sign in with the OIDC device flow
 daimyoctl login --server https://daimyo.example.com --org acme
 
-# Run a one-shot task or hold a multi-turn session
+# Run one task, or hold a conversation
 daimyoctl run reviewer --op review --input '{"prompt":"Check PR #42"}' --follow
 daimyoctl chat reviewer
 
-# Spin up an ephemeral Kata dev sandbox
+# Start a throwaway dev sandbox
 SB=$(daimyoctl sandbox create --class dev --ttl 2h -o json | jq -r .id)
 daimyoctl sandbox exec "$SB" -- bash -c 'uname -a && pwd'
 daimyoctl sandbox rm "$SB"
 
-# Resolve parked approvals, search memory, verify audit chain, or attest an image
+# Answer pending approvals, search memory, verify the audit chain, attest an image
 daimyoctl approvals list
 daimyoctl memory search --store engineering "deployment policy"
 daimyoctl audit verify
 daimyoctl conformance my-registry/agent@sha256:... --agent agent.yaml --attest
 ```
 
-### Local Development
+### Develop locally
 
-Prerequisites: Rust (`rust-toolchain.toml`, edition 2024 / MSRV 1.97), Docker/Colima, and [`go-task`](https://taskfile.dev) (or `nix develop`).
+You need Rust (pinned in `rust-toolchain.toml`; edition 2024, MSRV 1.97), Docker or Colima, and [`go-task`](https://taskfile.dev). `nix develop` provides all of it.
 
 ```bash
 git clone https://github.com/shedrachokonofua/daimyo && cd daimyo
 
-# Materialize the pinned Molecule source from GitHub (override with MOLECULE_GIT_URL if mirroring internally)
+# Fetch the pinned Molecule source (set MOLECULE_GIT_URL to use a mirror)
 bash scripts/prepare-molecule.sh
 
-# Start local PostgreSQL 17, NATS JetStream, and S3 (deploy/dev/compose.yaml)
+# Start PostgreSQL 17, NATS JetStream, and S3 (deploy/dev/compose.yaml)
 task dev:up
 
 # Build from the committed .sqlx offline cache
 task build
 
-# Format, lint (clippy -D warnings), and run tests
+# Format, lint (clippy -D warnings), and test
 task fmt
 task lint
 task test
 
-# Refresh .sqlx query metadata after changing SQL queries or migrations
+# After changing SQL queries or migrations
 task sqlx:prepare
-
-# Print all generated Kubernetes CRDs
-cargo run -p daimyo-server -- crds
 ```
 
-`daimyo-server` runs all control-plane roles in a single deployment (coordinating singleton loops via PostgreSQL advisory locks) or split per role:
+Run the server with every role in one process:
 
 ```bash
 daimyo-server --config /etc/daimyo/daimyo.toml serve --roles api,engine,controller,outbox --migrate
 ```
 
-### Kubernetes Deployment (Helm)
+### Deploy to Kubernetes
 
-Install via the bundled Helm chart in [`deploy/helm/daimyo`](deploy/helm/daimyo):
+The Helm chart is in [`deploy/helm/daimyo`](deploy/helm/daimyo).
 
-1. Install CRDs from [`deploy/helm/daimyo/crds/`](deploy/helm/daimyo/crds/) (or `daimyo-server crds`).
-2. Configure PostgreSQL (bundled CloudNativePG or external), NATS JetStream (bundled 3-replica subchart or external), S3 storage, OpenBao/PEM signer, LLM gateway upstream, and pinned harness/sidecar image digests in Helm values.
-3. Optional: enable the high-density Wasm runner pool with `molecule.enabled: true` and `molecule.agentComponent: molecule-agent@sha256:...` (see [`docs/ops/molecule-runners.md`](docs/ops/molecule-runners.md)).
-4. Label every Daimyo CR (`Org`, `Project`, `Agent`, `ConfigBundle`, `SandboxClass`, `Workflow`, `Schedule`, `Policy`) with `daimyo.shdr.ch/instance: <controller.instance>` so the controller reconciles it.
+1. Install the CRDs from [`deploy/helm/daimyo/crds/`](deploy/helm/daimyo/crds/), or print them with `daimyo-server crds`.
+2. Set Helm values for PostgreSQL (bundled CloudNativePG or external), NATS JetStream (bundled 3-replica subchart or external), S3, the signer (OpenBao or PEM), the LLM gateway, and the pinned harness and sidecar image digests.
+3. Optional: turn on the Wasm pool with `molecule.enabled: true` and `molecule.agentComponent: molecule-agent@sha256:...`. See [`docs/ops/molecule-runners.md`](docs/ops/molecule-runners.md).
+4. Label every Daimyo resource with `daimyo.shdr.ch/instance: <controller.instance>`. The controller ignores resources without it.
 
----
+## Repository layout
 
-## Workspace Layout
+<details>
+<summary><strong>Binaries, crates, harnesses, and SDKs</strong></summary>
 
 | Path | Responsibility |
 | --- | --- |
@@ -286,7 +293,7 @@ Install via the bundled Helm chart in [`deploy/helm/daimyo`](deploy/helm/daimyo)
 | `bins/daimyo-molecule` | Wasmtime runner host executing `kind: molecule` Wasm agents on a shared high-density pool. |
 | `bins/daimyoctl` | Operator and developer CLI + agent conformance attestation runner. |
 | `crates/daimyo-types` | Shared IDs, CRDs, agent contract v1, CloudEvent envelopes, and RFC 9457 `Problem` types. |
-| `crates/daimyo-store` | PostgreSQL 17 persistence (`sqlx`), 68 migrations, RLS enforcement, advisory locks, outbox, MCP subscriptions. |
+| `crates/daimyo-store` | PostgreSQL 17 persistence (`sqlx`), migrations, RLS enforcement, advisory locks, outbox, MCP subscriptions. |
 | `crates/daimyo-api` | Axum REST/SSE router, OpenAPI 3.1 generator, A2A facade, and MCP `2026-07-28` server. |
 | `crates/daimyo-engine` | Task/session state machines, admission, budgets, quotas, durable recovery, and memory upkeep. |
 | `crates/daimyo-workflow` | Workflow runner, step scheduler, approvals, timers, and script execution. |
@@ -308,15 +315,16 @@ Install via the bundled Helm chart in [`deploy/helm/daimyo`](deploy/helm/daimyo)
 | `sdk/` | Python (`sdk/python`) and TypeScript (`sdk/typescript`) agent SDKs. |
 | `deploy/helm/daimyo` | Production Helm chart (server, pre-pull DaemonSet, optional CNPG Postgres, NATS, Molecule StatefulSet). |
 
----
 
-## Further Reading
+</details>
 
-- Architecture & v1 design specification: [`docs/specs/2026-10-06-daimyo-v1-design.md`](docs/specs/2026-10-06-daimyo-v1-design.md)
-- Molecule Wasm runtime: [`docs/specs/2026-10-25-molecule-runtime-design.md`](docs/specs/2026-10-25-molecule-runtime-design.md) & [`docs/ops/molecule-runners.md`](docs/ops/molecule-runners.md)
-- Automatic memory & Dreamer upkeep: [`docs/specs/2026-11-23-automatic-memory-design.md`](docs/specs/2026-11-23-automatic-memory-design.md)
-- Conformance kit & attestations: [`docs/ops/conformance-kit.md`](docs/ops/conformance-kit.md)
-- Upgrade & migration notes: [`docs/ops/upgrades.md`](docs/ops/upgrades.md)
+## Further reading
+
+- Design specification: [`docs/specs/2026-10-06-daimyo-v1-design.md`](docs/specs/2026-10-06-daimyo-v1-design.md)
+- Molecule runtime: [`docs/specs/2026-10-25-molecule-runtime-design.md`](docs/specs/2026-10-25-molecule-runtime-design.md) and [`docs/ops/molecule-runners.md`](docs/ops/molecule-runners.md)
+- Automatic memory: [`docs/specs/2026-11-23-automatic-memory-design.md`](docs/specs/2026-11-23-automatic-memory-design.md)
+- Conformance kit and attestations: [`docs/ops/conformance-kit.md`](docs/ops/conformance-kit.md)
+- Upgrades and migrations: [`docs/ops/upgrades.md`](docs/ops/upgrades.md)
 
 ## License
 
