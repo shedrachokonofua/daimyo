@@ -57,9 +57,48 @@ pub struct KataPodBackend {
 ///
 /// The engine's metrics implement it; the launcher itself keeps no registry.
 pub trait LaunchObserver: Send + Sync {
-    /// One stage of one successful start in `org`: `stage` is one of
+    /// One stage of one successful start: `stage` is one of
     /// [`LAUNCH_STAGES`], and `elapsed` is the time spent in that stage alone.
-    fn launch_stage(&self, org: &str, stage: &'static str, elapsed: Duration);
+    fn launch_stage(&self, launch: LaunchLabels<'_>, stage: &'static str, elapsed: Duration);
+}
+
+/// What a start is, as the stage histogram labels it (§15.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchLabels<'a> {
+    /// Organization that owns the workload.
+    pub org: &'a str,
+    /// Agent the workload executes.
+    pub agent: &'a str,
+    /// One of [`LAUNCH_WORKLOADS`].
+    pub workload: &'static str,
+}
+
+/// The `workload` label of a start (§15.4):
+/// - `task`: a one-shot task's pod;
+/// - `session`: a session pod with nothing to restore (a new session, or a
+///   relaunch of one that never saved a workspace);
+/// - `resume`: a session pod that restores a saved workspace or a journal
+///   before the agent starts.
+pub const LAUNCH_WORKLOADS: [&str; 3] = ["task", "session", "resume"];
+
+impl<'a> LaunchLabels<'a> {
+    /// The labels of the start `spec` describes.
+    pub fn of(spec: &'a LaunchSpec) -> Self {
+        let workload = match spec.target.workload {
+            daimyo_types::workload::Workload::Task(_) => "task",
+            daimyo_types::workload::Workload::Session(_)
+                if spec.restore.is_some() || spec.journal_restore.is_some() =>
+            {
+                "resume"
+            }
+            daimyo_types::workload::Workload::Session(_) => "session",
+        };
+        Self {
+            org: spec.target.org.as_str(),
+            agent: spec.target.agent.as_str(),
+            workload,
+        }
+    }
 }
 
 /// The stages of a Kata start, in order (§15.4):
@@ -255,10 +294,7 @@ impl Backend for KataPodBackend {
             agent_port: self.cfg.agent_port,
             deadline: spec.deadline,
         };
-        match self
-            .launch(&objects, &handle, spec.target.org.as_str())
-            .await
-        {
+        match self.launch(&objects, &handle, LaunchLabels::of(spec)).await {
             Ok(url) => Ok((
                 Handle(serde_json::to_value(&handle).expect("handle serializes")),
                 url,
@@ -666,7 +702,7 @@ impl KataPodBackend {
         &self,
         objects: &manifest::TaskObjects,
         handle: &PodHandle,
-        org: &str,
+        labels: LaunchLabels<'_>,
     ) -> Result<Url, LaunchError> {
         let mut clock = StageClock::new(Instant::now());
         let namespace = &handle.namespace;
@@ -710,7 +746,7 @@ impl KataPodBackend {
         let url = self.wait_ready(handle, &mut clock).await?;
         if let Some(observer) = &self.observer {
             for (stage, elapsed) in clock.stages(Instant::now()) {
-                observer.launch_stage(org, stage, elapsed);
+                observer.launch_stage(labels, stage, elapsed);
             }
         }
         Ok(url)

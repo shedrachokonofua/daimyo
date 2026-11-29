@@ -8658,6 +8658,13 @@ async fn a_message_driven_cold_resume_records_one_observation_and_hot_turns_none
         !body.contains("trigger=\"warm\""),
         "no warm-triggered resume happened:\n{body}"
     );
+    // The same resume, stage by stage: a message resume reports all three.
+    for stage in ["claim", "launch", "first_event"] {
+        let sample = format!(
+            "daimyo_session_cold_resume_stage_seconds_count{{agent=\"marrow\",org=\"seven30\",stage=\"{stage}\",trigger=\"message\"}} 1"
+        );
+        assert!(body.contains(&sample), "missing {sample} in:\n{body}");
+    }
     // A hot turn on the now-warm pod: nothing more is recorded.
     send(&sessions, &harness, &created.id, 3).await;
     until_turn(&harness, &created.id, |turn| {
@@ -8725,6 +8732,17 @@ async fn a_warm_triggered_cold_resume_records_warm_at_pod_ready() {
     assert!(
         !body.contains("trigger=\"message\""),
         "no message-triggered resume happened:\n{body}"
+    );
+    // A `:warm` resume ends with the pod ready: no `first_event` stage.
+    for stage in ["claim", "launch"] {
+        let sample = format!(
+            "daimyo_session_cold_resume_stage_seconds_count{{agent=\"marrow\",org=\"seven30\",stage=\"{stage}\",trigger=\"warm\"}} 1"
+        );
+        assert!(body.contains(&sample), "missing {sample} in:\n{body}");
+    }
+    assert!(
+        !body.contains("stage=\"first_event\""),
+        "a warm resume has no first event:\n{body}"
     );
     shutdown.cancel();
     engine.await.expect("stops");

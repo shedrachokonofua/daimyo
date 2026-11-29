@@ -74,6 +74,12 @@ struct ColdResume {
     trigger: String,
     /// The `workspace` label: the restored workspace's saved size bucket.
     workspace: &'static str,
+    /// When this supervisor started the launch that serves the resume: the
+    /// end of the `claim` stage and the start of `launch`.
+    claimed: Instant,
+    /// When the resumed pod was ready: the end of `launch` and the start of
+    /// `first_event`. `None` until then.
+    ready: Option<Instant>,
 }
 
 /// The `workspace` label of a cold resume (§15.4), from the size the restore
@@ -906,6 +912,9 @@ impl Guard {
             self.compiled = load_compiled(&mut tx, &self.row).await?;
             self.pod_revision = self.row.revision.clone();
         }
+        // Where this launch spends its time (§15.4): `prepare` runs from here
+        // to the backend call, `total` to the pod being ready.
+        let launch_started = Instant::now();
         let journal_manifest = self.journal_manifest().await;
         let journal_restore = match &journal_manifest {
             Some(manifest) => {
@@ -953,14 +962,26 @@ impl Guard {
         if self.cold_resume.is_none()
             && let (Some(warmed_at), Some(trigger)) = (self.row.warmed_at, &self.row.warm_trigger)
         {
-            self.cold_resume = Some(ColdResume {
+            let resume = ColdResume {
                 warmed_at,
                 trigger: trigger.clone(),
                 workspace: restored_bucket(
                     journal_restore.as_ref().and(journal_manifest.as_ref()),
                     &self.row,
                 ),
-            });
+                claimed: Instant::now(),
+                ready: None,
+            };
+            // Once per resume: a launch retry keeps this span, so `launch`
+            // takes the retries and `claim` only the wait for a supervisor.
+            self.observe_cold_resume_stage(
+                &resume,
+                "claim",
+                (Utc::now() - warmed_at)
+                    .to_std()
+                    .map_or(0.0, |span| span.as_secs_f64()),
+            );
+            self.cold_resume = Some(resume);
         }
         let (inputs, presigned) = self.next_turn_inputs().await?;
         let (set, grants_expire) = match self.mint_set().await {
@@ -1058,6 +1079,7 @@ impl Guard {
             generation.as_deref(),
         )?;
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec).await?;
+        let prepared = Instant::now();
         let (handle, url) = match self.deps.backend.start(&spec).await {
             Ok(started) => started,
             Err(err @ daimyo_launcher::LaunchError::Restore { .. }) => {
@@ -1118,6 +1140,20 @@ impl Guard {
                 return Ok(None);
             }
         };
+        // The backend reported its own stages; these two bracket them, as
+        // the task supervisor's do. A failed attempt records nothing, so
+        // `total` is the attempt that reached readiness, not its retries.
+        let labels = daimyo_launcher::LaunchLabels::of(&spec);
+        self.deps.metrics.observe_launch_stage(
+            labels,
+            "prepare",
+            prepared.duration_since(launch_started).as_secs_f64(),
+        );
+        self.deps.metrics.observe_launch_stage(
+            labels,
+            "total",
+            launch_started.elapsed().as_secs_f64(),
+        );
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -1194,6 +1230,15 @@ impl Guard {
         // session held is superseded now.
         self.grants_set = Some(set.id);
         self.revoke_superseded().await;
+        // The resumed pod is ready: `launch` ends here for either trigger.
+        if let Some(resume) = &mut self.cold_resume {
+            let now = Instant::now();
+            resume.ready = Some(now);
+            let launch = now.duration_since(resume.claimed).as_secs_f64();
+            if let Some(resume) = &self.cold_resume {
+                self.observe_cold_resume_stage(resume, "launch", launch);
+            }
+        }
         // A `:warm` resume ends with the pod ready (§15.4); a message resume
         // stays armed until its first turn's first agent event.
         if let Some(resume) = self
@@ -1418,6 +1463,17 @@ impl Guard {
             &self.row.org_id,
             &resume.trigger,
             resume.workspace,
+            seconds,
+        );
+    }
+
+    /// Records one stage of the cold resume this supervisor served (§15.4).
+    fn observe_cold_resume_stage(&self, resume: &ColdResume, stage: &str, seconds: f64) {
+        self.deps.metrics.observe_cold_resume_stage(
+            &self.row.org_id,
+            &self.row.agent,
+            &resume.trigger,
+            stage,
             seconds,
         );
     }
@@ -1719,6 +1775,13 @@ impl Guard {
                             // The resumed pod's first agent event ends a
                             // message-triggered cold resume (§15.4).
                             if let Some(resume) = self.cold_resume.take() {
+                                if let Some(ready) = resume.ready {
+                                    self.observe_cold_resume_stage(
+                                        &resume,
+                                        "first_event",
+                                        ready.elapsed().as_secs_f64(),
+                                    );
+                                }
                                 self.observe_cold_resume(&resume);
                             }
                             if let daimyo_types::contract::AgentEvent::Checkpoint { label, state } = &event {

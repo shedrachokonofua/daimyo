@@ -97,6 +97,32 @@ fn pod_at(now: DateTime<Utc>) -> Value {
 }
 
 #[test]
+fn launch_labels_name_the_agent_and_the_workload() {
+    use daimyo_types::ids::SessionId;
+
+    use crate::LaunchLabels;
+
+    let task = spec();
+    assert_eq!(
+        LaunchLabels::of(&task),
+        LaunchLabels {
+            org: "seven30",
+            agent: "marrow",
+            workload: "task",
+        }
+    );
+    // A session pod is `session` until it has something to restore.
+    let mut session = spec();
+    session.target.workload = Workload::Session(SessionId::new(TASK).unwrap());
+    assert_eq!(LaunchLabels::of(&session).workload, "session");
+    session.restore = Some(Url::parse("https://example.invalid/workspace.tar.zst").unwrap());
+    assert_eq!(LaunchLabels::of(&session).workload, "resume");
+    for labels in [LaunchLabels::of(&task), LaunchLabels::of(&session)] {
+        assert!(crate::LAUNCH_WORKLOADS.contains(&labels.workload));
+    }
+}
+
+#[test]
 fn the_task_pod_matches_the_spec() {
     let pod = pod_at("2026-10-06T20:15:00Z".parse().unwrap());
     insta::assert_yaml_snapshot!("task-pod", pod);

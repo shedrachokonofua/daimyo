@@ -479,14 +479,14 @@ impl Supervisor {
         };
         // Where a launch that reached readiness spent its time (§15.4): the
         // backend reports its own stages, and these two bracket them.
-        let org = self.context.org.as_str();
+        let labels = daimyo_launcher::LaunchLabels::of(&spec);
         self.deps.metrics.observe_launch_stage(
-            org,
+            labels,
             "prepare",
             prepared.duration_since(launch_started).as_secs_f64(),
         );
         self.deps.metrics.observe_launch_stage(
-            org,
+            labels,
             "total",
             launch_started.elapsed().as_secs_f64(),
         );
