@@ -91,6 +91,7 @@ pub async fn create_task(
             Err(problem) => return crate::problem_response(problem),
         };
     let request = CreateTask {
+        memory: body.memory,
         org: path.org,
         project: path.project,
         agent: path.agent,

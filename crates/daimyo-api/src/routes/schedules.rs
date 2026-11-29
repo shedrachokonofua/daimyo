@@ -539,11 +539,22 @@ async fn run_now(state: &ApiState, row: &ScheduleRow) -> Response {
             Ok(agent) => agent,
             Err(err) => return crate::problem_response(bad(err.to_string())),
         };
+        // A run asked for now holds what a fire of the schedule would.
+        let declared: Vec<daimyo_types::memory::MemoryMount> =
+            match serde_json::from_value(row.memory.clone()) {
+                Ok(declared) => declared,
+                Err(err) => {
+                    return crate::problem_response(bad(format!(
+                        "the schedule's memory list does not read: {err}"
+                    )));
+                }
+            };
         match state
             .admission()
-            .create_task(
+            .create_task_declared(
                 &principal,
                 &daimyo_engine::CreateTask {
+                    memory: Vec::new(),
                     org,
                     project,
                     agent,
@@ -559,6 +570,7 @@ async fn run_now(state: &ApiState, row: &ScheduleRow) -> Response {
                     background: false,
                     parent_tool_call_id: None,
                 },
+                &declared,
             )
             .await
         {

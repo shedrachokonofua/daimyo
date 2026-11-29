@@ -55,6 +55,51 @@ spec:
                       nullable: true
                       pattern: ^[0-9]+(s|m|h|d)$
                       type: string
+                    memory:
+                      description: |-
+                        The memory stores an agent schedule's tasks hold, beside the ones the agent's spec
+                        lists (SPEC-0004). Nobody creates such a task with a request, so the
+                        schedule names them.
+                      items:
+                        description: |-
+                          One store a workload holds (§11c.3): an entry of `Agent.spec.memory`,
+                          which every task and session of the agent gets, or a store the caller
+                          attached when it created the workload (SPEC-0004).
+                        properties:
+                          access:
+                            default: write
+                            description: Whether the agent may write the mount.
+                            enum:
+                            - read
+                            - write
+                            type: string
+                          description:
+                            description: |-
+                              The former name of `instructions`, read when that is absent
+                              ([`MemoryMount::guidance`]). What a store holds is the store's own
+                              description now (SPEC-0004).
+                            nullable: true
+                            type: string
+                          instructions:
+                            description: |-
+                              How to use the store in this workload; shown to the agent beside the
+                              store's own description.
+                            nullable: true
+                            type: string
+                          scope:
+                            description: |-
+                              Removed (SPEC-0004). `shared` is accepted and means nothing; a spec
+                              that says `perUser` is refused, and a pinned revision compiled before
+                              the removal mounts nothing for it ([`MemoryMount::is_legacy_per_user`]).
+                            nullable: true
+                            type: string
+                          store:
+                            description: The store's name, unique inside the org.
+                            type: string
+                        required:
+                        - store
+                        type: object
+                      type: array
                     name:
                       description: Schedule name, unique within its owner.
                       type: string
@@ -147,6 +192,51 @@ spec:
                         input:
                           description: CEL expression building the task input.
                           type: string
+                        memory:
+                          description: |-
+                            The memory stores its task holds, beside the ones the agent's spec
+                            lists (SPEC-0004). Nobody creates such a task with a request, so the
+                            step names them.
+                          items:
+                            description: |-
+                              One store a workload holds (§11c.3): an entry of `Agent.spec.memory`,
+                              which every task and session of the agent gets, or a store the caller
+                              attached when it created the workload (SPEC-0004).
+                            properties:
+                              access:
+                                default: write
+                                description: Whether the agent may write the mount.
+                                enum:
+                                - read
+                                - write
+                                type: string
+                              description:
+                                description: |-
+                                  The former name of `instructions`, read when that is absent
+                                  ([`MemoryMount::guidance`]). What a store holds is the store's own
+                                  description now (SPEC-0004).
+                                nullable: true
+                                type: string
+                              instructions:
+                                description: |-
+                                  How to use the store in this workload; shown to the agent beside the
+                                  store's own description.
+                                nullable: true
+                                type: string
+                              scope:
+                                description: |-
+                                  Removed (SPEC-0004). `shared` is accepted and means nothing; a spec
+                                  that says `perUser` is refused, and a pinned revision compiled before
+                                  the removal mounts nothing for it ([`MemoryMount::is_legacy_per_user`]).
+                                nullable: true
+                                type: string
+                              store:
+                                description: The store's name, unique inside the org.
+                                type: string
+                            required:
+                            - store
+                            type: object
+                          type: array
                         operation:
                           description: Operation of that agent.
                           type: string
@@ -210,6 +300,51 @@ spec:
                               input:
                                 description: CEL expression building the task input.
                                 type: string
+                              memory:
+                                description: |-
+                                  The memory stores its task holds, beside the ones the agent's spec
+                                  lists (SPEC-0004). Nobody creates such a task with a request, so the
+                                  step names them.
+                                items:
+                                  description: |-
+                                    One store a workload holds (§11c.3): an entry of `Agent.spec.memory`,
+                                    which every task and session of the agent gets, or a store the caller
+                                    attached when it created the workload (SPEC-0004).
+                                  properties:
+                                    access:
+                                      default: write
+                                      description: Whether the agent may write the mount.
+                                      enum:
+                                      - read
+                                      - write
+                                      type: string
+                                    description:
+                                      description: |-
+                                        The former name of `instructions`, read when that is absent
+                                        ([`MemoryMount::guidance`]). What a store holds is the store's own
+                                        description now (SPEC-0004).
+                                      nullable: true
+                                      type: string
+                                    instructions:
+                                      description: |-
+                                        How to use the store in this workload; shown to the agent beside the
+                                        store's own description.
+                                      nullable: true
+                                      type: string
+                                    scope:
+                                      description: |-
+                                        Removed (SPEC-0004). `shared` is accepted and means nothing; a spec
+                                        that says `perUser` is refused, and a pinned revision compiled before
+                                        the removal mounts nothing for it ([`MemoryMount::is_legacy_per_user`]).
+                                      nullable: true
+                                      type: string
+                                    store:
+                                      description: The store's name, unique inside the org.
+                                      type: string
+                                  required:
+                                  - store
+                                  type: object
+                                type: array
                               operation:
                                 description: Operation of that agent.
                                 type: string
@@ -443,6 +578,51 @@ spec:
                                   input:
                                     description: CEL expression building the task input.
                                     type: string
+                                  memory:
+                                    description: |-
+                                      The memory stores its task holds, beside the ones the agent's spec
+                                      lists (SPEC-0004). Nobody creates such a task with a request, so the
+                                      step names them.
+                                    items:
+                                      description: |-
+                                        One store a workload holds (§11c.3): an entry of `Agent.spec.memory`,
+                                        which every task and session of the agent gets, or a store the caller
+                                        attached when it created the workload (SPEC-0004).
+                                      properties:
+                                        access:
+                                          default: write
+                                          description: Whether the agent may write the mount.
+                                          enum:
+                                          - read
+                                          - write
+                                          type: string
+                                        description:
+                                          description: |-
+                                            The former name of `instructions`, read when that is absent
+                                            ([`MemoryMount::guidance`]). What a store holds is the store's own
+                                            description now (SPEC-0004).
+                                          nullable: true
+                                          type: string
+                                        instructions:
+                                          description: |-
+                                            How to use the store in this workload; shown to the agent beside the
+                                            store's own description.
+                                          nullable: true
+                                          type: string
+                                        scope:
+                                          description: |-
+                                            Removed (SPEC-0004). `shared` is accepted and means nothing; a spec
+                                            that says `perUser` is refused, and a pinned revision compiled before
+                                            the removal mounts nothing for it ([`MemoryMount::is_legacy_per_user`]).
+                                          nullable: true
+                                          type: string
+                                        store:
+                                          description: The store's name, unique inside the org.
+                                          type: string
+                                      required:
+                                      - store
+                                      type: object
+                                    type: array
                                   operation:
                                     description: Operation of that agent.
                                     type: string
@@ -684,6 +864,51 @@ spec:
                                   input:
                                     description: CEL expression building the task input.
                                     type: string
+                                  memory:
+                                    description: |-
+                                      The memory stores its task holds, beside the ones the agent's spec
+                                      lists (SPEC-0004). Nobody creates such a task with a request, so the
+                                      step names them.
+                                    items:
+                                      description: |-
+                                        One store a workload holds (§11c.3): an entry of `Agent.spec.memory`,
+                                        which every task and session of the agent gets, or a store the caller
+                                        attached when it created the workload (SPEC-0004).
+                                      properties:
+                                        access:
+                                          default: write
+                                          description: Whether the agent may write the mount.
+                                          enum:
+                                          - read
+                                          - write
+                                          type: string
+                                        description:
+                                          description: |-
+                                            The former name of `instructions`, read when that is absent
+                                            ([`MemoryMount::guidance`]). What a store holds is the store's own
+                                            description now (SPEC-0004).
+                                          nullable: true
+                                          type: string
+                                        instructions:
+                                          description: |-
+                                            How to use the store in this workload; shown to the agent beside the
+                                            store's own description.
+                                          nullable: true
+                                          type: string
+                                        scope:
+                                          description: |-
+                                            Removed (SPEC-0004). `shared` is accepted and means nothing; a spec
+                                            that says `perUser` is refused, and a pinned revision compiled before
+                                            the removal mounts nothing for it ([`MemoryMount::is_legacy_per_user`]).
+                                          nullable: true
+                                          type: string
+                                        store:
+                                          description: The store's name, unique inside the org.
+                                          type: string
+                                      required:
+                                      - store
+                                      type: object
+                                    type: array
                                   operation:
                                     description: Operation of that agent.
                                     type: string
@@ -909,6 +1134,51 @@ spec:
                             input:
                               description: CEL expression building the task input.
                               type: string
+                            memory:
+                              description: |-
+                                The memory stores its task holds, beside the ones the agent's spec
+                                lists (SPEC-0004). Nobody creates such a task with a request, so the
+                                step names them.
+                              items:
+                                description: |-
+                                  One store a workload holds (§11c.3): an entry of `Agent.spec.memory`,
+                                  which every task and session of the agent gets, or a store the caller
+                                  attached when it created the workload (SPEC-0004).
+                                properties:
+                                  access:
+                                    default: write
+                                    description: Whether the agent may write the mount.
+                                    enum:
+                                    - read
+                                    - write
+                                    type: string
+                                  description:
+                                    description: |-
+                                      The former name of `instructions`, read when that is absent
+                                      ([`MemoryMount::guidance`]). What a store holds is the store's own
+                                      description now (SPEC-0004).
+                                    nullable: true
+                                    type: string
+                                  instructions:
+                                    description: |-
+                                      How to use the store in this workload; shown to the agent beside the
+                                      store's own description.
+                                    nullable: true
+                                    type: string
+                                  scope:
+                                    description: |-
+                                      Removed (SPEC-0004). `shared` is accepted and means nothing; a spec
+                                      that says `perUser` is refused, and a pinned revision compiled before
+                                      the removal mounts nothing for it ([`MemoryMount::is_legacy_per_user`]).
+                                    nullable: true
+                                    type: string
+                                  store:
+                                    description: The store's name, unique inside the org.
+                                    type: string
+                                required:
+                                - store
+                                type: object
+                              type: array
                             operation:
                               description: Operation of that agent.
                               type: string
@@ -1134,6 +1404,51 @@ spec:
                                     input:
                                       description: CEL expression building the task input.
                                       type: string
+                                    memory:
+                                      description: |-
+                                        The memory stores its task holds, beside the ones the agent's spec
+                                        lists (SPEC-0004). Nobody creates such a task with a request, so the
+                                        step names them.
+                                      items:
+                                        description: |-
+                                          One store a workload holds (§11c.3): an entry of `Agent.spec.memory`,
+                                          which every task and session of the agent gets, or a store the caller
+                                          attached when it created the workload (SPEC-0004).
+                                        properties:
+                                          access:
+                                            default: write
+                                            description: Whether the agent may write the mount.
+                                            enum:
+                                            - read
+                                            - write
+                                            type: string
+                                          description:
+                                            description: |-
+                                              The former name of `instructions`, read when that is absent
+                                              ([`MemoryMount::guidance`]). What a store holds is the store's own
+                                              description now (SPEC-0004).
+                                            nullable: true
+                                            type: string
+                                          instructions:
+                                            description: |-
+                                              How to use the store in this workload; shown to the agent beside the
+                                              store's own description.
+                                            nullable: true
+                                            type: string
+                                          scope:
+                                            description: |-
+                                              Removed (SPEC-0004). `shared` is accepted and means nothing; a spec
+                                              that says `perUser` is refused, and a pinned revision compiled before
+                                              the removal mounts nothing for it ([`MemoryMount::is_legacy_per_user`]).
+                                            nullable: true
+                                            type: string
+                                          store:
+                                            description: The store's name, unique inside the org.
+                                            type: string
+                                        required:
+                                        - store
+                                        type: object
+                                      type: array
                                     operation:
                                       description: Operation of that agent.
                                       type: string
@@ -1387,6 +1702,51 @@ spec:
                               input:
                                 description: CEL expression building the task input.
                                 type: string
+                              memory:
+                                description: |-
+                                  The memory stores its task holds, beside the ones the agent's spec
+                                  lists (SPEC-0004). Nobody creates such a task with a request, so the
+                                  step names them.
+                                items:
+                                  description: |-
+                                    One store a workload holds (§11c.3): an entry of `Agent.spec.memory`,
+                                    which every task and session of the agent gets, or a store the caller
+                                    attached when it created the workload (SPEC-0004).
+                                  properties:
+                                    access:
+                                      default: write
+                                      description: Whether the agent may write the mount.
+                                      enum:
+                                      - read
+                                      - write
+                                      type: string
+                                    description:
+                                      description: |-
+                                        The former name of `instructions`, read when that is absent
+                                        ([`MemoryMount::guidance`]). What a store holds is the store's own
+                                        description now (SPEC-0004).
+                                      nullable: true
+                                      type: string
+                                    instructions:
+                                      description: |-
+                                        How to use the store in this workload; shown to the agent beside the
+                                        store's own description.
+                                      nullable: true
+                                      type: string
+                                    scope:
+                                      description: |-
+                                        Removed (SPEC-0004). `shared` is accepted and means nothing; a spec
+                                        that says `perUser` is refused, and a pinned revision compiled before
+                                        the removal mounts nothing for it ([`MemoryMount::is_legacy_per_user`]).
+                                      nullable: true
+                                      type: string
+                                    store:
+                                      description: The store's name, unique inside the org.
+                                      type: string
+                                  required:
+                                  - store
+                                  type: object
+                                type: array
                               operation:
                                 description: Operation of that agent.
                                 type: string

@@ -1682,44 +1682,39 @@ fn a_service_writes_under_its_own_person_prefix() {
     assert!(!other.allowed, "{other:?}");
 }
 
-/// §11c.3: a per-user memory namespace is `users/<person>`, the bare name the
-/// files use, so a user or service reaches only the directory of its own
-/// person. A `user:` sub is not a person and names no directory of the user's.
-/// The shared namespace (the empty string) is everyone's.
+/// §11c.3, SPEC-0004: a store with an owner is that person's alone. The owner
+/// is the bare name the files use, so a `user:` sub names nobody's store. A
+/// store with no owner is everyone's. Attaching follows the same rule.
 #[test]
-fn a_person_reaches_only_its_own_memory_namespace() {
+fn a_person_reaches_only_its_own_memory_stores() {
     let authz = authorizer(&[]);
-    let store = |namespace: &str| Resource::MemoryStore {
+    let store = |owner: &str| Resource::MemoryStore {
         org: org("seven30"),
         project: project("marrow"),
         name: "notes".to_owned(),
-        namespace: namespace.to_owned(),
+        owner: owner.to_owned(),
     };
-    for action in [Action::MemoryRead, Action::MemoryWrite] {
-        let own = authz.evaluate(&request(
-            user("seven30", "ada", &[]),
-            action,
-            store("users/ada"),
-        ));
+    for action in [
+        Action::MemoryRead,
+        Action::MemoryWrite,
+        Action::MemoryAttach,
+    ] {
+        let own = authz.evaluate(&request(user("seven30", "ada", &[]), action, store("ada")));
         assert!(own.allowed, "{action:?} on the caller's own: {own:?}");
         let shared = authz.evaluate(&request(user("seven30", "ada", &[]), action, store("")));
         assert!(shared.allowed, "{action:?} on the shared: {shared:?}");
-        let other = authz.evaluate(&request(
-            user("seven30", "ada", &[]),
-            action,
-            store("users/bob"),
-        ));
+        let other = authz.evaluate(&request(user("seven30", "ada", &[]), action, store("bob")));
         assert!(!other.allowed, "{action:?} on bob's: {other:?}");
         let sub = authz.evaluate(&request(
             user("seven30", "ada", &[]),
             action,
-            store("users/user:ada"),
+            store("user:ada"),
         ));
         assert!(!sub.allowed, "{action:?} on the sub spelling: {sub:?}");
         let service_own = authz.evaluate(&request(
             service("seven30", "ci:marrow"),
             action,
-            store("users/ci:marrow"),
+            store("ci:marrow"),
         ));
         assert!(
             service_own.allowed,
@@ -1728,7 +1723,7 @@ fn a_person_reaches_only_its_own_memory_namespace() {
         let service_other = authz.evaluate(&request(
             service("seven30", "ci:marrow"),
             action,
-            store("users/ada"),
+            store("ada"),
         ));
         assert!(
             !service_other.allowed,

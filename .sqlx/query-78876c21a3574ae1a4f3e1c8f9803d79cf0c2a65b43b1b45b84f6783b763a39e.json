@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT path, sha256 AS \"sha256!\" FROM memory_documents\n        WHERE org_id = $1 AND store = $2 AND namespace = $3\n          AND NOT deleted AND sha256 IS NOT NULL\n        ORDER BY path\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "path"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "sha256!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "sha256"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "78876c21a3574ae1a4f3e1c8f9803d79cf0c2a65b43b1b45b84f6783b763a39e"
+}

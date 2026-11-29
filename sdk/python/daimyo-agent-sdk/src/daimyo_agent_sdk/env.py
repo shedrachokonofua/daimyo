@@ -45,9 +45,10 @@ class MemoryMount:
     holding the store's documents as ordinary files. Daimyo versions what the
     agent leaves there and, when ``access`` is ``write``, the sidecar writes
     the changes back at the end of the task or turn, so a later task or
-    session of the same agent reads them. ``scope`` says whose documents
-    those are: ``shared`` is the whole store, ``perUser`` the caller's own
-    directory under it.
+    session reads them. ``scope`` is always ``shared``: a mount is a whole
+    store (SPEC-0004). ``description`` is what the store holds, as the store
+    says, and ``instructions`` how to use it in this task or session, as
+    whoever attached it says.
     """
 
     store: str
@@ -55,6 +56,7 @@ class MemoryMount:
     access: Literal["read", "write"]
     scope: Literal["shared", "perUser"]
     description: str | None = None
+    instructions: str | None = None
 
     @classmethod
     def parse(cls, entry: Any) -> MemoryMount | None:
@@ -66,12 +68,14 @@ class MemoryMount:
         access = entry.get("access")
         scope = entry.get("scope")
         description = entry.get("description")
+        instructions = entry.get("instructions")
         if (
             not isinstance(store, str)
             or not isinstance(path, str)
             or access not in ("read", "write")
             or scope not in ("shared", "perUser")
             or not (description is None or isinstance(description, str))
+            or not (instructions is None or isinstance(instructions, str))
         ):
             return None
         return cls(
@@ -80,6 +84,7 @@ class MemoryMount:
             access=access,
             scope=scope,
             description=description,
+            instructions=instructions,
         )
 
 

@@ -1190,7 +1190,7 @@ async fn compiled_revision(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Comp
 /// The pod's last writes must reach the store before the grants that let it
 /// write are gone, so every terminal path runs this once before [`revoke`].
 /// A task whose pod mounts no memory (`grants.memory` is set at launch
-/// exactly when the compiled revision declares mounts and they resolve) or
+/// exactly when the task holds a store and its mounts resolve) or
 /// that never recorded a backend handle is a no-op: there is nothing to sync
 /// and no sidecar to ask. Failures are logged and metered inside
 /// [`crate::memory::sync_mount`] and never block the revocation.
@@ -1203,9 +1203,6 @@ async fn sync_memory(deps: &Arc<EngineDeps>, row: &TaskRow, compiled: Option<&Co
     let Some(compiled) = compiled else {
         return;
     };
-    if compiled.memory.is_empty() {
-        return;
-    }
     let Some(handle) = row.backend_handle.clone() else {
         return;
     };
@@ -1213,6 +1210,13 @@ async fn sync_memory(deps: &Arc<EngineDeps>, row: &TaskRow, compiled: Option<&Co
         warn!(task_id = %row.id, "memory sync skipped: the org is unreadable");
         return;
     };
+    let Ok(task) = row.task_id() else {
+        warn!(task_id = %row.id, "memory sync skipped: the task id is unreadable");
+        return;
+    };
+    if !crate::memory::holds_memory(deps, &org, &compiled.memory, &Workload::Task(task)).await {
+        return;
+    }
     crate::memory::sync_mount(deps, &org, &daimyo_launcher::Handle(handle)).await;
 }
 /// The task context the dream hook sees (§11c.3).

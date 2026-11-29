@@ -933,11 +933,13 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
         principal: &daimyo_types::principal::Principal,
         req: daimyo_workflow::CreateTaskRequest,
     ) -> Result<daimyo_workflow::TaskRef, daimyo_types::problem::Problem> {
+        let declared = req.memory;
         let view = self
             .admission
-            .create_task(
+            .create_task_declared(
                 principal,
                 &daimyo_engine::CreateTask {
+                    memory: Vec::new(),
                     org: req.org,
                     project: req.project,
                     agent: req.agent,
@@ -953,6 +955,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
                     background: false,
                     parent_tool_call_id: None,
                 },
+                &declared,
             )
             .await?;
         Ok(daimyo_workflow::TaskRef { id: view.id })

@@ -19,7 +19,6 @@
 use chrono::{DateTime, Utc};
 use daimyo_store::agents as agent_rows;
 use daimyo_store::transcripts as rows;
-use daimyo_types::memory::{MemoryScope, namespace_of};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use serde::Serialize;
@@ -524,23 +523,21 @@ async fn circle(deps: &EngineDeps, principal: &Principal) -> Result<Option<Vec<S
             .await
             .map_err(unavailable)?
     };
-    let own: Vec<(String, MemoryScope)> = agents
-        .iter()
-        .find(|row| row.project == project.as_str() && row.name == agent.as_str())
-        .map(|row| mounts(&row.spec))
-        .unwrap_or_default();
+    // What the workload holds decides its circle (SPEC-0004): the stores its
+    // agent's spec lists and the ones attached to it.
+    let own: Vec<String> = crate::memory::principal_mounts(deps, principal)
+        .await?
+        .into_iter()
+        .map(|mount| mount.store)
+        .collect();
     if own.is_empty() {
         return Err(invalid(format!(
             "agent {agent} mounts no memory store, so it has no past conversations to recall"
         )));
     }
-    let caller = caller_sub(principal);
     let mut readable: Vec<String> = Vec::new();
-    for (store, scope) in own {
-        let Some(namespace) = namespace_of(scope, caller.as_deref()) else {
-            continue;
-        };
-        match crate::memory::authorize_read(deps, principal, &store, &namespace).await {
+    for store in own {
+        match crate::memory::authorize_read(deps, principal, &store, "").await {
             Ok(()) => readable.push(store),
             // A store policy keeps from the task, or one nobody has created
             // yet, adds nobody to the circle.
@@ -557,34 +554,45 @@ async fn circle(deps: &EngineDeps, principal: &Principal) -> Result<Option<Vec<S
             "agent {agent} may read none of the memory stores it mounts, so it may not search the conversations they are made from"
         )));
     }
-    Ok(Some(
-        agents
-            .iter()
-            .filter(|row| row.project == project.as_str())
-            .filter(|row| {
-                mounts(&row.spec)
-                    .iter()
-                    .any(|(store, _)| readable.contains(store))
-            })
-            .map(|row| row.name.clone())
-            .collect(),
-    ))
+    // The circle: the agents whose spec lists one of those stores, and the
+    // agents with a workload that attached one.
+    let mut circle: Vec<String> = agents
+        .iter()
+        .filter(|row| row.project == project.as_str())
+        .filter(|row| {
+            mounts(&row.spec)
+                .iter()
+                .any(|store| readable.contains(store))
+        })
+        .map(|row| row.name.clone())
+        .collect();
+    let attached = {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        daimyo_store::memory::attached_agents(&mut tx, org.as_str(), project.as_str(), &readable)
+            .await
+            .map_err(unavailable)?
+    };
+    for agent in attached {
+        if !circle.contains(&agent) {
+            circle.push(agent);
+        }
+    }
+    Ok(Some(circle))
 }
 
-/// The stores a mirrored `Agent` spec mounts, each with its scope.
-fn mounts(spec: &Value) -> Vec<(String, MemoryScope)> {
+/// The stores a mirrored `Agent` spec lists for every workload. A mount that
+/// still says `perUser` named a directory per caller and lists nothing.
+fn mounts(spec: &Value) -> Vec<String> {
     spec.get("memory")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|mount| {
-            let store = mount.get("store").and_then(Value::as_str)?;
-            let scope = match mount.get("scope").and_then(Value::as_str) {
-                Some("perUser") => MemoryScope::PerUser,
-                _ => MemoryScope::Shared,
-            };
-            Some((store.to_owned(), scope))
+        .filter(|mount| {
+            mount.get("scope").and_then(Value::as_str)
+                != Some(daimyo_types::memory::LEGACY_PER_USER_SCOPE)
         })
+        .filter_map(|mount| mount.get("store").and_then(Value::as_str))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -695,16 +703,12 @@ mod tests {
     }
 
     #[test]
-    fn the_stores_an_agent_mounts_are_read_from_its_spec_with_their_scope() {
+    fn the_stores_an_agent_lists_are_read_from_its_spec() {
+        // A mount that still says `perUser` named a directory per caller: it
+        // lists no store of its own.
         let spec =
             json!({"memory": [{"store": "personal", "scope": "perUser"}, {"store": "team"}]});
-        assert_eq!(
-            mounts(&spec),
-            [
-                ("personal".to_owned(), MemoryScope::PerUser),
-                ("team".to_owned(), MemoryScope::Shared),
-            ]
-        );
+        assert_eq!(mounts(&spec), ["team".to_owned()]);
         assert!(mounts(&json!({"memory": []})).is_empty());
         assert!(mounts(&json!({})).is_empty());
     }

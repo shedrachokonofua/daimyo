@@ -54,6 +54,8 @@ async fn fresh_store() -> TestStore {
 struct RecordingLauncher {
     starts: std::sync::Mutex<Vec<String>>,
     accepted: tokio::sync::Mutex<Vec<(Principal, serde_json::Value, TriggerInfo)>>,
+    /// The memory stores each start named for its task.
+    memory: std::sync::Mutex<Vec<Vec<daimyo_types::memory::MemoryMount>>>,
 }
 
 impl RecordingLauncher {
@@ -61,6 +63,7 @@ impl RecordingLauncher {
         Arc::new(Self {
             starts: std::sync::Mutex::new(Vec::new()),
             accepted: tokio::sync::Mutex::new(Vec::new()),
+            memory: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -81,6 +84,7 @@ impl TaskLauncher for RecordingLauncher {
             req.input.clone(),
             req.trigger.clone(),
         ));
+        self.memory.lock().expect("lock").push(req.memory);
         self.starts.lock().expect("lock").push(req.idempotency_key);
         Ok(TaskRef {
             id: daimyo_types::ids::TaskId::generate(),
@@ -249,6 +253,7 @@ async fn seed(store: &Store, name: &str, cron: &str, paused: bool, next: DateTim
         "echo",
         "marrow",
         &[NewSchedule {
+            memory: serde_json::json!([]),
             name: name.to_owned(),
             cron: cron.to_owned(),
             timezone: "UTC".to_owned(),
@@ -327,6 +332,52 @@ async fn two_loops_fire_one_slot_once() {
         .expect("again");
     assert_eq!(again, 0);
     assert_eq!(launcher.starts().len(), 1);
+}
+
+/// A schedule's task is created by no request, so the schedule names the
+/// memory stores it holds (SPEC-0004) and every fire carries them.
+#[tokio::test]
+async fn a_fire_carries_the_stores_its_schedule_names() {
+    let fresh = fresh_store().await;
+    let mut tx = fresh.store.engine_tx().await.expect("tx");
+    schedules::replace_owner(
+        &mut tx,
+        ORG,
+        KIND_AGENT,
+        "echo",
+        "marrow",
+        &[NewSchedule {
+            memory: serde_json::json!([
+                { "store": "handbook", "access": "read", "instructions": "House rules." },
+            ]),
+            name: "hourly".to_owned(),
+            cron: "0 * * * *".to_owned(),
+            timezone: "UTC".to_owned(),
+            input: None,
+            operation: Some("say".to_owned()),
+            endpoint: None,
+            overlap: "skip".to_owned(),
+            jitter_secs: 0,
+            next_fire_at: at("2026-01-01T01:00:00Z"),
+        }],
+    )
+    .await
+    .expect("seed");
+    tx.commit().await.expect("commit");
+    let launcher = RecordingLauncher::new();
+    let fired = daimyo_workflow::fire_due(
+        &deps(&fresh.store, launcher.clone()),
+        at("2026-01-01T01:00:30Z"),
+    )
+    .await
+    .expect("fire");
+    assert_eq!(fired, 1);
+    let named = launcher.memory.lock().expect("lock").clone();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0].len(), 1, "{named:?}");
+    assert_eq!(named[0][0].store, "handbook");
+    assert_eq!(named[0][0].access, daimyo_types::memory::MemoryAccess::Read);
+    assert_eq!(named[0][0].guidance(), Some("House rules."));
 }
 
 #[tokio::test]
@@ -501,6 +552,7 @@ async fn a_zurich_schedule_fires_at_local_time() {
         "echo",
         "marrow",
         &[NewSchedule {
+            memory: serde_json::json!([]),
             name: "morning".to_owned(),
             cron: "30 9 * * *".to_owned(),
             timezone: "Europe/Zurich".to_owned(),
@@ -540,6 +592,7 @@ async fn a_fall_back_slot_fires_once_at_the_earlier_offset() {
         "echo",
         "marrow",
         &[NewSchedule {
+            memory: serde_json::json!([]),
             name: "nightly".to_owned(),
             cron: "30 2 * * *".to_owned(),
             timezone: "Europe/Zurich".to_owned(),
@@ -800,6 +853,30 @@ async fn schedules_backstop_covers_missing_notification() {
     schedule_wake_case(true).await;
 }
 
+/// Waits until no other backend has had a statement on `schedules` running
+/// for 500ms in a row: the schedule loop has finished its rounds and sleeps.
+/// A loop that started a round every 200ms would never get there.
+async fn schedules_go_quiet(store: &Store) {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut quiet = 0;
+        while quiet < 20 {
+            let mut tx = store.engine_tx().await.unwrap();
+            let busy: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state <> 'idle' AND query LIKE '%schedules%' AND pid <> pg_backend_pid()",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            quiet = if busy == 0 { quiet + 1 } else { 0 };
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the schedule loop must finish its first round");
+}
+
 #[tokio::test]
 async fn schedule_jitter_sleeps_and_does_not_hide_due_backlog() {
     use std::time::Duration;
@@ -821,6 +898,7 @@ async fn schedule_jitter_sleeps_and_does_not_hide_due_backlog() {
             let delay =
                 daimyo_cron::jitter_delay(&format!("{ORG}/{KIND_AGENT}/echo/{name}"), slot, 3600);
             (slot + delay > now + chrono::Duration::seconds(5)).then_some(NewSchedule {
+                memory: serde_json::json!([]),
                 name,
                 cron: "0 * * * *".to_owned(),
                 timezone: "UTC".to_owned(),
@@ -847,7 +925,9 @@ async fn schedule_jitter_sleeps_and_does_not_hide_due_backlog() {
         Duration::from_secs(60),
     ));
     daimyo_store::log_wake::listener_attached_for(&fresh.store).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Lock only once the first round is over: a fixed sleep lost the race on
+    // a loaded box, and the first round itself then counted as blocked.
+    schedules_go_quiet(&fresh.store).await;
     let mut blocker = fresh.store.engine_tx().await.unwrap();
     sqlx::query("LOCK TABLE schedules IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *blocker)
@@ -876,6 +956,7 @@ async fn schedule_jitter_sleeps_and_does_not_hide_due_backlog() {
         "new-agent",
         "marrow",
         &[NewSchedule {
+            memory: serde_json::json!([]),
             name: "now".to_owned(),
             cron: "* * * * *".to_owned(),
             timezone: "UTC".to_owned(),
@@ -966,6 +1047,7 @@ fn resource(
         project: "core".into(),
         agent: agent.into(),
         entry: NewSchedule {
+            memory: serde_json::json!([]),
             name: name.into(),
             cron: "0 * * * *".into(),
             timezone: "UTC".into(),
@@ -1028,6 +1110,7 @@ async fn resource_rows_reject_collisions_in_both_directions() {
         "echo",
         "core",
         &[NewSchedule {
+            memory: serde_json::json!([]),
             name: "shared".into(),
             cron: "0 * * * *".into(),
             timezone: "UTC".into(),
@@ -1061,6 +1144,7 @@ async fn resource_rows_reject_collisions_in_both_directions() {
         "echo",
         "core",
         &[NewSchedule {
+            memory: serde_json::json!([]),
             name: "shared".into(),
             cron: "0 * * * *".into(),
             timezone: "UTC".into(),
@@ -1202,6 +1286,7 @@ async fn resource_rows_backfill_existing_spec_rows() {
         "echo",
         "core",
         &[NewSchedule {
+            memory: serde_json::json!([]),
             name: "legacy".into(),
             cron: "0 * * * *".into(),
             timezone: "UTC".into(),

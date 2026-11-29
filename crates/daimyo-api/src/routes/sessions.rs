@@ -66,6 +66,12 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub outcome: Option<daimyo_types::outcome::OutcomeRequest>,
+    /// The memory stores to attach (SPEC-0004), added to the ones the agent's
+    /// spec lists: each entry a store name, or `{store, access, instructions}`.
+    /// A store must exist and be the caller's to attach.
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
 }
 /// Query of `GET /v1/sessions/{id}/jobs/{job_id}/output`.
 #[derive(Clone, Debug, Default, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -248,6 +254,7 @@ pub async fn create_session(
             Err(problem) => return crate::problem_response(problem),
         };
     let request = CreateSession {
+        memory: body.memory,
         org: path.org,
         project: path.project,
         agent: path.agent,
@@ -275,6 +282,12 @@ pub struct ImportSessionsRequest {
     pub operation: OperationName,
     /// The past conversations: at most 200.
     pub sessions: Vec<ImportSessionDoc>,
+    /// The memory stores every imported session held (SPEC-0004): each a
+    /// store name, or `{store, access, instructions}`. A store's dreams and
+    /// recall then read these conversations.
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
 }
 
 /// One past conversation of an import.
@@ -355,6 +368,7 @@ pub async fn import_sessions(
     Json(body): Json<ImportSessionsRequest>,
 ) -> Response {
     let request = ImportSessions {
+        memory: body.memory,
         org: path.org,
         project: path.project,
         agent: path.agent,

@@ -994,17 +994,29 @@ impl Guard {
         // The memory mounts are resolved here for the same reason as they are
         // for a task: a store may have gained documents since the session was
         // opened, and a relaunch fetches the versions current now (§11c.3).
-        // The caller is the session's owner, who heads the pod token's chain
-        // and names its `perUser` memory directories.
-        let caller = daimyo_types::principal::Actor::new(self.row.owner.clone(), None)
-            .chain()
-            .pop();
+        // What it mounts is what the session holds: the stores its agent's
+        // spec lists and the ones attached when it was created (SPEC-0004).
+        let mounts = {
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| e.to_string())?;
+            crate::memory::workload_mounts(
+                &mut tx,
+                &self.org()?,
+                &self.compiled.memory,
+                &Workload::Session(self.session()?),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        };
         let memory = match crate::memory::resolve_mounts(
             &self.deps,
             &self.org()?,
             &self.project()?,
-            &self.compiled.memory,
-            caller.as_deref(),
+            &mounts,
         )
         .await
         {
@@ -2525,12 +2537,19 @@ impl Guard {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return;
         };
-        if self.compiled.memory.is_empty() {
-            return;
-        }
-        let Ok(org) = self.org() else {
+        let (Ok(org), Ok(session)) = (self.org(), self.session()) else {
             return;
         };
+        if !crate::memory::holds_memory(
+            &self.deps,
+            &org,
+            &self.compiled.memory,
+            &Workload::Session(session),
+        )
+        .await
+        {
+            return;
+        }
         crate::memory::sync_mount(&self.deps, &org, &handle).await;
     }
 
@@ -4154,14 +4173,19 @@ async fn sync_pod_memory(deps: &EngineDeps, row: &sessions::SessionRow, handle: 
     let Ok(compiled) = compiled else {
         return;
     };
-    // A session pod mounts memory exactly when its revision declares mounts.
-    if compiled.memory.is_empty() {
-        return;
-    }
     let Ok(org) = row.org_id.parse::<OrgName>() else {
         warn!(session = %row.id, "memory sync skipped: bad org id");
         return;
     };
+    // A session pod mounts memory exactly when the session holds a store.
+    let Ok(session) = row.id.parse::<SessionId>() else {
+        warn!(session = %row.id, "memory sync skipped: bad session id");
+        return;
+    };
+    if !crate::memory::holds_memory(deps, &org, &compiled.memory, &Workload::Session(session)).await
+    {
+        return;
+    }
     crate::memory::sync_mount(deps, &org, handle).await;
 }
 

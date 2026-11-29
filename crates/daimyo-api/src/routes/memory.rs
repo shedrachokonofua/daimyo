@@ -240,6 +240,11 @@ pub struct CreateStoreDoc {
     /// The store's own upkeep settings.
     #[serde(default)]
     pub upkeep: UpkeepDoc,
+    /// The person the store belongs to, as their `sub` or bare name
+    /// (SPEC-0004). Only that person, and whoever org policy adds, may use
+    /// the store. Absent, the store is shared.
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 /// What to change on a store (§11c.3).
@@ -270,6 +275,8 @@ pub struct StoreDoc {
     pub documents: i64,
     /// The store's own upkeep settings; a field left out takes the server's.
     pub upkeep: UpkeepDoc,
+    /// The person the store belongs to; empty for a shared store.
+    pub owner: String,
     /// The principal that created it.
     pub created_by: String,
     /// When it was created.
@@ -516,12 +523,99 @@ pub async fn create_store(
             description: body.description,
             search: body.search,
             upkeep: body.upkeep.into(),
+            owner: body.owner,
         },
         Some(&request_id),
     )
     .await
     {
         Ok(view) => Json(store_doc(view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// What to do with the org's per-user namespaces (SPEC-0004 §4).
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SplitUsersDoc {
+    /// Move them. Absent or false, nothing changes and the answer says what
+    /// would.
+    #[serde(default)]
+    pub apply: bool,
+}
+
+/// One per-user namespace and what became, or would become, of it.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitReportDoc {
+    /// The store the namespace was in.
+    pub store: String,
+    /// The person it belonged to.
+    pub person: String,
+    /// The store it becomes, owned by that person.
+    pub new_store: String,
+    /// How many live documents it holds.
+    pub documents: i64,
+    /// How many objects were, or would be, copied.
+    pub objects: usize,
+    /// How many past sessions and tasks were recorded as having held it.
+    pub workloads: u64,
+    /// Whether it was moved.
+    pub moved: bool,
+    /// Why it was not, when it was asked to be.
+    pub error: Option<String>,
+}
+
+/// `POST /v1/orgs/{org}/memory-stores:split-users` — move every per-user
+/// namespace of the org's stores into a store of its own (SPEC-0004 §4). A
+/// one-time step of the release that made a person's memory a store; a dry
+/// run unless the body says `apply`.
+#[utoipa::path(
+    post,
+    path = "/v1/orgs/{org}/memory-stores:split-users",
+    tag = "memory",
+    params(OrgStoresPath),
+    request_body = SplitUsersDoc,
+    responses(
+        (status = 200, description = "One entry per per-user namespace found.", body = Vec<SplitReportDoc>),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn split_users(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<OrgStoresPath>,
+    headers: HeaderMap,
+    Json(body): Json<SplitUsersDoc>,
+) -> Response {
+    let request_id = crate::request_id(&headers);
+    match daimyo_engine::memory::split_users(
+        &state.engine,
+        &principal,
+        &path.org,
+        body.apply,
+        Some(&request_id),
+    )
+    .await
+    {
+        Ok(reports) => Json(
+            reports
+                .into_iter()
+                .map(|report| SplitReportDoc {
+                    store: report.store,
+                    person: report.person,
+                    new_store: report.new_store,
+                    documents: report.documents,
+                    objects: report.objects,
+                    workloads: report.workloads,
+                    moved: report.moved,
+                    error: report.error,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }
@@ -1639,6 +1733,7 @@ fn store_doc(view: StoreView) -> StoreDoc {
         search: view.search,
         documents: view.documents,
         upkeep: view.upkeep.into(),
+        owner: view.owner,
         created_by: view.created_by,
         created_at: view.created_at,
     }

@@ -58,6 +58,9 @@ pub struct ScheduleRow {
     pub resource_uid: Option<String>,
     /// Whether the target agent operation can currently be fired.
     pub target_ready: bool,
+    /// The memory stores its tasks hold (SPEC-0004): a JSON list of
+    /// `{store, access, instructions}`.
+    pub memory: serde_json::Value,
 }
 
 /// A schedule entry the controller mirrors from a CR.
@@ -81,6 +84,9 @@ pub struct NewSchedule {
     pub jitter_secs: i32,
     /// When the schedule is first due.
     pub next_fire_at: DateTime<Utc>,
+    /// The memory stores its tasks hold (SPEC-0004): a JSON list of
+    /// `{store, access, instructions}`.
+    pub memory: serde_json::Value,
 }
 
 /// Replaces the nested (`source = spec`) schedules of one owner with `entries`.
@@ -135,9 +141,9 @@ pub async fn replace_owner(
             r#"
             INSERT INTO schedules (
                 org_id, kind, owner, project, name, cron, timezone, input,
-                operation, endpoint, overlap, jitter_secs, next_fire_at, source
+                operation, endpoint, overlap, jitter_secs, next_fire_at, source, memory
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'spec')
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'spec', $14)
             ON CONFLICT (org_id, kind, owner, name) DO UPDATE
                 SET project = EXCLUDED.project,
                     cron = EXCLUDED.cron,
@@ -147,6 +153,7 @@ pub async fn replace_owner(
                     endpoint = EXCLUDED.endpoint,
                     overlap = EXCLUDED.overlap,
                     jitter_secs = EXCLUDED.jitter_secs,
+                    memory = EXCLUDED.memory,
                     next_fire_at = CASE
                         WHEN schedules.cron = EXCLUDED.cron
                          AND schedules.timezone = EXCLUDED.timezone
@@ -169,7 +176,8 @@ pub async fn replace_owner(
             entry.endpoint,
             entry.overlap,
             entry.jitter_secs,
-            entry.next_fire_at
+            entry.next_fire_at,
+            entry.memory
         )
         .execute(&mut *conn)
         .await?;
@@ -332,12 +340,12 @@ async fn upsert_resource_inner(
         INSERT INTO schedules (
             org_id, kind, owner, project, name, cron, timezone, input,
             operation, endpoint, overlap, jitter_secs, paused, next_fire_at,
-            last_slot, last_run_id, source, input_json, resource_uid, target_ready
+            last_slot, last_run_id, source, input_json, resource_uid, target_ready, memory
         )
         VALUES (
             $1, 'agent', $2, $3, $4, $5, $6, NULL,
             $7, $8, $9, $10, $11, $12,
-            $13, $14, 'resource', $15, $16, $17
+            $13, $14, 'resource', $15, $16, $17, $18
         )
         "#,
         org_id,
@@ -356,7 +364,8 @@ async fn upsert_resource_inner(
         last_run_id,
         resource.input,
         resource.uid,
-        resource.target_ready
+        resource.target_ready,
+        resource.entry.memory
     )
     .execute(&mut *conn)
     .await?;
@@ -440,7 +449,7 @@ pub async fn get(
         SELECT org_id, kind, owner, project, name, cron, timezone, input,
                operation, endpoint, overlap, jitter_secs, paused, next_fire_at,
                last_slot, last_run_id, updated_at, source, input_json,
-               resource_uid, target_ready
+               resource_uid, target_ready, memory
         FROM schedules
         WHERE org_id = $1 AND kind = $2 AND owner = $3 AND name = $4
         "#,
@@ -474,7 +483,7 @@ pub async fn list_page(
         SELECT org_id, kind, owner, project, name, cron, timezone, input,
                operation, endpoint, overlap, jitter_secs, paused, next_fire_at,
                last_slot, last_run_id, updated_at, source, input_json,
-               resource_uid, target_ready
+               resource_uid, target_ready, memory
         FROM schedules
         WHERE org_id = $1
           AND ($2::text IS NULL OR (kind, owner, name) > ($2::text, $3::text, $4::text))
@@ -507,7 +516,7 @@ pub async fn claim_due(
         SELECT org_id, kind, owner, project, name, cron, timezone, input,
                operation, endpoint, overlap, jitter_secs, paused, next_fire_at,
                last_slot, last_run_id, updated_at, source, input_json,
-               resource_uid, target_ready
+               resource_uid, target_ready, memory
         FROM schedules
         WHERE next_fire_at <= $1 AND target_ready
         ORDER BY next_fire_at
@@ -696,7 +705,7 @@ pub async fn claim_due_excluding(
     excluded: &[&str],
 ) -> Result<Vec<ScheduleRow>> {
     Ok(sqlx::query_as(
-        "SELECT org_id, kind, owner, project, name, cron, timezone, input, operation, endpoint, overlap, jitter_secs, paused, next_fire_at, last_slot, last_run_id, updated_at, source, input_json, resource_uid, target_ready FROM schedules WHERE next_fire_at <= $1 AND target_ready AND NOT ((org_id || '/' || kind || '/' || owner || '/' || name) = ANY($3::text[])) ORDER BY next_fire_at LIMIT $2 FOR UPDATE SKIP LOCKED",
+        "SELECT org_id, kind, owner, project, name, cron, timezone, input, operation, endpoint, overlap, jitter_secs, paused, next_fire_at, last_slot, last_run_id, updated_at, source, input_json, resource_uid, target_ready, memory FROM schedules WHERE next_fire_at <= $1 AND target_ready AND NOT ((org_id || '/' || kind || '/' || owner || '/' || name) = ANY($3::text[])) ORDER BY next_fire_at LIMIT $2 FOR UPDATE SKIP LOCKED",
     )
     .bind(now)
     .bind(limit)

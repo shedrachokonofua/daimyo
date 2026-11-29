@@ -538,6 +538,23 @@ pub(crate) async fn write_schedule(
             )
             .await?;
     }
+    // The stores a schedule names are held by every task it fires, with no
+    // principal asking to attach them then (SPEC-0004). So whoever writes
+    // the list is asked now: each store must exist, belong to the project,
+    // and be theirs to attach with that access.
+    if !typed.memory.is_empty() && old.as_ref().is_none_or(|old| old.memory != typed.memory) {
+        daimyo_types::memory::validate_declared(&typed.memory)
+            .map_err(|error| invalid(error.to_string()))?;
+        daimyo_engine::memory::authorize_attachments(
+            &state.engine,
+            principal,
+            &org,
+            &project,
+            &daimyo_types::memory::declared_attachments(&typed.memory),
+            None,
+        )
+        .await?;
+    }
     let mut lock = write_lock(state, &org, &project, None).await?;
     let previous = store.get(&namespace, "Schedule", &name).await?;
     if !same_admitted_schedule(observed.as_ref(), previous.as_ref()) {

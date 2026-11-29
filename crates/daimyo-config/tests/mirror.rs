@@ -562,6 +562,7 @@ async fn schedule_resource_refuses_a_nested_name_collision() {
         "echo",
         "marrow",
         &[daimyo_store::schedules::NewSchedule {
+            memory: serde_json::json!([]),
             name: "hourly".into(),
             cron: "0 * * * *".into(),
             timezone: "UTC".into(),
@@ -877,6 +878,7 @@ async fn schedule_resource_colliding_retarget_disables_only_its_previous_definit
         "other",
         "marrow",
         &[daimyo_store::schedules::NewSchedule {
+            memory: serde_json::json!([]),
             name: "hourly".into(),
             cron: "0 * * * *".into(),
             timezone: "UTC".into(),

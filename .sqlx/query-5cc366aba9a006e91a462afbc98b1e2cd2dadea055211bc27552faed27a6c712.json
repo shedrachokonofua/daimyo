@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO memory_attachments (org_id, workload_kind, workload_id, store, access, attached_at)\n        SELECT t.org_id, 'task', t.id, $4, $5, t.created_at\n        FROM tasks t\n        WHERE t.org_id = $1 AND t.agent = $2 AND t.session_id IS NULL\n          AND t.trigger->>'by' = ANY($3)\n        ON CONFLICT (org_id, workload_kind, workload_id, store) DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5cc366aba9a006e91a462afbc98b1e2cd2dadea055211bc27552faed27a6c712"
+}

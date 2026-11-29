@@ -26,7 +26,7 @@ use daimyo_store::memory as rows;
 use daimyo_store::tasks;
 use daimyo_types::contract::TaskContext;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
-use daimyo_types::memory::{DreamKind, JOURNAL_DIR, MemoryScope};
+use daimyo_types::memory::{DreamKind, JOURNAL_DIR};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
@@ -40,8 +40,8 @@ use tracing::warn;
 use crate::admission::Admission;
 use crate::deps::EngineDeps;
 use crate::memory::{
-    caller_sub, delete_in_namespace, requested_namespace, restore_in_namespace, task_context,
-    task_mount, write_in_namespace,
+    delete_in_namespace, requested_namespace, restore_in_namespace, task_context, task_mount,
+    write_in_namespace,
 };
 use crate::memory_index::{org_objects, read_object_in, version_body};
 use crate::memory_transcript::{asked, turn_text, without_shared_opening};
@@ -243,6 +243,7 @@ async fn start_kind(
         .create_task(
             principal,
             &CreateTask {
+                memory: Vec::new(),
                 org: org.clone(),
                 project,
                 agent,
@@ -1002,6 +1003,7 @@ async fn start_check(
         .create_task(
             &principal,
             &CreateTask {
+                memory: Vec::new(),
                 org: org.clone(),
                 project: ProjectName::new(&dream.project)
                     .map_err(|err| invalid(err.to_string()))?,
@@ -2168,21 +2170,19 @@ async fn write_conversations(
     namespace: &str,
     since: Option<DateTime<Utc>>,
 ) -> Result<(Vec<Value>, bool), Problem> {
+    // A store's conversations are those of the workloads that hold it
+    // (SPEC-0004): the ones that attached it, and every workload of an agent
+    // whose spec lists it.
+    let _ = namespace;
     let agents = mounting_agents(deps, org, store).await?;
-    if agents.is_empty() {
-        return Ok((Vec::new(), false));
-    }
-    let person = namespace
-        .strip_prefix("users/")
-        .map(|person| format!("user:{person}"));
     let turns = {
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-        rows::dream_turns(
+        rows::store_turns(
             &mut tx,
             org.as_str(),
             &store.project,
+            &store.name,
             &agents,
-            person.as_deref(),
             since,
         )
         .await
@@ -2285,16 +2285,14 @@ async fn mounting_agents(
 
 /// How the agents of a store's project mount it.
 pub(crate) struct Mounted {
-    /// The agents whose spec mounts the store.
+    /// The agents whose spec lists the store, so every workload of theirs
+    /// holds it.
     pub agents: Vec<String>,
-    /// Whether one of them mounts it `shared`.
-    pub shared: bool,
-    /// Whether one of them mounts it `perUser`.
-    pub per_user: bool,
 }
 
-/// The agents of the store's project whose spec mounts the store, and the
-/// scopes they mount it with (§11c.3).
+/// The agents of the store's project whose spec lists the store (§11c.3).
+/// A workload may also hold a store its caller attached (SPEC-0004); those
+/// are found through `memory_attachments`, not here.
 pub(crate) async fn mounts_of(
     deps: &EngineDeps,
     org: &OrgName,
@@ -2304,42 +2302,27 @@ pub(crate) async fn mounts_of(
     let agents = agent_rows::list(&mut tx, org.as_str())
         .await
         .map_err(unavailable)?;
-    let mut mounted = Mounted {
-        agents: Vec::new(),
-        shared: false,
-        per_user: false,
-    };
+    let mut mounted = Mounted { agents: Vec::new() };
     for agent in agents {
-        if agent.project != store.project {
-            continue;
+        if agent.project == store.project && lists_store(&agent.spec, &store.name) {
+            mounted.agents.push(agent.name);
         }
-        let scopes = mount_scopes(&agent.spec, &store.name);
-        if scopes.is_empty() {
-            continue;
-        }
-        mounted.agents.push(agent.name);
-        mounted.shared |= scopes.contains(&MemoryScope::Shared);
-        mounted.per_user |= scopes.contains(&MemoryScope::PerUser);
     }
     Ok(mounted)
 }
 
-/// The scopes a mirrored `Agent` spec mounts `store` with; empty when it
-/// does not mount it (§11c.3). A mount that does not read as one counts as
-/// `shared`, the default.
-fn mount_scopes(spec: &Value, store: &str) -> Vec<MemoryScope> {
+/// Whether a mirrored `Agent` spec lists `store` for every workload. A mount
+/// that still says `perUser` named a directory per caller and lists nothing.
+fn lists_store(spec: &Value, store: &str) -> bool {
     spec.get("memory")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|mount| mount.get("store").and_then(Value::as_str) == Some(store))
-        .map(|mount| {
-            mount
-                .get("scope")
-                .and_then(|scope| serde_json::from_value(scope.clone()).ok())
-                .unwrap_or_default()
+        .any(|mount| {
+            mount.get("store").and_then(Value::as_str) == Some(store)
+                && mount.get("scope").and_then(Value::as_str)
+                    != Some(daimyo_types::memory::LEGACY_PER_USER_SCOPE)
         })
-        .collect()
 }
 
 /// The candidate version set of a dreamer result, normalized (§11c.3).
@@ -2472,15 +2455,11 @@ async fn authorize_dream(
             if project.as_str() != store.project {
                 return Err(refused());
             }
-            let mount = task_mount(deps, principal, &store.name)
+            task_mount(deps, principal, &store.name)
                 .await?
                 .filter(|mount| mount.access.is_write())
                 .ok_or_else(refused)?;
-            let own =
-                daimyo_types::memory::namespace_of(mount.scope, caller_sub(principal).as_deref());
-            if own.as_deref() != Some(namespace) {
-                return Err(refused());
-            }
+            let _ = namespace;
             task_context(deps, principal).await
         }
         _ => AuthzContext::default(),
@@ -2497,7 +2476,7 @@ async fn authorize_dream(
                     project: ProjectName::new(store.project.clone())
                         .map_err(|err| invalid(err.to_string()))?,
                     name: store.name.clone(),
-                    namespace: namespace.to_owned(),
+                    owner: store.owner.clone(),
                 },
                 context,
             },

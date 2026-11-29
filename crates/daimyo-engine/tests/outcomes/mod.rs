@@ -239,6 +239,7 @@ async fn world_with(concurrent_tasks: Option<u32>) -> (super::Harness, Arc<Routi
 
 fn request(harness: &super::Harness, input: serde_json::Value, iterations: u32) -> CreateTask {
     CreateTask {
+        memory: Vec::new(),
         outcome: Some(outcome(iterations)),
         ..harness.request(AGENT, input)
     }
@@ -568,6 +569,7 @@ async fn the_archive_record_carries_the_grades_and_the_graders_spend() {
 async fn a_grader_missing_from_the_callers_calls_is_refused_by_name() {
     let (harness, backend) = world().await;
     let create = CreateTask {
+        memory: Vec::new(),
         outcome: Some(outcome(3)),
         ..harness.request(
             UNLISTED,
@@ -589,6 +591,7 @@ async fn a_grader_missing_from_the_callers_calls_is_refused_by_name() {
 async fn a_follow_up_missing_from_its_own_calls_is_refused_by_name() {
     let (harness, backend) = world().await;
     let create = CreateTask {
+        memory: Vec::new(),
         outcome: Some(outcome(3)),
         ..harness.request(NO_SELF, json!({"mode": "draft"}))
     };

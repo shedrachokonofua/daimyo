@@ -35,8 +35,9 @@ pub struct UnindexedTurn {
     pub result: Option<Value>,
     /// When the turn ended.
     pub ended_at: DateTime<Utc>,
-    /// Whether the index wants it: its agent's spec mounts a memory store
-    /// (an agent that keeps no memory has no recall either), its
+    /// Whether the index wants it: its workload holds a memory store, one
+    /// its agent's spec lists or one attached to it (SPEC-0004; a workload
+    /// that keeps no memory has no recall either), its
     /// conversation has an owner, and the ledger has no row for it. A turn
     /// the index does not want only leaves the queue.
     pub owed: bool,
@@ -51,9 +52,14 @@ pub async fn list_unindexed(conn: &mut PgConnection, limit: i64) -> Result<Vec<U
                t.ended_at AS "ended_at!",
                COALESCE(s.owner, t.trigger->>'by', '') AS "owner!",
                (COALESCE(s.owner, t.trigger->>'by') IS NOT NULL
-                AND CASE WHEN jsonb_typeof(a.spec->'memory') = 'array'
-                         THEN jsonb_array_length(a.spec->'memory') > 0
-                         ELSE false END
+                AND (CASE WHEN jsonb_typeof(a.spec->'memory') = 'array'
+                          THEN jsonb_array_length(a.spec->'memory') > 0
+                          ELSE false END
+                     OR EXISTS (
+                       SELECT 1 FROM memory_attachments m
+                       WHERE m.org_id = t.org_id
+                         AND ((m.workload_kind = 'session' AND m.workload_id = t.session_id)
+                           OR (m.workload_kind = 'task' AND m.workload_id = t.id))))
                 AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)
                ) AS "owed!"
         FROM transcript_queue q
@@ -111,11 +117,16 @@ pub async fn queue_backlog(conn: &mut PgConnection) -> Result<u64> {
         INSERT INTO transcript_queue (task_id, org_id)
         SELECT t.id, t.org_id
         FROM tasks t
-        JOIN agents a ON a.org_id = t.org_id AND a.name = t.agent
+        LEFT JOIN agents a ON a.org_id = t.org_id AND a.name = t.agent
         WHERE t.ended_at IS NOT NULL AND t.state = 'succeeded'
-          AND CASE WHEN jsonb_typeof(a.spec->'memory') = 'array'
-                   THEN jsonb_array_length(a.spec->'memory') > 0
-                   ELSE false END
+          AND (CASE WHEN jsonb_typeof(a.spec->'memory') = 'array'
+                    THEN jsonb_array_length(a.spec->'memory') > 0
+                    ELSE false END
+               OR EXISTS (
+                 SELECT 1 FROM memory_attachments m
+                 WHERE m.org_id = t.org_id
+                   AND ((m.workload_kind = 'session' AND m.workload_id = t.session_id)
+                     OR (m.workload_kind = 'task' AND m.workload_id = t.id))))
           AND NOT EXISTS (SELECT 1 FROM transcript_turns x WHERE x.task_id = t.id)
         ON CONFLICT (task_id) DO NOTHING
         "#,

@@ -103,7 +103,6 @@ entity MemoryStore in [Org, Project] = {
   "name": String,
   "org": String,
   "project": String,
-  "namespace": String,
   "owner": String,
 };
 entity Schedule in [Project] = {
@@ -139,6 +138,7 @@ action
   "memory::write",
   "memory::delete",
   "memory::dream",
+  "memory::attach",
   "session::create",
   "session::use",
   "session::read",

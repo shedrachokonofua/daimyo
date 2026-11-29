@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT store, access, instructions, attached_at\n        FROM memory_attachments\n        WHERE org_id = $1 AND workload_kind = $2 AND workload_id = $3\n        ORDER BY store\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "store",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_attachments",
+            "name": "store"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "access",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_attachments",
+            "name": "access"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "instructions",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_attachments",
+            "name": "instructions"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "attached_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "memory_attachments",
+            "name": "attached_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "2da39b9b669826a28859a3593b078abdd1459e4416a2c443a91b4165f92988b2"
+}

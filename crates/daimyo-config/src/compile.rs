@@ -656,6 +656,33 @@ pub async fn compile_revision(
                 format!("memory store {} is attached more than once", mount.store),
             ));
         }
+        // A store kept per caller is no longer a kind of mount (SPEC-0004):
+        // a person's memory is a store of its own, attached by whoever
+        // creates the session. Reading such a mount as a plain store would
+        // put every caller in one directory, so the spec is refused.
+        if mount.is_legacy_per_user() {
+            conditions.push(not_ready(
+                ConditionReason::MemoryMountInvalid,
+                format!(
+                    "memory store {}: scope perUser was removed; list only stores every \
+                     session gets, and attach a person's store when the session is created",
+                    mount.store
+                ),
+            ));
+        }
+        if mount
+            .guidance()
+            .is_some_and(|text| text.len() > daimyo_types::memory::MAX_INSTRUCTIONS_BYTES)
+        {
+            conditions.push(not_ready(
+                ConditionReason::MemoryMountInvalid,
+                format!(
+                    "memory store {}: instructions are at most {} bytes",
+                    mount.store,
+                    daimyo_types::memory::MAX_INSTRUCTIONS_BYTES
+                ),
+            ));
+        }
     }
     conditions.extend(validate_tunnel_grants(agent));
 

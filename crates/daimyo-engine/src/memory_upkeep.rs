@@ -232,16 +232,17 @@ async fn dream_store(
     if !dream && !observation {
         return Ok(0);
     }
+    // A store is one memory (SPEC-0004): its conversations are those of the
+    // workloads that hold it, and it is dreamed as its owner, or as the
+    // upkeep service when it is shared.
     let mounted = mounts_of(deps, &org, store).await?;
-    if mounted.agents.is_empty() {
-        return Ok(0);
-    }
-    let ends = {
+    let last = {
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-        rows::conversation_ends(
+        rows::store_conversation_end(
             &mut tx,
             org_id,
             &store.project,
+            &store.name,
             &mounted.agents,
             now - ChronoDuration::days(LOOKBACK_DAYS),
         )
@@ -250,38 +251,34 @@ async fn dream_store(
     };
     // (namespace, who dreams it, when its last conversation ended).
     let mut namespaces: Vec<(String, Principal, DateTime<Utc>)> = Vec::new();
-    if mounted.per_user {
-        for (who, last) in &ends {
-            // A machine's own namespace is not dreamed yet: only people's.
-            if let Some(person) = who.strip_prefix("user:") {
-                namespaces.push((
-                    format!("users/{person}"),
-                    Principal::User {
-                        org: org.clone(),
-                        id: person.to_owned(),
-                        groups: Vec::new(),
-                    },
-                    *last,
-                ));
-            }
+    if let Some(last) = last {
+        if store.owner.is_empty() {
+            namespaces.push((
+                String::new(),
+                Principal::Service {
+                    org: org.clone(),
+                    id: UPKEEP_SERVICE.to_owned(),
+                },
+                last,
+            ));
+        } else if !store.owner.contains(':') {
+            // A machine's own store is not dreamed yet: only people's. A
+            // service's person is its id, which carries a `kind:` prefix.
+            namespaces.push((
+                String::new(),
+                Principal::User {
+                    org: org.clone(),
+                    id: store.owner.clone(),
+                    groups: Vec::new(),
+                },
+                last,
+            ));
         }
-    }
-    if mounted.shared
-        && let Some(last) = ends.iter().map(|(_, last)| *last).max()
-    {
-        namespaces.push((
-            String::new(),
-            Principal::Service {
-                org: org.clone(),
-                id: UPKEEP_SERVICE.to_owned(),
-            },
-            last,
-        ));
     }
     let day = day_start(&settings, now);
     let mut started = 0;
     for (namespace, principal, last) in namespaces {
-        let user = namespace.strip_prefix("users/");
+        let user: Option<&str> = None;
         let dream_since = if dream {
             due_since(deps, org_id, &store.name, &namespace, day, last, now).await?
         } else {

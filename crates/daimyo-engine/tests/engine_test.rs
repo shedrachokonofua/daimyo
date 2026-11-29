@@ -672,6 +672,7 @@ impl Harness {
     /// A create request for `agent` and `input`.
     fn request(&self, agent: &str, input: Value) -> CreateTask {
         CreateTask {
+            memory: Vec::new(),
             org: self.org.clone(),
             project: self.project.clone(),
             agent: AgentName::new(agent).unwrap(),
@@ -6097,34 +6098,33 @@ async fn a_stream_of_only_malformed_events_is_treated_as_severed() {
 fn memory_mount(store: &str) -> daimyo_types::memory::MemoryMount {
     daimyo_types::memory::MemoryMount {
         store: store.to_owned(),
-        scope: daimyo_types::memory::MemoryScope::Shared,
         access: daimyo_types::memory::MemoryAccess::Write,
+        instructions: None,
         description: None,
+        scope: None,
     }
 }
 
+/// Stores are created explicitly (SPEC-0004): mounting one that does not
+/// exist fails the launch and creates nothing.
 #[tokio::test]
-async fn a_mount_creates_its_store_in_the_agents_project_on_first_use() {
+async fn a_mount_of_a_store_nobody_created_fails_the_launch() {
     let harness = Harness::new(None).await;
     let deps = harness.deps_with_archive(Duration::from_secs(30));
-    let resolved = daimyo_engine::memory::resolve_mounts(
+    let error = daimyo_engine::memory::resolve_mounts(
         &deps,
         &harness.org,
         &harness.project,
-        &[memory_mount("firstuse")],
-        Some("user:ada"),
+        &[memory_mount("nobody-made-this")],
     )
     .await
-    .expect("the mount resolves");
-    assert_eq!(resolved.sync.expect("a write mount syncs").mounts.len(), 1);
-    // The store row outlives the resolution: the launch that follows and the
-    // sync that reports to it both name a store that exists (§11c.3).
+    .expect_err("a store that does not exist is not mounted");
+    assert!(error.contains("does not exist"), "{error}");
     let mut tx = harness.store.engine_tx().await.expect("tx");
-    let row = daimyo_store::memory::get_store(&mut tx, harness.org.as_str(), "firstuse")
+    let row = daimyo_store::memory::get_store(&mut tx, harness.org.as_str(), "nobody-made-this")
         .await
-        .expect("read")
-        .expect("the store is created on first use");
-    assert_eq!(row.project, harness.project.as_str());
+        .expect("read");
+    assert!(row.is_none(), "mounting created the store");
 }
 
 #[tokio::test]
@@ -6136,6 +6136,7 @@ async fn a_mount_of_another_projects_store_fails_the_launch() {
         &mut tx,
         harness.org.as_str(),
         &daimyo_store::memory::NewStore {
+            owner: String::new(),
             name: "board".to_owned(),
             project: "harbor".to_owned(),
             description: None,
@@ -6152,7 +6153,6 @@ async fn a_mount_of_another_projects_store_fails_the_launch() {
         &harness.org,
         &harness.project,
         &[memory_mount("board")],
-        Some("user:ada"),
     )
     .await
     .expect_err("a store of another project is not mounted");

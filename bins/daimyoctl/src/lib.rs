@@ -875,18 +875,26 @@ pub enum MemoryAction {
         /// The org; defaults to the configured one.
         #[arg(long)]
         org: Option<String>,
-        /// The store to dream over.
+        /// The store to dream over. A person's memory is a store of its own
+        /// (SPEC-0004), so there is no person to name inside one.
         store: Option<String>,
-        /// Dream over this person's namespace of the store instead of the
-        /// shared one: their `sub` or bare name, e.g. `shdrch`. Only that
-        /// person's sessions and tasks are read.
-        #[arg(long)]
-        user: Option<String>,
         /// How far back to read transcripts, e.g. `7d`.
         #[arg(long)]
         since: Option<String>,
         /// Apply the candidate set as the requester as soon as the dreamer
         /// records it, instead of waiting for an approval (§11c.3).
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Move every per-user namespace of the org's stores into a store of its
+    /// own, `<store>-<person>`, owned by that person (SPEC-0004 §4). A dry
+    /// run unless `--apply`; an org admin's to run, once, and safe to run
+    /// again.
+    SplitUsers {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// Move them. Without it the answer says what would move.
         #[arg(long)]
         apply: bool,
     },

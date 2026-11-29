@@ -486,14 +486,14 @@ when {
 @id("baseline-memory-user")
 permit (
   principal is User,
-  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
+  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream", Action::"memory::attach"],
   resource is MemoryStore
 );
 
 @id("baseline-memory-service")
 permit (
   principal is Service,
-  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
+  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream", Action::"memory::attach"],
   resource is MemoryStore
 );
 
@@ -513,6 +513,16 @@ permit (
 )
 when { context.memory_write.contains(resource.name) };
 
+// A task or session gives an agent it calls only stores it holds itself
+// (SPEC-0004). The engine also holds the access to what the caller has.
+@id("baseline-memory-task-attach")
+permit (
+  principal is Task,
+  action == Action::"memory::attach",
+  resource is MemoryStore
+)
+when { context.memory.contains(resource.name) };
+
 // A task reviews the dreams of a store it mounts `access: write`: it lists,
 // reads, approves and denies them. The engine confines it to the namespace
 // its mount resolves for the caller it acts for, the one its sync writes, and
@@ -525,16 +535,17 @@ permit (
 )
 when { context.memory_write.contains(resource.name) };
 
-// A per-user namespace is that person's alone: the shared namespace (the empty
-// string) is everyone's, `users/<person>` only the principal whose bare name
+// A store with an owner is that person's alone: a shared store (the empty
+// owner) is everyone's, an owned one only the principal whose bare name
 // (`person`, the `user:` prefix stripped) it names. This is the same name the
-// files and the `users/<person>/` prefix use (§11c.2). A task is not covered:
-// the engine resolves its namespace from the caller it acts for (§7.3), so a
-// task never addresses one it was not mounted with.
+// files and the `users/<person>/` prefix use (§11c.2). The owner is a fact of
+// the store, set when it is created (SPEC-0004). A task is not covered: it
+// reaches only the stores attached to its workload, which the rules above
+// read from `context.memory`.
 @id("baseline-memory-namespace")
 forbid (
   principal is User,
-  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
+  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream", Action::"memory::attach"],
   resource is MemoryStore
 )
 unless { resource has owner && principal has person && (resource.owner == "" || resource.owner == principal.person) };
@@ -542,7 +553,7 @@ unless { resource has owner && principal has person && (resource.owner == "" || 
 @id("baseline-memory-namespace-service")
 forbid (
   principal is Service,
-  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
+  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream", Action::"memory::attach"],
   resource is MemoryStore
 )
 unless { resource has owner && principal has person && (resource.owner == "" || resource.owner == principal.person) };

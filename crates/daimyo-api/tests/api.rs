@@ -4743,6 +4743,7 @@ async fn seed_schedules(fixture: &Fixture, names: &[&str]) {
     let entries: Vec<daimyo_store::schedules::NewSchedule> = names
         .iter()
         .map(|name| daimyo_store::schedules::NewSchedule {
+            memory: serde_json::json!([]),
             name: (*name).to_owned(),
             cron: "0 0 1 1 *".to_owned(),
             timezone: "UTC".to_owned(),
@@ -7066,6 +7067,7 @@ impl daimyo_workflow::TaskLauncher for ScheduleLauncher {
             .create_task(
                 principal,
                 &daimyo_engine::CreateTask {
+                    memory: Vec::new(),
                     org: req.org,
                     project: req.project,
                     agent: req.agent,

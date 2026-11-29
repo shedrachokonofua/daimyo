@@ -565,6 +565,14 @@ async fn start_run(
             .start_task(
                 &principal,
                 CreateTaskRequest {
+                    // What the schedule names for its tasks; a row whose list
+                    // does not read fires with none, and says so.
+                    memory: serde_json::from_value(schedule.memory.clone()).unwrap_or_else(
+                        |error| {
+                            tracing::warn!(schedule = %schedule.name, %error, "the schedule's memory list does not read");
+                            Vec::new()
+                        },
+                    ),
                     org,
                     project,
                     agent: AgentName::new(schedule.owner.clone()).map_err(|err| err.to_string())?,

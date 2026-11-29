@@ -67,6 +67,15 @@ class Daimyo:
         self.person = person
         self._token = token or venue.token(person)
 
+    @property
+    def store(self) -> str:
+        """This person's own memory store: the venue's store name with the person's.
+
+        A person's memory is a store of its own, attached to each session by
+        whoever creates it. The server no longer picks it from who called.
+        """
+        return f"{self.venue.store}-{self.person}"
+
     def _call(self, method: str, path: str, body: object | None = None, headers: dict | None = None, raw: bytes | None = None):
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
         request = urllib.request.Request(self.venue.server.rstrip("/") + path, data=data, method=method)
@@ -92,12 +101,16 @@ class Daimyo:
     def import_sessions(self, sessions: list[Session]) -> int:
         """Files `sessions` as closed sessions of this person; returns how many."""
         v = self.venue
+        # A store is created explicitly and must exist before anything is filed under it.
+        self.ensure_store()
         path = f"/v1/orgs/{v.org}/projects/{v.project}/agents/{v.agent}/sessions:import"
         done = 0
         for start in range(0, len(sessions), IMPORT_BATCH):
             batch = sessions[start : start + IMPORT_BATCH]
             body = {
                 "operation": v.operation,
+                # The conversations belong to this person's store: its dream reads them.
+                "memory": [self.store],
                 "sessions": [
                     {
                         "createdAt": _rfc3339(session.at),
@@ -115,7 +128,7 @@ class Daimyo:
         return done
 
     def ensure_store(self) -> None:
-        """Makes sure the venue's store exists and that only the eval dreams it.
+        """Makes sure this person's store exists and that only the eval dreams it.
 
         The daily upkeep dream is turned off for the store: the eval starts each person's
         dream itself, and a throwaway person whose dream failed should not be dreamed again
@@ -125,21 +138,23 @@ class Daimyo:
         upkeep = {"dream": False}
         try:
             self._call(
-                "POST", f"/v1/orgs/{v.org}/memory-stores", {"name": v.store, "project": v.project, "upkeep": upkeep}
+                "POST",
+                f"/v1/orgs/{v.org}/memory-stores",
+                {"name": self.store, "project": v.project, "owner": self.person, "upkeep": upkeep},
             )
         except DaimyoError as err:
             if "HTTP 409" not in str(err):
                 raise
-            self._call("PATCH", f"/v1/memory-stores/{v.store}?org={v.org}", {"upkeep": upkeep})
+            self._call("PATCH", f"/v1/memory-stores/{self.store}?org={v.org}", {"upkeep": upkeep})
 
     def dream(self, kind: str = "dream", timeout: float = 5 * 3600.0) -> dict:
         """Starts a dream, or with `kind` "observation" an observation, of this
-        person's namespace that applies itself; waits until it settles."""
+        person's store that applies itself; waits until it settles."""
         v = self.venue
-        body = {"user": self.person, "autoApply": True}
+        body = {"autoApply": True}
         if kind != "dream":
             body["kind"] = kind
-        started = self._call("POST", f"/v1/memory-stores/{v.store}:dream?org={v.org}", body)
+        started = self._call("POST", f"/v1/memory-stores/{self.store}:dream?org={v.org}", body)
         deadline = time.monotonic() + timeout
         dream = started
         waited_for_apply = 0
@@ -168,7 +183,7 @@ class Daimyo:
         created = self._call(
             "POST",
             f"/v1/orgs/{v.org}/projects/{v.project}/agents/{v.agent}/sessions",
-            {"operation": v.operation, "idleTtl": "15m"},
+            {"operation": v.operation, "idleTtl": "15m", "memory": [self.store]},
             headers={"Idempotency-Key": f"memory-eval-{uuid.uuid4()}"},
         )
         session = created["id"]
@@ -199,18 +214,18 @@ class Daimyo:
 
     def documents(self) -> list[str]:
         v = self.venue
-        listed = self._call("GET", f"/v1/memory-stores/{v.store}/memories?org={v.org}&user={self.person}")
+        listed = self._call("GET", f"/v1/memory-stores/{self.store}/memories?org={v.org}")
         return [item["path"] for item in (listed or {}).get("items") or []]
 
     def read(self, path: str) -> str:
         v = self.venue
         quoted = urllib.parse.quote(path)
-        return str(self._call("GET", f"/v1/memory-stores/{v.store}/memories/{quoted}?org={v.org}&user={self.person}"))
+        return str(self._call("GET", f"/v1/memory-stores/{self.store}/memories/{quoted}?org={v.org}"))
 
     def delete(self, path: str) -> None:
         v = self.venue
         quoted = urllib.parse.quote(path)
-        self._call("DELETE", f"/v1/memory-stores/{v.store}/memories/{quoted}?org={v.org}&user={self.person}")
+        self._call("DELETE", f"/v1/memory-stores/{self.store}/memories/{quoted}?org={v.org}")
 
     def forget(self, containing: str | None = None) -> dict | None:
         """Takes every passage holding `containing` out of this person's recall,

@@ -490,6 +490,7 @@ async fn send_message(
         };
     }
     let request = CreateTask {
+        memory: Vec::new(),
         org: path.org.clone(),
         project: path.project.clone(),
         agent: path.agent.clone(),
@@ -839,6 +840,7 @@ async fn session_turn(
                     principal,
                     &session,
                     &daimyo_engine::session::CreateSession {
+                        memory: Vec::new(),
                         org: path.org.clone(),
                         project: path.project.clone(),
                         agent: path.agent.clone(),

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE memory_chunks SET store = $4, namespace = '' WHERE org_id = $1 AND store = $2 AND namespace = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "325aa39dcc607265e6692976c41763474941356f54b5ac6b90dc55de78ed7c4c"
+}

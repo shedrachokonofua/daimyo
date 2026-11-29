@@ -73,6 +73,7 @@ async fn a_store_is_created_once_and_listed_by_project() {
         &mut tx,
         "seven30",
         &NewStore {
+            owner: String::new(),
             name: "notes".to_owned(),
             project: "marrow".to_owned(),
             description: Some("What the team learned".to_owned()),
@@ -88,6 +89,7 @@ async fn a_store_is_created_once_and_listed_by_project() {
         &mut tx,
         "seven30",
         &NewStore {
+            owner: String::new(),
             name: "notes".to_owned(),
             project: "other".to_owned(),
             description: None,

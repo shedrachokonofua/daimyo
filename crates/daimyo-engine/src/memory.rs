@@ -44,6 +44,7 @@ use daimyo_types::memory::{
 };
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::workload::Workload;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
@@ -77,6 +78,9 @@ pub struct CreateStore {
     pub search: bool,
     /// The store's own upkeep settings; unset fields take the server's.
     pub upkeep: memory::Upkeep,
+    /// The person the store belongs to, by `sub` or bare name; `None` makes
+    /// a shared store (SPEC-0004).
+    pub owner: Option<String>,
 }
 
 /// One memory store as the API shows it.
@@ -96,6 +100,8 @@ pub struct StoreView {
     pub documents: i64,
     /// The store's own upkeep settings; unset fields take the server's.
     pub upkeep: memory::Upkeep,
+    /// The person the store belongs to; empty for a shared store.
+    pub owner: String,
     /// The principal that created it.
     pub created_by: String,
     /// When it was created.
@@ -248,13 +254,19 @@ pub async fn create_store(
     request_id: Option<&str>,
 ) -> Result<StoreView, Problem> {
     let name = memory::validate_store(&request.name).map_err(|err| invalid(err.to_string()))?;
+    let owner = match request.owner.as_deref() {
+        Some(owner) => owner_person(owner)?,
+        None => String::new(),
+    };
+    // Policy decides whose store a caller may make: the baseline keeps a
+    // store with an owner to that person, so nobody creates another's.
     authorize_store(
         deps,
         principal,
         org,
         &name,
         request.project.as_str(),
-        "",
+        &owner,
         Action::MemoryWrite,
         &AuthzContext::default(),
         request_id,
@@ -285,6 +297,7 @@ pub async fn create_store(
             description: request.description.clone(),
             search: request.search,
             upkeep: serde_json::to_value(&request.upkeep).expect("upkeep settings serialize"),
+            owner: owner.clone(),
             created_by: principal.sub(),
         },
     )
@@ -301,7 +314,7 @@ pub async fn create_store(
         "memory::write",
         &audit_resource(org, &name, "", None),
         request_id,
-        json!({"op": "create-store", "project": request.project.as_str(), "search": request.search}),
+        json!({"op": "create-store", "project": request.project.as_str(), "search": request.search, "owner": owner}),
     )
     .await?;
     tx.commit().await.map_err(|err| *unavailable(err))?;
@@ -348,7 +361,7 @@ pub async fn list_stores(
                             org: org.clone(),
                             project: parse_project(&row.project)?,
                             name: row.name.clone(),
-                            namespace: String::new(),
+                            owner: row.owner.clone(),
                         },
                         context: AuthzContext::default(),
                     })
@@ -370,6 +383,7 @@ pub async fn list_stores(
             search: row.search,
             documents,
             upkeep: own_upkeep(&row.upkeep),
+            owner: row.owner,
             created_by: row.created_by,
             created_at: row.created_at,
         });
@@ -423,6 +437,7 @@ pub async fn get_store(
         search: row.search,
         documents: count_documents(deps, &principal.org().clone(), store).await?,
         upkeep: own_upkeep(&row.upkeep),
+        owner: row.owner,
         created_by: row.created_by,
         created_at: row.created_at,
     })
@@ -973,14 +988,7 @@ pub async fn search(
     query: &SearchQuery,
 ) -> Result<Vec<SearchHit>, Problem> {
     let org = principal.org().clone();
-    let mounted_for = match (&query.user, principal) {
-        (None, Principal::Workload { .. }) => match task_mount(deps, principal, store).await? {
-            Some(mount) if mount.scope == memory::MemoryScope::PerUser => caller_sub(principal),
-            _ => None,
-        },
-        _ => None,
-    };
-    let user = query.user.as_deref().or(mounted_for.as_deref());
+    let user = query.user.as_deref();
     let row =
         authorize_request(deps, principal, &org, store, user, Action::MemoryRead, None).await?;
     if !row.search {
@@ -1230,24 +1238,24 @@ pub struct ResolvedMounts {
     pub pod: Vec<PodMount>,
 }
 
-/// Resolves an agent's memory mounts for one launch (§11c.3).
+/// Resolves a workload's memory mounts for one launch (§11c.3, SPEC-0004).
 ///
-/// A store is created on first use with the agent's project. Each mount's
+/// `mounts` is what the workload holds ([`workload_mounts`]): the stores its
+/// agent's spec lists and the ones its caller attached. Each mount's
 /// documents are read from the database and presigned from their version
 /// bodies, so a pod starts on exactly the versions recorded, and the sidecar
 /// gets those same hashes as its baseline: the first sync reports only what
 /// the agent actually changed.
 ///
-/// `caller` is the principal the task acts for — the outermost link of its
-/// token's `act` chain (§7.3) — which is what a `perUser` store's directory is
-/// named after. A mount that fetches more than `[launcher] memoryMaxMountBytes`
-/// fails the launch rather than filling the node's disk.
+/// A store that does not exist, or belongs to another project, fails the
+/// launch: stores are created explicitly, never by mounting. A mount that
+/// fetches more than `[launcher] memoryMaxMountBytes` fails it too, rather
+/// than filling the node's disk.
 pub async fn resolve_mounts(
     deps: &EngineDeps,
     org: &OrgName,
     project: &ProjectName,
     mounts: &[MemoryMount],
-    caller: Option<&str>,
 ) -> Result<ResolvedMounts, String> {
     if mounts.is_empty() {
         return Ok(ResolvedMounts::default());
@@ -1255,55 +1263,27 @@ pub async fn resolve_mounts(
     let bucket = org_bucket(deps, org)
         .await
         .map_err(|err| format!("{err:?}"))?;
-    let archive = deps
-        .archive
-        .as_ref()
-        .ok_or_else(|| "no object storage".to_owned())?;
     let mut tx = deps
         .store
         .engine_tx()
         .await
         .map_err(|err| err.to_string())?;
-    for mount in mounts {
-        rows::ensure_store(
-            &mut tx,
-            org.as_str(),
-            &mount.store,
-            project.as_str(),
-            "daimyo:engine",
-        )
-        .await
-        .map_err(|err| err.to_string())?;
-        // The store is created on first use in the agent's project (§11c.3);
-        // one that already exists belongs to a project, which must be this one.
-        let row = rows::get_store(&mut tx, org.as_str(), &mount.store)
-            .await
-            .map_err(|err| err.to_string())?;
-        if let Some(row) = row
-            && row.project != project.as_str()
-        {
-            return Err(format!(
-                "memory store {} belongs to project {}, not {project}",
-                mount.store, row.project
-            ));
-        }
-    }
     let mut fetch: Vec<serde_json::Value> = Vec::new();
     let mut sync_mounts = Vec::new();
     let mut pod = Vec::new();
     let mut total: i64 = 0;
     for mount in mounts {
-        let Some(namespace) = memory::namespace_of(mount.scope, caller) else {
-            tracing::warn!(
-                store = %mount.store,
-                "a perUser memory mount has no caller, so it is not mounted"
-            );
-            continue;
-        };
-        let Some(prefix) = memory::live_prefix(&mount.store, mount.scope, caller) else {
-            continue;
-        };
-        let manifest = rows::manifest(&mut tx, org.as_str(), &mount.store, &namespace)
+        let row = rows::get_store(&mut tx, org.as_str(), &mount.store)
+            .await
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("memory store {} does not exist", mount.store))?;
+        if row.project != project.as_str() {
+            return Err(format!(
+                "memory store {} belongs to project {}, not {project}",
+                mount.store, row.project
+            ));
+        }
+        let manifest = rows::manifest(&mut tx, org.as_str(), &mount.store, "")
             .await
             .map_err(|err| err.to_string())?;
         let mut baseline = Vec::with_capacity(manifest.len());
@@ -1340,13 +1320,12 @@ pub async fn resolve_mounts(
             store: mount.store.clone(),
             dir: memory::mount_dir(&mount.store),
             access: mount.access,
-            prefix,
+            prefix: memory::live_prefix(&mount.store),
             baseline,
         });
-        pod.push(PodMount::new(mount));
+        pod.push(PodMount::new(mount, row.description));
     }
     tx.commit().await.map_err(|err| err.to_string())?;
-    let _ = archive;
     Ok(ResolvedMounts {
         fetch: (!fetch.is_empty())
             .then(|| serde_json::to_string(&fetch).expect("the fetch list serializes")),
@@ -1359,6 +1338,206 @@ pub async fn resolve_mounts(
         }),
         pod,
     })
+}
+
+/// The stores a workload holds (SPEC-0004): those its agent's spec lists,
+/// which every task and session of the agent gets, and those its caller
+/// attached when it created it. A store named by both takes the attachment's
+/// access and instructions. A per-caller mount of a revision compiled before
+/// `scope` was removed is left out: it names no store of its own.
+///
+/// A session's turns run as the session, so the workload is the session for
+/// them.
+pub async fn workload_mounts(
+    conn: &mut sqlx::PgConnection,
+    org: &OrgName,
+    spec: &[MemoryMount],
+    workload: &Workload,
+) -> Result<Vec<MemoryMount>, daimyo_store::StoreError> {
+    let (kind, id) = workload_key(workload);
+    let attached = rows::attachments(conn, org.as_str(), kind, id).await?;
+    let mut mounts: Vec<MemoryMount> = spec
+        .iter()
+        .filter(|mount| !mount.is_legacy_per_user())
+        .filter(|mount| attached.iter().all(|row| row.store != mount.store))
+        .cloned()
+        .collect();
+    mounts.extend(attached.into_iter().map(|row| MemoryMount {
+        access: if row.access == "read" {
+            memory::MemoryAccess::Read
+        } else {
+            memory::MemoryAccess::Write
+        },
+        store: row.store,
+        instructions: row.instructions,
+        description: None,
+        scope: None,
+    }));
+    mounts.sort_by(|a, b| a.store.cmp(&b.store));
+    Ok(mounts)
+}
+
+/// Whether a workload holds any store, so a pod of it has mounts to sync.
+/// A read that fails answers yes: a sync asked of a pod with no mounts is a
+/// no-op, and one skipped for a pod with mounts loses its last writes.
+pub async fn holds_memory(
+    deps: &EngineDeps,
+    org: &OrgName,
+    spec: &[MemoryMount],
+    workload: &Workload,
+) -> bool {
+    let Ok(mut tx) = deps.store.engine_tx().await else {
+        return true;
+    };
+    workload_mounts(&mut tx, org, spec, workload)
+        .await
+        .map_or(true, |mounts| !mounts.is_empty())
+}
+
+/// The `memory_attachments` key of a workload.
+pub(crate) fn workload_key(workload: &Workload) -> (&'static str, &str) {
+    match workload {
+        Workload::Task(task) => ("task", task.as_str()),
+        Workload::Session(session) => ("session", session.as_str()),
+    }
+}
+
+/// One store a caller may attach, as [`authorize_attachments`] resolved it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attached {
+    /// The store's name.
+    pub store: String,
+    /// The access the workload gets.
+    pub access: memory::MemoryAccess,
+    /// The caller's instructions for the store.
+    pub instructions: Option<String>,
+}
+
+/// Decides what a caller may attach to a workload it is creating
+/// (SPEC-0004), before the create's transaction.
+///
+/// Each store must exist and belong to `project`, and the caller must be
+/// allowed `memory::attach` on it and the access it asks for: `memory::write`
+/// for a `write` attachment, `memory::read` for a `read` one. With no access
+/// named the caller gets `write` when it may write the store and `read`
+/// otherwise. A store that does not exist is `not-found`: attaching creates
+/// nothing. A workload hands on no more than it holds: a store it holds
+/// read-only is refused `write` by policy, through its `memory_write` list.
+pub async fn authorize_attachments(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    project: &ProjectName,
+    attachments: &[memory::MemoryAttachment],
+    request_id: Option<&str>,
+) -> Result<Vec<Attached>, Problem> {
+    if attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    memory::validate_attachments(attachments).map_err(|err| invalid(err.to_string()))?;
+    let context = match principal {
+        Principal::Workload { .. } => task_context(deps, principal).await,
+        _ => AuthzContext::default(),
+    };
+    let mut resolved = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let row = load_store(deps, org, attachment.store()).await?;
+        if row.project != project.as_str() {
+            return Err(invalid(format!(
+                "memory store {} belongs to project {}, not {project}",
+                row.name, row.project
+            )));
+        }
+        let ask = |action| authorize(deps, principal, &row, "", action, &context, request_id);
+        ask(Action::MemoryAttach).await?;
+        let access = match attachment.access() {
+            Some(access) if access.is_write() => {
+                ask(Action::MemoryWrite).await?;
+                access
+            }
+            Some(access) => {
+                ask(Action::MemoryRead).await?;
+                access
+            }
+            None if ask(Action::MemoryWrite).await.is_ok() => memory::MemoryAccess::Write,
+            None => {
+                ask(Action::MemoryRead).await?;
+                memory::MemoryAccess::Read
+            }
+        };
+        resolved.push(Attached {
+            store: row.name.clone(),
+            access,
+            instructions: attachment.instructions().map(str::to_owned),
+        });
+    }
+    Ok(resolved)
+}
+
+/// The stores a spec names for the tasks it starts (a schedule, a trigger, a
+/// workflow's agent step), as what its task is recorded as holding
+/// (SPEC-0004).
+///
+/// The spec is the grant, as the stores an agent's own spec lists are: no
+/// principal asks to attach them, so policy is not asked. Each store must
+/// still exist and belong to `project`; a missing one is `not-found` and
+/// the task is not started. Whoever writes such a spec through the API is
+/// checked then ([`authorize_attachments`]).
+pub async fn resolve_declared(
+    deps: &EngineDeps,
+    org: &OrgName,
+    project: &ProjectName,
+    declared: &[MemoryMount],
+) -> Result<Vec<Attached>, Problem> {
+    if declared.is_empty() {
+        return Ok(Vec::new());
+    }
+    memory::validate_declared(declared).map_err(|err| invalid(err.to_string()))?;
+    let mut resolved = Vec::with_capacity(declared.len());
+    for mount in declared {
+        let row = load_store(deps, org, &mount.store).await?;
+        if row.project != project.as_str() {
+            return Err(invalid(format!(
+                "memory store {} belongs to project {}, not {project}",
+                row.name, row.project
+            )));
+        }
+        resolved.push(Attached {
+            store: row.name,
+            access: mount.access,
+            instructions: mount.guidance().map(str::to_owned),
+        });
+    }
+    Ok(resolved)
+}
+
+/// Records what [`authorize_attachments`] allowed, in the transaction that
+/// creates the workload: a supervisor that claims the workload the moment it
+/// is committed then finds its stores.
+pub async fn record_attachments(
+    conn: &mut sqlx::PgConnection,
+    org: &OrgName,
+    workload: &Workload,
+    attached: &[Attached],
+) -> Result<(), daimyo_store::StoreError> {
+    let (kind, id) = workload_key(workload);
+    for one in attached {
+        rows::attach(
+            conn,
+            org.as_str(),
+            kind,
+            id,
+            &one.store,
+            if one.access.is_write() {
+                "write"
+            } else {
+                "read"
+            },
+            one.instructions.as_deref(),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Records what a pod's sidecar synced back (§11c.3).
@@ -1383,9 +1562,7 @@ pub async fn sync(
     if !mount.access.is_write() {
         return Err(denied("that memory store is mounted read-only"));
     }
-    let caller = caller_sub(principal);
-    let namespace = memory::namespace_of(mount.scope, caller.as_deref())
-        .ok_or_else(|| denied("a per-user memory mount needs a caller"))?;
+    let namespace = String::new();
     let row = load_store(deps, &org, &name).await?;
     let context = task_context(deps, principal).await;
     authorize(
@@ -1851,13 +2028,33 @@ pub(crate) async fn task_mount(
     principal: &Principal,
     store: &str,
 ) -> Result<Option<MemoryMount>, Problem> {
-    let compiled = task_revision(deps, principal).await?;
-    Ok(compiled.and_then(|compiled| {
-        compiled
-            .memory
-            .into_iter()
-            .find(|mount| mount.store == store)
-    }))
+    Ok(principal_mounts(deps, principal)
+        .await?
+        .into_iter()
+        .find(|mount| mount.store == store))
+}
+
+/// The stores a workload principal holds ([`workload_mounts`]); none for a
+/// user or a service.
+pub(crate) async fn principal_mounts(
+    deps: &EngineDeps,
+    principal: &Principal,
+) -> Result<Vec<MemoryMount>, Problem> {
+    let Principal::Workload { org, workload, .. } = principal else {
+        return Ok(Vec::new());
+    };
+    let spec = task_revision(deps, principal)
+        .await?
+        .map(|compiled| compiled.memory)
+        .unwrap_or_default();
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    workload_mounts(&mut tx, org, &spec, workload)
+        .await
+        .map_err(|err| *unavailable(err))
 }
 
 /// The compiled revision a `Task` principal pins, when it is a task.
@@ -1892,7 +2089,7 @@ async fn task_revision(
         .map_err(|err| invalid(format!("the pinned revision is unreadable: {err}")))
 }
 
-/// The Cedar context of `principal`: the stores its revision mounts (§7.4).
+/// The Cedar context of `principal`: the stores its workload holds (§7.4).
 pub(crate) async fn task_context(deps: &EngineDeps, principal: &Principal) -> AuthzContext {
     let Ok(Some(compiled)) = task_revision(deps, principal).await else {
         return AuthzContext::default();
@@ -1902,11 +2099,11 @@ pub(crate) async fn task_context(deps: &EngineDeps, principal: &Principal) -> Au
         sandboxes: compiled.sandboxes,
         ..AuthzContext::default()
     };
-    for mount in &compiled.memory {
-        context.memory.push(mount.store.clone());
+    for mount in principal_mounts(deps, principal).await.unwrap_or_default() {
         if mount.access.is_write() {
             context.memory_write.push(mount.store.clone());
         }
+        context.memory.push(mount.store);
     }
     context
 }
@@ -1989,7 +2186,12 @@ async fn authorize(
         &org,
         &store.name,
         &store.project,
-        namespace,
+        // Policy sees whose store it is. Every document of a store is in its
+        // one namespace (SPEC-0004), so the namespace names nobody.
+        {
+            let _ = namespace;
+            &store.owner
+        },
         action,
         context,
         request_id,
@@ -2005,7 +2207,7 @@ async fn authorize_store(
     org: &OrgName,
     name: &str,
     project: &str,
-    namespace: &str,
+    owner: &str,
     action: Action,
     context: &AuthzContext,
     request_id: Option<&str>,
@@ -2033,7 +2235,7 @@ async fn authorize_store(
                     org: org.clone(),
                     project: parse_project(project)?,
                     name: name.to_owned(),
-                    namespace: namespace.to_owned(),
+                    owner: owner.to_owned(),
                 },
                 context: context.clone(),
             },
@@ -2098,6 +2300,7 @@ async fn view_store(deps: &EngineDeps, org: &OrgName, name: &str) -> Result<Stor
         search: row.search,
         documents,
         upkeep: own_upkeep(&row.upkeep),
+        owner: row.owner,
         created_by: row.created_by,
         created_at: row.created_at,
     })
@@ -2308,22 +2511,31 @@ fn audit_resource(org: &OrgName, store: &str, namespace: &str, path: Option<&str
     resource
 }
 
-/// The namespace a request addresses, and the one Cedar sees (§11c.3).
+/// The namespace a request addresses (§11c.3). There is one per store
+/// (SPEC-0004), so this is always the empty one.
 ///
-/// A caller names a per-user namespace by the `sub` of the person whose
-/// memories it wants, or by that person's bare name: both address the same
-/// `users/<person>` directory, the one `users/<person>/` files use (§11c.2).
-/// The baseline `forbid` keeps it out of anyone else's, so the namespace is
-/// checked by policy rather than by this function.
+/// Requests used to name a person with `user` to reach that person's
+/// directory inside a store. A person's memory is a store of its own now, so
+/// a request that still names one is refused and told where to look.
 pub(crate) fn requested_namespace(user: Option<&str>) -> Result<String, Problem> {
-    let Some(sub) = user else {
-        return Ok(String::new());
-    };
-    if sub.is_empty() || sub.len() > 256 || sub.contains('/') || sub.contains('%') {
-        return Err(invalid(format!("{sub:?} is not a principal sub")));
+    match user {
+        None => Ok(String::new()),
+        Some(_) => Err(invalid(
+            "the user parameter was removed: a person's memory is a store of its own, \
+             so name that store instead"
+                .to_owned(),
+        )),
     }
-    memory::namespace_of(memory::MemoryScope::PerUser, Some(sub))
-        .ok_or_else(|| invalid(format!("{sub:?} is not a principal sub")))
+}
+
+/// The owner a store is created with: the person a `sub` or a bare name
+/// names, as `users/<person>/` files spell it (§11c.2).
+fn owner_person(owner: &str) -> Result<String, Problem> {
+    let person = owner.strip_prefix("user:").unwrap_or(owner);
+    if person.is_empty() || person.len() > 256 || person.contains('/') || person.contains('%') {
+        return Err(invalid(format!("{owner:?} is not a principal sub")));
+    }
+    Ok(person.to_owned())
 }
 
 /// The principal a workload acts for: the outermost link of its `act` chain,
@@ -2561,6 +2773,256 @@ fn unavailable(err: impl std::fmt::Display) -> Box<Problem> {
     )
 }
 
+/// What the split did, or would do, with one per-user namespace
+/// (SPEC-0004 §4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitReport {
+    /// The store the namespace was in.
+    pub store: String,
+    /// The person the namespace belonged to.
+    pub person: String,
+    /// The store it becomes: `<store>-<person>`, owned by the person.
+    pub new_store: String,
+    /// How many live documents it holds.
+    pub documents: i64,
+    /// How many objects were copied: live documents and version bodies.
+    pub objects: usize,
+    /// How many past sessions and tasks were recorded as having held it.
+    pub workloads: u64,
+    /// Whether the namespace was moved. False on a dry run and on an error.
+    pub moved: bool,
+    /// Why it was not moved, when it was asked to be.
+    pub error: Option<String>,
+}
+
+/// Moves every per-user namespace of an org's stores into a store of its own
+/// (SPEC-0004 §4): `users/<person>` of `<store>` becomes the store
+/// `<store>-<person>`, owned by that person, with the same project, search
+/// setting and upkeep. With `apply` false nothing is changed and the report
+/// says what would be.
+///
+/// Per namespace: the objects are copied first (version bodies under the new
+/// store's version prefix, and each live document from its current version's
+/// body to the new store's live prefix); then, in
+/// one transaction, the store row is written, the namespace's rows are moved,
+/// and the past workloads of the agents that mounted the store per caller
+/// are recorded as having held the new store. The old objects are left where
+/// they are: nothing reads them, and they are the way back. A namespace whose
+/// new name is not a valid store name, or is taken by a store that is not
+/// this person's, is reported and left alone. Running it again moves only
+/// what is left.
+///
+/// The caller must be allowed `project::delete` on the project of each store
+/// it touches: by the baseline, an org admin.
+pub async fn split_users(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    apply: bool,
+    request_id: Option<&str>,
+) -> Result<Vec<SplitReport>, Problem> {
+    let found = {
+        let mut tx = deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| *unavailable(err))?;
+        rows::list_user_namespaces(&mut tx, org.as_str())
+            .await
+            .map_err(|err| *unavailable(err))?
+    };
+    let mut reports = Vec::with_capacity(found.len());
+    for namespace in found {
+        let person = namespace
+            .namespace
+            .strip_prefix("users/")
+            .unwrap_or(&namespace.namespace)
+            .to_owned();
+        let new_store = format!("{}-{person}", namespace.store);
+        let mut report = SplitReport {
+            store: namespace.store.clone(),
+            person: person.clone(),
+            new_store: new_store.clone(),
+            documents: namespace.documents,
+            objects: 0,
+            workloads: 0,
+            moved: false,
+            error: None,
+        };
+        let source = load_store(deps, org, &namespace.store).await?;
+        let authorizer = deps.authz.authorizer(org).await?;
+        let decision = authorizer
+            .authorize(
+                &deps.store,
+                &AuthzRequest {
+                    principal: principal.clone(),
+                    action: Action::ProjectDelete,
+                    resource: Resource::Project {
+                        org: org.clone(),
+                        project: parse_project(&source.project)?,
+                    },
+                    context: AuthzContext::default(),
+                },
+                request_id,
+            )
+            .await
+            .map_err(|err| *unavailable(err))?;
+        if !decision.allowed {
+            return Err(denied(&format!(
+                "splitting memory store {} is not permitted",
+                source.name
+            )));
+        }
+        match split_one(
+            deps,
+            principal,
+            org,
+            &source,
+            &namespace.namespace,
+            &person,
+            &new_store,
+            apply,
+            request_id,
+        )
+        .await
+        {
+            Ok((objects, workloads)) => {
+                report.objects = objects;
+                report.workloads = workloads;
+                report.moved = apply;
+            }
+            Err(error) => report.error = Some(error),
+        }
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+/// Splits one namespace ([`split_users`]): how many objects it copied and
+/// how many past workloads it recorded, or why it was left alone.
+#[allow(clippy::too_many_arguments)]
+async fn split_one(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    source: &rows::StoreRow,
+    namespace: &str,
+    person: &str,
+    new_store: &str,
+    apply: bool,
+    request_id: Option<&str>,
+) -> Result<(usize, u64), String> {
+    if person.is_empty() || person.contains('/') {
+        return Err(format!("{namespace:?} names no one person"));
+    }
+    memory::validate_store(new_store)
+        .map_err(|err| format!("{new_store:?} is not a store name: {err}"))?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
+    let existing = rows::get_store(&mut tx, org.as_str(), new_store)
+        .await
+        .map_err(|err| err.to_string())?;
+    if let Some(existing) = &existing
+        && (existing.owner != person || existing.project != source.project)
+    {
+        return Err(format!(
+            "memory store {new_store} exists and is not {person}'s store of project {}",
+            source.project
+        ));
+    }
+    let (live, bodies) = rows::namespace_objects(&mut tx, org.as_str(), &source.name, namespace)
+        .await
+        .map_err(|err| err.to_string())?;
+    drop(tx);
+    let objects = live.len() + bodies.len();
+    if !apply {
+        return Ok((objects, 0));
+    }
+    // Objects first: a run that stops here has moved no row, and the next
+    // run copies the same keys again.
+    let (_, storage) = object_store(deps, org)
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    for sha256 in &bodies {
+        storage
+            .copy(
+                &ObjectPath::from(memory::version_key(&source.name, sha256)),
+                &ObjectPath::from(memory::version_key(new_store, sha256)),
+            )
+            .await
+            .map_err(|err| format!("copying version body {sha256} failed: {err}"))?;
+    }
+    // A live document is its current version's body: it is copied from
+    // there, so the split does not depend on what the old live prefix holds.
+    for (path, sha256) in &live {
+        storage
+            .copy(
+                &ObjectPath::from(memory::version_key(&source.name, sha256)),
+                &ObjectPath::from(memory::live_key(new_store, "", path)),
+            )
+            .await
+            .map_err(|err| format!("copying document {path} failed: {err}"))?;
+    }
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
+    if existing.is_none() {
+        rows::insert_store(
+            &mut tx,
+            org.as_str(),
+            &rows::NewStore {
+                name: new_store.to_owned(),
+                project: source.project.clone(),
+                description: source.description.clone(),
+                search: source.search,
+                upkeep: source.upkeep.clone(),
+                owner: person.to_owned(),
+                created_by: principal.sub(),
+            },
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    }
+    rows::move_namespace(&mut tx, org.as_str(), &source.name, namespace, new_store)
+        .await
+        .map_err(|err| err.to_string())?;
+    let owners = vec![format!("user:{person}"), person.to_owned()];
+    let agents = rows::per_user_agents(&mut tx, org.as_str(), &source.name)
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut workloads = 0;
+    for (agent, write) in agents {
+        workloads += rows::backfill_attachments(
+            &mut tx,
+            org.as_str(),
+            &agent,
+            &owners,
+            new_store,
+            if write { "write" } else { "read" },
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    }
+    audit(
+        &mut tx,
+        principal,
+        org,
+        "memory::write",
+        &audit_resource(org, new_store, "", None),
+        request_id,
+        json!({"op": "split-users", "from": source.name, "namespace": namespace, "objects": objects, "workloads": workloads}),
+    )
+    .await
+    .map_err(|err| format!("{err:?}"))?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok((objects, workloads))
+}
+
 /// The memory mounts of a revision, for the supervisor and the sessions.
 pub fn mounts_of(compiled: &CompiledRevision) -> &[MemoryMount] {
     &compiled.memory
@@ -2569,14 +3031,6 @@ pub fn mounts_of(compiled: &CompiledRevision) -> &[MemoryMount] {
 /// The `DAIMYO_MEMORY` value of a launch, when it has mounts.
 pub fn pod_mounts_json(mounts: &[PodMount]) -> Option<String> {
     memory::pod_mounts_json(mounts)
-}
-
-/// The scope of a mount, for the launch wiring that names it in logs.
-pub fn scope_of(mount: &MemoryMount) -> &'static str {
-    match mount.scope {
-        memory::MemoryScope::Shared => "shared",
-        memory::MemoryScope::PerUser => "perUser",
-    }
 }
 
 #[cfg(test)]

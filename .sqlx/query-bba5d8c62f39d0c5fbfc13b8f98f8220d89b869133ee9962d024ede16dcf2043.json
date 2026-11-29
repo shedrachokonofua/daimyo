@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE memory_documents SET store = $4, namespace = '' WHERE org_id = $1 AND store = $2 AND namespace = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bba5d8c62f39d0c5fbfc13b8f98f8220d89b869133ee9962d024ede16dcf2043"
+}

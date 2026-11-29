@@ -466,6 +466,24 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "input": { "type": "object", "description": "the operation's input object, matching its inputSchema (agent_get lists it)" },
                     "endpoint": { "type": "string" },
                     "idempotencyKey": { "type": "string" },
+                    "memory": {
+                        "type": "array",
+                        "description": "Memory stores to attach, added to the ones the agent's spec lists. A store must exist and be yours to attach. A name alone gets write access where you may write it.",
+                        "items": {
+                            "anyOf": [
+                                { "type": "string", "description": "the store's name" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "store": { "type": "string" },
+                                        "access": { "type": "string", "enum": ["read", "write"] },
+                                        "instructions": { "type": "string", "description": "how to use the store in this session or task" }
+                                    },
+                                    "required": ["store"]
+                                }
+                            ]
+                        }
+                    },
                     "outcome": {
                         "type": "object",
                         "description": "Grade the result against a rubric and iterate on the feedback (§6.4).",
@@ -535,6 +553,24 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "maxLifetime": { "type": "string" },
                     "message": { "type": "object", "description": "the first turn's input object, matching the operation's inputSchema" },
                     "idempotencyKey": { "type": "string" },
+                    "memory": {
+                        "type": "array",
+                        "description": "Memory stores to attach, added to the ones the agent's spec lists. A store must exist and be yours to attach. A name alone gets write access where you may write it.",
+                        "items": {
+                            "anyOf": [
+                                { "type": "string", "description": "the store's name" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "store": { "type": "string" },
+                                        "access": { "type": "string", "enum": ["read", "write"] },
+                                        "instructions": { "type": "string", "description": "how to use the store in this session or task" }
+                                    },
+                                    "required": ["store"]
+                                }
+                            ]
+                        }
+                    },
                     "outcome": {
                         "type": "object",
                         "description": "Grade the first turn's result against a rubric (§6.4).",
@@ -1263,9 +1299,11 @@ struct TaskCreateArgs {
     outcome: Option<Value>,
     #[serde(default)]
     files: Vec<daimyo_types::files::FileInput>,
+    #[serde(default)]
+    memory: Vec<daimyo_types::memory::MemoryAttachment>,
 }
 
-/// `task_create {org, project, agent, operation, input, endpoint?, files?}`.
+/// `task_create {org, project, agent, operation, input, endpoint?, files?, memory?}`.
 async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<ToolOutput, Problem> {
     let supports_tasks = client_supports_tasks(ctx);
     let args: TaskCreateArgs = parse_args(ctx)?;
@@ -1274,6 +1312,7 @@ async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<ToolOut
     let outcome =
         crate::outcome::resolve_for(state, &args.org, &args.project, outcome.as_ref()).await?;
     let request = daimyo_engine::CreateTask {
+        memory: args.memory,
         org: args.org,
         project: args.project,
         agent: args.agent,
@@ -1399,6 +1438,8 @@ struct SessionCreateArgs {
     message: Option<Value>,
     idempotency_key: Option<String>,
     outcome: Option<Value>,
+    #[serde(default)]
+    memory: Vec<daimyo_types::memory::MemoryAttachment>,
 }
 
 /// `session_create {org, project, agent, operation, message?, outcome?, …}`.
@@ -1415,6 +1456,7 @@ async fn session_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
         .create(
             principal,
             &daimyo_engine::session::CreateSession {
+                memory: args.memory,
                 org: args.org,
                 project: args.project,
                 agent: args.agent,
@@ -2457,6 +2499,14 @@ mod tests {
         {
             return first.clone();
         }
+        // A value that may take several shapes is sampled as the first.
+        if let Some(first) = advertised
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .and_then(|shapes| shapes.first())
+        {
+            return sample(first, pattern);
+        }
         match advertised.get("type").and_then(Value::as_str) {
             Some("string") => match pattern {
                 // Task and session ids are ULIDs; names are slugs.
@@ -2469,7 +2519,17 @@ mod tests {
             Some("number" | "integer") => json!(1),
             Some("boolean") => json!(true),
             Some("array") => json!([sample(&advertised["items"], None)]),
-            Some("object") => json!({}),
+            // An object is sampled with what it requires, so a shape with a
+            // required member is a value its handler can read.
+            Some("object") => Value::Object(
+                required(advertised)
+                    .into_iter()
+                    .map(|name| {
+                        let value = sample(&advertised["properties"][&name], None);
+                        (name, value)
+                    })
+                    .collect(),
+            ),
             _ => json!({"any": "value"}),
         }
     }

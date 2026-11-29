@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT MAX(t.ended_at)\n        FROM tasks t\n        WHERE t.org_id = $1 AND t.project = $2\n          AND t.ended_at > $5\n          AND (\n            t.agent = ANY($4)\n            OR EXISTS (\n              SELECT 1 FROM memory_attachments a\n              WHERE a.org_id = t.org_id AND a.store = $3\n                AND ((a.workload_kind = 'session' AND a.workload_id = t.session_id)\n                  OR (a.workload_kind = 'task' AND a.workload_id = t.id))\n            )\n          )\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "max",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e95f463bcf16e886bd539123115beec916d1c09d3926260f216ae4552cd193c1"
+}

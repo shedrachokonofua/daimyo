@@ -32,6 +32,9 @@ pub struct CreateTaskRequest {
     pub idempotency_key: String,
     /// `{kind: workflow, by: <workflow run principal>}`.
     pub trigger: TriggerInfo,
+    /// The memory stores the spec that starts the task names for it
+    /// (SPEC-0004); empty when it names none.
+    pub memory: Vec<daimyo_types::memory::MemoryMount>,
 }
 
 /// The task an agent step created, or the one its idempotency key already had.

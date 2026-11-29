@@ -430,16 +430,32 @@ impl Supervisor {
         // The memory mounts are resolved here for the same reason as the file
         // inputs: a store may have gained documents since the task was
         // admitted, and a relaunch fetches the versions current now (§11c.3).
-        let caller = row_act(&self.row)?.and_then(|actor| actor.chain().pop());
-        let memory = match crate::memory::resolve_mounts(
-            &self.deps,
-            &self.context.org,
-            &self.context.project,
-            &self.compiled.memory,
-            caller.as_deref(),
-        )
-        .await
-        {
+        // What it mounts is what the task holds: the stores its agent's
+        // spec lists and the ones its caller attached (SPEC-0004).
+        let mounts = match self.deps.store.engine_tx().await {
+            Ok(mut tx) => crate::memory::workload_mounts(
+                &mut tx,
+                &self.context.org,
+                &self.compiled.memory,
+                &Workload::Task(self.context.id.clone()),
+            )
+            .await
+            .map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        };
+        let memory = match mounts {
+            Ok(mounts) => {
+                crate::memory::resolve_mounts(
+                    &self.deps,
+                    &self.context.org,
+                    &self.context.project,
+                    &mounts,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
+        let memory = match memory {
             Ok(memory) => memory,
             Err(err) => {
                 return self

@@ -1,21 +1,10 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT org_id, name, project, description, search, upkeep, created_by, created_at\n        FROM memory_stores\n        ORDER BY org_id, name\n        ",
+  "query": "\n        SELECT name, project, description, search, upkeep, owner, created_by, created_at\n        FROM memory_stores\n        WHERE org_id = $1\n          AND ($2::text IS NULL OR project = $2)\n          AND ($3::text IS NULL OR name > $3)\n        ORDER BY name\n        LIMIT $4\n        ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "org_id",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "memory_stores",
-            "name": "org_id"
-          }
-        }
-      },
-      {
-        "ordinal": 1,
         "name": "name",
         "type_info": "Text",
         "origin": {
@@ -26,7 +15,7 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 1,
         "name": "project",
         "type_info": "Text",
         "origin": {
@@ -37,7 +26,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 2,
         "name": "description",
         "type_info": "Text",
         "origin": {
@@ -48,7 +37,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 3,
         "name": "search",
         "type_info": "Bool",
         "origin": {
@@ -59,13 +48,24 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 4,
         "name": "upkeep",
         "type_info": "Jsonb",
         "origin": {
           "Table": {
             "table": "memory_stores",
             "name": "upkeep"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_stores",
+            "name": "owner"
           }
         }
       },
@@ -93,18 +93,23 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
     },
     "nullable": [
-      false,
       false,
       false,
       true,
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "31007fad34787efb5e8234df582ed40465a6609af5f7318ef61572753e1e2adf"
+  "hash": "d9d6d428ac7ead934674ab3dbcb7844072028ba709123bfdbbe282ff3f2cbeca"
 }

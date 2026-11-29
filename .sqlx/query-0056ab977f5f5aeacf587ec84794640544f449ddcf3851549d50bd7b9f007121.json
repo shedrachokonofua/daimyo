@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO memory_attachments (org_id, workload_kind, workload_id, store, access, attached_at)\n        SELECT s.org_id, 'session', s.id, $4, $5, s.created_at\n        FROM sessions s\n        WHERE s.org_id = $1 AND s.agent = $2 AND s.owner = ANY($3)\n        ON CONFLICT (org_id, workload_kind, workload_id, store) DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0056ab977f5f5aeacf587ec84794640544f449ddcf3851549d50bd7b9f007121"
+}

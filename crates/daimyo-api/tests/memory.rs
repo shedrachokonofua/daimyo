@@ -23,7 +23,7 @@ use daimyo_store::Store;
 use daimyo_types::crd::{AgentSpec, ConfigRef, OperationSpec, Resources, SchemaRef};
 use daimyo_types::grants::SecretString;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
-use daimyo_types::memory::{MemoryAccess, MemoryMount, MemoryScope};
+use daimyo_types::memory::{MemoryAccess, MemoryMount};
 use daimyo_types::principal::Actor;
 use daimyo_types::task::{TriggerInfo, TriggerKind};
 use http_body_util::BodyExt;
@@ -486,13 +486,34 @@ impl Fixture {
 
     /// A task token running `operation` for `agent` in `project`.
     async fn task_token(&self, project: &str, agent: &str, operation: &str) -> String {
+        self.task_token_holding(project, agent, operation, &[])
+            .await
+    }
+
+    /// A task token for a task whose caller attached `stores`, each with
+    /// `read` or `write` (SPEC-0004): the rows a create with `memory` writes.
+    async fn task_token_holding(
+        &self,
+        project: &str,
+        agent: &str,
+        operation: &str,
+        stores: &[(&str, &str)],
+    ) -> String {
+        let task = TaskId::generate();
+        let mut tx = self.store.engine_tx().await.expect("a transaction");
+        for (store, access) in stores {
+            daimyo_store::memory::attach(&mut tx, ORG, "task", task.as_str(), store, access, None)
+                .await
+                .expect("the attachment is recorded");
+        }
+        tx.commit().await.expect("the transaction commits");
         self.task_issuer
             .issue(TaskClaims {
                 trust: Default::default(),
                 org: OrgName::new(ORG).unwrap(),
                 project: ProjectName::new(project).unwrap(),
                 agent: AgentName::new(agent).unwrap(),
-                workload: daimyo_types::workload::Workload::Task(TaskId::generate()),
+                workload: daimyo_types::workload::Workload::Task(task),
                 revision: RevisionId::from_number(1).unwrap(),
                 operation: OperationName::new(operation).unwrap(),
                 trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
@@ -568,14 +589,7 @@ async fn seed(store: &Store, issuer: &Url) {
         &[write_mount("notes")],
     )
     .await;
-    seed_agent(
-        &mut tx,
-        PROJECT,
-        "keeper",
-        OPERATION,
-        &[user_write_mount("notes")],
-    )
-    .await;
+    seed_agent(&mut tx, PROJECT, "keeper", OPERATION, &[]).await;
     // An agent of marrow whose revision mounts a store of harbor: the routes
     // refuse it whatever its revision says, since a store is project-scoped.
     seed_agent(
@@ -634,33 +648,25 @@ async fn seed_agent(
         .expect("the endpoint is written");
 }
 
-/// A read-only shared mount of `store`.
+/// A read-only mount of `store`, listed in the agent's spec.
 fn read_mount(store: &str) -> MemoryMount {
     MemoryMount {
         store: store.to_owned(),
-        scope: MemoryScope::Shared,
         access: MemoryAccess::Read,
-        description: Some("notes to read".to_owned()),
+        instructions: Some("notes to read".to_owned()),
+        description: None,
+        scope: None,
     }
 }
 
-/// A writable shared mount of `store`.
+/// A writable mount of `store`, listed in the agent's spec.
 fn write_mount(store: &str) -> MemoryMount {
     MemoryMount {
         store: store.to_owned(),
-        scope: MemoryScope::Shared,
         access: MemoryAccess::Write,
-        description: Some("notes to write".to_owned()),
-    }
-}
-
-/// A writable per-user mount of `store`.
-fn user_write_mount(store: &str) -> MemoryMount {
-    MemoryMount {
-        store: store.to_owned(),
-        scope: MemoryScope::PerUser,
-        access: MemoryAccess::Write,
-        description: Some("what I know of you".to_owned()),
+        instructions: Some("notes to write".to_owned()),
+        description: None,
+        scope: None,
     }
 }
 
@@ -726,11 +732,11 @@ fn agent_spec(project: &str, operation: &str, mounts: &[MemoryMount]) -> AgentSp
         triggers: Vec::new(),
         schedules: Vec::new(),
         endpoints: BTreeMap::new(),
-        // The agent with a per-user mount serves sessions, so past
+        // An agent whose spec lists no store is the one a caller attaches a
+        // person's store to (SPEC-0004). It serves sessions, so past
         // conversations can be filed with it.
         sessions: mounts
-            .iter()
-            .any(|mount| mount.scope == MemoryScope::PerUser)
+            .is_empty()
             .then(|| serde_json::from_value(json!({ "enabled": true })).unwrap()),
         durability: None,
         memory: mounts.to_vec(),
@@ -1127,49 +1133,60 @@ async fn memories_list_filters_and_pages() {
     assert_eq!(items[1]["path"], json!("todo.md"), "{body}");
 }
 
-/// The document route of `path` in `store`, written for the person `user`.
-fn user_memory_url(store: &str, path: &str, user: &str) -> String {
-    format!("/v1/memory-stores/{store}/memories/{path}?org={ORG}&user={user}")
+/// Creates the store `name` owned by `owner` (a `sub` or a bare name), as
+/// `token` (SPEC-0004).
+async fn create_owned_store(fixture: &Fixture, token: &str, name: &str, owner: &str) -> Value {
+    let created = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/memory-stores"),
+            Some(token),
+            Some(json!({ "name": name, "project": PROJECT, "owner": owner })),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    json_body(created).await
 }
-/// A per-user document is written under the person's bare namespace, the one
-/// `users/<person>/` files use, whichever spelling of the person the request
-/// names (§11c.3). Another person is refused that directory, and the listing
-/// carries who wrote each document, as its versions do.
+
+/// A person's memory is a store of its own (SPEC-0004): a store created with
+/// an owner is that person's alone, whichever spelling of the person the
+/// create names. Another person can neither read, list nor write it, nor
+/// make a store in someone else's name, and the listing carries who wrote
+/// each document, as its versions do.
 #[tokio::test]
-async fn a_per_user_write_lands_under_the_persons_namespace() {
+async fn a_store_with_an_owner_is_that_persons_alone() {
     let fixture = Fixture::new().await;
     let alice = fixture.token("alice");
     let bob = fixture.token("bob");
-    create_store(&fixture, &alice, "notes").await;
-    // The sub spelling and the bare person name address one directory.
+    // The sub spelling and the bare person name are one owner.
+    let created = create_owned_store(&fixture, &alice, "notes-alice", "user:alice").await;
+    assert_eq!(created["owner"], json!("alice"), "{created}");
     let written = fixture
         .call(raw_request(
             "PUT",
-            &user_memory_url("notes", "todo.md", "user:alice"),
+            &memory_url("notes-alice", "todo.md"),
             &alice,
             b"mine".to_vec(),
         ))
         .await;
     assert_eq!(written.status(), StatusCode::OK);
     let body = json_body(written).await;
-    assert_eq!(body["namespace"], json!("users/alice"), "{body}");
     assert_eq!(body["author"], json!("user:alice"), "{body}");
     let edited = fixture
         .call(raw_request(
             "PUT",
-            &user_memory_url("notes", "todo.md", "alice"),
+            &memory_url("notes-alice", "todo.md"),
             &alice,
             b"mine again".to_vec(),
         ))
         .await;
     let body = json_body(edited).await;
     assert_eq!(body["version"], json!(2), "{body}");
-    assert_eq!(body["namespace"], json!("users/alice"), "{body}");
-    // The listing of her directory carries the attribution the versions do.
+    // The listing carries the attribution the versions do.
     let listed = fixture
         .call(request(
             "GET",
-            &format!("/v1/memory-stores/notes/memories?org={ORG}&user=alice"),
+            &format!("/v1/memory-stores/notes-alice/memories?org={ORG}"),
             Some(&alice),
             None,
         ))
@@ -1178,25 +1195,14 @@ async fn a_per_user_write_lands_under_the_persons_namespace() {
     let items = body["items"].as_array().expect("items");
     assert_eq!(items.len(), 1, "{body}");
     assert_eq!(items[0]["path"], json!("todo.md"), "{body}");
-    assert_eq!(items[0]["namespace"], json!("users/alice"), "{body}");
     assert_eq!(items[0]["author"], json!("user:alice"), "{body}");
     assert_eq!(items[0]["taskId"], Value::Null, "{body}");
     assert_eq!(items[0]["sessionId"], Value::Null, "{body}");
-    // The shared directory holds none of it.
-    let shared = fixture
-        .call(request(
-            "GET",
-            &format!("/v1/memory-stores/notes/memories?org={ORG}"),
-            Some(&alice),
-            None,
-        ))
-        .await;
-    assert_eq!(json_body(shared).await["items"], json!([]));
-    // Bob may neither read, list nor write alice's directory, by either spelling.
+    // Bob may neither read, list nor write alice's store.
     let read = fixture
         .call(request(
             "GET",
-            &format!("/v1/memory-stores/notes/memories/todo.md?org={ORG}&user=user:alice"),
+            &memory_url("notes-alice", "todo.md"),
             Some(&bob),
             None,
         ))
@@ -1205,7 +1211,7 @@ async fn a_per_user_write_lands_under_the_persons_namespace() {
     let listed = fixture
         .call(request(
             "GET",
-            &format!("/v1/memory-stores/notes/memories?org={ORG}&user=alice"),
+            &format!("/v1/memory-stores/notes-alice/memories?org={ORG}"),
             Some(&bob),
             None,
         ))
@@ -1214,28 +1220,38 @@ async fn a_per_user_write_lands_under_the_persons_namespace() {
     let theirs = fixture
         .call(raw_request(
             "PUT",
-            &user_memory_url("notes", "todo.md", "alice"),
+            &memory_url("notes-alice", "todo.md"),
             &bob,
             b"theirs".to_vec(),
         ))
         .await;
     assert_problem(theirs, StatusCode::FORBIDDEN, "policy-denied").await;
-    // Bob's own directory is his, and alice's is untouched by it.
+    // Nor may he make a store in her name.
+    let squatted = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/memory-stores"),
+            Some(&bob),
+            Some(json!({ "name": "notes-alice-2", "project": PROJECT, "owner": "alice" })),
+        ))
+        .await;
+    assert_problem(squatted, StatusCode::FORBIDDEN, "policy-denied").await;
+    // Bob's own store is his, and alice's is untouched by it.
+    create_owned_store(&fixture, &bob, "notes-bob", "bob").await;
     let own = fixture
         .call(raw_request(
             "PUT",
-            &user_memory_url("notes", "todo.md", "bob"),
+            &memory_url("notes-bob", "todo.md"),
             &bob,
             b"bob's".to_vec(),
         ))
         .await;
     let body = json_body(own).await;
-    assert_eq!(body["namespace"], json!("users/bob"), "{body}");
     assert_eq!(body["version"], json!(1), "{body}");
     let listed = fixture
         .call(request(
             "GET",
-            &format!("/v1/memory-stores/notes/memories?org={ORG}&user=alice"),
+            &format!("/v1/memory-stores/notes-alice/memories?org={ORG}"),
             Some(&alice),
             None,
         ))
@@ -1244,6 +1260,426 @@ async fn a_per_user_write_lands_under_the_persons_namespace() {
     let items = body["items"].as_array().expect("items");
     assert_eq!(items.len(), 1, "{body}");
     assert_eq!(items[0]["version"], json!(2), "{body}");
+    // A request that still names a person inside a store is told the
+    // parameter is gone, not served from the wrong place.
+    let named = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes-alice/memories?org={ORG}&user=alice"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_problem(named, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+}
+
+/// The stores a task or a session of `kind` holds through an attachment.
+async fn attached(
+    fixture: &Fixture,
+    kind: &str,
+    id: &str,
+) -> Vec<(String, String, Option<String>)> {
+    let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+    daimyo_store::memory::attachments(&mut tx, ORG, kind, id)
+        .await
+        .expect("the attachments read")
+        .into_iter()
+        .map(|row| (row.store, row.access, row.instructions))
+        .collect()
+}
+
+/// Whoever creates a session or a task names the stores it gets
+/// (SPEC-0004): each must exist, belong to the agent's project and be the
+/// caller's to attach with the access asked for. Nothing is created by
+/// attaching, and a refused attachment creates no session.
+#[tokio::test]
+async fn a_caller_attaches_stores_when_it_creates_a_session_or_a_task() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    let bob = fixture.token("bob");
+    create_store(&fixture, &alice, "notes").await;
+    create_owned_store(&fixture, &alice, "notes-alice", "alice").await;
+    let create = |token: String, key: &'static str, memory: Value| {
+        let fixture = &fixture;
+        async move {
+            let mut request = request(
+                "POST",
+                &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions"),
+                Some(&token),
+                Some(json!({ "operation": OPERATION, "memory": memory })),
+            );
+            request
+                .headers_mut()
+                .insert("idempotency-key", key.parse().expect("a header value"));
+            fixture.call(request).await
+        }
+    };
+
+    // Her own store by name alone is attached with the most she may have,
+    // and the shared one read-only with instructions, as she asked.
+    let created = create(
+        alice.clone(),
+        "k-1",
+        json!([
+            "notes-alice",
+            { "store": "notes", "access": "read", "instructions": "House rules." },
+        ]),
+    )
+    .await;
+    let status = created.status();
+    let body = json_body(created).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = body["id"].as_str().expect("a session id").to_owned();
+    assert_eq!(
+        attached(&fixture, "session", &session).await,
+        [
+            (
+                "notes".to_owned(),
+                "read".to_owned(),
+                Some("House rules.".to_owned())
+            ),
+            ("notes-alice".to_owned(), "write".to_owned(), None),
+        ]
+    );
+    // What the session's pod may reach is exactly what it holds: it writes
+    // her store through the sync, and the store it holds read-only refuses.
+    let pod = session_token(&fixture, &session, "keeper", OPERATION).await;
+    let sync = |store: &'static str| {
+        let fixture = &fixture;
+        let pod = pod.clone();
+        async move {
+            fixture
+                .call(request(
+                    "POST",
+                    &format!("/v1/memory-stores/{store}:sync?org={ORG}"),
+                    Some(&pod),
+                    Some(json!({ "changes": [] })),
+                ))
+                .await
+        }
+    };
+    assert_eq!(sync("notes-alice").await.status(), StatusCode::OK);
+    let read_only = sync("notes").await;
+    assert_problem(read_only, StatusCode::FORBIDDEN, "policy-denied").await;
+
+    // Bob may not attach her store, with either access, and gets no session.
+    for memory in [
+        json!(["notes-alice"]),
+        json!([{ "store": "notes-alice", "access": "read" }]),
+    ] {
+        let refused = create(bob.clone(), "k-2", memory).await;
+        assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
+    }
+    // A store nobody created is not found, and attaching did not create it.
+    let missing = create(alice.clone(), "k-3", json!(["notes-nobody"])).await;
+    assert_problem(missing, StatusCode::NOT_FOUND, "not-found").await;
+    let absent = fixture
+        .call(request(
+            "GET",
+            &store_url("notes-nobody"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_problem(absent, StatusCode::NOT_FOUND, "not-found").await;
+    // A store named twice, or by a name that is no store name, is refused.
+    for memory in [json!(["notes", "notes"]), json!(["Not A Store"])] {
+        let refused = create(alice.clone(), "k-4", memory).await;
+        assert_problem(refused, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    }
+
+    // A task takes the same list.
+    let mut request = request(
+        "POST",
+        &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/operations/{OPERATION}/tasks"),
+        Some(&alice),
+        Some(json!({ "input": {}, "memory": ["notes-alice"] })),
+    );
+    request
+        .headers_mut()
+        .insert("idempotency-key", "k-5".parse().expect("a header value"));
+    let created = fixture.call(request).await;
+    let status = created.status();
+    let body = json_body(created).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let task = body["id"].as_str().expect("a task id").to_owned();
+    assert_eq!(
+        attached(&fixture, "task", &task).await,
+        [("notes-alice".to_owned(), "write".to_owned(), None)]
+    );
+}
+
+/// A task that a spec starts holds the stores that spec names for it
+/// (SPEC-0004): nobody creates it with a request, so the declaration is the
+/// grant, as the stores an agent's own spec lists are. The stores must still
+/// exist, and one that does not stops the task from starting.
+#[tokio::test]
+async fn a_task_a_spec_starts_holds_the_stores_the_spec_names() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    create_store(&fixture, &alice, "notes").await;
+    create_owned_store(&fixture, &alice, "notes-alice", "alice").await;
+    let admission = daimyo_engine::Admission::new(fixture.engine.clone());
+    // The principal a schedule fires as: a service, whom the baseline would
+    // refuse a person's store if it asked to attach it.
+    let principal = daimyo_types::principal::Principal::Service {
+        org: OrgName::new(ORG).unwrap(),
+        id: "schedule:keeper/nightly".to_owned(),
+    };
+    let request = |key: &str| daimyo_engine::CreateTask {
+        memory: Vec::new(),
+        org: OrgName::new(ORG).unwrap(),
+        project: ProjectName::new(PROJECT).unwrap(),
+        agent: AgentName::new("keeper").unwrap(),
+        operation: OperationName::new(OPERATION).unwrap(),
+        input: json!({}),
+        endpoint: None,
+        idempotency_key: key.to_owned(),
+        trigger: TriggerInfo::new(TriggerKind::Schedule, "schedule:keeper/nightly"),
+        deadline: None,
+        request_id: None,
+        files: Vec::new(),
+        outcome: None,
+        background: false,
+        parent_tool_call_id: None,
+    };
+    let mount = |store: &str, access: MemoryAccess| MemoryMount {
+        store: store.to_owned(),
+        access,
+        instructions: Some("Nightly notes.".to_owned()),
+        description: None,
+        scope: None,
+    };
+    let declared = [
+        mount("notes", MemoryAccess::Read),
+        mount("notes-alice", MemoryAccess::Write),
+    ];
+    let created = admission
+        .create_task_declared(&principal, &request("fire-1"), &declared)
+        .await
+        .expect("the task is created");
+    assert_eq!(
+        attached(&fixture, "task", created.id.as_str()).await,
+        [
+            (
+                "notes".to_owned(),
+                "read".to_owned(),
+                Some("Nightly notes.".to_owned())
+            ),
+            (
+                "notes-alice".to_owned(),
+                "write".to_owned(),
+                Some("Nightly notes.".to_owned())
+            ),
+        ]
+    );
+    // The same principal asking for her store in a request is refused: only
+    // the declaration grants it.
+    let mut asked = request("fire-2");
+    asked.memory = vec![daimyo_types::memory::MemoryAttachment::Name(
+        "notes-alice".to_owned(),
+    )];
+    let refused = admission
+        .create_task(&principal, &asked)
+        .await
+        .expect_err("a service may not attach a person's store");
+    assert_eq!(
+        refused.kind,
+        daimyo_types::problem::ProblemKind::PolicyDenied,
+        "{refused:?}"
+    );
+    // A store nobody created stops the task: nothing is made up.
+    let missing = admission
+        .create_task_declared(
+            &principal,
+            &request("fire-3"),
+            &[mount("notes-nobody", MemoryAccess::Read)],
+        )
+        .await
+        .expect_err("a store that does not exist is not held");
+    assert_eq!(
+        missing.kind,
+        daimyo_types::problem::ProblemKind::NotFound,
+        "{missing:?}"
+    );
+    // Nor does a declaration that still asks for a store per caller.
+    let mut legacy = mount("notes", MemoryAccess::Read);
+    legacy.scope = Some("perUser".to_owned());
+    let refused = admission
+        .create_task_declared(&principal, &request("fire-4"), &[legacy])
+        .await
+        .expect_err("scope perUser is removed");
+    assert_eq!(
+        refused.kind,
+        daimyo_types::problem::ProblemKind::InvalidInput,
+        "{refused:?}"
+    );
+}
+
+/// The one-time split (SPEC-0004 §4) moves a per-user namespace of a store
+/// into a store of its own, owned by that person: its documents and their
+/// history, and the past conversations of the agents that mounted the store
+/// per caller, which its dreams then read. It is a dry run unless told to
+/// apply, an org admin's to run, and moves only what is left when run again.
+#[tokio::test]
+async fn the_split_moves_a_per_user_namespace_into_a_store_of_its_own() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    let bob = fixture.token("bob");
+    let admin = fixture.issuer.token("root", &["admin"]);
+    create_store(&fixture, &alice, "notes").await;
+    write_doc(&fixture, &alice, "notes", "runbook.md", "shared text").await;
+    write_doc(&fixture, &alice, "notes", "todo.md", "alice v1").await;
+    write_doc(&fixture, &alice, "notes", "todo.md", "alice v2").await;
+    // A conversation she had with the keeper, filed with no store attached,
+    // as every conversation was before stores were attached.
+    let ended = chrono::Utc::now() - chrono::Duration::hours(2);
+    let started = ended - chrono::Duration::minutes(5);
+    let filed = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
+            Some(&alice),
+            Some(json!({ "operation": OPERATION, "sessions": [{
+                "createdAt": started.to_rfc3339(),
+                "endedAt": ended.to_rfc3339(),
+                "turns": [{ "at": started.to_rfc3339(), "prompt": "I live in Lisbon.", "reply": "Noted." }],
+            }] })),
+        ))
+        .await;
+    assert_eq!(filed.status(), StatusCode::CREATED);
+    // Put the data where it was before the change: her document in her
+    // namespace of the shared store, and a revision of the keeper that
+    // mounted the store per caller.
+    {
+        let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+        for statement in [
+            "UPDATE memory_documents SET namespace = 'users/alice' \
+             WHERE org_id = $1 AND store = 'notes' AND path = 'todo.md'",
+            "UPDATE memory_versions SET namespace = 'users/alice' \
+             WHERE org_id = $1 AND store = 'notes' AND path = 'todo.md'",
+        ] {
+            sqlx::query(statement)
+                .bind(ORG)
+                .execute(&mut *tx)
+                .await
+                .expect("the rows are moved back");
+        }
+        sqlx::query(
+            "INSERT INTO revisions (org_id, agent, id, content_hash, compiled, ready) \
+             SELECT org_id, agent, 'r-0', 'legacy', \
+                    jsonb_set(compiled, '{memory}', \
+                      '[{\"store\": \"notes\", \"scope\": \"perUser\", \"access\": \"write\"}]'::jsonb), \
+                    ready \
+             FROM revisions WHERE org_id = $1 AND agent = 'keeper' AND id = 'r-1'",
+        )
+        .bind(ORG)
+        .execute(&mut *tx)
+        .await
+        .expect("the legacy revision is written");
+        tx.commit().await.expect("the transaction commits");
+    }
+
+    let split = |token: String, body: Value| {
+        let fixture = &fixture;
+        async move {
+            fixture
+                .call(request(
+                    "POST",
+                    &format!("/v1/orgs/{ORG}/memory-stores:split-users"),
+                    Some(&token),
+                    Some(body),
+                ))
+                .await
+        }
+    };
+    // Not hers to run, nor bob's: it changes where everyone's memory is.
+    let refused = split(alice.clone(), json!({ "apply": true })).await;
+    assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
+
+    // A dry run says what would move and moves nothing.
+    let planned = split(admin.clone(), json!({})).await;
+    assert_eq!(planned.status(), StatusCode::OK);
+    let body = json_body(planned).await;
+    assert_eq!(
+        body,
+        json!([{
+            "store": "notes", "person": "alice", "newStore": "notes-alice",
+            "documents": 1, "objects": 3, "workloads": 0, "moved": false, "error": null,
+        }]),
+    );
+    let absent = fixture
+        .call(request(
+            "GET",
+            &store_url("notes-alice"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_problem(absent, StatusCode::NOT_FOUND, "not-found").await;
+
+    let applied = split(admin.clone(), json!({ "apply": true })).await;
+    assert_eq!(applied.status(), StatusCode::OK);
+    let body = json_body(applied).await;
+    assert_eq!(body[0]["moved"], json!(true), "{body}");
+    assert_eq!(body[0]["workloads"], json!(1), "{body}");
+    assert_eq!(body[0]["error"], Value::Null, "{body}");
+
+    // Her store exists, is hers, and holds the document with its history.
+    let store = fixture
+        .call(request(
+            "GET",
+            &store_url("notes-alice"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_eq!(store.status(), StatusCode::OK);
+    let store = json_body(store).await;
+    assert_eq!(store["owner"], json!("alice"), "{store}");
+    assert_eq!(store["documents"], json!(1), "{store}");
+    assert_eq!(
+        doc_text(&fixture, &alice, "notes-alice", "todo.md", "").await,
+        "alice v2"
+    );
+    assert_eq!(
+        doc_text(&fixture, &alice, "notes-alice", "todo.md", "&version=1").await,
+        "alice v1"
+    );
+    let theirs = fixture
+        .call(request(
+            "GET",
+            &memory_url("notes-alice", "todo.md"),
+            Some(&bob),
+            None,
+        ))
+        .await;
+    assert_problem(theirs, StatusCode::FORBIDDEN, "policy-denied").await;
+    // The shared store keeps what was shared and nothing of hers.
+    let shared = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    let listed = json_body(shared).await;
+    let paths: Vec<&str> = listed["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|item| item["path"].as_str())
+        .collect();
+    assert_eq!(paths, ["runbook.md"], "{listed}");
+    // The conversation from before the split belongs to her store now.
+    let read = dream_transcripts(&fixture, &alice, "notes-alice", json!({})).await;
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert!(read[0].1.contains("user: I live in Lisbon."), "{read:?}");
+
+    // Nothing is left to move.
+    let again = split(admin, json!({ "apply": true })).await;
+    assert_eq!(json_body(again).await, json!([]));
 }
 
 /// Narrows memory to one project, the way an org `Policy` does (§7.4).
@@ -1289,6 +1725,7 @@ async fn a_cross_project_store_is_policy_denied() {
         &mut tx,
         ORG,
         &daimyo_store::memory::NewStore {
+            owner: String::new(),
             name: "board".to_owned(),
             project: "harbor".to_owned(),
             description: Some("another project's board".to_owned()),
@@ -1830,32 +2267,37 @@ async fn search_hits(fixture: &Fixture, token: &str, store: &str, query: &str) -
         .clone()
 }
 
-/// A task searches the namespace its own mount of the store maps to
-/// (§11c.3): the `memory_search` tool names nobody, so a per-user mount
-/// searches the person the task works for and a shared mount the shared
-/// documents, and neither finds the other's.
+/// A task searches the stores it holds and no others (§11c.3, SPEC-0004):
+/// one whose caller attached a person's store searches that store, one whose
+/// agent's spec lists a shared store searches that one, and neither reaches
+/// the other's.
 #[tokio::test]
-async fn a_task_searches_the_namespace_its_mount_maps_to() {
+async fn a_task_searches_the_stores_it_holds() {
     let fixture = Fixture::new().await;
     let alice = fixture.token("alice");
-    let created = fixture
-        .call(request(
-            "POST",
-            &format!("/v1/orgs/{ORG}/memory-stores"),
-            Some(&alice),
-            Some(json!({ "name": "notes", "project": PROJECT, "search": true })),
-        ))
-        .await;
-    assert_eq!(created.status(), StatusCode::OK);
-    let written = fixture
-        .call(raw_request(
-            "PUT",
-            &user_memory_url("notes", "deploys.md", "alice"),
-            &alice,
-            b"The rollout procedure: drain the queue, then roll the pods.".to_vec(),
-        ))
-        .await;
-    assert_eq!(written.status(), StatusCode::OK);
+    for (name, owner) in [("notes", None), ("notes-alice", Some("alice"))] {
+        let mut body = json!({ "name": name, "project": PROJECT, "search": true });
+        if let Some(owner) = owner {
+            body["owner"] = json!(owner);
+        }
+        let created = fixture
+            .call(request(
+                "POST",
+                &format!("/v1/orgs/{ORG}/memory-stores"),
+                Some(&alice),
+                Some(body),
+            ))
+            .await;
+        assert_eq!(created.status(), StatusCode::OK);
+    }
+    write_doc(
+        &fixture,
+        &alice,
+        "notes-alice",
+        "deploys.md",
+        "The rollout procedure: drain the queue, then roll the pods.",
+    )
+    .await;
     write_doc(
         &fixture,
         &alice,
@@ -1873,30 +2315,44 @@ async fn a_task_searches_the_namespace_its_mount_maps_to() {
             .map(|hit| hit["path"].as_str().unwrap_or_default().to_owned())
             .collect()
     };
+    let search = |token: String, store: &'static str, query: &'static str| {
+        let fixture = &fixture;
+        async move {
+            fixture
+                .call(request(
+                    "POST",
+                    &format!("/v1/memory-stores/{store}:search?org={ORG}"),
+                    Some(&token),
+                    Some(json!({ "query": query })),
+                ))
+                .await
+        }
+    };
 
-    // `keeper` mounts the store per user, and its task acts for alice.
-    let keeper = fixture.task_token(PROJECT, "keeper", OPERATION).await;
+    // `keeper` lists no store: its task holds the one its caller attached.
+    let keeper = fixture
+        .task_token_holding(PROJECT, "keeper", OPERATION, &[("notes-alice", "write")])
+        .await;
     assert_eq!(
-        paths(search_hits(&fixture, &keeper, "notes", "how do we deploy").await),
+        paths(search_hits(&fixture, &keeper, "notes-alice", "how do we deploy").await),
         ["deploys.md"]
     );
-    assert_eq!(
-        paths(search_hits(&fixture, &keeper, "notes", "invoices").await),
-        Vec::<String>::new(),
-        "the shared documents are not in her namespace"
-    );
+    let refused = search(keeper.clone(), "notes", "invoices").await;
+    assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
 
-    // `scribe` mounts it shared.
+    // `scribe` lists the shared store in its spec.
     let scribe = fixture.task_token(PROJECT, "scribe", OPERATION).await;
     assert_eq!(
         paths(search_hits(&fixture, &scribe, "notes", "invoices").await),
         ["billing.md"]
     );
-    assert_eq!(
-        paths(search_hits(&fixture, &scribe, "notes", "how do we deploy").await),
-        Vec::<String>::new(),
-        "her documents are not in the shared namespace"
-    );
+    let refused = search(scribe, "notes-alice", "how do we deploy").await;
+    assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
+
+    // A task of the same agent whose caller attached nothing holds nothing.
+    let bare = fixture.task_token(PROJECT, "keeper", OPERATION).await;
+    let refused = search(bare, "notes-alice", "how do we deploy").await;
+    assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
 }
 
 /// A written document is embedded by one indexer round, and a search finds it
@@ -2049,6 +2505,7 @@ async fn a_task_reaches_no_store_of_another_project() {
         &mut tx,
         ORG,
         &daimyo_store::memory::NewStore {
+            owner: String::new(),
             name: "board".to_owned(),
             project: "harbor".to_owned(),
             description: None,
@@ -2358,7 +2815,7 @@ async fn a_built_in_dream_runs_the_dreamer_with_no_agent_object() {
     assert_eq!(row.project, "platform");
 }
 
-/// A dreamer's task holds the namespace's memory in its result, so only the
+/// A dreamer's task holds the store's memory in its result, so only the
 /// person it runs as reads it: another person of the org gets neither the
 /// task nor a line for it in the task list, while the person herself gets
 /// both (§11c.3).
@@ -2367,13 +2824,13 @@ async fn a_dreams_task_is_read_only_by_the_person_it_runs_as() {
     let fixture = Fixture::new().await;
     let alice = fixture.token("alice");
     let bob = fixture.token("bob");
-    create_store(&fixture, &alice, "notes").await;
+    create_owned_store(&fixture, &alice, "notes-alice", "alice").await;
     let started = fixture
         .call(request(
             "POST",
-            &format!("/v1/memory-stores/notes:dream?org={ORG}&user=alice"),
+            &format!("/v1/memory-stores/notes-alice:dream?org={ORG}"),
             Some(&alice),
-            Some(json!({ "user": "alice" })),
+            Some(json!({})),
         ))
         .await;
     assert_eq!(started.status(), StatusCode::ACCEPTED);
@@ -2522,8 +2979,8 @@ async fn memory_audit_rows_name_their_store_in_the_spec_form() {
     }
 }
 
-/// The body of the document `path` of `store` in the namespace `query`
-/// selects (`""` for the shared one, `&user=alice` for hers), as `token`.
+/// The body of the document `path` of `store`, as `token`. `query` is
+/// appended to the request's query string.
 async fn doc_text(fixture: &Fixture, token: &str, store: &str, path: &str, query: &str) -> String {
     let read = fixture
         .call(request(
@@ -2533,54 +2990,56 @@ async fn doc_text(fixture: &Fixture, token: &str, store: &str, path: &str, query
             None,
         ))
         .await;
-    assert_eq!(read.status(), StatusCode::OK, "{path}{query}");
+    assert_eq!(read.status(), StatusCode::OK, "{store}/{path}{query}");
     String::from_utf8(raw_body(read).await).expect("the document is text")
 }
 
-/// A dream that names a person consolidates that person's namespace and
-/// nothing else (§11c.3): the dreamer is given only her documents, approval
-/// writes only into her directory, and nobody else may start one over it.
+/// A dream of a person's store consolidates that store and nothing else
+/// (§11c.3, SPEC-0004): the dreamer is given only its documents, approval
+/// writes only into it, and nobody else may start or decide one over it.
 #[tokio::test]
-async fn a_per_user_dream_reads_and_writes_only_that_persons_namespace() {
+async fn a_dream_of_a_persons_store_reads_and_writes_only_that_store() {
     let fixture = Fixture::new().await;
     let alice = fixture.token("alice");
     let bob = fixture.token("bob");
     create_store(&fixture, &alice, "notes").await;
+    create_owned_store(&fixture, &alice, "notes-alice", "alice").await;
+    create_owned_store(&fixture, &bob, "notes-bob", "bob").await;
     write_doc(&fixture, &alice, "notes", "runbook.md", "shared text").await;
-    for (token, person, text) in [(&alice, "alice", "alice v1"), (&bob, "bob", "bob v1")] {
-        let written = fixture
-            .call(raw_request(
-                "PUT",
-                &user_memory_url("notes", "todo.md", person),
-                token,
-                text.as_bytes().to_vec(),
-            ))
-            .await;
-        assert_eq!(written.status(), StatusCode::OK);
-    }
+    write_doc(&fixture, &alice, "notes-alice", "todo.md", "alice v1").await;
+    write_doc(&fixture, &bob, "notes-bob", "todo.md", "bob v1").await;
 
-    // Bob may not dream over alice's directory.
+    // Bob may not dream over alice's store.
     let refused = fixture
         .call(request(
             "POST",
-            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            &format!("/v1/memory-stores/notes-alice:dream?org={ORG}"),
             Some(&bob),
-            Some(json!({ "user": "alice" })),
+            Some(json!({})),
         ))
         .await;
     assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
+    // A dream no longer names a person inside a store.
+    let named = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes-alice:dream?org={ORG}"),
+            Some(&alice),
+            Some(json!({ "user": "alice" })),
+        ))
+        .await;
+    assert_problem(named, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
 
     let started = fixture
         .call(request(
             "POST",
-            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            &format!("/v1/memory-stores/notes-alice:dream?org={ORG}"),
             Some(&alice),
-            Some(json!({ "user": "user:alice" })),
+            Some(json!({})),
         ))
         .await;
     assert_eq!(started.status(), StatusCode::ACCEPTED);
     let body = json_body(started).await;
-    assert_eq!(body["namespace"], json!("users/alice"), "{body}");
     let id = body["id"].as_str().expect("the dream has an id").to_owned();
 
     // The dreamer was handed her documents only: not the shared one, not bob's.
@@ -2616,7 +3075,6 @@ async fn a_per_user_dream_reads_and_writes_only_that_persons_namespace() {
     assert!(input["now"].is_string(), "{input}");
     let candidate = json!([
         { "path": "todo.md", "action": "write", "sizeBytes": 8, "content": "alice v2", "note": "merged" },
-        { "path": "runbook.md", "action": "delete", "note": "not hers to delete" },
     ]);
     let recorded =
         daimyo_store::memory::set_dream_candidate(&mut tx, ORG, &id, &candidate, None, "candidate")
@@ -2647,10 +3105,9 @@ async fn a_per_user_dream_reads_and_writes_only_that_persons_namespace() {
     let raw = raw_body(approved).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
 
-    // Her document changed; the shared runbook the candidate named for
-    // deletion is a path of another namespace and stays; bob's is untouched.
+    // Her document changed; the shared store and bob's are untouched.
     assert_eq!(
-        doc_text(&fixture, &alice, "notes", "todo.md", "&user=alice").await,
+        doc_text(&fixture, &alice, "notes-alice", "todo.md", "").await,
         "alice v2"
     );
     assert_eq!(
@@ -2658,7 +3115,7 @@ async fn a_per_user_dream_reads_and_writes_only_that_persons_namespace() {
         "shared text"
     );
     assert_eq!(
-        doc_text(&fixture, &bob, "notes", "todo.md", "&user=bob").await,
+        doc_text(&fixture, &bob, "notes-bob", "todo.md", "").await,
         "bob v1"
     );
     let shared = fixture
@@ -2679,33 +3136,26 @@ async fn a_per_user_dream_reads_and_writes_only_that_persons_namespace() {
     assert_eq!(paths, ["runbook.md"], "{listed}");
 }
 
-/// A task reviews the dreams of the person it acts for in a store it mounts
-/// write: it lists, reads and approves them, as the person would. It cannot
-/// start one, another person's dream is refused, and so is a dream to an agent
-/// whose mount of the store is shared (§11c.3).
+/// A task reviews the dreams of a store it holds with write access
+/// (§11c.3, SPEC-0004): it lists, reads and approves them. It cannot start
+/// one, a store it does not hold is refused, and so is one it holds read-only.
 #[tokio::test]
-async fn a_task_reviews_only_the_dreams_of_the_person_it_acts_for() {
+async fn a_task_reviews_only_the_dreams_of_a_store_it_holds_to_write() {
     let fixture = Fixture::new().await;
     let alice = fixture.token("alice");
     let bob = fixture.token("bob");
     create_store(&fixture, &alice, "notes").await;
     let mut ids = Vec::new();
     for (token, person) in [(&alice, "alice"), (&bob, "bob")] {
-        let written = fixture
-            .call(raw_request(
-                "PUT",
-                &user_memory_url("notes", "todo.md", person),
-                token,
-                format!("{person} v1").into_bytes(),
-            ))
-            .await;
-        assert_eq!(written.status(), StatusCode::OK);
+        let store = format!("notes-{person}");
+        create_owned_store(&fixture, token, &store, person).await;
+        write_doc(&fixture, token, &store, "todo.md", &format!("{person} v1")).await;
         let started = fixture
             .call(request(
                 "POST",
-                &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+                &format!("/v1/memory-stores/{store}:dream?org={ORG}"),
                 Some(token),
-                Some(json!({ "user": person })),
+                Some(json!({})),
             ))
             .await;
         assert_eq!(started.status(), StatusCode::ACCEPTED);
@@ -2733,11 +3183,13 @@ async fn a_task_reviews_only_the_dreams_of_the_person_it_acts_for() {
     }
     let (hers, his) = (&ids[0], &ids[1]);
 
-    // The keeper mounts `notes` per user and write, and acts for alice.
-    let keeper = fixture.task_token(PROJECT, "keeper", OPERATION).await;
-    let dreams = |user: &str| format!("/v1/memory-stores/notes/dreams?org={ORG}&user={user}");
+    // The keeper's task holds alice's store, attached with write.
+    let keeper = fixture
+        .task_token_holding(PROJECT, "keeper", OPERATION, &[("notes-alice", "write")])
+        .await;
+    let dreams = |store: &str| format!("/v1/memory-stores/{store}/dreams?org={ORG}");
     let listed = fixture
-        .call(request("GET", &dreams("alice"), Some(&keeper), None))
+        .call(request("GET", &dreams("notes-alice"), Some(&keeper), None))
         .await;
     assert_eq!(listed.status(), StatusCode::OK);
     let body = json_body(listed).await;
@@ -2754,9 +3206,9 @@ async fn a_task_reviews_only_the_dreams_of_the_person_it_acts_for() {
     let body = json_body(read).await;
     assert_eq!(body["candidate"][0]["content"], json!("alice v2"), "{body}");
 
-    // Bob's dreams are not hers: listing, reading and deciding are refused.
+    // Bob's store is not one it holds: listing, reading and deciding are refused.
     let refused = fixture
-        .call(request("GET", &dreams("bob"), Some(&keeper), None))
+        .call(request("GET", &dreams("notes-bob"), Some(&keeper), None))
         .await;
     assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
     let refused = fixture
@@ -2777,23 +3229,36 @@ async fn a_task_reviews_only_the_dreams_of_the_person_it_acts_for() {
         ))
         .await;
     assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
-    // A task starts no dream, not even of her namespace.
+    // A task starts no dream, not even of a store it holds.
     let refused = fixture
         .call(request(
             "POST",
-            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            &format!("/v1/memory-stores/notes-alice:dream?org={ORG}"),
             Some(&keeper),
-            Some(json!({ "user": "alice" })),
+            Some(json!({})),
         ))
         .await;
     assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
-    // The scribe mounts `notes` shared: her namespace is not the one it writes.
+    // The scribe's spec lists `notes` and its task holds nothing else.
     let scribe = fixture.task_token(PROJECT, "scribe", OPERATION).await;
     let refused = fixture
         .call(request(
             "GET",
             &format!("/v1/memory-dreams/{hers}?org={ORG}"),
             Some(&scribe),
+            None,
+        ))
+        .await;
+    assert_problem(refused, StatusCode::FORBIDDEN, "policy-denied").await;
+    // A task that holds her store read-only reviews nothing.
+    let reader = fixture
+        .task_token_holding(PROJECT, "keeper", OPERATION, &[("notes-alice", "read")])
+        .await;
+    let refused = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-dreams/{hers}?org={ORG}"),
+            Some(&reader),
             None,
         ))
         .await;
@@ -2811,11 +3276,11 @@ async fn a_task_reviews_only_the_dreams_of_the_person_it_acts_for() {
     let raw = raw_body(approved).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
     assert_eq!(
-        doc_text(&fixture, &alice, "notes", "todo.md", "&user=alice").await,
+        doc_text(&fixture, &alice, "notes-alice", "todo.md", "").await,
         "alice v2"
     );
     assert_eq!(
-        doc_text(&fixture, &bob, "notes", "todo.md", "&user=bob").await,
+        doc_text(&fixture, &bob, "notes-bob", "todo.md", "").await,
         "bob v1"
     );
 }
@@ -2837,11 +3302,16 @@ async fn dream_file(files: &Value, file: &str) -> String {
 
 /// The conversations a per-user dream of `notes` is handed, as (`at`, the
 /// text of its file).
-async fn dream_transcripts(fixture: &Fixture, token: &str, body: Value) -> Vec<(String, String)> {
+async fn dream_transcripts(
+    fixture: &Fixture,
+    token: &str,
+    store: &str,
+    body: Value,
+) -> Vec<(String, String)> {
     let started = fixture
         .call(request(
             "POST",
-            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            &format!("/v1/memory-stores/{store}:dream?org={ORG}"),
             Some(token),
             Some(body),
         ))
@@ -2870,16 +3340,18 @@ async fn dream_transcripts(fixture: &Fixture, token: &str, body: Value) -> Vec<(
 }
 
 /// Past conversations filed by an import become closed sessions of the
-/// caller with the times they had, and a dream of that person reads them as
-/// conversations: what the person said and what was answered, newest first by
-/// when each ended, and inside a `since` window only when it ended in it.
-/// Nobody else's dream reads them (§11a.2, §11c.3).
+/// caller with the times they had, holding the stores the import names. A
+/// dream of such a store reads them as conversations: what the person said
+/// and what was answered, newest first by when each ended, and inside a
+/// `since` window only when it ended in it. A dream of another store reads
+/// none of them (§11a.2, §11c.3, SPEC-0004).
 #[tokio::test]
-async fn an_import_files_past_conversations_the_persons_dream_reads() {
+async fn an_import_files_past_conversations_its_stores_dream_reads() {
     let fixture = Fixture::new().await;
     let alice = fixture.token("alice");
     let bob = fixture.token("bob");
-    create_store(&fixture, &alice, "notes").await;
+    create_owned_store(&fixture, &alice, "notes-alice", "alice").await;
+    create_owned_store(&fixture, &bob, "notes-bob", "bob").await;
     let import = format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import");
 
     let refused = fixture
@@ -2900,7 +3372,7 @@ async fn an_import_files_past_conversations_the_persons_dream_reads() {
             "POST",
             &import,
             Some(&alice),
-            Some(json!({ "operation": OPERATION, "sessions": [
+            Some(json!({ "operation": OPERATION, "memory": ["notes-alice"], "sessions": [
                 {
                     "createdAt": "2023-05-20T10:00:00Z",
                     "turns": [{ "at": "2023-05-20T10:00:05Z", "prompt": "I live in Lisbon.", "reply": "Noted." }],
@@ -2949,7 +3421,7 @@ async fn an_import_files_past_conversations_the_persons_dream_reads() {
     );
 
     // Her dream reads both conversations, the later one first.
-    let read = dream_transcripts(&fixture, &alice, json!({ "user": "alice" })).await;
+    let read = dream_transcripts(&fixture, &alice, "notes-alice", json!({})).await;
     assert_eq!(read.len(), 2, "{read:?}");
     assert_eq!(read[0].0, "2023-06-01T09:30:00+00:00");
     assert!(
@@ -2966,11 +3438,10 @@ async fn an_import_files_past_conversations_the_persons_dream_reads() {
         "{read:?}"
     );
     // Both ended long before the last hour.
-    let recent =
-        dream_transcripts(&fixture, &alice, json!({ "user": "alice", "since": "1h" })).await;
+    let recent = dream_transcripts(&fixture, &alice, "notes-alice", json!({ "since": "1h" })).await;
     assert!(recent.is_empty(), "{recent:?}");
-    // Bob's dream of his own namespace reads none of hers.
-    let his = dream_transcripts(&fixture, &bob, json!({ "user": "bob" })).await;
+    // Bob's dream of his own store reads none of hers.
+    let his = dream_transcripts(&fixture, &bob, "notes-bob", json!({})).await;
     assert!(his.is_empty(), "{his:?}");
 }
 
@@ -2988,27 +3459,47 @@ async fn import_conversation(
             "POST",
             &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
             Some(token),
-            Some(json!({ "operation": OPERATION, "sessions": [{
+            // The session held her own store and the shared one, so the
+            // conversation belongs to both (SPEC-0004).
+            Some(
+                json!({ "operation": OPERATION, "memory": UPKEEP_STORES, "sessions": [{
                 "createdAt": started.to_rfc3339(),
                 "endedAt": ended.to_rfc3339(),
                 "turns": [{ "at": started.to_rfc3339(), "prompt": said, "reply": "Noted." }],
-            }] })),
+            }] }),
+            ),
         ))
         .await;
     assert_eq!(filed.status(), StatusCode::CREATED);
 }
 
-/// The dreams of `notes`, newest first.
+/// The stores the upkeep tests keep: the shared `notes`, and alice's own.
+const UPKEEP_STORES: [&str; 2] = ["notes", "notes-alice"];
+
+/// Creates [`UPKEEP_STORES`] as `token`, alice.
+async fn create_upkeep_stores(fixture: &Fixture, token: &str) {
+    create_store(fixture, token, "notes").await;
+    create_owned_store(fixture, token, "notes-alice", "alice").await;
+}
+
+/// The dreams of [`UPKEEP_STORES`], newest first.
 async fn notes_dreams(fixture: &Fixture) -> Vec<daimyo_store::memory::DreamRow> {
     notes_runs(fixture, "dream").await
 }
 
-/// The runs of one kind over `notes`, newest first.
+/// The runs of one kind over [`UPKEEP_STORES`], newest first.
 async fn notes_runs(fixture: &Fixture, kind: &str) -> Vec<daimyo_store::memory::DreamRow> {
     let mut tx = fixture.store.engine_tx().await.expect("a transaction");
-    daimyo_store::memory::list_dreams(&mut tx, ORG, "notes", kind, None, 20)
-        .await
-        .expect("the runs list")
+    let mut runs = Vec::new();
+    for store in UPKEEP_STORES {
+        runs.extend(
+            daimyo_store::memory::list_dreams(&mut tx, ORG, store, kind, None, 20)
+                .await
+                .expect("the runs list"),
+        );
+    }
+    runs.sort_by_key(|run| std::cmp::Reverse(run.created_at));
+    runs
 }
 
 /// Has the dreamer of every running dream of `notes` answer with no change,
@@ -3041,18 +3532,20 @@ async fn settle_runs(fixture: &Fixture, token: &str, kind: &str, candidate: &Val
     }
 }
 
-/// Upkeep dreams a namespace with nobody asking (§11c.3). A person who
-/// talked to an agent that mounts the store per user is dreamed as that
-/// person, and the shared namespace an agent mounts as the upkeep service,
-/// each to be applied when the dreamer answers. Nothing more starts in the
+/// Upkeep dreams a store with nobody asking (§11c.3, SPEC-0004). A store
+/// with an owner is dreamed as that person and a shared one as the upkeep
+/// service, from the conversations of the workloads that held it, each to be
+/// applied when the dreamer answers. Nothing more starts in the
 /// same upkeep day, nor while a dream is still running, nor on a later day
 /// while nothing is new; when something is, the dream reads from the last
 /// applied dream on. Someone who said nothing is not dreamed.
 #[tokio::test]
-async fn upkeep_dreams_a_namespace_once_a_day_when_it_has_new_conversations() {
+async fn upkeep_dreams_a_store_once_a_day_when_it_has_new_conversations() {
     let fixture = Fixture::new().await;
     let alice = fixture.token("alice");
-    create_store(&fixture, &alice, "notes").await;
+    create_upkeep_stores(&fixture, &alice).await;
+    // Bob's store is held by no conversation, so it is never due.
+    create_owned_store(&fixture, &fixture.token("bob"), "notes-bob", "bob").await;
     let now = chrono::Utc::now();
     import_conversation(
         &fixture,
@@ -3063,18 +3556,28 @@ async fn upkeep_dreams_a_namespace_once_a_day_when_it_has_new_conversations() {
     .await;
 
     let started = daimyo_engine::memory_upkeep::dream_due(&fixture.engine, now).await;
-    assert_eq!(started, 2, "alice's namespace and the shared one are due");
+    assert_eq!(started, 2, "alice's store and the shared one are due");
     let mut dreams = notes_dreams(&fixture).await;
-    dreams.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+    dreams.sort_by(|a, b| a.store.cmp(&b.store));
     let who: Vec<(&str, &str)> = dreams
         .iter()
-        .map(|dream| (dream.namespace.as_str(), dream.created_by.as_str()))
+        .map(|dream| (dream.store.as_str(), dream.created_by.as_str()))
         .collect();
     assert_eq!(
         who,
-        [("", "service:memory-upkeep"), ("users/alice", "user:alice")],
-        "nobody else's namespace is dreamed"
+        [
+            ("notes", "service:memory-upkeep"),
+            ("notes-alice", "user:alice")
+        ],
+        "nobody else's store is dreamed"
     );
+    {
+        let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+        let his = daimyo_store::memory::list_dreams(&mut tx, ORG, "notes-bob", "dream", None, 20)
+            .await
+            .expect("the runs list");
+        assert!(his.is_empty(), "{his:?}");
+    }
     for dream in &dreams {
         assert_eq!(dream.state, "running", "{dream:?}");
         assert!(dream.auto_apply, "an upkeep dream applies itself");
@@ -3114,21 +3617,23 @@ async fn upkeep_dreams_a_namespace_once_a_day_when_it_has_new_conversations() {
     settle_dreams(&fixture, &alice).await;
 
     // A store that turns its dream off is left alone.
-    let patched = fixture
-        .call(request(
-            "PATCH",
-            &format!("/v1/memory-stores/notes?org={ORG}"),
-            Some(&alice),
-            Some(json!({ "upkeep": { "dream": false, "timezone": "America/Toronto" } })),
-        ))
-        .await;
-    assert_eq!(patched.status(), StatusCode::OK);
-    let body = json_body(patched).await;
-    assert_eq!(
-        body["upkeep"],
-        json!({ "dream": false, "timezone": "America/Toronto" }),
-        "{body}"
-    );
+    for store in UPKEEP_STORES {
+        let patched = fixture
+            .call(request(
+                "PATCH",
+                &format!("/v1/memory-stores/{store}?org={ORG}"),
+                Some(&alice),
+                Some(json!({ "upkeep": { "dream": false, "timezone": "America/Toronto" } })),
+            ))
+            .await;
+        assert_eq!(patched.status(), StatusCode::OK);
+        let body = json_body(patched).await;
+        assert_eq!(
+            body["upkeep"],
+            json!({ "dream": false, "timezone": "America/Toronto" }),
+            "{body}"
+        );
+    }
     import_conversation(&fixture, &alice, chrono::Utc::now(), "And a cat.").await;
     let later = tomorrow + chrono::Duration::days(1);
     assert_eq!(
@@ -3155,10 +3660,10 @@ async fn upkeep_dreams_a_namespace_once_a_day_when_it_has_new_conversations() {
 /// due and reads from the last applied dream on. A server with no observer
 /// model observes nothing.
 #[tokio::test]
-async fn upkeep_observes_a_namespace_once_its_conversations_are_quiet() {
+async fn upkeep_observes_a_store_once_its_conversations_are_quiet() {
     let fixture = Fixture::with_observer().await;
     let alice = fixture.token("alice");
-    create_store(&fixture, &alice, "notes").await;
+    create_upkeep_stores(&fixture, &alice).await;
     let now = chrono::Utc::now();
     upkeep_day_began(&fixture, &alice, now - chrono::Duration::hours(3)).await;
     import_conversation(
@@ -3190,14 +3695,17 @@ async fn upkeep_observes_a_namespace_once_its_conversations_are_quiet() {
         2
     );
     let mut observations = notes_runs(&fixture, "observation").await;
-    observations.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+    observations.sort_by(|a, b| a.store.cmp(&b.store));
     let who: Vec<(&str, &str)> = observations
         .iter()
-        .map(|run| (run.namespace.as_str(), run.created_by.as_str()))
+        .map(|run| (run.store.as_str(), run.created_by.as_str()))
         .collect();
     assert_eq!(
         who,
-        [("", "service:memory-upkeep"), ("users/alice", "user:alice")]
+        [
+            ("notes", "service:memory-upkeep"),
+            ("notes-alice", "user:alice")
+        ]
     );
     for run in &observations {
         assert_eq!(run.state, "running", "{run:?}");
@@ -3238,7 +3746,7 @@ async fn upkeep_observes_a_namespace_once_its_conversations_are_quiet() {
     let listed = fixture
         .call(request(
             "GET",
-            &format!("/v1/memory-stores/notes/dreams?org={ORG}&user=alice&kind=observation"),
+            &format!("/v1/memory-stores/notes-alice/dreams?org={ORG}&kind=observation"),
             Some(&alice),
             None,
         ))
@@ -3251,7 +3759,7 @@ async fn upkeep_observes_a_namespace_once_its_conversations_are_quiet() {
     let dreams = fixture
         .call(request(
             "GET",
-            &format!("/v1/memory-stores/notes/dreams?org={ORG}&user=alice"),
+            &format!("/v1/memory-stores/notes-alice/dreams?org={ORG}"),
             Some(&alice),
             None,
         ))
@@ -3278,7 +3786,7 @@ async fn upkeep_observes_a_namespace_once_its_conversations_are_quiet() {
     // With no observer model the same quiet conversation is left to the dream.
     let plain = Fixture::new().await;
     let alice = plain.token("alice");
-    create_store(&plain, &alice, "notes").await;
+    create_upkeep_stores(&plain, &alice).await;
     upkeep_day_began(
         &plain,
         &alice,
@@ -3310,14 +3818,14 @@ async fn recall_finds_what_was_said_to_the_person_and_to_nobody_else() {
     let fixture = Fixture::new().await;
     let alice = fixture.token("alice");
     let bob = fixture.token("bob");
-    create_store(&fixture, &alice, "notes").await;
+    create_owned_store(&fixture, &alice, "notes-alice", "alice").await;
     let said = chrono::Utc::now() - chrono::Duration::days(3);
     let filed = fixture
         .call(request(
             "POST",
             &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
             Some(&alice),
-            Some(json!({ "operation": OPERATION, "sessions": [{
+            Some(json!({ "operation": OPERATION, "memory": ["notes-alice"], "sessions": [{
                 "createdAt": said.to_rfc3339(),
                 "endedAt": (said + chrono::Duration::minutes(2)).to_rfc3339(),
                 "turns": [
@@ -3467,7 +3975,8 @@ async fn recall_finds_what_was_said_to_the_person_and_to_nobody_else() {
             "POST",
             &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
             Some(&alice),
-            Some(json!({ "operation": OPERATION, "sessions": [{
+            Some(
+                json!({ "operation": OPERATION, "memory": ["notes-alice"], "sessions": [{
                 "createdAt": later.to_rfc3339(),
                 "endedAt": (later + chrono::Duration::minutes(2)).to_rfc3339(),
                 "turns": [
@@ -3478,7 +3987,8 @@ async fn recall_finds_what_was_said_to_the_person_and_to_nobody_else() {
                       "prompt": "The plumber comes on Tuesday.",
                       "reply": "Noted." },
                 ],
-            }] })),
+            }] }),
+            ),
         ))
         .await;
     assert_eq!(filed.status(), StatusCode::CREATED);
@@ -3504,11 +4014,13 @@ async fn recall_finds_what_was_said_to_the_person_and_to_nobody_else() {
     let body = json_body(kept).await;
     assert!(body.to_string().contains("Tuesday"), "{body}");
 
-    // A task that acts for her reads what the agents sharing its store heard
-    // from her. A task whose agent may read none of the stores it mounts is
-    // refused, one whose agent mounts none has nothing to recall, and no
-    // task forgets.
-    let keeper = fixture.task_token(PROJECT, "keeper", OPERATION).await;
+    // A task that acts for her and holds her store reads what the agents
+    // whose workloads held it heard from her. A task that may read none of
+    // the stores it holds is refused, one that holds none has nothing to
+    // recall, and no task forgets.
+    let keeper = fixture
+        .task_token_holding(PROJECT, "keeper", OPERATION, &[("notes-alice", "write")])
+        .await;
     let recalled = search(
         keeper.clone(),
         json!({ "query": "when does the plumber come" }),
@@ -3556,14 +4068,15 @@ async fn recall_finds_what_was_said_to_the_person_and_to_nobody_else() {
 async fn recall_is_ordered_by_the_reranker_and_embeds_the_question_with_its_prefix() {
     let fixture = Fixture::new().await;
     let alice = fixture.token("alice");
-    create_store(&fixture, &alice, "notes").await;
+    create_owned_store(&fixture, &alice, "notes-alice", "alice").await;
     let said = chrono::Utc::now() - chrono::Duration::days(2);
     let filed = fixture
         .call(request(
             "POST",
             &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
             Some(&alice),
-            Some(json!({ "operation": OPERATION, "sessions": [{
+            Some(
+                json!({ "operation": OPERATION, "memory": ["notes-alice"], "sessions": [{
                 "createdAt": said.to_rfc3339(),
                 "endedAt": (said + chrono::Duration::minutes(2)).to_rfc3339(),
                 "turns": [
@@ -3574,7 +4087,8 @@ async fn recall_is_ordered_by_the_reranker_and_embeds_the_question_with_its_pref
                       "prompt": "Which dentist did you find?",
                       "reply": format!("Dr. {RERANK_MARK} on Queen Street takes new patients.") },
                 ],
-            }] })),
+            }] }),
+            ),
         ))
         .await;
     assert_eq!(filed.status(), StatusCode::CREATED);
@@ -3614,14 +4128,15 @@ async fn a_turn_read_without_the_embedder_gets_its_vectors_later() {
     use std::sync::atomic::Ordering;
     let fixture = Fixture::new().await;
     let alice = fixture.token("alice");
-    create_store(&fixture, &alice, "notes").await;
+    create_owned_store(&fixture, &alice, "notes-alice", "alice").await;
     let said = chrono::Utc::now() - chrono::Duration::hours(5);
     let filed = fixture
         .call(request(
             "POST",
             &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
             Some(&alice),
-            Some(json!({ "operation": OPERATION, "sessions": [{
+            Some(
+                json!({ "operation": OPERATION, "memory": ["notes-alice"], "sessions": [{
                 "createdAt": said.to_rfc3339(),
                 "endedAt": (said + chrono::Duration::minutes(1)).to_rfc3339(),
                 "turns": [{
@@ -3629,7 +4144,8 @@ async fn a_turn_read_without_the_embedder_gets_its_vectors_later() {
                     "prompt": format!("The rollout of {OUTAGE_MARK} is on Thursday."),
                     "reply": "Noted.",
                 }],
-            }] })),
+            }] }),
+            ),
         ))
         .await;
     assert_eq!(filed.status(), StatusCode::CREATED);
@@ -3680,13 +4196,27 @@ async fn the_history_of_an_agent_that_comes_to_mount_a_store_is_read_from_the_ba
     let fixture = Fixture::new().await;
     let alice = fixture.token("alice");
     create_store(&fixture, &alice, "notes").await;
-    import_conversation(
-        &fixture,
-        &alice,
-        chrono::Utc::now() - chrono::Duration::days(1),
-        "I parked on level three, by the stairs.",
-    )
-    .await;
+    // The conversation is filed with no store attached: whether its turn is
+    // wanted rests on the agent's spec alone.
+    let ended = chrono::Utc::now() - chrono::Duration::days(1);
+    let started = ended - chrono::Duration::minutes(5);
+    let filed = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/keeper/sessions:import"),
+            Some(&alice),
+            Some(json!({ "operation": OPERATION, "sessions": [{
+                "createdAt": started.to_rfc3339(),
+                "endedAt": ended.to_rfc3339(),
+                "turns": [{
+                    "at": started.to_rfc3339(),
+                    "prompt": "I parked on level three, by the stairs.",
+                    "reply": "Noted.",
+                }],
+            }] })),
+        ))
+        .await;
+    assert_eq!(filed.status(), StatusCode::CREATED);
     let org = OrgName::new(ORG).unwrap();
     let mount = |generation: i64, mounts: Vec<MemoryMount>| {
         let fixture = &fixture;
@@ -3720,7 +4250,7 @@ async fn the_history_of_an_agent_that_comes_to_mount_a_store_is_read_from_the_ba
         "and the backlog owes it nothing"
     );
 
-    mount(3, vec![user_write_mount("notes")]).await;
+    mount(3, vec![write_mount("notes")]).await;
     assert_eq!(
         daimyo_engine::recall::index_pending(&fixture.engine, 100).await,
         0,
@@ -3758,15 +4288,17 @@ async fn the_history_of_an_agent_that_comes_to_mount_a_store_is_read_from_the_ba
 /// the upkeep day began then and a test's next minutes stay inside it
 /// whenever it runs.
 async fn upkeep_day_began(fixture: &Fixture, token: &str, began: chrono::DateTime<chrono::Utc>) {
-    let patched = fixture
-        .call(request(
-            "PATCH",
-            &format!("/v1/memory-stores/notes?org={ORG}"),
-            Some(token),
-            Some(json!({ "upkeep": { "dreamAt": began.format("%H:%M").to_string() } })),
-        ))
-        .await;
-    assert_eq!(patched.status(), StatusCode::OK);
+    for store in UPKEEP_STORES {
+        let patched = fixture
+            .call(request(
+                "PATCH",
+                &format!("/v1/memory-stores/{store}?org={ORG}"),
+                Some(token),
+                Some(json!({ "upkeep": { "dreamAt": began.format("%H:%M").to_string() } })),
+            ))
+            .await;
+        assert_eq!(patched.status(), StatusCode::OK);
+    }
 }
 
 /// Posts a dream action and returns the answer.

@@ -219,6 +219,7 @@ async fn mirror(
         project: spec.project.to_string(),
         agent: spec.target.agent.to_string(),
         entry: NewSchedule {
+            memory: serde_json::to_value(&spec.memory).expect("memory mounts serialize"),
             name: name.to_owned(),
             cron: spec.cron.clone(),
             timezone,

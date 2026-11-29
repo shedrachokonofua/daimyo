@@ -415,6 +415,7 @@ fn kind_name(kind: &StepKind) -> &'static str {
 fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
     let mut kinds = vec![
         StepKind::Agent(AgentStep {
+            memory: Vec::new(),
             agent: "siege".to_owned(),
             operation: "attack".to_owned(),
             input: "input".to_owned(),

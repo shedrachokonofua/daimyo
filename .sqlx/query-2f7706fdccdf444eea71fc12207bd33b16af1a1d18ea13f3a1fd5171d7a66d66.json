@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT DISTINCT sha256 AS \"sha256!\" FROM memory_versions\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND sha256 IS NOT NULL\n        ORDER BY 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sha256!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_versions",
+            "name": "sha256"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "2f7706fdccdf444eea71fc12207bd33b16af1a1d18ea13f3a1fd5171d7a66d66"
+}

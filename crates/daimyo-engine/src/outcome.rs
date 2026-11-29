@@ -248,6 +248,7 @@ fn grader_request(
     deadline: Duration,
 ) -> Result<CreateTask, String> {
     Ok(CreateTask {
+        memory: Vec::new(),
         org: parse(&row.org_id)?,
         project: resolved.grader.project.clone(),
         agent: resolved.grader.agent.clone(),
@@ -477,6 +478,7 @@ async fn start_follow_up(
     }
     let view = admit_child(deps, row, heart, || {
         Ok(CreateTask {
+            memory: Vec::new(),
             org: parse(&row.org_id)?,
             project: parse(&row.project)?,
             agent: parse(&row.agent)?,

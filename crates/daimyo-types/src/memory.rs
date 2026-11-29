@@ -65,20 +65,13 @@ pub const MEMORY_ROOT: &str = "/memory";
 /// The prefix every version body lives under, inside `memory/`.
 pub const VERSIONS_SEGMENT: &str = ".versions";
 
-/// How an attached store is scoped to the people using the agent (§11c.3).
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "camelCase")]
-pub enum MemoryScope {
-    /// One directory for the store: `memory/<store>/`.
-    #[default]
-    Shared,
-    /// A directory per caller: `memory/<store>/users/<person>/`, where the
-    /// person is the caller's bare name as files spell it (§11c.2), so an agent
-    /// used by several people keeps their memories apart.
-    PerUser,
-}
+/// The longest `instructions` an attachment carries, in bytes (SPEC-0004).
+pub const MAX_INSTRUCTIONS_BYTES: usize = 4096;
+
+/// The `scope` value agent specs used for a store kept per caller. It is
+/// removed (SPEC-0004): a store is attached per session by whoever creates
+/// the session, never picked from who called.
+pub const LEGACY_PER_USER_SCOPE: &str = "perUser";
 
 /// What an agent may do with an attached store (§11c.3).
 #[derive(
@@ -100,21 +93,143 @@ impl MemoryAccess {
     }
 }
 
-/// One store an agent attaches (§11c.3, `Agent.spec.memory`).
+/// One store a workload holds (§11c.3): an entry of `Agent.spec.memory`,
+/// which every task and session of the agent gets, or a store the caller
+/// attached when it created the workload (SPEC-0004).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryMount {
     /// The store's name, unique inside the org.
     pub store: String,
-    /// Whether the store is shared or kept per caller.
-    #[serde(default)]
-    pub scope: MemoryScope,
     /// Whether the agent may write the mount.
     #[serde(default)]
     pub access: MemoryAccess,
-    /// What the store is for; named in harness agents' system prompts.
+    /// How to use the store in this workload; shown to the agent beside the
+    /// store's own description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// The former name of `instructions`, read when that is absent
+    /// ([`MemoryMount::guidance`]). What a store holds is the store's own
+    /// description now (SPEC-0004).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Removed (SPEC-0004). `shared` is accepted and means nothing; a spec
+    /// that says `perUser` is refused, and a pinned revision compiled before
+    /// the removal mounts nothing for it ([`MemoryMount::is_legacy_per_user`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl MemoryMount {
+    /// How to use the store, as the mount says: its `instructions`, or the
+    /// `description` an older spec wrote.
+    pub fn guidance(&self) -> Option<&str> {
+        self.instructions.as_deref().or(self.description.as_deref())
+    }
+
+    /// Whether this is a per-caller mount of a revision compiled before
+    /// `scope` was removed. Such a mount is never resolved: treating it as a
+    /// plain store would put every caller in one directory.
+    pub fn is_legacy_per_user(&self) -> bool {
+        self.scope.as_deref() == Some(LEGACY_PER_USER_SCOPE)
+    }
+}
+
+/// One store a caller attaches when it creates a task or a session
+/// (SPEC-0004): the store's name alone, or the name with an access and
+/// instructions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum MemoryAttachment {
+    /// The store, with the most access the caller may have on it.
+    Name(String),
+    /// The store with what else the caller says about it.
+    #[serde(rename_all = "camelCase")]
+    Full {
+        /// The store's name.
+        store: String,
+        /// `read` or `write`; the most the caller may have when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<MemoryAccess>,
+        /// How to use the store in this workload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+}
+
+impl MemoryAttachment {
+    /// The store's name as the caller wrote it.
+    pub fn store(&self) -> &str {
+        match self {
+            Self::Name(store) | Self::Full { store, .. } => store,
+        }
+    }
+
+    /// The access the caller asked for, when it named one.
+    pub fn access(&self) -> Option<MemoryAccess> {
+        match self {
+            Self::Name(_) => None,
+            Self::Full { access, .. } => *access,
+        }
+    }
+
+    /// The caller's instructions, when it gave any.
+    pub fn instructions(&self) -> Option<&str> {
+        match self {
+            Self::Name(_) => None,
+            Self::Full { instructions, .. } => instructions.as_deref(),
+        }
+    }
+}
+
+/// The stores a spec names for the tasks it starts (a schedule, a trigger, a
+/// workflow's agent step), as the attachments a create request would carry.
+pub fn declared_attachments(mounts: &[MemoryMount]) -> Vec<MemoryAttachment> {
+    mounts
+        .iter()
+        .map(|mount| MemoryAttachment::Full {
+            store: mount.store.clone(),
+            access: Some(mount.access),
+            instructions: mount.guidance().map(str::to_owned),
+        })
+        .collect()
+}
+
+/// Checks the stores a spec names for the tasks it starts: what
+/// [`validate_attachments`] checks, and that none says `scope: perUser`,
+/// which is removed.
+pub fn validate_declared(mounts: &[MemoryMount]) -> Result<(), MemoryError> {
+    if let Some(mount) = mounts.iter().find(|mount| mount.is_legacy_per_user()) {
+        return Err(MemoryError::new(format!(
+            "memory store {}: scope perUser was removed",
+            mount.store
+        )));
+    }
+    validate_attachments(&declared_attachments(mounts))
+}
+
+/// Checks an attachment list as a create request carries it: every store
+/// name valid and named once, every `instructions` within
+/// [`MAX_INSTRUCTIONS_BYTES`].
+pub fn validate_attachments(attachments: &[MemoryAttachment]) -> Result<(), MemoryError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for attachment in attachments {
+        let store = validate_store(attachment.store())?;
+        if !seen.insert(store.clone()) {
+            return Err(MemoryError::new(format!(
+                "memory store {store} is attached twice"
+            )));
+        }
+        if attachment
+            .instructions()
+            .is_some_and(|text| text.len() > MAX_INSTRUCTIONS_BYTES)
+        {
+            return Err(MemoryError::new(format!(
+                "the instructions of memory store {store} are at most {MAX_INSTRUCTIONS_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Why a store name or document path was refused.
@@ -227,19 +342,9 @@ pub fn validate_prefix(prefix: &str) -> Result<String, MemoryError> {
     Ok(format!("{checked}/"))
 }
 
-/// The live S3 prefix a mount reads and writes (§11c.3).
-///
-/// `shared` is the whole store; `perUser` is the caller's own directory under
-/// it, so one store keeps several people's memories apart. A `perUser` mount
-/// whose caller is unknown has no directory, which is `None`: the mount then
-/// fetches and syncs nothing.
-pub fn live_prefix(store: &str, scope: MemoryScope, caller: Option<&str>) -> Option<String> {
-    match scope {
-        MemoryScope::Shared => Some(format!("memory/{store}/")),
-        MemoryScope::PerUser => {
-            namespace_of(MemoryScope::PerUser, caller).map(|ns| format!("memory/{store}/{ns}/"))
-        }
-    }
+/// The live S3 prefix a mount reads and writes (§11c.3): the whole store.
+pub fn live_prefix(store: &str) -> String {
+    format!("memory/{store}/")
 }
 
 /// The version prefix of a store: `memory/.versions/<store>/`.
@@ -267,28 +372,6 @@ pub fn live_key(store: &str, namespace: &str, path: &str) -> String {
     }
 }
 
-/// The bare person a caller's `sub` names (§11c.2): a user's `user:` prefix is
-/// stripped, and a service's id is its person as it stands.
-fn person_of(sub: &str) -> &str {
-    sub.strip_prefix("user:").unwrap_or(sub)
-}
-/// The document namespace a mount addresses: empty when the store is shared,
-/// `users/<person>` when it is per user and the caller is known.
-///
-/// `<person>` is the same bare name `users/<person>/` files use (§11c.2), so
-/// `user:ada` and `ada` address one namespace. The namespace is part of every
-/// document's identity, so one path in a shared and in a per-user mount of the
-/// same store are two documents.
-pub fn namespace_of(scope: MemoryScope, caller: Option<&str>) -> Option<String> {
-    match scope {
-        MemoryScope::Shared => Some(String::new()),
-        MemoryScope::PerUser => caller
-            .map(person_of)
-            .filter(|person| !person.is_empty())
-            .map(|person| format!("users/{person}")),
-    }
-}
-
 /// Where a store's mount lands in the agent container (§11c.3).
 pub fn mount_dir(store: &str) -> String {
     format!("{MEMORY_ROOT}/{store}")
@@ -305,22 +388,27 @@ pub struct PodMount {
     pub path: String,
     /// `read` or `write`.
     pub access: MemoryAccess,
-    /// `shared` or `perUser`.
-    pub scope: MemoryScope,
-    /// What the store is for, when the agent says.
+    /// Always `shared`. A mount is a whole store (SPEC-0004); the field
+    /// stays because agent SDKs released before that drop a mount without it.
+    pub scope: String,
+    /// What the store holds, as the store says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// How to use the store in this workload, as the attachment says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 impl PodMount {
-    /// The mount of one agent attachment.
-    pub fn new(mount: &MemoryMount) -> Self {
+    /// The mount of one attachment of a store described as `description`.
+    pub fn new(mount: &MemoryMount, description: Option<String>) -> Self {
         Self {
             store: mount.store.clone(),
             path: mount_dir(&mount.store),
             access: mount.access,
-            scope: mount.scope,
-            description: mount.description.clone(),
+            scope: "shared".to_owned(),
+            description,
+            instructions: mount.guidance().map(str::to_owned),
         }
     }
 }
@@ -356,8 +444,7 @@ pub fn prompt_note(mounts: &[MemoryMount]) -> Option<String> {
             MemoryAccess::Write => "read and write",
         };
         let description = mount
-            .description
-            .as_deref()
+            .guidance()
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .unwrap_or("no description");
@@ -690,51 +777,9 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_mount_covers_the_whole_store() {
-        assert_eq!(
-            live_prefix("notes", MemoryScope::Shared, None).as_deref(),
-            Some("memory/notes/")
-        );
-        assert_eq!(
-            namespace_of(MemoryScope::Shared, Some("user:ada")).as_deref(),
-            Some("")
-        );
+    fn a_mount_covers_the_whole_store() {
+        assert_eq!(live_prefix("notes"), "memory/notes/");
         assert_eq!(live_key("notes", "", "a.md"), "memory/notes/a.md");
-    }
-
-    #[test]
-    fn a_per_user_mount_is_the_callers_directory() {
-        assert_eq!(
-            live_prefix("notes", MemoryScope::PerUser, Some("user:ada")).as_deref(),
-            Some("memory/notes/users/ada/")
-        );
-        assert_eq!(
-            namespace_of(MemoryScope::PerUser, Some("user:ada")).as_deref(),
-            Some("users/ada")
-        );
-        // The bare person and the user's sub name one directory.
-        assert_eq!(
-            namespace_of(MemoryScope::PerUser, Some("ada")).as_deref(),
-            Some("users/ada")
-        );
-        // A service keeps its id, colon and all.
-        assert_eq!(
-            namespace_of(MemoryScope::PerUser, Some("ci:marrow")).as_deref(),
-            Some("users/ci:marrow")
-        );
-        assert_eq!(
-            live_key("notes", "users/ada", "a.md"),
-            "memory/notes/users/ada/a.md"
-        );
-        // Nobody started the task, so there is no directory to keep apart.
-        assert_eq!(live_prefix("notes", MemoryScope::PerUser, None), None);
-        assert_eq!(namespace_of(MemoryScope::PerUser, None), None);
-        // A bare `user:` names no person; `users/` would be everyone's namespace.
-        assert_eq!(namespace_of(MemoryScope::PerUser, Some("user:")), None);
-        assert_eq!(
-            live_prefix("notes", MemoryScope::PerUser, Some("user:")),
-            None
-        );
     }
 
     #[test]
@@ -756,27 +801,32 @@ mod tests {
         let mounts = vec![
             MemoryMount {
                 store: "notes".to_owned(),
-                scope: MemoryScope::Shared,
                 access: MemoryAccess::Write,
-                description: Some("What the team learned".to_owned()),
+                instructions: Some("Check it before you ask".to_owned()),
+                description: None,
+                scope: None,
             },
             MemoryMount {
                 store: "policy".to_owned(),
-                scope: MemoryScope::PerUser,
                 access: MemoryAccess::Read,
+                instructions: None,
                 description: None,
+                scope: None,
             },
         ];
-        let pods: Vec<PodMount> = mounts.iter().map(PodMount::new).collect();
+        let pods = vec![
+            PodMount::new(&mounts[0], Some("What the team learned".to_owned())),
+            PodMount::new(&mounts[1], None),
+        ];
         let json = pod_mounts_json(&pods).unwrap();
         assert_eq!(
             json,
-            r#"[{"store":"notes","path":"/memory/notes","access":"write","scope":"shared","description":"What the team learned"},{"store":"policy","path":"/memory/policy","access":"read","scope":"perUser"}]"#
+            r#"[{"store":"notes","path":"/memory/notes","access":"write","scope":"shared","description":"What the team learned","instructions":"Check it before you ask"},{"store":"policy","path":"/memory/policy","access":"read","scope":"shared"}]"#
         );
         assert_eq!(pod_mounts_json(&[]), None);
         let note = prompt_note(&mounts).unwrap();
         assert!(
-            note.contains("`/memory/notes/` (read and write): What the team learned"),
+            note.contains("`/memory/notes/` (read and write): Check it before you ask"),
             "{note}"
         );
         assert!(
@@ -787,22 +837,62 @@ mod tests {
     }
 
     #[test]
-    fn a_mount_serializes_as_the_agent_spec_writes_it() {
-        let mount: MemoryMount =
-            serde_json::from_str(r#"{"store":"notes","scope":"perUser","access":"read"}"#).unwrap();
+    fn a_mount_reads_the_fields_older_specs_wrote() {
+        // `description` is the former name of `instructions`.
+        let mount: MemoryMount = serde_json::from_str(
+            r#"{"store":"notes","access":"read","description":"What the team learned"}"#,
+        )
+        .unwrap();
         assert_eq!(
             mount,
             MemoryMount {
                 store: "notes".to_owned(),
-                scope: MemoryScope::PerUser,
                 access: MemoryAccess::Read,
-                description: None,
+                instructions: None,
+                description: Some("What the team learned".to_owned()),
+                scope: None,
             }
         );
-        // `scope` and `access` default to the shared, writable mount.
+        assert_eq!(mount.guidance(), Some("What the team learned"));
+        assert!(!mount.is_legacy_per_user());
+        // `access` defaults to the writable mount.
         let bare: MemoryMount = serde_json::from_str(r#"{"store":"notes"}"#).unwrap();
-        assert_eq!(bare.scope, MemoryScope::Shared);
         assert_eq!(bare.access, MemoryAccess::Write);
+        // A revision compiled before `scope` was removed still reads, and
+        // says what it was so nothing mounts it as a plain store.
+        let legacy: MemoryMount =
+            serde_json::from_str(r#"{"store":"notes","scope":"perUser"}"#).unwrap();
+        assert!(legacy.is_legacy_per_user());
+        let shared: MemoryMount =
+            serde_json::from_str(r#"{"store":"notes","scope":"shared"}"#).unwrap();
+        assert!(!shared.is_legacy_per_user());
+    }
+
+    #[test]
+    fn an_attachment_is_a_name_or_a_name_with_more() {
+        let list: Vec<MemoryAttachment> = serde_json::from_str(
+            r#"["ada-personal", {"store": "handbook", "access": "read", "instructions": "House rules."}]"#,
+        )
+        .unwrap();
+        assert_eq!(list[0].store(), "ada-personal");
+        assert_eq!(list[0].access(), None);
+        assert_eq!(list[0].instructions(), None);
+        assert_eq!(list[1].store(), "handbook");
+        assert_eq!(list[1].access(), Some(MemoryAccess::Read));
+        assert_eq!(list[1].instructions(), Some("House rules."));
+        validate_attachments(&list).unwrap();
+
+        let twice: Vec<MemoryAttachment> =
+            serde_json::from_str(r#"["notes", {"store": "notes"}]"#).unwrap();
+        assert!(validate_attachments(&twice).is_err());
+        let bad_name: Vec<MemoryAttachment> = serde_json::from_str(r#"["Not A Store"]"#).unwrap();
+        assert!(validate_attachments(&bad_name).is_err());
+        let long = MemoryAttachment::Full {
+            store: "notes".to_owned(),
+            access: None,
+            instructions: Some("x".repeat(MAX_INSTRUCTIONS_BYTES + 1)),
+        };
+        assert!(validate_attachments(&[long]).is_err());
     }
 
     #[test]

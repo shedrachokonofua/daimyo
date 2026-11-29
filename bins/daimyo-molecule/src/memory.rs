@@ -16,9 +16,9 @@ use std::time::{Duration, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use daimyo_types::grants::GrantsFile;
 use daimyo_types::memory::{
-    BaselineDoc, CurrentDoc, MAX_DOC_BYTES, MAX_SYNC_CHANGES, MemoryAccess, MemoryScope,
-    MemoryStorage, MemorySync, PodMount, SyncChange, SyncMount, SyncRequest, SyncSummary,
-    mount_dir, validate_path, validate_store,
+    BaselineDoc, CurrentDoc, MAX_DOC_BYTES, MAX_SYNC_CHANGES, MemoryAccess, MemoryStorage,
+    MemorySync, PodMount, SyncChange, SyncMount, SyncRequest, SyncSummary, mount_dir,
+    validate_path, validate_store,
 };
 use daimyo_types::mounts::AgentMount;
 use hmac::{Hmac, KeyInit, Mac};
@@ -230,8 +230,9 @@ pub fn memory_env_var(mounts: &[ResolvedMemoryMount]) -> Option<(String, String)
             store: m.store.clone(),
             path: m.guest_path.clone(),
             access: m.access,
-            scope: MemoryScope::Shared,
+            scope: "shared".to_owned(),
             description: None,
+            instructions: None,
         })
         .collect();
     daimyo_types::memory::pod_mounts_json(&pod_mounts)

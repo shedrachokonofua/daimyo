@@ -24,7 +24,7 @@ use daimyo_types::crd::{
 use daimyo_types::events::CloudEvent;
 use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
-use daimyo_types::memory::{MemoryAccess, MemoryMount, MemoryScope};
+use daimyo_types::memory::{MemoryAccess, MemoryMount};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
 use daimyo_types::session::SessionState;
@@ -289,6 +289,7 @@ impl Harness {
 
     fn create(&self, message: Option<Value>) -> CreateSession {
         CreateSession {
+            memory: Vec::new(),
             org: self.org.clone(),
             project: ProjectName::new(PROJECT).unwrap(),
             agent: AgentName::new(AGENT).unwrap(),
@@ -6697,6 +6698,7 @@ async fn a_turn_outcome_retries_in_the_same_pod_until_the_grade_passes() {
         .create(
             &principal,
             &CreateSession {
+                memory: Vec::new(),
                 message: Some(json!({"mode": "draft"})),
                 outcome: Some(graded_outcome(3)),
                 ..harness.create(None)
@@ -6788,6 +6790,7 @@ async fn a_turn_outcome_grades_in_a_session_with_the_default_lifetime() {
         .create(
             &harness.principal(),
             &CreateSession {
+                memory: Vec::new(),
                 message: Some(json!({"mode": "echo", "text": "the final report"})),
                 outcome: Some(graded_outcome(3)),
                 ..harness.create(None)
@@ -6906,6 +6909,7 @@ async fn cancelling_a_turn_while_its_grader_runs_cancels_both() {
         .create(
             &principal,
             &CreateSession {
+                memory: Vec::new(),
                 message: Some(json!({"mode": "echo", "text": "the final report"})),
                 outcome: Some(graded_outcome(3)),
                 ..harness.create(None)
@@ -7793,6 +7797,7 @@ async fn launched_mount_prefixes(
     grant: Option<GrantSpec>,
     mounts: Vec<MemoryMount>,
 ) -> (SessionId, Vec<String>) {
+    let mounts_named: Vec<String> = mounts.iter().map(|mount| mount.store.clone()).collect();
     let harness = Harness::with_grants_and_mounts(
         Duration::from_secs(600),
         Duration::from_secs(86_400),
@@ -7801,6 +7806,17 @@ async fn launched_mount_prefixes(
         mounts,
     )
     .await;
+    // Stores are created explicitly (SPEC-0004): a launch mounts only stores
+    // that exist.
+    {
+        let mut tx = harness.deps.store.engine_tx().await.expect("tx");
+        for mount in &mounts_named {
+            daimyo_store::memory::ensure_store(&mut tx, ORG, mount, PROJECT, "user:ada")
+                .await
+                .expect("the store row is written");
+        }
+        tx.commit().await.expect("commit");
+    }
     let backend = RecordingBackend::new();
     // A memory mount is resolved at launch, so the engine needs the archive.
     let deps = Arc::new(EngineDeps {
@@ -7853,9 +7869,10 @@ async fn launched_mount_prefixes(
 async fn a_memory_mount_grants_no_s3_prefix() {
     let mounts = vec![MemoryMount {
         store: "notes".into(),
-        scope: MemoryScope::Shared,
         access: MemoryAccess::Write,
+        instructions: None,
         description: None,
+        scope: None,
     }];
     // Without a declared s3 grant, none is minted for the mounts.
     let (id, prefixes) = launched_mount_prefixes(None, mounts.clone()).await;
@@ -9883,6 +9900,101 @@ async fn replaying_a_rewind_returns_the_first_result() {
     conn.close().await.unwrap();
     let queued = turns.iter().filter(|turn| numbered(turn, 7)).count();
     assert_eq!(queued, 1, "the replay queues nothing a second time");
+}
+
+/// A fork holds the stores its parent held (SPEC-0004), with the parent's
+/// access and instructions: without them a branched conversation would start
+/// with no memory. The forking principal must be allowed to attach them.
+#[tokio::test]
+async fn a_fork_holds_the_stores_its_parent_held() {
+    let (harness, _backend, _deps, sessions, id) = rewind_setup().await;
+    {
+        let mut tx = harness.deps.store.engine_tx().await.expect("tx");
+        for (store, owner) in [("notes", ""), ("notes-bea", "bea")] {
+            daimyo_store::memory::insert_store(
+                &mut tx,
+                ORG,
+                &daimyo_store::memory::NewStore {
+                    name: store.to_owned(),
+                    project: PROJECT.to_owned(),
+                    description: None,
+                    search: false,
+                    upkeep: json!({}),
+                    owner: owner.to_owned(),
+                    created_by: "user:ada".to_owned(),
+                },
+            )
+            .await
+            .expect("the store row is written");
+        }
+        daimyo_store::memory::attach(
+            &mut tx,
+            ORG,
+            "session",
+            id.as_str(),
+            "notes",
+            "read",
+            Some("House rules."),
+        )
+        .await
+        .expect("the attachment is recorded");
+        tx.commit().await.expect("commit");
+    }
+    let fork = |key: &'static str| {
+        let sessions = &sessions;
+        let harness = &harness;
+        let id = &id;
+        async move {
+            sessions
+                .fork(
+                    &harness.principal(),
+                    id,
+                    &daimyo_engine::session::ForkSession {
+                        at_turn: Some(2),
+                        message: None,
+                        idempotency_key: key.into(),
+                    },
+                )
+                .await
+        }
+    };
+    let forked = fork("fork-held").await.expect("forked");
+    let mut tx = harness.deps.store.engine_tx().await.expect("tx");
+    let held: Vec<(String, String, Option<String>)> =
+        daimyo_store::memory::attachments(&mut tx, ORG, "session", forked.id.as_str())
+            .await
+            .expect("the attachments read")
+            .into_iter()
+            .map(|row| (row.store, row.access, row.instructions))
+            .collect();
+    assert_eq!(
+        held,
+        [(
+            "notes".to_owned(),
+            "read".to_owned(),
+            Some("House rules.".to_owned())
+        )]
+    );
+    // A parent that holds someone else's store cannot be forked by a
+    // principal who may not attach that store: nothing is handed over.
+    daimyo_store::memory::attach(
+        &mut tx,
+        ORG,
+        "session",
+        id.as_str(),
+        "notes-bea",
+        "write",
+        None,
+    )
+    .await
+    .expect("the attachment is recorded");
+    tx.commit().await.expect("commit");
+    let refused = fork("fork-refused").await.expect_err("not hers to attach");
+    assert_eq!(
+        refused.kind,
+        daimyo_types::problem::ProblemKind::PolicyDenied,
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]
@@ -12301,6 +12413,7 @@ async fn background_failed_start_refuses_claimed_completions() {
 /// A background agent call to `marrow.say` (§11a.9), as the sidecar sends it.
 fn background_call(org: &OrgName) -> daimyo_engine::CreateTask {
     daimyo_engine::CreateTask {
+        memory: Vec::new(),
         org: org.clone(),
         project: ProjectName::new(PROJECT).unwrap(),
         agent: AgentName::new(AGENT).unwrap(),

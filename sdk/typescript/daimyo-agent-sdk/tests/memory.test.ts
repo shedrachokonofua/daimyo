@@ -21,6 +21,7 @@ const PER_USER: MemoryMount = {
   path: "/memory/policy",
   access: "read",
   scope: "perUser",
+  instructions: "House rules. Read them before you draft.",
 };
 const MOUNTS = [SHARED, PER_USER];
 
@@ -117,10 +118,14 @@ describe("memory brief", () => {
       ]);
       expect(brief?.split("\n").slice(1)).toEqual([
         `${notes}/ (you can write it):`,
+        // What the store holds and how to use it here stand under its heading:
+        // a store attached to the session is named in no system prompt.
+        "  What it holds: What the agent has learned about marrow.",
         "- plans.md, written 2026-11-20 18:40 UTC",
         "- profile.md, written 2026-11-02 09:15 UTC",
         "- health/: 2 files, last written 2026-11-19 07:05 UTC",
         `${empty}/ (read-only): empty`,
+        "  How to use it: House rules. Read them before you draft.",
       ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -148,14 +153,19 @@ describe("memory brief", () => {
         "- health.md: labs and medication.",
         `--- end of ${notes}/MEMORY.md ---`,
       ];
-      const files = [`${notes}/ (you can write it):`, "- MEMORY.md, written 2026-11-22 09:00 UTC", "- health.md, written 2026-11-20 09:00 UTC"];
+      const files = [
+        `${notes}/ (you can write it):`,
+        "  What it holds: What the agent has learned about marrow.",
+        "- MEMORY.md, written 2026-11-22 09:00 UTC",
+        "- health.md, written 2026-11-20 09:00 UTC",
+      ];
       expect(memoryBrief(mounts, shown)?.split("\n").slice(1)).toEqual([...files, ...index]);
       // The same version is not repeated on the turns that follow.
       expect(memoryBrief(mounts, shown)?.split("\n").slice(1)).toEqual(files);
       expect(memoryBrief(mounts, shown)?.split("\n").slice(1)).toEqual(files);
       // A dream rewrote it between turns.
       written("MEMORY.md", "# Ada\n- Moved to Lisbon.\n", "2026-11-23T09:00:00Z");
-      expect(memoryBrief(mounts, shown)?.split("\n").slice(2)).toEqual([
+      expect(memoryBrief(mounts, shown)?.split("\n").slice(3)).toEqual([
         "- MEMORY.md, written 2026-11-23 09:00 UTC",
         "- health.md, written 2026-11-20 09:00 UTC",
         `--- ${notes}/MEMORY.md, written 2026-11-23 09:00 UTC ---`,

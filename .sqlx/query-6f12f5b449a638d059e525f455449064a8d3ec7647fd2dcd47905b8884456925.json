@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT org_id, kind, owner, project, name, cron, timezone, input,\n               operation, endpoint, overlap, jitter_secs, paused, next_fire_at,\n               last_slot, last_run_id, updated_at, source, input_json,\n               resource_uid, target_ready\n        FROM schedules\n        WHERE org_id = $1\n          AND ($2::text IS NULL OR (kind, owner, name) > ($2::text, $3::text, $4::text))\n        ORDER BY kind, owner, name\n        LIMIT $5\n        ",
+  "query": "\n        SELECT org_id, kind, owner, project, name, cron, timezone, input,\n               operation, endpoint, overlap, jitter_secs, paused, next_fire_at,\n               last_slot, last_run_id, updated_at, source, input_json,\n               resource_uid, target_ready, memory\n        FROM schedules\n        WHERE org_id = $1 AND kind = $2 AND owner = $3 AND name = $4\n        ",
   "describe": {
     "columns": [
       {
@@ -233,6 +233,17 @@
             "name": "target_ready"
           }
         }
+      },
+      {
+        "ordinal": 21,
+        "name": "memory",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "schedules",
+            "name": "memory"
+          }
+        }
       }
     ],
     "parameters": {
@@ -240,8 +251,7 @@
         "Text",
         "Text",
         "Text",
-        "Text",
-        "Int8"
+        "Text"
       ]
     },
     "nullable": [
@@ -265,8 +275,9 @@
       false,
       true,
       true,
+      false,
       false
     ]
   },
-  "hash": "0ce302e75a4fe90031184a2fe1792bab972e04f50c4a600f116d33a89e28f2e7"
+  "hash": "6f12f5b449a638d059e525f455449064a8d3ec7647fd2dcd47905b8884456925"
 }

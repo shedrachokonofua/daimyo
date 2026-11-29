@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT name, project, description, search, upkeep, created_by, created_at\n        FROM memory_stores\n        WHERE org_id = $1\n          AND ($2::text IS NULL OR project = $2)\n          AND ($3::text IS NULL OR name > $3)\n        ORDER BY name\n        LIMIT $4\n        ",
+  "query": "\n        SELECT name, project, description, search, upkeep, owner, created_by, created_at\n        FROM memory_stores\n        WHERE org_id = $1 AND name = $2\n        ",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,17 @@
       },
       {
         "ordinal": 5,
+        "name": "owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_stores",
+            "name": "owner"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "created_by",
         "type_info": "Text",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -84,9 +95,7 @@
     "parameters": {
       "Left": [
         "Text",
-        "Text",
-        "Text",
-        "Int8"
+        "Text"
       ]
     },
     "nullable": [
@@ -96,8 +105,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "9cf56305cd746c45d3ec56565e04e8c260be4767f03ce23fbb68ce04a1ee2ff3"
+  "hash": "3b446e6b7b0c94afdbdd0548f64a51b1d9d04574ab28631516138353a8bdb37b"
 }

@@ -602,6 +602,12 @@ pub struct CreateTaskRequest {
     /// (`mcp:<mcp-session>:<json-rpc id>`); `api` when absent.
     #[serde(default)]
     pub parent_tool_call_id: Option<String>,
+    /// The memory stores to attach (SPEC-0004), added to the ones the agent's
+    /// spec lists: each entry a store name, or `{store, access, instructions}`.
+    /// A store must exist and be the caller's to attach.
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
 }
 
 /// Query parameters of `GET /v1/tasks`.

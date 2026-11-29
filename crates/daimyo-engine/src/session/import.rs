@@ -41,6 +41,9 @@ pub struct ImportSessions {
     pub operation: OperationName,
     /// The conversations.
     pub sessions: Vec<ImportSession>,
+    /// The memory stores every imported session is recorded as having held
+    /// (SPEC-0004), so a store's dreams and recall read the history too.
+    pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
 }
 
 /// One past conversation.
@@ -100,6 +103,7 @@ impl Sessions {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
         let create = CreateSession {
+            memory: Vec::new(),
             org: req.org.clone(),
             project: req.project.clone(),
             agent: req.agent.clone(),
@@ -142,6 +146,15 @@ impl Sessions {
         if !decision.allowed {
             return Err(super::denied(decision));
         }
+        let attached = crate::memory::authorize_attachments(
+            &self.deps,
+            principal,
+            &req.org,
+            &req.project,
+            &req.memory,
+            None,
+        )
+        .await?;
 
         let owner = principal.sub();
         let trigger = serde_json::to_value(TriggerInfo::new(TriggerKind::Api, owner.clone()))
@@ -214,6 +227,14 @@ impl Sessions {
                 session.created_at,
                 ended_at,
                 &turns,
+            )
+            .await
+            .map_err(unavailable)?;
+            crate::memory::record_attachments(
+                &mut tx,
+                &req.org,
+                &daimyo_types::workload::Workload::Session(id.clone()),
+                &attached,
             )
             .await
             .map_err(unavailable)?;
@@ -306,6 +327,7 @@ mod tests {
 
     fn request(turns: Vec<ImportTurn>, ended_at: Option<DateTime<Utc>>) -> ImportSessions {
         ImportSessions {
+            memory: Vec::new(),
             org: OrgName::new("qa").unwrap(),
             project: ProjectName::new("eval").unwrap(),
             agent: AgentName::new("keeper").unwrap(),

@@ -198,8 +198,15 @@ export function memoryBrief(
     const heading = `${mount.path}/ (${mount.access === "write" ? "you can write it" : "read-only"})`;
     const files = list(mount.path);
     given.push(...givenSections(mount, files, shown, read));
-    const lines = storeLines(files);
-    return lines.length === 0 ? `${heading}: empty` : [`${heading}:`, ...lines].join("\n");
+    // What the store holds and how to use it here (SPEC-0004): a store attached
+    // to this session is named in no system prompt, so the block says it.
+    const about = [
+      mount.description?.trim() ? `  What it holds: ${mount.description.trim()}` : undefined,
+      mount.instructions?.trim() ? `  How to use it: ${mount.instructions.trim()}` : undefined,
+    ].filter((line): line is string => line !== undefined);
+    const lines = [...about, ...storeLines(files)];
+    if (storeLines(files).length === 0) return [`${heading}: empty`, ...about].join("\n");
+    return [`${heading}:`, ...lines].join("\n");
   });
   return [
     "[Your memory: the files in your memory stores, each with when it was last written. " +

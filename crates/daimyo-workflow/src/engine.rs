@@ -798,6 +798,8 @@ struct AgentCall {
     operation: OperationName,
     input: Value,
     endpoint: Option<String>,
+    /// The memory stores the step names for its task (SPEC-0004).
+    memory: Vec<daimyo_types::memory::MemoryMount>,
 }
 
 /// Evaluates an `agent` step's expressions in the scope of `path` and parses
@@ -829,6 +831,7 @@ fn agent_call(
             .map_err(|err| format!("{path}.agent.operation: {err}"))?,
         input,
         endpoint,
+        memory: agent.memory.clone(),
     })
 }
 
@@ -847,6 +850,7 @@ async fn start_agent(
         .start_task(
             &principal,
             CreateTaskRequest {
+                memory: call.memory.clone(),
                 org,
                 project,
                 agent: call.agent.clone(),

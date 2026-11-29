@@ -115,7 +115,23 @@ impl Admission {
         principal: &Principal,
         req: &CreateTask,
     ) -> Result<TaskView, Problem> {
-        self.create_task_inner(principal, req, true).await
+        self.create_task_inner(principal, req, true, &[]).await
+    }
+
+    /// Creates a task a spec starts (a schedule, a trigger, a workflow's
+    /// agent step) holding the stores that spec names for it (SPEC-0004).
+    ///
+    /// `declared` is taken from the spec, never from a request: the spec is
+    /// the grant, so the stores are checked to exist and to belong to the
+    /// project and policy is not asked to attach them
+    /// ([`crate::memory::resolve_declared`]).
+    pub async fn create_task_declared(
+        &self,
+        principal: &Principal,
+        req: &CreateTask,
+        declared: &[daimyo_types::memory::MemoryMount],
+    ) -> Result<TaskView, Problem> {
+        self.create_task_inner(principal, req, true, declared).await
     }
 
     /// Only the engine's outcome loop can exempt its generated graders/follow-ups.
@@ -125,7 +141,7 @@ impl Admission {
         principal: &Principal,
         req: &CreateTask,
     ) -> Result<TaskView, Problem> {
-        self.create_task_inner(principal, req, false).await
+        self.create_task_inner(principal, req, false, &[]).await
     }
 
     async fn create_task_inner(
@@ -133,6 +149,7 @@ impl Admission {
         principal: &Principal,
         req: &CreateTask,
         agent_call: bool,
+        declared: &[daimyo_types::memory::MemoryMount],
     ) -> Result<TaskView, Problem> {
         let endpoint = req.endpoint.as_deref().unwrap_or("stable");
 
@@ -246,6 +263,21 @@ impl Admission {
                 decision,
             ));
         }
+        // The stores the caller attaches (SPEC-0004): each must exist, belong
+        // to the project, and be the caller's to attach with that access.
+        let mut attached = crate::memory::authorize_attachments(
+            &self.deps,
+            principal,
+            &req.org,
+            &req.project,
+            &req.memory,
+            req.request_id.as_deref(),
+        )
+        .await?;
+        // And the stores the spec that starts this task names for it.
+        attached.extend(
+            crate::memory::resolve_declared(&self.deps, &req.org, &req.project, declared).await?,
+        );
 
         // 3. Validate the input against the operation's input schema.
         let validator = jsonschema::validator_for(&operation.input_schema).map_err(|err| {
@@ -456,6 +488,14 @@ impl Admission {
             background.is_some(),
         )
         .await?;
+        crate::memory::record_attachments(
+            &mut tx,
+            &req.org,
+            &daimyo_types::workload::Workload::Task(task.clone()),
+            &attached,
+        )
+        .await
+        .map_err(unavailable)?;
         let events = TaskEvents::new(&req.org, &req.project, &req.agent, &task);
         let (state, reason) =
             next_state(TaskState::Pending, TaskInput::Admit).expect("pending admits");
@@ -953,13 +993,19 @@ pub(crate) async fn caller_context(conn: &mut PgConnection, principal: &Principa
     if principal.is_external() && principal.task_id().is_none() {
         context.external_own_task = workload_parent(conn, principal).await.ok().flatten();
     }
-    // The stores the revision mounts are the task's memory grant: it reads
-    // every mount and writes only the ones attached `access: write` (§11c.3).
-    for mount in &compiled.memory {
-        context.memory.push(mount.store.clone());
+    // The stores the workload holds are its memory grant: it reads every one
+    // and writes only those attached `access: write` (§11c.3, SPEC-0004).
+    let Principal::Workload { workload, .. } = principal else {
+        return context;
+    };
+    let mounts = crate::memory::workload_mounts(conn, org, &compiled.memory, workload)
+        .await
+        .unwrap_or_default();
+    for mount in mounts {
         if mount.access.is_write() {
             context.memory_write.push(mount.store.clone());
         }
+        context.memory.push(mount.store);
     }
     context
 }
@@ -1276,6 +1322,10 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
     // background calls existed keeps the hash it was bound to.
     if req.background {
         shape["background"] = json!(true);
+    }
+    // Likewise the attached stores: a request without any hashes as before.
+    if !req.memory.is_empty() {
+        shape["memory"] = json!(&req.memory);
     }
     idempotency::request_hash(&shape)
 }

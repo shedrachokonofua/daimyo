@@ -34,6 +34,7 @@ pub fn entries(specs: &[ScheduleSpec], now: DateTime<Utc>) -> Vec<NewSchedule> {
 fn entry(spec: &ScheduleSpec, now: DateTime<Utc>) -> Result<NewSchedule, CronError> {
     let cron = Cron::parse(&spec.cron, spec.timezone())?;
     Ok(NewSchedule {
+        memory: serde_json::to_value(&spec.memory).expect("memory mounts serialize"),
         name: spec.name.clone(),
         cron: spec.cron.clone(),
         timezone: spec.timezone().to_owned(),
@@ -89,6 +90,7 @@ fn problems(specs: &[ScheduleSpec], agent: bool) -> Vec<String> {
 /// by [`AgentName`] and [`OperationName`].
 pub fn validate_schedule_resource(name: &str, spec: &ScheduleResourceSpec) -> Vec<Condition> {
     let nested = ScheduleSpec {
+        memory: Vec::new(),
         name: name.to_owned(),
         cron: spec.cron.clone(),
         timezone: spec.timezone.clone(),
@@ -123,6 +125,7 @@ mod tests {
 
     fn resource(cron: &str) -> ScheduleResourceSpec {
         ScheduleResourceSpec {
+            memory: Vec::new(),
             project: ProjectName::new("personal").unwrap(),
             target: ScheduleTargetSpec {
                 agent: AgentName::new("echo").unwrap(),
@@ -168,6 +171,7 @@ mod tests {
     #[test]
     fn nested_duplicate_names_stay_rejected_and_static_cel_text_is_data() {
         let first = ScheduleSpec {
+            memory: Vec::new(),
             name: "hourly".into(),
             cron: "0 * * * *".into(),
             timezone: None,

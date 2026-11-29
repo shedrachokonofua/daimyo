@@ -76,6 +76,7 @@ use crate::state::ApiState;
         crate::routes::files::delete_file,
         crate::routes::memory::create_store,
         crate::routes::memory::list_stores,
+        crate::routes::memory::split_users,
         crate::routes::memory::get_store,
         crate::routes::memory::update_store,
         crate::routes::memory::delete_store,

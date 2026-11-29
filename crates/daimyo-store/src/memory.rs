@@ -61,6 +61,9 @@ pub struct StoreRow {
     pub search: bool,
     /// The store's own upkeep settings (§11c.3): `{}` takes the server's.
     pub upkeep: Value,
+    /// The person the store belongs to, as `users/<person>/` files spell it
+    /// (§11c.2); empty when the store is shared.
+    pub owner: String,
     /// The principal that created the store.
     pub created_by: String,
     /// When the store was created.
@@ -80,6 +83,8 @@ pub struct NewStore {
     pub search: bool,
     /// The store's own upkeep settings; `{}` takes the server's.
     pub upkeep: Value,
+    /// The person the store belongs to; empty for a shared store.
+    pub owner: String,
     /// The principal creating the store.
     pub created_by: String,
 }
@@ -90,8 +95,8 @@ pub struct NewStore {
 pub async fn insert_store(conn: &mut PgConnection, org_id: &str, store: &NewStore) -> Result<bool> {
     let inserted = sqlx::query_scalar!(
         r#"
-        INSERT INTO memory_stores (org_id, name, project, description, search, upkeep, created_by)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        INSERT INTO memory_stores (org_id, name, project, description, search, upkeep, owner, created_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         ON CONFLICT (org_id, name) DO NOTHING
         RETURNING name
         "#,
@@ -101,6 +106,7 @@ pub async fn insert_store(conn: &mut PgConnection, org_id: &str, store: &NewStor
         store.description,
         store.search,
         store.upkeep,
+        store.owner,
         store.created_by,
     )
     .fetch_optional(conn)
@@ -136,6 +142,82 @@ pub async fn ensure_store(
     Ok(())
 }
 
+/// One store attached to a task or a session (SPEC-0004, §11c.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentRow {
+    /// The attached store's name.
+    pub store: String,
+    /// `read` or `write`.
+    pub access: String,
+    /// How the caller said to use the store in this workload.
+    pub instructions: Option<String>,
+    /// When it was attached.
+    pub attached_at: DateTime<Utc>,
+}
+
+/// Records that the workload `kind`/`id` (`task` or `session`) holds `store`.
+///
+/// Attaching a store twice keeps one row with the later access and
+/// instructions, so a retried create is the create.
+pub async fn attach(
+    conn: &mut PgConnection,
+    org_id: &str,
+    kind: &str,
+    id: &str,
+    store: &str,
+    access: &str,
+    instructions: Option<&str>,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO memory_attachments (org_id, workload_kind, workload_id, store, access, instructions)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (org_id, workload_kind, workload_id, store)
+        DO UPDATE SET access = EXCLUDED.access, instructions = EXCLUDED.instructions
+        "#,
+        org_id,
+        kind,
+        id,
+        store,
+        access,
+        instructions,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The stores the workload `kind`/`id` holds, by store name.
+pub async fn attachments(
+    conn: &mut PgConnection,
+    org_id: &str,
+    kind: &str,
+    id: &str,
+) -> Result<Vec<AttachmentRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT store, access, instructions, attached_at
+        FROM memory_attachments
+        WHERE org_id = $1 AND workload_kind = $2 AND workload_id = $3
+        ORDER BY store
+        "#,
+        org_id,
+        kind,
+        id,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| AttachmentRow {
+            store: row.store,
+            access: row.access,
+            instructions: row.instructions,
+            attached_at: row.attached_at,
+        })
+        .collect())
+}
+
 /// Reads one store.
 pub async fn get_store(
     conn: &mut PgConnection,
@@ -144,7 +226,7 @@ pub async fn get_store(
 ) -> Result<Option<StoreRow>> {
     let row = sqlx::query!(
         r#"
-        SELECT name, project, description, search, upkeep, created_by, created_at
+        SELECT name, project, description, search, upkeep, owner, created_by, created_at
         FROM memory_stores
         WHERE org_id = $1 AND name = $2
         "#,
@@ -159,6 +241,7 @@ pub async fn get_store(
         description: row.description,
         search: row.search,
         upkeep: row.upkeep,
+        owner: row.owner,
         created_by: row.created_by,
         created_at: row.created_at,
     }))
@@ -174,7 +257,7 @@ pub async fn list_stores(
 ) -> Result<Vec<StoreRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT name, project, description, search, upkeep, created_by, created_at
+        SELECT name, project, description, search, upkeep, owner, created_by, created_at
         FROM memory_stores
         WHERE org_id = $1
           AND ($2::text IS NULL OR project = $2)
@@ -197,6 +280,7 @@ pub async fn list_stores(
             description: row.description,
             search: row.search,
             upkeep: row.upkeep,
+            owner: row.owner,
             created_by: row.created_by,
             created_at: row.created_at,
         })
@@ -225,7 +309,7 @@ pub async fn set_store_upkeep(
 pub async fn list_all_stores(conn: &mut PgConnection) -> Result<Vec<(String, StoreRow)>> {
     let rows = sqlx::query!(
         r#"
-        SELECT org_id, name, project, description, search, upkeep, created_by, created_at
+        SELECT org_id, name, project, description, search, upkeep, owner, created_by, created_at
         FROM memory_stores
         ORDER BY org_id, name
         "#,
@@ -243,6 +327,7 @@ pub async fn list_all_stores(conn: &mut PgConnection) -> Result<Vec<(String, Sto
                     description: row.description,
                     search: row.search,
                     upkeep: row.upkeep,
+                    owner: row.owner,
                     created_by: row.created_by,
                     created_at: row.created_at,
                 },
@@ -280,6 +365,335 @@ pub async fn conversation_ends(
     .fetch_all(conn)
     .await?;
     Ok(rows.into_iter().map(|row| (row.who, row.last)).collect())
+}
+
+/// When the last finished turn of a store's conversations ended, since
+/// `since` (SPEC-0004). A turn belongs to a store when its task or its
+/// session attached the store, or when its agent is one of `agents`, those
+/// whose spec lists the store for every workload.
+pub async fn store_conversation_end(
+    conn: &mut PgConnection,
+    org_id: &str,
+    project: &str,
+    store: &str,
+    agents: &[String],
+    since: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    let last = sqlx::query_scalar!(
+        r#"
+        SELECT MAX(t.ended_at)
+        FROM tasks t
+        WHERE t.org_id = $1 AND t.project = $2
+          AND t.ended_at > $5
+          AND (
+            t.agent = ANY($4)
+            OR EXISTS (
+              SELECT 1 FROM memory_attachments a
+              WHERE a.org_id = t.org_id AND a.store = $3
+                AND ((a.workload_kind = 'session' AND a.workload_id = t.session_id)
+                  OR (a.workload_kind = 'task' AND a.workload_id = t.id))
+            )
+          )
+        "#,
+        org_id,
+        project,
+        store,
+        agents,
+        since,
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(last)
+}
+
+/// The finished turns of a store's conversations (SPEC-0004), as
+/// [`store_conversation_end`] counts them, ended at or after `since`.
+pub async fn store_turns(
+    conn: &mut PgConnection,
+    org_id: &str,
+    project: &str,
+    store: &str,
+    agents: &[String],
+    since: Option<DateTime<Utc>>,
+) -> Result<Vec<DreamTurn>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT t.id, t.agent, t.session_id, t.input,
+               COALESCE(t.trigger->>'by', '') AS "by!",
+               t.created_at, t.ended_at AS "ended_at!"
+        FROM tasks t
+        WHERE t.org_id = $1 AND t.project = $2
+          AND t.ended_at IS NOT NULL
+          AND ($5::timestamptz IS NULL OR t.ended_at >= $5)
+          AND (
+            t.agent = ANY($4)
+            OR EXISTS (
+              SELECT 1 FROM memory_attachments a
+              WHERE a.org_id = t.org_id AND a.store = $3
+                AND ((a.workload_kind = 'session' AND a.workload_id = t.session_id)
+                  OR (a.workload_kind = 'task' AND a.workload_id = t.id))
+            )
+          )
+        "#,
+        org_id,
+        project,
+        store,
+        agents,
+        since,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| DreamTurn {
+            task_id: row.id,
+            agent: row.agent,
+            session_id: row.session_id,
+            by: row.by,
+            input: row.input,
+            created_at: row.created_at,
+            ended_at: row.ended_at,
+        })
+        .collect())
+}
+
+/// The agents of a project with a task or a session that attached one of
+/// `stores` (SPEC-0004).
+pub async fn attached_agents(
+    conn: &mut PgConnection,
+    org_id: &str,
+    project: &str,
+    stores: &[String],
+) -> Result<Vec<String>> {
+    let agents = sqlx::query_scalar!(
+        r#"
+        SELECT s.agent AS "agent!"
+        FROM memory_attachments a
+        JOIN sessions s ON a.workload_kind = 'session' AND s.id = a.workload_id
+        WHERE a.org_id = $1 AND a.store = ANY($3) AND s.org_id = $1 AND s.project = $2
+        UNION
+        SELECT t.agent AS "agent!"
+        FROM memory_attachments a
+        JOIN tasks t ON a.workload_kind = 'task' AND t.id = a.workload_id
+        WHERE a.org_id = $1 AND a.store = ANY($3) AND t.org_id = $1 AND t.project = $2
+        "#,
+        org_id,
+        project,
+        stores,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(agents)
+}
+
+/// One per-user namespace of a store, as the split finds it (SPEC-0004 §4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserNamespace {
+    /// The store the namespace is in.
+    pub store: String,
+    /// The namespace, `users/<person>`.
+    pub namespace: String,
+    /// How many live documents it holds.
+    pub documents: i64,
+}
+
+/// The per-user namespaces an org's stores still hold (SPEC-0004 §4), by
+/// store and namespace.
+pub async fn list_user_namespaces(
+    conn: &mut PgConnection,
+    org_id: &str,
+) -> Result<Vec<UserNamespace>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT store, namespace, COUNT(*) FILTER (WHERE NOT deleted) AS "documents!"
+        FROM memory_documents
+        WHERE org_id = $1 AND namespace LIKE 'users/%'
+        GROUP BY store, namespace
+        ORDER BY store, namespace
+        "#,
+        org_id,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| UserNamespace {
+            store: row.store,
+            namespace: row.namespace,
+            documents: row.documents,
+        })
+        .collect())
+}
+
+/// The objects a namespace's rows name: each live document's path with the
+/// content hash of its current version, and the content hashes of every
+/// version body the namespace ever wrote.
+pub async fn namespace_objects(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+) -> Result<(Vec<(String, String)>, Vec<String>)> {
+    let live = sqlx::query!(
+        r#"
+        SELECT path, sha256 AS "sha256!" FROM memory_documents
+        WHERE org_id = $1 AND store = $2 AND namespace = $3
+          AND NOT deleted AND sha256 IS NOT NULL
+        ORDER BY path
+        "#,
+        org_id,
+        store,
+        namespace,
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|row| (row.path, row.sha256))
+    .collect();
+    let bodies = sqlx::query_scalar!(
+        r#"
+        SELECT DISTINCT sha256 AS "sha256!" FROM memory_versions
+        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND sha256 IS NOT NULL
+        ORDER BY 1
+        "#,
+        org_id,
+        store,
+        namespace,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok((live, bodies))
+}
+
+/// Moves every row of `namespace` of `store` into the top level of
+/// `new_store` (SPEC-0004 §4): documents, versions, search chunks and the
+/// record of its dreams. Returns how many documents moved.
+pub async fn move_namespace(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+    new_store: &str,
+) -> Result<u64> {
+    let moved = sqlx::query!(
+        "UPDATE memory_documents SET store = $4, namespace = '' WHERE org_id = $1 AND store = $2 AND namespace = $3",
+        org_id,
+        store,
+        namespace,
+        new_store,
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    sqlx::query!(
+        "UPDATE memory_versions SET store = $4, namespace = '' WHERE org_id = $1 AND store = $2 AND namespace = $3",
+        org_id,
+        store,
+        namespace,
+        new_store,
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "UPDATE memory_chunks SET store = $4, namespace = '' WHERE org_id = $1 AND store = $2 AND namespace = $3",
+        org_id,
+        store,
+        namespace,
+        new_store,
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "UPDATE memory_dreams SET store = $4, namespace = '' WHERE org_id = $1 AND store = $2 AND namespace = $3",
+        org_id,
+        store,
+        namespace,
+        new_store,
+    )
+    .execute(conn)
+    .await?;
+    Ok(moved)
+}
+
+/// The agents that ever had a revision mounting `store` per caller, each with
+/// whether any such revision could write it (SPEC-0004 §4). The compiled
+/// revisions are asked, not the agents' current specs: a spec may already
+/// have dropped the mount by the time the split runs.
+pub async fn per_user_agents(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+) -> Result<Vec<(String, bool)>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT r.agent AS "agent!",
+               bool_or(COALESCE(m->>'access', 'write') = 'write') AS "write!"
+        FROM revisions r
+        CROSS JOIN LATERAL jsonb_array_elements(
+            CASE WHEN jsonb_typeof(r.compiled->'memory') = 'array'
+                 THEN r.compiled->'memory' ELSE '[]'::jsonb END
+        ) AS m
+        WHERE r.org_id = $1 AND m->>'store' = $2 AND m->>'scope' = 'perUser'
+        GROUP BY r.agent
+        ORDER BY r.agent
+        "#,
+        org_id,
+        store,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|row| (row.agent, row.write)).collect())
+}
+
+/// Records that the past sessions and tasks of `agent` that `owners` had
+/// held `new_store` (SPEC-0004 §4): a session they own, or a task outside a
+/// session they started. Without it a split store's dreams and recall would
+/// lose every conversation from before the split. Returns how many
+/// workloads were recorded.
+pub async fn backfill_attachments(
+    conn: &mut PgConnection,
+    org_id: &str,
+    agent: &str,
+    owners: &[String],
+    new_store: &str,
+    access: &str,
+) -> Result<u64> {
+    let sessions = sqlx::query!(
+        r#"
+        INSERT INTO memory_attachments (org_id, workload_kind, workload_id, store, access, attached_at)
+        SELECT s.org_id, 'session', s.id, $4, $5, s.created_at
+        FROM sessions s
+        WHERE s.org_id = $1 AND s.agent = $2 AND s.owner = ANY($3)
+        ON CONFLICT (org_id, workload_kind, workload_id, store) DO NOTHING
+        "#,
+        org_id,
+        agent,
+        owners,
+        new_store,
+        access,
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let tasks = sqlx::query!(
+        r#"
+        INSERT INTO memory_attachments (org_id, workload_kind, workload_id, store, access, attached_at)
+        SELECT t.org_id, 'task', t.id, $4, $5, t.created_at
+        FROM tasks t
+        WHERE t.org_id = $1 AND t.agent = $2 AND t.session_id IS NULL
+          AND t.trigger->>'by' = ANY($3)
+        ON CONFLICT (org_id, workload_kind, workload_id, store) DO NOTHING
+        "#,
+        org_id,
+        agent,
+        owners,
+        new_store,
+        access,
+    )
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(sessions + tasks)
 }
 
 /// One dream of a namespace as the upkeep loop weighs it.

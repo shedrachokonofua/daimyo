@@ -143,9 +143,9 @@ pub enum Resource {
         project: ProjectName,
         /// The store's name.
         name: String,
-        /// The namespace the request addresses: empty for a shared store,
-        /// `users/<person>` for a per-user one.
-        namespace: String,
+        /// The person the store belongs to, as `users/<person>/` files
+        /// spell it; empty for a shared store (SPEC-0004).
+        owner: String,
     },
     /// A conversation session owned by a principal (§11a.5).
     Session {

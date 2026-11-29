@@ -300,6 +300,7 @@ impl Harness {
             .create(
                 &self.principal("shdrch"),
                 &CreateSession {
+                    memory: Vec::new(),
                     org: self.org.clone(),
                     project: ProjectName::new(PROJECT).unwrap(),
                     agent: AgentName::new(AGENT).unwrap(),

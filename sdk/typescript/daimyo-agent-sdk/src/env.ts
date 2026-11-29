@@ -36,8 +36,12 @@ export type MemoryMount = {
   store: string;
   path: string;
   access: MemoryAccess;
+  /** Always `shared`: a mount is a whole store (SPEC-0004). */
   scope: MemoryScope;
+  /** What the store holds, as the store says. */
   description?: string;
+  /** How to use the store in this task or session, as whoever attached it says. */
+  instructions?: string;
 };
 /**
  * One entry of `DAIMYO_MOUNTS`: a PersistentVolumeClaim mounted in the pod
@@ -161,7 +165,8 @@ export function memory(): MemoryMount[] | undefined {
         typeof mount["path"] !== "string" ||
         (mount["access"] !== "read" && mount["access"] !== "write") ||
         (mount["scope"] !== "shared" && mount["scope"] !== "perUser") ||
-        (mount["description"] !== undefined && typeof mount["description"] !== "string")
+        (mount["description"] !== undefined && typeof mount["description"] !== "string") ||
+        (mount["instructions"] !== undefined && typeof mount["instructions"] !== "string")
       );
     })
   ) {

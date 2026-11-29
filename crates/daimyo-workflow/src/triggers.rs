@@ -400,6 +400,7 @@ impl TriggerConsumer {
             .start_task(
                 principal,
                 CreateTaskRequest {
+                    memory: trigger.memory.clone(),
                     org: org.clone(),
                     project: project.clone(),
                     agent: agent.clone(),

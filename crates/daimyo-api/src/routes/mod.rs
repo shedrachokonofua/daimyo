@@ -234,6 +234,10 @@ fn authenticated_routes(
             "/v1/orgs/{org}/memory-stores",
             post(memory::create_store).get(memory::list_stores),
         )
+        .route(
+            "/v1/orgs/{org}/memory-stores:split-users",
+            post(memory::split_users),
+        )
         // `:sync`, `:search` and `:dream` are suffixes of the `{store}`
         // segment and arrive inside it; the POST handler strips them (same as
         // `/v1/tasks/{id}:cancel`).

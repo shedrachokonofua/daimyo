@@ -1019,6 +1019,11 @@ pub struct ScheduleSpec {
     /// Upper bound of the per-slot delay, from 0s to 1h.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jitter: Option<Duration>,
+    /// The memory stores an agent schedule's tasks hold, beside the ones the agent's spec
+    /// lists (SPEC-0004). Nobody creates such a task with a request, so the
+    /// schedule names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory: Vec<crate::memory::MemoryMount>,
 }
 
 impl ScheduleSpec {
@@ -1079,6 +1084,11 @@ pub struct ScheduleResourceSpec {
     /// Upper bound of the per-slot delay, from 0s to 1h.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jitter: Option<Duration>,
+    /// The memory stores its tasks hold, beside the ones the agent's spec
+    /// lists (SPEC-0004). Nobody creates such a task with a request, so the
+    /// schedule names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory: Vec<crate::memory::MemoryMount>,
 }
 
 impl schemars::JsonSchema for ScheduleResourceSpec {
@@ -1135,6 +1145,10 @@ struct ScheduleResourceSpecFields {
     /// Upper bound of the per-slot delay, from 0s to 1h.
     #[serde(default)]
     jitter: Option<Duration>,
+    /// The memory stores its tasks hold, beside the ones the agent's spec
+    /// lists (SPEC-0004).
+    #[serde(default)]
+    memory: Vec<crate::memory::MemoryMount>,
 }
 
 /// Accepts an object or JSON null. Null is the omitted input, matching an
@@ -1167,6 +1181,11 @@ pub struct TriggerSpec {
     /// CEL expression building the task input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    /// The memory stores its tasks hold, beside the ones the agent's spec
+    /// lists (SPEC-0004). Nobody creates such a task with a request, so the
+    /// trigger names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory: Vec<crate::memory::MemoryMount>,
 }
 
 /// Which revision an endpoint routes to (§6.1).
@@ -3807,6 +3826,11 @@ pub struct AgentStep {
     /// CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// The memory stores its task holds, beside the ones the agent's spec
+    /// lists (SPEC-0004). Nobody creates such a task with a request, so the
+    /// step names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory: Vec<crate::memory::MemoryMount>,
 }
 
 /// A `approval` step (§11.1, §11.4).

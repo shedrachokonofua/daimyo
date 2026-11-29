@@ -411,7 +411,7 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
             org,
             project,
             name,
-            namespace,
+            owner,
         } => vec![
             org_entity(org.as_str()),
             child(
@@ -427,11 +427,7 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                 org.as_str(),
                 &[
                     ("project", str_expr(project.as_str())),
-                    ("namespace", str_expr(namespace)),
-                    (
-                        "owner",
-                        str_expr(namespace.strip_prefix("users/").unwrap_or("")),
-                    ),
+                    ("owner", str_expr(owner)),
                 ],
                 &[("Org", org.as_str()), ("Project", project.as_str())],
             ),

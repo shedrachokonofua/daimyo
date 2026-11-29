@@ -197,6 +197,7 @@ impl Harness {
     /// A create request for the agent under test.
     fn request(&self) -> CreateTask {
         CreateTask {
+            memory: Vec::new(),
             org: self.org.clone(),
             project: self.project.clone(),
             agent: AgentName::new(AGENT).unwrap(),

@@ -2424,7 +2424,6 @@ pub async fn memory(
             action: None,
             org: action_org,
             store,
-            user,
             since,
             apply,
         } => {
@@ -2436,9 +2435,6 @@ pub async fn memory(
             if let Some(since) = &since {
                 body["since"] = json!(since);
             }
-            if let Some(user) = &user {
-                body["user"] = json!(user);
-            }
             if apply {
                 body["autoApply"] = json!(true);
             }
@@ -2449,6 +2445,19 @@ pub async fn memory(
                 )
                 .await?;
             print_json(&dream, format);
+        }
+        MemoryAction::SplitUsers {
+            org: action_org,
+            apply,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            let reports: serde_json::Value = client
+                .post(
+                    &format!("/v1/orgs/{org}/memory-stores:split-users"),
+                    Some(&json!({ "apply": apply })),
+                )
+                .await?;
+            print_json(&reports, format);
         }
     }
     Ok(ExitCode::SUCCESS)

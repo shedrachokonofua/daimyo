@@ -275,6 +275,7 @@ async fn start_runner_task(
         .start_task(
             &principal,
             CreateTaskRequest {
+                memory: Vec::new(),
                 org: run.org_id.parse().map_err(into_problem)?,
                 project: run.project.parse().map_err(into_problem)?,
                 agent: AgentName::new(RUNNER_AGENT).map_err(into_problem)?,
@@ -557,6 +558,7 @@ async fn start_agent(
         .start_task(
             &principal,
             CreateTaskRequest {
+                memory: Vec::new(),
                 org: run.org_id.parse().map_err(into_problem)?,
                 project,
                 agent,

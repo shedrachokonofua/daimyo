@@ -115,6 +115,9 @@ pub struct CreateSession {
     pub idempotency_key: String,
     /// How the session was reached; the first turn's `trigger.kind`.
     pub trigger: TriggerKind,
+    /// The memory stores the caller attaches to the session (SPEC-0004),
+    /// added to the ones the agent's spec lists.
+    pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
 }
 
 /// A message for an existing session (§14.1).
@@ -397,6 +400,17 @@ impl Sessions {
         if !decision.allowed {
             return Err(denied(decision));
         }
+        // The stores the caller attaches (SPEC-0004): each must exist, belong
+        // to the project, and be the caller's to attach with that access.
+        let attached = crate::memory::authorize_attachments(
+            &self.deps,
+            principal,
+            &req.org,
+            &req.project,
+            &req.memory,
+            None,
+        )
+        .await?;
 
         let idle = bounded(
             req.idle_ttl.unwrap_or_else(|| sessions_spec.idle_ttl()),
@@ -430,6 +444,14 @@ impl Sessions {
                 max_lifetime_s: i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX),
                 expires_at,
             },
+        )
+        .await
+        .map_err(unavailable)?;
+        crate::memory::record_attachments(
+            &mut tx,
+            &req.org,
+            &daimyo_types::workload::Workload::Session(id.clone()),
+            &attached,
         )
         .await
         .map_err(unavailable)?;

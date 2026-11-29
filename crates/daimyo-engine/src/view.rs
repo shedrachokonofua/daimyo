@@ -50,6 +50,10 @@ pub struct CreateTask {
     /// The parent's tool call this background call answers, as the sidecar
     /// names it (`mcp:<mcp-session>:<json-rpc id>`); `api` when absent.
     pub parent_tool_call_id: Option<String>,
+    /// The memory stores the caller attaches to the task (SPEC-0004), added
+    /// to the ones the agent's spec lists.
+    #[serde(default)]
+    pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
 }
 
 /// One task as the API returns it (§14.1).

@@ -1995,6 +1995,7 @@ async fn a_mount_of_another_projects_store_is_not_ready() {
             &mut tx,
             org().as_str(),
             &daimyo_store::memory::NewStore {
+                owner: String::new(),
                 name: name.to_owned(),
                 project: project.to_owned(),
                 description: None,

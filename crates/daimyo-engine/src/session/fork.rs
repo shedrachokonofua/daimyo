@@ -195,6 +195,28 @@ impl Sessions {
         }
 
         let checkpoint = checkpoint_at(deps, &turns, at_turn).await;
+        // A fork holds the stores its parent holds (SPEC-0004), each with the
+        // parent's access and instructions. The forking principal must be
+        // allowed to attach them itself: reading a session does not hand
+        // over the memory it was given.
+        let held: Vec<daimyo_types::memory::MemoryAttachment> =
+            daimyo_store::memory::attachments(&mut tx, org.as_str(), "session", id.as_str())
+                .await
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| daimyo_types::memory::MemoryAttachment::Full {
+                    access: Some(if row.access == "read" {
+                        daimyo_types::memory::MemoryAccess::Read
+                    } else {
+                        daimyo_types::memory::MemoryAccess::Write
+                    }),
+                    store: row.store,
+                    instructions: row.instructions,
+                })
+                .collect();
+        let attached =
+            crate::memory::authorize_attachments(deps, principal, &org, &project, &held, None)
+                .await?;
         let lifetime = Duration::from_secs(parent.max_lifetime_s.max(0) as u64);
         let expires_at = Utc::now() + chrono_duration(lifetime);
         sessions::insert(
@@ -214,6 +236,14 @@ impl Sessions {
                 max_lifetime_s: parent.max_lifetime_s,
                 expires_at,
             },
+        )
+        .await
+        .map_err(unavailable)?;
+        crate::memory::record_attachments(
+            &mut tx,
+            &org,
+            &daimyo_types::workload::Workload::Session(forked_id.clone()),
+            &attached,
         )
         .await
         .map_err(unavailable)?;

@@ -721,6 +721,7 @@ impl Rig {
 
     fn request(&self, input: Value) -> CreateTask {
         CreateTask {
+            memory: Vec::new(),
             org: self.org.clone(),
             project: self.project.clone(),
             agent: AgentName::new(AGENT).unwrap(),
@@ -1452,6 +1453,7 @@ async fn a_transient_journal_read_failure_is_retried_then_resumes() {
 impl Rig {
     fn session_request(&self, message: Option<Value>) -> CreateSession {
         CreateSession {
+            memory: Vec::new(),
             org: self.org.clone(),
             project: self.project.clone(),
             agent: AgentName::new(AGENT).unwrap(),

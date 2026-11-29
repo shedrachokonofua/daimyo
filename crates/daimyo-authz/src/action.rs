@@ -69,6 +69,10 @@ pub enum Action {
     /// `memory::dream` — consolidate a store with the dreamer agent
     /// (section 11c.3).
     MemoryDream,
+    /// `memory::attach` — give a store to a task or session being created
+    /// (SPEC-0004). The engine also asks `memory::read` or `memory::write`
+    /// for the access attached.
+    MemoryAttach,
     /// `session::create` — create a session against a turn operation.
     SessionCreate,
     /// `session::use` — send messages to a session.
@@ -132,6 +136,7 @@ impl Action {
             Self::MemoryWrite => "memory::write",
             Self::MemoryDelete => "memory::delete",
             Self::MemoryDream => "memory::dream",
+            Self::MemoryAttach => "memory::attach",
             Self::SessionCreate => "session::create",
             Self::SessionUse => "session::use",
             Self::SessionRead => "session::read",
