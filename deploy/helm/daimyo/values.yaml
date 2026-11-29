@@ -56,13 +56,6 @@ prepull:
   # -- Node selector for the DaemonSet. Task pods set none, so the default
   # pulls onto every schedulable node. Set it to the nodes agents run on.
   nodeSelector: {}
-  # -- Org-scoped read-only PVC allowlist entries rendered as `[[mounts]]` in config.toml.
-  # Each item: `{ org, claim, path, readOnly: true }`.
-  mounts: []
-  # -- Extra Kubernetes volumes attached to the molecule runner StatefulSet (e.g. read-only PVCs).
-  extraVolumes: []
-  # -- Extra volumeMounts attached to the molecule runner container.
-  extraVolumeMounts: []
   # -- Tolerations for the DaemonSet. Task pods set none.
   tolerations: []
 
@@ -104,12 +97,20 @@ molecule:
   # -- Runs one runner holds at once (`maxRuns`). Past it the runner answers
   # 503 and the engine retries another runner until the task deadline.
   maxRuns: 32
-  # -- Model context window handed to every run (`contextWindow`).
+  # -- Fallback model context window (`contextWindow`) when the model gateway's
+  # `/models` endpoint omits `max_input_tokens` or is unreachable.
   contextWindow: 131072
   # -- Subagent spawn limits (`spawnMaxDepth` / `spawnMaxConcurrency`,
   # molecule's defaults).
   spawnMaxDepth: 2
   spawnMaxConcurrency: 4
+  # -- Org-scoped read-only PVC allowlist entries rendered as `[[mounts]]` in config.toml.
+  # Each item: `{ org, claim, path, readOnly: true }`.
+  mounts: []
+  # -- Extra Kubernetes volumes attached to the molecule runner StatefulSet (e.g. read-only PVCs).
+  extraVolumes: []
+  # -- Extra volumeMounts attached to the molecule runner container.
+  extraVolumeMounts: []
   # -- Resource requests/limits for one runner pod.
   resources:
     requests:

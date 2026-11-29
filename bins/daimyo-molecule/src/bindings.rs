@@ -48,13 +48,9 @@ pub use molecule_mcp::{CodeModeContext, ElicitationCallback};
 /// [`MCP_CALL`].
 const MCP_PREFIX: &str = "mcp__";
 
-/// The tool the model looks MCP tools up with: their descriptions and
-/// parameter schemas, on demand. Every granted tool's schema in every model
-/// request would cost far more context than the conversation itself.
-///
-/// All meta-tools are named the way Claude Code names an MCP tool: a request
-/// whose tools do not look like Claude Code's is billed by Anthropic as
-/// third-party usage, and claude-bridge then fails closed (`wire_names`).
+/// The tool the model looks on-demand MCP tools up with: their descriptions
+/// and parameter schemas, on demand. Every granted tool's schema in every
+/// model request would cost far more context than the conversation itself.
 const MCP_SEARCH: &str = "mcp__daimyo__search_tools";
 
 /// The tool the model calls an MCP tool through: `{server, tool, arguments}`.
@@ -798,7 +794,7 @@ impl McpTools {
         }
     }
 
-    /// Returns every granted MCP tool directly (bypassing the 24-tool collapse)
+    /// Returns every granted MCP tool directly (bypassing on-demand deferral)
     /// plus Daimyo's agent delegation, memory search, and `ask_user` tools —
     /// used by `js.wasm` Code Mode's `tools` / `mcp.*` bridge.
     pub async fn list_all_direct(&self) -> anyhow::Result<Vec<ToolSpec>> {
@@ -823,7 +819,7 @@ impl McpTools {
 }
 
 /// Thin wrapper over [`McpTools`] exposed to `js.wasm` via `molecule:tools/call`:
-/// always lists all granted tools directly (without the 24-tool collapse and
+/// always lists all granted tools directly (without on-demand deferral and
 /// without exposing recursive `mcp__daimyo__code_mode`).
 pub struct CommandMcpTools(pub Arc<McpTools>);
 

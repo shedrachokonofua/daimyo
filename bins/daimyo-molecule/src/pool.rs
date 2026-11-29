@@ -94,6 +94,7 @@ impl Pool {
                 git_client,
                 files_client,
                 mcp_tools: Arc::default(),
+                model_limits: Arc::default(),
             },
             agents,
             runs_dir: config.runs.clone(),

@@ -21,6 +21,6 @@ pub mod http_egress;
 pub mod mcp_cache;
 pub mod mcp_ext;
 pub mod memory;
+pub mod model_limits;
 pub mod pool;
 pub mod run;
-pub mod wire_names;

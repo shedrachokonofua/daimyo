@@ -697,6 +697,8 @@ pub struct Shared {
     pub files_client: daimyo_sidecar::files::FilesClient,
     /// MCP tool lists shared by every session of this runner process.
     pub mcp_tools: Arc<McpToolCache>,
+    /// Gateway-reported model context windows cached across runs.
+    pub model_limits: Arc<crate::model_limits::ModelLimitsCache>,
 }
 
 /// One A2A task of a run: one turn's events, kept for replay.
@@ -1350,15 +1352,14 @@ struct TimedModel {
 impl molecule_host::hooks::ModelProvider for TimedModel {
     async fn complete(
         &self,
-        mut request: molecule_host::hooks::ChatRequest,
+        request: molecule_host::hooks::ChatRequest,
     ) -> anyhow::Result<Box<dyn molecule_host::hooks::ModelCompletionStream>> {
         let _ = self.first_call.set(self.started.elapsed());
-        crate::wire_names::rename_request(&mut request);
         let stream = self.inner.complete(request).await?;
         // No receipt may precede actual provider context admission. Every
         // completion in this prompt is seen before any individual receipt.
         self.admission.accept().await;
-        Ok(Box::new(crate::wire_names::WireNames(stream)))
+        Ok(stream)
     }
 }
 
@@ -1628,6 +1629,18 @@ impl Turn {
             }
         }
 
+        let context_window = run
+            .shared
+            .model_limits
+            .resolve_context_window(
+                &run.shared.model_client,
+                model_url.as_str(),
+                model_key.expose(),
+                &run.doc.model,
+                run.shared.context_window,
+            )
+            .await;
+
         let request = RunRequest {
             input,
             config: AgentConfig {
@@ -1640,7 +1653,7 @@ impl Turn {
                 limits: AgentLimits {
                     max_turns: run.doc.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
                     deadline_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
-                    context_window: run.shared.context_window,
+                    context_window,
                     spawn_depth_remaining: run.shared.spawn.max_depth,
                     spawn_max_concurrency: run.shared.spawn.max_concurrency,
                 },

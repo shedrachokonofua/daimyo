@@ -188,11 +188,22 @@ printf '%s\n' "$ds" | grep -Fqx "          image: $claude" \
 sized="$(render --set molecule.enabled=true --set molecule.replicas=4 \
   --set molecule.maxRuns=64 --set molecule.runs.volumeSize=50Gi \
   --set-string 'molecule.nodeSelector.kubernetes\.io/arch=amd64' \
-  --set molecule.runtimeClassName=kata)"
+  --set molecule.runtimeClassName=kata \
+  --set-json 'molecule.mounts=[{"org":"personal","claim":"shared-ro","path":"/mnt/pvc/personal/shared-ro","readOnly":true}]' \
+  --set-json 'molecule.extraVolumes=[{"name":"shared-ro","persistentVolumeClaim":{"claimName":"shared-ro","readOnly":true}}]' \
+  --set-json 'molecule.extraVolumeMounts=[{"name":"shared-ro","mountPath":"/mnt/pvc/personal/shared-ro","readOnly":true}]')"
 printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '  replicas: 4' \
   || fail "molecule.replicas is ignored"
 printf '%s\n' "$sized" | doc_of ConfigMap rel-daimyo-molecule-config | grep -Fqx '    maxRuns = 64' \
   || fail "molecule.maxRuns does not reach the runner config"
+printf '%s\n' "$sized" | doc_of ConfigMap rel-daimyo-molecule-config | grep -Fqx '    [[mounts]]' \
+  || fail "molecule.mounts does not render [[mounts]] in runner config"
+printf '%s\n' "$sized" | doc_of ConfigMap rel-daimyo-molecule-config | grep -Fqx '    claim = "shared-ro"' \
+  || fail "molecule.mounts claim does not reach runner config"
+printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '            - mountPath: /mnt/pvc/personal/shared-ro' \
+  || fail "molecule.extraVolumeMounts does not reach the runner container"
+printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '            claimName: shared-ro' \
+  || fail "molecule.extraVolumes does not reach the runner pod"
 printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '            sizeLimit: 50Gi' \
   || fail "molecule.runs.volumeSize does not reach the runs emptyDir"
 printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '        kubernetes.io/arch: amd64' \

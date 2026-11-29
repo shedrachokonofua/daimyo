@@ -130,7 +130,7 @@ const BUILTIN_GROUPS: Record<string, ToolGroup> = {
   web_search: "web",
 };
 
-/** Claude-Code-compatible meta-tool names for on-demand MCP discovery/invocation. */
+/** Meta-tool names for on-demand MCP discovery/invocation. */
 export const MCP_SEARCH_TOOL_NAME = "mcp__daimyo__search_tools";
 export const MCP_CALL_TOOL_NAME = "mcp__daimyo__call_tool";
 

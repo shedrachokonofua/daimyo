@@ -80,7 +80,7 @@ session background jobs patch applied; bumping the runner image without updating
 as one deploy.
 
 For a fresh checkout, run `bash scripts/prepare-molecule.sh` before invoking
-Cargo directly. It clones revision `08d8da723b9f2191c0570f696c231736d9a527f2`
+Cargo directly. It clones revision `49349caba03c9ebbb758a8e8a7fafb4b57501c9d`
 into the ignored `.daimyo-sources/molecule` tree. `.cargo/config.toml` uses
 that repo-relative tree for both native Molecule crates. The lint, build,
 test and sqlx:prepare tasks, `scripts/cargo.sh`, and CI Rust jobs prepare it
@@ -125,9 +125,10 @@ but is committed lazily, so the default pod resources (500m/2Gi requests, 4
 CPU/8Gi limits) are a starting point: watch real usage and set
 `molecule.resources` from it. Run disk (workspaces, journals, snapshots) is
 bounded only by the emptyDir's `molecule.runs.volumeSize`, shared by all runs
-on one runner — raise it before raising `maxRuns`. `molecule.contextWindow`,
-`molecule.spawnMaxDepth` and `molecule.spawnMaxConcurrency` tune what every
-run is handed.
+on one runner — raise it before raising `maxRuns`. `molecule.contextWindow`
+sets the fallback context window used when the model gateway's `/models`
+endpoint does not report `max_input_tokens` for the agent's model;
+`molecule.spawnMaxDepth` and `molecule.spawnMaxConcurrency` tune subagent limits.
 
 ## Health
 
