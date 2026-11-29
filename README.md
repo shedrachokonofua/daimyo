@@ -59,7 +59,7 @@ daimyoctl run reviewer --op review --input '{"prompt":"Check PR #42"}' --follow
 ## What it does
 
 - **Keeps credentials out of agents.** Model keys, Git tokens, MCP credentials, HTTP secrets, S3 access, and Kubernetes ServiceAccounts never enter the agent's container or memory. The agent talks to a local proxy, and the proxy attaches the real credential. A prompt-injected agent has nothing to leak.
-- **Runs each agent in the sandbox that suits it.** Agents that need a full Linux environment get their own Kata microVM. Lightweight agents run as WebAssembly components on a shared [Molecule](https://github.com/shedrachokonofua/molecule) pool. Callers, grants, and policies are the same either way.
+- **Lets you choose each agent's sandbox.** Set `harness.kind` to give an agent its own Kata microVM with a full Linux environment, or to run it as a WebAssembly component on a shared [Molecule](https://github.com/shedrachokonofua/molecule) pool. Callers, grants, and policies are the same either way.
 - **Separates tenants at every layer.** Each org gets its own Kubernetes namespaces, PostgreSQL row-level security, NATS account, OIDC issuer, and Cedar authorization policies.
 - **Puts people in the loop.** Tool policy rules decide `allow`, `ask`, or `deny` for each call. An `ask` call waits until a person approves it. Workflows can include approval steps with forms.
 - **Survives crashes.** Tasks, multi-turn sessions, and multi-step workflows are stored in PostgreSQL and resume after a restart. Idle sessions are archived to S3 and woken on the next message.
