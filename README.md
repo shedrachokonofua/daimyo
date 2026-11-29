@@ -1,6 +1,6 @@
 # Daimyo
 
-**A self-hosted control plane for running AI agents across teams, with credentials kept outside every agent.**
+**A self-hosted control plane for running AI agents on your own Kubernetes cluster, with credentials kept outside every agent.**
 
 Daimyo runs on your Kubernetes cluster. You declare an agent as a Kubernetes resource: what it runs, which operations it offers, and what it may reach. Daimyo then runs it in isolation, hands it only scoped, short-lived access, pauses risky tool calls for human approval, and records everything it does. It covers the ground a managed service such as AWS Bedrock AgentCore covers, on infrastructure you own.
 
@@ -68,9 +68,9 @@ daimyoctl run reviewer --op review --input '{"prompt":"Check PR #42"}' --follow
 
 ### Is it for you?
 
-Daimyo is built for a platform team that runs agents for several teams or customers and has to answer for what those agents can touch.
+Daimyo was built by one person to run agents for several separate orgs and projects on a home Kubernetes cluster ([Aether](https://github.com/shedrachokonofua/aether)). It fits anyone in a similar spot: you already run your own cluster, you want agents working on more than one thing, and you want each one boxed in, with no keys it could leak.
 
-It is a lot of infrastructure. A deployment needs Kubernetes with the Kata Containers runtime, PostgreSQL 17, NATS JetStream, S3-compatible storage, an OIDC provider, and a LiteLLM gateway. OpenBao is optional. There is no web console; you operate it with `daimyoctl`, the API, or an MCP client.
+It assumes a lot of infrastructure. A deployment needs Kubernetes with the Kata Containers runtime, PostgreSQL 17, NATS JetStream, S3-compatible storage, an OIDC provider, and a LiteLLM gateway. OpenBao is optional. There is no web console; you operate it with `daimyoctl`, the API, or an MCP client.
 
 If you want one agent on one machine, this is more than you need. [Molecule](https://github.com/shedrachokonofua/molecule) on its own, or a plain agent CLI, will serve you better.
 
