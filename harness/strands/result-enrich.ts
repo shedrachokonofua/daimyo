@@ -15,6 +15,7 @@ import { JsonBlock, TextBlock, ToolResultBlock, type ToolResultContent } from "@
 const MAX_TIMESTAMPS = 32;
 const MAX_JSON_NODES = 10_000;
 const FENCE_REGEX = /untrusted_tool_result/gi;
+const FENCE_TEST_REGEX = /untrusted_tool_result/i;
 const ISO_TS_REGEX =
   /(?<![A-Za-z0-9])\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})(?![A-Za-z0-9])/g;
 
@@ -230,11 +231,9 @@ export function enrichStrandsToolResult(
       if (item.type === "jsonBlock") {
         try {
           const text = JSON.stringify(item.json);
-          if (FENCE_REGEX.test(text)) {
-            FENCE_REGEX.lastIndex = 0;
+          if (FENCE_TEST_REGEX.test(text)) {
             return new TextBlock(sanitizeUntrustedText(text));
           }
-          FENCE_REGEX.lastIndex = 0;
         } catch {
           // Leave as-is if stringify fails.
         }

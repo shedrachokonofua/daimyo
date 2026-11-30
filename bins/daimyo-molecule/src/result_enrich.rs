@@ -10,7 +10,7 @@
 //!    with case-insensitive tag-breakout neutralization, preserving multimodal
 //!    `ContentBlock::Image` / `Audio` / `ResourceLink` items without flattening.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use chrono::DateTime;
 use chrono_tz::Tz;
@@ -19,15 +19,13 @@ use serde_json::Value;
 
 use crate::agents::{AGENTS_PREFIX, ASK_USER_TOOL};
 use crate::artifacts::UPLOAD_ARTIFACT_TOOL;
-use crate::bindings::{MCP_CODE_MODE, MCP_EVENTS, MCP_SKILLS};
+use crate::bindings::{MCP_CALL, MCP_CODE_MODE, MCP_EVENTS, MCP_SEARCH, MCP_SKILLS};
 use crate::memory::{MEMORY_SEARCH_TOOL, RECALL_SEARCH_TOOL};
 
 const MAX_TIMESTAMPS: usize = 32;
 const MAX_JSON_NODES: usize = 10_000;
 const FENCE_TOKEN: &str = "untrusted_tool_result";
 const FENCE_REPLACEMENT: &str = "untrusted-tool-result";
-const SEARCH_TOOLS_NAME: &str = "mcp__daimyo__search_tools";
-const CALL_TOOL_NAME: &str = "mcp__daimyo__call_tool";
 const MCP_TASKS_NAME: &str = "mcp__daimyo__mcp_tasks";
 
 /// Replaces any case-insensitive occurrence of `untrusted_tool_result` so
@@ -67,7 +65,7 @@ pub fn should_fence_mcp_tool(tool_name: &str) -> bool {
             | RECALL_SEARCH_TOOL
             | ASK_USER_TOOL
             | UPLOAD_ARTIFACT_TOOL
-            | SEARCH_TOOLS_NAME
+            | MCP_SEARCH
             | MCP_SKILLS
             | MCP_TASKS_NAME
             | MCP_EVENTS
@@ -84,7 +82,7 @@ pub fn should_fence_mcp_tool(tool_name: &str) -> bool {
 /// For `mcp__daimyo__call_tool`, resolves the underlying target tool name from
 /// `args_json` when available.
 pub fn effective_source_name(tool_name: &str, args_json: &str) -> String {
-    if tool_name == CALL_TOOL_NAME
+    if tool_name == MCP_CALL
         && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(args_json)
     {
         if let Some(target) = obj.get("name").and_then(Value::as_str)
@@ -112,45 +110,33 @@ pub fn effective_source_name(tool_name: &str, args_json: &str) -> String {
 /// `Local times in <tz_name>: {...}` header when at least one timestamp matches.
 pub fn local_result_times(text: &str, tz_name: &str) -> Option<String> {
     let tz: Tz = tz_name.trim().parse().ok()?;
-    let mut found = Vec::<String>::new();
-    let mut seen = HashSet::<String>::new();
+    let mut localized = BTreeMap::<String, String>::new();
     let mut visited = 0usize;
 
     let trimmed = text.trim();
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Ok(val) = serde_json::from_str::<Value>(trimmed)
     {
-        collect_from_json(&val, &mut visited, &mut seen, &mut found);
+        collect_from_json(&val, tz, &mut visited, &mut localized);
     } else if trimmed.contains('\n') {
         for line in trimmed.lines() {
-            if found.len() >= MAX_TIMESTAMPS || visited >= MAX_JSON_NODES {
+            if localized.len() >= MAX_TIMESTAMPS || visited >= MAX_JSON_NODES {
                 break;
             }
             let lt = line.trim();
             if (lt.starts_with('{') || lt.starts_with('['))
                 && let Ok(val) = serde_json::from_str::<Value>(lt)
             {
-                collect_from_json(&val, &mut visited, &mut seen, &mut found);
+                collect_from_json(&val, tz, &mut visited, &mut localized);
             } else {
-                scan_iso_timestamps(lt, &mut seen, &mut found);
+                scan_iso_timestamps(lt, tz, &mut localized);
             }
         }
     }
-    if found.len() < MAX_TIMESTAMPS {
-        scan_iso_timestamps(text, &mut seen, &mut found);
+    if localized.len() < MAX_TIMESTAMPS {
+        scan_iso_timestamps(text, tz, &mut localized);
     }
 
-    if found.is_empty() {
-        return None;
-    }
-
-    let mut localized = BTreeMap::<String, String>::new();
-    for raw in found {
-        if let Ok(dt) = DateTime::parse_from_rfc3339(&raw) {
-            let local = dt.with_timezone(&tz);
-            localized.insert(raw, local.format("%a %Y-%m-%d %H:%M %Z").to_string());
-        }
-    }
     if localized.is_empty() {
         return None;
     }
@@ -160,30 +146,30 @@ pub fn local_result_times(text: &str, tz_name: &str) -> Option<String> {
 
 fn collect_from_json(
     value: &Value,
+    tz: Tz,
     visited: &mut usize,
-    seen: &mut HashSet<String>,
-    found: &mut Vec<String>,
+    localized: &mut BTreeMap<String, String>,
 ) {
-    if *visited >= MAX_JSON_NODES || found.len() >= MAX_TIMESTAMPS {
+    if *visited >= MAX_JSON_NODES || localized.len() >= MAX_TIMESTAMPS {
         return;
     }
     *visited += 1;
     match value {
-        Value::String(s) => scan_iso_timestamps(s, seen, found),
+        Value::String(s) => scan_iso_timestamps(s, tz, localized),
         Value::Array(items) => {
             for item in items {
-                if *visited >= MAX_JSON_NODES || found.len() >= MAX_TIMESTAMPS {
+                if *visited >= MAX_JSON_NODES || localized.len() >= MAX_TIMESTAMPS {
                     break;
                 }
-                collect_from_json(item, visited, seen, found);
+                collect_from_json(item, tz, visited, localized);
             }
         }
         Value::Object(map) => {
             for v in map.values() {
-                if *visited >= MAX_JSON_NODES || found.len() >= MAX_TIMESTAMPS {
+                if *visited >= MAX_JSON_NODES || localized.len() >= MAX_TIMESTAMPS {
                     break;
                 }
-                collect_from_json(v, visited, seen, found);
+                collect_from_json(v, tz, visited, localized);
             }
         }
         _ => {}
@@ -192,23 +178,28 @@ fn collect_from_json(
 
 /// Extracts strict RFC-3339 timestamps (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`)
 /// from free text without external regex dependencies.
-fn scan_iso_timestamps(text: &str, seen: &mut HashSet<String>, found: &mut Vec<String>) {
+fn scan_iso_timestamps(text: &str, tz: Tz, localized: &mut BTreeMap<String, String>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     if len < 20 {
         return;
     }
     let mut i = 0usize;
-    while i + 20 <= len && found.len() < MAX_TIMESTAMPS {
+    while i + 20 <= len && localized.len() < MAX_TIMESTAMPS {
         if is_iso_date_prefix(&bytes[i..])
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
             && let Some(end) = match_iso_timestamp_end(bytes, i)
             && (end == len || !bytes[end].is_ascii_alphanumeric())
         {
             let candidate = &text[i..end];
-            if DateTime::parse_from_rfc3339(candidate).is_ok() && seen.insert(candidate.to_owned())
+            if !localized.contains_key(candidate)
+                && let Ok(dt) = DateTime::parse_from_rfc3339(candidate)
             {
-                found.push(candidate.to_owned());
+                let local = dt.with_timezone(&tz);
+                localized.insert(
+                    candidate.to_owned(),
+                    local.format("%a %Y-%m-%d %H:%M %Z").to_string(),
+                );
             }
             i = end;
             continue;
@@ -426,7 +417,7 @@ mod tests {
     fn resolves_inner_tool_name_for_call_tool() {
         assert_eq!(
             effective_source_name(
-                CALL_TOOL_NAME,
+                MCP_CALL,
                 r#"{"name":"meridian_google_maps_details","arguments":{}}"#
             ),
             "meridian_google_maps_details"

@@ -55,10 +55,10 @@ const MCP_PREFIX: &str = "mcp__";
 /// The tool the model looks on-demand MCP tools up with: their descriptions
 /// and parameter schemas, on demand. Every granted tool's schema in every
 /// model request would cost far more context than the conversation itself.
-const MCP_SEARCH: &str = "mcp__daimyo__search_tools";
+pub const MCP_SEARCH: &str = "mcp__daimyo__search_tools";
 
 /// The tool the model calls an MCP tool through: `{server, tool, arguments}`.
-const MCP_CALL: &str = "mcp__daimyo__call_tool";
+pub const MCP_CALL: &str = "mcp__daimyo__call_tool";
 
 /// Lazy MCP Resources meta-tool (`resources/list`, `resources/read`).
 pub const MCP_RESOURCES: &str = "mcp__daimyo__mcp_resources";
