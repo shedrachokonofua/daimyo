@@ -2,7 +2,7 @@
 
 **A self-hosted control plane for running AI agents on your own Kubernetes cluster, with credentials kept outside every agent.**
 
-Daimyo runs on your Kubernetes cluster. You declare an agent as a Kubernetes resource: what it runs, which operations it offers, and what it may reach. Daimyo then runs it in isolation, hands it only scoped, short-lived access, pauses risky tool calls for human approval, and records everything it does. It covers the ground a managed service such as AWS Bedrock AgentCore covers, on infrastructure you own.
+Daimyo runs on your Kubernetes cluster. You declare an agent as a Kubernetes resource: what it runs, which operations it offers, and what it may reach. Daimyo then runs it in isolation, hands it only scoped, short-lived access, pauses risky tool calls for human approval, and writes every state change and authorization decision to an audit log. It covers the ground a managed service such as AWS Bedrock AgentCore covers, on infrastructure you own.
 
 An agent is a few lines of YAML:
 
@@ -18,23 +18,21 @@ spec:
   project: backend
   contract: v1
   harness:
-    kind: molecule        # molecule | strands | claude-code | omp | omp-dev
+    kind: molecule        # molecule | strands | claude-code | omp
     model: anthropic/claude-sonnet-5-5
-    systemPrompt:
-      inline: "Review pull requests concisely and cite exact file lines."
+    systemPrompt: "Review pull requests concisely and cite exact file lines."
   operations:
     - name: review
       inputSchema:
-        inline:
-          type: object
-          required: [prompt]
-          properties:
-            prompt: { type: string }
+        type: object
+        required: [prompt]
+        properties:
+          prompt: { type: string }
   grants:
     - name: models
       model: { models: [anthropic/claude-sonnet-5-5], budgetUsd: 2 }
     - name: code
-      git: { repos: [acme/backend], access: read }
+      git: { repo: acme/backend, access: read }
     - name: tools
       mcp:
         url: https://mcp.example.com/mcp
@@ -51,16 +49,17 @@ spec:
 And you call it from the CLI, the REST API, MCP, or A2A:
 
 ```bash
-daimyoctl run reviewer --op review --input '{"prompt":"Check PR #42"}' --follow
+echo '{"prompt":"Check PR #42"}' > input.json
+daimyoctl run acme/backend/reviewer.review -f input.json --follow
 ```
 
 > **Status:** early (0.1, API group `v1alpha1`). Resource schemas and APIs may still change.
 
 ## What it does
 
-- **Keeps credentials out of agents.** Model keys, Git tokens, MCP credentials, HTTP secrets, S3 access, and Kubernetes ServiceAccounts never enter the agent's container or memory. The agent talks to a local proxy, and the proxy attaches the real credential. A prompt-injected agent has nothing to leak.
-- **Lets you choose each agent's sandbox.** Set `harness.kind` to give an agent its own Kata microVM with a full Linux environment, or to run it as a WebAssembly component on a shared [Molecule](https://github.com/shedrachokonofua/molecule) pool. Callers, grants, and policies are the same either way.
-- **Separates tenants at every layer.** Each org gets its own Kubernetes namespaces, PostgreSQL row-level security, NATS account, OIDC issuer, and Cedar authorization policies.
+- **Keeps credentials out of agents.** Model keys, Git tokens, MCP credentials, HTTP secrets, S3 access, and Kubernetes ServiceAccounts never enter the agent's container or memory. The agent talks to a local proxy, and the proxy attaches the real credential. A prompt-injected agent can't leak a key it never had.
+- **Lets you choose each agent's sandbox.** Set `harness.kind` to give an agent its own Kata microVM with a full Linux environment, or to run it as a WebAssembly component on a shared [Molecule](https://github.com/shedrachokonofua/molecule) pool. Callers and tool policies are the same either way, but Molecule agents support fewer grant types (see [Where an agent runs](#where-an-agent-runs)).
+- **Separates orgs from each other.** Each org gets its own Kubernetes namespaces, PostgreSQL row-level security, NATS account, OIDC issuer, and Cedar authorization policies.
 - **Puts people in the loop.** Tool policy rules decide `allow`, `ask`, or `deny` for each call. An `ask` call waits until a person approves it. Workflows can include approval steps with forms.
 - **Survives crashes.** Tasks, multi-turn sessions, and multi-step workflows are stored in PostgreSQL and resume after a restart. Idle sessions are archived to S3 and woken on the next message.
 - **Speaks standard protocols.** REST with SSE (OpenAPI 3.1), an MCP `2026-07-28` server, and A2A `0.3.0`.
@@ -126,16 +125,16 @@ flowchart TB
 
 ### Where an agent runs
 
-You choose the isolation per agent. Every option shares the same resource spec, grants, tool policies, delegation, memory mounts, and audit trail.
+You choose the isolation per agent. Every option uses the same `Agent` resource, tool policies, and audit trail.
 
 | Runtime | Isolation | Good for |
 |---|---|---|
 | **`molecule`** ([Molecule](https://github.com/shedrachokonofua/molecule) pool) | A fresh WebAssembly instance per run and per command, inside a shared `daimyo-molecule` runner | Many lightweight agents: research, triage, MCP orchestration, scripting. About 0.39 MiB of memory per agent while it waits on the model, and millisecond starts |
-| **`claude-code`**, **`omp`**, **`omp-dev`**, **`strands`** | A dedicated Kata microVM pod (harness plus `daimyo-sidecar`) | Native toolchains, Docker or Nix builds, browser automation, a full Linux userland |
+| **`claude-code`**, **`omp`**, **`strands`** | A dedicated Kata microVM pod (harness plus `daimyo-sidecar`) | Native toolchains, Docker or Nix builds, browser automation, a full Linux userland |
 | **Your own image** | A dedicated Kata microVM pod speaking A2A `0.3.0` on `:8080` | Any agent framework, pinned by digest and checked with `daimyoctl conformance` |
 | **`SandboxClass`** | A dedicated Kata microVM pod with a TTL, reaped automatically | On-demand dev environments for agents or people (`create`, streaming `exec`, file transfer) |
 
-Changing `harness.kind` moves an agent between the Wasm pool and a microVM without touching its callers, grants, or policies.
+Molecule agents can hold only `model`, `git`, `http`, and `mcp` grants. The compiler refuses a Molecule agent that declares `kubernetes`, `s3`, or `tunnel` grants, read-write mounts, sandboxes, web tools, `harness.image`, or `durability.onLost: resume` (condition reason `HarnessUnsupported`). Within those limits, changing `harness.kind` moves an agent between the Wasm pool and a microVM without changing how callers reach it.
 
 ### Resources
 
@@ -167,7 +166,7 @@ More examples are in [`deploy/examples/`](deploy/examples/).
 
 ### No credentials in the agent
 
-In a Kata pod, **`daimyo-sidecar`** listens on loopback only. The agent sends requests to the sidecar, and the sidecar checks the grant, attaches the real credential, and forwards the request. On the Wasm pool, **`daimyo-molecule`** enforces the same grants and policies in the host runtime, and the guest has no sockets at all.
+In a Kata pod, **`daimyo-sidecar`** listens on loopback only. The agent sends requests to the sidecar, and the sidecar checks the grant, attaches the real credential, and forwards the request. On the Wasm pool, **`daimyo-molecule`** enforces the grants it supports and the same tool policies in the host runtime, and the guest has no sockets at all.
 
 <details>
 <summary><strong>Sidecar ports and the grant each one serves</strong></summary>
@@ -222,21 +221,22 @@ Each agent has an org-scoped Agent Card at `/a2a/{org}/{project}/{agent}/.well-k
 ### Use a running Daimyo with `daimyoctl`
 
 ```bash
-# Sign in with the OIDC device flow
-daimyoctl login --server https://daimyo.example.com --org acme
+# Point the CLI at your server and org, then sign in with the OIDC device flow
+export DAIMYO_SERVER=https://daimyo.example.com DAIMYO_ORG=acme
+daimyoctl login --issuer https://sso.example.com/realms/acme
 
-# Run one task, or hold a conversation
-daimyoctl run reviewer --op review --input '{"prompt":"Check PR #42"}' --follow
-daimyoctl chat reviewer
+# Run one task, or hold a conversation (targets are <org>/<project>/<agent>.<operation>)
+daimyoctl run acme/backend/reviewer.review -f input.json --follow
+daimyoctl chat acme/backend/reviewer.review
 
-# Start a throwaway dev sandbox
-SB=$(daimyoctl sandbox create --class dev --ttl 2h -o json | jq -r .id)
+# Start a throwaway sandbox from a SandboxClass named shell
+SB=$(daimyoctl sandbox create --class shell --ttl 2h -o json | jq -r .id)
 daimyoctl sandbox exec "$SB" -- bash -c 'uname -a && pwd'
 daimyoctl sandbox rm "$SB"
 
-# Answer pending approvals, search memory, verify the audit chain, attest an image
-daimyoctl approvals list
-daimyoctl memory search --store engineering "deployment policy"
+# List pending approvals and a memory store, verify the audit chain, attest an image
+daimyoctl approvals ls
+daimyoctl memory ls engineering
 daimyoctl audit verify
 daimyoctl conformance my-registry/agent@sha256:... --agent agent.yaml --attest
 ```
@@ -311,7 +311,7 @@ The Helm chart is in [`deploy/helm/daimyo`](deploy/helm/daimyo).
 | `crates/daimyo-a2a` | A2A `0.3.0` JSON-RPC client and server types. |
 | `crates/daimyo-supervise` | Panic-isolating loop supervisor with exponential backoff for server subsystems. |
 | `crates/daimyo-telemetry` | Structured JSON logging and OpenTelemetry OTLP/HTTP span export. |
-| `harness/` | Built-in harness images (`claude-code`, `omp`, `omp-dev`, `strands`, `workflow-runner`). |
+| `harness/` | Built-in harness images (`claude-code`, `omp`, `strands`, `workflow-runner`). |
 | `sdk/` | Python (`sdk/python`) and TypeScript (`sdk/typescript`) agent SDKs. |
 | `deploy/helm/daimyo` | Production Helm chart (server, pre-pull DaemonSet, optional CNPG Postgres, NATS, Molecule StatefulSet). |
 
