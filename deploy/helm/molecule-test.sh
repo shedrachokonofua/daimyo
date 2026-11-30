@@ -88,8 +88,10 @@ printf '%s\n' "$sts" | grep -Fqx '          image: registry.gitlab.home.shdr.ch/
   || fail "molecule StatefulSet does not default to the chart appVersion image"
 printf '%s\n' "$sts" | grep -Fqx '            - /etc/daimyo-molecule/config.toml' \
   || fail "molecule container does not take --config /etc/daimyo-molecule/config.toml"
-[ "$(printf '%s\n' "$sts" | grep -c 'path: /healthz')" = "2" ] \
-  || fail "molecule container lacks /healthz readiness or liveness"
+[ "$(printf '%s\n' "$sts" | grep -c 'path: /healthz')" = "3" ] \
+  || fail "molecule container lacks /healthz startup, readiness or liveness probe"
+printf '%s\n' "$sts" | grep -Fqx '          startupProbe:' \
+  || fail "molecule container lacks startupProbe for cold Wasmtime precompilation"
 printf '%s\n' "$sts" | grep -Fqx '            sizeLimit: 20Gi' \
   || fail "runs emptyDir does not default to sizeLimit 20Gi"
 printf '%s\n' "$sts" | grep -Fqx '              mountPath: /var/lib/daimyo-molecule/runs' \
