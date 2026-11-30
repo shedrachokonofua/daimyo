@@ -955,6 +955,52 @@ async fn drive_events(
         }
     }
 }
+/// Finite recent-events snapshot returned by [`session_recent_events`].
+#[derive(Clone, Debug)]
+pub struct RecentSessionEvents {
+    /// Highest durable sequence recorded in the session log (`0` when empty).
+    pub head_sequence: i64,
+    /// Matching durable events in ascending sequence order (oldest first).
+    pub events: Vec<CloudEvent>,
+    /// Whether additional matching events exist beyond the returned window.
+    pub has_more: bool,
+}
+
+/// Reads recent durable events of `session` after syncing any pending turn
+/// events into `session_events`.
+///
+/// The caller authorizes the read first. When `after` is `None`, returns the
+/// newest `limit` matching events (oldest first); when `after` is `Some(seq)`,
+/// returns up to `limit` matching events strictly after `seq`.
+pub async fn session_recent_events(
+    store: &daimyo_store::Store,
+    session: &SessionId,
+    after: Option<i64>,
+    kinds: Option<&[String]>,
+    limit: i64,
+) -> Result<RecentSessionEvents, Problem> {
+    let mut db = store.engine_tx().await.map_err(unavailable)?;
+    let _ = sessions::get(&mut db, session)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| not_found(session))?;
+    sessions::sync_log(&mut db, session)
+        .await
+        .map_err(unavailable)?;
+    let head_sequence = sessions::head_log_sequence(&mut db, session)
+        .await
+        .map_err(unavailable)?;
+    let (events, has_more) = sessions::log_recent(&mut db, session, after, kinds, limit)
+        .await
+        .map_err(unavailable)?;
+    db.commit().await.map_err(unavailable)?;
+    Ok(RecentSessionEvents {
+        head_sequence,
+        events,
+        has_more,
+    })
+}
+
 /// Reads one page of a session's log after `after` (exclusive), oldest first.
 ///
 /// Copies any turn events not yet in the log first, so the page is current.

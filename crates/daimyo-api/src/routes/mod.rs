@@ -80,6 +80,10 @@ fn authenticated_routes(
         )
         .route("/v1/tasks/{id}/events", get(tasks::task_events))
         .route(
+            "/v1/tasks/{id}/events/recent",
+            get(tasks::task_recent_events),
+        )
+        .route(
             "/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions",
             post(sessions::create_session),
         )
@@ -130,6 +134,10 @@ fn authenticated_routes(
                     .await
                 },
             ),
+        )
+        .route(
+            "/v1/sessions/{id}/events/recent",
+            get(sessions::session_recent_events),
         )
         .route(
             "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",

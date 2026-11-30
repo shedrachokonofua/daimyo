@@ -682,6 +682,54 @@ pub async fn session_events_with_ping(
     crate::sse_response(axum::body::Body::from_stream(frames))
 }
 
+/// `GET /v1/sessions/{id}/events/recent` — finite tail or incremental page of
+/// a session's durable CloudEvents as JSON.
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}/events/recent",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id"), crate::routes::tasks::RecentEventsQuery),
+    responses(
+        (status = 200, description = "Recent durable events for the session.", body = crate::routes::tasks::RecentEventsDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid query parameter.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn session_recent_events(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+    Query(query): Query<crate::routes::tasks::RecentEventsQuery>,
+) -> Response {
+    let parsed = match crate::routes::tasks::parse_recent_query(&query) {
+        Ok(parsed) => parsed,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    if let Err(problem) = state.sessions().get(&principal, &session).await {
+        return crate::problem_response(problem);
+    }
+    match daimyo_engine::session::session_recent_events(
+        state.store(),
+        &session,
+        parsed.after,
+        parsed.kinds.as_deref(),
+        parsed.limit,
+    )
+    .await
+    {
+        Ok(recent) => Json(crate::routes::tasks::RecentEventsDoc {
+            head_sequence: recent.head_sequence,
+            events: recent.events,
+            has_more: recent.has_more,
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
 fn finalized_block(event: &daimyo_types::events::CloudEvent) -> Option<(u32, String, u32)> {
     let data = &event.data;
     if !matches!(data.get("type")?.as_str()?, "text" | "reasoning") {

@@ -219,3 +219,87 @@ pub async fn head_sequence(conn: &mut PgConnection, task: &TaskId) -> Result<i64
             .await?;
     Ok(seq)
 }
+
+/// Reads recent durable events of `task`, oldest first within the returned
+/// window, along with whether more matching events exist beyond `limit`.
+///
+/// When `after` is `None`, returns the latest `limit` matching events via a
+/// reverse scan of the `(task_id, sequence)` primary key (reversed into
+/// ascending order before returning). When `after` is `Some(seq)`, returns up
+/// to `limit` matching events strictly after `seq` in ascending order. When
+/// `kinds` is non-empty, only `daimyo.task.event.v1` events whose `data.type`
+/// is in `kinds` are returned.
+pub async fn list_recent(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    after: Option<i64>,
+    kinds: Option<&[String]>,
+    limit: i64,
+) -> Result<(Vec<EventRow>, bool)> {
+    use sqlx::Row;
+
+    let kinds = kinds.filter(|k| !k.is_empty());
+    let fetch_limit = limit.saturating_add(1);
+    let mut rows = match after {
+        None => {
+            sqlx::query(
+                "SELECT sequence, event \
+                 FROM task_events \
+                 WHERE task_id = $1 \
+                   AND ($2::text[] IS NULL \
+                        OR (event->>'type' = $3 AND event->'data'->>'type' = ANY($2))) \
+                 ORDER BY sequence DESC \
+                 LIMIT $4",
+            )
+            .bind(task.as_str())
+            .bind(kinds)
+            .bind(daimyo_types::events::TASK_EVENT_V1)
+            .bind(fetch_limit)
+            .fetch_all(conn)
+            .await?
+        }
+        Some(after_seq) => {
+            sqlx::query(
+                "SELECT sequence, event \
+                 FROM task_events \
+                 WHERE task_id = $1 \
+                   AND sequence > $2 \
+                   AND ($3::text[] IS NULL \
+                        OR (event->>'type' = $4 AND event->'data'->>'type' = ANY($3))) \
+                 ORDER BY sequence ASC \
+                 LIMIT $5",
+            )
+            .bind(task.as_str())
+            .bind(after_seq)
+            .bind(kinds)
+            .bind(daimyo_types::events::TASK_EVENT_V1)
+            .bind(fetch_limit)
+            .fetch_all(conn)
+            .await?
+        }
+    };
+
+    let cap = usize::try_from(limit.max(0)).unwrap_or(0);
+    let has_more = rows.len() > cap;
+    rows.truncate(cap);
+    if after.is_none() {
+        rows.reverse();
+    }
+
+    let events = rows
+        .into_iter()
+        .map(|row| {
+            let sequence: i64 = row.try_get("sequence")?;
+            let raw: serde_json::Value = row.try_get("event")?;
+            let mut event: CloudEvent =
+                serde_json::from_value(raw).map_err(|_| StoreError::InvalidValue {
+                    entity: "task event",
+                    value: "not a CloudEvent".to_owned(),
+                })?;
+            event.sequence = sequence;
+            Ok(EventRow { sequence, event })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok((events, has_more))
+}

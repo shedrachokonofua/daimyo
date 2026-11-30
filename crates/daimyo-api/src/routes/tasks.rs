@@ -305,6 +305,167 @@ pub struct AfterQuery {
     pub after: Option<i64>,
 }
 
+/// Default event count for the finite recent-events routes.
+pub const RECENT_EVENTS_DEFAULT_LIMIT: i64 = 50;
+/// Maximum event count for the finite recent-events routes.
+pub const RECENT_EVENTS_MAX_LIMIT: i64 = 500;
+const RECENT_EVENTS_MAX_KINDS: usize = 16;
+
+/// Validated query parameters of the finite recent-events routes.
+pub(crate) struct ParsedRecentQuery {
+    pub limit: i64,
+    pub after: Option<i64>,
+    pub kinds: Option<Vec<String>>,
+}
+
+/// Query parameters of `GET /v1/{sessions,tasks}/{id}/events/recent`.
+#[derive(Clone, Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct RecentEventsQuery {
+    /// Maximum matching events to return (1..=500, default 50).
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// When set, return matching events strictly after this sequence (oldest
+    /// first) instead of tailing the latest `limit` events.
+    #[serde(default)]
+    pub after: Option<i64>,
+    /// Optional comma-separated list of `daimyo.task.event.v1` `data.type`
+    /// kinds to include (e.g. `tool_call,tool_result`).
+    #[serde(default)]
+    pub kinds: Option<String>,
+}
+
+/// Finite JSON page of recent durable events for a session or task.
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentEventsDoc {
+    /// Highest durable sequence recorded in the log (`0` when empty).
+    pub head_sequence: i64,
+    /// Matching durable events in ascending sequence order (oldest first).
+    #[schema(value_type = Vec<Object>)]
+    pub events: Vec<daimyo_types::events::CloudEvent>,
+    /// True when additional matching events exist beyond this page.
+    pub has_more: bool,
+}
+
+/// Validates and normalizes [`RecentEventsQuery`].
+pub(crate) fn parse_recent_query(query: &RecentEventsQuery) -> Result<ParsedRecentQuery, Problem> {
+    let limit = query.limit.unwrap_or(RECENT_EVENTS_DEFAULT_LIMIT);
+    if !(1..=RECENT_EVENTS_MAX_LIMIT).contains(&limit) {
+        return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+            "limit must be between 1 and {RECENT_EVENTS_MAX_LIMIT}"
+        )));
+    }
+    if let Some(after) = query.after
+        && after < 0
+    {
+        return Err(
+            Problem::new(ProblemKind::InvalidInput).with_detail("after must be non-negative")
+        );
+    }
+    let kinds = match query.kinds.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => {
+            let mut out = Vec::new();
+            for part in raw.split(',') {
+                let kind = part.trim();
+                if kind.is_empty()
+                    || kind.len() > 64
+                    || !kind
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                {
+                    return Err(Problem::new(ProblemKind::InvalidInput)
+                        .with_detail(format!("invalid event kind: {kind:?}")));
+                }
+                if !out.iter().any(|existing| existing == kind) {
+                    out.push(kind.to_owned());
+                }
+                if out.len() > RECENT_EVENTS_MAX_KINDS {
+                    return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                        "at most {RECENT_EVENTS_MAX_KINDS} event kinds may be specified"
+                    )));
+                }
+            }
+            Some(out)
+        }
+    };
+    Ok(ParsedRecentQuery {
+        limit,
+        after: query.after,
+        kinds,
+    })
+}
+
+/// `GET /v1/tasks/{id}/events/recent` — finite tail or incremental page of a
+/// task's durable CloudEvents as JSON.
+#[utoipa::path(
+    get,
+    path = "/v1/tasks/{id}/events/recent",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id"), RecentEventsQuery),
+    responses(
+        (status = 200, description = "Recent durable events for the task.", body = RecentEventsDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid query parameter.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn task_recent_events(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(task): Path<TaskId>,
+    Query(query): Query<RecentEventsQuery>,
+) -> Response {
+    let parsed = match parse_recent_query(&query) {
+        Ok(parsed) => parsed,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    if let Err(problem) = state.admission().get(&principal, &task).await {
+        return crate::problem_response(problem);
+    }
+    let mut tx = match state.store().engine_tx().await {
+        Ok(tx) => tx,
+        Err(error) => {
+            tracing::warn!(%error, "task recent events read failed to open transaction");
+            return crate::problem_response(Problem::new(ProblemKind::Unavailable));
+        }
+    };
+    let head_sequence = match daimyo_store::task_events::head_sequence(&mut tx, &task).await {
+        Ok(seq) => seq,
+        Err(error) => {
+            tracing::warn!(%error, "task recent events head_sequence read failed");
+            return crate::problem_response(Problem::new(ProblemKind::Unavailable));
+        }
+    };
+    let (rows, has_more) = match daimyo_store::task_events::list_recent(
+        &mut tx,
+        &task,
+        parsed.after,
+        parsed.kinds.as_deref(),
+        parsed.limit,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(error) => {
+            tracing::warn!(%error, "task recent events list_recent failed");
+            return crate::problem_response(Problem::new(ProblemKind::Unavailable));
+        }
+    };
+    drop(tx);
+    let events = rows.into_iter().map(|row| row.event).collect();
+    Json(RecentEventsDoc {
+        head_sequence,
+        events,
+        has_more,
+    })
+    .into_response()
+}
+
 /// The task a `:cancel` request addresses, or `None` when the segment is not a
 /// task id followed by `:cancel`.
 fn cancel_target(segment: &str) -> Option<TaskId> {

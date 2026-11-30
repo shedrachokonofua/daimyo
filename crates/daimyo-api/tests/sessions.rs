@@ -2292,3 +2292,135 @@ async fn the_session_stream_delivers_a_rewind_with_a_monotone_cursor() {
         "the cursor stays monotone across the rewind: {ids:?}"
     );
 }
+
+/// Finite recent-events endpoints (`GET /v1/sessions/{id}/events/recent` and
+/// `GET /v1/tasks/{id}/events/recent`) tail backwards via `(id, sequence)`,
+/// filter by `kinds`, support incremental `after`, and validate inputs.
+#[tokio::test]
+async fn session_and_task_recent_events_tail_filter_and_increment() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "recent-events-create").await;
+    let turn = send_message(&fixture, &token, &session, "recent-events-turn").await;
+    let task_id: TaskId = turn.parse().unwrap();
+
+    // Append mixed progress events to the turn task: text, tool_call, tool_result, reasoning.
+    let source = format!("/orgs/{ORG}/projects/{PROJECT}");
+    let subject = format!("agents/{AGENT}/tasks/{task_id}");
+    let nats_subject = format!("daimyo.{ORG}.tasks.{PROJECT}.{AGENT}.{task_id}.events");
+    let payloads = vec![
+        json!({ "type": "text", "text": "thinking 1" }),
+        json!({ "type": "tool_call", "id": "c1", "name": "read_file", "args": { "path": "a.rs" } }),
+        json!({ "type": "tool_result", "id": "c1", "ok": true, "summary": "read a.rs" }),
+        json!({ "type": "reasoning", "text": "deep thought" }),
+        json!({ "type": "tool_call", "id": "c2", "name": "bash", "args": { "cmd": "cargo test" } }),
+        json!({ "type": "tool_result", "id": "c2", "ok": true, "summary": "all green" }),
+        json!({ "type": "text", "text": "done" }),
+    ];
+    {
+        let mut tx = fixture.store.engine_tx().await.unwrap();
+        for data in payloads {
+            let ev = daimyo_types::events::CloudEvent::new(
+                source.clone(),
+                subject.clone(),
+                daimyo_types::events::TASK_EVENT_V1,
+                0,
+                data,
+            );
+            daimyo_store::task_events::append_progress(&mut tx, &task_id, ev, &nats_subject)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    // 1. Session tail filtered to tool_call,tool_result with limit=2 -> returns last 2 (c2 call + result), ascending, hasMore=true.
+    let resp = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/events/recent?limit=2&kinds=tool_call,tool_result"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["hasMore"], true);
+    let head = body["headSequence"].as_i64().unwrap();
+    assert!(
+        head >= 8,
+        "headSequence includes all session events: {body}"
+    );
+    let events = body["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{body}");
+    assert_eq!(events[0]["data"]["type"], "tool_call");
+    assert_eq!(events[0]["data"]["id"], "c2");
+    assert_eq!(events[1]["data"]["type"], "tool_result");
+    assert_eq!(events[1]["data"]["id"], "c2");
+    assert!(events[0]["sequence"].as_i64().unwrap() < events[1]["sequence"].as_i64().unwrap());
+
+    // 2. Incremental read after headSequence returns 0 events immediately with same headSequence.
+    let resp = fixture
+        .call(request(
+            "GET",
+            &format!(
+                "/v1/sessions/{session}/events/recent?after={head}&kinds=tool_call,tool_result"
+            ),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let inc = json_body(resp).await;
+    assert_eq!(inc["headSequence"], head);
+    assert_eq!(inc["hasMore"], false);
+    assert_eq!(inc["events"].as_array().unwrap().len(), 0);
+
+    // 3. Incremental read from after=0 with limit=2 returns c1 call + c1 result with hasMore=true.
+    let resp = fixture
+        .call(request(
+            "GET",
+            &format!(
+                "/v1/sessions/{session}/events/recent?after=0&limit=2&kinds=tool_call,tool_result"
+            ),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first = json_body(resp).await;
+    assert_eq!(first["hasMore"], true);
+    assert_eq!(first["events"][0]["data"]["id"], "c1");
+    assert_eq!(first["events"][1]["data"]["id"], "c1");
+
+    // 4. Task recent endpoint returns the matching filtered tail directly from task_events.
+    let resp = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{task_id}/events/recent?limit=3&kinds=tool_call,tool_result"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let task_body = json_body(resp).await;
+    assert_eq!(task_body["hasMore"], true);
+    let task_events = task_body["events"].as_array().unwrap();
+    assert_eq!(task_events.len(), 3, "{task_body}");
+    assert_eq!(task_events[0]["data"]["id"], "c1");
+    assert_eq!(task_events[0]["data"]["type"], "tool_result");
+    assert_eq!(task_events[1]["data"]["id"], "c2");
+    assert_eq!(task_events[2]["data"]["id"], "c2");
+
+    // 5. Validation: limit=0, limit=501, after=-1, and bad kinds all return 422.
+    for bad in [
+        format!("/v1/sessions/{session}/events/recent?limit=0"),
+        format!("/v1/sessions/{session}/events/recent?limit=501"),
+        format!("/v1/sessions/{session}/events/recent?after=-1"),
+        format!("/v1/sessions/{session}/events/recent?kinds=tool_call,bad$kind"),
+        format!("/v1/tasks/{task_id}/events/recent?limit=0"),
+    ] {
+        let resp = fixture.call(request("GET", &bad, Some(&token), None)).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+}
