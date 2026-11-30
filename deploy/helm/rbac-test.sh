@@ -2,7 +2,7 @@
 # Renders the chart's RBAC and asserts the per-org Roles of spec §18.2:
 # every org gets a Role + RoleBinding in its config namespace granting only
 # get/list/watch on configmaps (prompt and `configmap://` schema refs, D-11)
-# and create/patch/update/delete on agents/projects/schedules for API-managed writes,
+# and create/patch/update/delete on agents/projects/schedules/workflows/configbundles for API-managed writes,
 # and a Role + RoleBinding in its tasks namespace (pods, exec, logs, grant
 # Secrets and config ConfigMaps) whose secrets/configmaps rules include
 # `list` for the orphan task-object reaper (30fa883).
@@ -44,7 +44,7 @@ expect() {
   fi
 }
 
-config_rules='- apiGroups: [""] resources: ["configmaps"] verbs: ["get", "list", "watch"] - apiGroups: ["daimyo.shdr.ch"] resources: ["agents", "projects", "schedules"] verbs: ["create", "patch", "update", "delete"] '
+config_rules='- apiGroups: [""] resources: ["configmaps"] verbs: ["get", "list", "watch"] - apiGroups: ["daimyo.shdr.ch"] resources: ["agents", "projects", "schedules", "workflows", "configbundles"] verbs: ["create", "patch", "update", "delete"] '
 # The tasks Role's flat rules (comments share the `^ ` prefix, so they land
 # in the line too): pods, exec, log, then secrets and configmaps with `list`
 # for the orphan reaper, and secrets `patch` for the grants refresh (§9.4).
