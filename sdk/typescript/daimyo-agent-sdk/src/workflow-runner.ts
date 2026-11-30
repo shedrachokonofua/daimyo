@@ -211,6 +211,24 @@ export function scriptOutput(value: unknown): Record<string, unknown> {
 }
 
 /**
+ * Parses a workflow `agent(ref, ...)` target into the engine's `(agent, operation)`
+ * pair: `<agent>/<operation>` for the workflow's own project, or
+ * `<project>/<agent>/<operation>` for a cross-project call (§11.5).
+ */
+export function parseAgentRef(ref: string): { agent: string; operation: string } {
+  const parts = ref.split("/");
+  if (parts.length === 2 && parts[0] && parts[1]) {
+    return { agent: parts[0], operation: parts[1] };
+  }
+  if (parts.length === 3 && parts[0] && parts[1] && parts[2]) {
+    return { agent: `${parts[0]}/${parts[1]}`, operation: parts[2] };
+  }
+  throw new Error(
+    `agent ref ${JSON.stringify(ref)} is not <agent>/<operation> or <project>/<agent>/<operation>`,
+  );
+}
+
+/**
  * The SDK globals bound to one workflow run (§11.5).
  *
  * Call indexes count per phase in source order, so a replay reports the same
@@ -232,12 +250,7 @@ function globalsFor(
   return {
     input: input.input,
     agent: (ref, args, opts) => {
-      const parts = ref.split("/");
-      const agentName = parts.length === 3 ? parts[1] : parts[0];
-      const operation = parts[parts.length - 1];
-      if (agentName === undefined || operation === undefined) {
-        throw new Error(`agent ref ${JSON.stringify(ref)} is not <agent>/<operation>`);
-      }
+      const { agent: agentName, operation } = parseAgentRef(ref);
       return report(opts?.key, {
         kind: "agent",
         agent: agentName,

@@ -67,6 +67,30 @@ return {"result": result, "review": review}`)).toEqual({ result: { echo: "hi" },
     }
   });
 
+  test("preserves the project prefix in cross-project agent('proj/agent/op') calls", async () => {
+    const seen: { path: string; body: unknown }[] = [];
+    const server = Bun.serve({ port: 0, async fetch(req) {
+      seen.push({ path: new URL(req.url).pathname, body: await req.json() });
+      return Response.json({ stepPath: "./remote", done: true, output: { ok: true } });
+    } });
+    const previous = process.env.DAIMYO_API_URL;
+    process.env.DAIMYO_API_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      expect(await run(`return await agent("foundry/judgment/review", input, {"key": "remote"})`))
+        .toEqual({ ok: true });
+      expect(seen).toEqual([
+        { path: calls, body: { workflowRunId: "run", site: { phase: ".", index: 0, key: "remote" }, call: { kind: "agent", agent: "foundry/judgment", operation: "review", input: { text: "hi" } } } },
+      ]);
+      await expect(run('return await agent("malformed", input)')).rejects.toThrow(
+        "is not <agent>/<operation> or <project>/<agent>/<operation>",
+      );
+    } finally {
+      if (previous === undefined) delete process.env.DAIMYO_API_URL;
+      else process.env.DAIMYO_API_URL = previous;
+      server.stop(true);
+    }
+  });
+
   test("fail preserves the reason", async () => {
     await expect(run('fail("boom")')).rejects.toThrow(/^boom$/);
   });

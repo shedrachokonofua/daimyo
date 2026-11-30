@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { TaskCanceled } from "../src/events.ts";
-import { durableCall, retryPolicy, runScript, scriptOutput } from "../src/workflow-runner.ts";
+import { durableCall, parseAgentRef, retryPolicy, runScript, scriptOutput } from "../src/workflow-runner.ts";
 
 type Seen = { method: string; path: string; body: unknown };
 
@@ -112,6 +112,66 @@ describe("durableCall", () => {
       // Unencoded, "review/2" is two path segments and matches no route.
       expect(stub.seen[1]!.path).toBe(`${CALLS}/review%2F2`);
       expect(stub.seen[1]!.body).toEqual({ workflowRunId: "01JRUN" });
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      stub.close();
+    }
+  });
+});
+
+describe("parseAgentRef and cross-project agent() calls", () => {
+  test("parses same-project and cross-project agent refs and rejects malformed ones", () => {
+    expect(parseAgentRef("echo/say")).toEqual({ agent: "echo", operation: "say" });
+    expect(parseAgentRef("foundry/judgment/review")).toEqual({
+      agent: "foundry/judgment",
+      operation: "review",
+    });
+    for (const bad of ["", "echo", "/say", "echo/", "proj//op", "a/b/c/d"]) {
+      expect(() => parseAgentRef(bad)).toThrow(
+        "is not <agent>/<operation> or <project>/<agent>/<operation>",
+      );
+    }
+  });
+
+  test("runScript preserves the project prefix in cross-project agent('proj/agent/op') calls", async () => {
+    const stub = serveScriptCalls([
+      { stepPath: "./local", done: true, output: { ok: "local" } },
+      { stepPath: "./remote", done: true, output: { ok: "remote" } },
+    ]);
+    process.env.DAIMYO_API_URL = stub.baseUrl;
+    try {
+      const result = await runScript(SCOPE, {
+        workflowRunId: "01JRUN",
+        language: "typescript",
+        concurrency: 2,
+        input: { item: 1 },
+        seed: "seed",
+        startedAt: "2026-10-11T00:00:00Z",
+        source: [
+          `const a = await agent("echo/say", input, { key: "local" });`,
+          `const b = await agent("foundry/judgment/review", input, { key: "remote", endpoint: "stable", timeout: "5m" });`,
+          `return { a, b };`,
+        ].join("\n"),
+      });
+      expect(result).toEqual({ a: { ok: "local" }, b: { ok: "remote" } });
+      expect(stub.seen).toHaveLength(2);
+      expect(stub.seen[0]!.body).toEqual({
+        workflowRunId: "01JRUN",
+        site: { phase: ".", index: 0, key: "local" },
+        call: { kind: "agent", agent: "echo", operation: "say", input: { item: 1 } },
+      });
+      expect(stub.seen[1]!.body).toEqual({
+        workflowRunId: "01JRUN",
+        site: { phase: ".", index: 1, key: "remote" },
+        call: {
+          kind: "agent",
+          agent: "foundry/judgment",
+          operation: "review",
+          input: { item: 1 },
+          endpoint: "stable",
+          timeout: "5m",
+        },
+      });
     } finally {
       delete process.env.DAIMYO_API_URL;
       stub.close();

@@ -120,8 +120,15 @@ async def execute(payload):
     def agent(ref, args, opts=None):
         opts = opts or {}
         parts = ref.split("/")
-        call = {"kind": "agent", "agent": parts[1] if len(parts) == 3 else parts[0],
-                "operation": parts[-1], "input": args}
+        if len(parts) == 2 and all(parts):
+            agent_name, operation = parts[0], parts[1]
+        elif len(parts) == 3 and all(parts):
+            agent_name, operation = f"{parts[0]}/{parts[1]}", parts[2]
+        else:
+            raise ValueError(
+                f"agent ref {json.dumps(ref)} is not <agent>/<operation> or <project>/<agent>/<operation>"
+            )
+        call = {"kind": "agent", "agent": agent_name, "operation": operation, "input": args}
         for name in ("endpoint", "timeout"):
             if name in opts:
                 call[name] = opts[name]
