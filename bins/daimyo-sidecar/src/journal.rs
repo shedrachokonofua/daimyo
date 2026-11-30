@@ -842,7 +842,7 @@ async fn put_file(
     request
         .headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(packed.bytes));
-    re_sign_payload(&mut request, sink, key, &packed.sha256)?;
+    re_sign_payload(&mut request, sink, &packed.sha256)?;
     *request.body_mut() = Some(reqwest::Body::wrap_stream(
         tokio_util::io::ReaderStream::new(file),
     ));
@@ -874,7 +874,7 @@ fn signed(
     let bytes = body.unwrap_or_default();
     let payload = hex::encode(Sha256::digest(&bytes));
     let mut request = bare_request(sink, method, key, content_type)?;
-    re_sign_payload(&mut request, sink, key, &payload)?;
+    re_sign_payload(&mut request, sink, &payload)?;
     *request.body_mut() = Some(bytes.into());
     Ok(request)
 }
@@ -918,7 +918,6 @@ fn bare_request(
 fn re_sign_payload(
     request: &mut reqwest::Request,
     sink: &JournalSink,
-    _key: &str,
     payload: &str,
 ) -> Result<(), Error> {
     let upstream_err = |error: &dyn std::fmt::Display| Error::Upstream {

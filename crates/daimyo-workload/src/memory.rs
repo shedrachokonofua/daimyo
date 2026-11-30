@@ -161,8 +161,7 @@ impl MemoryObjectStore for DirectS3Store<'_> {
             ));
         }
         let store = self.build(bucket)?;
-        let object_path =
-            ObjectPath::parse(key).map_err(|e| format!("invalid S3 key {key}: {e}"))?;
+        let object_path = ObjectPath::from(key);
         store
             .put(&object_path, PutPayload::from(bytes))
             .await
@@ -172,8 +171,7 @@ impl MemoryObjectStore for DirectS3Store<'_> {
 
     async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), String> {
         let store = self.build(bucket)?;
-        let object_path =
-            ObjectPath::parse(key).map_err(|e| format!("invalid S3 key {key}: {e}"))?;
+        let object_path = ObjectPath::from(key);
         match store.delete(&object_path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(format!("S3 DELETE {key}: {e}")),

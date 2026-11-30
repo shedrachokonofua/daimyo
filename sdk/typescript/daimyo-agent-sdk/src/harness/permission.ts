@@ -76,14 +76,11 @@ export async function queryPermissionEndpoint(
   }).catch(() => undefined);
   if (response === undefined || !response.ok) return undefined;
   const body = (await response.json().catch(() => undefined)) as
-    | { decision?: unknown; block?: unknown; reason?: unknown }
+    | { decision?: unknown; reason?: unknown }
     | undefined;
   if (body === undefined || typeof body !== "object" || body === null) return undefined;
   const reason = typeof body.reason === "string" ? body.reason : undefined;
-  if (body.block === true || body.decision === "deny") {
-    return { allow: false, reason };
-  }
-  if (body.decision === "allow" || body.decision === "auto" || body.decision === undefined) {
+  if (body.decision === "allow" || body.decision === "auto") {
     return { allow: true, reason };
   }
   return { allow: false, reason };

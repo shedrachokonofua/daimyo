@@ -13,7 +13,6 @@ use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
 use http::Method;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
-use object_store::path::Path as ObjectPath;
 use url::Url;
 
 use crate::error::{ArchiveError, Result};
@@ -140,11 +139,25 @@ fn presign_put_with_length(
     size: i64,
     at: SystemTime,
 ) -> Result<Url> {
-    let object_path =
-        ObjectPath::parse(key).map_err(|error| ArchiveError::Config(error.to_string()))?;
-    let base = cfg.endpoint.trim_end_matches('/');
-    let encoded_key = object_path.as_ref().replace(':', "%3A");
-    let raw_url = format!("{base}/{bucket}/{encoded_key}");
+    let base =
+        Url::parse(&cfg.endpoint).map_err(|error| ArchiveError::Config(error.to_string()))?;
+    let host_name = base
+        .host_str()
+        .ok_or_else(|| ArchiveError::Config(format!("endpoint {} has no host", cfg.endpoint)))?;
+    let host = match base.port() {
+        Some(port) => format!("{host_name}:{port}"),
+        None => host_name.to_owned(),
+    };
+    let encoded_path = format!(
+        "{}/{}/{}",
+        base.path().trim_end_matches('/'),
+        encode_uri_segment(bucket),
+        key.split('/')
+            .map(encode_uri_segment)
+            .collect::<Vec<_>>()
+            .join("/"),
+    );
+    let raw_url = format!("{}://{host}{encoded_path}", base.scheme());
     let content_length = size.to_string();
 
     let identity: Identity = Credentials::new(
@@ -189,6 +202,23 @@ fn presign_put_with_length(
         .map_err(|error| ArchiveError::Config(error.to_string()))?;
     instructions.apply_to_request_http1x(&mut request);
     Url::parse(&request.uri().to_string()).map_err(|error| ArchiveError::Config(error.to_string()))
+}
+
+/// RFC 3986 percent-encoding for a single S3 URI path segment (only unreserved
+/// bytes pass unencoded).
+fn encode_uri_segment(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -249,5 +279,27 @@ mod tests {
             sig(&second),
             "a different length must not reuse the signature"
         );
+    }
+
+    #[tokio::test]
+    async fn presign_put_exact_encodes_spaces_percent_and_reserved_characters() {
+        let stores = ObjectStores::new(&config());
+        let url = stores
+            .presign_put_exact(
+                "daimyo-qa",
+                "users/user:ada/my report (100%).pdf",
+                Duration::from_secs(600),
+                42,
+            )
+            .await
+            .expect("presigned");
+        assert_eq!(
+            url.path(),
+            "/daimyo-qa/users/user%3Aada/my%20report%20%28100%25%29.pdf",
+            "{url}"
+        );
+        let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query["X-Amz-SignedHeaders"], "content-length;host");
+        assert_eq!(query["X-Amz-Signature"].len(), 64);
     }
 }

@@ -540,10 +540,15 @@ fn canonical_path(bucket: &str, key: &str) -> String {
     format!("/{}/{encoded_key}", encode_segment(bucket))
 }
 
-/// The upstream `host` header value.
+/// The upstream `host` header value, omitting default ports (`:80` / `:443`)
+/// to match `url::Url` canonicalization inside `object_store::aws::AwsAuthorizer`.
 fn host_header(upstream: &http::Uri) -> Result<String, ()> {
     let host = upstream.host().ok_or(())?;
-    Ok(match upstream.port() {
+    let scheme = upstream.scheme_str().unwrap_or("http");
+    let port = upstream
+        .port_u16()
+        .filter(|&p| !((scheme == "http" && p == 80) || (scheme == "https" && p == 443)));
+    Ok(match port {
         Some(port) => format!("{host}:{port}"),
         None => host.to_owned(),
     })
