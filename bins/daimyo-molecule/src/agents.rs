@@ -1,24 +1,30 @@
-//! Agent-to-agent delegation (`spec.calls`, `mcp__agents__<agent>_<op>`),
-//! built-in `ask_user` (`mcp__daimyo__ask_user`, `on_behalf_of`), and unified
-//! `Blocked("awaiting_input")` details for both `ask_user` and MCP MRTR/task
-//! elicitations.
+//! Molecule adapters for delegated agent calls (`spec.calls`,
+//! `mcp__agents__<agent>_<op>`), built-in `ask_user` (`mcp__daimyo__ask_user`),
+//! and unified `Blocked("awaiting_input")` details for `ask_user` and MCP
+//! MRTR/task elicitations.
 //!
-//! Every Daimyo API call uses the run's live [`GrantsCell`] bearer token
-//! (`Current::daimyo_api()`) directly — never a pod loopback proxy.
+//! Call budgets, child-task creation, SSE event following, background jobs,
+//! and `ask_user` validation live in [`daimyo_workload`]. Every Daimyo API
+//! call uses the run's live [`GrantsCell`] bearer token directly.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use daimyo_types::grants::{AgentCallLimits, GrantedCall, GrantsFile};
-use daimyo_types::workload::Workload;
+use daimyo_types::grants::{GrantedCall, GrantsFile};
+use daimyo_workload::agents::{
+    AgentBudget, CallIdentity, CallOutcome, CallRequest, input_schema, invoke_call,
+    parse_background_arg, tool_description,
+};
+use daimyo_workload::api::ApiEndpoint;
 use molecule_host::hooks::{ToolOutput, ToolSpec};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::grants::GrantsCell;
 use crate::mcp_ext::PendingMrtr;
+
+pub use daimyo_workload::agents::{
+    is_memory_agent, offers_background, tool_short_name as agent_tool_short_name,
+};
 
 /// Prefix of delegated agent tools inside the molecule runner.
 pub const AGENTS_PREFIX: &str = "mcp__agents__";
@@ -26,49 +32,9 @@ pub const AGENTS_PREFIX: &str = "mcp__agents__";
 /// Built-in `ask_user` tool name on the virtual `daimyo` server.
 pub const ASK_USER_TOOL: &str = "mcp__daimyo__ask_user";
 
-/// Whether `agent_name` is one of Daimyo's built-in memory agents, which must
-/// not be offered `ask_user` ("nobody answers a dream").
-pub fn is_memory_agent(agent_name: &str) -> bool {
-    matches!(agent_name, "dreamer" | "memory-checker" | "memory-observer")
-}
-
-/// Short tool name (`<agent>_<op>` with hyphens normalized to underscores),
-/// matching `daimyo-sidecar`'s built-in `/agents/mcp` server.
-pub fn agent_tool_short_name(call: &GrantedCall) -> String {
-    format!("{}_{}", call.agent, call.operation).replace('-', "_")
-}
-
 /// Full molecule tool name (`mcp__agents__<agent>_<op>`).
 pub fn agent_tool_name(call: &GrantedCall) -> String {
     format!("{AGENTS_PREFIX}{}", agent_tool_short_name(call))
-}
-
-/// Whether `call` offers the synthetic `background: boolean` input property.
-pub fn offers_background(grants: &GrantsFile, call: &GrantedCall) -> bool {
-    let schema = &call.input_schema;
-    grants.background_calls
-        && schema.is_object()
-        && (schema["type"] == "object" || schema.get("properties").is_some())
-        && match schema.get("properties") {
-            None => true,
-            Some(Value::Object(properties)) => !properties.contains_key("background"),
-            Some(_) => false,
-        }
-}
-
-/// Builds the input schema for `call`, injecting `background` when offered.
-fn call_input_schema(grants: &GrantsFile, call: &GrantedCall) -> Value {
-    let mut schema = call.input_schema.clone();
-    if offers_background(grants, call) {
-        if !schema.get("properties").is_some_and(Value::is_object) {
-            schema["properties"] = json!({});
-        }
-        schema["properties"]["background"] = json!({
-            "type": "boolean",
-            "description": "Start the call and continue without its answer. The result arrives in a later message."
-        });
-    }
-    schema
 }
 
 /// Builds [`ToolSpec`] entries for all delegated agent calls granted on `grants`.
@@ -76,68 +42,22 @@ pub fn agent_tool_specs(grants: &GrantsFile) -> Vec<ToolSpec> {
     grants
         .calls
         .iter()
-        .map(|call| {
-            let mut description = format!(
-                "{}\nRuns the {} agent's {} operation as a child task and returns its answer; may take up to {}.",
-                call.description, call.agent, call.operation, call.deadline
-            );
-            if offers_background(grants, call) {
-                description.push_str(
-                    "\nPass background: true to start it and get the answer in a later message instead of waiting.",
-                );
-            }
-            ToolSpec {
-                name: agent_tool_name(call),
-                description,
-                parameters_json: call_input_schema(grants, call).to_string(),
-                title: Some(format!("{} {}", call.agent, call.operation)),
-                output_schema_json: None,
-                annotations_json: None,
-            }
+        .map(|call| ToolSpec {
+            name: agent_tool_name(call),
+            description: tool_description(grants, call),
+            parameters_json: input_schema(grants, call).to_string(),
+            title: Some(format!("{} {}", call.agent, call.operation)),
+            output_schema_json: None,
+            annotations_json: None,
         })
         .collect()
-}
-
-/// Per-turn call budget tracker.
-#[derive(Default)]
-struct TurnBudget {
-    concurrent: u32,
-    total: u32,
-    requests: HashSet<String>,
-}
-
-struct CallPermit {
-    turns: Arc<Mutex<HashMap<String, TurnBudget>>>,
-    parent: String,
-    request: Option<String>,
-    created: bool,
-}
-
-impl Drop for CallPermit {
-    fn drop(&mut self) {
-        let Some(request) = &self.request else {
-            return;
-        };
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(budget) = turns.get_mut(&self.parent) {
-            budget.concurrent = budget.concurrent.saturating_sub(1);
-            if !self.created {
-                budget.total = budget.total.saturating_sub(1);
-                budget.requests.remove(request);
-            }
-        }
-    }
 }
 
 /// Executes delegated `spec.calls` directly against the run's Daimyo API grant.
 pub struct AgentCaller {
     grants: Arc<GrantsCell>,
     client: reqwest::Client,
-    turns: Arc<Mutex<HashMap<String, TurnBudget>>>,
-    creation: Arc<tokio::sync::Mutex<()>>,
+    budget: Arc<AgentBudget>,
 }
 
 impl AgentCaller {
@@ -146,45 +66,16 @@ impl AgentCaller {
         Self {
             grants,
             client: reqwest::Client::new(),
-            turns: Arc::new(Mutex::new(HashMap::new())),
-            creation: Arc::new(tokio::sync::Mutex::new(())),
+            budget: Arc::new(AgentBudget::new()),
         }
     }
 
-    fn admit(
-        &self,
-        parent: &str,
-        request: String,
-        persisted: (u32, u32),
-        limits: AgentCallLimits,
-    ) -> Result<CallPermit, String> {
-        let mut turns = self
-            .turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        turns.retain(|turn, budget| turn == parent || budget.concurrent != 0);
-        let budget = turns.entry(parent.to_owned()).or_default();
-        if budget.requests.contains(&request) {
-            return Ok(CallPermit {
-                turns: Arc::clone(&self.turns),
-                parent: parent.to_owned(),
-                request: None,
-                created: false,
-            });
-        }
-        budget.total = budget.total.max(persisted.0);
-        if budget.concurrent.max(persisted.1) >= limits.concurrent || budget.total >= limits.total {
-            return Err("Too many agent calls in this turn".to_owned());
-        }
-        budget.concurrent += 1;
-        budget.total += 1;
-        budget.requests.insert(request.clone());
-        Ok(CallPermit {
-            turns: Arc::clone(&self.turns),
-            parent: parent.to_owned(),
-            request: Some(request),
-            created: false,
-        })
+    fn api_endpoint(&self) -> Result<ApiEndpoint, String> {
+        let current = self.grants.current();
+        let (upstream, token) = current
+            .daimyo_api()
+            .ok_or_else(|| "the run holds no Daimyo API grant".to_owned())?;
+        Ok(ApiEndpoint::direct(upstream.clone(), token.expose()))
     }
 
     /// Invokes one granted `mcp__agents__<agent>_<op>` tool call.
@@ -218,405 +109,50 @@ impl AgentCaller {
         if !arguments.is_object() {
             return Ok(error_output("arguments must be an object".to_owned()));
         }
-
-        let background = if offers_background(&current.file, &call) {
-            match arguments
-                .as_object_mut()
-                .and_then(|obj| obj.remove("background"))
-            {
-                None | Some(Value::Bool(false)) => None,
-                Some(Value::Bool(true)) => match &current.file.workload {
-                    Workload::Session(session) => Some(session.clone()),
-                    Workload::Task(_) => {
-                        return Ok(error_output("background calls need a session".to_owned()));
-                    }
-                },
-                Some(_) => {
-                    return Ok(error_output("background must be a boolean".to_owned()));
-                }
-            }
-        } else {
-            None
+        let background = match parse_background_arg(&current.file, &call, &mut arguments) {
+            Ok(bg) => bg,
+            Err(msg) => return Ok(error_output(msg)),
         };
 
-        let workload = current.file.workload.clone();
-        let limits = current.file.agent_call_limits;
-
-        let outcome = async {
-            let creation = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err("agent call canceled".to_owned()),
-                guard = Arc::clone(&self.creation).lock_owned() => guard,
-            };
-            if cancel.is_cancelled() {
-                return Err("agent call canceled".to_owned());
-            }
-
-            let (parent_id, persisted) = self.fetch_parent(parent_task_id).await?;
-            if cancel.is_cancelled() {
-                return Err("agent call canceled".to_owned());
-            }
-
-            let key = hex::encode(Sha256::digest(
-                format!("{workload}\n{parent_id}\nmolecule\n{call_seq}").as_bytes(),
-            ));
-            let permit = self.admit(&parent_id, key.clone(), persisted, limits)?;
-
-            match background {
-                Some(session) => {
-                    let parent_tool_call = format!("molecule:{parent_id}:{call_seq}");
-                    self.start_background_call(
-                        &call,
-                        key,
-                        arguments,
-                        parent_tool_call,
-                        &session,
-                        creation,
-                        permit,
-                    )
-                    .await
-                }
-                None => {
-                    self.run_sync_call(&call, key, arguments, cancel, creation, permit)
-                        .await
-                }
-            }
-        }
+        let request_id = call_seq.to_string();
+        let fallback = (!parent_task_id.is_empty()).then_some(parent_task_id);
+        let outcome = invoke_call(
+            &self.budget,
+            &self.client,
+            || self.api_endpoint(),
+            CallRequest {
+                workload: &current.file.workload,
+                call: &call,
+                limits: current.file.agent_call_limits,
+                arguments,
+                background,
+                identity: CallIdentity {
+                    scope: "molecule",
+                    request_id: &request_id,
+                    parent_tool_call: None,
+                    cancel_message: "agent call canceled",
+                },
+                fallback_parent: fallback,
+                cancel,
+            },
+        )
         .await;
 
-        match outcome {
-            Ok(out) => Ok(out),
-            Err(msg) => Ok(error_output(msg)),
-        }
-    }
-
-    fn api_credentials(&self) -> Result<(url::Url, String), String> {
-        let current = self.grants.current();
-        let (upstream, token) = current
-            .daimyo_api()
-            .ok_or_else(|| "the run holds no Daimyo API grant".to_owned())?;
-        Ok((upstream.clone(), token.expose().to_owned()))
-    }
-
-    async fn fetch_parent(&self, fallback_parent: &str) -> Result<(String, (u32, u32)), String> {
-        let (base, token) = self.api_credentials()?;
-        let url = base
-            .join("v1/workload/parent")
-            .map_err(|e| format!("parent URL: {e}"))?;
-        let resp = self
-            .client
-            .get(url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND && !fallback_parent.is_empty() {
-            return Ok((fallback_parent.to_owned(), (0, 0)));
-        }
-        let body = response_json(resp).await?;
-        let total = body["childCalls"]["total"]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or("parent response has no child-call total")?;
-        let concurrent = body["childCalls"]["concurrent"]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or("parent response has no child-call concurrency")?;
-        let task = body["task"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or("workload has no active parent turn")?;
-        Ok((task, (total, concurrent)))
-    }
-
-    async fn create_child(
-        &self,
-        call: &GrantedCall,
-        key: &str,
-        body: &Value,
-    ) -> Result<Value, String> {
-        let (base, token) = self.api_credentials()?;
-        let path = format!(
-            "v1/orgs/{}/projects/{}/agents/{}/operations/{}/tasks",
-            call.org, call.project, call.agent, call.operation
-        );
-        let url = base.join(&path).map_err(|e| format!("child URL: {e}"))?;
-        let resp = self
-            .client
-            .post(url)
-            .bearer_auth(&token)
-            .header("Idempotency-Key", key)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        response_json(resp).await
-    }
-
-    async fn cancel_child(&self, child: &str) {
-        let Ok((base, token)) = self.api_credentials() else {
-            return;
-        };
-        let Ok(url) = base.join(&format!("v1/tasks/{child}:cancel")) else {
-            return;
-        };
-        if let Err(err) = self
-            .client
-            .post(url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-        {
-            tracing::warn!(task = child, error = %err, "could not cancel abandoned agent tool child");
-        }
-    }
-
-    async fn run_sync_call(
-        &self,
-        call: &GrantedCall,
-        key: String,
-        input: Value,
-        cancel: CancellationToken,
-        creation: tokio::sync::OwnedMutexGuard<()>,
-        mut permit: CallPermit,
-    ) -> Result<ToolOutput, String> {
-        let mut task = self
-            .create_child(call, &key, &json!({ "input": input }))
-            .await?;
-        let child = task["id"]
-            .as_str()
-            .ok_or("task creation returned no id")?
-            .to_owned();
-        permit.created = true;
-        drop(creation);
-
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err("agent call canceled".to_owned()),
-            result = self.wait_child(&child, &mut task) => result,
-        };
-        if result.is_err() && !is_terminal(&task) {
-            self.cancel_child(&child).await;
-        }
-        Ok(child_tool_output(
-            call,
-            &child,
-            task["state"].as_str().unwrap_or("unknown"),
-            result,
-        ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn start_background_call(
-        &self,
-        call: &GrantedCall,
-        key: String,
-        input: Value,
-        parent_tool_call: String,
-        session: &daimyo_types::ids::SessionId,
-        creation: tokio::sync::OwnedMutexGuard<()>,
-        mut permit: CallPermit,
-    ) -> Result<ToolOutput, String> {
-        let task = self
-            .create_child(
-                call,
-                &key,
-                &json!({
-                    "input": input,
-                    "background": true,
-                    "parentToolCallId": parent_tool_call,
-                }),
-            )
-            .await?;
-        let child = task["id"].as_str().ok_or("task creation returned no id")?;
-        permit.created = true;
-        drop(creation);
-        // Free the local concurrency slot; engine persistence tracks it from here.
-        drop(permit);
-        let job = daimyo_types::jobs::scoped_job_id(
-            session,
-            daimyo_types::jobs::ENGINE_GENERATION,
-            child,
-        );
-        let text = daimyo_types::agent_result::render(
-            &call.agent,
-            child,
-            "running",
-            &format!(
-                "Started {} {} in the background as job {job}. Its result will arrive in a later message; do not wait for it or call it again.",
-                call.agent, call.operation
-            ),
-        );
-        Ok(ToolOutput {
-            text,
-            blocks: Vec::new(),
-            structured_json: None,
-            meta_json: Some(
-                json!({
-                    "task": child,
-                    "agent": call.agent,
-                    "operation": call.operation,
-                    "job": job,
-                })
-                .to_string(),
-            ),
-            is_error: false,
+        Ok(match outcome {
+            Ok(out) => outcome_to_tool_output(out),
+            Err(msg) => error_output(msg),
         })
     }
-
-    async fn follow_get(
-        &self,
-        rel_path: &str,
-        after: Option<&str>,
-    ) -> Result<reqwest::Response, String> {
-        loop {
-            let (base, token) = self.api_credentials()?;
-            let url = base.join(rel_path).map_err(|e| format!("URL: {e}"))?;
-            let mut req = self.client.get(url).bearer_auth(&token);
-            if let Some(after) = after {
-                req = req.header("Last-Event-ID", after);
-            }
-            match req.send().await {
-                Ok(resp) if resp.status().is_server_error() => {}
-                Ok(resp) => return checked_response(resp).await,
-                Err(err) if !err.is_builder() => {}
-                Err(err) => return Err(err.to_string()),
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-
-    async fn wait_child(&self, child: &str, task: &mut Value) -> Result<String, String> {
-        let mut after = String::new();
-        'follow: while !is_terminal(task) {
-            let mut events = self
-                .follow_get(&format!("v1/tasks/{child}/events"), Some(&after))
-                .await?;
-            let mut pending = Vec::new();
-            let mut event = String::new();
-            let mut data = String::new();
-            let mut sequence = after.clone();
-            let mut ended = false;
-            loop {
-                let chunk = match events.chunk().await {
-                    Ok(Some(chunk)) => chunk,
-                    Ok(None) => break,
-                    Err(_) => {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        continue 'follow;
-                    }
-                };
-                pending.extend_from_slice(&chunk);
-                while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-                    let line = String::from_utf8_lossy(&pending[..end])
-                        .trim_end_matches('\r')
-                        .to_owned();
-                    pending.drain(..=end);
-                    if let Some(kind) = line.strip_prefix("event:") {
-                        event = kind.trim().to_owned();
-                    } else if let Some(value) = line.strip_prefix("id:") {
-                        sequence = value.trim().to_owned();
-                    } else if let Some(part) = line.strip_prefix("data:") {
-                        data.push_str(part.strip_prefix(' ').unwrap_or(part));
-                        data.push('\n');
-                    } else if line.is_empty() {
-                        after.clone_from(&sequence);
-                        if event == "daimyo.task.state.v1"
-                            && let Ok(parsed) = serde_json::from_str::<Value>(&data)
-                            && is_terminal(&parsed["data"])
-                        {
-                            *task = parsed["data"].clone();
-                            ended = true;
-                            break;
-                        }
-                        event.clear();
-                        data.clear();
-                    }
-                }
-                if ended {
-                    break;
-                }
-            }
-            *task =
-                response_json(self.follow_get(&format!("v1/tasks/{child}"), None).await?).await?;
-            if !is_terminal(task) {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-        if task["state"] == "succeeded" {
-            return Ok(task["result"]["text"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| task["result"].to_string()));
-        }
-        let (reason, message) = if task["state"] == "needs_review" {
-            (&task["blocked"]["reason"], &task["blocked"]["details"])
-        } else {
-            (&task["failureReason"], &task["failureMessage"])
-        };
-        Err(format!(
-            "child task {}: reason {reason}; message {message}",
-            task["state"]
-        ))
-    }
 }
 
-fn child_tool_output(
-    call: &GrantedCall,
-    child: &str,
-    state: &str,
-    result: Result<String, String>,
-) -> ToolOutput {
-    let (text, is_error) = match result {
-        Ok(text) => (text, false),
-        Err(text) => (text, true),
-    };
-    let rendered = daimyo_types::agent_result::render(&call.agent, child, state, &text);
+fn outcome_to_tool_output(outcome: CallOutcome) -> ToolOutput {
     ToolOutput {
-        text: rendered,
+        text: outcome.text,
         blocks: Vec::new(),
         structured_json: None,
-        meta_json: Some(
-            json!({
-                "task": child,
-                "agent": call.agent,
-                "operation": call.operation,
-            })
-            .to_string(),
-        ),
-        is_error,
+        meta_json: Some(outcome.meta.to_string()),
+        is_error: outcome.is_error,
     }
-}
-
-fn is_terminal(task: &Value) -> bool {
-    task["state"].as_str().is_some_and(|state| {
-        state
-            .parse::<daimyo_types::task::TaskState>()
-            .is_ok_and(daimyo_types::task::TaskState::is_terminal)
-    })
-}
-
-async fn checked_response(response: reqwest::Response) -> Result<reqwest::Response, String> {
-    if let Err(err) = response.error_for_status_ref() {
-        let message = err.to_string();
-        let problem = response.json::<Value>().await.ok();
-        return Err(
-            match problem.as_ref().and_then(|value| value["detail"].as_str()) {
-                Some(detail) => format!("{message}: {detail}"),
-                None => message,
-            },
-        );
-    }
-    Ok(response)
-}
-
-async fn response_json(response: reqwest::Response) -> Result<Value, String> {
-    checked_response(response)
-        .await?
-        .json()
-        .await
-        .map_err(|err| err.to_string())
 }
 
 fn error_output(msg: String) -> ToolOutput {
@@ -633,10 +169,10 @@ fn error_output(msg: String) -> ToolOutput {
 // Built-in `ask_user` & Unified Cross-Turn `Blocked("awaiting_input")`
 // ---------------------------------------------------------------------------
 
-/// Tool spec for `mcp__daimyo__ask_user`, built directly from `daimyo-sidecar`'s
+/// Tool spec for `mcp__daimyo__ask_user`, built from `daimyo-workload`'s
 /// canonical schema so choices, lengths, and `on_behalf_of` match byte-for-byte.
 pub fn ask_user_spec() -> ToolSpec {
-    let raw = daimyo_sidecar::ask::tool();
+    let raw = daimyo_workload::ask::tool();
     ToolSpec {
         name: ASK_USER_TOOL.to_owned(),
         description: raw["description"].as_str().unwrap_or_default().to_owned(),
@@ -667,30 +203,25 @@ impl TurnAskState {
     }
 
     /// Handles one `mcp__daimyo__ask_user` invocation for this turn.
-    ///
-    /// Enforces `daimyo_sidecar::ask::validate` and the one-ask-per-turn rule,
-    /// storing validated `{question, choices?, context?, on_behalf_of?}` details
-    /// so `Turn::settle` transitions a normally-ending turn to
-    /// `Blocked("awaiting_input")`.
     pub fn call_ask_user(&self, args_json: &str) -> ToolOutput {
         let parsed: Value = match serde_json::from_str(args_json) {
             Ok(v) => v,
             Err(err) => return error_output(format!("invalid JSON arguments: {err}")),
         };
-        if let Err(err) = daimyo_sidecar::ask::validate(Some(&parsed)) {
+        if let Err(err) = daimyo_workload::ask::validate(Some(&parsed)) {
             return error_output(err);
         }
-        let details = extract_ask_details(&parsed);
+        let details = daimyo_workload::ask::extract_details(&parsed);
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.ask_details.is_some() {
-            return error_output(daimyo_sidecar::ask::REFUSED.to_owned());
+            return error_output(daimyo_workload::ask::REFUSED.to_owned());
         }
         guard.ask_details = Some(details);
         ToolOutput {
-            text: daimyo_sidecar::ask::REPLY.to_owned(),
+            text: daimyo_workload::ask::REPLY.to_owned(),
             blocks: Vec::new(),
             structured_json: None,
             meta_json: None,
@@ -720,28 +251,6 @@ impl TurnAskState {
         }
         guard.pending_mrtr.take().map(mrtr_blocked_details)
     }
-}
-
-/// Extracts the canonical `AskDetails` shape matching `sdk/typescript/daimyo-agent-sdk/src/harness/ask.ts`.
-fn extract_ask_details(args: &Value) -> Value {
-    let obj = args.as_object().expect("validated object");
-    let mut out = serde_json::Map::new();
-    if let Some(q) = obj.get("question").and_then(Value::as_str) {
-        out.insert("question".to_owned(), Value::String(q.to_owned()));
-    }
-    if let Some(choices) = obj.get("choices").and_then(Value::as_array) {
-        out.insert("choices".to_owned(), Value::Array(choices.clone()));
-    }
-    if let Some(context) = obj.get("context").and_then(Value::as_str) {
-        out.insert("context".to_owned(), Value::String(context.to_owned()));
-    }
-    if let Some(on_behalf_of) = obj.get("on_behalf_of").and_then(Value::as_str) {
-        out.insert(
-            "on_behalf_of".to_owned(),
-            Value::String(on_behalf_of.to_owned()),
-        );
-    }
-    Value::Object(out)
 }
 
 /// Converts a persisted [`PendingMrtr`] elicitation into a `blocked.details`
@@ -781,10 +290,11 @@ pub fn mrtr_blocked_details(pending: PendingMrtr) -> Value {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
 
-    use daimyo_types::grants::IssuedGrant;
-    use daimyo_types::grants::SecretString;
+    use daimyo_types::grants::{AgentCallLimits, IssuedGrant, SecretString};
     use daimyo_types::ids::SessionId;
+    use daimyo_types::workload::Workload;
 
     fn sample_call() -> GrantedCall {
         GrantedCall {
@@ -806,22 +316,19 @@ mod tests {
     #[test]
     fn ask_user_enforces_schema_one_per_turn_and_on_behalf_of() {
         let state = TurnAskState::new();
-        // Invalid call does not consume the turn's ask.
         let bad = state.call_ask_user(r#"{"question":""}"#);
         assert!(bad.is_error);
         assert!(state.take_blocked_details().is_none());
 
-        // Valid call with on_behalf_of succeeds and stores canonical AskDetails.
         let ok = state.call_ask_user(
             r#"{"question":"Which account?","choices":["Work","Personal"],"context":"Two match","on_behalf_of":"trip-planner","extra":1}"#,
         );
         assert!(!ok.is_error);
-        assert_eq!(ok.text, daimyo_sidecar::ask::REPLY);
+        assert_eq!(ok.text, daimyo_workload::ask::REPLY);
 
-        // Second ask in the same turn is refused.
         let second = state.call_ask_user(r#"{"question":"Another?"}"#);
         assert!(second.is_error);
-        assert_eq!(second.text, daimyo_sidecar::ask::REFUSED);
+        assert_eq!(second.text, daimyo_workload::ask::REFUSED);
 
         let details = state.take_blocked_details().expect("ask recorded");
         assert_eq!(
@@ -889,7 +396,6 @@ mod tests {
             .route(
                 "/v1/tasks/{id}/events",
                 axum::routing::get(|| async {
-                    // Hold stream open for cancel test.
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     ""
                 }),
@@ -938,7 +444,6 @@ mod tests {
 
         let caller = AgentCaller::new(Arc::new(GrantsCell::new(file)));
 
-        // 1. Sync call succeeds and renders wrapped child output.
         let sync_out = caller
             .invoke(
                 "mcp__agents__dev_chat",
@@ -952,7 +457,6 @@ mod tests {
         assert!(!sync_out.is_error, "{}", sync_out.text);
         assert!(sync_out.text.contains("synced answer"), "{}", sync_out.text);
 
-        // 2. Background call starts immediately and returns scoped engine job id.
         let bg_out = caller
             .invoke(
                 "mcp__agents__dev_chat",
@@ -967,7 +471,6 @@ mod tests {
         assert!(bg_out.text.contains("background as job"), "{}", bg_out.text);
         assert_eq!(created.lock().unwrap()[1]["background"], true);
 
-        // 3. Canceled sync call sends POST /v1/tasks/{child}:cancel.
         let cancel = CancellationToken::new();
         let cancel_trigger = cancel.clone();
         tokio::spawn(async move {
@@ -987,7 +490,6 @@ mod tests {
         assert!(canceled_out.is_error);
         assert_eq!(canceled.load(SeqCst), 1);
 
-        // 4. Fourth call exceeds total limit (3) and is refused.
         let over_limit = caller
             .invoke(
                 "mcp__agents__dev_chat",

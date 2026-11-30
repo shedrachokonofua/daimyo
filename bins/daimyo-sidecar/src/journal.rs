@@ -49,11 +49,12 @@ use daimyo_archive::journal::{
 };
 use daimyo_types::contract::{AgentEvent, InterruptedToolCall};
 use daimyo_types::grants::JournalSink;
-use hmac::Mac;
 use http::header::HeaderValue;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode, header};
+use object_store::aws::{AwsAuthorizer, AwsCredential};
+use object_store::client::HttpRequestBody;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -63,7 +64,6 @@ use url::Url;
 
 use crate::archive;
 use crate::error::Error;
-use crate::s3::{canonical_query, now_amz, signing_key};
 use crate::snapshot::{spool_dir, workspace_dir};
 
 /// One journal, shared by the readiness service, the MCP proxy and the sync loop.
@@ -913,86 +913,47 @@ fn bare_request(
     Ok(request)
 }
 
-/// Signs `request` for the payload hash `payload` (§9.1's SigV4).
+/// Signs `request` for the hex SHA-256 payload digest `payload` using
+/// `object_store`'s SigV4 authorizer.
 fn re_sign_payload(
     request: &mut reqwest::Request,
     sink: &JournalSink,
-    key: &str,
+    _key: &str,
     payload: &str,
 ) -> Result<(), Error> {
-    let amz_date = now_amz();
-    let date = &amz_date[..8];
-    let host = request
-        .url()
-        .host_str()
-        .map(|host| match request.url().port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_owned(),
-        })
-        .ok_or_else(|| Error::Upstream {
-            name: "journal".to_owned(),
-            upstream: request.url().to_string(),
-        })?;
-    let content_type = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    let mut signed_headers = vec![
-        ("host".to_owned(), host.clone()),
-        ("x-amz-content-sha256".to_owned(), payload.to_owned()),
-        ("x-amz-date".to_owned(), amz_date.clone()),
-    ];
-    if !content_type.is_empty() {
-        signed_headers.push(("content-type".to_owned(), content_type));
+    let upstream_err = |error: &dyn std::fmt::Display| Error::Upstream {
+        name: "journal".to_owned(),
+        upstream: error.to_string(),
+    };
+    let digest = hex::decode(payload).map_err(|error| upstream_err(&error))?;
+    let mut signable = http::Request::builder()
+        .method(request.method().clone())
+        .uri(request.url().as_str())
+        .body(HttpRequestBody::empty())
+        .map_err(|error| upstream_err(&error))?;
+    if let Some(content_type) = request.headers().get(header::CONTENT_TYPE) {
+        signable
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type.clone());
     }
-    signed_headers.sort();
-    let names = signed_headers
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>()
-        .join(";");
-    let canonical_headers = signed_headers
-        .iter()
-        .map(|(name, value)| format!("{name}:{value}\n"))
-        .collect::<String>();
-    let canonical_uri = format!("/{}/{key}", sink.bucket);
-    let query = request.url().query().unwrap_or("");
-    let canonical = format!(
-        "{}\n{canonical_uri}\n{}\n{canonical_headers}\n{names}\n{payload}",
-        request.method(),
-        canonical_query(query)
-    );
-    let scope = format!("{date}/{}/s3/aws4_request", sink.region);
-    let to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-        hex::encode(Sha256::digest(canonical.as_bytes()))
-    );
-    let mut mac = signing_key(sink.secret_access_key.expose(), date, &sink.region);
-    mac.update(to_sign.as_bytes());
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={}",
-        sink.access_key_id,
-        hex::encode(mac.finalize().into_bytes())
-    );
+    let cred = AwsCredential {
+        key_id: sink.access_key_id.clone(),
+        secret_key: sink.secret_access_key.expose().to_owned(),
+        token: None,
+    };
+    AwsAuthorizer::new(&cred, "s3", &sink.region)
+        .try_authorize(&mut signable, Some(&digest))
+        .map_err(|error| upstream_err(&error))?;
     let headers = request.headers_mut();
-    headers.insert(
-        header::HOST,
-        HeaderValue::from_str(&host).expect("a host is a header value"),
-    );
-    headers.insert(
-        "x-amz-date",
-        HeaderValue::from_str(&amz_date).expect("a date is a header value"),
-    );
-    headers.insert(
-        "x-amz-content-sha256",
-        HeaderValue::from_str(payload).expect("a hash is a header value"),
-    );
-    headers.insert(
+    for name in [
         header::AUTHORIZATION,
-        HeaderValue::from_str(&authorization).expect("a signature is a header value"),
-    );
+        http::HeaderName::from_static("x-amz-date"),
+        http::HeaderName::from_static("x-amz-content-sha256"),
+    ] {
+        if let Some(value) = signable.headers().get(&name) {
+            headers.insert(name, value.clone());
+        }
+    }
     Ok(())
 }
 

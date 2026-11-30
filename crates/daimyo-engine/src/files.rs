@@ -694,6 +694,7 @@ async fn sign_put(deps: &EngineDeps, org: &OrgName, key: &str, size: i64) -> Res
     archive
         .stores()
         .presign_put_exact(&bucket, key, PRESIGN_TTL, size)
+        .await
         .map_err(|err| *unavailable(err))
 }
 

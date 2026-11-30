@@ -13,16 +13,15 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use daimyo_types::crd::{S3Access, S3Prefix};
 use daimyo_types::grants::SecretString;
 use daimyo_types::memory::MemorySync;
-use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use hyper::body::{Body, Incoming};
-use sha2::{Digest, Sha256};
+use object_store::aws::{AwsAuthorizer, AwsCredential};
+use object_store::client::HttpRequestBody;
 
 use crate::config::ProxyRoute;
 use crate::proxy::{Clients, ProxyBody, record};
@@ -444,8 +443,55 @@ fn query_values(query: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
-/// A query component percent-decoded once, as SigV4 canonicalizes it. `None`
-/// for a malformed escape or a value that is not UTF-8. `+` stays a plus sign.
+/// Builds the re-signed upstream request using `object_store`'s SigV4
+/// authorizer with `UNSIGNED-PAYLOAD` so the body streams through untouched.
+fn signed_request(
+    route: &ProxyRoute,
+    s3: &S3Route,
+    method: &Method,
+    target: &Target,
+    query: &str,
+    headers: &HeaderMap,
+    body: Incoming,
+) -> Result<Request<Incoming>, ()> {
+    let canonical_uri = canonical_path(&s3.bucket, &target.key);
+    let host = host_header(&route.upstream)?;
+    let uri = upstream_uri(&route.upstream, &canonical_uri, query)?;
+    let forwarded = forwarded_headers(headers)?;
+    let mut signable = Request::builder()
+        .method(method.clone())
+        .uri(uri.clone())
+        .body(HttpRequestBody::empty())
+        .map_err(|_| ())?;
+    for (name, value) in &forwarded {
+        signable.headers_mut().append(
+            HeaderName::from_bytes(name.as_bytes()).map_err(|_| ())?,
+            header_value(value)?,
+        );
+    }
+    let cred = AwsCredential {
+        key_id: s3.access_key_id.clone(),
+        secret_key: s3.secret_access_key.expose().to_owned(),
+        token: None,
+    };
+    AwsAuthorizer::new(&cred, "s3", &s3.region)
+        .with_sign_payload(false)
+        .try_authorize(&mut signable, None)
+        .map_err(|_| ())?;
+    let mut request = Request::builder()
+        .method(method.clone())
+        .uri(uri)
+        .body(body)
+        .map_err(|_| ())?;
+    *request.headers_mut() = signable.into_parts().0.headers;
+    request
+        .headers_mut()
+        .insert(header::HOST, header_value(&host)?);
+    Ok(request)
+}
+
+/// Percent-decodes one query component once (`+` stays `+`). `None` for a
+/// malformed escape or non-UTF-8 bytes.
 fn query_decode(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -467,77 +513,31 @@ fn query_decode(value: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Builds the re-signed upstream request.
-fn signed_request(
-    route: &ProxyRoute,
-    s3: &S3Route,
-    method: &Method,
-    target: &Target,
-    query: &str,
-    headers: &HeaderMap,
-    body: Incoming,
-) -> Result<Request<Incoming>, ()> {
-    let canonical_uri = canonical_path(&s3.bucket, &target.key);
-    let amz_date = now_amz();
-    let date = &amz_date[..8];
-    // The body streams through untouched, so the signature carries the
-    // SigV4 `UNSIGNED-PAYLOAD` constant instead of a digest.
-    let payload = "UNSIGNED-PAYLOAD";
-
-    let mut signed: Vec<(String, String)> = vec![
-        ("host".to_owned(), host_header(&route.upstream)?),
-        ("x-amz-content-sha256".to_owned(), payload.to_owned()),
-        ("x-amz-date".to_owned(), amz_date.clone()),
-    ];
-    let forwarded = forwarded_headers(headers)?;
-    signed.extend(forwarded.iter().cloned());
-    signed.sort_by(|a, b| a.0.cmp(&b.0));
-    let signed_headers = signed
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>()
-        .join(";");
-    let canonical_headers = signed
-        .iter()
-        .map(|(name, value)| format!("{name}:{value}\n"))
-        .collect::<String>();
-    let canonical = format!(
-        "{method}\n{canonical_uri}\n{}\n{canonical_headers}\n{signed_headers}\n{payload}",
-        canonical_query(query)
-    );
-    let scope = format!("{date}/{}/s3/aws4_request", s3.region);
-    let to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-        hex::encode(Sha256::digest(canonical.as_bytes()))
-    );
-    let signature = hex::encode(
-        signing_key(s3.secret_access_key.expose(), date, &s3.region)
-            .chain_update(to_sign.as_bytes())
-            .finalize()
-            .into_bytes(),
-    );
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
-        s3.access_key_id
-    );
-    let mut request = Request::builder()
-        .method(method.clone())
-        .uri(upstream_uri(&route.upstream, &canonical_uri, query)?)
-        .body(body)
-        .map_err(|_| ())?;
-    let out = request.headers_mut();
-    out.insert(header::HOST, header_value(&host_header(&route.upstream)?)?);
-    out.insert("x-amz-date", header_value(&amz_date)?);
-    out.insert("x-amz-content-sha256", header_value(payload)?);
-    out.insert(header::AUTHORIZATION, header_value(&authorization)?);
-    for (name, value) in &forwarded {
-        out.append(
-            HeaderName::from_bytes(name.as_bytes()).map_err(|_| ())?,
-            header_value(value)?,
-        );
+/// RFC 3986 path-style S3 URI: `/<bucket>` or `/<bucket>/<encoded-key>`.
+fn canonical_path(bucket: &str, key: &str) -> String {
+    fn encode_segment(value: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(value.len());
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                out.push(char::from(byte));
+            } else {
+                out.push('%');
+                out.push(char::from(HEX[usize::from(byte >> 4)]));
+                out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            }
+        }
+        out
     }
-    let _ = target;
-    Ok(request)
+    if key.is_empty() {
+        return format!("/{}", encode_segment(bucket));
+    }
+    let encoded_key = key
+        .split('/')
+        .map(encode_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("/{}/{encoded_key}", encode_segment(bucket))
 }
 
 /// The upstream `host` header value.
@@ -603,118 +603,6 @@ fn canonical_value(value: &str) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// Sorts and encodes the query the way SigV4 requires.
-pub(crate) fn canonical_query(query: &str) -> String {
-    if query.is_empty() {
-        return String::new();
-    }
-    // Each component is decoded once and then encoded for the canonical form:
-    // a value the client already escaped, such as a continuation token, must
-    // not be escaped a second time, or the signature would not match.
-    let mut pairs: Vec<(String, String)> = query
-        .split('&')
-        .map(|pair| {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let key = query_decode(key).unwrap_or_else(|| key.to_owned());
-            let value = query_decode(value).unwrap_or_else(|| value.to_owned());
-            (uri_encode(&key), uri_encode(&value))
-        })
-        .collect();
-    pairs.sort();
-    pairs
-        .into_iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// The path of one bucket or object request as SigV4 signs it: every segment
-/// URI-encoded once, the `/` separators kept (§9.1). A `sub` in a per-user
-/// memory key carries a `:`, which the signature must spell `%3A`.
-fn canonical_path(bucket: &str, key: &str) -> String {
-    if key.is_empty() {
-        return format!("/{}", uri_encode(bucket));
-    }
-    let key = key.split('/').map(uri_encode).collect::<Vec<_>>().join("/");
-    format!("/{}/{key}", uri_encode(bucket))
-}
-
-/// SigV4 URI encoding: unreserved characters stay, everything else is `%HH`.
-fn uri_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
-/// The SigV4 signing key for `date` and `region`.
-pub(crate) fn signing_key(secret: &str, date: &str, region: &str) -> Hmac<Sha256> {
-    let prefixed = format!("AWS4{secret}");
-    let mut mac = hmac_key(prefixed.as_bytes());
-    mac = hmac_key(&mac.chain_update(date.as_bytes()).finalize().into_bytes());
-    mac = hmac_key(&mac.chain_update(region.as_bytes()).finalize().into_bytes());
-    mac = hmac_key(&mac.chain_update(b"s3").finalize().into_bytes());
-    hmac_key(&mac.chain_update(b"aws4_request").finalize().into_bytes())
-}
-
-/// An HMAC-SHA256 keyed with `key`.
-fn hmac_key(key: &[u8]) -> Hmac<Sha256> {
-    Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length")
-}
-
-/// The current time as `YYYYMMDDThhmmssZ`.
-pub(crate) fn now_amz() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let (year, month, day, hour, minute, second) = civil_utc(seconds);
-    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
-}
-
-/// A Unix timestamp as UTC calendar fields.
-fn civil_utc(mut seconds: u64) -> (u64, u64, u64, u64, u64, u64) {
-    let second = seconds % 60;
-    seconds /= 60;
-    let minute = seconds % 60;
-    seconds /= 60;
-    let hour = seconds % 24;
-    let mut days = seconds / 24;
-    let mut year = 1970;
-    loop {
-        let year_days = if is_leap(year) { 366 } else { 365 };
-        if days < year_days {
-            break;
-        }
-        days -= year_days;
-        year += 1;
-    }
-    let months = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let mut month = 1;
-    for (index, length) in months.iter().enumerate() {
-        let mut length = *length;
-        if index == 1 && is_leap(year) {
-            length += 1;
-        }
-        if days < length {
-            break;
-        }
-        days -= length;
-        month += 1;
-    }
-    (year, month, days + 1, hour, minute, second)
-}
-
-/// Whether `year` is a leap year.
-fn is_leap(year: u64) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 /// A header value, or an error when it is not a valid header.
@@ -1148,28 +1036,33 @@ mod tests {
     }
 
     #[test]
-    fn the_canonical_query_encodes_each_component_once() {
-        // A continuation token the client already escaped is signed as its
-        // decoded value, encoded once: the same as the unescaped spelling.
-        let escaped = canonical_query("list-type=2&continuation-token=1%2Fabc%3D");
-        let plain = canonical_query("list-type=2&continuation-token=1/abc=");
-        assert_eq!(escaped, plain);
-        assert_eq!(escaped, "continuation-token=1%2Fabc%3D&list-type=2");
-        assert_eq!(canonical_query("prefix=a%20b"), "prefix=a%20b");
-    }
-
-    #[test]
-    fn the_signature_is_deterministic() {
-        let key = signing_key("minioadmin", "20261010", "us-east-1");
-        let first = hex::encode(key.clone().chain_update(b"request").finalize().into_bytes());
-        let second = hex::encode(
-            signing_key("minioadmin", "20261010", "us-east-1")
-                .chain_update(b"request")
-                .finalize()
-                .into_bytes(),
+    fn authorizer_signs_unsigned_payload_with_query_parameters() {
+        let cred = AwsCredential {
+            key_id: "minioadmin".to_owned(),
+            secret_key: "minioadmin".to_owned(),
+            token: None,
+        };
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("http://s3.example.test:9000/daimyo-qa?list-type=2&continuation-token=1%2Fabc%3D")
+            .body(HttpRequestBody::empty())
+            .unwrap();
+        AwsAuthorizer::new(&cred, "s3", "us-east-1")
+            .with_sign_payload(false)
+            .try_authorize(&mut req, None)
+            .unwrap();
+        assert_eq!(
+            req.headers().get("x-amz-content-sha256").unwrap(),
+            "UNSIGNED-PAYLOAD"
         );
-        assert_eq!(first, second);
-        assert_ne!(first, hex::encode(Sha256::digest(b"request")));
+        let auth = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=minioadmin/"));
+        assert!(auth.contains("/us-east-1/s3/aws4_request"));
     }
 
     #[test]

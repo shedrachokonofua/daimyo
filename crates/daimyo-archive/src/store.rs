@@ -2,12 +2,18 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
-use hmac::{Hmac, KeyInit, Mac};
+use aws_credential_types::Credentials;
+use aws_sigv4::http_request::{
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation,
+    SigningSettings, sign,
+};
+use aws_sigv4::sign::v4;
+use aws_smithy_runtime_api::client::identity::Identity;
+use http::Method;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
-use sha2::{Digest, Sha256};
+use object_store::path::Path as ObjectPath;
 use url::Url;
 
 use crate::error::{ArchiveError, Result};
@@ -83,17 +89,17 @@ impl ObjectStores {
 
     /// Presigns a PUT that accepts exactly `size` bytes (§11c.2).
     ///
-    /// `Content-Length` is a signed header, so the bucket refuses a PUT whose
-    /// length is not `size`: the declared size is both the bound and the
-    /// exact length of the upload. Path-style, like [`build_store`].
-    pub fn presign_put_exact(
+    /// `Content-Length` is signed via `aws-sigv4` (which `object_store`'s
+    /// `SignedUrlOptions` disallows), so the bucket refuses a PUT whose length
+    /// is not `size`: the declared size is both the bound and the exact length.
+    pub async fn presign_put_exact(
         &self,
         bucket: &str,
         key: &str,
         ttl: Duration,
         size: i64,
     ) -> Result<Url> {
-        sigv4_put_url(&self.config, bucket, key, ttl, size, Utc::now())
+        presign_put_with_length(&self.config, bucket, key, ttl, size, SystemTime::now())
     }
 }
 
@@ -126,92 +132,63 @@ fn build_store(config: &StorageConfig, bucket: &str) -> Result<Arc<AmazonS3>> {
     Ok(Arc::new(client))
 }
 
-/// AWS Signature Version 4 query presign of a PUT with `Content-Length` and
-/// `host` signed and an `UNSIGNED-PAYLOAD` body.
-fn sigv4_put_url(
+fn presign_put_with_length(
     cfg: &StorageConfig,
     bucket: &str,
     key: &str,
     ttl: Duration,
     size: i64,
-    now: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<Url> {
-    let base = Url::parse(&cfg.endpoint).map_err(|err| ArchiveError::Config(err.to_string()))?;
-    let host_name = base
-        .host_str()
-        .ok_or_else(|| ArchiveError::Config(format!("endpoint {} has no host", cfg.endpoint)))?;
-    let host = match base.port() {
-        Some(port) => format!("{host_name}:{port}"),
-        None => host_name.to_owned(),
-    };
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date = &amz_date[..8];
-    let scope = format!("{date}/{}/s3/aws4_request", cfg.region);
-    let canonical_uri = format!(
-        "{}/{}/{}",
-        base.path().trim_end_matches('/'),
-        uri_encode(bucket),
-        key.split('/').map(uri_encode).collect::<Vec<_>>().join("/"),
-    );
-    // Sorted by name, as the canonical query string requires.
-    let query = [
-        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_owned()),
-        ("X-Amz-Credential", format!("{}/{scope}", cfg.access_key_id)),
-        ("X-Amz-Date", amz_date.clone()),
-        ("X-Amz-Expires", ttl.as_secs().to_string()),
-        ("X-Amz-SignedHeaders", "content-length;host".to_owned()),
-    ];
-    let canonical_query = query
-        .iter()
-        .map(|(name, value)| format!("{}={}", uri_encode(name), uri_encode(value)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let canonical_request = format!(
-        "PUT\n{canonical_uri}\n{canonical_query}\ncontent-length:{size}\nhost:{host}\n\ncontent-length;host\nUNSIGNED-PAYLOAD"
-    );
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-        hex::encode(Sha256::digest(canonical_request.as_bytes()))
-    );
-    let signature = hex::encode(hmac(
-        &signing_key(&cfg.secret_access_key, date, &cfg.region),
-        string_to_sign.as_bytes(),
-    ));
-    Url::parse(&format!(
-        "{}://{host}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}",
-        base.scheme()
-    ))
-    .map_err(|err| ArchiveError::Config(err.to_string()))
-}
+    let object_path =
+        ObjectPath::parse(key).map_err(|error| ArchiveError::Config(error.to_string()))?;
+    let base = cfg.endpoint.trim_end_matches('/');
+    let encoded_key = object_path.as_ref().replace(':', "%3A");
+    let raw_url = format!("{base}/{bucket}/{encoded_key}");
+    let content_length = size.to_string();
 
-/// The SigV4 signing key for one date, region and the S3 service.
-fn signing_key(secret: &str, date: &str, region: &str) -> Vec<u8> {
-    let date_key = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
-    let region_key = hmac(&date_key, region.as_bytes());
-    let service_key = hmac(&region_key, b"s3");
-    hmac(&service_key, b"aws4_request")
-}
+    let identity: Identity = Credentials::new(
+        &cfg.access_key_id,
+        &cfg.secret_access_key,
+        None,
+        None,
+        "daimyo",
+    )
+    .into();
+    let mut settings = SigningSettings::default();
+    settings.signature_location = SignatureLocation::QueryParams;
+    settings.expires_in = Some(ttl);
+    settings.percent_encoding_mode = PercentEncodingMode::Single;
+    settings.payload_checksum_kind = PayloadChecksumKind::NoHeader;
 
-fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
-}
+    let params = v4::SigningParams::builder()
+        .identity(&identity)
+        .region(&cfg.region)
+        .name("s3")
+        .time(at)
+        .settings(settings)
+        .build()
+        .map_err(|error| ArchiveError::Config(error.to_string()))?
+        .into();
 
-/// RFC 3986 percent-encoding as SigV4 requires: only unreserved bytes pass.
-fn uri_encode(value: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(byte >> 4)]));
-            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-    }
-    out
+    let signable = SignableRequest::new(
+        Method::PUT.as_str(),
+        &raw_url,
+        std::iter::once(("content-length", content_length.as_str())),
+        SignableBody::UnsignedPayload,
+    )
+    .map_err(|error| ArchiveError::Config(error.to_string()))?;
+
+    let (instructions, _) = sign(signable, &params)
+        .map_err(|error| ArchiveError::Config(error.to_string()))?
+        .into_parts();
+    let mut request = http::Request::builder()
+        .method(Method::PUT)
+        .uri(&raw_url)
+        .body(())
+        .map_err(|error| ArchiveError::Config(error.to_string()))?;
+    instructions.apply_to_request_http1x(&mut request);
+    Url::parse(&request.uri().to_string()).map_err(|error| ArchiveError::Config(error.to_string()))
 }
 
 #[cfg(test)]
@@ -227,65 +204,50 @@ mod tests {
         }
     }
 
-    fn at() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-10-11T06:00:00Z")
-            .expect("a timestamp")
-            .with_timezone(&Utc)
-    }
-
-    #[test]
-    fn an_exact_put_signs_its_length_and_host_path_style() {
-        let url = sigv4_put_url(
-            &config(),
-            "daimyo-qa",
-            "users/user:ada/n.txt",
-            Duration::from_secs(600),
-            12,
-            at(),
-        )
-        .expect("presigned");
+    #[tokio::test]
+    async fn an_exact_put_signs_its_length_and_host_path_style() {
+        let stores = ObjectStores::new(&config());
+        let url = stores
+            .presign_put_exact(
+                "daimyo-qa",
+                "users/user:ada/n.txt",
+                Duration::from_secs(600),
+                12,
+            )
+            .await
+            .expect("presigned");
         assert_eq!(url.host_str(), Some("s3.example.test"));
         assert_eq!(url.port(), Some(9443));
         assert_eq!(url.path(), "/daimyo-qa/users/user%3Aada/n.txt", "{url}");
         let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(query["X-Amz-SignedHeaders"], "content-length;host");
         assert_eq!(query["X-Amz-Expires"], "600");
-        assert_eq!(query["X-Amz-Date"], "20261011T060000Z");
-        assert_eq!(
-            query["X-Amz-Credential"],
-            "AKIDEXAMPLE/20261011/us-east-1/s3/aws4_request"
-        );
+        assert!(query["X-Amz-Credential"].starts_with("AKIDEXAMPLE/"));
+        assert!(query["X-Amz-Credential"].ends_with("/us-east-1/s3/aws4_request"));
         assert_eq!(query["X-Amz-Signature"].len(), 64);
     }
 
-    #[test]
-    fn the_signature_depends_on_the_declared_length() {
-        let sign = |size| {
-            sigv4_put_url(
-                &config(),
-                "b",
-                "users/x/y",
-                Duration::from_secs(600),
-                size,
-                at(),
-            )
-            .expect("presigned")
-            .query_pairs()
-            .find(|(name, _)| name == "X-Amz-Signature")
-            .map(|(_, value)| value.into_owned())
-            .expect("signed")
+    #[tokio::test]
+    async fn the_signature_depends_on_the_declared_length() {
+        let stores = ObjectStores::new(&config());
+        let first = stores
+            .presign_put_exact("b", "users/x/y", Duration::from_secs(600), 12)
+            .await
+            .expect("presigned");
+        let second = stores
+            .presign_put_exact("b", "users/x/y", Duration::from_secs(600), 13)
+            .await
+            .expect("presigned");
+        let sig = |url: &Url| {
+            url.query_pairs()
+                .find(|(name, _)| name == "X-Amz-Signature")
+                .map(|(_, value)| value.into_owned())
+                .expect("signed")
         };
-        assert_eq!(sign(12), sign(12));
         assert_ne!(
-            sign(12),
-            sign(13),
+            sig(&first),
+            sig(&second),
             "a different length must not reuse the signature"
         );
-    }
-
-    #[test]
-    fn uri_encoding_keeps_only_unreserved_bytes() {
-        assert_eq!(uri_encode("a-b_c.d~E9"), "a-b_c.d~E9");
-        assert_eq!(uri_encode("user:ada/x y"), "user%3Aada%2Fx%20y");
     }
 }

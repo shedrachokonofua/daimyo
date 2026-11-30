@@ -35,12 +35,13 @@ thiserror.workspace = true
 # Selects the workspace-wide rustls crypto provider (aws-lc-rs) at startup.
 rustls = { workspace = true, features = ["aws-lc-rs", "std", "tls12"] }
 sha2.workspace = true
-hmac.workspace = true
 hex.workspace = true
 rustix.workspace = true
 tar.workspace = true
 zstd.workspace = true
 daimyo-archive.workspace = true
+daimyo-workload.workspace = true
+object_store.workspace = true
 reqwest.workspace = true
 # `daimyo-sidecar conformance`: the kit's fake upstreams (§13.7).
 axum.workspace = true

@@ -44,6 +44,7 @@ daimyo-api = { path = "crates/daimyo-api", version = "0.1.0" }
 daimyo-archive = { path = "crates/daimyo-archive", version = "0.1.0" }
 daimyo-conformance = { path = "crates/daimyo-conformance", version = "0.1.0" }
 daimyo-telemetry = { path = "crates/daimyo-telemetry", version = "0.1.0" }
+daimyo-workload = { path = "crates/daimyo-workload", version = "0.1.0" }
 daimyo-sidecar = { path = "bins/daimyo-sidecar", version = "0.1.0" }
 
 # --- molecule (SPEC-0003): the wasm agent host the molecule runner embeds ---
@@ -203,6 +204,9 @@ rust_decimal = { version = "1.37.1", features = ["db-postgres"] }
 
 # --- object storage --------------------------------------------------------
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+aws-sigv4 = { version = "1", default-features = false, features = ["http1", "sign-http"] }
+aws-credential-types = "1"
+aws-smithy-runtime-api = "1"
 toml = { version = "0.9.8", features = ["parse"] }
 
 # --- test-only -------------------------------------------------------------
