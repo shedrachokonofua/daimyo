@@ -1,6 +1,6 @@
 # Daimyo
 
-**A self-hosted control plane for running AI agents on your own Kubernetes cluster, with credentials kept outside every agent.**
+**A self-hosted control plane for running AI agents on your own Kubernetes cluster.**
 
 Daimyo runs on your Kubernetes cluster. You declare an agent as a Kubernetes resource: what it runs, which operations it offers, and what it may reach. Daimyo then runs it in isolation, hands it only scoped, short-lived access, pauses risky tool calls for human approval, and writes every state change and authorization decision to an audit log. It covers the ground a managed service such as AWS Bedrock AgentCore covers, on infrastructure you own.
 
@@ -57,12 +57,12 @@ daimyoctl run acme/backend/reviewer.review -f input.json --follow
 
 ## What it does
 
-- **Keeps credentials out of agents.** Model keys, Git tokens, MCP credentials, HTTP secrets, S3 access, and Kubernetes ServiceAccounts never enter the agent's container or memory. The agent talks to a local proxy, and the proxy attaches the real credential. A prompt-injected agent can't leak a key it never had.
 - **Lets you choose each agent's sandbox.** Set `harness.kind` to give an agent its own Kata microVM with a full Linux environment, or to run it as a WebAssembly component on a shared [Molecule](https://github.com/shedrachokonofua/molecule) pool. Callers and tool policies are the same either way, but Molecule agents support fewer grant types (see [Where an agent runs](#where-an-agent-runs)).
 - **Separates orgs from each other.** Each org gets its own Kubernetes namespaces, PostgreSQL row-level security, NATS account, OIDC issuer, and Cedar authorization policies.
 - **Puts people in the loop.** Tool policy rules decide `allow`, `ask`, or `deny` for each call. An `ask` call waits until a person approves it. Workflows can include approval steps with forms.
 - **Survives crashes.** Tasks, multi-turn sessions, and multi-step workflows are stored in PostgreSQL and resume after a restart. Idle sessions are archived to S3 and woken on the next message.
 - **Speaks standard protocols.** REST with SSE (OpenAPI 3.1), an MCP `2026-07-28` server, and A2A `0.3.0`.
+- **Keeps credentials out of agents.** Model keys, Git tokens, MCP credentials, HTTP secrets, S3 access, and Kubernetes ServiceAccounts never enter the agent's container or memory. The agent talks to a local proxy, and the proxy attaches the real credential. A prompt-injected agent can't leak a key it never had.
 - **Leaves a trail you can verify.** Every state change and authorization decision goes into a per-org hash-chained audit log. Completed tasks are fingerprinted and archived for offline evaluation.
 
 ### Is it for you?
