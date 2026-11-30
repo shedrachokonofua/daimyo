@@ -486,6 +486,74 @@ impl CompiledRevision {
     pub fn config_version(&self) -> u32 {
         self.config.as_ref().map_or(0, |config| config.version)
     }
+
+    /// Whether `model` is allowed by at least one `model` grant of this revision.
+    pub fn allows_model(&self, model: &str) -> bool {
+        self.grants
+            .iter()
+            .filter_map(|grant| grant.model.as_ref())
+            .any(|grant| grant.models.iter().any(|alias| alias == model))
+    }
+
+    /// Effective model alias for a harness task under the precedence cascade:
+    /// `agent.harness.model` <- `operation.harness.model` <- `task_model`.
+    /// Returns `None` for non-harness (image) revisions.
+    pub fn effective_harness_model(
+        &self,
+        operation: &OperationName,
+        task_model: Option<&str>,
+    ) -> Option<String> {
+        self.harness?;
+        let harness = self.config_contents.get("harness")?;
+        if let Some(model) = task_model {
+            return Some(model.to_owned());
+        }
+        let op_model = harness
+            .get("operations")
+            .and_then(Value::as_array)
+            .and_then(|ops| {
+                ops.iter()
+                    .find(|op| op.get("name").and_then(Value::as_str) == Some(operation.as_str()))
+            })
+            .and_then(|op| op.get("harness"))
+            .and_then(|ov| ov.get("model"))
+            .and_then(Value::as_str);
+        op_model
+            .or_else(|| harness.get("model").and_then(Value::as_str))
+            .map(str::to_owned)
+    }
+
+    /// Narrowed LiteLLM model list for a harness task:
+    /// `[effective_model, ...harness.models.{small,subagent,compaction}]`
+    /// deduplicated in order. Returns `None` for image agents (which keep
+    /// their full declared grant model list untouched).
+    pub fn harness_narrowed_models(
+        &self,
+        operation: &OperationName,
+        task_model: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let effective = self.effective_harness_model(operation, task_model)?;
+        let mut models = Vec::new();
+        if self.allows_model(&effective) {
+            models.push(effective);
+        }
+        if let Some(slots) = self
+            .config_contents
+            .get("harness")
+            .and_then(|h| h.get("models"))
+            .and_then(Value::as_object)
+        {
+            for slot in ["small", "subagent", "compaction"] {
+                if let Some(alias) = slots.get(slot).and_then(Value::as_str)
+                    && self.allows_model(alias)
+                    && !models.iter().any(|existing| existing == alias)
+                {
+                    models.push(alias.to_owned());
+                }
+            }
+        }
+        Some(models)
+    }
 }
 
 /// Compiles `agent` against `bundle_contents` (§6.2, §6.3).
@@ -615,6 +683,15 @@ pub async fn compile_revision(
                 ConditionReason::PromptTemplateWithoutHarness,
                 format!(
                     "operation {} sets promptTemplate, which only harness agents use",
+                    operation.name
+                ),
+            ));
+        }
+        if agent.harness.is_none() && operation.harness.is_some() {
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                format!(
+                    "operation {} sets harness overrides, which only harness agents support",
                     operation.name
                 ),
             ));
@@ -1500,6 +1577,7 @@ mod tests {
                 output_schema: Some(SchemaRef::Inline(schema().into())),
                 deadline: Some(Duration::parse("45m").unwrap()),
                 prompt_template: None,
+                harness: None,
             }],
             config: Some(ConfigRef {
                 bundle: "marrow".to_owned(),
@@ -2880,6 +2958,179 @@ mod tests {
                 .message
                 .contains("harness.reasoningEffort is not supported")),
             "{failure:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn operation_harness_overrides_validate_render_fingerprint_and_narrow_models() {
+        let mut spec = molecule_agent();
+        spec.grants[0].model.as_mut().unwrap().models = vec![
+            "moira/frontier".to_owned(),
+            "moira/strong".to_owned(),
+            "moira/balanced".to_owned(),
+        ];
+        spec.harness.as_mut().unwrap().model = "moira/strong".to_owned();
+        spec.harness.as_mut().unwrap().skills = vec!["shared".to_owned()];
+        spec.config = Some(ConfigRef {
+            bundle: "skills-bundle".to_owned(),
+            version: 1,
+        });
+        spec.operations = vec![
+            OperationSpec {
+                name: OperationName::new("default-op").unwrap(),
+                input_schema: None,
+                output_schema: None,
+                deadline: None,
+                prompt_template: None,
+                harness: None,
+            },
+            OperationSpec {
+                name: OperationName::new("deep-op").unwrap(),
+                input_schema: None,
+                output_schema: None,
+                deadline: None,
+                prompt_template: None,
+                harness: Some(daimyo_types::crd::OperationHarnessOverride {
+                    model: Some("moira/frontier".to_owned()),
+                    reasoning_effort: Some("high".to_owned()),
+                    temperature: Some(0.2),
+                    max_turns: Some(12),
+                    skills: Some(vec!["deep-only".to_owned()]),
+                }),
+            },
+        ];
+
+        let bundle = json!({"files": {
+            "skills/shared/SKILL.md": "# shared",
+            "skills/deep-only/SKILL.md": "# deep",
+        }});
+        let images =
+            HarnessImages::from([(HarnessKind::Molecule, format!("molecule-agent@{DIGEST}"))]);
+
+        let compiled =
+            compile_revision(&spec, Some(&bundle), &InMemorySchemas::new(), &images, &[])
+                .await
+                .expect("valid operation harness overrides compile");
+
+        assert_eq!(
+            compiled.config_contents["harness"]["defaultSkills"],
+            json!(["shared"])
+        );
+        assert!(compiled.config_contents["harness"]["skills"]["deep-only"].is_object());
+        let ops = compiled.config_contents["harness"]["operations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(ops[1]["name"], "deep-op");
+        assert_eq!(ops[1]["harness"]["model"], "moira/frontier");
+        assert_eq!(ops[1]["harness"]["reasoningEffort"], "high");
+        assert_eq!(ops[1]["harness"]["temperature"], json!(0.2));
+        assert_eq!(ops[1]["harness"]["maxTurns"], 12);
+        assert_eq!(ops[1]["harness"]["skills"], json!(["deep-only"]));
+
+        // Precedence cascade & model narrowing.
+        let default_op = OperationName::new("default-op").unwrap();
+        let deep_op = OperationName::new("deep-op").unwrap();
+        assert_eq!(
+            compiled
+                .effective_harness_model(&default_op, None)
+                .as_deref(),
+            Some("moira/strong")
+        );
+        assert_eq!(
+            compiled.effective_harness_model(&deep_op, None).as_deref(),
+            Some("moira/frontier")
+        );
+        assert_eq!(
+            compiled
+                .effective_harness_model(&deep_op, Some("moira/balanced"))
+                .as_deref(),
+            Some("moira/balanced")
+        );
+        assert_eq!(
+            compiled.harness_narrowed_models(&deep_op, Some("moira/balanced")),
+            Some(vec!["moira/balanced".to_owned()])
+        );
+
+        // Changing operation harness override bumps fingerprint.
+        let mut bumped = spec.clone();
+        bumped.operations[1].harness.as_mut().unwrap().temperature = Some(0.5);
+        let compiled_bumped = compile_revision(
+            &bumped,
+            Some(&bundle),
+            &InMemorySchemas::new(),
+            &images,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_ne!(compiled.content_hash, compiled_bumped.content_hash);
+
+        // Image agent setting operations[].harness fails with HarnessUnsupported.
+        let mut image_spec = agent(&format!("registry.example/marrow@{DIGEST}"));
+        image_spec.operations[0].harness = Some(daimyo_types::crd::OperationHarnessOverride {
+            model: Some("moira/strong".to_owned()),
+            ..Default::default()
+        });
+        let err = compile(&image_spec).await.unwrap_err();
+        assert!(has_reason(&err, reason::HARNESS_UNSUPPORTED), "{err:?}");
+
+        // Ungranted op.harness.model fails with HarnessModelNotGranted.
+        let mut ungranted = spec.clone();
+        ungranted.operations[1].harness.as_mut().unwrap().model = Some("moira/secret".to_owned());
+        let err = compile_revision(
+            &ungranted,
+            Some(&bundle),
+            &InMemorySchemas::new(),
+            &images,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            has_reason(&err, reason::HARNESS_MODEL_NOT_GRANTED),
+            "{err:?}"
+        );
+
+        // Missing op.harness.skills fails with SkillInvalid.
+        let mut missing_skill = spec.clone();
+        missing_skill.operations[1].harness.as_mut().unwrap().skills =
+            Some(vec!["nope".to_owned()]);
+        let err = compile_revision(
+            &missing_skill,
+            Some(&bundle),
+            &InMemorySchemas::new(),
+            &images,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(has_reason(&err, reason::SKILL_INVALID), "{err:?}");
+
+        // Non-molecule harness refuses op.harness.temperature & op.harness.reasoningEffort.
+        let mut claude = harness_agent();
+        claude.operations = vec![OperationSpec {
+            name: OperationName::new("ask").unwrap(),
+            input_schema: None,
+            output_schema: None,
+            deadline: None,
+            prompt_template: None,
+            harness: Some(daimyo_types::crd::OperationHarnessOverride {
+                temperature: Some(0.1),
+                reasoning_effort: Some("high".to_owned()),
+                ..Default::default()
+            }),
+        }];
+        let err = compile(&claude).await.unwrap_err();
+        assert!(
+            err.iter()
+                .any(|c| c.reason == reason::HARNESS_UNSUPPORTED
+                    && c.message.contains("temperature")),
+            "{err:?}"
+        );
+        assert!(
+            err.iter().any(|c| c.reason == reason::HARNESS_UNSUPPORTED
+                && c.message.contains("reasoningEffort")),
+            "{err:?}"
         );
     }
 }

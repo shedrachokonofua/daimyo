@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call FROM tasks WHERE session_id = $1 ORDER BY created_at, id",
+  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call, model, reasoning_effort FROM tasks WHERE session_id = $1 ORDER BY created_at, id",
   "describe": {
     "columns": [
       {
@@ -398,6 +398,28 @@
             "name": "background_call"
           }
         }
+      },
+      {
+        "ordinal": 36,
+        "name": "model",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "model"
+          }
+        }
+      },
+      {
+        "ordinal": 37,
+        "name": "reasoning_effort",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "reasoning_effort"
+          }
+        }
       }
     ],
     "parameters": {
@@ -441,8 +463,10 @@
       true,
       true,
       true,
-      false
+      false,
+      true,
+      true
     ]
   },
-  "hash": "b4f1d213c4f05f3a9bf4f5da3d3ba765099189bcb0fc3bf64495e3e8498ccd77"
+  "hash": "41f362aced1f88e244a487d0308dca33efc4c4bec0707ff9cf8677481ec1bc6d"
 }

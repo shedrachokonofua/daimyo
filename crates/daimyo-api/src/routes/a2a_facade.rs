@@ -500,6 +500,8 @@ async fn send_message(
         outcome: None,
         background: false,
         parent_tool_call_id: None,
+        model: None,
+        reasoning_effort: None,
     };
     let task = match state.admission().create_task(principal, &request).await {
         Ok(view) => view,

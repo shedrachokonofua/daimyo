@@ -760,6 +760,8 @@ impl Conformance {
                 trigger: TriggerInfo::new(TriggerKind::Api, "user:conformance"),
                 session: None,
                 resume: None,
+                model: None,
+                reasoning_effort: None,
             },
         }
     }

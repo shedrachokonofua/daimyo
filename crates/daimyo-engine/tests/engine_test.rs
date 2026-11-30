@@ -687,6 +687,8 @@ impl Harness {
             outcome: None,
             background: false,
             parent_tool_call_id: None,
+            model: None,
+            reasoning_effort: None,
         }
     }
 

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE tasks\n        SET lease_owner = $1, lease_expires_at = $2, updated_at = now()\n        WHERE id IN (\n            SELECT id\n            FROM tasks\n            WHERE state = $3 AND deadline > now() AND session_id IS NULL\n              AND (lease_expires_at IS NULL OR lease_expires_at < now())\n            ORDER BY id\n            FOR UPDATE SKIP LOCKED\n            LIMIT $4\n        )\n        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,\n                  input, result, blocked, trigger, principal, act, deadline, lease_owner,\n                  lease_expires_at, backend_handle, session_id, created_at, updated_at,\n                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call\n        ",
+  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call, model, reasoning_effort FROM tasks WHERE session_id = $1 AND state = 'running' AND superseded_at IS NULL LIMIT 1 FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -398,14 +398,33 @@
             "name": "background_call"
           }
         }
+      },
+      {
+        "ordinal": 36,
+        "name": "model",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "model"
+          }
+        }
+      },
+      {
+        "ordinal": 37,
+        "name": "reasoning_effort",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "reasoning_effort"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Timestamptz",
-        "Text",
-        "Int8"
+        "Text"
       ]
     },
     "nullable": [
@@ -444,8 +463,10 @@
       true,
       true,
       true,
-      false
+      false,
+      true,
+      true
     ]
   },
-  "hash": "2211aaa6683009d3cf13533926528b095833342f932f8d9b7151d68ea2d04d9b"
+  "hash": "909b33da0d5ffc8ab8b1595c31a0a9dd6f32b3564485bdbb7ceb73e535b973d8"
 }

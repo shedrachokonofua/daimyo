@@ -31,6 +31,10 @@ pub struct HarnessDoc {
     /// Skill name -> (relative path -> text).
     #[serde(default)]
     pub skills: BTreeMap<String, BTreeMap<String, String>>,
+    /// Agent-level default skill names when operations introduce extra
+    /// operation-scoped skills into `skills`.
+    #[serde(default)]
+    pub default_skills: Option<Vec<String>>,
     /// The built-in tool groups.
     #[serde(default)]
     pub tools: daimyo_types::crd::HarnessTools,
@@ -77,6 +81,28 @@ pub struct Operation {
     /// CEL over `input` producing the prompt.
     #[serde(default)]
     pub prompt_template: Option<String>,
+    /// Static per-operation harness overrides.
+    #[serde(default)]
+    pub harness: Option<daimyo_types::crd::OperationHarnessOverride>,
+}
+
+/// Resolved effective harness settings for one turn under the precedence
+/// cascade `agent.harness <- operation.harness <- task.{model, reasoningEffort}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectiveHarness {
+    /// Effective model alias.
+    pub model: String,
+    /// Effective reasoning effort, when set.
+    pub reasoning_effort: Option<String>,
+    /// Effective sampling temperature, when set.
+    pub temperature: Option<f64>,
+    /// Effective max model turns, when set.
+    pub max_turns: Option<u32>,
+    /// Effective skills map (`skill -> (relative path -> text)`).
+    pub skills: BTreeMap<String, BTreeMap<String, String>>,
+    /// Whether the effective skills differ from the run's full `doc.skills`
+    /// directory (requiring a narrowed per-operation skills directory).
+    pub narrowed_skills: bool,
 }
 
 impl HarnessDoc {
@@ -100,6 +126,49 @@ impl HarnessDoc {
         self.operations
             .iter()
             .find(|operation| operation.name == name)
+    }
+
+    /// Resolves effective settings for `operation` + `task` using the cascade
+    /// `agent.harness <- operation.harness <- task.{model, reasoningEffort}`.
+    pub fn effective(
+        &self,
+        operation: &Operation,
+        task: &daimyo_types::contract::TaskContext,
+    ) -> EffectiveHarness {
+        let ov = operation.harness.as_ref();
+        let model = task
+            .model
+            .clone()
+            .or_else(|| ov.and_then(|o| o.model.clone()))
+            .unwrap_or_else(|| self.model.clone());
+        let reasoning_effort = task
+            .reasoning_effort
+            .clone()
+            .or_else(|| ov.and_then(|o| o.reasoning_effort.clone()))
+            .or_else(|| self.reasoning_effort.clone());
+        let temperature = ov.and_then(|o| o.temperature).or(self.temperature);
+        let max_turns = ov.and_then(|o| o.max_turns).or(self.max_turns);
+        let selected_names = ov
+            .and_then(|o| o.skills.as_deref())
+            .or(self.default_skills.as_deref());
+        let (skills, narrowed_skills) = match selected_names {
+            Some(names) => {
+                let filtered: BTreeMap<String, BTreeMap<String, String>> = names
+                    .iter()
+                    .filter_map(|name| self.skills.get(name).map(|f| (name.clone(), f.clone())))
+                    .collect();
+                (filtered, true)
+            }
+            None => (self.skills.clone(), false),
+        };
+        EffectiveHarness {
+            model,
+            reasoning_effort,
+            temperature,
+            max_turns,
+            skills,
+            narrowed_skills,
+        }
     }
 
     /// Whether the file tools are on: molecule's `tools` action space, else
@@ -497,6 +566,7 @@ mod tests {
             output_schema: None,
             structured: false,
             prompt_template: None,
+            harness: None,
         }
     }
 
@@ -807,5 +877,85 @@ mod tests {
         .unwrap();
         assert_eq!(without_dials.temperature, None);
         assert_eq!(without_dials.reasoning_effort, None);
+    }
+
+    #[test]
+    fn effective_cascades_agent_operation_and_task_overrides_and_narrows_skills() {
+        let doc = HarnessDoc::from_bundle(&json!({
+            "harness": {
+                "kind": "molecule",
+                "model": "moira/strong",
+                "temperature": 0.4,
+                "reasoningEffort": "medium",
+                "maxTurns": 20,
+                "tools": {"bash": false, "files": false, "web": false},
+                "skills": {
+                    "base": {"SKILL.md": "# base"},
+                    "deep": {"SKILL.md": "# deep"}
+                },
+                "defaultSkills": ["base"],
+                "operations": [
+                    { "name": "plain" },
+                    {
+                        "name": "deep",
+                        "harness": {
+                            "model": "moira/frontier",
+                            "reasoningEffort": "high",
+                            "temperature": 0.1,
+                            "maxTurns": 8,
+                            "skills": ["deep"]
+                        }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let task_plain = daimyo_types::contract::TaskContext {
+            id: daimyo_types::ids::TaskId::generate(),
+            org: daimyo_types::ids::OrgName::new("seven30").unwrap(),
+            project: daimyo_types::ids::ProjectName::new("foundry").unwrap(),
+            agent: daimyo_types::ids::AgentName::new("forecaster").unwrap(),
+            revision: daimyo_types::ids::RevisionId::from_number(1).unwrap(),
+            config_version: 1,
+            deadline: chrono::Utc::now() + chrono::TimeDelta::minutes(5),
+            trigger: daimyo_types::task::TriggerInfo::new(
+                daimyo_types::task::TriggerKind::Api,
+                "user:test",
+            ),
+            session: None,
+            resume: None,
+            model: None,
+            reasoning_effort: None,
+        };
+
+        let eff_plain = doc.effective(&doc.operations[0], &task_plain);
+        assert_eq!(eff_plain.model, "moira/strong");
+        assert_eq!(eff_plain.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(eff_plain.temperature, Some(0.4));
+        assert_eq!(eff_plain.max_turns, Some(20));
+        assert_eq!(
+            eff_plain.skills.keys().cloned().collect::<Vec<_>>(),
+            vec!["base".to_owned()]
+        );
+
+        let eff_deep = doc.effective(&doc.operations[1], &task_plain);
+        assert_eq!(eff_deep.model, "moira/frontier");
+        assert_eq!(eff_deep.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(eff_deep.temperature, Some(0.1));
+        assert_eq!(eff_deep.max_turns, Some(8));
+        assert_eq!(
+            eff_deep.skills.keys().cloned().collect::<Vec<_>>(),
+            vec!["deep".to_owned()]
+        );
+
+        let mut task_override = task_plain;
+        task_override.model = Some("moira/balanced".to_owned());
+        task_override.reasoning_effort = Some("low".to_owned());
+        let eff_task = doc.effective(&doc.operations[1], &task_override);
+        assert_eq!(eff_task.model, "moira/balanced");
+        assert_eq!(eff_task.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(eff_task.temperature, Some(0.1));
+        assert_eq!(eff_task.max_turns, Some(8));
     }
 }

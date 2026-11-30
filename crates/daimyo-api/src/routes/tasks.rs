@@ -106,6 +106,8 @@ pub async fn create_task(
         outcome,
         background: body.background.unwrap_or(false),
         parent_tool_call_id: body.parent_tool_call_id,
+        model: body.model,
+        reasoning_effort: body.reasoning_effort,
     };
     match state.admission().create_task(&principal, &request).await {
         Ok(task) => (StatusCode::OK, Json(task_doc(&task))).into_response(),
@@ -571,6 +573,8 @@ pub(super) fn task_doc(view: &TaskView) -> TaskDoc {
         turn: view.turn,
         parent_turn: view.parent_turn,
         parent_task_id: view.parent_task_id.clone(),
+        model: view.model.clone(),
+        reasoning_effort: view.reasoning_effort.clone(),
     }
 }
 

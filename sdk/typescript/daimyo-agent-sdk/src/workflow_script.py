@@ -129,9 +129,11 @@ async def execute(payload):
                 f"agent ref {json.dumps(ref)} is not <agent>/<operation> or <project>/<agent>/<operation>"
             )
         call = {"kind": "agent", "agent": agent_name, "operation": operation, "input": args}
-        for name in ("endpoint", "timeout"):
-            if name in opts:
+        for name in ("endpoint", "timeout", "model", "reasoningEffort"):
+            if name in opts and opts[name] is not None:
                 call[name] = opts[name]
+        if "reasoningEffort" not in call and opts.get("reasoning_effort") is not None:
+            call["reasoningEffort"] = opts["reasoning_effort"]
         return report(opts.get("key"), call)
 
     async def parallel(thunks, opts=None, *, concurrency=None):

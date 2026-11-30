@@ -244,6 +244,8 @@ fn context() -> TaskContext {
         trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
         session: None,
         resume: None,
+        model: None,
+        reasoning_effort: None,
     }
 }
 fn mint_context(task: &TaskContext) -> MintContext {
@@ -257,6 +259,8 @@ fn mint_context(task: &TaskContext) -> MintContext {
         deadline: task.deadline,
         trigger: task.trigger.clone(),
         session: None,
+        effective_model: None,
+        narrowed_models: None,
     }
 }
 

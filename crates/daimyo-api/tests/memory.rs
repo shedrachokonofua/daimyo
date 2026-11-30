@@ -721,6 +721,7 @@ fn agent_spec(project: &str, operation: &str, mounts: &[MemoryMount]) -> AgentSp
             output_schema: Some(SchemaRef::Inline(json!({ "type": "object" }).into())),
             deadline: None,
             prompt_template: None,
+            harness: None,
         }],
         config: Some(ConfigRef {
             bundle: "marrow".to_owned(),
@@ -1442,6 +1443,8 @@ async fn a_task_a_spec_starts_holds_the_stores_the_spec_names() {
         outcome: None,
         background: false,
         parent_tool_call_id: None,
+        model: None,
+        reasoning_effort: None,
     };
     let mount = |store: &str, access: MemoryAccess| MemoryMount {
         store: store.to_owned(),
@@ -2737,6 +2740,8 @@ async fn a_session_turns_writes_are_attributed_to_the_session_and_turn() {
             turn: None,
             parent_turn: None,
             background_call: false,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await

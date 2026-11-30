@@ -150,6 +150,8 @@ fn context() -> MintContext {
         deadline: Utc::now() + chrono::Duration::minutes(30),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
         session: None,
+        effective_model: None,
+        narrowed_models: None,
     }
 }
 
@@ -201,6 +203,8 @@ async fn insert_task(
             turn: None,
             parent_turn: None,
             background_call: false,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await

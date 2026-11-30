@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE tasks\n        SET state = $2::text,\n            failure_reason = COALESCE($3::text, failure_reason),\n            result = COALESCE($4::jsonb, result),\n            blocked = COALESCE($5::jsonb, blocked),\n            backend_handle = COALESCE($6::jsonb, backend_handle),\n            lease_owner = COALESCE($7::text, lease_owner),\n            session_id = COALESCE($8::text, session_id),\n            failure_message = COALESCE($12::text, failure_message),\n            lease_expires_at = CASE\n                WHEN $9::timestamptz IS NULL THEN lease_expires_at ELSE $9::timestamptz\n            END,\n            updated_at = now(),\n            ended_at = CASE WHEN $10::boolean THEN now() ELSE ended_at END,\n            next_sequence = next_sequence + 1\n        WHERE id = $1 AND state = $11::text\n        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,\n                  input, result, blocked, trigger, principal, act, deadline, lease_owner,\n                  lease_expires_at, backend_handle, session_id, created_at, updated_at,\n                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call,\n                  next_sequence - 1 AS \"sequence!\"\n        ",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call, model, reasoning_effort\n        FROM tasks\n        WHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -401,24 +401,29 @@
       },
       {
         "ordinal": 36,
-        "name": "sequence!",
-        "type_info": "Int8",
-        "origin": "Expression"
+        "name": "model",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "model"
+          }
+        }
+      },
+      {
+        "ordinal": 37,
+        "name": "reasoning_effort",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "reasoning_effort"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Text",
-        "Text",
-        "Jsonb",
-        "Jsonb",
-        "Jsonb",
-        "Text",
-        "Text",
-        "Timestamptz",
-        "Bool",
-        "Text",
         "Text"
       ]
     },
@@ -459,8 +464,9 @@
       true,
       true,
       false,
-      null
+      true,
+      true
     ]
   },
-  "hash": "a422e781405196f1ebb18a4810793baeebdc6865b5e00a94c0782bbc2b56fcf0"
+  "hash": "76afd077b62b752e2f12844e50938844910f1cca23e32855437e771635a020f3"
 }

@@ -824,4 +824,50 @@ describe("daimyo strands harness", () => {
     expect(called[0]?.args).toEqual({ store: "healthy-planet" });
     expect(writeOrder).toEqual(["start:first", "end:first", "start:second", "end:second"]);
   }, 30_000);
+
+  test("operation harness overrides and task.model cascade to model calls and maxTurns", async () => {
+    fake = startFakeOpenAI(({ n }) =>
+      n <= 3
+        ? { kind: "tool", name: "shell", args: { command: "echo loop" } }
+        : { kind: "text", text: "done" },
+    );
+    const ws = mkdtempSync(join(tmpdir(), "daimyo-strands-override-"));
+    workspace = ws;
+    const agent = createStrandsAgent({
+      config: parseHarnessConfig({
+        harness: {
+          kind: "strands",
+          model: "moira/strong",
+          maxTurns: 10,
+          tools: { bash: true, files: false, web: false },
+          operations: [
+            {
+              name: "deep",
+              inputSchema: { type: "object" },
+              outputSchema: { type: "object" },
+              structured: false,
+              harness: { model: "moira/frontier", maxTurns: 1 },
+            },
+          ],
+        },
+      }),
+      workspace: ws,
+      modelBaseUrl: fake.url,
+      mcpServers: [],
+      env: { PATH: process.env["PATH"], HOME: ws },
+    });
+    cleanups.push(() => agent.shutdown());
+
+    // Operation override sets model to moira/frontier and caps maxTurns at 1.
+    const opOutcome = await runTask(agent, "deep", { prompt: "loop" });
+    expect(opOutcome.state).toBe("failed");
+    expect(JSON.stringify(opOutcome.terminal)).toContain("maxTurns 1");
+    expect(fake.calls()[0]?.body["model"]).toBe("moira/frontier");
+
+    // Per-task model overrides operation model.
+    const callsBefore = fake.calls().length;
+    const taskOutcome = await runSessionTask(agent, "deep", { prompt: "loop again" }, { model: "moira/balanced" });
+    expect(taskOutcome.state).toBe("failed");
+    expect(fake.calls()[callsBefore]?.body["model"]).toBe("moira/balanced");
+  }, 30_000);
 });

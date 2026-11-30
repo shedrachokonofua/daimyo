@@ -35,6 +35,10 @@ pub struct CreateTaskRequest {
     /// The memory stores the spec that starts the task names for it
     /// (SPEC-0004); empty when it names none.
     pub memory: Vec<daimyo_types::memory::MemoryMount>,
+    /// Optional bounded per-task model override.
+    pub model: Option<String>,
+    /// Optional bounded per-task reasoning effort override.
+    pub reasoning_effort: Option<String>,
 }
 
 /// The task an agent step created, or the one its idempotency key already had.

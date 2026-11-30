@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call\n        FROM tasks\n        WHERE state = ANY($1::text[])\n          AND session_id IS NULL\n          AND (\n                (lease_expires_at IS NOT NULL AND lease_expires_at < now())\n             OR (lease_expires_at IS NULL AND deadline < now())\n          )\n        ORDER BY lease_expires_at NULLS LAST\n        ",
+  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call, model, reasoning_effort FROM tasks WHERE session_id = $1 AND turn = $2",
   "describe": {
     "columns": [
       {
@@ -398,11 +398,34 @@
             "name": "background_call"
           }
         }
+      },
+      {
+        "ordinal": 36,
+        "name": "model",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "model"
+          }
+        }
+      },
+      {
+        "ordinal": 37,
+        "name": "reasoning_effort",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "reasoning_effort"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "TextArray"
+        "Text",
+        "Int4"
       ]
     },
     "nullable": [
@@ -441,8 +464,10 @@
       true,
       true,
       true,
-      false
+      false,
+      true,
+      true
     ]
   },
-  "hash": "928b52ebc86099635022d5925d7d9a3e7b1100b07ffb78cdd7af0550b66feb18"
+  "hash": "0f74b91e8d26bd6cb8907c8e5e787f0b23072eedd8be9f77fe09bdac0df277c8"
 }

@@ -263,6 +263,8 @@ fn grader_request(
         outcome: None,
         background: false,
         parent_tool_call_id: None,
+        model: None,
+        reasoning_effort: None,
     })
 }
 
@@ -493,6 +495,8 @@ async fn start_follow_up(
             outcome: Some(carried.clone()),
             background: false,
             parent_tool_call_id: None,
+            model: row.model.clone(),
+            reasoning_effort: row.reasoning_effort.clone(),
         })
     })
     .await

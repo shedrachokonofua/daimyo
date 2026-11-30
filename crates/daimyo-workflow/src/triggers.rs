@@ -409,6 +409,8 @@ impl TriggerConsumer {
                     endpoint: None,
                     idempotency_key: format!("{}/{agent}/{operation}", event.id),
                     trigger: TriggerInfo::new(TriggerKind::Trigger, principal.sub()),
+                    model: None,
+                    reasoning_effort: None,
                 },
             )
             .await

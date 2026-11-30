@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call FROM tasks WHERE session_id = $1 AND state = 'pending' ORDER BY created_at, id LIMIT 1",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call, model, reasoning_effort\n        FROM tasks\n        WHERE state = ANY($1::text[])\n          AND session_id IS NULL\n          AND (\n                (lease_expires_at IS NOT NULL AND lease_expires_at < now())\n             OR (lease_expires_at IS NULL AND deadline < now())\n          )\n        ORDER BY lease_expires_at NULLS LAST\n        ",
   "describe": {
     "columns": [
       {
@@ -398,11 +398,33 @@
             "name": "background_call"
           }
         }
+      },
+      {
+        "ordinal": 36,
+        "name": "model",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "model"
+          }
+        }
+      },
+      {
+        "ordinal": 37,
+        "name": "reasoning_effort",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "reasoning_effort"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "TextArray"
       ]
     },
     "nullable": [
@@ -441,8 +463,10 @@
       true,
       true,
       true,
-      false
+      false,
+      true,
+      true
     ]
   },
-  "hash": "7d8957d74b2fbbbb41f0ee97b47c101599bbc1edd2ca57a5ecb2830394d5b2de"
+  "hash": "24772ecefc838293709f8006a853bbb4a0a8b1171e404a1e2fc656874dc13c02"
 }

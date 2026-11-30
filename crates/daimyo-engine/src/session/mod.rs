@@ -1185,6 +1185,8 @@ async fn queue_turn(
             turn: None,
             parent_turn: None,
             background_call: false,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await

@@ -839,6 +839,8 @@ async fn fake_backend_serves_the_echo_agent() {
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
             session: None,
             resume: None,
+            model: None,
+            reasoning_effort: None,
         },
     };
     let mut stream = client.message_stream(&message).await.unwrap();

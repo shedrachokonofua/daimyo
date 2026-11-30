@@ -51,6 +51,15 @@ export type HarnessModelSlots = Partial<Record<HarnessModelSlot, string>>;
 /** The model slots, in declaration order. */
 export const MODEL_SLOTS: readonly HarnessModelSlot[] = ["small", "subagent", "compaction"];
 
+/** Per-operation harness overrides rendered from `OperationSpec.harness`. */
+export type OperationHarnessOverride = {
+  model?: string;
+  reasoningEffort?: string;
+  temperature?: number;
+  maxTurns?: number;
+  skills?: string[];
+};
+
 /** One served operation with its resolved schemas. */
 export type HarnessOperation = {
   name: string;
@@ -60,6 +69,8 @@ export type HarnessOperation = {
   structured: boolean;
   /** CEL over `input` producing the prompt; absent means `input.prompt`. */
   promptTemplate?: string;
+  /** Per-operation harness overrides layered over the agent-level harness defaults. */
+  harness?: OperationHarnessOverride;
 };
 
 /** How `systemPrompt` combines with the harness CLI's built-in prompt. */
@@ -79,6 +90,8 @@ export type HarnessConfig = {
   timezone?: string;
   /** Skill name → relative path → file text; each has a `SKILL.md`. */
   skills: Record<string, Record<string, string>>;
+  /** Agent-level default skills when operations introduce op-only skills. */
+  defaultSkills?: string[];
   /** omp task-agent definition name → markdown (`agents/<name>.md` of the bundle); omp only. */
   agents: Record<string, string>;
   tools: HarnessTools;
@@ -87,6 +100,27 @@ export type HarnessConfig = {
   backgroundJobs?: { enabled: true; budgetUsd: number };
   operations: HarnessOperation[];
 };
+
+/** Effective harness settings for one turn after applying `agent <- operation <- task`. */
+export type EffectiveOperationHarness = {
+  model: string;
+  maxTurns?: number;
+  skills?: string[];
+};
+
+/** Resolves effective per-turn settings: `agent.harness <- operation.harness <- task.model`. */
+export function effectiveOperationHarness(
+  config: HarnessConfig,
+  operation: HarnessOperation,
+  task?: { model?: string },
+): EffectiveOperationHarness {
+  const opHarness = operation.harness;
+  return {
+    model: task?.model ?? opHarness?.model ?? config.model,
+    maxTurns: opHarness?.maxTurns ?? config.maxTurns,
+    skills: opHarness?.skills ?? config.defaultSkills,
+  };
+}
 
 const KINDS: readonly HarnessKind[] = ["claude-code", "omp", "strands"];
 
@@ -232,6 +266,14 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     }
     parsedBackgroundJobs = { enabled: true, budgetUsd };
   }
+  const rawDefaultSkills = harness["defaultSkills"];
+  let defaultSkills: string[] | undefined;
+  if (rawDefaultSkills !== undefined) {
+    if (!Array.isArray(rawDefaultSkills)) {
+      throw new Error("harness config: defaultSkills must be a list of strings");
+    }
+    defaultSkills = rawDefaultSkills.map((entry, idx) => string(entry, `defaultSkills[${idx}]`));
+  }
   return {
     kind: kind as HarnessKind,
     model: string(harness["model"], "model"),
@@ -240,6 +282,7 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     systemPromptMode,
     timezone,
     skills,
+    defaultSkills,
     agents,
     backgroundJobs: parsedBackgroundJobs,
     tools: {
@@ -251,12 +294,48 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     operations: operations.map((raw, index) => {
       const op = object(raw, `operations[${index}]`);
       const template = op["promptTemplate"];
+      const rawOpHarness = op["harness"];
+      let opHarness: OperationHarnessOverride | undefined;
+      if (rawOpHarness !== undefined) {
+        const h = object(rawOpHarness, `operations[${index}].harness`);
+        const hModel = h["model"] === undefined ? undefined : string(h["model"], `operations[${index}].harness.model`);
+        const hReasoning = h["reasoningEffort"] === undefined ? undefined : string(h["reasoningEffort"], `operations[${index}].harness.reasoningEffort`);
+        let hTemp: number | undefined;
+        if (h["temperature"] !== undefined) {
+          if (typeof h["temperature"] !== "number" || !Number.isFinite(h["temperature"]) || h["temperature"] < 0 || h["temperature"] > 2) {
+            throw new Error(`harness config: operations[${index}].harness.temperature must be a finite number in [0, 2]`);
+          }
+          hTemp = h["temperature"];
+        }
+        let hMaxTurns: number | undefined;
+        if (h["maxTurns"] !== undefined) {
+          if (typeof h["maxTurns"] !== "number" || !Number.isInteger(h["maxTurns"]) || h["maxTurns"] < 1) {
+            throw new Error(`harness config: operations[${index}].harness.maxTurns must be a positive integer`);
+          }
+          hMaxTurns = h["maxTurns"];
+        }
+        let hSkills: string[] | undefined;
+        if (h["skills"] !== undefined) {
+          if (!Array.isArray(h["skills"])) {
+            throw new Error(`harness config: operations[${index}].harness.skills must be a list of strings`);
+          }
+          hSkills = h["skills"].map((s, sIdx) => string(s, `operations[${index}].harness.skills[${sIdx}]`));
+        }
+        opHarness = {
+          ...(hModel !== undefined ? { model: hModel } : {}),
+          ...(hReasoning !== undefined ? { reasoningEffort: hReasoning } : {}),
+          ...(hTemp !== undefined ? { temperature: hTemp } : {}),
+          ...(hMaxTurns !== undefined ? { maxTurns: hMaxTurns } : {}),
+          ...(hSkills !== undefined ? { skills: hSkills } : {}),
+        };
+      }
       return {
         name: string(op["name"], `operations[${index}].name`),
         inputSchema: object(op["inputSchema"], `operations[${index}].inputSchema`),
         outputSchema: object(op["outputSchema"], `operations[${index}].outputSchema`),
         structured: op["structured"] === true,
         promptTemplate: template === undefined ? undefined : string(template, `operations[${index}].promptTemplate`),
+        ...(opHarness !== undefined ? { harness: opHarness } : {}),
       };
     }),
   };

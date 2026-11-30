@@ -164,6 +164,13 @@ pub struct MintContext {
     /// with `sessions/<id>/` (§11c.2) and is what a policy rule sees as the
     /// session.
     pub session: Option<SessionId>,
+    /// Effective model alias for a harness workload, tagged on LiteLLM key
+    /// metadata (`metadata["model"]`). `None` for image agents.
+    pub effective_model: Option<String>,
+    /// Narrowed LiteLLM model allowlist for a harness workload (`[effective_model,
+    /// ...harness.models]`). `None` for image agents, which keep their full
+    /// declared grant `models` list untouched.
+    pub narrowed_models: Option<Vec<String>>,
 }
 
 /// Mints per-task grants and revokes them when the task ends (§9).
@@ -474,10 +481,25 @@ impl Broker {
                             org_litellm_team(&mut conn, &context.org).await?,
                         )
                     };
+                    let models = match &context.narrowed_models {
+                        Some(allowed) => {
+                            let narrowed: Vec<String> = allowed
+                                .iter()
+                                .filter(|alias| model.models.iter().any(|g| g == *alias))
+                                .cloned()
+                                .collect();
+                            if narrowed.is_empty() {
+                                model.models.clone()
+                            } else {
+                                narrowed
+                            }
+                        }
+                        None => model.models.clone(),
+                    };
                     let mut request = ModelKeyRequest::new(
                         model.budget_usd,
                         duration_seconds(context.deadline),
-                        model.models.clone(),
+                        models,
                         workload_metadata(context),
                     );
                     request.shared_user = shared_user;
@@ -962,12 +984,16 @@ fn duration_seconds(deadline: DateTime<Utc>) -> String {
 /// The `task` key keeps its name and the bare workload id for a session pod
 /// too, so an existing dashboard or key alias keeps resolving.
 fn workload_metadata(context: &MintContext) -> BTreeMap<String, String> {
-    BTreeMap::from([
+    let mut meta = BTreeMap::from([
         ("org".to_owned(), context.org.to_string()),
         ("project".to_owned(), context.project.to_string()),
         ("agent".to_owned(), context.agent.to_string()),
         ("task".to_owned(), context.workload.to_string()),
-    ])
+    ]);
+    if let Some(model) = &context.effective_model {
+        meta.insert("model".to_owned(), model.clone());
+    }
+    meta
 }
 /// Stable LiteLLM user id for one session's shared model budget.
 pub fn session_user_id(org: &OrgName, session: &SessionId) -> String {
@@ -1702,6 +1728,8 @@ mod tests {
             deadline: Utc::now(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
             session: None,
+            effective_model: None,
+            narrowed_models: None,
         };
         let prefixes = [S3Prefix {
             prefix: "agents/<self>/home/".to_owned(),

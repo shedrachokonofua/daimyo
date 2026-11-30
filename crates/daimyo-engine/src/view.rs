@@ -54,6 +54,14 @@ pub struct CreateTask {
     /// to the ones the agent's spec lists.
     #[serde(default)]
     pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
+    /// Optional bounded per-task model override (harness revisions only; must
+    /// be in the pinned revision's `grants[].model.models`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional bounded per-task reasoning effort override (harness revisions
+    /// whose kind supports `reasoningEffort` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// One task as the API returns it (§14.1).
@@ -121,6 +129,12 @@ pub struct TaskView {
     /// first turn and for a task that is not a session turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn: Option<u32>,
+    /// Optional per-task model override admitted on this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional per-task reasoning effort override admitted on this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 impl TaskView {
@@ -170,6 +184,8 @@ impl TaskView {
                 .parent_turn
                 .map(|turn| u32::try_from(turn).map_err(|err| format!("parent turn {turn}: {err}")))
                 .transpose()?,
+            model: row.model.clone(),
+            reasoning_effort: row.reasoning_effort.clone(),
         })
     }
 }

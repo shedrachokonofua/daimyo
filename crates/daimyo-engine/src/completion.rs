@@ -1236,6 +1236,8 @@ fn terminal_context(row: &TaskRow, compiled: Option<&CompiledRevision>) -> Optio
         trigger: serde_json::from_value(row.trigger.clone()).ok()?,
         session: None,
         resume: None,
+        model: row.model.clone(),
+        reasoning_effort: row.reasoning_effort.clone(),
     })
 }
 

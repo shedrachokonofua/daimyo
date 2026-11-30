@@ -50,6 +50,18 @@ pub struct TaskContext {
     /// absent rather than null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<TaskResume>,
+    /// Optional per-task model override admitted against the revision's model
+    /// grants. Absent when the task uses its operation/agent default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional per-task reasoning effort override admitted against the
+    /// revision's harness capabilities. Absent when inherited.
+    #[serde(
+        default,
+        rename = "reasoningEffort",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning_effort: Option<String>,
 }
 
 /// The `session` object of a session turn's `TaskContext` (§11a.4).
@@ -523,6 +535,8 @@ mod tests {
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
             session: None,
             resume: None,
+            model: None,
+            reasoning_effort: None,
         }
     }
 

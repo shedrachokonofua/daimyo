@@ -270,9 +270,13 @@ function terminalOf(frame: Frame): Record<string, unknown> | null {
 async function start(
   agent: Agent,
   input: unknown,
-  opts: { operation?: string; session?: Session; deadline?: string } = {},
+  opts: { operation?: string; session?: Session; deadline?: string; model?: string } = {},
 ): Promise<{ taskId: string; finish: () => Promise<Outcome> }> {
-  const base = { ...TASK, deadline: opts.deadline ?? new Date(Date.now() + 60_000).toISOString() };
+  const base = {
+    ...TASK,
+    deadline: opts.deadline ?? new Date(Date.now() + 60_000).toISOString(),
+    ...(opts.model !== undefined ? { model: opts.model } : {}),
+  };
   const task = opts.session === undefined ? base : { ...base, session: { history: [], ...opts.session } };
   const res = await agent.fetch(
     new Request("http://agent/", {
@@ -333,7 +337,7 @@ async function start(
 }
 
 /** Runs one `message/stream` to completion. */
-async function run(agent: Agent, input: unknown, opts: { operation?: string; session?: Session; deadline?: string } = {}): Promise<Outcome> {
+async function run(agent: Agent, input: unknown, opts: { operation?: string; session?: Session; deadline?: string; model?: string } = {}): Promise<Outcome> {
   return (await start(agent, input, opts)).finish();
 }
 
@@ -1256,5 +1260,55 @@ describe("tool permission policies (§9.4)", () => {
     expect(() =>
       parseHarnessConfig({ harness: { ...base, kind: "omp", systemPrompt: undefined } }),
     ).toThrow(/requires systemPrompt/);
+  });
+
+  test("operation harness overrides and task.model cascade through claude-code and omp drivers", async () => {
+    const parsed = parseHarnessConfig({
+      harness: {
+        kind: "claude-code",
+        model: "moira/strong",
+        maxTurns: 20,
+        tools: { bash: false, files: false, web: false },
+        operations: [
+          {
+            name: "deep",
+            inputSchema: ASK_INPUT,
+            outputSchema: TEXT_OUTPUT,
+            structured: false,
+            harness: { model: "moira/frontier", maxTurns: 6 },
+          },
+        ],
+      },
+    });
+    expect(parsed.operations[0]?.harness).toEqual({ model: "moira/frontier", maxTurns: 6 });
+
+    writeFileSync(control, JSON.stringify({ transcript: `${FIXTURES}/claude-harness.jsonl`, holdMs: 0 }));
+    const claudeAgent = createHarnessAgent({
+      config: parsed,
+      workspace: join(dir, "workspace"),
+      modelBaseUrl: MODEL_BASE_URL,
+      mcpServers: [],
+      binary,
+      permission: { url: silentEndpoint() },
+      env: {
+        PATH: process.env["PATH"],
+        HOME: dir,
+        FAKE_CLI_RECORD: record,
+        FAKE_CLI_CONTROL_FILE: control,
+        FAKE_CLI_TRANSCRIPT: `${FIXTURES}/claude-harness.jsonl`,
+      },
+    });
+    agents.push(claudeAgent);
+
+    await run(claudeAgent, { prompt: "op override" }, { operation: "deep" });
+    const [opCall] = recorded();
+    expect(flag(opCall!.argv, "--model")).toBe("moira/frontier");
+    expect(flag(opCall!.argv, "--max-turns")).toBe("6");
+
+    await run(claudeAgent, { prompt: "task override" }, { operation: "deep", model: "moira/balanced" });
+    const [, taskCall] = recorded();
+    expect(flag(taskCall!.argv, "--model")).toBe("moira/balanced");
+    expect(flag(taskCall!.argv, "--max-turns")).toBe("6");
+    expect(taskCall!.env["ANTHROPIC_MODEL"]).toBe("moira/balanced");
   });
 });

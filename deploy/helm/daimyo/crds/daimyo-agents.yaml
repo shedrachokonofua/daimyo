@@ -726,6 +726,45 @@ spec:
                       nullable: true
                       pattern: ^[0-9]+(s|m|h|d)$
                       type: string
+                    harness:
+                      description: |-
+                        Harness agents only: static per-operation overrides for model,
+                        reasoning effort, temperature, max turns, and skills.
+                      nullable: true
+                      properties:
+                        maxTurns:
+                          description: Maximum agent turns for this operation.
+                          format: uint32
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        model:
+                          description: Model alias resolved by the agent's model grant (LiteLLM).
+                          nullable: true
+                          type: string
+                        reasoningEffort:
+                          description: |-
+                            Optional reasoning effort passed to the model provider (currently
+                            supported by `molecule`).
+                          nullable: true
+                          type: string
+                        skills:
+                          description: |-
+                            Skills override for this operation: directories under `skills/` in the
+                            pinned ConfigBundle version. When present, narrows/replaces the
+                            agent-level `harness.skills` for this operation.
+                          items:
+                            type: string
+                          nullable: true
+                          type: array
+                        temperature:
+                          description: |-
+                            Optional sampling temperature forwarded to the model provider
+                            (`0.0..=2.0`; currently supported by `molecule`).
+                          format: double
+                          nullable: true
+                          type: number
+                      type: object
                     inputSchema:
                       description: |-
                         Input JSON Schema; required for image agents, defaulted for harness

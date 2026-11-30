@@ -2282,6 +2282,8 @@ impl Guard {
                 background_jobs: None,
             }),
             resume,
+            model: turn.model.clone(),
+            reasoning_effort: turn.reasoning_effort.clone(),
         };
         if crate::session::jobs::opted_in(&self.compiled.config_contents)
             && let Some(session_context) = context.session.as_mut()
@@ -3793,6 +3795,8 @@ impl Guard {
                 self.row.owner.clone(),
             ),
             session: Some(session),
+            effective_model: None,
+            narrowed_models: None,
         })
     }
 

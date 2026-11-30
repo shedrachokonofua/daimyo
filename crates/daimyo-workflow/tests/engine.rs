@@ -1272,6 +1272,8 @@ async fn tool_approval_sweep_expiry_and_owner_cancel_are_audited_once() {
                 turn: None,
                 parent_turn: None,
                 background_call: false,
+                model: None,
+                reasoning_effort: None,
             },
         )
         .await
@@ -2565,6 +2567,8 @@ async fn a_background_approval_keeps_its_origin_after_a_later_turn_starts() {
                 turn: Some(turn),
                 parent_turn: None,
                 background_call: false,
+                model: None,
+                reasoning_effort: None,
             },
         )
         .await

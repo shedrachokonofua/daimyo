@@ -466,6 +466,8 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "input": { "type": "object", "description": "the operation's input object, matching its inputSchema (agent_get lists it)" },
                     "endpoint": { "type": "string" },
                     "idempotencyKey": { "type": "string" },
+                    "model": { "type": "string", "description": "bounded per-task model override (must be in the pinned revision's model grants)" },
+                    "reasoningEffort": { "type": "string", "description": "bounded per-task reasoning effort override (supported harness kinds only)" },
                     "memory": {
                         "type": "array",
                         "description": "Memory stores to attach, added to the ones the agent's spec lists. A store must exist and be yours to attach. A name alone gets write access where you may write it.",
@@ -1301,6 +1303,10 @@ struct TaskCreateArgs {
     files: Vec<daimyo_types::files::FileInput>,
     #[serde(default)]
     memory: Vec<daimyo_types::memory::MemoryAttachment>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 /// `task_create {org, project, agent, operation, input, endpoint?, files?, memory?}`.
@@ -1332,6 +1338,8 @@ async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<ToolOut
         outcome,
         background: false,
         parent_tool_call_id: None,
+        model: args.model,
+        reasoning_effort: args.reasoning_effort,
     };
     let view = state.admission().create_task(principal, &request).await?;
     if supports_tasks {

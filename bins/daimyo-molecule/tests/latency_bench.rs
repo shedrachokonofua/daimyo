@@ -196,6 +196,8 @@ fn chat_message(session: &SessionId, turn: u32, resumed: bool, prompt: &str) -> 
                 background_jobs: None,
             }),
             resume: None,
+            model: None,
+            reasoning_effort: None,
         },
     };
     let payload = serde_json::to_value(task_message).unwrap();

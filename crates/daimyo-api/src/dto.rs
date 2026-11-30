@@ -274,6 +274,12 @@ pub struct TaskView {
     /// The active turn this one follows (§11a.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn: Option<u32>,
+    /// Optional per-task model override admitted on this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional per-task reasoning effort override admitted on this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// An arbitrary JSON document, for endpoints whose body is not a fixed shape.
@@ -608,6 +614,14 @@ pub struct CreateTaskRequest {
     #[serde(default)]
     #[schema(value_type = Vec<Object>)]
     pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
+    /// Optional bounded per-task model override (harness revisions only; must
+    /// be in the pinned revision's model grants).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional bounded per-task reasoning effort override (supported harness
+    /// kinds only).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Query parameters of `GET /v1/tasks`.

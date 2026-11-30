@@ -456,6 +456,7 @@ fn agent_spec() -> AgentSpec {
             output_schema: Some(SchemaRef::Inline(json!({ "type": "object" }).into())),
             deadline: None,
             prompt_template: None,
+            harness: None,
         }],
         config: Some(ConfigRef {
             bundle: "marrow".to_owned(),

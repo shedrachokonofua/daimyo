@@ -420,6 +420,8 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             operation: "attack".to_owned(),
             input: "input".to_owned(),
             endpoint: Some("\"canary\"".to_owned()),
+            model: Some("\"moira/frontier\"".to_owned()),
+            reasoning_effort: Some("\"high\"".to_owned()),
         }),
         StepKind::Approval(ApprovalStep {
             title: "\"title\"".to_owned(),

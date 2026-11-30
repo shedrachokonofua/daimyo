@@ -659,6 +659,45 @@ impl SchemaRef {
     }
 }
 
+/// Per-operation harness overrides (`Agent.spec.operations[].harness`).
+///
+/// Overrides the agent-level [`HarnessSpec`] for one operation; unset fields
+/// inherit from `Agent.spec.harness`. Invalid on image agents.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationHarnessOverride {
+    /// Model alias resolved by the agent's model grant (LiteLLM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional reasoning effort passed to the model provider (currently
+    /// supported by `molecule`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Optional sampling temperature forwarded to the model provider
+    /// (`0.0..=2.0`; currently supported by `molecule`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Maximum agent turns for this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    /// Skills override for this operation: directories under `skills/` in the
+    /// pinned ConfigBundle version. When present, narrows/replaces the
+    /// agent-level `harness.skills` for this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
+}
+
+impl OperationHarnessOverride {
+    /// Whether no override field is set.
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.reasoning_effort.is_none()
+            && self.temperature.is_none()
+            && self.max_turns.is_none()
+            && self.skills.is_none()
+    }
+}
+
 /// One operation an agent serves (§6.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -679,6 +718,10 @@ pub struct OperationSpec {
     /// Harness agents only: CEL over `input` producing the prompt (§6.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_template: Option<String>,
+    /// Harness agents only: static per-operation overrides for model,
+    /// reasoning effort, temperature, max turns, and skills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<OperationHarnessOverride>,
 }
 
 /// Which config bundle version an agent runs.
@@ -1427,6 +1470,16 @@ impl HarnessKind {
             ) | (Self::Omp | Self::Strands, _)
         )
     }
+
+    /// Whether this harness kind supports `temperature`.
+    pub fn supports_temperature(self) -> bool {
+        self.is_molecule()
+    }
+
+    /// Whether this harness kind supports `reasoningEffort`.
+    pub fn supports_reasoning_effort(self) -> bool {
+        self.is_molecule()
+    }
 }
 
 impl fmt::Display for HarnessKind {
@@ -1754,6 +1807,7 @@ impl AgentSpec {
                 output_schema: Some(SchemaRef::Inline(HarnessSpec::text_output_schema().into())),
                 deadline: None,
                 prompt_template: None,
+                harness: None,
             }];
         }
         self.operations
@@ -3735,6 +3789,12 @@ impl StepKind {
                 if let Some(endpoint) = &step.endpoint {
                     out.push((format!("{path}.agent.endpoint"), endpoint.as_str()));
                 }
+                if let Some(model) = &step.model {
+                    out.push((format!("{path}.agent.model"), model.as_str()));
+                }
+                if let Some(effort) = &step.reasoning_effort {
+                    out.push((format!("{path}.agent.reasoningEffort"), effort.as_str()));
+                }
             }
             Self::Approval(_) => {}
             Self::WaitEvent(step) => {
@@ -3852,6 +3912,7 @@ fn validate_kind(path: &str, kind: &StepKind) -> Result<(), String> {
 
 /// An `agent` step: one task of an operation (§11.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentStep {
     /// Agent to run.
     pub agent: String,
@@ -3862,6 +3923,13 @@ pub struct AgentStep {
     /// CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// CEL expression naming a bounded per-task model override (must be in the
+    /// target revision's model grants).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// CEL expression naming a bounded per-task reasoning effort override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// The memory stores its task holds, beside the ones the agent's spec
     /// lists (SPEC-0004). Nobody creates such a task with a request, so the
     /// step names them.

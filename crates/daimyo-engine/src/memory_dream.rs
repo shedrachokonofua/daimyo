@@ -258,6 +258,8 @@ async fn start_kind(
                 outcome: None,
                 background: false,
                 parent_tool_call_id: None,
+                model: None,
+                reasoning_effort: None,
             },
         )
         .await;
@@ -1025,6 +1027,8 @@ async fn start_check(
                 outcome: None,
                 background: false,
                 parent_tool_call_id: None,
+                model: None,
+                reasoning_effort: None,
             },
         )
         .await?;

@@ -140,6 +140,8 @@ fn new_task(org: &OrgName, state: TaskState) -> NewTask {
         turn: None,
         parent_turn: None,
         background_call: false,
+        model: None,
+        reasoning_effort: None,
     }
 }
 

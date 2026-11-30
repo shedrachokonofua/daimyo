@@ -237,8 +237,18 @@ spec:
                             - store
                             type: object
                           type: array
+                        model:
+                          description: |-
+                            CEL expression naming a bounded per-task model override (must be in the
+                            target revision's model grants).
+                          nullable: true
+                          type: string
                         operation:
                           description: Operation of that agent.
+                          type: string
+                        reasoningEffort:
+                          description: CEL expression naming a bounded per-task reasoning effort override.
+                          nullable: true
                           type: string
                       required:
                       - agent
@@ -345,8 +355,18 @@ spec:
                                   - store
                                   type: object
                                 type: array
+                              model:
+                                description: |-
+                                  CEL expression naming a bounded per-task model override (must be in the
+                                  target revision's model grants).
+                                nullable: true
+                                type: string
                               operation:
                                 description: Operation of that agent.
+                                type: string
+                              reasoningEffort:
+                                description: CEL expression naming a bounded per-task reasoning effort override.
+                                nullable: true
                                 type: string
                             required:
                             - agent
@@ -623,8 +643,18 @@ spec:
                                       - store
                                       type: object
                                     type: array
+                                  model:
+                                    description: |-
+                                      CEL expression naming a bounded per-task model override (must be in the
+                                      target revision's model grants).
+                                    nullable: true
+                                    type: string
                                   operation:
                                     description: Operation of that agent.
+                                    type: string
+                                  reasoningEffort:
+                                    description: CEL expression naming a bounded per-task reasoning effort override.
+                                    nullable: true
                                     type: string
                                 required:
                                 - agent
@@ -909,8 +939,18 @@ spec:
                                       - store
                                       type: object
                                     type: array
+                                  model:
+                                    description: |-
+                                      CEL expression naming a bounded per-task model override (must be in the
+                                      target revision's model grants).
+                                    nullable: true
+                                    type: string
                                   operation:
                                     description: Operation of that agent.
+                                    type: string
+                                  reasoningEffort:
+                                    description: CEL expression naming a bounded per-task reasoning effort override.
+                                    nullable: true
                                     type: string
                                 required:
                                 - agent
@@ -1179,8 +1219,18 @@ spec:
                                 - store
                                 type: object
                               type: array
+                            model:
+                              description: |-
+                                CEL expression naming a bounded per-task model override (must be in the
+                                target revision's model grants).
+                              nullable: true
+                              type: string
                             operation:
                               description: Operation of that agent.
+                              type: string
+                            reasoningEffort:
+                              description: CEL expression naming a bounded per-task reasoning effort override.
+                              nullable: true
                               type: string
                           required:
                           - agent
@@ -1449,8 +1499,18 @@ spec:
                                         - store
                                         type: object
                                       type: array
+                                    model:
+                                      description: |-
+                                        CEL expression naming a bounded per-task model override (must be in the
+                                        target revision's model grants).
+                                      nullable: true
+                                      type: string
                                     operation:
                                       description: Operation of that agent.
+                                      type: string
+                                    reasoningEffort:
+                                      description: CEL expression naming a bounded per-task reasoning effort override.
+                                      nullable: true
                                       type: string
                                   required:
                                   - agent
@@ -1747,8 +1807,18 @@ spec:
                                   - store
                                   type: object
                                 type: array
+                              model:
+                                description: |-
+                                  CEL expression naming a bounded per-task model override (must be in the
+                                  target revision's model grants).
+                                nullable: true
+                                type: string
                               operation:
                                 description: Operation of that agent.
+                                type: string
+                              reasoningEffort:
+                                description: CEL expression naming a bounded per-task reasoning effort override.
+                                nullable: true
                                 type: string
                             required:
                             - agent

@@ -115,6 +115,8 @@ fn context() -> MintContext {
         deadline: Utc::now() + chrono::Duration::minutes(30),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
         session: None,
+        effective_model: None,
+        narrowed_models: None,
     }
 }
 
@@ -1314,6 +1316,8 @@ async fn superseding_a_grant_does_not_release_a_live_task() {
             turn: None,
             parent_turn: None,
             background_call: false,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await
@@ -1406,6 +1410,8 @@ async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
                 turn: None,
                 parent_turn: None,
                 background_call: false,
+                model: None,
+                reasoning_effort: None,
             },
         )
         .await

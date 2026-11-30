@@ -51,7 +51,7 @@ import { Blocked, TaskFailure } from "../events.ts";
 import { mcpServersFromEnv } from "../mcp.ts";
 import type { McpServer } from "../env.ts";
 import { askAccepted, askArgs, type AskDetails } from "./ask.ts";
-import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type HarnessOperation } from "./config.ts";
+import { effectiveOperationHarness, needsPermissionEndpoint, resolveTools, type HarnessConfig, type HarnessOperation } from "./config.ts";
 import type { AdapterOutput } from "../adapters.ts";
 import { CLAUDE_SUBAGENT_MODEL_ALIAS, PLACEHOLDER_KEY, createDriver, newObservation, type HarnessDriver, type ModelLimits, type Observation, type Turn } from "./drivers.ts";
 import { memoryBrief, type IndexShown } from "./memory-brief.ts";
@@ -462,7 +462,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
   const prewarmSession = options.prewarmSession ?? env[SESSION_ID];
   if (prewarmSession !== undefined && driver.sessionProtocol !== undefined) {
     // Any spawn failure resurfaces on the first turn, which spawns its own.
-    prewarmSessionProcess(driver, sessions, hot, permission, prewarmSession, stateDir, env[JOB_GENERATION], nativeHookFor).catch(() => undefined);
+    prewarmSessionProcess(driver, config, sessions, hot, permission, prewarmSession, stateDir, env[JOB_GENERATION], nativeHookFor).catch(() => undefined);
   }
 
   const agent = new Agent(options.name ?? `daimyo-harness-${config.kind}`, {
@@ -475,7 +475,12 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
       inputSchema: operation.inputSchema,
       description: `Runs ${config.kind} on the operation's prompt.`,
     })(async (ctx, input) => {
-      const answer = await runTurn(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, env[JOB_GENERATION], nativeHookFor);
+      const effective = effectiveOperationHarness(config, operation, ctx.task);
+      const turnLimits: Limits = {
+        maxTurns: effective.maxTurns,
+        maxModelErrors: limits.maxModelErrors,
+      };
+      const answer = await runTurn(driver, proxy, sessions, hot, turnLimits, permission, stateDir, operation, ctx, input, env[JOB_GENERATION], nativeHookFor, effective.model);
       // A structured answer may name files for its long values (§6.3).
       return operation.structured && !ctx.cancelled ? fileValues(answer, cwd) : answer;
     });
@@ -532,6 +537,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
  */
 async function prewarmSessionProcess(
   driver: HarnessDriver,
+  config: HarnessConfig,
   sessions: SessionMap,
   hot: Map<string, HotSession>,
   permission: PermissionRequest,
@@ -542,7 +548,14 @@ async function prewarmSessionProcess(
 ): Promise<void> {
   const permissionUrl = await awaitPermissionEndpoint(permission.url, permission.required ? permission.waitMs : 0);
   if (hot.has(session)) return; // a turn beat the prewarm to it
-  const turn: Turn = { prompt: "", resume: sessions.resume(session, driver), persist: true, permissionUrl };
+  const turn: Turn = {
+    prompt: "",
+    resume: sessions.resume(session, driver),
+    persist: true,
+    model: config.model,
+    maxTurns: config.maxTurns,
+    permissionUrl,
+  };
   const protocol = driver.sessionProtocol?.(turn);
   if (protocol === undefined) return;
   const prewarmed: SessionProtocol = {
@@ -560,8 +573,8 @@ async function prewarmSessionProcess(
   };
   const entry: HotSession = {
     process: new SessionProcess(prewarmed),
-    // An unstructured turn's key: a structured Claude turn still respawns.
-    compatibility: JSON.stringify([null, permissionUrl]),
+    // An unstructured turn's key: a structured Claude turn or a model/maxTurns override still respawns.
+    compatibility: JSON.stringify([null, permissionUrl, config.model, driver.nativeMaxTurns ? (config.maxTurns ?? null) : null]),
     permissionUrl,
   };
   hot.set(session, entry);
@@ -639,16 +652,17 @@ async function runTurn(
   input: unknown,
   jobGeneration: string | undefined,
   nativeHookFor: NativeHookFactory,
+  model: string,
 ): Promise<unknown> {
   const release = ctx.session === undefined ? undefined : await sessions.exclusive(ctx.session.id);
   try {
-    const answer = await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor);
+    const answer = await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, model);
     if (!operation.structured || !driver.schemaInPrompt || ctx.cancelled) return answer;
     const problem = answerProblem(operation.outputSchema, answer);
     if (problem === undefined) return answer;
     await ctx.emit({ type: "reasoning", text: `${driver.kind}: ${problem}; asking for the answer once more` });
     const repair = schemaRepairPrompt(operation.outputSchema, problem, answer);
-    return await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, repair);
+    return await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, model, repair);
   } finally {
     release?.();
   }
@@ -672,6 +686,7 @@ async function runCli(
   input: unknown,
   jobGeneration: string | undefined,
   nativeHookFor: NativeHookFactory,
+  model: string,
   repair?: string,
 ): Promise<unknown> {
   // A turn that needs the decision endpoint never starts without it: its groups' policies are enforced there, so a
@@ -682,7 +697,12 @@ async function runCli(
   const session = ctx.session;
   // Validate native state only when spawning: a live prewarm may not have
   // written its transcript yet, and must keep serving its first turn.
-  const compatibility = JSON.stringify([driver.kind === "claude-code" && operation.structured ? operation.outputSchema : null, permissionUrl]);
+  const compatibility = JSON.stringify([
+    driver.kind === "claude-code" && operation.structured ? operation.outputSchema : null,
+    permissionUrl,
+    model,
+    driver.nativeMaxTurns ? (limits.maxTurns ?? null) : null,
+  ]);
   let entry = session === undefined ? undefined : hot.get(session.id);
   if (session !== undefined && entry !== undefined && (!entry.process.alive || entry.compatibility !== compatibility)) {
     await entry.process.kill();
@@ -738,6 +758,8 @@ async function runCli(
     resume,
     persist: session !== undefined || journalling,
     outputSchema: operation.structured ? operation.outputSchema : undefined,
+    model,
+    maxTurns: limits.maxTurns,
     permissionUrl,
   };
   const invocation = driver.invocation(turn);

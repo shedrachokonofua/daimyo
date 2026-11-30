@@ -512,6 +512,8 @@ async fn overlap_skip_case(standalone: bool) {
             turn: None,
             parent_turn: None,
             background_call: false,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await

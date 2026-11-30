@@ -61,6 +61,16 @@ pub enum ScriptCall {
         /// Deadline for the child task.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout: Option<String>,
+        /// Bounded per-task model override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Bounded per-task reasoning effort override.
+        #[serde(
+            default,
+            rename = "reasoningEffort",
+            skip_serializing_if = "Option::is_none"
+        )]
+        reasoning_effort: Option<String>,
     },
     /// Create an approval and wait for it to be resolved.
     Approval {
@@ -284,6 +294,8 @@ async fn start_runner_task(
                 endpoint: None,
                 idempotency_key: launcher::idempotency_key(&run.id, RUNNER_STEP, attempt),
                 trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
+                model: None,
+                reasoning_effort: None,
             },
         )
         .await
@@ -540,6 +552,8 @@ async fn start_agent(
         operation,
         input,
         endpoint,
+        model,
+        reasoning_effort,
         ..
     } = call
     else {
@@ -567,6 +581,8 @@ async fn start_agent(
                 endpoint: endpoint.clone(),
                 idempotency_key: launcher::idempotency_key(&run.id, path, 1),
                 trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
+                model: model.clone(),
+                reasoning_effort: reasoning_effort.clone(),
             },
         )
         .await?;

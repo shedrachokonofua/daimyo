@@ -28,6 +28,8 @@ fn message(input: Value) -> TaskMessage {
             },
             session: None,
             resume: None,
+            model: None,
+            reasoning_effort: None,
         },
     }
 }

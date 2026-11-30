@@ -63,6 +63,10 @@ export type TaskScope = {
   session?: SessionScope;
   /** Present only on the relaunch of a durable task (spec §8.7). */
   resume?: TaskResumeScope;
+  /** Per-task model override, when supplied on task creation (bounded by model grants). */
+  model?: string;
+  /** Per-task reasoning-effort override, when supplied on task creation. */
+  reasoningEffort?: string;
 };
 
 /** Validate the `task` object of a message data part; throws on mismatch. */
@@ -88,6 +92,14 @@ export function parseTaskScope(data: unknown): TaskScope {
   ) {
     throw new Error("task is not a valid task context: trigger needs kind and by");
   }
+  const model = rec["model"];
+  if (model !== undefined && typeof model !== "string") {
+    throw new Error("task is not a valid task context: model must be a string");
+  }
+  const reasoningEffort = rec["reasoningEffort"];
+  if (reasoningEffort !== undefined && typeof reasoningEffort !== "string") {
+    throw new Error("task is not a valid task context: reasoningEffort must be a string");
+  }
   return {
     id: rec["id"] as string,
     org: rec["org"] as string,
@@ -99,6 +111,8 @@ export function parseTaskScope(data: unknown): TaskScope {
     trigger: { kind: trigger["kind"] as string, by: trigger["by"] as string },
     session: rec["session"] === undefined ? undefined : parseSessionScope(rec["session"]),
     resume: rec["resume"] === undefined ? undefined : parseResumeScope(rec["resume"]),
+    ...(model !== undefined ? { model } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
   };
 }
 

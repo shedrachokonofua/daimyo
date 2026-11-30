@@ -83,6 +83,23 @@ pub(crate) async fn render(
             Err(message) => conditions.push(not_ready(ConditionReason::SkillInvalid, message)),
         }
     }
+    for op in &agent.operations {
+        if let Some(op_skills) = op.harness.as_ref().and_then(|ov| ov.skills.as_ref()) {
+            for name in op_skills {
+                if skills.contains_key(name) {
+                    continue;
+                }
+                match skill_files(bundle, name) {
+                    Ok(files) => {
+                        skills.insert(name.clone(), Value::Object(files));
+                    }
+                    Err(message) => {
+                        conditions.push(not_ready(ConditionReason::SkillInvalid, message))
+                    }
+                }
+            }
+        }
+    }
 
     let mut agents = Map::new();
     for name in &harness.agents {
@@ -139,6 +156,16 @@ pub fn render_harness_offline(
             ConditionReason::SkillInvalid,
             format!("skill {name}: the config bundle is not available offline"),
         ));
+    }
+    for op in &agent.operations {
+        if let Some(op_skills) = op.harness.as_ref().and_then(|ov| ov.skills.as_ref()) {
+            for name in op_skills {
+                conditions.push(not_ready(
+                    ConditionReason::SkillInvalid,
+                    format!("skill {name}: the config bundle is not available offline"),
+                ));
+            }
+        }
     }
 
     for name in &harness.agents {
@@ -271,38 +298,53 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
     }
 
     if let Some(temperature) = harness.temperature {
-        if !harness.kind.is_molecule() {
-            conditions.push(not_ready(
-                ConditionReason::HarnessUnsupported,
-                format!(
-                    "harness.temperature is not supported by the {} harness; only molecule supports temperature",
-                    harness.kind
-                ),
-            ));
-        } else if !(temperature.is_finite() && (0.0..=2.0).contains(&temperature)) {
-            conditions.push(not_ready(
-                ConditionReason::HarnessUnsupported,
-                format!(
-                    "harness.temperature must be finite and within 0.0..=2.0, got {temperature}"
-                ),
-            ));
-        }
+        validate_temperature(
+            harness.kind,
+            temperature,
+            "harness.temperature",
+            &mut conditions,
+        );
     }
 
     if let Some(effort) = &harness.reasoning_effort {
-        if !harness.kind.is_molecule() {
+        validate_reasoning_effort(
+            harness.kind,
+            effort,
+            "harness.reasoningEffort",
+            &mut conditions,
+        );
+    }
+
+    for op in &agent.operations {
+        let Some(ov) = &op.harness else {
+            continue;
+        };
+        if let Some(model) = &ov.model
+            && !model_is_granted(agent, model)
+        {
             conditions.push(not_ready(
-                ConditionReason::HarnessUnsupported,
+                ConditionReason::HarnessModelNotGranted,
                 format!(
-                    "harness.reasoningEffort is not supported by the {} harness; only molecule supports reasoningEffort",
-                    harness.kind
+                    "operation {} harness.model {:?} is not in any model grant's models",
+                    op.name, model
                 ),
             ));
-        } else if effort.trim().is_empty() {
-            conditions.push(not_ready(
-                ConditionReason::HarnessUnsupported,
-                "harness.reasoningEffort must not be empty".to_owned(),
-            ));
+        }
+        if let Some(temperature) = ov.temperature {
+            validate_temperature(
+                harness.kind,
+                temperature,
+                &format!("operations[{}].harness.temperature", op.name),
+                &mut conditions,
+            );
+        }
+        if let Some(effort) = &ov.reasoning_effort {
+            validate_reasoning_effort(
+                harness.kind,
+                effort,
+                &format!("operations[{}].harness.reasoningEffort", op.name),
+                &mut conditions,
+            );
         }
     }
 
@@ -320,6 +362,54 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
     }
 
     conditions
+}
+
+fn model_is_granted(agent: &AgentSpec, alias: &str) -> bool {
+    agent
+        .grants
+        .iter()
+        .filter_map(|grant| grant.model.as_ref())
+        .any(|model| model.models.iter().any(|granted| granted == alias))
+}
+
+fn validate_temperature(
+    kind: HarnessKind,
+    temperature: f64,
+    field: &str,
+    conditions: &mut Vec<Condition>,
+) {
+    if !kind.supports_temperature() {
+        conditions.push(not_ready(
+            ConditionReason::HarnessUnsupported,
+            format!(
+                "{field} is not supported by the {kind} harness; only molecule supports temperature"
+            ),
+        ));
+    } else if !(temperature.is_finite() && (0.0..=2.0).contains(&temperature)) {
+        conditions.push(not_ready(
+            ConditionReason::HarnessUnsupported,
+            format!("{field} must be finite and within 0.0..=2.0, got {temperature}"),
+        ));
+    }
+}
+
+fn validate_reasoning_effort(
+    kind: HarnessKind,
+    effort: &str,
+    field: &str,
+    conditions: &mut Vec<Condition>,
+) {
+    if !kind.supports_reasoning_effort() {
+        conditions.push(not_ready(
+            ConditionReason::HarnessUnsupported,
+            format!("{field} is not supported by the {kind} harness; only molecule supports reasoningEffort"),
+        ));
+    } else if effort.trim().is_empty() {
+        conditions.push(not_ready(
+            ConditionReason::HarnessUnsupported,
+            format!("{field} must not be empty"),
+        ));
+    }
 }
 
 /// What a molecule agent declares that a wasm run cannot serve (SPEC-0003
@@ -402,6 +492,13 @@ fn document(
             {
                 operation["promptTemplate"] = Value::String(template.clone());
             }
+            if let Some(ov) = declared
+                .and_then(|operation| operation.harness.as_ref())
+                .filter(|ov| !ov.is_empty())
+            {
+                operation["harness"] =
+                    serde_json::to_value(ov).expect("operation harness override serializes");
+            }
             operation
         })
         .collect();
@@ -452,6 +549,15 @@ fn document(
     }
     if !skills.is_empty() {
         document["skills"] = Value::Object(skills);
+        let has_op_only_skills = agent.operations.iter().any(|op| {
+            op.harness
+                .as_ref()
+                .and_then(|ov| ov.skills.as_ref())
+                .is_some_and(|op_skills| op_skills.iter().any(|s| !harness.skills.contains(s)))
+        });
+        if has_op_only_skills {
+            document["defaultSkills"] = json!(harness.skills);
+        }
     }
     if !agents.is_empty() {
         document["agents"] = Value::Object(agents);

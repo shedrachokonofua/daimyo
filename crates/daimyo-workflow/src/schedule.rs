@@ -581,6 +581,8 @@ async fn start_run(
                     endpoint: schedule.endpoint.clone(),
                     idempotency_key: key,
                     trigger,
+                    model: None,
+                    reasoning_effort: None,
                 },
             )
             .await

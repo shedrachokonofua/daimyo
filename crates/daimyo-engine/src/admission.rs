@@ -299,7 +299,12 @@ impl Admission {
                 .with_extra("errors", Value::Array(errors)));
         }
 
-        // 3b. File inputs (§11c.2): at most 32 entries, each naming one
+        // 3b. Bounded per-task harness overrides (`model`, `reasoningEffort`):
+        // strictly validated against the pinned revision's harness capabilities
+        // and model grants — never silently ignored.
+        validate_task_overrides(&compiled, req)?;
+
+        // 3c. File inputs (§11c.2): at most 32 entries, each naming one
         // readable object or prefix and a path that cannot escape
         // /workspace/inputs. A key the caller may not read, or that does not
         // exist, fails admission here and starts no pod.
@@ -1376,7 +1381,46 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
     if !req.memory.is_empty() {
         shape["memory"] = json!(&req.memory);
     }
+    if let Some(model) = &req.model {
+        shape["model"] = json!(model);
+    }
+    if let Some(effort) = &req.reasoning_effort {
+        shape["reasoningEffort"] = json!(effort);
+    }
     idempotency::request_hash(&shape)
+}
+
+/// Validates bounded per-task `model` and `reasoningEffort` overrides against
+/// the pinned revision. Fails admission with `invalid-input` on any unsupported
+/// or ungranted override.
+fn validate_task_overrides(compiled: &CompiledRevision, req: &CreateTask) -> Result<(), Problem> {
+    if req.model.is_none() && req.reasoning_effort.is_none() {
+        return Ok(());
+    }
+    let Some(kind) = compiled.harness else {
+        return Err(Problem::new(ProblemKind::InvalidInput).with_detail(
+            "task model and reasoningEffort overrides are only supported on harness agents",
+        ));
+    };
+    if let Some(model) = &req.model
+        && (model.trim().is_empty() || !compiled.allows_model(model))
+    {
+        return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+            "task model {model:?} is not allowed by the pinned revision's model grants"
+        )));
+    }
+    if let Some(effort) = &req.reasoning_effort {
+        if !kind.supports_reasoning_effort() {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "task reasoningEffort is not supported by the {kind} harness"
+            )));
+        }
+        if effort.trim().is_empty() {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("task reasoningEffort must not be empty"));
+        }
+    }
+    Ok(())
 }
 
 /// The audit resource of the request's operation: the canonical
@@ -1435,6 +1479,8 @@ async fn insert_task(
             turn: None,
             parent_turn: None,
             background_call,
+            model: req.model.clone(),
+            reasoning_effort: req.reasoning_effort.clone(),
         },
     )
     .await
@@ -1830,4 +1876,112 @@ fn platform_problem(err: daimyo_config::ControllerError, agent: &str) -> Problem
 fn row_unreadable(err: impl std::fmt::Display) -> Problem {
     Problem::new(ProblemKind::Unavailable)
         .with_detail(format!("stored task could not be read: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daimyo_config::CompiledRevision;
+    use daimyo_types::crd::{GrantSpec, HarnessKind, ModelGrant, Resources};
+    use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName};
+    use daimyo_types::task::{TriggerInfo, TriggerKind};
+    use serde_json::json;
+
+    fn sample_req(model: Option<&str>, reasoning_effort: Option<&str>) -> CreateTask {
+        CreateTask {
+            memory: Vec::new(),
+            org: OrgName::new("seven30").unwrap(),
+            project: ProjectName::new("foundry").unwrap(),
+            agent: AgentName::new("forecaster").unwrap(),
+            operation: OperationName::new("forecast").unwrap(),
+            input: json!({"prompt": "hi"}),
+            endpoint: None,
+            idempotency_key: "k1".to_owned(),
+            trigger: TriggerInfo::new(TriggerKind::Api, "user:test"),
+            deadline: None,
+            request_id: None,
+            files: Vec::new(),
+            outcome: None,
+            background: false,
+            parent_tool_call_id: None,
+            model: model.map(str::to_owned),
+            reasoning_effort: reasoning_effort.map(str::to_owned),
+        }
+    }
+
+    fn compiled_revision(harness: Option<HarnessKind>) -> CompiledRevision {
+        CompiledRevision {
+            trust: Default::default(),
+            image: "img:1".to_owned(),
+            harness,
+            harness_image_custom: false,
+            contract: "v1".to_owned(),
+            operations: Vec::new(),
+            resources: Resources::default(),
+            grants: vec![GrantSpec {
+                name: "models".to_owned(),
+                model: Some(ModelGrant {
+                    models: vec!["moira/frontier".to_owned(), "moira/strong".to_owned()],
+                    budget_usd: Some(5.0),
+                }),
+                git: None,
+                http: None,
+                mcp: None,
+                s3: None,
+                tunnel: None,
+                kubernetes: None,
+            }],
+            sandboxes: Vec::new(),
+            calls: Vec::new(),
+            durability: None,
+            config: None,
+            config_contents: json!({}),
+            tool_policies: None,
+            memory: Vec::new(),
+            mounts: Vec::new(),
+            git_author: None,
+            content_hash: "fp".to_owned(),
+        }
+    }
+
+    #[test]
+    fn validate_task_overrides_enforces_all_invariants() {
+        let image_rev = compiled_revision(None);
+        assert!(validate_task_overrides(&image_rev, &sample_req(None, None)).is_ok());
+        let err = validate_task_overrides(&image_rev, &sample_req(Some("moira/strong"), None))
+            .unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+        let err = validate_task_overrides(&image_rev, &sample_req(None, Some("high"))).unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+
+        let claude_rev = compiled_revision(Some(HarnessKind::ClaudeCode));
+        assert!(
+            validate_task_overrides(&claude_rev, &sample_req(Some("moira/frontier"), None)).is_ok()
+        );
+        let err = validate_task_overrides(&claude_rev, &sample_req(Some("moira/ungranted"), None))
+            .unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+        let err =
+            validate_task_overrides(&claude_rev, &sample_req(None, Some("high"))).unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+
+        let mol_rev = compiled_revision(Some(HarnessKind::Molecule));
+        assert!(
+            validate_task_overrides(&mol_rev, &sample_req(Some("moira/frontier"), Some("high")))
+                .is_ok()
+        );
+        let err = validate_task_overrides(&mol_rev, &sample_req(None, Some("   "))).unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+    }
+
+    #[test]
+    fn request_hash_changes_with_model_and_reasoning_effort() {
+        let base = request_hash(&sample_req(None, None), "stable");
+        let with_model = request_hash(&sample_req(Some("moira/frontier"), None), "stable");
+        let with_effort = request_hash(&sample_req(Some("moira/frontier"), Some("high")), "stable");
+        let diff_effort = request_hash(&sample_req(Some("moira/frontier"), Some("low")), "stable");
+        assert_ne!(base, with_model);
+        assert_ne!(with_model, with_effort);
+        assert_ne!(with_effort, diff_effort);
+    }
 }

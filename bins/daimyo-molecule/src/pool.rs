@@ -354,7 +354,15 @@ async fn prepare(
 /// Writes the bundle's skills under `dir/<name>/<path>`, every path checked
 /// to stay inside its skill.
 fn write_skills(dir: &Path, doc: &HarnessDoc) -> Result<(), String> {
-    for (name, files) in &doc.skills {
+    write_skills_map(dir, &doc.skills)
+}
+
+/// Writes `skills` (`name -> (relative path -> text)`) under `dir/<name>/<path>`.
+pub fn write_skills_map(
+    dir: &Path,
+    skills: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+) -> Result<(), String> {
+    for (name, files) in skills {
         validate_segment(name)?;
         for (relative, text) in files {
             let path = safe_join(&dir.join(name), relative)?;

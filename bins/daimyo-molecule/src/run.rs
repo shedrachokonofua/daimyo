@@ -1932,6 +1932,7 @@ impl Turn {
             }
         }
 
+        let effective = run.doc.effective(&operation, &message.task);
         let context_window = run
             .shared
             .model_limits
@@ -1939,7 +1940,7 @@ impl Turn {
                 &run.shared.model_client,
                 model_url.as_str(),
                 model_key.expose(),
-                &run.doc.model,
+                &effective.model,
                 run.shared.context_window,
             )
             .await;
@@ -1954,7 +1955,7 @@ impl Turn {
                     ActionSpace::Bash
                 },
                 limits: AgentLimits {
-                    max_turns: run.doc.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
+                    max_turns: effective.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
                     deadline_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
                     context_window,
                     spawn_depth_remaining: run.shared.spawn.max_depth,
@@ -1965,7 +1966,7 @@ impl Turn {
                     .then(|| operation.output_schema.as_ref().map(Value::to_string))
                     .flatten(),
                 plan: true,
-                reasoning_effort: run.doc.reasoning_effort.clone(),
+                reasoning_effort: effective.reasoning_effort.clone(),
             },
             session: start.session,
         };
@@ -1973,9 +1974,9 @@ impl Turn {
         let (model_inner, temperature_proxy) = match build_model_provider(
             run.shared.model_client.clone(),
             model_url.as_str(),
-            run.doc.model.clone(),
+            effective.model.clone(),
             model_key.expose().to_owned(),
-            run.doc.temperature,
+            effective.temperature,
         )
         .await
         {
@@ -2028,7 +2029,21 @@ impl Turn {
         if run.mcp.any() {
             config = config.tool_provider(Arc::new(SharedMcpTools(run.mcp.clone())));
         }
-        if let Some(skills) = &run.dirs.skills {
+        if effective.narrowed_skills {
+            if !effective.skills.is_empty() {
+                let op_skills_dir = run
+                    .dirs
+                    .root
+                    .join("op-skills")
+                    .join(operation.name.as_str());
+                let _ = std::fs::remove_dir_all(&op_skills_dir);
+                if let Err(error) = crate::pool::write_skills_map(&op_skills_dir, &effective.skills)
+                {
+                    return failed(format!("writing operation skills: {error}"));
+                }
+                config = config.skills_dir(op_skills_dir);
+            }
+        } else if let Some(skills) = &run.dirs.skills {
             config = config.skills_dir(skills.clone());
         }
         if let Some(jobs) = &run.jobs {

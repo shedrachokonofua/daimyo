@@ -917,6 +917,8 @@ fn child_task() -> NewTask {
         turn: None,
         parent_turn: None,
         background_call: true,
+        model: None,
+        reasoning_effort: None,
     }
 }
 

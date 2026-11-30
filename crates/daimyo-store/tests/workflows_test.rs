@@ -516,6 +516,8 @@ async fn step_tasks_report_the_revision_each_task_pinned() {
                 turn: None,
                 parent_turn: None,
                 background_call: false,
+                model: None,
+                reasoning_effort: None,
             },
         )
         .await

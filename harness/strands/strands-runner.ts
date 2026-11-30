@@ -85,6 +85,7 @@ import {
 import { mcpServersFromEnv } from "../../sdk/typescript/daimyo-agent-sdk/src/mcp.ts";
 import { askAccepted, askArgs, type AskDetails } from "../../sdk/typescript/daimyo-agent-sdk/src/harness/ask.ts";
 import {
+  effectiveOperationHarness,
   needsPermissionEndpoint,
   resolveTools,
   type HarnessConfig,
@@ -1208,6 +1209,8 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
 
   type SessionHolder = {
     agent: StrandsAgent;
+    model: string;
+    skillsKey: string;
     indexShown: IndexShown;
     queue: ExclusiveQueue;
     currentPermissionUrl: string | undefined;
@@ -1220,9 +1223,11 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
     sessionId: string | undefined,
     getPermissionUrl: () => string | undefined,
     getSignal: () => AbortSignal | undefined,
+    activeModel: string,
+    opSkillsDir?: { dir: string; hasSkills: boolean },
   ): Promise<StrandsAgent> {
     const mcp = await getMcpBundle();
-    const model = makeOpenAIModel(config.model, proxy.url, options.modelLimits?.get(config.model));
+    const model = makeOpenAIModel(activeModel, proxy.url, options.modelLimits?.get(activeModel));
     const smallAlias = config.models?.small;
     const smallModel = smallAlias !== undefined
       ? makeOpenAIModel(smallAlias, proxy.url, options.modelLimits?.get(smallAlias))
@@ -1261,13 +1266,17 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
       mcpTools.push(new McpSearchTool(mcp.onDemand), new McpCallTool(mcp.onDemand, writeQueue));
     }
 
+    const activeSkillsDir = opSkillsDir !== undefined
+      ? (opSkillsDir.hasSkills ? opSkillsDir.dir : false)
+      : (hasSkills ? skillsDir : false);
+
     const strandsAgent = await createHarness({
       model,
       ...promptOption,
       tools: mcpTools,
       builtinTools: builtinTools as Parameters<typeof createHarness>[0] extends { builtinTools?: infer B } ? B : never,
       sandbox: workspaceSandbox,
-      skills: hasSkills ? skillsDir : false,
+      skills: activeSkillsDir,
       memory: false,
       printer: false,
       caching: false,
@@ -1328,6 +1337,17 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
       throw new Error("the permission endpoint is unavailable");
     }
 
+    const effective = effectiveOperationHarness(config, op, ctx.task);
+    const opSkillsDir = effective.skills !== undefined
+      ? (() => {
+          const dir = join(strandsDir, "op-skills", op.name);
+          mkdirSync(dir, { recursive: true });
+          const installed = installSkills(dir, config, undefined, effective.skills);
+          return { dir, hasSkills: installed };
+        })()
+      : undefined;
+    const skillsKey = effective.skills !== undefined ? JSON.stringify(effective.skills) : "*";
+
     const mcp = await getMcpBundle();
     const sessionKey = ctx.session?.id;
     const jobGeneration = env[JOB_GENERATION];
@@ -1337,9 +1357,13 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
 
     if (sessionKey !== undefined) {
       holder = liveSessions.get(sessionKey);
-      if (holder !== undefined) {
+      if (holder !== undefined && holder.model === effective.model && holder.skillsKey === skillsKey) {
         hadDiskSession = true;
       } else {
+        if (holder !== undefined) {
+          await holder.agent.shutdown().catch(() => {});
+          liveSessions.delete(sessionKey);
+        }
         const sanitized = sanitizeSessionId(sessionKey);
         hadDiskSession = existsSync(join(sessionsDir, sanitized));
         const spool = jobGeneration !== undefined && jobGeneration.length > 0
@@ -1347,6 +1371,8 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
           : undefined;
         const newHolder: SessionHolder = {
           agent: undefined as unknown as StrandsAgent,
+          model: effective.model,
+          skillsKey,
           indexShown: new Map(),
           queue: new ExclusiveQueue(),
           currentPermissionUrl: permUrl,
@@ -1357,12 +1383,14 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
           sessionKey,
           () => newHolder.currentPermissionUrl,
           () => newHolder.currentSignal,
+          effective.model,
+          opSkillsDir,
         );
         holder = newHolder;
         liveSessions.set(sessionKey, holder);
       }
     } else {
-      ephemeralAgent = await buildRuntimeAgent(undefined, () => permUrl, () => ctx.signal);
+      ephemeralAgent = await buildRuntimeAgent(undefined, () => permUrl, () => ctx.signal, effective.model, opSkillsDir);
     }
 
     const runBody = async (): Promise<unknown> => {
@@ -1501,8 +1529,8 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
                 consecutiveErrors = 0;
                 modelTurns += 1;
                 if (
-                  config.maxTurns !== undefined &&
-                  modelTurns >= config.maxTurns &&
+                  effective.maxTurns !== undefined &&
+                  modelTurns >= effective.maxTurns &&
                   ev.stopData?.stopReason === "toolUse"
                 ) {
                   maxTurnsExceeded = true;
@@ -1543,7 +1571,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
           throw new TaskCanceled("canceled");
         }
         if (maxTurnsExceeded) {
-          throw new Error(`strands: error_max_turns (maxTurns ${config.maxTurns})`);
+          throw new Error(`strands: error_max_turns (maxTurns ${effective.maxTurns})`);
         }
         if (errorFailure !== undefined && consecutiveErrors >= maxModelErrors) {
           throw new Error(`strands: upstream model error (${errorFailure.status}): ${errorFailure.message}`);

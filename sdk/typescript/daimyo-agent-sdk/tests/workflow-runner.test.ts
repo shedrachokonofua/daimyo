@@ -177,6 +177,64 @@ describe("parseAgentRef and cross-project agent() calls", () => {
       stub.close();
     }
   });
+
+  test("runScript forwards per-task model and reasoningEffort in TS and Python", async () => {
+    const stub = serveScriptCalls([
+      { stepPath: "./f0", done: true, output: { ok: "ts" } },
+      { stepPath: "./f1", done: true, output: { ok: "py" } },
+    ]);
+    process.env.DAIMYO_API_URL = stub.baseUrl;
+    try {
+      const tsResult = await runScript(SCOPE, {
+        workflowRunId: "01JRUN",
+        language: "typescript",
+        concurrency: 4,
+        input: { q: "x" },
+        seed: "01JRUN",
+        startedAt: "2026-10-10T00:00:00.000Z",
+        source: `return await agent("foundry-forecaster/forecast", input, { key: "f0", model: "moira/frontier", reasoningEffort: "high" });`,
+      });
+      expect(tsResult).toEqual({ ok: "ts" });
+      expect(stub.seen[0]!.body).toEqual({
+        workflowRunId: "01JRUN",
+        site: { phase: ".", index: 0, key: "f0" },
+        call: {
+          kind: "agent",
+          agent: "foundry-forecaster",
+          operation: "forecast",
+          input: { q: "x" },
+          model: "moira/frontier",
+          reasoningEffort: "high",
+        },
+      });
+
+      const pyResult = await runScript(SCOPE, {
+        workflowRunId: "01JRUN",
+        language: "python",
+        concurrency: 4,
+        input: { q: "y" },
+        seed: "01JRUN",
+        startedAt: "2026-10-10T00:00:00.000Z",
+        source: `return await agent("foundry-forecaster/forecast", input, {"key": "f1", "model": "moira/balanced", "reasoning_effort": "medium"})`,
+      });
+      expect(pyResult).toEqual({ ok: "py" });
+      expect(stub.seen[1]!.body).toEqual({
+        workflowRunId: "01JRUN",
+        site: { phase: ".", index: 0, key: "f1" },
+        call: {
+          kind: "agent",
+          agent: "foundry-forecaster",
+          operation: "forecast",
+          input: { q: "y" },
+          model: "moira/balanced",
+          reasoningEffort: "medium",
+        },
+      });
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      stub.close();
+    }
+  });
 });
 
 describe("scriptOutput", () => {

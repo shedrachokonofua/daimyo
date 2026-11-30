@@ -123,6 +123,8 @@ fn context() -> MintContext {
         deadline: Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap(),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
         session: None,
+        effective_model: None,
+        narrowed_models: None,
     }
 }
 
@@ -1013,4 +1015,92 @@ async fn mint_refuses_a_git_grant_outside_a_narrowed_allowlist() {
 #[allow(dead_code)]
 fn _issue_error_is_the_broker_error(err: IssueError) -> daimyo_broker::BrokerError {
     err.into()
+}
+
+/// Harness tasks narrow the LiteLLM virtual key's `models` to the effective
+/// subset (`[effective_model, ...slots]`) and tag `metadata["model"]` with the
+/// effective model, while image agents keep all granted models untouched.
+#[tokio::test]
+async fn mint_narrows_litellm_models_for_harness_and_keeps_image_grants_intact() {
+    let fix = fixture().await;
+    let (_db, store, _conn) = fresh_db().await;
+    let multi_grant = GrantSpec {
+        name: "llm".into(),
+        model: Some(ModelGrant {
+            models: vec![
+                "moira/frontier".into(),
+                "moira/strong".into(),
+                "moira/balanced".into(),
+            ],
+            budget_usd: Some(2.0),
+        }),
+        git: None,
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: None,
+    };
+
+    // Harness task narrowed to moira/frontier.
+    let mut harness_ctx = context();
+    harness_ctx.effective_model = Some("moira/frontier".into());
+    harness_ctx.narrowed_models = Some(vec!["moira/frontier".into()]);
+    let minted_harness = fix
+        .broker
+        .mint(
+            &store,
+            &harness_ctx,
+            None,
+            std::slice::from_ref(&multi_grant),
+            &operation(),
+            None,
+        )
+        .await
+        .expect("harness mint");
+    assert!(
+        minted_harness
+            .grants
+            .iter()
+            .any(|g| matches!(g, daimyo_types::grants::IssuedGrant::Model { .. }))
+    );
+
+    // Image agent (no narrowing) receives all three granted models.
+    let image_ctx = context();
+    let minted_image = fix
+        .broker
+        .mint(
+            &store,
+            &image_ctx,
+            None,
+            std::slice::from_ref(&multi_grant),
+            &operation(),
+            None,
+        )
+        .await
+        .expect("image mint");
+    assert!(
+        minted_image
+            .grants
+            .iter()
+            .any(|g| matches!(g, daimyo_types::grants::IssuedGrant::Model { .. }))
+    );
+
+    let requests: Vec<Value> = fix
+        .litellm
+        .received_requests()
+        .await
+        .expect("requests")
+        .into_iter()
+        .filter(|r| r.url.path() == "/key/generate")
+        .map(|r| serde_json::from_slice(&r.body).expect("json body"))
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["models"], json!(["moira/frontier"]));
+    assert_eq!(requests[0]["metadata"]["model"], json!("moira/frontier"));
+    assert_eq!(
+        requests[1]["models"],
+        json!(["moira/frontier", "moira/strong", "moira/balanced"])
+    );
+    assert!(requests[1]["metadata"].get("model").is_none());
 }

@@ -201,6 +201,8 @@ impl Sessions {
                         turn: i32::try_from(index + 1).ok(),
                         parent_turn: None,
                         background_call: false,
+                        model: None,
+                        reasoning_effort: None,
                     },
                     at: turn.at,
                     ended_at: answered,

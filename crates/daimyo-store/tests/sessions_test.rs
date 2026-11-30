@@ -93,6 +93,8 @@ fn new_turn(id: &str, session: &str, state: TaskState) -> NewTask {
         turn: None,
         parent_turn: None,
         background_call: false,
+        model: None,
+        reasoning_effort: None,
     }
 }
 

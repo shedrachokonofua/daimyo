@@ -13,7 +13,16 @@ import type { TaskContext } from "../src/index.ts";
 
 /** One call the engine records (§11.5). */
 type ScriptCall =
-  | { kind: "agent"; agent: string; operation: string; input: unknown; endpoint?: string; timeout?: string }
+  | {
+      kind: "agent";
+      agent: string;
+      operation: string;
+      input: unknown;
+      endpoint?: string;
+      timeout?: string;
+      model?: string;
+      reasoningEffort?: string;
+    }
   | { kind: "approval"; title: string; assignees: string[]; description?: string; form?: unknown; decisions: string[] }
   | { kind: "waitEvent"; type: string; subject: string; filter?: string; timeout?: string }
   | { kind: "sleep"; duration: string };
@@ -50,7 +59,7 @@ type ScriptGlobals = {
   agent: (
     ref: string,
     input: unknown,
-    opts?: { endpoint?: string; timeout?: string; key?: string },
+    opts?: { endpoint?: string; timeout?: string; key?: string; model?: string; reasoningEffort?: string },
   ) => Promise<unknown>;
   parallel: (
     thunks: Array<() => Promise<unknown>>,
@@ -258,6 +267,8 @@ function globalsFor(
         input: args,
         endpoint: opts?.endpoint,
         timeout: opts?.timeout,
+        model: opts?.model,
+        reasoningEffort: opts?.reasoningEffort,
       });
     },
     parallel: async (thunks, opts) => {

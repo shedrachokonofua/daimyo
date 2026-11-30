@@ -66,6 +66,7 @@ fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
             output_schema: Some(SchemaRef::Inline(schema().into())),
             deadline: Some(Duration::parse("45m").unwrap()),
             prompt_template: None,
+            harness: None,
         }],
         config: Some(ConfigRef {
             bundle: "marrow".to_owned(),

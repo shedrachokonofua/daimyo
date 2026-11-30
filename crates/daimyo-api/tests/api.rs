@@ -601,6 +601,8 @@ async fn seed(store: &Store, issuer: &Url) {
             turn: None,
             parent_turn: None,
             background_call: false,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await
@@ -660,6 +662,7 @@ fn agent_spec() -> AgentSpec {
             output_schema: Some(SchemaRef::Inline(json!({ "type": "object" }).into())),
             deadline: None,
             prompt_template: None,
+            harness: None,
         }],
         config: Some(ConfigRef {
             bundle: "marrow".to_owned(),
@@ -2551,6 +2554,8 @@ async fn a_session_token_writes_and_reads_artifacts_only_for_its_active_running_
                 turn: Some(turn),
                 parent_turn,
                 background_call: false,
+                model: None,
+                reasoning_effort: None,
             },
         )
         .await
@@ -3444,6 +3449,8 @@ fn task_context() -> TaskContext {
         trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
         session: None,
         resume: None,
+        model: None,
+        reasoning_effort: None,
     }
 }
 
@@ -5551,6 +5558,8 @@ async fn a_session_sidecar_parks_polls_and_audits_the_running_turn() {
             turn: Some(2),
             parent_turn: Some(1),
             background_call: false,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await
@@ -7209,6 +7218,8 @@ impl daimyo_workflow::TaskLauncher for ScheduleLauncher {
                     outcome: None,
                     background: false,
                     parent_tool_call_id: None,
+                    model: req.model,
+                    reasoning_effort: req.reasoning_effort,
                 },
             )
             .await?;

@@ -12446,6 +12446,8 @@ fn background_call(org: &OrgName) -> daimyo_engine::CreateTask {
         outcome: None,
         background: true,
         parent_tool_call_id: Some("mcp:s:1".into()),
+        model: None,
+        reasoning_effort: None,
     }
 }
 

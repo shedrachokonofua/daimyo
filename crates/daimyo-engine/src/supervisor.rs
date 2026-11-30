@@ -1976,6 +1976,15 @@ impl Supervisor {
     /// The mint's identity and metadata: this supervisor's one-shot task.
     fn mint_context(&self) -> MintContext {
         let context = &self.context;
+        let operation: Option<daimyo_types::ids::OperationName> = self.row.operation.parse().ok();
+        let effective_model = operation.as_ref().and_then(|op| {
+            self.compiled
+                .effective_harness_model(op, context.model.as_deref())
+        });
+        let narrowed_models = operation.as_ref().and_then(|op| {
+            self.compiled
+                .harness_narrowed_models(op, context.model.as_deref())
+        });
         MintContext {
             trust: self.compiled.trust,
             workload: Workload::Task(context.id.clone()),
@@ -1986,6 +1995,8 @@ impl Supervisor {
             deadline: context.deadline,
             trigger: context.trigger.clone(),
             session: context.session.as_ref().map(|session| session.id.clone()),
+            effective_model,
+            narrowed_models,
         }
     }
 
@@ -2288,6 +2299,8 @@ fn task_context(row: &tasks::TaskRow, config_version: u32) -> Result<TaskContext
         trigger: serde_json::from_value(row.trigger.clone()).map_err(|err| err.to_string())?,
         session: None,
         resume: None,
+        model: row.model.clone(),
+        reasoning_effort: row.reasoning_effort.clone(),
     })
 }
 /// The delegation chain minted into the task token (§7.3).
@@ -2501,6 +2514,8 @@ mod tests {
             },
             session: None,
             resume: None,
+            model: None,
+            reasoning_effort: None,
         };
         let grants = GrantsFile::new(
             Workload::Task(task),

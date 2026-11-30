@@ -798,6 +798,8 @@ struct AgentCall {
     operation: OperationName,
     input: Value,
     endpoint: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
     /// The memory stores the step names for its task (SPEC-0004).
     memory: Vec<daimyo_types::memory::MemoryMount>,
 }
@@ -820,6 +822,22 @@ fn agent_call(
         )?),
         None => None,
     };
+    let model = match &agent.model {
+        Some(source) => Some(graph::eval_string(
+            source,
+            &scope,
+            &format!("{path}.agent.model"),
+        )?),
+        None => None,
+    };
+    let reasoning_effort = match &agent.reasoning_effort {
+        Some(source) => Some(graph::eval_string(
+            source,
+            &scope,
+            &format!("{path}.agent.reasoningEffort"),
+        )?),
+        None => None,
+    };
     Ok(AgentCall {
         agent: agent
             .agent
@@ -831,6 +849,8 @@ fn agent_call(
             .map_err(|err| format!("{path}.agent.operation: {err}"))?,
         input,
         endpoint,
+        model,
+        reasoning_effort,
         memory: agent.memory.clone(),
     })
 }
@@ -859,6 +879,8 @@ async fn start_agent(
                 endpoint: call.endpoint.clone(),
                 idempotency_key: launcher::idempotency_key(&run.id, path, attempt),
                 trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
+                model: call.model.clone(),
+                reasoning_effort: call.reasoning_effort.clone(),
             },
         )
         .await

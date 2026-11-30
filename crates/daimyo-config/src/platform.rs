@@ -112,6 +112,7 @@ pub fn runner_spec(image: &str) -> AgentSpec {
             output_schema: Some(SchemaRef::Inline(FreeformJson(json!({})))),
             deadline: None,
             prompt_template: None,
+            harness: None,
         }],
         config: None,
         grants: Vec::new(),
@@ -244,6 +245,7 @@ fn memory_agent_spec(
             output_schema: Some(SchemaRef::Inline(FreeformJson(output_schema))),
             deadline: Some(Duration::parse(DREAMER_DEADLINE).expect("the deadline parses")),
             prompt_template: None,
+            harness: None,
         }],
         config: None,
         grants: vec![GrantSpec {

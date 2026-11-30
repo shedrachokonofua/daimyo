@@ -593,6 +593,8 @@ async fn replay_after_a_crash_does_not_repeat_a_completed_step() {
             input: json!({"n": 1}),
             endpoint: None,
             timeout: None,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await;
@@ -618,6 +620,8 @@ async fn replay_after_a_crash_does_not_repeat_a_completed_step() {
             input: json!({"n": 1}),
             endpoint: None,
             timeout: None,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await;
@@ -858,6 +862,8 @@ async fn a_deterministic_key_collision_is_an_error() {
             input: json!({"n": 1}),
             endpoint: None,
             timeout: None,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await;
@@ -880,6 +886,8 @@ async fn a_deterministic_key_collision_is_an_error() {
             input: json!({"n": 2}),
             endpoint: None,
             timeout: None,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await
@@ -903,6 +911,8 @@ async fn a_deterministic_key_collision_is_an_error() {
             input: json!({"n": 1}),
             endpoint: None,
             timeout: None,
+            model: None,
+            reasoning_effort: None,
         },
     )
     .await;
@@ -993,6 +1003,8 @@ fn echo_call(n: i64) -> ScriptCall {
         input: json!({"n": n}),
         endpoint: None,
         timeout: None,
+        model: None,
+        reasoning_effort: None,
     }
 }
 

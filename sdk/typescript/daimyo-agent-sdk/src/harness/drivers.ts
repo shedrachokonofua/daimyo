@@ -80,6 +80,10 @@ export type Turn = {
   persist: boolean;
   /** The output schema of a structured operation. */
   outputSchema?: Record<string, unknown>;
+  /** Effective model alias for this turn (`agent <- op <- task`), defaulting to `config.model`. */
+  model?: string;
+  /** Effective max turns for this turn (`agent <- op`), defaulting to `config.maxTurns`. */
+  maxTurns?: number;
   /** The sidecar's tool-decision base URL when the turn's policies need it (§9.4); absent means no permission hook. */
   permissionUrl?: string;
   /** Trusted native SDK hooks; never installed from workspace scripts. */
@@ -196,6 +200,7 @@ export function installSkills(
   root: string,
   config: HarnessConfig,
   imageDir = IMAGE_SKILLS_DIR,
+  onlySkills?: readonly string[],
 ): boolean {
   let installed = false;
   let entries: Dirent[] = [];
@@ -204,8 +209,10 @@ export function installSkills(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  const allowed = onlySkills === undefined ? undefined : new Set(onlySkills);
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
+    if (allowed !== undefined && !allowed.has(entry.name)) continue;
     const from = join(imageDir, entry.name);
     if (!existsSync(join(from, "SKILL.md"))) continue;
     const to = join(root, entry.name);
@@ -214,6 +221,7 @@ export function installSkills(
     installed = true;
   }
   for (const [name, files] of Object.entries(config.skills)) {
+    if (allowed !== undefined && !allowed.has(name)) continue;
     const to = join(root, name);
     rmSync(to, { recursive: true, force: true });
     writeTree(to, files);
@@ -338,6 +346,8 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
         always.push("StructuredOutput");
       }
       const allowed = [...(hooked ? always : builtins), ...ctx.mcpServers.map((server) => `mcp__${server.name}`)];
+      const model = turn.model ?? ctx.config.model;
+      const maxTurns = turn.maxTurns ?? ctx.config.maxTurns;
       const argv = [
         ctx.binary ?? "claude",
         "-p",
@@ -346,7 +356,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
         "--verbose",
         "--include-partial-messages",
         "--model",
-        ctx.config.model,
+        model,
         // `dontAsk` refuses anything not pre-approved without asking, which
         // is exactly what a permission hook must not do.
         ...(hooked
@@ -370,7 +380,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
         writeFileSync(systemPromptPath, ctx.config.systemPrompt);
         argv.push("--append-system-prompt-file", systemPromptPath);
       }
-      if (ctx.config.maxTurns !== undefined) argv.push("--max-turns", String(ctx.config.maxTurns));
+      if (maxTurns !== undefined) argv.push("--max-turns", String(maxTurns));
       if (turn.outputSchema !== undefined) argv.push("--json-schema", JSON.stringify(turn.outputSchema));
       if (turn.resume !== undefined) argv.push("--resume", turn.resume);
       else if (!turn.persist) argv.push("--no-session-persistence");
@@ -383,14 +393,14 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
           ANTHROPIC_API_KEY: undefined,
           ANTHROPIC_BASE_URL: baseUrl,
           ANTHROPIC_AUTH_TOKEN: PLACEHOLDER_KEY,
-          ANTHROPIC_MODEL: ctx.config.model,
-          ANTHROPIC_DEFAULT_OPUS_MODEL: ctx.config.model,
-          ANTHROPIC_DEFAULT_SONNET_MODEL: ctx.config.model,
-          ANTHROPIC_DEFAULT_HAIKU_MODEL: ctx.config.models?.small ?? ctx.config.model,
-          ANTHROPIC_SMALL_FAST_MODEL: ctx.config.models?.small ?? ctx.config.model,
+          ANTHROPIC_MODEL: model,
+          ANTHROPIC_DEFAULT_OPUS_MODEL: model,
+          ANTHROPIC_DEFAULT_SONNET_MODEL: model,
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: ctx.config.models?.small ?? model,
+          ANTHROPIC_SMALL_FAST_MODEL: ctx.config.models?.small ?? model,
           CLAUDE_CODE_SUBAGENT_MODEL: ctx.config.backgroundJobs?.enabled === true
             ? CLAUDE_SUBAGENT_MODEL_ALIAS
-            : ctx.config.models?.subagent ?? ctx.config.model,
+            : ctx.config.models?.subagent ?? model,
           CLAUDE_CONFIG_DIR: home,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           DISABLE_AUTOUPDATER: "1",
@@ -611,6 +621,84 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
   // The extension ships with the SDK, so omp loads it straight from the
   // image; it reads the endpoint from `DAIMYO_PERMISSION_URL`.
   const permissionExtension = fileURLToPath(new URL("./permission-extension.ts", import.meta.url));
+  const registeredAliases = new Set<string>();
+  const writeOmpModelConfig = (extraAliases: readonly string[] = []) => {
+    const model = ctx.config.model;
+    const small = ctx.config.models?.small ?? model;
+    const subagent = ctx.config.models?.subagent ?? model;
+    const compaction = ctx.config.models?.compaction ?? model;
+    const opModels = ctx.config.operations
+      .map((op) => op.harness?.model)
+      .filter((m): m is string => m !== undefined);
+    const aliases = [...new Set([...registeredAliases, model, small, subagent, compaction, ...opModels, ...extraAliases])];
+    for (const alias of aliases) registeredAliases.add(alias);
+    const limits = new Map(aliases.map((alias) => {
+      const reported = ctx.modelLimits?.get(alias);
+      const maxTokens = Math.min(OMP_MAX_OUTPUT_TOKENS, reported?.maxOutputTokens ?? OMP_MAX_OUTPUT_TOKENS);
+      return [alias, { maxTokens, contextWindow: reported?.contextWindow }] as const;
+    }));
+    const models = [
+      "providers:",
+      "  daimyo:",
+      `    baseUrl: ${JSON.stringify(ctx.modelBaseUrl)}`,
+      "    apiKey: DAIMYO_MODEL_API_KEY",
+      "    api: openai-completions",
+      "    models:",
+      ...aliases.flatMap((alias) => [
+        `      - id: ${JSON.stringify(alias)}`,
+        `        name: ${JSON.stringify(alias)}`,
+        "        input: [text, image]",
+        `        imageCountBudget: ${OMP_IMAGE_COUNT_BUDGET}`,
+        "        reasoning: false",
+        ...(limits.get(alias)!.contextWindow === undefined ? [] : [`        contextWindow: ${limits.get(alias)!.contextWindow}`]),
+        `        maxTokens: ${limits.get(alias)!.maxTokens}`,
+        ...(alias === model ? [`        compactionModel: ${JSON.stringify(`daimyo/${compaction}`)}`] : []),
+      ]),
+      "",
+    ];
+    writeFileSync(join(agentDir, "models.yml"), models.join("\n"));
+    const thresholds = aliases.flatMap((alias) => {
+      const { maxTokens, contextWindow } = limits.get(alias)!;
+      return contextWindow === undefined ? [] : [`    ${JSON.stringify(`daimyo/${alias}`)}: "f${ompCompactionTrigger(contextWindow, maxTokens)}"`];
+    });
+    const config = [
+      "modelRoles:",
+      `  smol: ${JSON.stringify(`daimyo/${small}`)}`,
+      `  task: ${JSON.stringify(`daimyo/${subagent}`)}`,
+      "task:",
+      "  structured: true",
+      "  speculativeLaunch: false",
+      "  workerThreads: 0",
+      ...(replaceSystemPrompt
+        ? [
+            "  disabledAgents:",
+            '    - "reviewer"',
+            '    - "security-reviewer"',
+            "personality: none",
+            "encourageEdits: false",
+            "dev:",
+            "  autoqa: false",
+          ]
+        : []),
+      "eval:",
+      "  py: false",
+      "  tools:",
+      "    enabled: false",
+      "browser:",
+      "  enabled: false",
+      "archive:",
+      "  enabled: false",
+      "commit:",
+      "  enabled: false",
+      "disassembler:",
+      "  backend: none",
+      "mcp:",
+      `  startupTimeoutMs: ${OMP_MCP_STARTUP_TIMEOUT_MS}`,
+      ...(thresholds.length === 0 ? [] : ["compaction:", "  modelThresholds:", ...thresholds]),
+      "",
+    ];
+    writeFileSync(join(agentDir, "config.yml"), config.join("\n"));
+  };
   return {
     kind: "omp",
     schemaInPrompt: true,
@@ -619,115 +707,17 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
     resumePath: (native) => isAbsolute(native) || native.endsWith(".jsonl") ? resolve(sessionDir, native) : undefined,
     prepare() {
       mkdirSync(sessionDir, { recursive: true });
-      const model = ctx.config.model;
-      // Unset slots stay on the main alias (§6.3).
-      const small = ctx.config.models?.small ?? model;
-      const subagent = ctx.config.models?.subagent ?? model;
-      const compaction = ctx.config.models?.compaction ?? model;
-      // Roles resolve `daimyo/<alias>` against this registry, so every
-      // distinct slot alias needs its own entry; the main entry also gets
-      // the `compactionModel` the pinned omp reads first (§6.3).
-      const aliases = [...new Set([model, small, subagent, compaction])];
-      // Image input is declared: the granted model accepts images (LiteLLM `supports_vision`), and
-      // Claude Code sends an MCP screenshot's image to it. Without this line omp replaces the image
-      // with "[image omitted: the active model does not support image input]" (R3-01).
-      // maxTokens is the output budget asked of the gateway: without it omp caps every call at
-      // 16,384, which cut verbose reasoners off mid-answer. It is clamped to the alias's reported
-      // output cap (a request over it is a 400); the router also ranks backends whose own cap is
-      // lower last. contextWindow is written only when the gateway reports one, and then the
-      // compaction trigger in config.yml keeps input + maxTokens inside it.
-      const limits = new Map(aliases.map((alias) => {
-        const reported = ctx.modelLimits?.get(alias);
-        const maxTokens = Math.min(OMP_MAX_OUTPUT_TOKENS, reported?.maxOutputTokens ?? OMP_MAX_OUTPUT_TOKENS);
-        return [alias, { maxTokens, contextWindow: reported?.contextWindow }] as const;
-      }));
-      const models = [
-        "providers:",
-        "  daimyo:",
-        `    baseUrl: ${JSON.stringify(ctx.modelBaseUrl)}`,
-        "    apiKey: DAIMYO_MODEL_API_KEY",
-        "    api: openai-completions",
-        "    models:",
-        ...aliases.flatMap((alias) => [
-          `      - id: ${JSON.stringify(alias)}`,
-          `        name: ${JSON.stringify(alias)}`,
-          "        input: [text, image]",
-          `        imageCountBudget: ${OMP_IMAGE_COUNT_BUDGET}`,
-          // An explicit capability replaces omp's "unverified" guess for a custom model. Unverified models are
-          // probed with real chat requests ("What is 17 times 23?", up to 45 s each) before the first reasoning
-          // request, which would add model calls to every new session. `false` sends no probe and no reasoning
-          // parameters, as omp 18.14.1 did for these models.
-          "        reasoning: false",
-          ...(limits.get(alias)!.contextWindow === undefined ? [] : [`        contextWindow: ${limits.get(alias)!.contextWindow}`]),
-          `        maxTokens: ${limits.get(alias)!.maxTokens}`,
-          ...(alias === model ? [`        compactionModel: ${JSON.stringify(`daimyo/${compaction}`)}`] : []),
-        ]),
-        "",
-      ];
-      writeFileSync(join(agentDir, "models.yml"), models.join("\n"));
-      // One fixed trigger per alias with a known window (omp keys thresholds `provider/model-id`).
-      const thresholds = aliases.flatMap((alias) => {
-        const { maxTokens, contextWindow } = limits.get(alias)!;
-        return contextWindow === undefined ? [] : [`    ${JSON.stringify(`daimyo/${alias}`)}: "f${ompCompactionTrigger(contextWindow, maxTokens)}"`];
-      });
-      // Assigned roles keep the slots from omp's own role defaults, which
-      // name catalog models the grant never covers (§6.3).
-      const config = [
-        "modelRoles:",
-        `  smol: ${JSON.stringify(`daimyo/${small}`)}`,
-        `  task: ${JSON.stringify(`daimyo/${subagent}`)}`,
-        "task:",
-        "  structured: true",
-        "  speculativeLaunch: false",
-        // Children stay on this process's main thread. Since 18.17 omp moves subagents onto worker threads
-        // once nine run at once; the job patch keeps each native job's origin in an AsyncLocalStorage here
-        // and the permission extension is bound here, and neither is proven to follow a child onto a worker.
-        "  workerThreads: 0",
-        ...(replaceSystemPrompt
-          ? [
-              "  disabledAgents:",
-              '    - "reviewer"',
-              '    - "security-reviewer"',
-              "personality: none",
-              "encourageEdits: false",
-              "dev:",
-              "  autoqa: false",
-            ]
-          : []),
-        // `eval` is JavaScript-only: the image has no Python, and with `eval.py` on omp would advertise a
-        // `py` backend until a cell failed its availability probe. The remaining switches close optional
-        // eval surface the agent does not need: cell-defined tools that subagents could call outside the
-        // parent's tool policy, and the preludes that launch a browser, read past session history,
-        // commit, or fetch a disassembler (Ghidra/JDK) on first use.
-        "eval:",
-        "  py: false",
-        "  tools:",
-        "    enabled: false",
-        "browser:",
-        "  enabled: false",
-        "archive:",
-        "  enabled: false",
-        "commit:",
-        "  enabled: false",
-        "disassembler:",
-        "  backend: none",
-        // omp waits 250 ms for MCP discovery by default and builds the first prompt from whatever
-        // connected: the gateway needs ~20 s for the full roster (24 servers, 600+ tools), so a
-        // session's first turns saw a partial `xd://` list and guessed device names. omp stops
-        // waiting as soon as every server has settled; a prewarmed pod spends the wait while idle,
-        // and a turn that arrives sooner waits for the rest of it.
-        "mcp:",
-        `  startupTimeoutMs: ${OMP_MCP_STARTUP_TIMEOUT_MS}`,
-        // A fixed ("f") trigger: a plain number is only the base omp scales to 85% of the window.
-        ...(thresholds.length === 0 ? [] : ["compaction:", "  modelThresholds:", ...thresholds]),
-        "",
-      ];
-      writeFileSync(join(agentDir, "config.yml"), config.join("\n"));
+      writeOmpModelConfig();
       writeFileSync(join(agentDir, "mcp.json"), piOmpMcpJson(ctx.mcpServers));
       installSkills(join(agentDir, "skills"), ctx.config);
       installAgents(userAgentsDir, ctx.config);
     },
     invocation(turn) {
+      const activeModel = turn.model ?? ctx.config.model;
+      if (!registeredAliases.has(activeModel)) {
+        mkdirSync(sessionDir, { recursive: true });
+        writeOmpModelConfig([activeModel]);
+      }
       const resolved = resolveTools(ctx.config.tools);
       const tools: string[] = ["task", "wait"];
       for (const group of TOOL_GROUPS) {
@@ -739,7 +729,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         "--mode",
         "json",
         "--model",
-        `daimyo/${ctx.config.model}`,
+        `daimyo/${activeModel}`,
         "--no-title",
         "--cwd",
         ctx.workspace,
