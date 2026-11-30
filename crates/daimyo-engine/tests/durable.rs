@@ -2996,7 +2996,13 @@ async fn molecule_session_turn_deleted_mid_run_resumes_and_completes() {
     let sink = specs[1].grants.journal.as_ref().expect("resumed journal");
     assert_eq!(sink.prefix, prefix);
     assert_eq!(sink.start_sequence, 6);
-    assert_eq!(sink.resume_guard.len(), 1);
+    assert_eq!(
+        sink.resume_guard
+            .iter()
+            .map(|call| call.id.as_str())
+            .collect::<Vec<_>>(),
+        ["current-a", "current-b"]
+    );
 
     let seen = rig.seen();
     assert_eq!(seen.len(), 4);
