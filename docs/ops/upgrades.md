@@ -5,6 +5,44 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Memory stores owned by a person or shared
+
+Released on aether 2026-11-30 at 00:40 UTC (aether `c0ef8364`, `d82f9084`,
+`6909b5e6`): server and sidecar `603e7ade714ceb458ed2253e0a60f1a56d61ebf9`
+(server
+`sha256:f4d329933b3ed6c0a43e3e3c7b427617ff54898abbceab08683f33cb9df2faf7`,
+sidecar
+`sha256:5c02824fd89e6cd3b8880e0c19a9f348770ca740c875d9605a4eab360613366f`;
+main pipeline 19513, every job green), with launch-stage labels in the same
+image. SPEC-0004: a store is one person's or the org's, a caller attaches it
+to a task or session, and a spec has no `perUser` mount. Migrations 0070
+(`memory_stores.owner`, `memory_attachments`) and 0071 (`schedules.memory`).
+
+In order, as it was done:
+
+1. **CRDs.** Agent, Schedule and Workflow gain `instructions` on a mount and
+   `memory` on schedules, triggers and `agent` steps. aether now applies the
+   Workflow CRD through its own resource too.
+2. **The server.** An ordinary rolling upgrade. During the roll the new pods
+   briefly ran out of Postgres connection slots (old and new replicas and the
+   migrate Job together); it cleared when the old pods left. From then until
+   step 3, every Agent with a `perUser` mount compiled to `Ready=False`
+   `MemoryMountInvalid` (its last revision kept serving).
+3. **The agents.** The personal agents besides Orion mount `personal-shdrch`
+   read-only; the memory-eval agent mounts nothing and the eval attaches each
+   person's store.
+4. **The split.** `daimyoctl memory split-users --org <org> --apply`.
+   `personal`: 12 documents, 322 objects and 481 past workloads into
+   `personal-shdrch`. `qa`: 402 namespaces of `memory-eval`, 23 documents,
+   6132 workloads, no errors. `seven30` had none. A dry run reports 0
+   workloads: it counts them only when it applies.
+5. **Orion** `8d4bc276`: makes `personal-<person>` and attaches it to every
+   session. Its chart drops the `perUser` mounts of `orion` and
+   `coordinator`, which were not Ready from step 2 until then.
+
+**Rollback.** Not tried. The split left the old namespaces' objects in the
+bucket.
+
 ## Agent git author
 
 Branch `feat/agent-git-author`, 2026-11-28. SPEC-0001 §6.1, §9.1: the new

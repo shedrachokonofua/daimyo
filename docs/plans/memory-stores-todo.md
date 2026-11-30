@@ -4,8 +4,10 @@ Follow-ups to SPEC-0004 (`docs/specs/2026-11-28-memory-attachments-design.md`), 
 
 ## Before the release
 
-- [ ] Run the split dry on aether (`daimyoctl memory split-users`) and read the answer. It has only run against test data. The real data is one person in `personal/personal` and 302 in `qa/memory-eval`.
-- [ ] Release in one window: deploy the server, run the split with `--apply`, deploy Orion's `feat/memory-stores`. Between the first and the last step nobody's personal memory is mounted.
+Released 2026-11-30; see docs/ops/upgrades.md.
+
+- [x] Run the split dry on aether (`daimyoctl memory split-users`) and read the answer. It has only run against test data. The real data is one person in `personal/personal` and 302 in `qa/memory-eval`.
+- [x] Release in one window: deploy the server, run the split with `--apply`, deploy Orion's `feat/memory-stores`. Between the first and the last step nobody's personal memory is mounted.
 - [ ] Tell the molecule runner work (its Phase 4) to read mounts from what the engine hands it and to implement no `perUser` rule.
 
 ## Ownership
