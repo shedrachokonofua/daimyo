@@ -1,4 +1,5 @@
 import type { Invocation, Turn } from "./drivers.ts";
+import { queryPermissionEndpoint } from "./permission.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
 
 export const CLAUDE_NATIVE_JOBS_SOURCE = "6992e5f0bf7410ce9dc5eee1a26b132f3257bbed0f3a7f9433ff01c656ac91fc";
@@ -393,13 +394,8 @@ export function createClaudeSession(invocation: Invocation, initialTurn: Turn, b
 async function decideClaudeTool(permissionUrl: string | undefined, request: Record<string, unknown>): Promise<Record<string, unknown>> {
   const tool = typeof request["tool_name"] === "string" ? request["tool_name"] : "";
   if (permissionUrl === undefined) return { behavior: "deny", message: "the permission endpoint is unavailable" };
-  const response = await fetch(`${permissionUrl}/permission`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ tool, args: request["input"] }),
-  });
-  if (!response.ok) return { behavior: "deny", message: "the tool permission policy could not be checked" };
-  const decision = await response.json() as { decision?: string; block?: boolean; reason?: string };
-  if (decision.block === true || decision.decision === "deny") return { behavior: "deny", message: decision.reason ?? "denied by policy" };
+  const decision = await queryPermissionEndpoint(permissionUrl, tool, request["input"]);
+  if (decision === undefined) return { behavior: "deny", message: "the tool permission policy could not be checked" };
+  if (!decision.allow) return { behavior: "deny", message: decision.reason ?? "denied by policy" };
   return { behavior: "allow", updatedInput: request["input"] };
 }

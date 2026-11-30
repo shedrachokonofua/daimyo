@@ -10,7 +10,7 @@ import { join } from "node:path";
 import {
   JOB_EVENTS_PORT,
   parseJobReport,
-  type BackgroundJob,
+  type JobDelivery,
   type JobReport,
 } from "../background-jobs.ts";
 
@@ -38,7 +38,6 @@ export function jobSpoolPath(stateDir: string, session: string): string {
 export class JobSpool {
   private readonly pending = new Map<string, JobReport>();
   private readonly receipts = new Map<string, string>();
-  private chain: Promise<void> = Promise.resolve();
   private readonly waiting: Array<() => void> = [];
   private retryTimer: NodeJS.Timeout | undefined;
   private retryAttempt = 0;
@@ -136,8 +135,33 @@ export class JobSpool {
     return true;
   }
 
+  /**
+   * Durably receipts one completion delivery placed into `taskId`'s prompt and
+   * submits the engine report (retrying any earlier unaccepted report on replay).
+   */
+  async receiptDelivery(
+    delivery: JobDelivery,
+    taskId: string,
+  ): Promise<"placed" | "replay" | "skipped"> {
+    const prior = this.consumedBy(delivery.id);
+    if (prior !== undefined) {
+      if (prior === taskId) {
+        void this.flush().catch(() => undefined);
+        return "replay";
+      }
+      return "skipped";
+    }
+    if (!this.acknowledge(delivery.id, taskId)) return "skipped";
+    await this.submit({
+      generation: this.generation,
+      eventId: `delivery:${delivery.id}:${taskId}`,
+      job: delivery.job,
+      consumedBy: taskId,
+    });
+    return "placed";
+  }
+
   private async flushNow(): Promise<void> {
-    let retry = false;
     for (const [eventId, report] of this.pending) {
       let outcome: PostOutcome;
       try {
@@ -148,7 +172,6 @@ export class JobSpool {
         outcome = "retry";
       }
       if (outcome === "retry") {
-        retry = true;
         break;
       }
       this.pending.delete(eventId);
@@ -252,13 +275,4 @@ export async function postJobReport(report: JobReport, fetchImpl: typeof fetch =
   if (response === undefined) return "retry";
   if (response.ok) return "accepted";
   return response.status >= 400 && response.status < 500 ? "refused" : "retry";
-}
-
-/** The next snapshot of a job, keeping its identity and raising the revision. */
-export function nextSnapshot(previous: BackgroundJob | undefined, next: BackgroundJob): BackgroundJob {
-  if (previous === undefined) return { ...next, revision: Math.max(1, next.revision) };
-  if (previous.generation !== next.generation || previous.nativeId !== next.nativeId) {
-    throw new Error("job snapshot does not continue the registered job");
-  }
-  return { ...previous, ...next, id: previous.id, revision: previous.revision + 1 };
 }

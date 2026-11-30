@@ -5,7 +5,7 @@ import type { SessionProtocol } from "./session-protocol.ts";
 
 export type SessionExit = { code: number | null; signal: NodeJS.Signals | null; error?: Error };
 
-class TurnLines implements AsyncIterable<unknown> {
+export class TurnLines implements AsyncIterable<unknown> {
   private items: unknown[] = [];
   private closed = false;
   private wake?: () => void;

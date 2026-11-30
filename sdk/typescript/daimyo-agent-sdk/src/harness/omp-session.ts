@@ -156,10 +156,6 @@ export function createOmpSession(invocation: Invocation, initialTurn: Turn): Ses
           for (const child of children) cancel(child, send);
           return settle();
         }
-        if (id === promptId) {
-          promptAccepted?.();
-          promptAccepted = undefined;
-        }
         return {};
       }
       if (message["type"] === "subagent_lifecycle" || message["type"] === "subagent_progress") {

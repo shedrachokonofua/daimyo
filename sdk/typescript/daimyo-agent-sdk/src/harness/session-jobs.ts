@@ -104,7 +104,6 @@ const RANK: Record<JobState, number> = {
 export class SessionJobs {
   private readonly jobs = new Map<string, LiveJob>();
   private readonly byNative = new Map<string, string>();
-  private readonly placed = new Map<string, string>();
   private readonly registration = new Map<string, Promise<void>>();
   /** Last observation event id applied per job; replays keep the snapshot. */
   private readonly lastEvents = new Map<string, string>();
@@ -153,48 +152,9 @@ export class SessionJobs {
     for (const release of pending) release();
   }
 
-  /**
-   * Resolves at the next {@link admit}. Rejects when `signal` aborts. Used to
-   * hold parent model calls while an idle completion awaits admission.
-   */
-  untilAdmitted(signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) return Promise.reject(new Error("background job admission was aborted"));
-    const admitted = Promise.withResolvers<void>();
-    const onAbort = () => admitted.reject(new Error("background job admission was aborted"));
-    signal?.addEventListener("abort", onAbort, { once: true });
-    this.admissions.push(() => {
-      signal?.removeEventListener("abort", onAbort);
-      admitted.resolve();
-    });
-    return admitted.promise;
-  }
-
-
   /** Native inventory for adoption; concrete wires stay in the adapter. */
   nativeList(): Promise<BackgroundJob[]> {
     return this.native.list();
-  }
-
-
-  /**
-   * Resolves when no job is live. Rejects when `signal` aborts. Keeps a
-   * reply's stream segment open only while native work remains.
-   */
-  waitForLive(signal?: AbortSignal): Promise<void> {
-    if (!this.hasLive()) return Promise.resolve();
-    if (signal?.aborted) return Promise.reject(new Error("background job wait was aborted"));
-    const done = Promise.withResolvers<void>();
-    const onAbort = () => done.reject(new Error("background job wait was aborted"));
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const poll = setInterval(() => {
-      if (!this.hasLive()) {
-        clearInterval(poll);
-        signal?.removeEventListener("abort", onAbort);
-        done.resolve();
-      }
-    }, 100);
-    poll.unref?.();
-    return done.promise;
   }
 
   /** Whether `nativeId` has a durable registration acknowledgement. */
@@ -403,29 +363,16 @@ export class SessionJobs {
       if (delivery.job.session !== this.session) {
         throw new Error("completion does not belong to this session");
       }
-      const prior = this.spool.consumedBy(delivery.id);
-      if (prior !== undefined) {
-        if (prior === taskId) {
-          // The same admitted task is being rebuilt (its first attempt did
-          // not reach the prompt): report the ids again and retry any report
-          // the first attempt could not post.
-          placed.push(delivery.id);
-          this.placedJobs.add(delivery.job.id);
-          void this.spool.flush().catch(() => undefined);
-        }
-        continue;
-      }
-      if (!this.spool.acknowledge(delivery.id, taskId)) continue;
-      this.placed.set(delivery.id, taskId);
+      const outcome = await this.spool.receiptDelivery(delivery, taskId);
+      if (outcome === "skipped") continue;
       this.placedJobs.add(delivery.job.id);
       placed.push(delivery.id);
-      await this.spool.submit({
-        generation: this.generation,
-        eventId: `delivery:${delivery.id}:${taskId}`,
-        job: delivery.job,
-        consumedBy: taskId,
-      });
-      if (delivery.job.kind !== "agent_call" && delivery.job.generation === this.generation && this.idForNative(delivery.job.nativeId) !== undefined) {
+      if (
+        outcome === "placed" &&
+        delivery.job.kind !== "agent_call" &&
+        delivery.job.generation === this.generation &&
+        this.idForNative(delivery.job.nativeId) !== undefined
+      ) {
         toDrop.push(delivery);
       }
     }
@@ -507,4 +454,45 @@ export class SessionJobs {
     if (eventId !== undefined) this.lastEvents.set(previous.id, eventId);
     return merged;
   }
+}
+
+/**
+ * Validates the `generation` parameter of a `daimyo/jobs` control request
+ * against `DAIMYO_JOB_GENERATION` in `env`, returning the live generation id.
+ */
+export function assertLiveJobGeneration(
+  params: Record<string, unknown>,
+  env: Record<string, string | undefined>,
+): string {
+  const launchGeneration = env["DAIMYO_JOB_GENERATION"];
+  if (launchGeneration === undefined || launchGeneration.length === 0) {
+    throw new Error("background jobs are not enabled for this agent");
+  }
+  const generation = params["generation"];
+  if (typeof generation !== "string" || generation !== launchGeneration) {
+    throw new Error("background job generation is not live");
+  }
+  return generation;
+}
+
+/** Pristine empty inventory response for `daimyo/jobs` (`action: "list"`). */
+export function emptyJobList(): {
+  backgroundJobs: { supported: true; kinds: readonly ["subagent", "command"] };
+  jobs: [];
+} {
+  return {
+    backgroundJobs: { supported: true, kinds: ["subagent", "command"] },
+    jobs: [],
+  };
+}
+
+/** Adopts any native jobs reported by `jobs.nativeList()` that are not yet tracked. */
+export async function adoptNativeJobs(jobs: SessionJobs): Promise<void> {
+  const inventory = await jobs.nativeList();
+  await Promise.all(
+    inventory.map(async (adopted) => {
+      if (jobs.get(adopted.nativeId) !== undefined) return;
+      await jobs.observe({ eventId: `adopt:${adopted.nativeId}:${adopted.state}`, job: adopted });
+    }),
+  );
 }

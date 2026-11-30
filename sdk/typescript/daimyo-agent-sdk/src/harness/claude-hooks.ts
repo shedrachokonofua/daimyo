@@ -2,6 +2,7 @@ import type { ResolvedTools } from "./config.ts";
 import { CLAUDE_NATIVE_JOBS_SOURCE } from "./claude-session.ts";
 import type { ModelProxy } from "./model-proxy.ts";
 import { readClaudeOutput, stampJob, type ClaudeTask } from "./native-jobs.ts";
+import { queryPermissionEndpoint } from "./permission.ts";
 import type { SessionJobs } from "./session-jobs.ts";
 
 type Origin = { task: string; turn: number };
@@ -180,11 +181,10 @@ export function createClaudeHooks(options: ClaudeHooksOptions): (input: Record<s
       allow = setting?.enabled === true && setting.policy !== "deny";
       reason = allow ? undefined : "tool is outside the parent's declared tool policy";
       if (allow && options.permissionUrl !== undefined) {
-        const response = await fetch(`${options.permissionUrl}/permission`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tool: group, args, ...(backgroundJob === undefined ? {} : { backgroundJob }) }) });
-        if (!response.ok) throw new Error("native tool permission policy could not be checked");
-        const decision = object(await response.json());
-        allow = decision["decision"] === "allow" || decision["decision"] === "auto";
-        reason = text(decision["reason"]);
+        const decision = await queryPermissionEndpoint(options.permissionUrl, group!, args, { backgroundJob });
+        if (decision === undefined) throw new Error("native tool permission policy could not be checked");
+        allow = decision.allow;
+        reason = decision.reason;
       } else if (allow && setting?.policy !== "allow") {
         allow = false;
         reason = "native tool permission endpoint is unavailable";

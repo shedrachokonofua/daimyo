@@ -224,7 +224,7 @@ export function installSkills(
 /** Skills load as a plugin because writable user settings are disabled. */
 const SKILL_PLUGIN = "daimyo-skills";
 
-function definedEnv(env: Record<string, string | undefined>): Record<string, string> {
+export function definedEnv(env: Record<string, string | undefined>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) if (value !== undefined) out[key] = value;
   return out;

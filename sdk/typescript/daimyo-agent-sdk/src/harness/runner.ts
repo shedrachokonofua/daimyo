@@ -44,7 +44,6 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import Ajv, { type ValidateFunction } from "ajv";
 import { Agent } from "../agent.ts";
 import type { TaskContext } from "../context.ts";
 import { journalEnabled, modelBaseUrl, SESSION_ID, workspace } from "../env.ts";
@@ -56,16 +55,19 @@ import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type Harness
 import type { AdapterOutput } from "../adapters.ts";
 import { CLAUDE_SUBAGENT_MODEL_ALIAS, PLACEHOLDER_KEY, createDriver, newObservation, type HarnessDriver, type ModelLimits, type Observation, type Turn } from "./drivers.ts";
 import { memoryBrief, type IndexShown } from "./memory-brief.ts";
-import { fileValues, parseStructured, renderPrompt, schemaRepairPrompt } from "./prompt.ts";
+import { answerProblem, fileValues, parseStructured, renderPrompt, schemaRepairPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
+import { awaitPermissionEndpoint, PERMISSION_BASE_URL, PERMISSION_PORT, PERMISSION_WAIT_MS } from "./permission.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
 import { TextDeltaBatcher } from "./text-deltas.ts";
-import { SessionProcess, type SessionExit } from "./session-process.ts";
+import { SessionProcess, TurnLines, type SessionExit } from "./session-process.ts";
 import { completionNotice, JOB_GENERATION, type JobListResult } from "../background-jobs.ts";
 import { JobSpool, jobSpoolPath } from "./job-spool.ts";
 import { ompNativeJobs, claudeNativeJobs, observeClaudeTask, ompJobEvent, stampJob, readClaudeOutput, type ClaudeTask, type JobOrigin } from "./native-jobs.ts";
-import { SessionJobs, unconsumedDeliveries, type ObservedJob } from "./session-jobs.ts";
+import { adoptNativeJobs, assertLiveJobGeneration, emptyJobList, SessionJobs, unconsumedDeliveries, type ObservedJob } from "./session-jobs.ts";
 import { createClaudeHooks } from "./claude-hooks.ts";
+
+export { awaitPermissionEndpoint, PERMISSION_BASE_URL, PERMISSION_PORT, PERMISSION_WAIT_MS };
 function jobFromLine(line: Record<string, unknown>, session: string, generation: string, taskName: string, turn: number, claude?: { tasks: Map<string, ClaudeTask>; shells: Map<string, string> }, jobs?: SessionJobs): ObservedJob | undefined {
   const type = line["type"];
   if (type === "daimyo_job") {
@@ -151,35 +153,6 @@ const ANSWERED_GRACE_MS = 5_000;
 /** Failed model calls in a row after which a task fails. */
 export const DEFAULT_MAX_MODEL_ERRORS = 10;
 
-const answerCheck = new Ajv({ strict: false });
-const answerValidators = new WeakMap<Record<string, unknown>, ValidateFunction>();
-
-/**
- * Why `answer` does not match `schema`, or `undefined` when it does. A
- * schema Ajv cannot compile is left to the engine's own check.
- */
-function answerProblem(schema: Record<string, unknown>, answer: unknown): string | undefined {
-  let validate = answerValidators.get(schema);
-  if (validate === undefined) {
-    try {
-      validate = answerCheck.compile(schema);
-    } catch {
-      return undefined;
-    }
-    answerValidators.set(schema, validate);
-  }
-  return validate(answer) ? undefined : answerCheck.errorsText(validate.errors, { dataVar: "the answer" });
-}
-
-/** The sidecar's tool-decision port (§9.4): `ports::DECISION`. */
-export const PERMISSION_PORT = 15008;
-
-/** The sidecar's tool-decision endpoint on loopback (§9.4). */
-export const PERMISSION_BASE_URL = `http://127.0.0.1:${PERMISSION_PORT}`;
-
-/** How long a turn that needs the decision endpoint waits for it before it fails (§9.4). */
-export const PERMISSION_WAIT_MS = 60_000;
-
 /**
  * The memory indexes each conversation of this process has been shown, by
  * session id or, for a standalone task, task id (§11c.3). A new process
@@ -197,26 +170,6 @@ function indexesShownTo(ctx: TaskContext): IndexShown {
     indexesShown.set(conversation, shown);
   }
   return shown;
-}
-
-/**
- * The decision endpoint's base URL once its `/readyz` answers 200, else
- * `undefined`. It is probed until it answers or `waitMs` has passed, and at
- * least once, so a turn that needs no hook passes `waitMs` 0 and pays one
- * probe. The sidecar binds the port before it reports ready, and only for a
- * grants file with a policy block (§9.4): a turn that needs the hook waits
- * for it rather than running its groups pre-approved.
- */
-export async function awaitPermissionEndpoint(base: string, waitMs: number): Promise<string | undefined> {
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    const response = await fetch(`${base}/readyz`, { signal: AbortSignal.timeout(1500) }).catch(() => undefined);
-    if (response?.ok === true) return base;
-    if (Date.now() >= deadline) return undefined;
-    const { promise, resolve } = Promise.withResolvers<void>();
-    setTimeout(resolve, 250);
-    await promise;
-  }
 }
 
 /** How the runner is set up; every field but `config` defaults from the environment. */
@@ -259,41 +212,6 @@ export type HarnessRunnerOptions = {
   permission?: { url?: string; waitMs?: number };
 };
 
-/** A minimal async queue: the line reader pushes, the adapter pulls. */
-class LineQueue implements AsyncIterable<unknown> {
-  private readonly items: unknown[] = [];
-  private waiter: (() => void) | null = null;
-  private closed = false;
-
-  push(item: unknown): void {
-    this.items.push(item);
-    this.wake();
-  }
-
-  close(): void {
-    this.closed = true;
-    this.wake();
-  }
-
-  private wake(): void {
-    const waiter = this.waiter;
-    this.waiter = null;
-    waiter?.();
-  }
-
-  async *[Symbol.asyncIterator](): AsyncGenerator<unknown> {
-    for (;;) {
-      if (this.items.length > 0) {
-        yield this.items.shift();
-        continue;
-      }
-      if (this.closed) return;
-      const next = Promise.withResolvers<void>();
-      this.waiter = next.resolve;
-      await next.promise;
-    }
-  }
-}
 type ClaudeTasks = Map<string, ClaudeTask>;
 /** The runtime generation a turn's reports belong to. */
 function generationOf(session: { id: string; backgroundJobs?: { generation: string } }, ctx: TaskContext): string {
@@ -563,10 +481,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     });
   }
   agent.onJobs(async (params) => {
-    const generation = params["generation"];
-    const launchGeneration = env[JOB_GENERATION];
-    if (launchGeneration === undefined || launchGeneration.length === 0) throw new Error("background jobs are not enabled for this agent");
-    if (typeof generation !== "string" || generation !== launchGeneration) throw new Error("background job generation is not live");
+    const generation = assertLiveJobGeneration(params, env);
     // Only a live CLI owns an inventory. A dead one (budget stop, crash) took
     // its native jobs with it, and the next turn respawns over a fresh
     // registry; asking it would fail every pre-turn reconcile and so wedge
@@ -578,21 +493,11 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
       // the inventory is honestly empty and the kinds are the driver's own.
       // The engine marks jobs it still knew live as lost.
       // Output and stop stay fail-closed until a registry exists.
-      if (params["action"] === "list") {
-        const result: JobListResult = {
-          backgroundJobs: { supported: true, kinds: ["subagent", "command"] },
-          jobs: [],
-        };
-        return result;
-      }
+      if (params["action"] === "list") return emptyJobList();
       throw new Error("background job generation is not live");
     }
     if (params["action"] === "list") {
-      for (const adopted of await jobs.nativeList()) {
-        if (jobs.get(adopted.nativeId) === undefined) {
-          await jobs.observe({ eventId: `adopt:${adopted.nativeId}:${adopted.state}`, job: adopted });
-        }
-      }
+      await adoptNativeJobs(jobs);
       const result: JobListResult = {
         backgroundJobs: { supported: jobs.supported, kinds: [...jobs.kinds] },
         jobs: jobs.list(),
@@ -847,7 +752,7 @@ async function runCli(
   let halt: Halt | undefined;
   let upstream: UpstreamFailure | undefined;
   let lines: AsyncIterable<unknown>;
-  const oneShotLines = new LineQueue();
+  const oneShotLines = new TurnLines();
   const stop = (reason: Halt): void => {
     if (halt !== undefined) return;
     halt = reason;
@@ -871,13 +776,7 @@ async function runCli(
    * later turn of the session for one job.
    */
   const registrationFlush = async (jobs: SessionJobs): Promise<void> => {
-    const inventory = await jobs.nativeList();
-    await Promise.all(
-      inventory.map(async (adopted) => {
-        if (jobs.get(adopted.nativeId) !== undefined) return;
-        await jobs.observe({ eventId: `adopt:${adopted.nativeId}:${adopted.state}`, job: adopted });
-      }),
-    );
+    await adoptNativeJobs(jobs);
     await Promise.all(jobs.list().filter((job) => !jobs.refused(job.nativeId)).map((job) => jobs.registrationOf(job.nativeId, ctx.signal)));
   };
   const onLine = (rec: Record<string, unknown>): void => {
@@ -1003,13 +902,7 @@ async function runCli(
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   if (jobs !== undefined) {
     pollTimer = setInterval(() => {
-      void (async () => {
-        for (const adopted of await jobs.nativeList()) {
-          if (jobs.get(adopted.nativeId) === undefined) {
-            await jobs.observe({ eventId: `adopt:${adopted.nativeId}:${adopted.state}`, job: adopted }).catch(() => undefined);
-          }
-        }
-      })().catch(() => undefined);
+      void adoptNativeJobs(jobs).catch(() => undefined);
     }, 500);
     pollTimer.unref();
   }

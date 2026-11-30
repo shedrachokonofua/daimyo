@@ -4,6 +4,7 @@
 
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
+import Ajv, { type ValidateFunction } from "ajv";
 
 import { evaluate } from "@marcbachmann/cel-js";
 import type { SessionHistoryEntry } from "../context.ts";
@@ -207,4 +208,24 @@ export function schemaRepairPrompt(schema: Record<string, unknown>, problem: str
     "Keep what your reply said; change only its form. Escape every double quote inside a string value. " +
     `Your reply was:\n${quoted}`
   );
+}
+
+const answerCheck = new Ajv({ strict: false });
+const answerValidators = new WeakMap<Record<string, unknown>, ValidateFunction>();
+
+/**
+ * Why `answer` does not match `schema`, or `undefined` when it does. A
+ * schema Ajv cannot compile is left to the engine's own check.
+ */
+export function answerProblem(schema: Record<string, unknown>, answer: unknown): string | undefined {
+  let validate = answerValidators.get(schema);
+  if (validate === undefined) {
+    try {
+      validate = answerCheck.compile(schema);
+    } catch {
+      return undefined;
+    }
+    answerValidators.set(schema, validate);
+  }
+  return validate(answer) ? undefined : answerCheck.errorsText(validate.errors, { dataVar: "the answer" });
 }

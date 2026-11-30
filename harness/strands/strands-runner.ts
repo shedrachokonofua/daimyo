@@ -23,10 +23,9 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
-import Ajv, { type ValidateFunction } from "ajv";
 import { createHarness } from "@strands-agents/harness";
 import {
   Agent as StrandsAgent,
@@ -58,12 +57,17 @@ import {
 } from "@strands-agents/sdk";
 import { OpenAIModel } from "@strands-agents/sdk/models/openai";
 
+import {
+  BUILTIN_RESULT_LIMIT,
+  clipToolResultBlocks,
+  deltaEmitter,
+  RESULT_LIMIT,
+} from "../../sdk/typescript/daimyo-agent-sdk/src/adapters.ts";
 import { Agent } from "../../sdk/typescript/daimyo-agent-sdk/src/agent.ts";
 import {
   completionNotice,
   JOB_GENERATION,
   type JobDelivery,
-  type JobListResult,
 } from "../../sdk/typescript/daimyo-agent-sdk/src/background-jobs.ts";
 import type { TaskContext } from "../../sdk/typescript/daimyo-agent-sdk/src/context.ts";
 import {
@@ -87,16 +91,33 @@ import {
   type ResolvedTools,
   type ToolGroup,
 } from "../../sdk/typescript/daimyo-agent-sdk/src/harness/config.ts";
-import { PLACEHOLDER_KEY, type ModelLimits } from "../../sdk/typescript/daimyo-agent-sdk/src/harness/drivers.ts";
+import {
+  definedEnv,
+  installSkills,
+  PLACEHOLDER_KEY,
+  type ModelLimits,
+} from "../../sdk/typescript/daimyo-agent-sdk/src/harness/drivers.ts";
 import { JobSpool, jobSpoolPath } from "../../sdk/typescript/daimyo-agent-sdk/src/harness/job-spool.ts";
 import { memoryBrief, type IndexShown } from "../../sdk/typescript/daimyo-agent-sdk/src/harness/memory-brief.ts";
 import { startModelProxy, type UpstreamFailure } from "../../sdk/typescript/daimyo-agent-sdk/src/harness/model-proxy.ts";
-import { fileValues, parseStructured, renderPrompt, schemaRepairPrompt } from "../../sdk/typescript/daimyo-agent-sdk/src/harness/prompt.ts";
-import { unconsumedDeliveries } from "../../sdk/typescript/daimyo-agent-sdk/src/harness/session-jobs.ts";
+import {
+  awaitPermissionEndpoint,
+  queryPermissionEndpoint,
+} from "../../sdk/typescript/daimyo-agent-sdk/src/harness/permission.ts";
+import {
+  answerProblem,
+  fileValues,
+  parseStructured,
+  renderPrompt,
+  schemaRepairPrompt,
+} from "../../sdk/typescript/daimyo-agent-sdk/src/harness/prompt.ts";
+import {
+  assertLiveJobGeneration,
+  emptyJobList,
+  unconsumedDeliveries,
+} from "../../sdk/typescript/daimyo-agent-sdk/src/harness/session-jobs.ts";
 import { TextDeltaBatcher } from "../../sdk/typescript/daimyo-agent-sdk/src/harness/text-deltas.ts";
 
-/** Built-in image-bundled skills directory (spec §6.3). */
-const IMAGE_SKILLS_DIR = "/opt/daimyo/skills";
 /** Approval-safe MCP tool timeout (65 min, above the 1-hour approval wait). */
 const MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1000;
 /** Max `tools/list` pagination pages followed per MCP server. */
@@ -114,10 +135,6 @@ const MCP_SEARCH_DESC_MAX_CHARS = 24_000;
 const DEFAULT_IMAGE_BUDGET = 10;
 /** Consecutive upstream model errors before failing the task. */
 const DEFAULT_MAX_MODEL_ERRORS = 10;
-/** Max tool-result bytes emitted in §13.4 events for MCP / subagent calls. */
-const FULL_RESULT_LIMIT = 256 * 1024;
-/** Max tool-result bytes emitted in §13.4 events for local built-ins. */
-const BUILTIN_RESULT_LIMIT = 16 * 1024;
 
 /** Built-in Strands tool names mapped to Daimyo tool permission groups. */
 const BUILTIN_GROUPS: Record<string, ToolGroup> = {
@@ -901,27 +918,6 @@ export async function buildStrandsMcpClients(
   return { clients, allClients, toolNames, onDemand };
 }
 
-/** Materialize revision bundle skills (plus image-bundled skills) under `skillsDir`. */
-function materializeSkills(skillsDir: string, config: HarnessConfig): boolean {
-  let count = 0;
-  if (existsSync(IMAGE_SKILLS_DIR)) {
-    for (const entry of readdirSync(IMAGE_SKILLS_DIR, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      cpSync(join(IMAGE_SKILLS_DIR, entry.name), join(skillsDir, entry.name), { recursive: true });
-      count += 1;
-    }
-  }
-  for (const [name, files] of Object.entries(config.skills)) {
-    for (const [rel, text] of Object.entries(files)) {
-      const full = join(skillsDir, name, rel);
-      mkdirSync(dirname(full), { recursive: true });
-      writeFileSync(full, text);
-    }
-    count += 1;
-  }
-  return count > 0;
-}
-
 /** FIFO async mutex ensuring non-read-only tool calls run one at a time in model order. */
 export class ExclusiveQueue {
   private tail: Promise<void> = Promise.resolve();
@@ -1031,52 +1027,21 @@ export class DaimyoPermissionIntervention extends InterventionHandler {
         ? InterventionActions.proceed()
         : InterventionActions.deny("the tool permission policy could not be checked");
     }
-    try {
-      const response = await fetch(`${endpoint}/permission`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ tool: group, args: event.toolUse.input }),
-        signal: this.getSignal(),
-      });
-      if (!response.ok) {
-        return InterventionActions.deny("the tool permission policy could not be checked");
-      }
-      const decision = (await response.json().catch(() => undefined)) as { decision?: string; reason?: string } | undefined;
-      if (decision?.decision === "deny") {
-        return InterventionActions.deny(decision.reason ?? "denied by policy");
-      }
-      return InterventionActions.proceed();
-    } catch {
+    const decision = await queryPermissionEndpoint(endpoint, group, event.toolUse.input, {
+      signal: this.getSignal(),
+    });
+    if (decision === undefined) {
       return InterventionActions.deny("the tool permission policy could not be checked");
     }
-  }
-}
-
-/** Poll `endpoint/readyz` until ready or timeout, matching Daimyo's permission endpoint contract (§9.4). */
-async function probePermissionEndpoint(url: string | undefined, waitMs: number, signal: AbortSignal): Promise<string | undefined> {
-  if (url === undefined) return undefined;
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    if (signal.aborted) return undefined;
-    try {
-      const res = await fetch(`${url}/readyz`, { signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]) });
-      if (res.ok) return url;
-    } catch {
-      // retry until deadline
+    if (!decision.allow) {
+      return InterventionActions.deny(decision.reason ?? "denied by policy");
     }
-    if (Date.now() >= deadline) return undefined;
-    await new Promise((r) => setTimeout(r, Math.min(200, Math.max(0, deadline - Date.now()))));
+    return InterventionActions.proceed();
   }
 }
 
 function sanitizeSessionId(sessionId: string): string {
   return sessionId.trim().toLowerCase().replace(/[^a-z0-9_-]/gu, "-") || "default";
-}
-
-function codepoints(text: string): number {
-  let count = 0;
-  for (const _ of text) count += 1;
-  return count;
 }
 
 /** Convert Strands ToolResultBlock content into Daimyo §13.4 ToolResultContentBlock[] within byte limit. */
@@ -1091,65 +1056,39 @@ function convertToolResult(
     toolName === MCP_SEARCH_TOOL_NAME ||
     toolName === "subagent" ||
     toolName === "programmatic_tool_caller";
-  const limit = full ? FULL_RESULT_LIMIT : BUILTIN_RESULT_LIMIT;
-  const blocks: ToolResultContentBlock[] = [];
-  let used = 0;
-  let truncated = false;
+  const rawBlocks: ToolResultContentBlock[] = [];
   const summaryParts: string[] = [];
 
   for (const item of result.content) {
     if (item.type === "textBlock") {
       summaryParts.push(item.text);
-      const bytes = Buffer.byteLength(item.text, "utf8");
-      if (used + bytes <= limit) {
-        blocks.push({ type: "text", text: item.text });
-        used += bytes;
-      } else {
-        const remaining = Math.max(0, limit - used);
-        if (remaining > 0) {
-          const clipped = full
-            ? Buffer.from(item.text, "utf8").subarray(0, remaining).toString("utf8")
-            : Buffer.from(item.text, "utf8").subarray(Math.max(0, bytes - remaining)).toString("utf8");
-          blocks.push({ type: "text", text: clipped });
-          used = limit;
-        }
-        truncated = true;
-      }
+      rawBlocks.push({ type: "text", text: item.text });
     } else if (item.type === "jsonBlock") {
       const text = JSON.stringify(item.json);
       summaryParts.push(text);
-      const bytes = Buffer.byteLength(text, "utf8");
-      if (used + bytes <= limit) {
-        blocks.push({ type: "text", text });
-        used += bytes;
-      } else {
-        const remaining = Math.max(0, limit - used);
-        if (remaining > 0) {
-          blocks.push({ type: "text", text: Buffer.from(text, "utf8").subarray(0, remaining).toString("utf8") });
-          used = limit;
-        }
-        truncated = true;
-      }
+      rawBlocks.push({ type: "text", text });
     } else if (item.type === "imageBlock" && full) {
       const img = item as ImageBlock;
       if ("bytes" in img.source && img.source.bytes instanceof Uint8Array) {
-        const b64 = Buffer.from(img.source.bytes).toString("base64");
-        const bytes = Buffer.byteLength(b64, "utf8");
-        if (used + bytes <= limit) {
-          blocks.push({ type: "image", data: b64, mimeType: `image/${img.format}` });
-          used += bytes;
-        } else {
-          truncated = true;
-        }
+        rawBlocks.push({
+          type: "image",
+          data: Buffer.from(img.source.bytes).toString("base64"),
+          mimeType: `image/${img.format}`,
+        });
       }
     }
   }
+  const clipped = clipToolResultBlocks(
+    rawBlocks,
+    full ? RESULT_LIMIT : BUILTIN_RESULT_LIMIT,
+    full ? "head" : "tail",
+  );
   const joined = summaryParts.join(" ").trim();
   const isError = result.status !== "success";
   const summary = joined
     ? `${isError ? "error: " : ""}${joined.slice(0, 200)}`
     : isError ? "error" : "ok";
-  return { summary, blocks, truncated };
+  return { summary, blocks: clipped.blocks, truncated: clipped.truncated };
 }
 
 /**
@@ -1215,14 +1154,6 @@ function extractLastText(agent: StrandsAgent, lastMessage?: Message): string {
     .join("");
 }
 
-function sanitizeEnv(raw: Record<string, string | undefined>, overrides: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(raw)) {
-    if (v !== undefined) out[k] = v;
-  }
-  return { ...out, ...overrides };
-}
-
 /** Builds a Daimyo `Agent` backed by AWS Strands (`@strands-agents/harness`). */
 export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
   const { config } = options;
@@ -1248,23 +1179,19 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
     process.env["TZ"] = config.timezone;
   }
 
-  const sandboxEnv = sanitizeEnv(env, {
+  const sandboxEnv = {
+    ...definedEnv(env),
     HOME: home,
     TMPDIR: tmp,
     ...(config.timezone !== undefined ? { TZ: config.timezone } : {}),
-  });
+  };
   const workspaceSandbox = new WorkspaceSandbox(cwd, sandboxEnv);
 
-  const hasSkills = materializeSkills(skillsDir, config);
+  const hasSkills = installSkills(skillsDir, config);
   const resolvedTools = resolveTools(config.tools);
   const proxy = startModelProxy(baseUrl);
   const maxModelErrors = options.maxModelErrors ?? DEFAULT_MAX_MODEL_ERRORS;
   const imageBudget = options.imageBudget ?? DEFAULT_IMAGE_BUDGET;
-  const ajv = new Ajv({ strict: false });
-  const validators = new Map<string, ValidateFunction>();
-  for (const op of config.operations) {
-    if (op.structured) validators.set(op.name, ajv.compile(op.outputSchema));
-  }
 
   const configuredMcp = options.mcpServers ?? mcpServersFromEnv(env["DAIMYO_MCP_SERVERS"]);
   let sharedMcpPromise: Promise<StrandsMcpBundle> | undefined;
@@ -1279,7 +1206,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
   type SessionHolder = {
     agent: StrandsAgent;
     indexShown: IndexShown;
-    queue: Promise<void>;
+    queue: ExclusiveQueue;
     currentPermissionUrl: string | undefined;
     currentSignal: AbortSignal | undefined;
     spool: JobSpool | undefined;
@@ -1372,31 +1299,6 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
     return strandsAgent;
   }
 
-  function acknowledgeDeliveries(
-    spool: JobSpool | undefined,
-    generation: string | undefined,
-    deliveries: readonly JobDelivery[],
-    taskId: string,
-  ): void {
-    if (spool === undefined || generation === undefined || deliveries.length === 0) return;
-    for (const delivery of deliveries) {
-      const prior = spool.consumedBy(delivery.id);
-      if (prior !== undefined) {
-        if (prior === taskId) void spool.flush().catch(() => undefined);
-        continue;
-      }
-      if (!spool.acknowledge(delivery.id, taskId)) continue;
-      void spool
-        .submit({
-          generation,
-          eventId: `delivery:${delivery.id}:${taskId}`,
-          job: delivery.job,
-          consumedBy: taskId,
-        })
-        .catch(() => undefined);
-    }
-  }
-
   async function executeTurn(
     op: HarnessOperation,
     ctx: TaskContext,
@@ -1404,7 +1306,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
   ): Promise<unknown> {
     const rawPermUrl = options.permission?.url ?? env["DAIMYO_PERMISSION_URL"];
     const waitMs = options.permission?.waitMs ?? 10_000;
-    const permUrl = await probePermissionEndpoint(rawPermUrl, waitMs, ctx.signal);
+    const permUrl = await awaitPermissionEndpoint(rawPermUrl, waitMs, ctx.signal);
     if (needsPermissionEndpoint(resolvedTools) && permUrl === undefined) {
       throw new Error("the permission endpoint is unavailable");
     }
@@ -1429,7 +1331,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
         const newHolder: SessionHolder = {
           agent: undefined as unknown as StrandsAgent,
           indexShown: new Map(),
-          queue: Promise.resolve(),
+          queue: new ExclusiveQueue(),
           currentPermissionUrl: permUrl,
           currentSignal: ctx.signal,
           spool,
@@ -1480,7 +1382,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
         let msgSeq = 0;
         let currentMsg = `m${++msgSeq}`;
         let currentBlock = 0;
-        const deltaOffsets = new Map<string, number>();
+        const emitDelta = deltaEmitter();
         const pendingTools = new Map<string, { name: string; args: unknown; isMcp: boolean }>();
         let modelTurns = 0;
         let consecutiveErrors = 0;
@@ -1513,7 +1415,12 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
           for await (const ev of strandsAgent.stream(text)) {
             if (!receipted && deliveriesToAck.length > 0 && ev.type === "beforeModelCallEvent") {
               receipted = true;
-              acknowledgeDeliveries(holder?.spool, jobGeneration, deliveriesToAck, ctx.task.id);
+              const spool = holder?.spool;
+              if (spool !== undefined) {
+                for (const delivery of deliveriesToAck) {
+                  void spool.receiptDelivery(delivery, ctx.task.id).catch(() => undefined);
+                }
+              }
             }
             if (ev.type === "beforeModelCallEvent") {
               currentMsg = `m${++msgSeq}`;
@@ -1525,17 +1432,13 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
               } else if (inner.type === "modelContentBlockDeltaEvent") {
                 const idx = currentBlock;
                 const d = inner.delta;
-                if (d.type === "textDelta" && d.text) {
-                  const key = `${currentMsg}:${idx}:text`;
-                  const offset = deltaOffsets.get(key) ?? 0;
-                  deltaOffsets.set(key, offset + codepoints(d.text));
-                  await batcher.push({ type: "text_delta", msg: currentMsg, block: idx, kind: "text", offset, text: d.text });
-                } else if (d.type === "reasoningContentDelta" && d.text) {
-                  const key = `${currentMsg}:${idx}:reasoning`;
-                  const offset = deltaOffsets.get(key) ?? 0;
-                  deltaOffsets.set(key, offset + codepoints(d.text));
-                  await batcher.push({ type: "text_delta", msg: currentMsg, block: idx, kind: "reasoning", offset, text: d.text });
-                }
+                const delta =
+                  d.type === "textDelta" && d.text
+                    ? emitDelta(currentMsg, idx, "text", d.text)
+                    : d.type === "reasoningContentDelta" && d.text
+                      ? emitDelta(currentMsg, idx, "reasoning", d.text)
+                      : undefined;
+                if (delta !== undefined) await batcher.push(delta);
               }
             } else if (ev.type === "contentBlockEvent") {
               const block = ev.contentBlock;
@@ -1640,24 +1543,22 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
           return { text: first.text };
         }
 
-        const validate = validators.get(op.name)!;
         const evaluateCandidate = (rawText: string) => {
           const parsed = fileValues(parseStructured(rawText), cwd);
-          const ok = validate(parsed);
-          return { parsed, ok, problem: ok ? undefined : ajv.errorsText(validate.errors) };
+          const problem = answerProblem(op.outputSchema, parsed);
+          return { parsed, problem };
         };
         let check = evaluateCandidate(first.text);
-        if (check.ok) return check.parsed;
+        if (check.problem === undefined) return check.parsed;
 
         // One schema-repair turn on the same conversation, matching runner.ts.
         const repair = await runOnePrompt(
-          schemaRepairPrompt(op.outputSchema, check.problem ?? "schema mismatch", check.parsed),
+          schemaRepairPrompt(op.outputSchema, check.problem, check.parsed),
         );
         if (repair.asked !== undefined) {
           throw new Blocked("awaiting_input", repair.asked);
         }
-        check = evaluateCandidate(repair.text);
-        return check.parsed;
+        return evaluateCandidate(repair.text).parsed;
       } finally {
         if (ephemeralAgent !== undefined) {
           await ephemeralAgent.shutdown().catch(() => {});
@@ -1668,12 +1569,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
     if (holder === undefined) {
       return runBody();
     }
-    const prev = holder.queue;
-    let release!: () => void;
-    holder.queue = new Promise<void>((r) => {
-      release = r;
-    });
-    await prev;
+    const release = await holder.queue.acquire();
     try {
       return await runBody();
     } finally {
@@ -1694,21 +1590,8 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
   }
 
   agent.onJobs(async (params) => {
-    const generation = params["generation"];
-    const launchGeneration = env[JOB_GENERATION];
-    if (launchGeneration === undefined || launchGeneration.length === 0) {
-      throw new Error("background jobs are not enabled for this agent");
-    }
-    if (typeof generation !== "string" || generation !== launchGeneration) {
-      throw new Error("background job generation is not live");
-    }
-    if (params["action"] === "list") {
-      const result: JobListResult = {
-        backgroundJobs: { supported: true, kinds: ["subagent", "command"] },
-        jobs: [],
-      };
-      return result;
-    }
+    assertLiveJobGeneration(params, env);
+    if (params["action"] === "list") return emptyJobList();
     const jobId = params["jobId"];
     if (typeof jobId !== "string") throw new Error("background job id is required");
     throw new Error(`background job ${jobId} is not registered`);

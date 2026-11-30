@@ -37,7 +37,7 @@ function blockIndex(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffffff ? value : undefined;
 }
 
-function deltaEmitter(): (msg: string, block: number, kind: DeltaKind, text: string) => JsonRecord | undefined {
+export function deltaEmitter(): (msg: string, block: number, kind: DeltaKind, text: string) => JsonRecord | undefined {
   const offsets = new Map<string, number>();
   return (msg, block, kind, text) => {
     if (!text) return undefined;
@@ -85,9 +85,64 @@ function summarizeToolResult(content: unknown, isError: boolean): string {
 }
 
 type ToolCall = { name: string; args: unknown };
-const RESULT_LIMIT = 256 * 1024;
-/** Built-in tools (eval, bash, read, ...) keep a smaller tail-trimmed result; summary alone loses their evidence. */
-const BUILTIN_RESULT_LIMIT = 16 * 1024;
+/** Byte limit for preserved MCP and subagent tool results (§13.4). */
+export const RESULT_LIMIT = 256 * 1024;
+/** Built-in tools (eval, bash, read, ...) keep a smaller result; summary alone loses their evidence. */
+export const BUILTIN_RESULT_LIMIT = 16 * 1024;
+
+/**
+ * Clips `blocks` in place so their JSON-serialized UTF-8 length fits within
+ * `limit` bytes, dropping trailing images first and then binary-searching the
+ * trailing text block on a valid UTF-16 surrogate boundary.
+ */
+export function clipToolResultBlocks(
+  blocks: ToolResultContentBlock[],
+  limit: number,
+  mode: "head" | "tail" = "head",
+): { blocks: ToolResultContentBlock[]; truncated: boolean } {
+  const encoder = new TextEncoder();
+  const size = () => encoder.encode(JSON.stringify(blocks)).byteLength;
+  let truncated = false;
+  if (size() > limit) {
+    for (let index = blocks.length - 1; index >= 0 && size() > limit; index--) {
+      if (blocks[index]!.type === "image") {
+        blocks.splice(index, 1);
+        truncated = true;
+      }
+    }
+    while (size() > limit) {
+      const last = blocks[blocks.length - 1];
+      if (!last || last.type !== "text") break;
+      const original = last.text;
+      last.text = "";
+      if (size() > limit) {
+        blocks.pop();
+      } else {
+        const sliceFor = (len: number): string => {
+          if (mode === "head") {
+            let cut = len;
+            if (cut > 0 && /[\uD800-\uDBFF]/.test(original[cut - 1]!)) cut--;
+            return original.slice(0, cut);
+          }
+          let start = original.length - len;
+          if (start < original.length && /[\uDC00-\uDFFF]/.test(original[start]!)) start++;
+          return original.slice(start);
+        };
+        let low = 0;
+        let high = original.length;
+        while (low < high) {
+          const mid = Math.ceil((low + high) / 2);
+          last.text = sliceFor(mid);
+          if (size() <= limit) low = mid;
+          else high = mid - 1;
+        }
+        last.text = sliceFor(low);
+      }
+      truncated = true;
+    }
+  }
+  return { blocks, truncated };
+}
 
 /** Preserve tool result content within a bound: MCP and native delegation get the full limit, built-ins a smaller one. */
 function fullToolResult(call: ToolCall | undefined, content: unknown, details?: unknown): JsonRecord {
@@ -119,40 +174,8 @@ function fullToolResult(call: ToolCall | undefined, content: unknown, details?: 
       }
     }
   }
-  const size = () => new TextEncoder().encode(JSON.stringify(result)).byteLength;
-  let truncated = false;
-  if (size() > limit) {
-    for (let index = result.length - 1; index >= 0 && size() > limit; index--) {
-      if (result[index]!.type === "image") {
-        result.splice(index, 1);
-        truncated = true;
-      }
-    }
-    // Remove trailing text blocks only when even their empty envelope cannot fit.
-    while (size() > limit) {
-      const last = result[result.length - 1];
-      if (!last || last.type !== "text") break;
-      const original = last.text;
-      last.text = "";
-      if (size() > limit) {
-        result.pop();
-      } else {
-        let low = 0;
-        let high = original.length;
-        while (low < high) {
-          const mid = Math.ceil((low + high) / 2);
-          last.text = original.slice(0, mid);
-          if (size() <= limit) low = mid;
-          else high = mid - 1;
-        }
-        // Do not leave half of a Unicode surrogate pair at the truncation boundary.
-        if (low > 0 && /[\uD800-\uDBFF]/.test(original[low - 1]!)) low--;
-        last.text = original.slice(0, low);
-      }
-      truncated = true;
-    }
-  }
-  return { result, ...(truncated ? { resultTruncated: true } : {}) };
+  const clipped = clipToolResultBlocks(result, limit, "head");
+  return { result: clipped.blocks, ...(clipped.truncated ? { resultTruncated: true } : {}) };
 }
 
 /** Accepts each distinct model-error text once: a retrying CLI repeats the same upstream failure. */
