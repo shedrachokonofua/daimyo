@@ -133,11 +133,17 @@ pub enum Command {
         #[command(subcommand)]
         action: SandboxAction,
     },
-    /// Start, read, follow or cancel workflows.
+    /// Start, read, follow, cancel, apply or delete workflows.
     Workflows {
         /// The subcommand.
         #[command(subcommand)]
         action: WorkflowsAction,
+    },
+    /// Apply, publish or delete API-managed ConfigBundles.
+    Bundles {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: BundlesAction,
     },
     /// List or resolve approvals.
     Approvals {
@@ -581,6 +587,70 @@ pub enum WorkflowsAction {
         run: String,
         /// The workflow name to store it as.
         name: String,
+    },
+    /// Apply a Workflow manifest or spec through the API (accepted asynchronously).
+    Apply {
+        /// The workflow name; defaults to the manifest's metadata.name.
+        workflow: Option<String>,
+        /// Workflow manifest or spec in YAML or JSON.
+        #[arg(short, long)]
+        file: PathBuf,
+        /// The project; defaults to spec.project.
+        #[arg(long)]
+        project: Option<String>,
+        /// The organization (defaults to the global --org).
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Delete an API-managed workflow (accepted asynchronously).
+    Delete {
+        /// The workflow name.
+        workflow: String,
+        /// The project the workflow belongs to.
+        #[arg(long)]
+        project: String,
+        /// The organization (defaults to the global --org).
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+/// The `bundles` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum BundlesAction {
+    /// Apply a ConfigBundle manifest, full spec (`versions`), or publish body (`contents`) through the API.
+    Apply {
+        /// The bundle name; defaults to the manifest's metadata.name.
+        bundle: Option<String>,
+        /// ConfigBundle manifest or spec in YAML or JSON.
+        #[arg(short, long)]
+        file: PathBuf,
+        /// The organization (defaults to the global --org).
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Walk a local directory into `{ files: { ... } }` and idempotently publish the next ConfigBundle version.
+    Publish {
+        /// The ConfigBundle name.
+        #[arg(long)]
+        name: String,
+        /// Local directory to walk recursively (all files must be valid UTF-8).
+        #[arg(long)]
+        from_dir: PathBuf,
+        /// Optional key prefix prepended to every relative path (e.g. `skills`).
+        #[arg(long)]
+        prefix: Option<String>,
+        /// The organization (defaults to the global --org).
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Delete an API-managed ConfigBundle (accepted asynchronously).
+    Delete {
+        /// The bundle name.
+        bundle: String,
+        /// The organization (defaults to the global --org).
+        #[arg(long)]
+        org: Option<String>,
     },
 }
 

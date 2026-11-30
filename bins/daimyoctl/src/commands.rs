@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
 use crate::{
-    AgentsAction, ApprovalsAction, AttestationsAction, AuditAction, FilesAction, MemoryAction,
-    ProjectsAction, SandboxAction, SchedulesAction, SessionsAction, TasksAction, WorkflowsAction,
+    AgentsAction, ApprovalsAction, AttestationsAction, AuditAction, BundlesAction, FilesAction,
+    MemoryAction, ProjectsAction, SandboxAction, SchedulesAction, SessionsAction, TasksAction,
+    WorkflowsAction,
 };
 
 /// An agent as the API returns it.
@@ -1077,10 +1078,11 @@ struct WorkflowRunDoc {
     ended_at: Option<String>,
 }
 
-/// Starts, reads, streams or cancels workflow runs.
+/// Starts, reads, streams, cancels, applies or deletes workflows.
 pub async fn workflows(
     client: &Client,
     action: WorkflowsAction,
+    org: Option<&str>,
     format: Format,
 ) -> Result<ExitCode> {
     match action {
@@ -1199,8 +1201,268 @@ pub async fn workflows(
                 println!("workflow run {} is {}", run.id, run.state);
             }
         }
+        WorkflowsAction::Apply {
+            org: action,
+            workflow,
+            project,
+            file,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let bytes = std::fs::read(&file)
+                .with_context(|| format!("workflow file {} could not be read", file.display()))?;
+            let document: Value = serde_yaml::from_slice(&bytes)
+                .context("workflow file must contain one YAML or JSON object")?;
+            let (workflow, project, spec) = workflow_apply_document(document, workflow, project)?;
+            let doc: Value = client
+                .put(
+                    &format!("/v1/orgs/{org}/projects/{project}/workflows/{workflow}"),
+                    &spec,
+                )
+                .await?;
+            print_json(&doc, format);
+        }
+        WorkflowsAction::Delete {
+            org: action,
+            workflow,
+            project,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let doc: Value = client
+                .delete_json(&format!(
+                    "/v1/orgs/{org}/projects/{project}/workflows/{workflow}"
+                ))
+                .await?;
+            print_json(&doc, format);
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Extracts `(workflow, project, spec)` from a `Workflow` CR YAML/JSON or bare `WorkflowSpec`.
+pub fn workflow_apply_document(
+    document: Value,
+    workflow: Option<String>,
+    project: Option<String>,
+) -> Result<(String, String, Value)> {
+    if !document.is_object() {
+        bail!("workflow file must contain an object");
+    }
+    let manifest = document.get("kind").is_some()
+        || document.get("metadata").is_some()
+        || document.get("apiVersion").is_some();
+    if manifest {
+        if document.get("kind").and_then(Value::as_str) != Some("Workflow") {
+            bail!("workflow manifest must have kind Workflow");
+        }
+        if document.get("apiVersion").and_then(Value::as_str) != Some("daimyo.shdr.ch/v1alpha1") {
+            bail!("workflow manifest must have apiVersion daimyo.shdr.ch/v1alpha1");
+        }
+    }
+    let manifest_workflow = document.pointer("/metadata/name").and_then(Value::as_str);
+    if let (Some(explicit), Some(declared)) = (workflow.as_deref(), manifest_workflow)
+        && explicit != declared
+    {
+        bail!("workflow argument conflicts with metadata.name");
+    }
+    let workflow = workflow
+        .or_else(|| manifest_workflow.map(str::to_owned))
+        .filter(|name| !name.is_empty())
+        .context("the command needs a workflow: pass its name or set metadata.name")?;
+    let mut spec = if manifest {
+        document
+            .get("spec")
+            .cloned()
+            .context("workflow manifest needs spec")?
+    } else {
+        document
+    };
+    let fields = spec
+        .as_object_mut()
+        .context("workflow spec must be an object")?;
+    let declared_project = fields
+        .get("project")
+        .map(|value| value.as_str().context("spec.project must be a string"))
+        .transpose()?;
+    if let (Some(explicit), Some(declared)) = (project.as_deref(), declared_project)
+        && explicit != declared
+    {
+        bail!("--project conflicts with spec.project");
+    }
+    let project = project
+        .or_else(|| declared_project.map(str::to_owned))
+        .filter(|name| !name.is_empty())
+        .context("the command needs a project: pass --project or set spec.project")?;
+    fields.insert("project".to_owned(), json!(project));
+    Ok((workflow, project, spec))
+}
+
+/// Applies, publishes or deletes API-managed `ConfigBundle`s.
+pub async fn bundles(
+    client: &Client,
+    action: BundlesAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
+    match action {
+        BundlesAction::Apply {
+            org: action,
+            bundle,
+            file,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let bytes = std::fs::read(&file)
+                .with_context(|| format!("bundle file {} could not be read", file.display()))?;
+            let document: Value = serde_yaml::from_slice(&bytes)
+                .context("bundle file must contain one YAML or JSON object")?;
+            let (bundle, body) = bundle_apply_document(document, bundle)?;
+            let doc: Value = client
+                .put(&format!("/v1/orgs/{org}/bundles/{bundle}"), &body)
+                .await?;
+            print_json(&doc, format);
+        }
+        BundlesAction::Publish {
+            org: action,
+            name,
+            from_dir,
+            prefix,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let files = collect_bundle_dir(&from_dir, prefix.as_deref())?;
+            let body = json!({ "contents": { "files": files } });
+            let doc: Value = client
+                .put(&format!("/v1/orgs/{org}/bundles/{name}"), &body)
+                .await?;
+            if format == Format::Json {
+                print_json(&doc, format);
+            } else {
+                let version = doc["version"].as_u64().unwrap_or(0);
+                let suffix = if doc["unchanged"].as_bool() == Some(true) {
+                    " (unchanged)"
+                } else {
+                    ""
+                };
+                println!("bundle {name} at version {version}{suffix}");
+            }
+        }
+        BundlesAction::Delete {
+            org: action,
+            bundle,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let doc: Value = client
+                .delete_json(&format!("/v1/orgs/{org}/bundles/{bundle}"))
+                .await?;
+            print_json(&doc, format);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Extracts `(bundle, body)` from a `ConfigBundle` CR YAML/JSON or bare spec/publish body.
+pub fn bundle_apply_document(document: Value, bundle: Option<String>) -> Result<(String, Value)> {
+    if !document.is_object() {
+        bail!("bundle file must contain an object");
+    }
+    let manifest = document.get("kind").is_some()
+        || document.get("metadata").is_some()
+        || document.get("apiVersion").is_some();
+    if manifest {
+        if document.get("kind").and_then(Value::as_str) != Some("ConfigBundle") {
+            bail!("bundle manifest must have kind ConfigBundle");
+        }
+        if document.get("apiVersion").and_then(Value::as_str) != Some("daimyo.shdr.ch/v1alpha1") {
+            bail!("bundle manifest must have apiVersion daimyo.shdr.ch/v1alpha1");
+        }
+    }
+    let manifest_bundle = document.pointer("/metadata/name").and_then(Value::as_str);
+    if let (Some(explicit), Some(declared)) = (bundle.as_deref(), manifest_bundle)
+        && explicit != declared
+    {
+        bail!("bundle argument conflicts with metadata.name");
+    }
+    let bundle = bundle
+        .or_else(|| manifest_bundle.map(str::to_owned))
+        .filter(|name| !name.is_empty())
+        .context("the command needs a bundle name: pass its name or set metadata.name")?;
+    let body = if manifest {
+        document
+            .get("spec")
+            .cloned()
+            .context("bundle manifest needs spec")?
+    } else {
+        document
+    };
+    if !body.is_object() {
+        bail!("bundle spec must be an object");
+    }
+    Ok((bundle, body))
+}
+
+/// Recursively walks `dir` into a sorted map of `{ "<prefix>/<relpath>": "<utf8 text>" }`.
+pub fn collect_bundle_dir(
+    dir: &std::path::Path,
+    prefix: Option<&str>,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    if !dir.is_dir() {
+        bail!(
+            "bundle directory {} does not exist or is not a directory",
+            dir.display()
+        );
+    }
+    let clean_prefix = prefix
+        .map(|p| p.trim_matches('/'))
+        .filter(|p| !p.is_empty());
+    let mut files = std::collections::BTreeMap::new();
+    walk_bundle_dir(dir, dir, clean_prefix, &mut files)?;
+    if files.is_empty() {
+        bail!("bundle directory {} contains no files", dir.display());
+    }
+    Ok(files)
+}
+
+fn walk_bundle_dir(
+    root: &std::path::Path,
+    current: &std::path::Path,
+    prefix: Option<&str>,
+    out: &mut std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(current)
+        .with_context(|| format!("directory {} could not be read", current.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("directory {} could not be read", current.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("could not inspect {}", path.display()))?;
+        if file_type.is_symlink() {
+            bail!(
+                "symlinks are not allowed in bundle directory: {}",
+                path.display()
+            );
+        }
+        if file_type.is_dir() {
+            walk_bundle_dir(root, &path, prefix, out)?;
+        } else if file_type.is_file() {
+            let rel = path.strip_prefix(root).with_context(|| {
+                format!("path {} escaped root {}", path.display(), root.display())
+            })?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let key = match prefix {
+                Some(prefix) => format!("{prefix}/{rel_str}"),
+                None => rel_str,
+            };
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("bundle file {} must be valid UTF-8", path.display()))?;
+            out.insert(key, text);
+        }
+    }
+    Ok(())
 }
 
 /// Parses `<org>/<project>/<workflow>`.

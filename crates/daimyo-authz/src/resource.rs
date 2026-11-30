@@ -176,6 +176,13 @@ pub enum Resource {
         /// The schedule's name.
         name: String,
     },
+    /// A config bundle inside an organization.
+    Bundle {
+        /// The owning organization.
+        org: OrgName,
+        /// The bundle name.
+        bundle: String,
+    },
 }
 
 /// The resource's path, as audit records name it: `orgs/<org>/…`, with the
@@ -244,6 +251,7 @@ impl fmt::Display for Resource {
                 f,
                 "orgs/{org}/projects/{project}/schedules/{kind}/{owner}/{name}"
             ),
+            Self::Bundle { org, bundle } => write!(f, "orgs/{org}/bundles/{bundle}"),
         }
     }
 }

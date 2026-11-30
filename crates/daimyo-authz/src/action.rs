@@ -32,6 +32,18 @@ pub enum Action {
     WorkflowRead,
     /// `workflow::cancel` — cancel a workflow run.
     WorkflowCancel,
+    /// `workflow::create` — create a workflow definition inside a project.
+    WorkflowCreate,
+    /// `workflow::update` — update a workflow definition inside a project.
+    WorkflowUpdate,
+    /// `workflow::delete` — delete a workflow definition inside a project.
+    WorkflowDelete,
+    /// `bundle::create` — create a config bundle inside an organization.
+    BundleCreate,
+    /// `bundle::update` — update a config bundle inside an organization.
+    BundleUpdate,
+    /// `bundle::delete` — delete a config bundle inside an organization.
+    BundleDelete,
     /// `approval::read` — read an approval.
     ApprovalRead,
     /// `approval::resolve` — resolve an approval.
@@ -119,6 +131,12 @@ impl Action {
             Self::WorkflowStart => "workflow::start",
             Self::WorkflowRead => "workflow::read",
             Self::WorkflowCancel => "workflow::cancel",
+            Self::WorkflowCreate => "workflow::create",
+            Self::WorkflowUpdate => "workflow::update",
+            Self::WorkflowDelete => "workflow::delete",
+            Self::BundleCreate => "bundle::create",
+            Self::BundleUpdate => "bundle::update",
+            Self::BundleDelete => "bundle::delete",
             Self::ApprovalRead => "approval::read",
             Self::ApprovalResolve => "approval::resolve",
             Self::SandboxCreate => "sandbox::create",

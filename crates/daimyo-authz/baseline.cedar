@@ -62,6 +62,20 @@ permit (
   resource is Agent
 );
 
+@id("baseline-default-workflow-admin-write")
+permit (
+  principal is User in Group::"admin",
+  action in [Action::"workflow::create", Action::"workflow::update", Action::"workflow::delete"],
+  resource is Workflow
+);
+
+@id("baseline-default-bundle-admin-write")
+permit (
+  principal is User in Group::"admin",
+  action in [Action::"bundle::create", Action::"bundle::update", Action::"bundle::delete"],
+  resource is Bundle
+);
+
 // Rule 2: a Task principal may invoke only operations listed in its revision's
 // `calls` (context.calls holds "<agent>.<operation>").
 @id("baseline-task-calls")

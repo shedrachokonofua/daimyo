@@ -18,8 +18,11 @@ use daimyo_config::{
     validate_tunnel_grants,
 };
 use daimyo_types::{
-    crd::{Agent, AgentSpec, ProjectSpec},
-    ids::{AgentName, OrgName, ProjectName},
+    crd::{
+        Agent, AgentSpec, BundleVersion, ConfigBundle, ConfigBundleSpec, FreeformJson, ProjectSpec,
+        Workflow, WorkflowSpec,
+    },
+    ids::{AgentName, OrgName, ProjectName, is_dns_label},
     principal::Principal,
     problem::{Problem, ProblemKind},
 };
@@ -345,6 +348,25 @@ async fn write_lock<'a>(
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
         .bind(format!("daimyo-api-managed:{org}"))
         .bind(project.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| unavailable_store(error.into()))?;
+    Ok(tx)
+}
+
+async fn write_lock_org<'a>(
+    state: &'a ApiState,
+    org: &OrgName,
+    scope: &str,
+) -> Result<sqlx::Transaction<'a, sqlx::Postgres>, Problem> {
+    let mut tx = state.store().org_tx(org).await.map_err(unavailable_store)?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| unavailable_store(error.into()))?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
+        .bind(format!("daimyo-api-managed:{org}"))
+        .bind(scope)
         .execute(&mut *tx)
         .await
         .map_err(|error| unavailable_store(error.into()))?;
@@ -1252,6 +1274,402 @@ pub(crate) async fn delete_project(
     Ok(json!({"deleted":true}))
 }
 
+pub(crate) async fn write_workflow(
+    state: &ApiState,
+    principal: &Principal,
+    org: OrgName,
+    project: ProjectName,
+    workflow: String,
+    mut spec: Value,
+) -> Result<Value, Problem> {
+    if !is_dns_label(&workflow) {
+        return Err(invalid(format!(
+            "workflow name {workflow:?} must be a lowercase DNS label"
+        )));
+    }
+    let org_spec = state.org_spec(&org).await?;
+    let namespace = &org_spec.namespaces.config;
+    validate_namespace(namespace, &org)?;
+    let store = store(state)?;
+    let previous = store.get(namespace, "Workflow", &workflow).await?;
+    let action = if previous.is_some() {
+        Action::WorkflowUpdate
+    } else {
+        Action::WorkflowCreate
+    };
+    admit(
+        state,
+        principal,
+        &org,
+        action,
+        Resource::Workflow {
+            org: org.clone(),
+            project: project.clone(),
+            workflow: workflow.clone(),
+        },
+    )
+    .await?;
+    let _lock = write_lock(state, &org, &project, None).await?;
+    let current = store.get(namespace, "Workflow", &workflow).await?;
+    if previous.is_some() != current.is_some() {
+        return Err(conflict(
+            "workflow existence changed during admission; retry the request",
+        ));
+    }
+    let previous = current;
+    if let Some(previous) = previous.as_ref() {
+        owned(store, previous)?;
+        if previous["spec"]["project"].as_str() != Some(project.as_str()) {
+            return Err(conflict("workflow belongs to a different project"));
+        }
+        if !previous["metadata"]["deletionTimestamp"].is_null() {
+            return Err(conflict("workflow is being deleted"));
+        }
+    }
+    if !spec.is_object() {
+        return Err(invalid("workflow spec must be an object"));
+    }
+    if spec.get("project").is_none() {
+        spec["project"] = json!(project);
+    }
+    if spec["project"].as_str() != Some(project.as_str()) {
+        return Err(invalid("spec.project must match the route project"));
+    }
+    let crd = serde_json::to_value(Workflow::crd()).map_err(|e| invalid(e.to_string()))?;
+    reject_unknown(
+        &spec,
+        &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"],
+        "spec",
+    )?;
+    let typed: WorkflowSpec =
+        serde_json::from_value(spec.clone()).map_err(|e| invalid(e.to_string()))?;
+    let live_project = store
+        .get(namespace, "Project", project.as_str())
+        .await?
+        .ok_or_else(|| not_found("project", &project))?;
+    if !live_project["metadata"]["deletionTimestamp"].is_null() {
+        return Err(conflict("project is being deleted"));
+    }
+    let schemas = store.schemas(namespace);
+    let (mut resolved, mut conditions) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        daimyo_config::resolve_workflow_forms(&typed, schemas.as_ref()),
+    )
+    .await
+    .map_err(|_| unavailable("workflow form lookup timed out"))?;
+    if let Some(script) = resolved.script.as_mut()
+        && let daimyo_types::crd::ScriptSource::ConfigMap(reference) = &script.source
+    {
+        let cm_name = &reference.config_map;
+        let key = &reference.key;
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            schemas.resolve_text(cm_name, key),
+        )
+        .await
+        .map_err(|_| unavailable("workflow script lookup timed out"))?
+        {
+            Ok(Some(code)) => script.source = daimyo_types::crd::ScriptSource::Code { code },
+            Ok(None) | Err(_) => conditions.push(daimyo_types::crd::Condition::new(
+                "Ready",
+                "False",
+                daimyo_config::reason::SCHEMA_REF_MISSING,
+                format!("script source configmap://{cm_name}/{key} does not exist"),
+            )),
+        }
+    }
+    conditions.splice(0..0, daimyo_config::validate_workflow(&resolved));
+    conditions.extend(daimyo_config::validate_agent_schedules(
+        &typed.schedules,
+        false,
+    ));
+    if !conditions.is_empty() {
+        return Err(
+            invalid("workflow spec failed validation").with_extra("errors", json!(conditions))
+        );
+    }
+    let mut doc = document(store, namespace, "Workflow", &workflow, spec);
+    doc["metadata"]["labels"]["daimyo.shdr.ch/org"] = json!(org);
+    doc["metadata"]["labels"]["daimyo.shdr.ch/project"] = json!(project);
+    doc["metadata"]["labels"]["daimyo.shdr.ch/workflow"] = json!(workflow);
+    let applied = store
+        .apply(namespace, "Workflow", &workflow, doc, previous.as_ref())
+        .await?;
+    let labels = metadata_labels(&applied)?;
+    Ok(json!({
+        "name": workflow,
+        "project": project,
+        "mode": if typed.script.is_some() { "script" } else { "graph" },
+        "labels": labels,
+    }))
+}
+
+pub(crate) async fn delete_workflow(
+    state: &ApiState,
+    principal: &Principal,
+    org: OrgName,
+    project: ProjectName,
+    workflow: String,
+) -> Result<Value, Problem> {
+    if !is_dns_label(&workflow) {
+        return Err(invalid(format!(
+            "workflow name {workflow:?} must be a lowercase DNS label"
+        )));
+    }
+    admit(
+        state,
+        principal,
+        &org,
+        Action::WorkflowDelete,
+        Resource::Workflow {
+            org: org.clone(),
+            project: project.clone(),
+            workflow: workflow.clone(),
+        },
+    )
+    .await?;
+    let namespace = state.org_spec(&org).await?.namespaces.config;
+    validate_namespace(&namespace, &org)?;
+    let _lock = write_lock(state, &org, &project, None).await?;
+    let store = store(state)?;
+    if let Some(previous) = store.get(&namespace, "Workflow", &workflow).await? {
+        owned(store, &previous)?;
+        if previous["spec"]["project"].as_str() != Some(project.as_str()) {
+            return Err(conflict("workflow belongs to a different project"));
+        }
+        store
+            .delete(&namespace, "Workflow", &workflow, &previous)
+            .await?;
+    }
+    Ok(json!({
+        "deleted": true,
+        "name": workflow,
+        "project": project,
+    }))
+}
+
+/// Validates a full `ConfigBundleSpec` and enforces the append-only invariant
+/// against any existing live bundle versions.
+fn validate_bundle_spec(
+    spec: &ConfigBundleSpec,
+    existing: Option<&ConfigBundleSpec>,
+) -> Result<u32, Problem> {
+    if spec.versions.is_empty() {
+        return Err(invalid("bundle spec.versions must be non-empty"));
+    }
+    let mut prev_version = 0u32;
+    let mut submitted = std::collections::BTreeMap::new();
+    for entry in &spec.versions {
+        if entry.version == 0 {
+            return Err(invalid("bundle version numbers must start at 1"));
+        }
+        if entry.version <= prev_version {
+            return Err(invalid(
+                "bundle spec.versions must be strictly increasing by version",
+            ));
+        }
+        if !entry.contents.0.is_object() {
+            return Err(invalid(format!(
+                "bundle version {} contents must be a JSON object",
+                entry.version
+            )));
+        }
+        prev_version = entry.version;
+        submitted.insert(entry.version, &entry.contents.0);
+    }
+    if let Some(existing) = existing {
+        for old in &existing.versions {
+            let Some(new_contents) = submitted.get(&old.version) else {
+                return Err(conflict(format!(
+                    "config bundle is append-only: existing version {} cannot be removed",
+                    old.version
+                )));
+            };
+            if daimyo_config::content_hash(&old.contents.0)
+                != daimyo_config::content_hash(new_contents)
+            {
+                return Err(conflict(format!(
+                    "config bundle is append-only: existing version {} cannot be modified",
+                    old.version
+                )));
+            }
+        }
+    }
+    Ok(prev_version)
+}
+
+pub(crate) async fn write_bundle(
+    state: &ApiState,
+    principal: &Principal,
+    org: OrgName,
+    bundle: String,
+    body: Value,
+) -> Result<Value, Problem> {
+    if !is_dns_label(&bundle) {
+        return Err(invalid(format!(
+            "bundle name {bundle:?} must be a lowercase DNS label"
+        )));
+    }
+    let org_spec = state.org_spec(&org).await?;
+    let namespace = &org_spec.namespaces.config;
+    validate_namespace(namespace, &org)?;
+    let store = store(state)?;
+    let previous = store.get(namespace, "ConfigBundle", &bundle).await?;
+    let action = if previous.is_some() {
+        Action::BundleUpdate
+    } else {
+        Action::BundleCreate
+    };
+    admit(
+        state,
+        principal,
+        &org,
+        action,
+        Resource::Bundle {
+            org: org.clone(),
+            bundle: bundle.clone(),
+        },
+    )
+    .await?;
+    let _lock = write_lock_org(state, &org, &format!("bundle:{bundle}")).await?;
+    let current = store.get(namespace, "ConfigBundle", &bundle).await?;
+    if previous.is_some() != current.is_some() {
+        return Err(conflict(
+            "config bundle existence changed during admission; retry the request",
+        ));
+    }
+    let previous = current;
+    if let Some(previous) = previous.as_ref() {
+        owned(store, previous)?;
+        if !previous["metadata"]["deletionTimestamp"].is_null() {
+            return Err(conflict("config bundle is being deleted"));
+        }
+    }
+    let existing: Option<ConfigBundleSpec> = previous
+        .as_ref()
+        .map(|doc| {
+            serde_json::from_value(doc["spec"].clone())
+                .map_err(|e| unavailable(format!("live ConfigBundle spec is invalid: {e}")))
+        })
+        .transpose()?;
+    let Some(obj) = body.as_object() else {
+        return Err(invalid("config bundle body must be a JSON object"));
+    };
+    let has_versions = obj.contains_key("versions");
+    let has_contents = obj.contains_key("contents");
+    if has_versions == has_contents {
+        return Err(invalid(
+            "config bundle body must specify either \"versions\" or \"contents\"",
+        ));
+    }
+    let (spec_to_apply, version, unchanged) = if has_contents {
+        if obj.len() != 1 {
+            return Err(invalid(
+                "publish body must contain only the \"contents\" field",
+            ));
+        }
+        let contents = obj["contents"].clone();
+        if !contents.is_object() {
+            return Err(invalid("bundle contents must be a JSON object"));
+        }
+        let mut versions = existing.map_or_else(Vec::new, |spec| spec.versions);
+        let latest = versions.iter().max_by_key(|entry| entry.version);
+        if let Some(last) = latest
+            && daimyo_config::content_hash(&last.contents.0)
+                == daimyo_config::content_hash(&contents)
+        {
+            return Ok(json!({
+                "name": bundle,
+                "version": last.version,
+                "unchanged": true,
+            }));
+        }
+        let next_version = match latest {
+            Some(last) => last
+                .version
+                .checked_add(1)
+                .ok_or_else(|| conflict("config bundle version overflow"))?,
+            None => 1,
+        };
+        versions.push(BundleVersion {
+            version: next_version,
+            contents: FreeformJson(contents),
+        });
+        let spec = serde_json::to_value(ConfigBundleSpec { versions })
+            .map_err(|e| invalid(e.to_string()))?;
+        (spec, next_version, false)
+    } else {
+        let crd = serde_json::to_value(ConfigBundle::crd()).map_err(|e| invalid(e.to_string()))?;
+        reject_unknown(
+            &body,
+            &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"],
+            "spec",
+        )?;
+        let typed: ConfigBundleSpec =
+            serde_json::from_value(body.clone()).map_err(|e| invalid(e.to_string()))?;
+        let latest = validate_bundle_spec(&typed, existing.as_ref())?;
+        if existing
+            .as_ref()
+            .is_some_and(|old| old.versions.len() == typed.versions.len())
+        {
+            return Ok(json!({
+                "name": bundle,
+                "version": latest,
+                "unchanged": true,
+            }));
+        }
+        (body, latest, false)
+    };
+    let mut doc = document(store, namespace, "ConfigBundle", &bundle, spec_to_apply);
+    doc["metadata"]["labels"]["daimyo.shdr.ch/org"] = json!(org);
+    store
+        .apply(namespace, "ConfigBundle", &bundle, doc, previous.as_ref())
+        .await?;
+    Ok(json!({
+        "name": bundle,
+        "version": version,
+        "unchanged": unchanged,
+    }))
+}
+
+pub(crate) async fn delete_bundle(
+    state: &ApiState,
+    principal: &Principal,
+    org: OrgName,
+    bundle: String,
+) -> Result<Value, Problem> {
+    if !is_dns_label(&bundle) {
+        return Err(invalid(format!(
+            "bundle name {bundle:?} must be a lowercase DNS label"
+        )));
+    }
+    admit(
+        state,
+        principal,
+        &org,
+        Action::BundleDelete,
+        Resource::Bundle {
+            org: org.clone(),
+            bundle: bundle.clone(),
+        },
+    )
+    .await?;
+    let namespace = state.org_spec(&org).await?.namespaces.config;
+    validate_namespace(&namespace, &org)?;
+    let _lock = write_lock_org(state, &org, &format!("bundle:{bundle}")).await?;
+    let store = store(state)?;
+    if let Some(previous) = store.get(&namespace, "ConfigBundle", &bundle).await? {
+        owned(store, &previous)?;
+        store
+            .delete(&namespace, "ConfigBundle", &bundle, &previous)
+            .await?;
+    }
+    Ok(json!({
+        "deleted": true,
+        "name": bundle,
+    }))
+}
+
 /// Organization and optional resource names addressed by managed write routes.
 #[derive(serde::Deserialize, utoipa::IntoParams)]
 pub struct ManagedPath {
@@ -1266,6 +1684,10 @@ pub struct ManagedPath {
     pub agent: Option<AgentName>,
     /// Schedule addressed by a schedule route.
     pub name: Option<String>,
+    /// Workflow addressed by a workflow route.
+    pub workflow: Option<String>,
+    /// ConfigBundle addressed by a bundle route.
+    pub bundle: Option<String>,
 }
 /// Complete standalone schedule definition. PATCH applies an RFC 7396 merge patch.
 #[derive(utoipa::ToSchema)]
@@ -1490,6 +1912,84 @@ pub async fn remove_agent(
             path.org,
             path.project.expect("route project"),
             path.agent.expect("route agent"),
+        )
+        .await,
+    )
+}
+
+/// Creates or replaces an API-managed workflow.
+#[utoipa::path(put, path="/v1/orgs/{org}/projects/{project}/workflows/{workflow}", params(("org" = String, Path), ("project" = String, Path), ("workflow" = String, Path)), request_body=Value, responses((status=202, body=Value), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn put_workflow(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<ManagedPath>,
+    crate::extract::Json(spec): crate::extract::Json<Value>,
+) -> Response {
+    response(
+        write_workflow(
+            &state,
+            &principal,
+            path.org,
+            path.project.expect("route project"),
+            path.workflow.expect("route workflow"),
+            spec,
+        )
+        .await,
+    )
+}
+
+/// Deletes an API-managed workflow.
+#[utoipa::path(delete, path="/v1/orgs/{org}/projects/{project}/workflows/{workflow}", params(("org" = String, Path), ("project" = String, Path), ("workflow" = String, Path)), responses((status=202, body=Value), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn remove_workflow(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<ManagedPath>,
+) -> Response {
+    response(
+        delete_workflow(
+            &state,
+            &principal,
+            path.org,
+            path.project.expect("route project"),
+            path.workflow.expect("route workflow"),
+        )
+        .await,
+    )
+}
+
+/// Creates or appends to an API-managed ConfigBundle (accepts full `{ versions }` or idempotent `{ contents }`).
+#[utoipa::path(put, path="/v1/orgs/{org}/bundles/{bundle}", params(("org" = String, Path), ("bundle" = String, Path)), request_body=Value, responses((status=202, body=Value), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn put_bundle(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<ManagedPath>,
+    crate::extract::Json(body): crate::extract::Json<Value>,
+) -> Response {
+    response(
+        write_bundle(
+            &state,
+            &principal,
+            path.org,
+            path.bundle.expect("route bundle"),
+            body,
+        )
+        .await,
+    )
+}
+
+/// Deletes an API-managed ConfigBundle.
+#[utoipa::path(delete, path="/v1/orgs/{org}/bundles/{bundle}", params(("org" = String, Path), ("bundle" = String, Path)), responses((status=202, body=Value), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn remove_bundle(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<ManagedPath>,
+) -> Response {
+    response(
+        delete_bundle(
+            &state,
+            &principal,
+            path.org,
+            path.bundle.expect("route bundle"),
         )
         .await,
     )
@@ -2124,6 +2624,92 @@ mod ownership_transfer_tests {
                 &json!([{"manager":MANAGER,"operation":"Apply","fieldsV1":{"f:spec":{}}}])
             )
             .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod bundle_validation_tests {
+    use super::*;
+
+    fn spec(entries: &[(u32, Value)]) -> ConfigBundleSpec {
+        ConfigBundleSpec {
+            versions: entries
+                .iter()
+                .map(|(version, contents)| BundleVersion {
+                    version: *version,
+                    contents: FreeformJson(contents.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn accepts_strictly_increasing_versions_and_canonical_key_reordering() {
+        let v1 = spec(&[(1, json!({"files": {"b": "2", "a": "1"}}))]);
+        assert_eq!(validate_bundle_spec(&v1, None).unwrap(), 1);
+
+        let appended = spec(&[
+            (1, json!({"files": {"a": "1", "b": "2"}})),
+            (2, json!({"files": {"a": "1", "c": "3"}})),
+        ]);
+        assert_eq!(validate_bundle_spec(&appended, Some(&v1)).unwrap(), 2);
+    }
+
+    #[test]
+    fn rejects_empty_zero_non_increasing_and_non_object_versions() {
+        assert_eq!(
+            validate_bundle_spec(&spec(&[]), None).unwrap_err().kind,
+            ProblemKind::InvalidInput
+        );
+        assert_eq!(
+            validate_bundle_spec(&spec(&[(0, json!({}))]), None)
+                .unwrap_err()
+                .kind,
+            ProblemKind::InvalidInput
+        );
+        assert_eq!(
+            validate_bundle_spec(&spec(&[(2, json!({})), (2, json!({}))]), None)
+                .unwrap_err()
+                .kind,
+            ProblemKind::InvalidInput
+        );
+        assert_eq!(
+            validate_bundle_spec(&spec(&[(2, json!({})), (1, json!({}))]), None)
+                .unwrap_err()
+                .kind,
+            ProblemKind::InvalidInput
+        );
+        assert_eq!(
+            validate_bundle_spec(&spec(&[(1, json!(["not-an-object"]))]), None)
+                .unwrap_err()
+                .kind,
+            ProblemKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn enforces_append_only_against_existing_versions() {
+        let existing = spec(&[
+            (1, json!({"files": {"skills/a/SKILL.md": "v1"}})),
+            (2, json!({"files": {"skills/a/SKILL.md": "v2"}})),
+        ]);
+        let dropped = spec(&[(2, json!({"files": {"skills/a/SKILL.md": "v2"}}))]);
+        assert_eq!(
+            validate_bundle_spec(&dropped, Some(&existing))
+                .unwrap_err()
+                .kind,
+            ProblemKind::Conflict
+        );
+        let mutated = spec(&[
+            (1, json!({"files": {"skills/a/SKILL.md": "tampered"}})),
+            (2, json!({"files": {"skills/a/SKILL.md": "v2"}})),
+        ]);
+        assert_eq!(
+            validate_bundle_spec(&mutated, Some(&existing))
+                .unwrap_err()
+                .kind,
+            ProblemKind::Conflict
         );
     }
 }

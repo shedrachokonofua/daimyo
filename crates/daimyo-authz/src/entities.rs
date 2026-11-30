@@ -501,6 +501,10 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                 .expect("schedule attributes are restricted expressions"),
             ]
         }
+        Resource::Bundle { org, bundle } => vec![
+            org_entity(org.as_str()),
+            child("Bundle", bundle, org.as_str(), "Org", org.as_str()),
+        ],
     }
 }
 
@@ -528,6 +532,7 @@ fn resource_uid(resource: &Resource) -> EntityUid {
             name,
             ..
         } => uid("Schedule", &schedule_id(org.as_str(), kind, owner, name)),
+        Resource::Bundle { bundle, .. } => uid("Bundle", bundle),
     }
 }
 

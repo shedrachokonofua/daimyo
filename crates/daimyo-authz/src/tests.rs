@@ -270,6 +270,21 @@ fn authorizer(policies: &[(&str, &str)]) -> Authorizer {
     Authorizer::new(&owned).expect("policies validate")
 }
 
+fn workflow_resource(org_name: &str) -> Resource {
+    Resource::Workflow {
+        org: org(org_name),
+        project: project("marrow"),
+        workflow: "release".to_owned(),
+    }
+}
+
+fn bundle_resource(org_name: &str) -> Resource {
+    Resource::Bundle {
+        org: org(org_name),
+        bundle: "skills".to_owned(),
+    }
+}
+
 fn configuration_writes(org_name: &str) -> Vec<(Action, Resource, &'static str)> {
     let project_resource = Resource::Project {
         org: org(org_name),
@@ -300,6 +315,36 @@ fn configuration_writes(org_name: &str) -> Vec<(Action, Resource, &'static str)>
             Action::AgentDelete,
             agent_resource(org_name),
             "baseline-default-agent-admin-write",
+        ),
+        (
+            Action::WorkflowCreate,
+            workflow_resource(org_name),
+            "baseline-default-workflow-admin-write",
+        ),
+        (
+            Action::WorkflowUpdate,
+            workflow_resource(org_name),
+            "baseline-default-workflow-admin-write",
+        ),
+        (
+            Action::WorkflowDelete,
+            workflow_resource(org_name),
+            "baseline-default-workflow-admin-write",
+        ),
+        (
+            Action::BundleCreate,
+            bundle_resource(org_name),
+            "baseline-default-bundle-admin-write",
+        ),
+        (
+            Action::BundleUpdate,
+            bundle_resource(org_name),
+            "baseline-default-bundle-admin-write",
+        ),
+        (
+            Action::BundleDelete,
+            bundle_resource(org_name),
+            "baseline-default-bundle-admin-write",
         ),
     ]
 }
@@ -389,10 +434,20 @@ fn configuration_write_actions_have_stable_wire_names() {
         (Action::AgentCreate, "agent::create"),
         (Action::AgentUpdate, "agent::update"),
         (Action::AgentDelete, "agent::delete"),
+        (Action::WorkflowCreate, "workflow::create"),
+        (Action::WorkflowUpdate, "workflow::update"),
+        (Action::WorkflowDelete, "workflow::delete"),
+        (Action::BundleCreate, "bundle::create"),
+        (Action::BundleUpdate, "bundle::update"),
+        (Action::BundleDelete, "bundle::delete"),
     ] {
         assert_eq!(action.cedar_id(), name);
         assert_eq!(action.to_string(), name);
     }
+    assert_eq!(
+        bundle_resource("seven30").to_string(),
+        "orgs/seven30/bundles/skills"
+    );
 }
 
 #[test]
@@ -443,6 +498,136 @@ fn configuration_write_actions_reject_wrong_resource_types() {
                     action,
                     project_resource.clone(),
                 ))
+                .allowed
+        );
+    }
+    for action in [
+        Action::WorkflowCreate,
+        Action::WorkflowUpdate,
+        Action::WorkflowDelete,
+    ] {
+        assert!(
+            authz
+                .evaluate(&request(
+                    user("seven30", "shdrch", &[]),
+                    action,
+                    workflow_resource("seven30"),
+                ))
+                .allowed
+        );
+        assert!(
+            !authz
+                .evaluate(&request(
+                    user("seven30", "shdrch", &[]),
+                    action,
+                    bundle_resource("seven30"),
+                ))
+                .allowed
+        );
+    }
+    for action in [
+        Action::BundleCreate,
+        Action::BundleUpdate,
+        Action::BundleDelete,
+    ] {
+        assert!(
+            authz
+                .evaluate(&request(
+                    user("seven30", "shdrch", &[]),
+                    action,
+                    bundle_resource("seven30"),
+                ))
+                .allowed
+        );
+        assert!(
+            !authz
+                .evaluate(&request(
+                    user("seven30", "shdrch", &[]),
+                    action,
+                    workflow_resource("seven30"),
+                ))
+                .allowed
+        );
+    }
+}
+
+#[test]
+fn ci_service_policy_can_permit_workflow_and_bundle_writes_in_org_only() {
+    let authz = authorizer(&[(
+        "ci-deploy",
+        r#"
+        permit(
+            principal == Service::"ci:foundry",
+            action in [
+                Action::"workflow::create",
+                Action::"workflow::update",
+                Action::"workflow::delete"
+            ],
+            resource is Workflow
+        );
+        permit(
+            principal == Service::"ci:foundry",
+            action in [
+                Action::"bundle::create",
+                Action::"bundle::update",
+                Action::"bundle::delete"
+            ],
+            resource is Bundle
+        );
+        "#,
+    )]);
+    let ci = service("seven30", "ci:foundry");
+    let other_ci = service("seven30", "ci:other");
+    for (action, resource, cross_org_resource) in [
+        (
+            Action::WorkflowCreate,
+            workflow_resource("seven30"),
+            workflow_resource("attaining"),
+        ),
+        (
+            Action::WorkflowUpdate,
+            workflow_resource("seven30"),
+            workflow_resource("attaining"),
+        ),
+        (
+            Action::WorkflowDelete,
+            workflow_resource("seven30"),
+            workflow_resource("attaining"),
+        ),
+        (
+            Action::BundleCreate,
+            bundle_resource("seven30"),
+            bundle_resource("attaining"),
+        ),
+        (
+            Action::BundleUpdate,
+            bundle_resource("seven30"),
+            bundle_resource("attaining"),
+        ),
+        (
+            Action::BundleDelete,
+            bundle_resource("seven30"),
+            bundle_resource("attaining"),
+        ),
+    ] {
+        assert!(
+            authz
+                .evaluate(&request(ci.clone(), action, resource.clone()))
+                .allowed
+        );
+        assert!(
+            !authz
+                .evaluate(&request(ci.clone(), action, cross_org_resource))
+                .allowed
+        );
+        assert!(
+            !authz
+                .evaluate(&request(other_ci.clone(), action, resource.clone()))
+                .allowed
+        );
+        assert!(
+            !authz
+                .evaluate(&request(task_principal("seven30"), action, resource))
                 .allowed
         );
     }

@@ -321,6 +321,18 @@ impl Fixture {
         Self::build_with_managed(Arc::new(BaselineAuthz), default_signer(), Some(store)).await
     }
 
+    async fn with_managed_store_authz(
+        store: Arc<dyn daimyo_api::routes::managed::ManagedCrStore>,
+    ) -> Self {
+        Self::build_with_managed_and_workflow_authz(
+            Arc::new(BaselineAuthz),
+            default_signer(),
+            Some(store),
+            None,
+        )
+        .await
+    }
+
     async fn build_with_managed(
         authz: Arc<dyn daimyo_engine::AuthzSource>,
         signer: Arc<dyn Signer>,
@@ -7990,4 +8002,431 @@ async fn me_orgs_lists_only_the_org_of_a_workload_token() {
     let orgs = body["orgs"].as_array().expect("orgs");
     assert_eq!(orgs.len(), 1, "{body}");
     assert_eq!(orgs[0]["name"], OTHER);
+}
+
+fn managed_workflow_path(name: &str) -> String {
+    format!("/v1/orgs/{ORG}/projects/{PROJECT}/workflows/{name}")
+}
+
+fn managed_bundle_path(name: &str) -> String {
+    format!("/v1/orgs/{ORG}/bundles/{name}")
+}
+
+fn inline_script_workflow_spec(code: &str) -> Value {
+    json!({
+        "project": PROJECT,
+        "input": {
+            "schema": {
+                "type": "object"
+            }
+        },
+        "script": {
+            "language": "typescript",
+            "source": {
+                "code": code
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn org_admin_manages_inline_script_workflows_without_configmap() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let token = fixture.issuer.token("alice", &["admin"]);
+    let path = managed_workflow_path("foundry-opportunity");
+    let v1 = inline_script_workflow_spec("export default async (ctx) => ({ ok: true });");
+
+    let created = fixture
+        .call(request("PUT", &path, Some(&token), Some(v1.clone())))
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    let body = json_body(created).await;
+    assert_eq!(body["name"], "foundry-opportunity");
+    assert_eq!(body["project"], PROJECT);
+    assert_eq!(body["mode"], "script");
+    assert_eq!(body["labels"]["daimyo.shdr.ch/managed-by"], "api");
+    assert_eq!(
+        body["labels"]["daimyo.shdr.ch/workflow"],
+        "foundry-opportunity"
+    );
+    let live = managed.object("Workflow", "foundry-opportunity").unwrap();
+    assert_eq!(live["spec"], v1);
+    assert!(managed.applied.lock()[0].1.is_none());
+
+    // Updating replaces spec while preserving API ownership and passing live precondition.
+    let v2 = inline_script_workflow_spec("export default async (ctx) => ({ ok: 2 });");
+    let updated = fixture
+        .call(request("PUT", &path, Some(&token), Some(v2.clone())))
+        .await;
+    assert_eq!(updated.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        managed.object("Workflow", "foundry-opportunity").unwrap()["spec"],
+        v2
+    );
+    assert!(managed.applied.lock()[1].1.is_some());
+
+    // Deleting removes the live CR.
+    let deleted = fixture
+        .call(request("DELETE", &path, Some(&token), None))
+        .await;
+    assert_eq!(deleted.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        json_body(deleted).await,
+        json!({"deleted": true, "name": "foundry-opportunity", "project": PROJECT})
+    );
+    assert!(managed.object("Workflow", "foundry-opportunity").is_none());
+    assert_eq!(
+        managed.deleted.lock()[0]["metadata"]["uid"],
+        "uid-Workflow-foundry-opportunity"
+    );
+}
+
+#[tokio::test]
+async fn managed_workflow_writes_enforce_project_validation_ownership_and_authz() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    managed.seed(
+        "Workflow",
+        "gitops-wf",
+        inline_script_workflow_spec("export default async () => ({});"),
+        false,
+    );
+    let fixture = Fixture::with_managed_store_authz(managed.clone()).await;
+    let admin = fixture.issuer.token("alice", &["admin"]);
+    let nonadmin = fixture.token("bob");
+
+    // Non-admin denied by default on both PUT and DELETE.
+    let denied_put = fixture
+        .call(request(
+            "PUT",
+            &managed_workflow_path("new-wf"),
+            Some(&nonadmin),
+            Some(inline_script_workflow_spec(
+                "export default async () => ({});",
+            )),
+        ))
+        .await;
+    assert_eq!(denied_put.status(), StatusCode::FORBIDDEN);
+    let denied_del = fixture
+        .call(request(
+            "DELETE",
+            &managed_workflow_path("gitops-wf"),
+            Some(&nonadmin),
+            None,
+        ))
+        .await;
+    assert_eq!(denied_del.status(), StatusCode::FORBIDDEN);
+
+    // GitOps-owned Workflow CR cannot be adopted or deleted via API.
+    let adopt = fixture
+        .call(request(
+            "PUT",
+            &managed_workflow_path("gitops-wf"),
+            Some(&admin),
+            Some(inline_script_workflow_spec(
+                "export default async () => ({ v: 2 });",
+            )),
+        ))
+        .await;
+    assert_eq!(adopt.status(), StatusCode::CONFLICT);
+    let del_gitops = fixture
+        .call(request(
+            "DELETE",
+            &managed_workflow_path("gitops-wf"),
+            Some(&admin),
+            None,
+        ))
+        .await;
+    assert_eq!(del_gitops.status(), StatusCode::CONFLICT);
+
+    // spec.project mismatch -> 422.
+    let mut wrong_project = inline_script_workflow_spec("export default async () => ({});");
+    wrong_project["project"] = json!("other-project");
+    let bad_project = fixture
+        .call(request(
+            "PUT",
+            &managed_workflow_path("bad-proj"),
+            Some(&admin),
+            Some(wrong_project),
+        ))
+        .await;
+    assert_eq!(bad_project.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Invalid workflow spec (neither steps nor script) -> 422 with validation errors.
+    let empty_wf = fixture
+        .call(request(
+            "PUT",
+            &managed_workflow_path("empty-wf"),
+            Some(&admin),
+            Some(json!({"project": PROJECT, "input": {"schema": {"type": "object"}}})),
+        ))
+        .await;
+    assert_eq!(empty_wf.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let problem = json_body(empty_wf).await;
+    assert!(!problem["errors"].as_array().unwrap().is_empty());
+
+    // Unknown top-level field -> 422.
+    let mut unknown = inline_script_workflow_spec("export default async () => ({});");
+    unknown["unknownField"] = json!(true);
+    let bad_field = fixture
+        .call(request(
+            "PUT",
+            &managed_workflow_path("bad-field"),
+            Some(&admin),
+            Some(unknown),
+        ))
+        .await;
+    assert_eq!(bad_field.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(managed.applied.lock().is_empty());
+    assert!(managed.deleted.lock().is_empty());
+
+    // Org Policy CR can grant a non-admin writer workflow::create/update/delete.
+    write_cached_policy(
+        &fixture,
+        &OrgName::new(ORG).unwrap(),
+        "ci-workflows",
+        r#"permit(principal == User::"user:bob", action in [Action::"workflow::create", Action::"workflow::update", Action::"workflow::delete"], resource is Workflow);"#,
+    )
+    .await;
+    let permitted = fixture
+        .call(request(
+            "PUT",
+            &managed_workflow_path("policy-wf"),
+            Some(&nonadmin),
+            Some(inline_script_workflow_spec(
+                "export default async () => ({ ok: true });",
+            )),
+        ))
+        .await;
+    assert_eq!(permitted.status(), StatusCode::ACCEPTED);
+    assert!(managed.object("Workflow", "policy-wf").is_some());
+}
+
+#[tokio::test]
+async fn org_admin_publishes_and_applies_append_only_config_bundles() {
+    let managed = Arc::new(ManagedFixture::default());
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let admin = fixture.issuer.token("alice", &["admin"]);
+    let path = managed_bundle_path("foundry-skills");
+
+    // 1) Idempotent publish creates v1.
+    let v1_contents = json!({
+        "files": {
+            "skills/namer/SKILL.md": "# Namer v1",
+            "skills/review/SKILL.md": "# Review v1"
+        }
+    });
+    let pub1 = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&admin),
+            Some(json!({"contents": v1_contents})),
+        ))
+        .await;
+    assert_eq!(pub1.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        json_body(pub1).await,
+        json!({"name": "foundry-skills", "version": 1, "unchanged": false})
+    );
+    assert_eq!(managed.applied.lock().len(), 1);
+
+    // 2) Re-publishing identical contents (even reordered keys) is a no-op with unchanged: true.
+    let v1_reordered = json!({
+        "files": {
+            "skills/review/SKILL.md": "# Review v1",
+            "skills/namer/SKILL.md": "# Namer v1"
+        }
+    });
+    let pub_noop = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&admin),
+            Some(json!({"contents": v1_reordered})),
+        ))
+        .await;
+    assert_eq!(pub_noop.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        json_body(pub_noop).await,
+        json!({"name": "foundry-skills", "version": 1, "unchanged": true})
+    );
+    assert_eq!(
+        managed.applied.lock().len(),
+        1,
+        "idempotent publish must not issue a Kubernetes write"
+    );
+
+    // 3) Publishing changed contents appends v2 while keeping v1 intact.
+    let v2_contents = json!({
+        "files": {
+            "skills/namer/SKILL.md": "# Namer v2",
+            "skills/review/SKILL.md": "# Review v1"
+        }
+    });
+    let pub2 = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&admin),
+            Some(json!({"contents": v2_contents})),
+        ))
+        .await;
+    assert_eq!(pub2.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        json_body(pub2).await,
+        json!({"name": "foundry-skills", "version": 2, "unchanged": false})
+    );
+    assert_eq!(managed.applied.lock().len(), 2);
+    let live = managed.object("ConfigBundle", "foundry-skills").unwrap();
+    assert_eq!(live["spec"]["versions"].as_array().unwrap().len(), 2);
+
+    // 4) Full spec PUT enforces append-only: mutating v1 or dropping v1 returns 409.
+    let mutated_v1 = json!({
+        "versions": [
+            {"version": 1, "contents": {"files": {"skills/namer/SKILL.md": "# TAMPERED"}}},
+            {"version": 2, "contents": v2_contents}
+        ]
+    });
+    let res_mutated = fixture
+        .call(request("PUT", &path, Some(&admin), Some(mutated_v1)))
+        .await;
+    assert_eq!(res_mutated.status(), StatusCode::CONFLICT);
+
+    let dropped_v1 = json!({
+        "versions": [
+            {"version": 2, "contents": v2_contents}
+        ]
+    });
+    let res_dropped = fixture
+        .call(request("PUT", &path, Some(&admin), Some(dropped_v1)))
+        .await;
+    assert_eq!(res_dropped.status(), StatusCode::CONFLICT);
+
+    // 5) Full spec PUT preserving v1..v2 with no new versions is a no-op (unchanged: true).
+    let same_full = json!({
+        "versions": [
+            {"version": 1, "contents": v1_contents},
+            {"version": 2, "contents": v2_contents}
+        ]
+    });
+    let res_same = fixture
+        .call(request("PUT", &path, Some(&admin), Some(same_full)))
+        .await;
+    assert_eq!(res_same.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        json_body(res_same).await,
+        json!({"name": "foundry-skills", "version": 2, "unchanged": true})
+    );
+    assert_eq!(managed.applied.lock().len(), 2);
+
+    // 6) Full spec PUT preserving v1..v2 and appending v3 succeeds.
+    let v3_contents = json!({"files": {"skills/namer/SKILL.md": "# Namer v3"}});
+    let append_v3 = json!({
+        "versions": [
+            {"version": 1, "contents": v1_contents},
+            {"version": 2, "contents": v2_contents},
+            {"version": 3, "contents": v3_contents}
+        ]
+    });
+    let res_v3 = fixture
+        .call(request("PUT", &path, Some(&admin), Some(append_v3)))
+        .await;
+    assert_eq!(res_v3.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        json_body(res_v3).await,
+        json!({"name": "foundry-skills", "version": 3, "unchanged": false})
+    );
+    assert_eq!(managed.applied.lock().len(), 3);
+
+    // 7) Deleting the API-managed bundle removes it.
+    let deleted = fixture
+        .call(request("DELETE", &path, Some(&admin), None))
+        .await;
+    assert_eq!(deleted.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        json_body(deleted).await,
+        json!({"deleted": true, "name": "foundry-skills"})
+    );
+    assert!(managed.object("ConfigBundle", "foundry-skills").is_none());
+}
+
+#[tokio::test]
+async fn managed_bundle_writes_enforce_ownership_and_authz() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed(
+        "ConfigBundle",
+        "gitops-bundle",
+        json!({"versions": [{"version": 1, "contents": {"files": {"a": "1"}}}]}),
+        false,
+    );
+    let fixture = Fixture::with_managed_store_authz(managed.clone()).await;
+    let admin = fixture.issuer.token("alice", &["admin"]);
+    let nonadmin = fixture.token("bob");
+
+    // Non-admin denied by default.
+    let denied_put = fixture
+        .call(request(
+            "PUT",
+            &managed_bundle_path("new-bundle"),
+            Some(&nonadmin),
+            Some(json!({"contents": {"files": {"a": "1"}}})),
+        ))
+        .await;
+    assert_eq!(denied_put.status(), StatusCode::FORBIDDEN);
+    let denied_del = fixture
+        .call(request(
+            "DELETE",
+            &managed_bundle_path("gitops-bundle"),
+            Some(&nonadmin),
+            None,
+        ))
+        .await;
+    assert_eq!(denied_del.status(), StatusCode::FORBIDDEN);
+
+    // Non-API-managed GitOps ConfigBundle cannot be adopted or deleted.
+    let adopt = fixture
+        .call(request(
+            "PUT",
+            &managed_bundle_path("gitops-bundle"),
+            Some(&admin),
+            Some(json!({"contents": {"files": {"a": "2"}}})),
+        ))
+        .await;
+    assert_eq!(adopt.status(), StatusCode::CONFLICT);
+    let del_gitops = fixture
+        .call(request(
+            "DELETE",
+            &managed_bundle_path("gitops-bundle"),
+            Some(&admin),
+            None,
+        ))
+        .await;
+    assert_eq!(del_gitops.status(), StatusCode::CONFLICT);
+    assert!(managed.applied.lock().is_empty());
+    assert!(managed.deleted.lock().is_empty());
+
+    // Org Policy CR can grant non-admin bundle writes.
+    write_cached_policy(
+        &fixture,
+        &OrgName::new(ORG).unwrap(),
+        "ci-bundles",
+        r#"permit(principal == User::"user:bob", action in [Action::"bundle::create", Action::"bundle::update", Action::"bundle::delete"], resource is Bundle);"#,
+    )
+    .await;
+    let permitted = fixture
+        .call(request(
+            "PUT",
+            &managed_bundle_path("ci-skills"),
+            Some(&nonadmin),
+            Some(json!({"contents": {"files": {"skills/test/SKILL.md": "# Test"}}})),
+        ))
+        .await;
+    assert_eq!(permitted.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        json_body(permitted).await,
+        json!({"name": "ci-skills", "version": 1, "unchanged": false})
+    );
 }

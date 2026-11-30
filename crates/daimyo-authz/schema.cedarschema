@@ -112,6 +112,7 @@ entity Schedule in [Project] = {
   "kind": String,
   "owner": String,
 };
+entity Bundle in [Org] = { "name": String, "org": String };
 
 action
   "agent::invoke",
@@ -189,6 +190,32 @@ action "schedule::create", "schedule::update", "schedule::delete",
 appliesTo {
   principal: [User, Service, Task],
   resource: [Schedule],
+  context: {
+    "calls": Set<String>,
+    "sandboxes": Set<String>,
+    "memory": Set<String>,
+    "memory_write": Set<String>,
+    "external_own_task": String,
+  }
+};
+
+action "workflow::create", "workflow::update", "workflow::delete"
+appliesTo {
+  principal: [User, Service, Task],
+  resource: [Workflow],
+  context: {
+    "calls": Set<String>,
+    "sandboxes": Set<String>,
+    "memory": Set<String>,
+    "memory_write": Set<String>,
+    "external_own_task": String,
+  }
+};
+
+action "bundle::create", "bundle::update", "bundle::delete"
+appliesTo {
+  principal: [User, Service, Task],
+  resource: [Bundle],
   context: {
     "calls": Set<String>,
     "sandboxes": Set<String>,

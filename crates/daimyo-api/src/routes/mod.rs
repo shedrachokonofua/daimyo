@@ -220,6 +220,14 @@ fn authenticated_routes(
                 .patch(managed::patch_schedule)
                 .delete(managed::remove_schedule),
         )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/workflows/{workflow}",
+            axum::routing::put(managed::put_workflow).delete(managed::remove_workflow),
+        )
+        .route(
+            "/v1/orgs/{org}/bundles/{bundle}",
+            axum::routing::put(managed::put_bundle).delete(managed::remove_bundle),
+        )
         .route("/v1/orgs/{org}/datasets", get(datasets::list_datasets))
         .route(
             "/v1/orgs/{org}/datasets/{name}",
