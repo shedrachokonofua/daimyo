@@ -2496,9 +2496,9 @@ async fn a_task_token_writes_only_its_own_artifacts() {
 #[tokio::test]
 async fn a_session_token_writes_and_reads_artifacts_only_for_its_active_running_turn() {
     let fixture = Fixture::new().await;
-    let active_turn = seeded_task(&fixture).await;
-    let ended_turn = seeded_task(&fixture).await;
     let unrelated_task = seeded_task(&fixture).await;
+    let ended_turn = TaskId::generate();
+    let active_turn = TaskId::generate();
     let session = SessionId::generate();
     let other_session = SessionId::generate();
 
@@ -2523,20 +2523,44 @@ async fn a_session_token_writes_and_reads_artifacts_only_for_its_active_running_
         .await
         .expect("insert session");
     }
-    sqlx::query("UPDATE tasks SET session_id = $1 WHERE id = $2")
-        .bind(session.as_str())
-        .bind(active_turn.as_str())
+    for (id, state, turn, parent_turn) in [
+        (&ended_turn, TaskState::Succeeded, 1, None),
+        (&active_turn, TaskState::Running, 2, Some(1)),
+    ] {
+        daimyo_store::tasks::insert(
+            &mut tx,
+            &daimyo_store::tasks::NewTask {
+                id: id.clone(),
+                org: OrgName::new(ORG).unwrap(),
+                project: ProjectName::new(PROJECT).unwrap(),
+                agent: AgentName::new(AGENT).unwrap(),
+                operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
+                revision: RevisionId::from_number(1).unwrap(),
+                state,
+                input: json!({ "text": format!("turn {turn}") }),
+                trigger: json!({ "kind": "api", "by": "user:alice" }),
+                principal: "user:alice".to_owned(),
+                act: None,
+                deadline: chrono::Utc::now() + chrono::Duration::hours(1),
+                session_id: Some(session.to_string()),
+                files: json!([]),
+                outcome: None,
+                endpoint: None,
+                config_version: 0,
+                fingerprint: None,
+                turn: Some(turn),
+                parent_turn,
+                background_call: false,
+            },
+        )
+        .await
+        .expect("insert session turn");
+    }
+    sqlx::query("UPDATE tasks SET ended_at = now() WHERE id = $1")
+        .bind(ended_turn.as_str())
         .execute(&mut *tx)
         .await
-        .expect("bind active turn");
-    sqlx::query(
-        "UPDATE tasks SET session_id = $1, state = 'succeeded', ended_at = now() WHERE id = $2",
-    )
-    .bind(session.as_str())
-    .bind(ended_turn.as_str())
-    .execute(&mut *tx)
-    .await
-    .expect("bind ended turn");
+        .expect("mark ended turn");
     tx.commit().await.expect("commit");
 
     let own_session = fixture.session_token(ORG, &session).await;
