@@ -33,7 +33,7 @@ COPY sdk/typescript/daimyo-agent-sdk/src ./src
 WORKDIR /opt/daimyo/harness/strands
 COPY harness/strands/package.json harness/strands/bun.lock ./
 RUN bun install --frozen-lockfile --production
-COPY harness/strands/main.ts harness/strands/strands-runner.ts ./
+COPY harness/strands/main.ts harness/strands/strands-runner.ts harness/strands/result-enrich.ts ./
 
 # `tool`: the task's MCP tools from the shell, files by path (spec §9.6).
 RUN printf '#!/bin/sh\nexec bun /opt/daimyo/sdk/typescript/daimyo-agent-sdk/src/tool.ts "$@"\n' > /usr/local/bin/tool \
@@ -54,9 +54,9 @@ COPY sdk/typescript/daimyo-agent-sdk/tests/frames.ts /opt/daimyo/sdk/typescript/
 COPY sdk/typescript/daimyo-agent-sdk/tests/fake-openai.ts /opt/daimyo/sdk/typescript/daimyo-agent-sdk/tests/fake-openai.ts
 COPY sdk/typescript/daimyo-agent-sdk/tests/fake-mcp.ts /opt/daimyo/sdk/typescript/daimyo-agent-sdk/tests/fake-mcp.ts
 COPY sdk/typescript/daimyo-agent-sdk/tests/harness-run.ts /opt/daimyo/sdk/typescript/daimyo-agent-sdk/tests/harness-run.ts
-COPY harness/strands/strands-runner.test.ts /opt/daimyo/harness/strands/strands-runner.test.ts
+COPY harness/strands/strands-runner.test.ts harness/strands/result-enrich.test.ts /opt/daimyo/harness/strands/
 WORKDIR /opt/daimyo/harness/strands
-RUN HOME=/tmp bun test strands-runner.test.ts \
+RUN HOME=/tmp bun test strands-runner.test.ts result-enrich.test.ts \
     && echo "strands-0.6.0" > /strands-verified
 
 FROM runtime
