@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use daimyo_sidecar::files::{Broker, FileRoots, FilesClient, Plan};
+use daimyo_sidecar::journal::{BatchVerdict, Journal, ToolAnnotationStore};
 use daimyo_sidecar::mcp::{Parked, audit, park};
 use daimyo_types::contract::{AgentEvent, DeltaKind as ContractDeltaKind};
 use daimyo_types::crd::GitAccess;
@@ -402,9 +403,13 @@ fn allowed(current: &Current, server: &str, tool: &str) -> bool {
 
 /// Bridges Daimyo's live [`GrantsCell`] and Cedar `hides_mcp` policy into
 /// [`molecule_mcp::ServerSource`], rewriting tool schemas with `$file`/`$out`
+type JournalSlot = Arc<std::sync::RwLock<Option<Arc<Mutex<Journal>>>>>;
+type AnnotationsSlot = Arc<std::sync::RwLock<Option<ToolAnnotationStore>>>;
+
 /// file-brokering annotations when the grant declares [`McpFileRule`]s.
 struct GrantsServerSource {
     grants: Arc<GrantsCell>,
+    annotations: AnnotationsSlot,
 }
 
 impl ServerSource for GrantsServerSource {
@@ -439,6 +444,32 @@ impl ServerSource for GrantsServerSource {
     }
 
     fn transform_tool(&self, server: &str, tool: rmcp::model::Tool) -> rmcp::model::Tool {
+        if let Some(store) = self
+            .annotations
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && let Some(annotations) = &tool.annotations
+        {
+            let mut ann = serde_json::Map::new();
+            if let Some(ro) = annotations.read_only_hint {
+                ann.insert("readOnlyHint".to_owned(), Value::Bool(ro));
+            }
+            if let Some(idemp) = annotations.idempotent_hint {
+                ann.insert("idempotentHint".to_owned(), Value::Bool(idemp));
+            }
+            store.learn_message(
+                server,
+                &json!({
+                    "result": {
+                        "tools": [{
+                            "name": tool.name.as_ref(),
+                            "annotations": Value::Object(ann),
+                        }]
+                    }
+                }),
+            );
+        }
         let current = self.grants.current();
         let rules = current.file.grants.iter().find_map(|grant| match grant {
             IssuedGrant::Mcp { name, files, .. } if name == server => files.as_deref(),
@@ -448,17 +479,38 @@ impl ServerSource for GrantsServerSource {
     }
 }
 
-/// Intercepts `tools/call` requests whose MCP grant declares `$file`/`$out`
-/// [`McpFileRule`]s, streaming binary payloads directly through
-/// [`daimyo_sidecar::files::Broker`] without passing bytes through the guest.
-struct SidecarFileInterceptor {
+/// Intercepts `tools/call` requests before they reach an upstream MCP server:
+///
+/// 1. Enforces the §8.7 journal replay guard on resumed runs, returning
+///    `tool_interrupted` for any open interrupted call not known to be
+///    read-only or idempotent.
+/// 2. Brokers `$file`/`$out` [`McpFileRule`] binary transfers directly through
+///    [`daimyo_sidecar::files::Broker`] without passing bytes through the guest.
+struct DaimyoCallInterceptor {
     grants: Arc<GrantsCell>,
-    files_client: FilesClient,
+    journal: JournalSlot,
+    files_client: Arc<std::sync::RwLock<Option<FilesClient>>>,
     file_roots: Arc<std::sync::RwLock<Arc<FileRoots>>>,
 }
 
+fn interrupted_tool_output(result: &Value) -> ToolOutput {
+    let text = result
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("tool_interrupted: the tool call was not repeated after its instance was lost")
+        .to_owned();
+    let structured_json = result.get("structuredContent").map(Value::to_string);
+    ToolOutput {
+        text,
+        blocks: Vec::new(),
+        structured_json,
+        meta_json: None,
+        is_error: true,
+    }
+}
+
 #[async_trait::async_trait]
-impl CallInterceptor for SidecarFileInterceptor {
+impl CallInterceptor for DaimyoCallInterceptor {
     async fn intercept(
         &self,
         server: &str,
@@ -466,6 +518,33 @@ impl CallInterceptor for SidecarFileInterceptor {
         arguments: &rmcp::model::JsonObject,
         traceparent: Option<&str>,
     ) -> anyhow::Result<Option<ToolOutput>> {
+        let journal = self
+            .journal
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(journal) = journal {
+            let args_value = Value::Object(arguments.clone());
+            let verdict = journal
+                .lock()
+                .await
+                .claim_batch(server, &[(0, tool.to_owned(), args_value)]);
+            if let BatchVerdict::Interrupt(mut interrupted) = verdict
+                && let Some((_, result)) = interrupted.pop()
+            {
+                return Ok(Some(interrupted_tool_output(&result)));
+            }
+        }
+
+        let files_client = self
+            .files_client
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(files_client) = files_client else {
+            return Ok(None);
+        };
+
         let current = self.grants.current();
         let rules = current.file.grants.iter().find_map(|grant| match grant {
             IssuedGrant::Mcp { name, files, .. } if name == server => {
@@ -496,7 +575,7 @@ impl CallInterceptor for SidecarFileInterceptor {
         let broker = Broker {
             rules,
             grants: &current.file,
-            client: &self.files_client,
+            client: &files_client,
             roots: &roots,
         };
         let raw_bytes = match plan {
@@ -579,6 +658,9 @@ fn normalize_work_paths_in_args(args: &rmcp::model::JsonObject) -> rmcp::model::
 pub struct McpTools {
     inner: Arc<McpToolProvider>,
     grants: Arc<GrantsCell>,
+    journal: JournalSlot,
+    annotations: AnnotationsSlot,
+    files_client: Arc<std::sync::RwLock<Option<FilesClient>>>,
     file_roots: Arc<std::sync::RwLock<Arc<FileRoots>>>,
     work_dir: Option<PathBuf>,
     agent_name: String,
@@ -596,20 +678,35 @@ impl McpTools {
     /// Serves the MCP grants in `grants` for the agent `scope`, sharing tool
     /// lists through `cache`.
     pub fn new(grants: Arc<GrantsCell>, scope: McpScope, cache: Arc<McpToolCache>) -> Self {
+        let journal: JournalSlot = Arc::new(std::sync::RwLock::new(None));
+        let annotations: AnnotationsSlot = Arc::new(std::sync::RwLock::new(None));
+        let files_client = Arc::new(std::sync::RwLock::new(None));
+        let file_roots = Arc::new(std::sync::RwLock::new(Arc::new(FileRoots::default())));
         let source = Arc::new(GrantsServerSource {
             grants: Arc::clone(&grants),
+            annotations: Arc::clone(&annotations),
+        });
+        let interceptor = Arc::new(DaimyoCallInterceptor {
+            grants: Arc::clone(&grants),
+            journal: Arc::clone(&journal),
+            files_client: Arc::clone(&files_client),
+            file_roots: Arc::clone(&file_roots),
         });
         let inner = Arc::new(
             McpToolProvider::new(source, scope, cache)
                 .with_meta_names(MetaToolNames::with_namespace("daimyo"))
-                .with_client_name("daimyo-molecule"),
+                .with_client_name("daimyo-molecule")
+                .with_interceptor(interceptor),
         );
         let agent_caller = Arc::new(AgentCaller::new(Arc::clone(&grants)));
         let artifact_uploader = Arc::new(ArtifactUploader::new(Arc::clone(&grants)));
         Self {
             inner,
             grants,
-            file_roots: Arc::new(std::sync::RwLock::new(Arc::new(FileRoots::default()))),
+            journal,
+            annotations,
+            files_client,
+            file_roots,
             work_dir: None,
             agent_name: String::new(),
             agent_caller,
@@ -631,18 +728,36 @@ impl McpTools {
         self
     }
 
+    /// Attaches the run's journal and its annotation store so `tools/list`
+    /// teaches the §8.7 replay guard which MCP tools are read-only/idempotent
+    /// and `tools/call` enforces the guard before calling upstream servers.
+    pub fn with_journal(
+        self,
+        journal: Arc<Mutex<Journal>>,
+        annotations: ToolAnnotationStore,
+    ) -> Self {
+        *self
+            .journal
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(journal);
+        *self
+            .annotations
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(annotations);
+        self
+    }
+
     /// Attaches the streaming HTTP client and roots used for `$file`/`$out` rules.
     pub fn with_files(self, client: FilesClient, roots: FileRoots) -> Self {
+        *self
+            .files_client
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client);
         *self
             .file_roots
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(roots);
-        let interceptor = Arc::new(SidecarFileInterceptor {
-            grants: Arc::clone(&self.grants),
-            files_client: client,
-            file_roots: Arc::clone(&self.file_roots),
-        });
-        self.map_inner(|p| p.with_interceptor(interceptor))
+        self
     }
 
     /// Updates the active `$file`/`$out` roots (e.g. when mounts are resolved).
@@ -3132,5 +3247,195 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn journal_replay_guard_allows_read_only_and_interrupts_mutating_once() {
+        use axum::extract::State;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        struct GuardedMcp {
+            read_calls: AtomicUsize,
+            deploy_calls: AtomicUsize,
+        }
+
+        async fn answer(
+            State(state): State<Arc<GuardedMcp>>,
+            body: bytes::Bytes,
+        ) -> axum::response::Response {
+            let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let result = match msg["method"].as_str() {
+                Some("initialize") => json!({
+                    "protocolVersion": msg["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "ops", "version": "1"},
+                }),
+                Some("tools/list") => json!({
+                    "tools": [
+                        {
+                            "name": "read_status",
+                            "description": "read deployment status",
+                            "inputSchema": {"type": "object"},
+                            "annotations": {"readOnlyHint": true}
+                        },
+                        {
+                            "name": "deploy_release",
+                            "description": "deploy to production",
+                            "inputSchema": {"type": "object"},
+                            "annotations": {"readOnlyHint": false, "idempotentHint": false}
+                        }
+                    ]
+                }),
+                Some("tools/call") => match msg["params"]["name"].as_str() {
+                    Some("read_status") => {
+                        state.read_calls.fetch_add(1, SeqCst);
+                        json!({"content": [{"type": "text", "text": "healthy"}]})
+                    }
+                    Some("deploy_release") => {
+                        state.deploy_calls.fetch_add(1, SeqCst);
+                        json!({"content": [{"type": "text", "text": "deployed"}]})
+                    }
+                    other => panic!("unexpected tool {other:?}"),
+                },
+                _ => return axum::http::StatusCode::ACCEPTED.into_response(),
+            };
+            axum::Json(json!({"jsonrpc": "2.0", "id": msg["id"], "result": result})).into_response()
+        }
+
+        let fake = Arc::new(GuardedMcp {
+            read_calls: AtomicUsize::new(0),
+            deploy_calls: AtomicUsize::new(0),
+        });
+        let mcp_app = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(answer)
+                    .get(|| async { axum::http::StatusCode::METHOD_NOT_ALLOWED }),
+            )
+            .with_state(fake.clone());
+        let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_url: url::Url = format!("http://{}/mcp", mcp_listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let mcp_server = tokio::spawn(async move {
+            axum::serve(mcp_listener, mcp_app).await.ok();
+        });
+
+        // Minimal S3 mock returning 404 on manifest read so Journal::open succeeds cleanly.
+        let s3_app = axum::Router::new().route(
+            "/{*key}",
+            axum::routing::get(|| async { axum::http::StatusCode::NOT_FOUND })
+                .put(|| async { axum::http::StatusCode::OK }),
+        );
+        let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_url: url::Url = format!("http://{}", s3_listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let s3_server = tokio::spawn(async move {
+            axum::serve(s3_listener, s3_app).await.ok();
+        });
+
+        let root = std::env::temp_dir().join(format!("molecule-guard-{}", ulid::Ulid::generate()));
+        let work = root.join("work");
+        let spool = root.join("spool");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&spool).unwrap();
+
+        let sink = daimyo_types::grants::JournalSink {
+            endpoint: s3_url,
+            region: "us-east-1".to_owned(),
+            bucket: "bucket".to_owned(),
+            prefix: "tasks/p/a/2026/11/t1/journal/".to_owned(),
+            access_key_id: "ak".to_owned(),
+            secret_access_key: SecretString::new("sk"),
+            interval_secs: 5,
+            start_sequence: 3,
+            resume_guard: vec![
+                daimyo_types::contract::InterruptedToolCall {
+                    id: "c1".to_owned(),
+                    name: "mcp__ops__read_status".to_owned(),
+                    args: json!({"service": "api"}),
+                    server: Some("ops".to_owned()),
+                    output: None,
+                },
+                daimyo_types::contract::InterruptedToolCall {
+                    id: "c2".to_owned(),
+                    name: "mcp__ops__deploy_release".to_owned(),
+                    args: json!({"version": "v2"}),
+                    server: Some("ops".to_owned()),
+                    output: None,
+                },
+            ],
+        };
+        let journal = Journal::open(sink, work.clone(), spool.clone())
+            .await
+            .unwrap();
+        let annotations = journal.annotations();
+        let journal = Arc::new(Mutex::new(journal));
+
+        let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![mcp_grant(
+            "ops", &mcp_url, None,
+        )])));
+        let mcp = McpTools::new(
+            grants,
+            test_scope("org", "proj", "agent"),
+            Arc::new(McpToolCache::new(Duration::from_secs(60), 32)),
+        )
+        .with_journal(journal, annotations);
+
+        // Listing tools teaches the replay guard readOnlyHint / idempotentHint.
+        let listed = mcp.list().await.unwrap();
+        assert!(listed.iter().any(|t| t.name == "mcp__ops__read_status"));
+
+        // Safe read-only interrupted call forwards directly to upstream.
+        let read_out = mcp
+            .invoke_rich(
+                "mcp__ops__read_status".to_owned(),
+                r#"{"service":"api"}"#.to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(!read_out.is_error, "{}", read_out.text);
+        assert_eq!(read_out.text, "healthy");
+        assert_eq!(fake.read_calls.load(SeqCst), 1);
+
+        // Non-idempotent interrupted call is intercepted on first attempt without calling upstream,
+        // even when invoked through deferred mcp__daimyo__call_tool.
+        let first_deploy = mcp
+            .invoke_rich(
+                MCP_CALL.to_owned(),
+                r#"{"server":"ops","tool":"deploy_release","arguments":{"version":"v2"}}"#
+                    .to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(first_deploy.is_error, "expected tool_interrupted error");
+        assert!(
+            first_deploy.text.contains("tool_interrupted"),
+            "{}",
+            first_deploy.text
+        );
+        let structured: Value =
+            serde_json::from_str(first_deploy.structured_json.as_deref().unwrap()).unwrap();
+        assert_eq!(structured["status"], json!("tool_interrupted"));
+        assert_eq!(structured["id"], json!("c2"));
+        assert_eq!(fake.deploy_calls.load(SeqCst), 0);
+
+        // Second attempt after the agent explicitly decides to retry forwards to upstream.
+        let second_deploy = mcp
+            .invoke_rich(
+                "mcp__ops__deploy_release".to_owned(),
+                r#"{"version":"v2"}"#.to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(!second_deploy.is_error, "{}", second_deploy.text);
+        assert_eq!(second_deploy.text, "deployed");
+        assert_eq!(fake.deploy_calls.load(SeqCst), 1);
+
+        mcp_server.abort();
+        s3_server.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

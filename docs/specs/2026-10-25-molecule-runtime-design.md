@@ -54,7 +54,7 @@ Non-goals (v1 of this runtime):
 
 - Running wasm in daimyo-server. The control plane runs no agent code (D-M1).
 - Arbitrary images or native binaries: molecule's toolset only (molecule §1).
-- `kubernetes`, `http`, `s3` and `tunnel` grants, memory mounts, mounted claims (SPEC-0001 §11c.4) and `durability.onLost: resume` for molecule agents (§10). File rules on an `mcp` grant (SPEC-0001 §9.6) go with the `http` grant they name.
+- `kubernetes`, `s3` and `tunnel` grants, read-write mounted claims (SPEC-0001 §11c.4), and sandboxes for molecule agents (§10).
 - A mid-turn "steer" message in daimyo's API. Daimyo has none today: a session message with `interrupt: true` cancels the running turn and runs next (SPEC-0001 §11a.3). That maps onto molecule's cooperative cancel (§8).
 
 ## 3. Decisions
@@ -217,8 +217,8 @@ Subagent events (paths `root/child-n`) carry the same mapping; their message ids
 - **Location.** Each run gets a directory on the runner's local volume, `<runs>/<workload>/{work,spool,skills}`. `work` is preopened as molecule's `/work` for the agent and every command; `skills` holds the bundle's skills, mounted read-only at `/skills`; `spool` is the journal's and snapshot's staging. The volume is an emptyDir sized by the chart (`molecule.runs.volumeSize`).
 - **One-shot tasks.** The directory lives for the run and is deleted at `finish`. Input files land in `work/inputs` before the first turn, as in a pod.
 - **Sessions while hot.** The directory survives across turns (the "pod" of a session is its run on one runner). Each turn is one instance start.
-- **Session state.** At the end of every turn the runner writes molecule's serialized state to `work/.daimyo/molecule/turns/<turn>.bin` (atomically) and keeps it in memory for the next hot turn. On a turn that resumes (a relaunch after cold, a fork or a rewind), the runner loads the state of the last turn in `history` from that directory: the transcript and the workspace come back from the same journal chain, filtered to the same turn, so rewind (`both` and `conversation`) and fork are exact. With no state file for that turn the runner starts fresh and replays `history` into the prompt, like the TypeScript harness.
-- **Persistence.** Session runs always carry a journal sink in their grants (§8.7 of SPEC-0001). The runner opens the sidecar `Journal` over `work`, calls `begin_turn` before each turn, appends every durable event with its turn, and `sync`s at the turn's end, so the turn's workspace and state are in the org bucket before the turn's terminal event reaches the engine. Going cold execs `snapshot`, which packs `work` and reports the journal position sampled before and after, exactly as the sidecar does. Cold resume restores the journal chain (`journal_restore`) or the saved workspace (`restore`) before registering the A2A agent.
+- **Session state and mid-turn checkpoints.** After every tool batch, `molecule-agent` emits `Event::Checkpoint(SessionState)`; the runner atomically writes it beneath `/work` via `cap-primitives` (`.daimyo/molecule/turns/<turn>.checkpoint.bin` for session turns, `.daimyo/molecule/turns/task.checkpoint.bin` for one-shot tasks) and immediately syncs the S3 journal when journaling is enabled. At the end of a session turn the runner atomically commits `work/.daimyo/molecule/turns/<turn>.bin`, removes the superseded `<turn>.checkpoint.bin`, and keeps the state in memory for the next hot turn. On a normal cold resume, fork, or rewind (`task.resume` absent), the runner loads the state of the last turn in `history` (ignoring any stale mid-turn checkpoint), so rewind (`both` and `conversation`) and fork are exact; without a state file it starts fresh and replays `history` into the prompt.
+- **Persistence and durable resume (`durability.onLost: resume`, §8.7 of SPEC-0001).** Session runs and durable one-shot tasks carry a journal sink in their grants (`DAIMYO_JOURNAL=1`). The runner opens the sidecar `Journal` over `work`, calls `begin_turn` before each session turn, appends durable events, syncs on every tool result, every mid-turn checkpoint, periodically at `sink.interval_secs`, and at turn completion. When a runner pod dies or restarts mid-task or mid-turn, `locate` reports the run gone (new boot id or missing pod address), and the engine relaunches a fresh run on the pool with `journal_restore` (replaying `/work`, including any committed checkpoint), `grants.journal.resume_guard` armed with every open tool call, and `task.resume`. On resume (`task.resume` present), the runner checks `.daimyo/molecule/turns/<turn>.checkpoint.bin` (or `task.checkpoint.bin` for one-shot tasks) first: if present, `molecule-agent` resumes directly from that mid-turn checkpoint and receives a concise continuation / interrupted-tool notice without duplicating the original prompt; if lost before the first checkpoint, the runner falls back to the previous turn's state (or replays history / fresh start) and prepends the interrupted-tool / restart notice. The runner's MCP tool layer learns `readOnlyHint`/`idempotentHint` from `tools/list` into the journal's `ToolAnnotationStore` and enforces `Journal::claim_batch` before any upstream MCP call (direct, `mcp__daimyo__call_tool`, or JS Code Mode), returning `tool_interrupted` on the first retry of an unsafe interrupted call. Going cold execs `snapshot`, which packs `work` and reports the journal position sampled before and after, exactly as the sidecar does. Cold resume restores the journal chain (`journal_restore`) or the saved workspace (`restore`) before registering the A2A agent.
 
 Why not keep workspaces in S3 only, or on a shared volume: S3-only would put a download on every turn's critical path and break the millisecond start; a RWX volume would add a storage dependency the cluster does not have and still need the journal for fork and rewind. Local disk plus the per-turn journal costs one sync per turn (off the start path) and loses nothing a session has committed when a runner dies.
 
@@ -244,18 +244,18 @@ Compile refuses these on a molecule harness with `HarnessUnsupported`, naming th
 
 - `harness.image` (the component comes from the server's pinned map);
 - `harness.tools.web` (molecule has no web tools; use an MCP grant), and `harness.tools.bash` off (bash is molecule's base tool; policy `deny` still works per call);
-- `kubernetes`, `http`, `s3` and `tunnel` grants (no network path exists from a wasm instance; MCP grants are the tool path);
-- memory mounts;
-- mounted claims (`mounts`, SPEC-0001 §11c.4): a wasm run has no pod to mount one into;
-- `calls` and `sandboxes` (both go through the Daimyo API grant a sidecar serves on localhost);
-- `durability.onLost: resume` (molecule serializes state at the end of a run, so a lost run cannot continue mid-turn; a session keeps every committed turn regardless, §7).
+- `kubernetes`, `s3` and `tunnel` grants (only `model`, `git`, `http` and `mcp` grants reach a wasm run);
+- read-write mounted claims (`mounts` with `readOnly: false`, SPEC-0001 §11c.4; read-only mounts are supported);
+- `sandboxes`.
+
+`durability.onLost: resume` is supported for both one-shot tasks and session turns (§7, §11).
 
 ## 11. Failure and restart
 
 | Event | What happens |
 |---|---|
 | daimyo-server replica dies | Runs keep running on the pool. Another replica adopts the lease, `locate` finds the run, and the supervisor resubscribes (A2A replay from the run's event record). |
-| Runner pod dies or restarts | Its runs are gone: its address leaves the Service or answers with a new boot id, so `locate` → none. One-shot tasks end `lost`. A session's in-flight turn ends `lost`; with nothing queued the session goes `cold`; the next message relaunches from the last committed journal chain, i.e. every finished turn. |
+| Runner pod dies or restarts | Its runs are gone: its address leaves the Service or answers with a new boot id, so `locate` → none. With `durability.onLost: fail` (default), one-shot tasks and in-flight session turns end `lost` (and an idle session goes `cold` and relaunches on the next message from the last committed turn). With `durability.onLost: resume`, the engine relaunches a fresh run within `maxResumes`, restores `/work` and any mid-turn checkpoint from the S3 journal, arms the MCP replay guard, and continues the task or turn from the checkpoint (§7). |
 | Runner full | `503` → `LaunchError::Capacity` → the supervisors' capacity retry until the deadline. |
 | Interrupted start (engine died before persisting the handle) | `discard_unrecorded` deletes the workload on every runner, then the engine mints anew and revokes the superseded set, as for pods. |
 | Orphaned run (no engine ever finishes it) | The runner reaps runs past their deadline + 5 min. |

@@ -292,8 +292,7 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
 /// A molecule run has no network of its own: models, MCP tools and git
 /// remotes are host imports the runner serves from the grants, and nothing
 /// else is reachable, so the other grant kinds would be dead weight that
-/// looks like access. Its state is serialized only at the end of a run, so
-/// a lost run cannot continue mid-turn.
+/// looks like access.
 fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String> {
     let mut refused = Vec::new();
     if harness.image.is_some() {
@@ -334,15 +333,6 @@ fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String>
     // Sandboxes are not yet served on molecule runs.
     if !agent.sandboxes.is_empty() {
         refused.push("cannot create sandboxes".to_owned());
-    }
-    if agent
-        .durability
-        .is_some_and(|durability| durability.on_lost == daimyo_types::crd::OnLost::Resume)
-    {
-        refused.push(
-            "does not support durability.onLost: resume (a run's state is saved when it ends)"
-                .to_owned(),
-        );
     }
     refused
 }

@@ -2531,13 +2531,26 @@ mod tests {
             );
         })
         .await;
-        refused(|spec| {
-            spec.durability = Some(DurabilitySpec {
+    }
+
+    #[tokio::test]
+    async fn molecule_agent_accepts_durable_resume() {
+        let mut spec = molecule_agent();
+        spec.durability = Some(DurabilitySpec {
+            on_lost: daimyo_types::crd::OnLost::Resume,
+            max_resumes: Some(3),
+        });
+        let compiled = compile_molecule(&spec)
+            .await
+            .expect("molecule agents support durability.onLost: resume");
+        assert_eq!(compiled.harness, Some(HarnessKind::Molecule));
+        assert_eq!(
+            compiled.durability,
+            Some(DurabilitySpec {
                 on_lost: daimyo_types::crd::OnLost::Resume,
-                max_resumes: None,
-            });
-        })
-        .await;
+                max_resumes: Some(3),
+            })
+        );
     }
 
     /// The grants of `deploy/examples/tool-files.yaml`: an mcp grant with an

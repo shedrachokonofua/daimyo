@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use daimyo_types::contract::{SessionHistoryEntry, SessionRole};
+use daimyo_types::contract::{InterruptedToolCall, SessionHistoryEntry, SessionRole, TaskResume};
 use daimyo_types::jobs::{JobDelivery, JobKind, JobMode, JobState};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -212,6 +212,104 @@ pub fn render_prompt(
     Ok(format!(
         "This conversation was restored after a restart; your earlier turns are below.\n\n{transcript}\n\n{tail}"
     ))
+}
+
+/// The prompt notice for tool calls a pod loss interrupted (§8.7).
+///
+/// Mirrors the TypeScript harness runner's `interruptedNotice`: every call left
+/// open in the journal is named in order, warning that none was repeated
+/// automatically and that each may already have taken effect.
+pub fn interrupted_notice(interrupted: &[InterruptedToolCall]) -> String {
+    let single = interrupted.len() == 1;
+    let mut lines = Vec::with_capacity(interrupted.len() + 3);
+    let header = if single {
+        "[daimyo] The previous instance of this task was lost while a tool call was in flight."
+            .to_owned()
+    } else {
+        format!(
+            "[daimyo] The previous instance of this task was lost while {} tool calls were in flight.",
+            interrupted.len()
+        )
+    };
+    lines.push(format!(
+        "{header} {} NOT repeated automatically, and {} already have taken effect:",
+        if single {
+            "The call was"
+        } else {
+            "The calls were"
+        },
+        if single { "it may" } else { "each may" },
+    ));
+    for (index, call) in interrupted.iter().enumerate() {
+        let output = match &call.output {
+            None | Some(Value::Null) => "none".to_owned(),
+            Some(other) => other.to_string(),
+        };
+        let label = if single {
+            String::new()
+        } else {
+            format!("{}. ", index + 1)
+        };
+        lines.push(format!(
+            "{label}the tool call {:?} with arguments {} (output journaled before the loss: {output})",
+            call.name, call.args
+        ));
+    }
+    lines.push(format!(
+        "Do not blindly re-run {}: verify {} first",
+        if single { "it" } else { "them" },
+        if single {
+            "its effect"
+        } else {
+            "each one's effect"
+        },
+    ));
+    lines.push(
+        "(read the target, check the side effect), then continue the task from where it stopped."
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
+/// Renders the user input for a durably resumed task or session turn (§8.7).
+///
+/// When `from_mid_turn_checkpoint` is `true`, `molecule-agent`'s `run_resumed`
+/// already restores the checkpointed conversation (which includes this turn's
+/// original prompt and all completed tool calls/results up to the checkpoint)
+/// and appends this input as the next user message — so we send a concise
+/// continuation/interrupted-tool notice instead of duplicating the original
+/// prompt. When `from_mid_turn_checkpoint` is `false` (the previous instance
+/// was lost before saving a checkpoint for this turn), we render the full turn
+/// prompt and prepend the interrupted-call / restart notice.
+pub fn render_resume_prompt(
+    operation: &Operation,
+    input: &Value,
+    history: &[SessionHistoryEntry],
+    completions: &[JobDelivery],
+    job_origin: bool,
+    resume: &TaskResume,
+    from_mid_turn_checkpoint: bool,
+) -> Result<String, String> {
+    if from_mid_turn_checkpoint {
+        let mut prompt = if resume.interrupted.is_empty() {
+            "[daimyo] The previous instance of this task was lost and restored from your last checkpoint. Your workspace files and prior conversation are intact. Continue from where it stopped without repeating already completed work.".to_owned()
+        } else {
+            interrupted_notice(&resume.interrupted)
+        };
+        if !completions.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&render_completions_notice(completions));
+        }
+        return Ok(prompt);
+    }
+
+    let base = render_prompt(operation, input, history, completions, job_origin)?;
+    let prefix = if resume.interrupted.is_empty() {
+        "[daimyo] The previous instance of this task was lost before a mid-turn checkpoint was saved. Inspect the workspace (/work) for any partial progress before continuing.".to_owned()
+    } else {
+        interrupted_notice(&resume.interrupted)
+    };
+    Ok(format!("{prefix}\n\n{base}"))
 }
 
 /// Bytes of one job's retained output tail carried inline in a completion notice.
@@ -553,5 +651,126 @@ mod tests {
             "engine-owned agent_call should not reference native jobs output tool"
         );
         assert!(prompt.len() < JOB_NOTICE_TOTAL_LIMIT + 512);
+    }
+
+    #[test]
+    fn interrupted_notice_names_single_and_multiple_calls() {
+        let single = interrupted_notice(&[InterruptedToolCall {
+            id: "c1".to_owned(),
+            name: "mcp__github__create_issue".to_owned(),
+            args: json!({"title": "bug"}),
+            server: Some("github".to_owned()),
+            output: None,
+        }]);
+        assert!(
+            single.contains("while a tool call was in flight"),
+            "{single}"
+        );
+        assert!(
+            single.contains("The call was NOT repeated automatically"),
+            "{single}"
+        );
+        assert!(single.contains("\"mcp__github__create_issue\""), "{single}");
+        assert!(
+            single.contains("output journaled before the loss: none"),
+            "{single}"
+        );
+
+        let multi = interrupted_notice(&[
+            InterruptedToolCall {
+                id: "c1".to_owned(),
+                name: "bash".to_owned(),
+                args: json!({"command": "make deploy"}),
+                server: None,
+                output: Some(json!("building...")),
+            },
+            InterruptedToolCall {
+                id: "c2".to_owned(),
+                name: "mcp__slack__post".to_owned(),
+                args: json!({"channel": "#ops"}),
+                server: Some("slack".to_owned()),
+                output: None,
+            },
+        ]);
+        assert!(
+            multi.contains("while 2 tool calls were in flight"),
+            "{multi}"
+        );
+        assert!(multi.contains("1. the tool call \"bash\""), "{multi}");
+        assert!(
+            multi.contains("output journaled before the loss: \"building...\""),
+            "{multi}"
+        );
+        assert!(
+            multi.contains("2. the tool call \"mcp__slack__post\""),
+            "{multi}"
+        );
+    }
+
+    #[test]
+    fn resume_prompt_avoids_duplicating_original_prompt_when_checkpointed() {
+        let resume = TaskResume {
+            last_event: 12,
+            interrupted: vec![InterruptedToolCall {
+                id: "c1".to_owned(),
+                name: "mcp__gh__comment".to_owned(),
+                args: json!({"body": "hi"}),
+                server: Some("gh".to_owned()),
+                output: None,
+            }],
+            journal: "tasks/p/a/2026/11/t/journal/".to_owned(),
+        };
+        let from_ckpt = render_resume_prompt(
+            &ask(),
+            &json!({"prompt": "original user instructions"}),
+            &[],
+            &[],
+            false,
+            &resume,
+            true,
+        )
+        .unwrap();
+        assert!(from_ckpt.contains("mcp__gh__comment"), "{from_ckpt}");
+        assert!(
+            !from_ckpt.contains("original user instructions"),
+            "checkpoint already contains the original prompt: {from_ckpt}"
+        );
+
+        let clean_resume = TaskResume {
+            last_event: 12,
+            interrupted: Vec::new(),
+            journal: "tasks/p/a/2026/11/t/journal/".to_owned(),
+        };
+        let clean_ckpt = render_resume_prompt(
+            &ask(),
+            &json!({"prompt": "original user instructions"}),
+            &[],
+            &[],
+            false,
+            &clean_resume,
+            true,
+        )
+        .unwrap();
+        assert!(
+            clean_ckpt.contains("restored from your last checkpoint"),
+            "{clean_ckpt}"
+        );
+        assert!(
+            !clean_ckpt.contains("original user instructions"),
+            "{clean_ckpt}"
+        );
+
+        let no_ckpt = render_resume_prompt(
+            &ask(),
+            &json!({"prompt": "original user instructions"}),
+            &[],
+            &[],
+            false,
+            &resume,
+            false,
+        )
+        .unwrap();
+        assert!(no_ckpt.contains("mcp__gh__comment"), "{no_ckpt}");
+        assert!(no_ckpt.ends_with("original user instructions"), "{no_ckpt}");
     }
 }

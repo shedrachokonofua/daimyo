@@ -19,7 +19,7 @@ use daimyo_a2a::{
 };
 use daimyo_launcher::LaunchSpec;
 use daimyo_sidecar::journal::{IncomingEvent, Journal};
-use daimyo_types::contract::{AgentEvent, SessionContext, SessionRole, TaskMessage};
+use daimyo_types::contract::{AgentEvent, SessionContext, SessionRole, TaskMessage, TaskResume};
 use daimyo_types::grants::IssuedGrant;
 use molecule_host::hooks::{
     ActionSpace, AgentConfig, AgentLimits, HostConfig, Outcome, RunRequest, SpawnPolicy, Status,
@@ -36,7 +36,7 @@ use crate::bindings::{
     CodeModeContext, Events, GrantGit, McpTools, Policy, RunControl, SharedMcpTools,
 };
 use crate::grants::GrantsCell;
-use crate::harness::{HarnessDoc, render_prompt, result_of};
+use crate::harness::{HarnessDoc, render_prompt, render_resume_prompt, result_of};
 use crate::http_egress::{GrantHttpHandler, http_grant_env};
 use crate::mcp_cache::{McpToolCache, scope_of};
 use crate::memory::{
@@ -821,6 +821,7 @@ impl Run {
     ) -> Result<Self, crate::pool::CreateError> {
         let grants = Arc::new(GrantsCell::new(spec.grants.clone()));
         let jobs = session_jobs(&spec, &doc);
+        let journal_annotations = journal.as_ref().map(Journal::annotations);
         let journal = journal.map(|journal| Arc::new(Mutex::new(journal)));
         let turn = Arc::new(Mutex::new(()));
         let reporter = JobReporter::from_spec(
@@ -872,6 +873,21 @@ impl Run {
             }))
         };
 
+        let mut mcp = McpTools::new(
+            grants.clone(),
+            scope_of(&spec.target),
+            shared.mcp_tools.clone(),
+        )
+        .with_files(
+            shared.files_client.clone(),
+            daimyo_sidecar::files::FileRoots::new(Some(dirs.work.clone()), file_mount_roots),
+        )
+        .with_dirs(dirs.work.clone(), dirs.skills.clone())
+        .with_agent_name(spec.target.agent.to_string());
+        if let (Some(journal_handle), Some(annotations)) = (&journal, journal_annotations) {
+            mcp = mcp.with_journal(journal_handle.clone(), annotations);
+        }
+
         Ok(Self {
             report_retry,
             pvc_mounts,
@@ -881,22 +897,7 @@ impl Run {
             workload: spec.target.workload.to_string(),
             secret,
             deadline: spec.deadline,
-            mcp: Arc::new(
-                McpTools::new(
-                    grants.clone(),
-                    scope_of(&spec.target),
-                    shared.mcp_tools.clone(),
-                )
-                .with_files(
-                    shared.files_client.clone(),
-                    daimyo_sidecar::files::FileRoots::new(
-                        Some(dirs.work.clone()),
-                        file_mount_roots,
-                    ),
-                )
-                .with_dirs(dirs.work.clone(), dirs.skills.clone())
-                .with_agent_name(spec.target.agent.to_string()),
-            ),
+            mcp: Arc::new(mcp),
             grants,
             doc,
             agent,
@@ -1180,53 +1181,42 @@ impl Run {
         record.live.send(result).ok();
     }
 
-    /// The session state a turn starts from, and the history to replay when
-    /// no saved state covers it (SPEC-0003 §7).
-    async fn session_start(
+    /// Resolves the molecule session state a turn or one-shot task starts from,
+    /// any transcript history to replay on cold resume without saved state, and
+    /// whether the state came from an in-flight mid-turn checkpoint (SPEC-0003 §7, §8.7).
+    async fn start_state(
         &self,
         session: Option<&SessionContext>,
-    ) -> (
-        Option<Vec<u8>>,
-        Vec<daimyo_types::contract::SessionHistoryEntry>,
-    ) {
-        let Some(session) = session else {
-            return (None, Vec::new());
-        };
-        if !session.resumed {
-            let state = self.state.lock().await;
-            return (
-                state.latest.as_ref().map(|(_, bytes)| bytes.clone()),
-                Vec::new(),
-            );
-        }
-        let history = session.history.clone().unwrap_or_default();
-        let last = history
-            .iter()
-            .filter(|entry| entry.role == SessionRole::Agent)
-            .map(|entry| entry.turn)
-            .max();
-        let Some(last) = last else {
-            return (None, Vec::new());
+        resume: Option<&TaskResume>,
+    ) -> StartState {
+        let in_memory_latest = if resume.is_none() && session.is_some_and(|s| !s.resumed) {
+            self.state
+                .lock()
+                .await
+                .latest
+                .as_ref()
+                .map(|(_, bytes)| bytes.clone())
+        } else {
+            None
         };
         let work = self.dirs.work.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            let root = crate::files::open_root(&work)?;
-            crate::files::read_beneath(&root, &state_path(last), "session state")
-                .or_else(|_| {
-                    crate::files::read_beneath(&root, &checkpoint_path(last), "session checkpoint")
-                })
-                .map_err(std::io::Error::other)
+        let session = session.cloned();
+        let is_resume = resume.is_some();
+        tokio::task::spawn_blocking(move || {
+            load_start_state(&work, in_memory_latest, session.as_ref(), is_resume)
         })
-        .await;
-        match read {
-            Ok(Ok(bytes)) => (Some(bytes), Vec::new()),
-            _ => (None, history),
-        }
+        .await
+        .unwrap_or(StartState {
+            session: None,
+            history: Vec::new(),
+            from_mid_turn_checkpoint: false,
+        })
     }
 
     /// Saves a turn's outcome state, on disk for the journal and in memory
     /// for the next hot turn. Written beneath the workspace root, so a
-    /// `.daimyo` link the guest planted cannot redirect it.
+    /// `.daimyo` link the guest planted cannot redirect it. Removes any
+    /// superseded mid-turn checkpoint for `turn` on a best-effort basis.
     async fn save_state(&self, turn: u32, bytes: &[u8]) -> std::io::Result<()> {
         let work = self.dirs.work.clone();
         let contents = bytes.to_vec();
@@ -1236,7 +1226,9 @@ impl Run {
             let partial = path.with_extension("partial");
             crate::files::write_beneath(&root, &partial, &contents)
                 .map_err(std::io::Error::other)?;
-            cap_primitives::fs::rename(&root, &partial, &root, &path)
+            cap_primitives::fs::rename(&root, &partial, &root, &path)?;
+            let _ = cap_primitives::fs::remove_file(&root, &checkpoint_path(turn));
+            Ok::<_, std::io::Error>(())
         })
         .await
         .map_err(std::io::Error::other)??;
@@ -1331,6 +1323,9 @@ impl Run {
         if let Some((k, v)) = memory_env_var(mem_mounts) {
             env.push((k, v));
         }
+        if self.journal.is_some() {
+            env.push(("DAIMYO_JOURNAL".to_owned(), "1".to_owned()));
+        }
         env
     }
 }
@@ -1393,6 +1388,139 @@ pub fn state_path(turn: u32) -> PathBuf {
 /// `.daimyo/molecule/turns/<turn>.checkpoint.bin`, relative to the workspace.
 pub fn checkpoint_path(turn: u32) -> PathBuf {
     Path::new(STATE_DIR).join(format!("{turn}.checkpoint.bin"))
+}
+
+/// `.daimyo/molecule/turns/task.checkpoint.bin`, relative to the workspace,
+/// used by durable one-shot tasks (`durability.onLost: resume`).
+pub fn task_checkpoint_path() -> PathBuf {
+    Path::new(STATE_DIR).join("task.checkpoint.bin")
+}
+
+/// The mid-turn checkpoint path for a session turn or one-shot task.
+pub fn checkpoint_path_for(turn: Option<u32>) -> PathBuf {
+    turn.map(checkpoint_path)
+        .unwrap_or_else(task_checkpoint_path)
+}
+
+/// Atomically writes a mid-turn checkpoint beneath the workspace root so a
+/// `.daimyo` symlink planted by the guest cannot redirect it.
+fn write_checkpoint(work: &Path, turn: Option<u32>, bytes: &[u8]) -> std::io::Result<()> {
+    let root = crate::files::open_root(work)?;
+    let path = checkpoint_path_for(turn);
+    let partial = path.with_extension("partial");
+    crate::files::write_beneath(&root, &partial, bytes).map_err(std::io::Error::other)?;
+    cap_primitives::fs::rename(&root, &partial, &root, &path)
+}
+
+/// Resolved molecule starting state for one task or session turn.
+#[derive(Debug, PartialEq)]
+struct StartState {
+    session: Option<Vec<u8>>,
+    history: Vec<daimyo_types::contract::SessionHistoryEntry>,
+    from_mid_turn_checkpoint: bool,
+}
+
+fn read_non_empty(root: &std::fs::File, path: &Path, what: &str) -> Option<Vec<u8>> {
+    crate::files::read_beneath(root, path, what)
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
+}
+
+fn load_start_state(
+    work: &Path,
+    in_memory_latest: Option<Vec<u8>>,
+    session: Option<&SessionContext>,
+    is_resume: bool,
+) -> StartState {
+    if is_resume {
+        let root = crate::files::open_root(work).ok();
+        let current_ckpt = root.as_ref().and_then(|root| {
+            read_non_empty(
+                root,
+                &checkpoint_path_for(session.map(|s| s.turn)),
+                "mid-turn checkpoint",
+            )
+        });
+        if let Some(bytes) = current_ckpt {
+            return StartState {
+                session: Some(bytes),
+                history: Vec::new(),
+                from_mid_turn_checkpoint: true,
+            };
+        }
+        let Some(session) = session else {
+            return StartState {
+                session: None,
+                history: Vec::new(),
+                from_mid_turn_checkpoint: false,
+            };
+        };
+        let history = session.history.clone().unwrap_or_default();
+        let last = history
+            .iter()
+            .filter(|entry| entry.role == SessionRole::Agent)
+            .map(|entry| entry.turn)
+            .max();
+        if let (Some(root), Some(last)) = (root.as_ref(), last)
+            && let Some(bytes) = read_non_empty(root, &state_path(last), "session state")
+                .or_else(|| read_non_empty(root, &checkpoint_path(last), "session checkpoint"))
+        {
+            return StartState {
+                session: Some(bytes),
+                history: Vec::new(),
+                from_mid_turn_checkpoint: false,
+            };
+        }
+        return StartState {
+            session: None,
+            history,
+            from_mid_turn_checkpoint: false,
+        };
+    }
+
+    let Some(session) = session else {
+        return StartState {
+            session: None,
+            history: Vec::new(),
+            from_mid_turn_checkpoint: false,
+        };
+    };
+    if !session.resumed {
+        return StartState {
+            session: in_memory_latest,
+            history: Vec::new(),
+            from_mid_turn_checkpoint: false,
+        };
+    }
+    let history = session.history.clone().unwrap_or_default();
+    let last = history
+        .iter()
+        .filter(|entry| entry.role == SessionRole::Agent)
+        .map(|entry| entry.turn)
+        .max();
+    let Some(last) = last else {
+        return StartState {
+            session: None,
+            history: Vec::new(),
+            from_mid_turn_checkpoint: false,
+        };
+    };
+    let loaded = crate::files::open_root(work).ok().and_then(|root| {
+        read_non_empty(&root, &state_path(last), "session state")
+            .or_else(|| read_non_empty(&root, &checkpoint_path(last), "session checkpoint"))
+    });
+    match loaded {
+        Some(bytes) => StartState {
+            session: Some(bytes),
+            history: Vec::new(),
+            from_mid_turn_checkpoint: false,
+        },
+        None => StartState {
+            session: None,
+            history,
+            from_mid_turn_checkpoint: false,
+        },
+    }
 }
 
 /// Runs journal I/O (packing, compression, S3 PUTs) off the async workers
@@ -1515,7 +1643,7 @@ impl Turn {
             return failed(format!("the journal could not start turn {turn}: {error}"));
         }
 
-        let (state, history) = run.session_start(session).await;
+        let start = run.start_state(session, message.task.resume.as_ref()).await;
         let remaining = (message.task.deadline - Utc::now())
             .to_std()
             .unwrap_or(Duration::ZERO);
@@ -1553,11 +1681,28 @@ impl Turn {
                 Err(error) => return failed(format!("pvc mount /mnt/{}: {error}", pvc.name)),
             }
         }
-        let base_input =
-            match render_prompt(&operation, &message.input, &history, deliveries, job_origin) {
-                Ok(prompt) => prompt,
-                Err(error) => return failed(error),
-            };
+        let base_input = match message.task.resume.as_ref() {
+            Some(resume) => render_resume_prompt(
+                &operation,
+                &message.input,
+                &start.history,
+                deliveries,
+                job_origin,
+                resume,
+                start.from_mid_turn_checkpoint,
+            ),
+            None => render_prompt(
+                &operation,
+                &message.input,
+                &start.history,
+                deliveries,
+                job_origin,
+            ),
+        };
+        let base_input = match base_input {
+            Ok(prompt) => prompt,
+            Err(error) => return failed(error),
+        };
         if let Err(error) = self.place_deliveries(deliveries, &message.task.id).await {
             return failed(error);
         }
@@ -1646,7 +1791,7 @@ impl Turn {
         if let Some(note) = resumed_note {
             input = format!("{note}\n\n{input}");
         }
-        {
+        if !start.from_mid_turn_checkpoint {
             let mut shown = run.memory_shown.lock().await;
             if let Some(brief) = render_memory_brief(&mem_mounts, &mut shown) {
                 input = format!("{brief}\n\n{input}");
@@ -1688,7 +1833,7 @@ impl Turn {
                 plan: true,
                 reasoning_effort: None,
             },
-            session: state,
+            session: start.session,
         };
 
         let js_caps = molecule_host::hooks::CommandCapabilities {
@@ -1772,6 +1917,17 @@ impl Turn {
         // events, but finish on the root execution signal instead.
         let mut done = handle.events();
         let mut first_event = None;
+        let mut journal_tick = run
+            .journal
+            .as_ref()
+            .and_then(|_| run.spec.grants.journal.as_ref())
+            .map(|sink| {
+                let period = Duration::from_secs(sink.interval_secs.max(1));
+                let mut tick =
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick
+            });
         if let Some(jobs) = &run.jobs {
             self.publish_jobs(jobs).await;
         }
@@ -1790,17 +1946,56 @@ impl Turn {
                     self.emit_artifact(uploaded).await;
                 }
                 Some(bytes) = checkpoint_rx.recv() => {
-                    if let Some(turn) = turn_number {
+                    if !bytes.is_empty() && !run.retired() {
                         let work = run.dirs.work.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Ok(root) = crate::files::open_root(&work) {
-                                let path = checkpoint_path(turn);
-                                let partial = path.with_extension("partial");
-                                if crate::files::write_beneath(&root, &partial, &bytes).is_ok() {
-                                    let _ = cap_primitives::fs::rename(&root, &partial, &root, &path);
+                        match tokio::task::spawn_blocking(move || {
+                            write_checkpoint(&work, turn_number, &bytes)
+                        }).await {
+                            Ok(Ok(())) => {
+                                if let Some(journal) = &run.journal
+                                    && !run.retired()
+                                    && let Err(error) =
+                                        offload(async { journal.lock().await.sync().await })
+                                {
+                                    tracing::warn!(
+                                        workload = %run.workload,
+                                        %error,
+                                        "checkpoint journal sync failed"
+                                    );
                                 }
                             }
-                        }).await;
+                            Ok(Err(error)) => {
+                                tracing::warn!(
+                                    workload = %run.workload,
+                                    %error,
+                                    "checkpoint could not be saved"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    workload = %run.workload,
+                                    %error,
+                                    "checkpoint task failed"
+                                );
+                            }
+                        }
+                    }
+                }
+                _ = async {
+                    match &mut journal_tick {
+                        Some(tick) => tick.tick().await,
+                        None => std::future::pending::<tokio::time::Instant>().await,
+                    }
+                } => {
+                    if let Some(journal) = &run.journal
+                        && !run.retired()
+                        && let Err(error) = offload(async { journal.lock().await.sync().await })
+                    {
+                        tracing::warn!(
+                            workload = %run.workload,
+                            %error,
+                            "periodic journal sync failed"
+                        );
                     }
                 }
                 changed = cancel.changed() => {
@@ -1847,6 +2042,21 @@ impl Turn {
         while let Ok(uploaded) = artifact_rx.try_recv() {
             self.emit_artifact(uploaded).await;
         }
+        let mut last_checkpoint = None;
+        while let Ok(bytes) = checkpoint_rx.try_recv() {
+            if !bytes.is_empty() {
+                last_checkpoint = Some(bytes);
+            }
+        }
+        if outcome.is_err()
+            && !run.retired()
+            && let Some(bytes) = last_checkpoint
+        {
+            let work = run.dirs.work.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || write_checkpoint(&work, turn_number, &bytes))
+                    .await;
+        }
         // `agent_ready_ms`: message to the agent's first model request, i.e.
         // instance start plus the agent's own setup (SPEC-0003 §12).
         tracing::info!(workload = %run.workload, task = %self.task_id,
@@ -1884,11 +2094,27 @@ impl Turn {
         operation: &crate::harness::Operation,
         turn_ask: &crate::agents::TurnAskState,
     ) -> Terminal {
-        if let Some(turn) = turn
-            && !outcome.session.is_empty()
-            && let Err(error) = self.run.save_state(turn, &outcome.session).await
-        {
-            return failed(format!("the session state could not be saved: {error}"));
+        if let Some(turn) = turn {
+            if !outcome.session.is_empty()
+                && let Err(error) = self.run.save_state(turn, &outcome.session).await
+            {
+                return failed(format!("the session state could not be saved: {error}"));
+            }
+        } else if self.run.journal.is_some() && !self.run.retired() && !outcome.session.is_empty() {
+            let work = self.run.dirs.work.clone();
+            let bytes = outcome.session.clone();
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || write_checkpoint(&work, None, &bytes))
+                    .await
+                    .map_err(std::io::Error::other)
+                    .and_then(|res| res)
+            {
+                tracing::warn!(
+                    workload = %self.run.workload,
+                    %error,
+                    "final task checkpoint could not be saved"
+                );
+            }
         }
         match outcome.status {
             Status::Completed => {
@@ -2417,5 +2643,265 @@ mod tests {
             json!(true)
         );
         assert_eq!(record.events.len(), 3);
+    }
+
+    fn test_session(
+        turn: u32,
+        resumed: bool,
+        history: Option<Vec<daimyo_types::contract::SessionHistoryEntry>>,
+    ) -> SessionContext {
+        SessionContext {
+            id: daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            turn,
+            resumed,
+            history,
+            checkpoint: None,
+            background_jobs: None,
+        }
+    }
+
+    fn agent_history_entry(turn: u32) -> daimyo_types::contract::SessionHistoryEntry {
+        daimyo_types::contract::SessionHistoryEntry {
+            turn,
+            role: SessionRole::Agent,
+            input: None,
+            result: Some(json!({"text": format!("reply {turn}")})),
+            provenance: None,
+        }
+    }
+
+    #[test]
+    fn load_start_state_handles_one_shot_and_session_resumes() {
+        let dir = std::env::temp_dir().join(format!("molecule-resume-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Fresh one-shot task ignores any checkpoint on disk.
+        write_checkpoint(&dir, None, b"task-ckpt").unwrap();
+        let fresh = load_start_state(&dir, None, None, false);
+        assert_eq!(fresh.session, None);
+        assert!(!fresh.from_mid_turn_checkpoint);
+
+        // 2. Resumed one-shot task loads task.checkpoint.bin as mid-turn checkpoint.
+        let resumed = load_start_state(&dir, None, None, true);
+        assert_eq!(resumed.session.as_deref(), Some(b"task-ckpt".as_slice()));
+        assert!(resumed.from_mid_turn_checkpoint);
+
+        // 3. Resumed one-shot task without checkpoint (or empty) starts fresh.
+        write_checkpoint(&dir, None, b"").unwrap();
+        let resumed_empty = load_start_state(&dir, None, None, true);
+        assert_eq!(resumed_empty.session, None);
+        assert!(!resumed_empty.from_mid_turn_checkpoint);
+
+        // 4. Resumed session turn 1 with empty history & turn 1 checkpoint loads mid-turn checkpoint.
+        write_checkpoint(&dir, Some(1), b"turn-1-ckpt").unwrap();
+        let s1 = test_session(1, true, Some(Vec::new()));
+        let resumed_s1 = load_start_state(&dir, None, Some(&s1), true);
+        assert_eq!(
+            resumed_s1.session.as_deref(),
+            Some(b"turn-1-ckpt".as_slice())
+        );
+        assert!(resumed_s1.from_mid_turn_checkpoint);
+
+        // 5. Resumed session turn 2 without turn-2 checkpoint falls back to turn-1 saved state,
+        //    with from_mid_turn_checkpoint = false so turn 2's prompt is still delivered.
+        let root = crate::files::open_root(&dir).unwrap();
+        crate::files::write_beneath(&root, &state_path(1), b"turn-1-final").unwrap();
+        let history = vec![agent_history_entry(1)];
+        let s2 = test_session(2, true, Some(history.clone()));
+        let resumed_s2_fallback = load_start_state(&dir, None, Some(&s2), true);
+        assert_eq!(
+            resumed_s2_fallback.session.as_deref(),
+            Some(b"turn-1-final".as_slice())
+        );
+        assert!(!resumed_s2_fallback.from_mid_turn_checkpoint);
+        assert!(resumed_s2_fallback.history.is_empty());
+
+        // 6. Resumed session turn 2 WITH turn-2 checkpoint prefers turn-2 mid-turn checkpoint.
+        write_checkpoint(&dir, Some(2), b"turn-2-ckpt").unwrap();
+        let resumed_s2_ckpt = load_start_state(&dir, None, Some(&s2), true);
+        assert_eq!(
+            resumed_s2_ckpt.session.as_deref(),
+            Some(b"turn-2-ckpt".as_slice())
+        );
+        assert!(resumed_s2_ckpt.from_mid_turn_checkpoint);
+
+        // 7. Non-resume cold rewind/fork (is_resume = false) ignores turn-2 checkpoint and loads turn-1 state.
+        let cold_rewind = load_start_state(&dir, None, Some(&s2), false);
+        assert_eq!(
+            cold_rewind.session.as_deref(),
+            Some(b"turn-1-final".as_slice())
+        );
+        assert!(!cold_rewind.from_mid_turn_checkpoint);
+
+        // 8. Resumed session turn 2 when neither turn-2 checkpoint nor turn-1 state exist replays history.
+        let empty_dir =
+            std::env::temp_dir().join(format!("molecule-resume-empty-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let fallback_history = load_start_state(&empty_dir, None, Some(&s2), true);
+        assert_eq!(fallback_history.session, None);
+        assert!(!fallback_history.from_mid_turn_checkpoint);
+        assert_eq!(fallback_history.history.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_checkpoint_refuses_symlink_escape() {
+        let base =
+            std::env::temp_dir().join(format!("molecule-ckpt-escape-{}", ulid::Ulid::generate()));
+        let work = base.join("work");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, work.join(".daimyo")).unwrap();
+
+        let err = write_checkpoint(&work, None, b"secret-state")
+            .expect_err("symlinked .daimyo must be refused");
+        assert!(
+            !outside.join("molecule/turns/task.checkpoint.bin").exists(),
+            "nothing written outside work: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn s3_journal_round_trips_workspace_and_mid_turn_checkpoint() {
+        use axum::extract::{Path as AxumPath, State};
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use std::collections::HashMap;
+
+        type BucketStore = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+        async fn get_obj(
+            State(store): State<BucketStore>,
+            AxumPath(key): AxumPath<String>,
+        ) -> Result<bytes::Bytes, StatusCode> {
+            store
+                .lock()
+                .await
+                .get(&key)
+                .cloned()
+                .map(bytes::Bytes::from)
+                .ok_or(StatusCode::NOT_FOUND)
+        }
+
+        async fn put_obj(
+            State(store): State<BucketStore>,
+            AxumPath(key): AxumPath<String>,
+            body: bytes::Bytes,
+        ) -> StatusCode {
+            store.lock().await.insert(key, body.to_vec());
+            StatusCode::OK
+        }
+
+        let objects: BucketStore = Arc::new(Mutex::new(HashMap::new()));
+        let app = axum::Router::new()
+            .route("/{*key}", get(get_obj).put(put_obj))
+            .with_state(objects.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let root1 = std::env::temp_dir().join(format!("molecule-j1-{}", ulid::Ulid::generate()));
+        let work1 = root1.join("work");
+        let spool1 = root1.join("spool");
+        std::fs::create_dir_all(&work1).unwrap();
+        std::fs::create_dir_all(&spool1).unwrap();
+
+        let sink = daimyo_types::grants::JournalSink {
+            endpoint: format!("http://{addr}").parse().unwrap(),
+            region: "us-east-1".to_owned(),
+            bucket: "org-bucket".to_owned(),
+            prefix: "tasks/p/a/2026/11/t1/journal/".to_owned(),
+            access_key_id: "ak".to_owned(),
+            secret_access_key: daimyo_types::grants::SecretString::new("sk"),
+            interval_secs: 5,
+            start_sequence: 1,
+            resume_guard: Vec::new(),
+        };
+
+        // First pod: write workspace artifact + mid-turn task checkpoint, journal event + sync.
+        let mut journal1 = Journal::open(sink.clone(), work1.clone(), spool1.clone())
+            .await
+            .unwrap();
+        std::fs::write(work1.join("draft.txt"), b"partial progress").unwrap();
+        write_checkpoint(&work1, None, b"serialized-react-state-v1").unwrap();
+        journal1
+            .append(vec![IncomingEvent {
+                turn: None,
+                event: AgentEvent::ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "mcp__ops__deploy".to_owned(),
+                    args: json!({"env": "prod"}),
+                    server: Some("ops".to_owned()),
+                },
+            }])
+            .await
+            .unwrap();
+        journal1.sync().await.unwrap();
+        let manifest_bytes = serde_json::to_vec(journal1.manifest()).unwrap();
+        let committed_chain = journal1
+            .manifest()
+            .restore_chain()
+            .expect("committed chain");
+        let mut presigned: Vec<url::Url> = Vec::new();
+        presigned.push(
+            format!("http://{addr}/org-bucket/{}", committed_chain.base.key)
+                .parse()
+                .unwrap(),
+        );
+        for inc in &committed_chain.increments {
+            presigned.push(
+                format!("http://{addr}/org-bucket/{}", inc.key)
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        drop(journal1);
+        // Simulate pod eviction: wipe local workspace entirely.
+        std::fs::remove_dir_all(&root1).unwrap();
+
+        // Second pod: restore from S3 journal into a brand-new workspace and verify state.
+        let root2 = std::env::temp_dir().join(format!("molecule-j2-{}", ulid::Ulid::generate()));
+        let work2 = root2.join("work");
+        let spool2 = root2.join("spool");
+        std::fs::create_dir_all(&work2).unwrap();
+        std::fs::create_dir_all(&spool2).unwrap();
+
+        let manifest_url: url::Url =
+            format!("http://{addr}/org-bucket/{}manifest.json", sink.prefix)
+                .parse()
+                .unwrap();
+        daimyo_sidecar::journal::restore_journal(&manifest_url, &presigned, &work2, &spool2)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(work2.join("draft.txt")).unwrap(),
+            b"partial progress"
+        );
+        let start = load_start_state(&work2, None, None, true);
+        assert!(start.from_mid_turn_checkpoint);
+        assert_eq!(
+            start.session.as_deref(),
+            Some(b"serialized-react-state-v1".as_slice())
+        );
+        assert!(!manifest_bytes.is_empty());
+
+        // Opening the journal on pod 2 adopts the restored baseline and continues sequence.
+        let mut sink2 = sink.clone();
+        sink2.start_sequence = 2;
+        let journal2 = Journal::open(sink2, work2.clone(), spool2.clone())
+            .await
+            .unwrap();
+        assert_eq!(journal2.manifest().last_sequence, 1);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root2);
     }
 }

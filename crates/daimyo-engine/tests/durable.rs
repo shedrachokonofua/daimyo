@@ -32,13 +32,13 @@ use daimyo_config::{CompiledOperation, CompiledRevision};
 use daimyo_engine::session::{CreateSession, SendMessage, SessionEngine, Sessions};
 use daimyo_engine::{Admission, AuthzSource, CreateTask, Engine, EngineConfig};
 use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
-use daimyo_launcher::{Backend, Handle, LaunchError, LaunchSpec};
+use daimyo_launcher::{Backend, Handle, LaunchError, LaunchSpec, Runtime};
 use daimyo_store::tasks::{self, TaskRow};
 use daimyo_store::{Store, task_events};
 use daimyo_types::contract::TaskMessage;
 use daimyo_types::crd::{
-    ConfigRef, DurabilitySpec, GrantSpec, ModelGrant, OnLost, OrgSpec, Quotas, Resources,
-    SessionsSpec,
+    ConfigRef, DurabilitySpec, GrantSpec, HarnessKind, ModelGrant, OnLost, OrgSpec, Quotas,
+    Resources, SessionsSpec,
 };
 use daimyo_types::events::TASK_RESUMED_V1;
 use daimyo_types::grants::{GrantsFile, SecretString};
@@ -584,6 +584,14 @@ struct Rig {
 impl Rig {
     /// Seeds the org (with the dev bucket) and the durable agent.
     async fn new(durability: Option<DurabilitySpec>) -> Self {
+        Self::new_with_harness(durability, None).await
+    }
+
+    /// Seeds the org and the durable agent with an explicit harness kind.
+    async fn new_with_harness(
+        durability: Option<DurabilitySpec>,
+        harness: Option<HarnessKind>,
+    ) -> Self {
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
             .with_test_writer()
@@ -632,7 +640,7 @@ impl Rig {
         daimyo_store::orgs::upsert(&mut tx, ORG, &spec, 1)
             .await
             .expect("org");
-        seed_agent(&mut tx, &org, &project, durability).await;
+        seed_agent(&mut tx, &org, &project, durability, harness).await;
         tx.commit().await.expect("seed");
         let seen: Arc<Mutex<Vec<TaskMessage>>> = Arc::new(Mutex::new(Vec::new()));
         let cleanup = support::CleanupFixture::new(
@@ -798,11 +806,23 @@ async fn seed_agent(
     org: &OrgName,
     project: &ProjectName,
     durability: Option<DurabilitySpec>,
+    harness: Option<HarnessKind>,
 ) {
+    let config_contents = if harness == Some(HarnessKind::Molecule) {
+        json!({
+            "harness": {
+                "kind": "molecule",
+                "model": "marrow-author",
+                "operations": [{"name": "say"}]
+            }
+        })
+    } else {
+        json!({"prompt": "be useful"})
+    };
     let compiled = CompiledRevision {
         trust: Default::default(),
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
-        harness: None,
+        harness,
         harness_image_custom: false,
         contract: "v1".to_owned(),
         operations: vec![CompiledOperation {
@@ -838,7 +858,7 @@ async fn seed_agent(
             bundle: "marrow".to_owned(),
             version: 7,
         }),
-        config_contents: json!({"prompt": "be useful"}),
+        config_contents,
         content_hash: format!("hash-{AGENT}"),
         memory: Vec::new(),
         mounts: Vec::new(),
@@ -2856,4 +2876,130 @@ async fn an_expired_lease_with_a_cancel_and_a_passed_deadline_settles_canceled_w
     let row = settle_orphaned_task(true, false).await;
     assert_eq!(row.state, TaskState::Canceled);
     assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+}
+
+/// A durable Molecule one-shot task lost mid-run relaunches on `Runtime::Molecule`
+/// with a presigned journal restore, armed replay guard, and `task.resume`, then completes (§8.7).
+#[tokio::test]
+async fn molecule_task_deleted_mid_run_resumes_and_completes() {
+    let rig = Rig::new_with_harness(resume_durable(Some(3)), Some(HarnessKind::Molecule)).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &rig.principal(),
+            &rig.request(json!({"opportunity": "molecule-0550"})),
+        )
+        .await
+        .expect("admitted");
+    let row = rig.row(&created.id).await;
+    let prefix = plant_journal(&row).await;
+
+    let shutdown = CancellationToken::new();
+    let engine = {
+        let deps = deps.clone();
+        let token = shutdown.clone();
+        tokio::spawn(async move { Engine::new(deps).run(token).await })
+    };
+    rig.wait_for_state(&created.id, TaskState::Running).await;
+    rig.backend.kill(created.id.as_str());
+    let row = rig.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(row.resumes_used, 1);
+
+    let events = rig.events(&created.id).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event.r#type == TASK_RESUMED_V1),
+        "a daimyo.task.resumed.v1 event must be emitted"
+    );
+
+    let specs = rig.backend.specs(created.id.as_str());
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].runtime, Runtime::Molecule);
+    assert_eq!(specs[1].runtime, Runtime::Molecule);
+    assert_eq!(
+        specs[0]
+            .grants
+            .journal
+            .as_ref()
+            .expect("first journal")
+            .start_sequence,
+        1
+    );
+    let restore = specs[1]
+        .journal_restore
+        .as_ref()
+        .expect("relaunch carries journal_restore");
+    assert_eq!(restore.objects.len(), 1);
+    let sink = specs[1].grants.journal.as_ref().expect("second journal");
+    assert_eq!(sink.start_sequence, 3);
+    assert_eq!(sink.prefix, prefix);
+    assert_eq!(sink.resume_guard.len(), 1);
+    assert_eq!(sink.resume_guard[0].id, "t1");
+
+    let seen = rig.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].task.resume.is_none());
+    let resume = seen[1].task.resume.as_ref().expect("resume context");
+    assert_eq!(resume.last_event, 2);
+    assert_eq!(resume.journal, prefix);
+    assert_eq!(resume.interrupted.len(), 1);
+}
+
+/// A durable Molecule session whose runner disappears mid-turn relaunches on
+/// `Runtime::Molecule`, restores its journal, resumes the interrupted turn, and
+/// delivers queued turns afterwards without leaking `task.resume` (§8.7, §11a).
+#[tokio::test]
+async fn molecule_session_turn_deleted_mid_run_resumes_and_completes() {
+    let rig = Rig::new_with_harness(resume_durable(Some(3)), Some(HarnessKind::Molecule)).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let first = rig
+        .send_turn(&service, &created.id, json!({"mode": "echo", "turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps);
+    assert_eq!(rig.terminal(&first).await.state, TaskState::Succeeded);
+
+    let interrupted = rig
+        .send_turn(&service, &created.id, json!({"turn": 2}))
+        .await;
+    rig.wait_for_state(&interrupted, TaskState::Running).await;
+    rig.wait_delivery(&interrupted, 1).await;
+    let prefix = plant_session_journal(&created.id, 2).await;
+    let next = rig
+        .send_turn(&service, &created.id, json!({"mode": "echo", "turn": 3}))
+        .await;
+
+    rig.backend.kill(created.id.as_str());
+    let finished = rig.terminal(&interrupted).await;
+    assert_eq!(finished.state, TaskState::Succeeded);
+    assert_eq!(finished.resumes_used, 1);
+    assert_eq!(rig.terminal(&next).await.state, TaskState::Succeeded);
+    rig.wait_session(&created.id, SessionState::Hot).await;
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+
+    let specs = rig.backend.specs(created.id.as_str());
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].runtime, Runtime::Molecule);
+    assert_eq!(specs[1].runtime, Runtime::Molecule);
+    assert!(specs[1].journal_restore.is_some());
+    let sink = specs[1].grants.journal.as_ref().expect("resumed journal");
+    assert_eq!(sink.prefix, prefix);
+    assert_eq!(sink.start_sequence, 6);
+    assert_eq!(sink.resume_guard.len(), 1);
+
+    let seen = rig.seen();
+    assert_eq!(seen.len(), 4);
+    assert!(seen[2].task.resume.is_some());
+    assert!(seen[3].task.resume.is_none());
 }
