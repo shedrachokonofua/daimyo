@@ -580,6 +580,13 @@ spec:
                         nullable: true
                         type: string
                     type: object
+                  reasoningEffort:
+                    description: |-
+                      Optional reasoning effort passed to the model provider (for example
+                      `low`, `medium`, `high`, `max`). Currently supported by the `molecule`
+                      harness.
+                    nullable: true
+                    type: string
                   skills:
                     description: 'Skills: directories under `skills/` in the pinned ConfigBundle version.'
                     items:
@@ -598,6 +605,13 @@ spec:
                     - append
                     - replace
                     type: string
+                  temperature:
+                    description: |-
+                      Optional sampling temperature forwarded to the model provider (`0.0..=2.0`).
+                      Currently supported by the `molecule` harness.
+                    format: double
+                    nullable: true
+                    type: number
                   timezone:
                     description: |-
                       IANA timezone (e.g. `America/Toronto`) exposed as `TZ` to the harness

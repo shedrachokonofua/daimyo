@@ -1542,6 +1542,8 @@ mod tests {
                 web: daimyo_types::tool_policy::HarnessTool::Toggle(true),
             },
             max_turns: Some(200),
+            temperature: None,
+            reasoning_effort: None,
             models: Default::default(),
         });
         spec.grants = vec![GrantSpec {
@@ -2820,5 +2822,64 @@ mod tests {
             "America/Toronto"
         );
         assert_eq!(compiled.calls, vec!["helper.ask".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn molecule_temperature_and_reasoning_effort_compile_and_validate() {
+        let mut spec = molecule_agent();
+        let h = spec.harness.as_mut().unwrap();
+        h.temperature = Some(0.0);
+        h.reasoning_effort = Some("high".to_owned());
+        let compiled = compile_molecule(&spec)
+            .await
+            .expect("molecule accepts temperature and reasoningEffort");
+        assert_eq!(
+            compiled.config_contents["harness"]["temperature"],
+            json!(0.0)
+        );
+        assert_eq!(
+            compiled.config_contents["harness"]["reasoningEffort"],
+            "high"
+        );
+
+        // Out-of-range temperature is refused.
+        let mut bad_temp = molecule_agent();
+        bad_temp.harness.as_mut().unwrap().temperature = Some(2.5);
+        let failure = compile_molecule(&bad_temp).await.unwrap_err();
+        assert!(
+            failure
+                .iter()
+                .any(|c| c.message.contains("harness.temperature")),
+            "{failure:?}"
+        );
+
+        // Blank reasoningEffort is refused.
+        let mut bad_effort = molecule_agent();
+        bad_effort.harness.as_mut().unwrap().reasoning_effort = Some("  ".to_owned());
+        let failure = compile_molecule(&bad_effort).await.unwrap_err();
+        assert!(
+            failure
+                .iter()
+                .any(|c| c.message.contains("harness.reasoningEffort")),
+            "{failure:?}"
+        );
+
+        // Non-molecule harness refuses temperature and reasoningEffort.
+        let mut non_mol = harness_agent();
+        non_mol.harness.as_mut().unwrap().temperature = Some(0.2);
+        non_mol.harness.as_mut().unwrap().reasoning_effort = Some("low".to_owned());
+        let failure = compile(&non_mol).await.unwrap_err();
+        assert!(
+            failure
+                .iter()
+                .any(|c| c.message.contains("harness.temperature is not supported")),
+            "{failure:?}"
+        );
+        assert!(
+            failure.iter().any(|c| c
+                .message
+                .contains("harness.reasoningEffort is not supported")),
+            "{failure:?}"
+        );
     }
 }

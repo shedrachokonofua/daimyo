@@ -37,6 +37,12 @@ pub struct HarnessDoc {
     /// Maximum model turns per run.
     #[serde(default)]
     pub max_turns: Option<u32>,
+    /// Optional sampling temperature forwarded to the model provider.
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    /// Optional reasoning effort forwarded to molecule's `AgentConfig`.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// Session background jobs the revision enables (§11a.9). Absent when the
     /// agent's `sessions.backgroundJobs` is off: the runner then holds no job
     /// registry and the agent refuses `run_in_background`.
@@ -772,5 +778,34 @@ mod tests {
         .unwrap();
         assert!(no_ckpt.contains("mcp__gh__comment"), "{no_ckpt}");
         assert!(no_ckpt.ends_with("original user instructions"), "{no_ckpt}");
+    }
+
+    #[test]
+    fn from_bundle_parses_optional_temperature_and_reasoning_effort() {
+        let with_dials = HarnessDoc::from_bundle(&json!({
+            "harness": {
+                "kind": "molecule",
+                "model": "moira/strong",
+                "temperature": 0.2,
+                "reasoningEffort": "high",
+                "tools": {"bash": true, "files": true, "web": false},
+                "operations": []
+            }
+        }))
+        .unwrap();
+        assert_eq!(with_dials.temperature, Some(0.2));
+        assert_eq!(with_dials.reasoning_effort.as_deref(), Some("high"));
+
+        let without_dials = HarnessDoc::from_bundle(&json!({
+            "harness": {
+                "kind": "molecule",
+                "model": "moira/strong",
+                "tools": {"bash": true, "files": false, "web": false},
+                "operations": []
+            }
+        }))
+        .unwrap();
+        assert_eq!(without_dials.temperature, None);
+        assert_eq!(without_dials.reasoning_effort, None);
     }
 }

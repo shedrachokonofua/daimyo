@@ -1635,7 +1635,7 @@ impl SystemPromptMode {
 }
 
 /// A declarative agent running a coding-agent CLI on a harness image (§6.3).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessSpec {
     /// The CLI to run.
@@ -1676,6 +1676,15 @@ pub struct HarnessSpec {
     /// Maximum agent turns per task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// Optional sampling temperature forwarded to the model provider (`0.0..=2.0`).
+    /// Currently supported by the `molecule` harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Optional reasoning effort passed to the model provider (for example
+    /// `low`, `medium`, `high`, `max`). Currently supported by the `molecule`
+    /// harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// Model slots the CLI's own secondary calls run on (§6.3): each alias
     /// must be in a model grant, and the kind must support the slot.
     #[serde(default, skip_serializing_if = "HarnessModelSlots::is_empty")]
@@ -3084,6 +3093,33 @@ spec:
         assert_eq!(serialized["timezone"], "America/Toronto");
         let reparsed: HarnessSpec = serde_json::from_value(serialized).unwrap();
         assert_eq!(reparsed, harness);
+    }
+
+    #[test]
+    fn harness_temperature_and_reasoning_effort_round_trip() {
+        let harness: HarnessSpec = serde_json::from_value(json!({
+            "kind": "molecule",
+            "model": "moira/strong",
+            "temperature": 0.0,
+            "reasoningEffort": "high"
+        }))
+        .unwrap();
+        assert_eq!(harness.temperature, Some(0.0));
+        assert_eq!(harness.reasoning_effort.as_deref(), Some("high"));
+        let serialized = serde_json::to_value(&harness).unwrap();
+        assert_eq!(serialized["temperature"], json!(0.0));
+        assert_eq!(serialized["reasoningEffort"], "high");
+        let reparsed: HarnessSpec = serde_json::from_value(serialized).unwrap();
+        assert_eq!(reparsed, harness);
+
+        let bare: HarnessSpec = serde_json::from_value(json!({
+            "kind": "molecule",
+            "model": "moira/strong"
+        }))
+        .unwrap();
+        let bare_json = serde_json::to_value(&bare).unwrap();
+        assert!(bare_json.get("temperature").is_none());
+        assert!(bare_json.get("reasoningEffort").is_none());
     }
 
     #[test]

@@ -1360,8 +1360,140 @@ impl DeliveryAdmission {
     }
 }
 
+/// Loopback HTTP forwarder that injects a pinned `temperature` into OpenAI
+/// `/chat/completions` JSON bodies before forwarding to the model upstream.
+///
+/// Spawned only when `HarnessDoc::temperature` is set; aborted automatically
+/// when dropped at the end of the turn.
+struct TemperatureProxy {
+    base_url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TemperatureProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl TemperatureProxy {
+    async fn start(
+        client: molecule_reqwest::Client,
+        upstream_base: String,
+        temperature: f64,
+    ) -> Result<Self, std::io::Error> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let upstream_endpoint = format!("{}/chat/completions", upstream_base.trim_end_matches('/'));
+        let state = Arc::new((client, upstream_endpoint, temperature));
+        let app = axum::Router::new()
+            .route(
+                "/chat/completions",
+                axum::routing::post(forward_chat_completions),
+            )
+            .with_state(state);
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(Self {
+            base_url: format!("http://{addr}"),
+            task,
+        })
+    }
+}
+
+async fn forward_chat_completions(
+    axum::extract::State(state): axum::extract::State<Arc<(molecule_reqwest::Client, String, f64)>>,
+    headers: http::HeaderMap,
+    body: bytes::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let (client, upstream_endpoint, temperature) = &*state;
+    let payload = match serde_json::from_slice::<Value>(&body) {
+        Ok(Value::Object(mut map)) => {
+            map.insert("temperature".to_owned(), json!(temperature));
+            match serde_json::to_vec(&Value::Object(map)) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return (
+                        http::StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("serializing temperature request: {error}"),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        _ => body.to_vec(),
+    };
+    let mut req = client
+        .post(upstream_endpoint)
+        .header("content-type", "application/json")
+        .body(payload);
+    if let Some(auth) = headers.get(http::header::AUTHORIZATION) {
+        req = req.header(http::header::AUTHORIZATION.as_str(), auth.as_bytes());
+    }
+    if let Some(accept) = headers.get(http::header::ACCEPT) {
+        req = req.header(http::header::ACCEPT.as_str(), accept.as_bytes());
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = http::StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(http::StatusCode::BAD_GATEWAY);
+            let mut builder = axum::response::Response::builder().status(status);
+            if let Some(ct) = resp.headers().get("content-type")
+                && let Ok(val) = http::HeaderValue::from_bytes(ct.as_bytes())
+            {
+                builder = builder.header(http::header::CONTENT_TYPE, val);
+            }
+            builder
+                .body(axum::body::Body::from_stream(resp.bytes_stream()))
+                .unwrap_or_else(|_| http::StatusCode::BAD_GATEWAY.into_response())
+        }
+        Err(error) => (
+            http::StatusCode::BAD_GATEWAY,
+            format!("forwarding chat completion: {error}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn build_model_provider(
+    client: molecule_reqwest::Client,
+    model_url: &str,
+    model_name: String,
+    api_key: String,
+    temperature: Option<f64>,
+) -> Result<
+    (
+        Arc<dyn molecule_host::hooks::ModelProvider>,
+        Option<TemperatureProxy>,
+    ),
+    String,
+> {
+    let (effective_url, proxy) = match temperature {
+        Some(temp) => {
+            let proxy = TemperatureProxy::start(client.clone(), model_url.to_owned(), temp)
+                .await
+                .map_err(|error| format!("starting temperature proxy: {error}"))?;
+            let url = proxy.base_url.clone();
+            (url, Some(proxy))
+        }
+        None => (model_url.to_owned(), None),
+    };
+    let inner = molecule_cli::model::provider_with_key(
+        client,
+        &effective_url,
+        molecule_cli::config::Api::Openai,
+        Some(model_name),
+        Some(api_key),
+    );
+    Ok((inner, proxy))
+}
+
 struct TimedModel {
     inner: Arc<dyn molecule_host::hooks::ModelProvider>,
+    _temperature_proxy: Option<TemperatureProxy>,
     started: Instant,
     first_call: Arc<std::sync::OnceLock<Duration>>,
     admission: Arc<DeliveryAdmission>,
@@ -1833,9 +1965,22 @@ impl Turn {
                     .then(|| operation.output_schema.as_ref().map(Value::to_string))
                     .flatten(),
                 plan: true,
-                reasoning_effort: None,
+                reasoning_effort: run.doc.reasoning_effort.clone(),
             },
             session: start.session,
+        };
+
+        let (model_inner, temperature_proxy) = match build_model_provider(
+            run.shared.model_client.clone(),
+            model_url.as_str(),
+            run.doc.model.clone(),
+            model_key.expose().to_owned(),
+            run.doc.temperature,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(error) => return failed(error),
         };
 
         let js_caps = molecule_host::hooks::CommandCapabilities {
@@ -1846,13 +1991,8 @@ impl Turn {
         let mut config = HostConfig::new(run.shared.registry.clone())
             .limits(limits)
             .model_provider(Arc::new(TimedModel {
-                inner: molecule_cli::model::provider_with_key(
-                    run.shared.model_client.clone(),
-                    model_url.as_str(),
-                    molecule_cli::config::Api::Openai,
-                    Some(run.doc.model.clone()),
-                    Some(model_key.expose().to_owned()),
-                ),
+                inner: model_inner,
+                _temperature_proxy: temperature_proxy,
                 started,
                 first_call: first_call.clone(),
                 admission: admission.clone(),
@@ -2457,6 +2597,7 @@ mod tests {
         };
         let mut model = TimedModel {
             inner: Arc::new(AdmissionProvider { accept: false }),
+            _temperature_proxy: None,
             started: Instant::now(),
             first_call: Arc::new(std::sync::OnceLock::new()),
             admission: admission.clone(),
@@ -2870,5 +3011,122 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[tokio::test]
+    async fn model_provider_passes_temperature_and_reasoning_effort_to_upstream() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::routing::post;
+
+        #[derive(Clone)]
+        struct Seen {
+            bodies: Arc<Mutex<Vec<Value>>>,
+            auths: Arc<Mutex<Vec<Option<String>>>>,
+        }
+
+        async fn completions(
+            State(seen): State<Seen>,
+            headers: http::HeaderMap,
+            axum::Json(body): axum::Json<Value>,
+        ) -> axum::response::Response {
+            seen.bodies.lock().await.push(body);
+            seen.auths.lock().await.push(
+                headers
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+            );
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            axum::response::Response::builder()
+                .status(http::StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "text/event-stream")
+                .body(axum::body::Body::from(sse))
+                .unwrap()
+        }
+
+        let seen = Seen {
+            bodies: Arc::new(Mutex::new(Vec::new())),
+            auths: Arc::new(Mutex::new(Vec::new())),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_state = seen.clone();
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/v1/chat/completions", post(completions))
+                .with_state(seen_state);
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://{addr}/v1");
+        let client = molecule_cli::model::client().unwrap();
+        let make_req = |effort: Option<&str>| molecule_host::hooks::ChatRequest {
+            messages: vec![molecule_host::hooks::Message {
+                role: molecule_host::hooks::Role::User,
+                content: "review".to_owned(),
+                blocks: Vec::new(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            tools: Vec::new(),
+            max_tokens: None,
+            tool_choice: molecule_host::hooks::ToolChoice::Auto,
+            reasoning_effort: effort.map(str::to_owned),
+        };
+
+        // 1) Both temperature = 0.0 and reasoning_effort = "high" arrive on the wire.
+        let (provider, _proxy) = build_model_provider(
+            client.clone(),
+            &base_url,
+            "foundry/judge".to_owned(),
+            "sk-test-1".to_owned(),
+            Some(0.0),
+        )
+        .await
+        .unwrap();
+        assert!(_proxy.is_some());
+        let mut stream = provider.complete(make_req(Some("high"))).await.unwrap();
+        let mut text = String::new();
+        while let Some(delta) = stream.next_delta().await.unwrap() {
+            text.push_str(&delta.text);
+        }
+        let completion = stream.finish().await.unwrap();
+        assert_eq!(text, "ok");
+        assert_eq!(completion.message.content, "ok");
+
+        // 2) temperature = None bypasses the proxy and omits `temperature` on the wire.
+        let (direct, no_proxy) = build_model_provider(
+            client,
+            &base_url,
+            "foundry/judge".to_owned(),
+            "sk-test-2".to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(no_proxy.is_none());
+        let mut stream2 = direct.complete(make_req(None)).await.unwrap();
+        while stream2.next_delta().await.unwrap().is_some() {}
+        assert_eq!(stream2.finish().await.unwrap().message.content, "ok");
+
+        let bodies = seen.bodies.lock().await;
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["model"], "foundry/judge");
+        assert_eq!(bodies[0]["temperature"], json!(0.0));
+        assert_eq!(bodies[0]["reasoning_effort"], "high");
+        assert!(bodies[1].get("temperature").is_none());
+        assert!(bodies[1].get("reasoning_effort").is_none());
+
+        let auths = seen.auths.lock().await;
+        assert_eq!(auths[0].as_deref(), Some("Bearer sk-test-1"));
+        assert_eq!(auths[1].as_deref(), Some("Bearer sk-test-2"));
+
+        server.abort();
     }
 }

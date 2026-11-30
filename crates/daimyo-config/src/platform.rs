@@ -223,6 +223,8 @@ fn memory_agent_spec(
                 ..HarnessTools::default()
             },
             max_turns: Some(DREAMER_MAX_TURNS),
+            temperature: None,
+            reasoning_effort: None,
             models: Default::default(),
         }),
         // These agents read files and wait on their model: they ask the

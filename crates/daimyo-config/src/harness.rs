@@ -270,6 +270,42 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
         ));
     }
 
+    if let Some(temperature) = harness.temperature {
+        if !harness.kind.is_molecule() {
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                format!(
+                    "harness.temperature is not supported by the {} harness; only molecule supports temperature",
+                    harness.kind
+                ),
+            ));
+        } else if !(temperature.is_finite() && (0.0..=2.0).contains(&temperature)) {
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                format!(
+                    "harness.temperature must be finite and within 0.0..=2.0, got {temperature}"
+                ),
+            ));
+        }
+    }
+
+    if let Some(effort) = &harness.reasoning_effort {
+        if !harness.kind.is_molecule() {
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                format!(
+                    "harness.reasoningEffort is not supported by the {} harness; only molecule supports reasoningEffort",
+                    harness.kind
+                ),
+            ));
+        } else if effort.trim().is_empty() {
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                "harness.reasoningEffort must not be empty".to_owned(),
+            ));
+        }
+    }
+
     if harness.kind.is_molecule() {
         conditions.extend(
             molecule_unsupported(agent, harness)
@@ -422,6 +458,12 @@ fn document(
     }
     if let Some(max_turns) = harness.max_turns {
         document["maxTurns"] = json!(max_turns);
+    }
+    if let Some(temperature) = harness.temperature {
+        document["temperature"] = json!(temperature);
+    }
+    if let Some(effort) = &harness.reasoning_effort {
+        document["reasoningEffort"] = Value::String(effort.clone());
     }
     if !harness.models.is_empty() {
         document["models"] =
