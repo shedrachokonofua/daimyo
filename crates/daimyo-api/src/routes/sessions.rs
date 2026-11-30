@@ -449,6 +449,68 @@ pub async fn list_sessions(
     }
 }
 
+/// Maximum number of session ids accepted by `POST /v1/sessions:batchGet`.
+pub const BATCH_GET_SESSIONS_MAX_IDS: usize = 200;
+
+/// Request body of `POST /v1/sessions:batchGet`.
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchGetSessionsRequest {
+    /// Session ids to read (at most 200).
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// Response body of `POST /v1/sessions:batchGet`.
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchGetSessionsDoc {
+    /// Authorized sessions found, keyed by session id. Missing or unauthorized
+    /// ids are omitted.
+    pub sessions: std::collections::BTreeMap<String, SessionDoc>,
+}
+
+/// `POST /v1/sessions:batchGet`.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions:batchGet",
+    tag = "sessions",
+    request_body = BatchGetSessionsRequest,
+    responses(
+        (status = 200, description = "Authorized sessions found for the requested ids.", body = BatchGetSessionsDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Too many ids requested.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn batch_get_sessions(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Json(body): Json<BatchGetSessionsRequest>,
+) -> Response {
+    if body.ids.len() > BATCH_GET_SESSIONS_MAX_IDS {
+        return crate::problem_response(Problem::new(ProblemKind::InvalidInput).with_detail(
+            format!("at most {BATCH_GET_SESSIONS_MAX_IDS} session ids may be requested"),
+        ));
+    }
+    let parsed: Vec<SessionId> = body
+        .ids
+        .iter()
+        .filter_map(|raw| raw.parse::<SessionId>().ok())
+        .collect();
+    match state.sessions().batch_get(&principal, &parsed).await {
+        Ok(views) => {
+            let sessions = views
+                .iter()
+                .map(|view| (view.id.as_str().to_owned(), session_doc(view)))
+                .collect();
+            Json(BatchGetSessionsDoc { sessions }).into_response()
+        }
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
 /// `GET /v1/sessions/{id}`.
 #[utoipa::path(
     get,

@@ -175,6 +175,94 @@ pub async fn list_tasks(
     }
 }
 
+/// Maximum number of task ids accepted by `POST /v1/tasks:batchGet`.
+pub const BATCH_GET_TASKS_MAX_IDS: usize = 200;
+/// Maximum number of latest tool events returned per running task in
+/// `POST /v1/tasks:batchGet`. Large enough to cover parallel tool calls and
+/// their results.
+const BATCH_GET_LATEST_TOOL_EVENTS_LIMIT: i64 = 16;
+
+/// Request body of `POST /v1/tasks:batchGet`.
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchGetTasksRequest {
+    /// Task ids to read (at most 200).
+    #[serde(default)]
+    pub ids: Vec<String>,
+    /// When true, also returns up to 4 latest `tool_call`/`tool_result` events
+    /// per authorized `running` task.
+    #[serde(default)]
+    pub include_latest_tool_events: bool,
+}
+
+/// Response body of `POST /v1/tasks:batchGet`.
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchGetTasksDoc {
+    /// Authorized tasks found, keyed by task id. Missing or unauthorized ids
+    /// are omitted.
+    pub tasks: std::collections::BTreeMap<String, TaskDoc>,
+    /// Latest `tool_call`/`tool_result` events per authorized `running` task,
+    /// in ascending sequence order (empty unless `includeLatestToolEvents` is
+    /// true).
+    #[schema(value_type = std::collections::BTreeMap<String, Vec<Object>>)]
+    pub latest_tool_events:
+        std::collections::BTreeMap<String, Vec<daimyo_types::events::CloudEvent>>,
+}
+
+/// `POST /v1/tasks:batchGet`.
+#[utoipa::path(
+    post,
+    path = "/v1/tasks:batchGet",
+    tag = "tasks",
+    request_body = BatchGetTasksRequest,
+    responses(
+        (status = 200, description = "Authorized tasks found for the requested ids.", body = BatchGetTasksDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Too many ids requested.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn batch_get_tasks(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Json(body): Json<BatchGetTasksRequest>,
+) -> Response {
+    if body.ids.len() > BATCH_GET_TASKS_MAX_IDS {
+        return crate::problem_response(Problem::new(ProblemKind::InvalidInput).with_detail(
+            format!("at most {BATCH_GET_TASKS_MAX_IDS} task ids may be requested"),
+        ));
+    }
+    let parsed: Vec<TaskId> = body
+        .ids
+        .iter()
+        .filter_map(|raw| raw.parse::<TaskId>().ok())
+        .collect();
+    let limit = body
+        .include_latest_tool_events
+        .then_some(BATCH_GET_LATEST_TOOL_EVENTS_LIMIT);
+    match state
+        .admission()
+        .batch_get(&principal, &parsed, limit)
+        .await
+    {
+        Ok(res) => {
+            let tasks = res
+                .tasks
+                .iter()
+                .map(|view| (view.id.as_str().to_owned(), task_doc(view)))
+                .collect();
+            Json(BatchGetTasksDoc {
+                tasks,
+                latest_tool_events: res.latest_tool_events,
+            })
+            .into_response()
+        }
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
 /// `GET /v1/tasks/{id}`.
 #[utoipa::path(
     get,

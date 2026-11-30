@@ -429,6 +429,76 @@ pub async fn get(conn: &mut PgConnection, task: &TaskId) -> Result<Option<TaskRo
     row.map(|row| task_row!(row)).transpose()
 }
 
+/// Reads all existing task rows whose ids appear in `ids` in one query.
+pub async fn get_many(conn: &mut PgConnection, ids: &[String]) -> Result<Vec<TaskRow>> {
+    use sqlx::Row;
+
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
+                input, result, blocked, trigger, principal, act, deadline, lease_owner, \
+                lease_expires_at, backend_handle, session_id, created_at, updated_at, \
+                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, \
+                outcome, endpoint, config_version, fingerprint, turn, parent_turn, \
+                superseded_at, superseded_by, background_call \
+         FROM tasks \
+         WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
+
+    rows.into_iter()
+        .map(|row| {
+            let state: String = row.try_get("state")?;
+            let failure_reason: Option<String> = row.try_get("failure_reason")?;
+            Ok(TaskRow {
+                id: row.try_get("id")?,
+                org_id: row.try_get("org_id")?,
+                project: row.try_get("project")?,
+                agent: row.try_get("agent")?,
+                operation: row.try_get("operation")?,
+                revision: row.try_get("revision")?,
+                state: parse_enum("task state", &state)?,
+                failure_reason: failure_reason
+                    .as_deref()
+                    .map(|reason| parse_enum("failure reason", reason))
+                    .transpose()?,
+                input: row.try_get("input")?,
+                result: row.try_get("result")?,
+                blocked: row.try_get("blocked")?,
+                trigger: row.try_get("trigger")?,
+                principal: row.try_get("principal")?,
+                act: row.try_get("act")?,
+                deadline: row.try_get("deadline")?,
+                lease_owner: row.try_get("lease_owner")?,
+                lease_expires_at: row.try_get("lease_expires_at")?,
+                backend_handle: row.try_get("backend_handle")?,
+                session_id: row.try_get("session_id")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+                ended_at: row.try_get("ended_at")?,
+                next_sequence: row.try_get("next_sequence")?,
+                a2a_task_id: row.try_get("a2a_task_id")?,
+                failure_message: row.try_get("failure_message")?,
+                files: row.try_get("files")?,
+                resumes_used: row.try_get("resumes_used")?,
+                outcome: row.try_get("outcome")?,
+                endpoint: row.try_get("endpoint")?,
+                config_version: row.try_get("config_version")?,
+                fingerprint: row.try_get("fingerprint")?,
+                turn: row.try_get("turn")?,
+                parent_turn: row.try_get("parent_turn")?,
+                superseded_at: row.try_get("superseded_at")?,
+                superseded_by: row.try_get("superseded_by")?,
+                background_call: row.try_get("background_call")?,
+            })
+        })
+        .collect()
+}
+
 /// Reads one task row and locks it for the rest of the transaction.
 ///
 /// A terminal transition waits for the lock, so a caller that finds the task

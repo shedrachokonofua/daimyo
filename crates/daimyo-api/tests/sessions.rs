@@ -2424,3 +2424,112 @@ async fn session_and_task_recent_events_tail_filter_and_increment() {
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
     }
 }
+
+/// Batch read endpoints (`POST /v1/sessions:batchGet` and `POST /v1/tasks:batchGet`)
+/// return authorized sessions/tasks in one query, omit missing and unauthorized
+/// ids without leaking existence, attach latest tool events for running tasks
+/// when requested, and enforce the 200-id limit.
+#[tokio::test]
+async fn batch_get_sessions_and_tasks_filters_authz_and_returns_latest_tool_events() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    let bob = fixture.token("bob");
+
+    let s_alice = create_session(&fixture, &alice, "batch-s-alice").await;
+    let t_alice = send_message(&fixture, &alice, &s_alice, "batch-t-alice").await;
+    let s_bob = create_session(&fixture, &bob, "batch-s-bob").await;
+    let t_bob = send_message(&fixture, &bob, &s_bob, "batch-t-bob").await;
+
+    // Move alice's turn to `running` and append mixed progress events so
+    // `includeLatestToolEvents` returns only tool_call/tool_result events.
+    let t_alice_id: TaskId = t_alice.parse().unwrap();
+    {
+        let mut tx = fixture.store.engine_tx().await.unwrap();
+        sqlx::query("UPDATE tasks SET state = 'running' WHERE id = $1")
+            .bind(t_alice_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let source = format!("/orgs/{ORG}/projects/{PROJECT}");
+        let subject = format!("agents/{AGENT}/tasks/{t_alice_id}");
+        let nats_subject = format!("daimyo.{ORG}.tasks.{PROJECT}.{AGENT}.{t_alice_id}.events");
+        for data in [
+            json!({ "type": "text", "text": "thinking" }),
+            json!({ "type": "tool_call", "id": "c1", "name": "read", "args": { "path": "a.rs" } }),
+            json!({ "type": "tool_result", "id": "c1", "ok": true, "summary": "ok" }),
+            json!({ "type": "tool_call", "id": "c2", "name": "bash", "args": { "cmd": "ls" } }),
+        ] {
+            let ev = daimyo_types::events::CloudEvent::new(
+                source.clone(),
+                subject.clone(),
+                daimyo_types::events::TASK_EVENT_V1,
+                0,
+                data,
+            );
+            daimyo_store::task_events::append_progress(&mut tx, &t_alice_id, ev, &nats_subject)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    // 1. Alice batch-gets her session, Bob's session, a missing ULID, and a malformed id.
+    let missing = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let resp = fixture
+        .call(request(
+            "POST",
+            "/v1/sessions:batchGet",
+            Some(&alice),
+            Some(json!({ "ids": [&s_alice, &s_bob, missing, "not-a-ulid"] })),
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let sessions = body["sessions"].as_object().unwrap();
+    assert_eq!(sessions.len(), 1, "{body}");
+    assert!(sessions.contains_key(&s_alice));
+    assert!(!sessions.contains_key(&s_bob));
+    assert!(!sessions.contains_key(missing));
+
+    // 2. Alice batch-gets her running turn, Bob's turn, and a missing id with latest tool events.
+    let resp = fixture
+        .call(request(
+            "POST",
+            "/v1/tasks:batchGet",
+            Some(&alice),
+            Some(json!({
+                "ids": [&t_alice, &t_bob, missing],
+                "includeLatestToolEvents": true
+            })),
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let tasks = body["tasks"].as_object().unwrap();
+    assert_eq!(tasks.len(), 1, "{body}");
+    assert_eq!(tasks[&t_alice]["state"], "running");
+    assert!(!tasks.contains_key(&t_bob));
+
+    let latest = body["latestToolEvents"][&t_alice].as_array().unwrap();
+    assert_eq!(latest.len(), 3, "{body}");
+    assert_eq!(latest[0]["data"]["id"], "c1");
+    assert_eq!(latest[0]["data"]["type"], "tool_call");
+    assert_eq!(latest[1]["data"]["id"], "c1");
+    assert_eq!(latest[1]["data"]["type"], "tool_result");
+    assert_eq!(latest[2]["data"]["id"], "c2");
+    assert_eq!(latest[2]["data"]["type"], "tool_call");
+
+    // 3. Over-limit batch (>200 ids) returns 422.
+    let too_many: Vec<String> = (0..201).map(|_| missing.to_owned()).collect();
+    for path in ["/v1/sessions:batchGet", "/v1/tasks:batchGet"] {
+        let resp = fixture
+            .call(request(
+                "POST",
+                path,
+                Some(&alice),
+                Some(json!({ "ids": too_many })),
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+    }
+}

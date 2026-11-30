@@ -188,7 +188,7 @@ pub struct SessionView {
 }
 
 impl SessionView {
-    fn from_row(row: &sessions::SessionRow) -> Result<Self, Problem> {
+    pub(crate) fn from_row(row: &sessions::SessionRow) -> Result<Self, Problem> {
         Ok(Self {
             id: parse("session", &row.id)?,
             org: parse("org", &row.org_id)?,
@@ -589,11 +589,104 @@ impl Sessions {
 
     /// Reads one session, authorized against the session's own org.
     pub async fn get(&self, principal: &Principal, id: &SessionId) -> Result<SessionView, Problem> {
-        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let row = load_row(&mut tx, id).await?;
-        let caller = admission::caller_context(&mut tx, principal).await;
+        // Release the read connection before `authorize_session` acquires a
+        // second connection to append the audit row; holding one connection
+        // while waiting for a second deadlocks the pool under concurrency.
+        let (row, caller) = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            let row = load_row(&mut conn, id).await?;
+            let caller = admission::caller_context(&mut conn, principal).await;
+            (row, caller)
+        };
         authorize_session(&self.deps, principal, Action::SessionRead, &row, &caller).await?;
-        load_view(&mut tx, id).await
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        load_view(&mut conn, id).await
+    }
+
+    /// Reads up to `ids.len()` sessions in one query, filtering per row with
+    /// Cedar `session::read` and recording one batch audit decision for the
+    /// caller's org. Missing and unauthorized sessions are omitted.
+    pub async fn batch_get(
+        &self,
+        principal: &Principal,
+        ids: &[SessionId],
+    ) -> Result<Vec<SessionView>, Problem> {
+        let mut unique = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(id.as_str().to_owned()) {
+                unique.push(id.as_str().to_owned());
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (rows, caller) = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            let caller = admission::caller_context(&mut conn, principal).await;
+            let rows = sessions::get_many(&mut conn, &unique)
+                .await
+                .map_err(unavailable)?;
+            (rows, caller)
+        };
+
+        let authorizer = self.deps.authz.authorizer(principal.org()).await?;
+        let mut views = Vec::with_capacity(rows.len());
+        let mut policy_ids = std::collections::BTreeSet::new();
+        let mut denied: usize = 0;
+
+        for row in &rows {
+            let view = SessionView::from_row(row)?;
+            let decision = authorizer.evaluate(&AuthzRequest {
+                principal: principal.clone(),
+                action: Action::SessionRead,
+                resource: Resource::Session {
+                    org: view.org.clone(),
+                    project: view.project.clone(),
+                    agent: view.agent.clone(),
+                    session: view.id.clone(),
+                    owner: view.owner.clone(),
+                    call: format!("{}.{}", view.agent, view.operation),
+                },
+                context: caller.clone(),
+            });
+            for pid in decision.policy_ids {
+                policy_ids.insert(pid);
+            }
+            if decision.allowed {
+                views.push(view);
+            } else {
+                denied += 1;
+            }
+        }
+
+        let audit_decision = if !views.is_empty() || denied == 0 {
+            daimyo_store::audit::Decision::Allow
+        } else {
+            daimyo_store::audit::Decision::Deny
+        };
+        self.deps
+            .store
+            .append_audit(&daimyo_store::audit::AuditRecord {
+                org: principal.org().clone(),
+                principal: principal.sub(),
+                act: daimyo_authz::act_chain(principal),
+                action: Action::SessionRead.cedar_id().to_owned(),
+                resource: format!("org:{}/sessions:batch", principal.org()),
+                decision: audit_decision,
+                policy_ids: policy_ids.into_iter().collect(),
+                request_id: None,
+                detail: serde_json::json!({
+                    "requested": unique.len(),
+                    "returned": views.len(),
+                    "denied": denied,
+                }),
+            })
+            .await
+            .map_err(unavailable)?;
+
+        Ok(views)
     }
 
     /// Lists the sessions the principal may read, newest first.
@@ -1700,6 +1793,16 @@ pub(crate) async fn authorize_turn(
 }
 
 /// Authorizes `action` on the session the row describes.
+pub(crate) async fn authorize_session_row(
+    deps: &EngineDeps,
+    principal: &Principal,
+    action: Action,
+    row: &sessions::SessionRow,
+    caller: &daimyo_authz::AuthzContext,
+) -> Result<SessionView, Problem> {
+    authorize_session(deps, principal, action, row, caller).await
+}
+
 async fn authorize_session(
     deps: &EngineDeps,
     principal: &Principal,
