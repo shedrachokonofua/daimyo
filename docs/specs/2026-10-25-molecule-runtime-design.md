@@ -100,7 +100,7 @@ flowchart LR
   HOST -->|model key| LITELLM[LiteLLM]
   HOST -->|git token| GIT[GitLab]
   HOST -->|MCP credential| MCP[MCP servers]
-  HOST -->|task token: approvals, audit| CP
+  HOST -->|task token: approvals, audit, artifacts| CP
   HOST -->|journal, snapshots| S3[(org bucket)]
 ```
 
@@ -179,12 +179,13 @@ Each model grant is an `IssuedGrant::Model {upstream, token}`: the LiteLLM virtu
   - `mcp__daimyo__call_tool {server, tool, arguments}`, which calls one.
   Inside the runner an MCP tool is `mcp__<grant>__<tool>`, the name the sidecar's journal already splits: policy, audit, approvals and the journal see the tool a call reaches and its own arguments, never the wrapper. The search tool is journaled under no server.
 - **Native Molecule tool names.** Molecule built-in tools (`bash`, `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `task`, `update_plan`, `jobs`) are sent to the model verbatim with no wire-level renaming; Daimyo meta-tools use the `mcp__daimyo__*` namespace.
+- **Task artifact upload (`mcp__daimyo__upload_artifact`).** Because wasm runs have no raw sockets or localhost sidecar proxy, the runner exposes a built-in `mcp__daimyo__upload_artifact {path, name?}` meta-tool whenever a turn is active with a `DaimyoApi` grant (including inside JS Code Mode). It resolves `path` beneath `/work` (accepting `/workspace` as an alias) with `cap-primitives` so neither `..` traversal nor guest-created symlinks can escape the workspace, streams regular files directly or packs directories into a streaming `.tar` archive (archiving nested symlinks as links without dereferencing them) within the 1 GiB `MAX_ARTIFACT_BYTES` cap, validates artifact names (`^[A-Za-z0-9._-]{1,128}$`, defaulting to the basename or `<dirname>.tar` / `workspace.tar`), and streams `PUT /v1/tasks/{id}/artifacts/{name}` with the run's live `DaimyoApi` bearer token. One-shot tasks target their own `TaskId` (guarded against mismatch); session turns target the active turn's `TaskId` (never the session id), and uploads are refused outside an active turn. The API stores the object in org S3, emits `daimyo.task.artifact.v1` (consumed by outcome graders and task archives), and writes the `artifact::write` audit row.
 - **Dynamic model context window.** Before running a turn, the runner checks a process-wide cache populated from the model gateway's `GET <upstream>/models` (`max_input_tokens`) and hands that window to `AgentLimits::context_window`, falling back to `contextWindow` in `config.toml` when the gateway omits it or is unreachable.
 - **Every call goes through `molecule:policy`.** The runner maps the call to the sidecar's policy engine:
   - `bash` → built-in group `bash`;
   - `read_file`, `write_file`, `edit_file`, `glob`, `grep` → built-in group `files`;
   - `mcp__daimyo__call_tool` → MCP `<grant>/<tool>` of the tool it names; a malformed one is denied;
-  - `mcp__daimyo__search_tools`, `update_plan` and `task` (molecule's subagents) are orchestration tools, allowed without policy, like Claude Code's `TodoWrite` and `Agent` (§6.3). The search tool only describes tools the grants already allow.
+  - `mcp__daimyo__search_tools`, `mcp__daimyo__upload_artifact`, `update_plan` and `task` (molecule's subagents) are orchestration tools, allowed without policy, like Claude Code's `TodoWrite` and `Agent` (§6.3). The search tool only describes tools the grants already allow, and artifact uploads are authorized and audited by the Daimyo API itself.
 - **Decisions** come from `PolicyGate::decide_builtin` / `decide_mcp` with the org and agent lattices of §9.4, CEL `when` rules included. `allow` is audited through `ApprovalApi::audit` before the tool runs (an audit failure denies, as in the sidecar). `deny` returns molecule's `deny(reason)`: the reason becomes the tool result and the run continues. `ask` parks an approval through `ApprovalApi::park` and returns molecule's `ask(<approval id>)`; a background poll (`ApprovalApi::poll`) resolves it and delivers `approval(id, decision)` through molecule's control source, so cancel still works while a person decides. `allow_session` scopes, approval timeouts and assignees are the API's, unchanged.
 
 ### 6.3 Git
@@ -209,7 +210,7 @@ It then forwards the smart-HTTP exchange with the grant's token as HTTP Basic (m
 | `plan(text)` | `checkpoint {label: "plan", state: {plan}}` |
 | `usage` | not forwarded: spend comes from LiteLLM |
 
-Subagent events (paths `root/child-n`) carry the same mapping; their message ids are already unique per run. Deltas stay live-only (§11a.6): one-shot tasks drop them before relay; sessions publish them on the live subject.
+Subagent events (paths `root/child-n`) carry the same mapping; their message ids are already unique per run. Deltas stay live-only (§11a.6): one-shot tasks drop them before relay; sessions publish them on the live subject. Successful `mcp__daimyo__upload_artifact` calls also emit a durable `artifact {name, uri}` agent event (relayed and journaled) and record the uploaded artifact metadata on the A2A task's `artifacts` list via `artifact-update`.
 
 ## 7. Workspaces and session state
 

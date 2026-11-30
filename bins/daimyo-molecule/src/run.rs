@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use daimyo_a2a::{
-    KIND_MESSAGE, KIND_STATUS_UPDATE, KIND_TASK, Message, Part, Role, StreamResult, Task,
-    TaskState, TaskStatus, TaskStatusUpdateEvent,
+    Artifact, KIND_ARTIFACT_UPDATE, KIND_MESSAGE, KIND_STATUS_UPDATE, KIND_TASK, Message, Part,
+    Role, StreamResult, Task, TaskArtifactUpdateEvent, TaskState, TaskStatus,
+    TaskStatusUpdateEvent,
 };
 use daimyo_launcher::LaunchSpec;
 use daimyo_sidecar::journal::{IncomingEvent, Journal};
@@ -30,6 +31,7 @@ use molecule_host::workspace::{Workspace, WorkspaceMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 
+use crate::artifacts::UploadedArtifact;
 use crate::bindings::{
     CodeModeContext, Events, GrantGit, McpTools, Policy, RunControl, SharedMcpTools,
 };
@@ -711,6 +713,28 @@ struct TaskRecord {
     cancel: watch::Sender<bool>,
 }
 
+impl TaskRecord {
+    fn apply(&mut self, result: &StreamResult) {
+        match result {
+            StreamResult::StatusUpdate(update) => {
+                self.task.status = update.status.clone();
+            }
+            StreamResult::ArtifactUpdate(update) => {
+                let artifacts = self.task.artifacts.get_or_insert_with(Vec::new);
+                if let Some(existing) = artifacts
+                    .iter_mut()
+                    .find(|item| item.artifact_id == update.artifact.artifact_id)
+                {
+                    *existing = update.artifact.clone();
+                } else {
+                    artifacts.push(update.artifact.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The session state a hot run carries between turns.
 struct SessionState {
     /// The last turn whose outcome carried state, and that state.
@@ -1149,9 +1173,7 @@ impl Run {
         let Some(record) = tasks.iter_mut().find(|record| record.task.id == id) else {
             return;
         };
-        if let StreamResult::StatusUpdate(update) = &result {
-            record.task.status = update.status.clone();
-        }
+        record.apply(&result);
         if durable {
             record.events.push(result.clone());
         }
@@ -1548,6 +1570,7 @@ impl Turn {
         });
         let control = RunControl::new();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (artifact_tx, mut artifact_rx) = mpsc::unbounded_channel::<UploadedArtifact>();
         let (checkpoint_tx, mut checkpoint_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let first_call = Arc::new(std::sync::OnceLock::new());
         let memory_bytes = daimyo_types::quantity::value(&run.spec.resources.memory)
@@ -1597,6 +1620,7 @@ impl Turn {
             turn_cancel.clone(),
             turn_ask.clone(),
         );
+        run.mcp.set_turn_artifacts(Some(artifact_tx));
 
         // If the previous turn paused on an MCP MRTR / task elicitation, resume it
         // host-side with the user's reply before starting this turn's model call.
@@ -1762,6 +1786,9 @@ impl Turn {
                         self.publish_jobs(jobs).await;
                     }
                 }
+                Some(uploaded) = artifact_rx.recv() => {
+                    self.emit_artifact(uploaded).await;
+                }
                 Some(bytes) = checkpoint_rx.recv() => {
                     if let Some(turn) = turn_number {
                         let work = run.dirs.work.clone();
@@ -1816,6 +1843,9 @@ impl Turn {
         }
         while let Ok(event) = events_rx.try_recv() {
             self.forward(event, turn_number).await;
+        }
+        while let Ok(uploaded) = artifact_rx.try_recv() {
+            self.emit_artifact(uploaded).await;
         }
         // `agent_ready_ms`: message to the agent's first model request, i.e.
         // instance start plus the agent's own setup (SPEC-0003 §12).
@@ -1917,6 +1947,11 @@ impl Turn {
         self.run.record(&self.task_id, update, !delta).await;
     }
 
+    async fn emit_artifact(&self, uploaded: UploadedArtifact) {
+        let update = artifact_event(&self.task_id, &self.context_id, uploaded);
+        self.run.record(&self.task_id, update, true).await;
+    }
+
     async fn emit_status(&self, state: TaskState, data: Option<Value>) {
         let update = status_event(&self.task_id, &self.context_id, state, data, false);
         self.run.record(&self.task_id, update, true).await;
@@ -1963,6 +1998,32 @@ fn status_of(state: TaskState, data: Option<Value>) -> TaskStatus {
         }),
         timestamp: Some(Utc::now().to_rfc3339()),
     }
+}
+
+fn artifact_event(task_id: &str, context_id: &str, uploaded: UploadedArtifact) -> StreamResult {
+    let data = json!({
+        "name": uploaded.name,
+        "uri": uploaded.uri,
+        "key": uploaded.key,
+        "size": uploaded.size,
+        "archived": uploaded.archived,
+    });
+    StreamResult::ArtifactUpdate(TaskArtifactUpdateEvent {
+        kind: KIND_ARTIFACT_UPDATE.to_owned(),
+        task_id: task_id.to_owned(),
+        context_id: context_id.to_owned(),
+        artifact: Artifact {
+            artifact_id: uploaded.name.clone(),
+            name: Some(uploaded.name),
+            description: None,
+            parts: vec![Part::data(data).expect("artifact metadata is a json object")],
+            metadata: None,
+            extensions: Vec::new(),
+        },
+        append: Some(false),
+        last_chunk: Some(true),
+        metadata: None,
+    })
 }
 
 fn status_event(
@@ -2254,5 +2315,107 @@ mod tests {
             panic!("a failure");
         };
         assert!(!budget);
+    }
+
+    #[test]
+    fn artifact_event_builds_a2a_artifact_update_with_metadata() {
+        let update = artifact_event(
+            "a2a-task-1",
+            "ctx-1",
+            UploadedArtifact {
+                name: "report.json".to_owned(),
+                uri: "/v1/tasks/01J9Z8GYB2M3N4P5Q6R7S8T9V0/artifacts/report.json".to_owned(),
+                key: "tasks/p/a/2026/11/01J9Z8GYB2M3N4P5Q6R7S8T9V0/artifacts/report.json"
+                    .to_owned(),
+                size: 42,
+                archived: false,
+            },
+        );
+        let StreamResult::ArtifactUpdate(ev) = update else {
+            panic!("expected ArtifactUpdate");
+        };
+        assert_eq!(ev.kind, KIND_ARTIFACT_UPDATE);
+        assert_eq!(ev.task_id, "a2a-task-1");
+        assert_eq!(ev.context_id, "ctx-1");
+        assert_eq!(ev.artifact.artifact_id, "report.json");
+        assert_eq!(ev.artifact.name.as_deref(), Some("report.json"));
+        assert_eq!(ev.append, Some(false));
+        assert_eq!(ev.last_chunk, Some(true));
+        let data = ev.artifact.parts[0].data_value().expect("data part");
+        assert_eq!(data["name"], json!("report.json"));
+        assert_eq!(data["size"], json!(42));
+        assert_eq!(data["archived"], json!(false));
+    }
+
+    #[test]
+    fn recording_artifact_updates_populates_and_deduplicates_task_artifacts() {
+        let (live, _rx) = broadcast::channel(16);
+        let (cancel, _) = watch::channel(false);
+        let mut record = TaskRecord {
+            task: Task {
+                kind: KIND_TASK.to_owned(),
+                id: "t1".to_owned(),
+                context_id: "c1".to_owned(),
+                status: status_of(TaskState::Working, None),
+                history: None,
+                artifacts: None,
+                metadata: None,
+            },
+            events: Vec::new(),
+            live,
+            cancel,
+        };
+        assert!(record.task.artifacts.is_none());
+
+        let apply = |record: &mut TaskRecord, uploaded: UploadedArtifact| {
+            let result = artifact_event(&record.task.id, &record.task.context_id, uploaded);
+            record.apply(&result);
+            record.events.push(result);
+        };
+
+        apply(
+            &mut record,
+            UploadedArtifact {
+                name: "report.json".to_owned(),
+                uri: "/v1/tasks/t1/artifacts/report.json".to_owned(),
+                key: "k1".to_owned(),
+                size: 10,
+                archived: false,
+            },
+        );
+        apply(
+            &mut record,
+            UploadedArtifact {
+                name: "report.json".to_owned(),
+                uri: "/v1/tasks/t1/artifacts/report.json".to_owned(),
+                key: "k1".to_owned(),
+                size: 25,
+                archived: false,
+            },
+        );
+        apply(
+            &mut record,
+            UploadedArtifact {
+                name: "dist.tar".to_owned(),
+                uri: "/v1/tasks/t1/artifacts/dist.tar".to_owned(),
+                key: "k2".to_owned(),
+                size: 2048,
+                archived: true,
+            },
+        );
+
+        let artifacts = record.task.artifacts.as_ref().expect("artifacts recorded");
+        assert_eq!(artifacts.len(), 2);
+        assert_eq!(artifacts[0].artifact_id, "report.json");
+        assert_eq!(
+            artifacts[0].parts[0].data_value().unwrap()["size"],
+            json!(25)
+        );
+        assert_eq!(artifacts[1].artifact_id, "dist.tar");
+        assert_eq!(
+            artifacts[1].parts[0].data_value().unwrap()["archived"],
+            json!(true)
+        );
+        assert_eq!(record.events.len(), 3);
     }
 }

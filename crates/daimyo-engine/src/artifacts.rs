@@ -51,8 +51,11 @@ where
 {
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     let row = crate::admission::load_row(&mut tx, task).await?;
-    let view = authorize_artifact_write(deps, principal, &row, name, request_id).await?;
-    authorize_turn_artifact(deps, &mut tx, principal, &row, &view, Action::SessionUse).await?;
+    let (view, own_turn) =
+        authorize_artifact_write(deps, &mut tx, principal, &row, name, request_id).await?;
+    if !own_turn {
+        authorize_turn_artifact(deps, &mut tx, principal, &row, &view, Action::SessionUse).await?;
+    }
     if row.state.is_terminal() {
         return Err(ended(task, row.state));
     }
@@ -154,12 +157,15 @@ pub async fn read_artifact(
     })?;
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     let row = crate::admission::load_row(&mut tx, task).await?;
-    let view = authorize_artifact_read(deps, principal, &row, name).await?;
-    authorize_turn_artifact(deps, &mut tx, principal, &row, &view, Action::SessionRead).await?;
+    let (view, own_turn) = authorize_artifact_read(deps, &mut tx, principal, &row, name).await?;
+    if !own_turn {
+        authorize_turn_artifact(deps, &mut tx, principal, &row, &view, Action::SessionRead).await?;
+    }
     let archive = deps.archive.as_ref().ok_or_else(|| {
         Problem::new(ProblemKind::Unavailable).with_detail("artifact storage is not configured")
     })?;
     let bucket = org_bucket(&mut tx, &row.org_id).await?;
+    drop(tx);
     let key = daimyo_archive::TaskKey {
         project: view.project.clone(),
         agent: view.agent.clone(),
@@ -206,15 +212,43 @@ async fn org_bucket(
 
 /// Whether `principal` is the task the artifact belongs to.
 ///
-/// Only a task workload compares with the artifact's task id. A session
-/// workload never does: a session's own artifacts go through
-/// [`crate::session::authorize_turn`], which checks the session explicitly.
+/// Only a task workload compares directly with the artifact's task id. A
+/// session workload must additionally match its server-resolved active running
+/// turn via [`is_own_workload_turn`].
 fn is_own_task(principal: &Principal, task: &daimyo_types::ids::TaskId) -> bool {
     principal.workload().and_then(|workload| workload.task()) == Some(task)
 }
 
+/// Whether `principal` is either the one-shot task itself or the session
+/// currently executing `task` as its active running turn.
+///
+/// Never trusts client input: for a session workload, the active turn is
+/// resolved server-side through [`crate::admission::workload_parent`], which
+/// verifies org, project, agent, and non-terminal `running` state. Ended
+/// turns, other sessions' turns, and unrelated tasks all return `false`.
+async fn is_own_workload_turn(
+    conn: &mut sqlx::postgres::PgConnection,
+    principal: &Principal,
+    row: &daimyo_store::tasks::TaskRow,
+    task: &daimyo_types::ids::TaskId,
+) -> bool {
+    if is_own_task(principal, task) {
+        return true;
+    }
+    let Some(session) = principal.workload().and_then(|workload| workload.session()) else {
+        return false;
+    };
+    if row.session_id.as_deref() != Some(session.as_str()) {
+        return false;
+    }
+    matches!(
+        crate::admission::workload_parent(conn, principal).await,
+        Ok(Some(active)) if active == *task
+    )
+}
+
 /// A session turn's artifacts belong to the session's transcript (§11a.5):
-/// anyone but the turn itself also needs `action` on the turn's session.
+/// anyone but the active turn itself also needs `action` on the turn's session.
 async fn authorize_turn_artifact(
     deps: &EngineDeps,
     conn: &mut sqlx::postgres::PgConnection,
@@ -226,7 +260,7 @@ async fn authorize_turn_artifact(
     let Some(session) = &row.session_id else {
         return Ok(());
     };
-    if is_own_task(principal, &view.id) {
+    if is_own_workload_turn(conn, principal, row, &view.id).await {
         return Ok(());
     }
     if principal.is_external() {
@@ -246,21 +280,23 @@ async fn authorize_turn_artifact(
     .await
 }
 
-/// Authorizes an artifact write: the task itself, or `task::read` on the task.
+/// Authorizes an artifact write: the task (or its session's active running
+/// turn) itself, or `task::read` on the task. Returns `(view, own_turn)`.
 async fn authorize_artifact_write(
     deps: &EngineDeps,
+    conn: &mut sqlx::postgres::PgConnection,
     principal: &Principal,
     row: &daimyo_store::tasks::TaskRow,
     name: &str,
     request_id: Option<&str>,
-) -> Result<crate::TaskView, Problem> {
+) -> Result<(crate::TaskView, bool), Problem> {
     let view = crate::TaskView::from_row(row).map_err(|err| {
         Problem::new(ProblemKind::Unavailable)
             .with_detail(format!("stored task could not be read: {err}"))
     })?;
-    // The task itself always writes its own artifacts (§7.4 rule 2).
-    if is_own_task(principal, &view.id) {
-        return Ok(view);
+    // The task (or active session turn) itself always writes its own artifacts (§7.4 rule 2).
+    if is_own_workload_turn(conn, principal, row, &view.id).await {
+        return Ok((view, true));
     }
     // Users with `task::read`/owner rule per §7.4 write through the same check
     // the reads use; Cedar decides.
@@ -277,7 +313,7 @@ async fn authorize_artifact_write(
     )
     .await?;
     if decision.allowed {
-        return Ok(view);
+        return Ok((view, false));
     }
     // Fall back to `task::read`: owners read their tasks, so they may attach
     // artifacts to them.
@@ -296,25 +332,27 @@ async fn authorize_artifact_write(
     )
     .await?;
     if decision.allowed {
-        Ok(view)
+        Ok((view, false))
     } else {
         Err(denied(decision))
     }
 }
 
 /// Authorizes an artifact read through `artifact::read` on the artifact.
+/// Returns `(view, own_turn)`.
 async fn authorize_artifact_read(
     deps: &EngineDeps,
+    conn: &mut sqlx::postgres::PgConnection,
     principal: &Principal,
     row: &daimyo_store::tasks::TaskRow,
     name: &str,
-) -> Result<crate::TaskView, Problem> {
+) -> Result<(crate::TaskView, bool), Problem> {
     let view = crate::TaskView::from_row(row).map_err(|err| {
         Problem::new(ProblemKind::Unavailable)
             .with_detail(format!("stored task could not be read: {err}"))
     })?;
-    if is_own_task(principal, &view.id) {
-        return Ok(view);
+    if is_own_workload_turn(conn, principal, row, &view.id).await {
+        return Ok((view, true));
     }
     let decision = authorize(
         deps,
@@ -329,7 +367,7 @@ async fn authorize_artifact_read(
     )
     .await?;
     if decision.allowed {
-        Ok(view)
+        Ok((view, false))
     } else {
         Err(denied(decision))
     }

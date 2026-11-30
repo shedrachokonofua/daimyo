@@ -2494,6 +2494,109 @@ async fn a_task_token_writes_only_its_own_artifacts() {
 }
 
 #[tokio::test]
+async fn a_session_token_writes_and_reads_artifacts_only_for_its_active_running_turn() {
+    let fixture = Fixture::new().await;
+    let active_turn = seeded_task(&fixture).await;
+    let ended_turn = seeded_task(&fixture).await;
+    let unrelated_task = seeded_task(&fixture).await;
+    let session = SessionId::generate();
+    let other_session = SessionId::generate();
+
+    let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+    for id in [&session, &other_session] {
+        daimyo_store::sessions::insert(
+            &mut tx,
+            &daimyo_store::sessions::NewSession {
+                id: id.clone(),
+                org: OrgName::new(ORG).unwrap(),
+                project: ProjectName::new(PROJECT).unwrap(),
+                agent: AgentName::new(AGENT).unwrap(),
+                revision: RevisionId::from_number(1).unwrap(),
+                turn_operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
+                owner: "user:alice".to_owned(),
+                state: daimyo_types::session::SessionState::Hot,
+                idle_ttl_s: 600,
+                max_lifetime_s: 3600,
+                expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            },
+        )
+        .await
+        .expect("insert session");
+    }
+    sqlx::query("UPDATE tasks SET session_id = $1 WHERE id = $2")
+        .bind(session.as_str())
+        .bind(active_turn.as_str())
+        .execute(&mut *tx)
+        .await
+        .expect("bind active turn");
+    sqlx::query(
+        "UPDATE tasks SET session_id = $1, state = 'succeeded', ended_at = now() WHERE id = $2",
+    )
+    .bind(session.as_str())
+    .bind(ended_turn.as_str())
+    .execute(&mut *tx)
+    .await
+    .expect("bind ended turn");
+    tx.commit().await.expect("commit");
+
+    let own_session = fixture.session_token(ORG, &session).await;
+    let other_token = fixture.session_token(ORG, &other_session).await;
+
+    // Active running turn succeeds for its own session token.
+    let active_path = format!("/v1/tasks/{active_turn}/artifacts/turn-out.txt");
+    let put = fixture
+        .call(raw_request(
+            "PUT",
+            &active_path,
+            &own_session,
+            b"turn payload".to_vec(),
+        ))
+        .await;
+    assert_eq!(put.status(), StatusCode::OK);
+    let get = fixture
+        .call(request("GET", &active_path, Some(&own_session), None))
+        .await;
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(raw_body(get).await, b"turn payload");
+
+    // Another session cannot write or read this turn's artifacts.
+    let other_put = fixture
+        .call(raw_request(
+            "PUT",
+            &active_path,
+            &other_token,
+            b"stolen".to_vec(),
+        ))
+        .await;
+    assert_eq!(other_put.status(), StatusCode::FORBIDDEN);
+    let other_get = fixture
+        .call(request("GET", &active_path, Some(&other_token), None))
+        .await;
+    assert_eq!(other_get.status(), StatusCode::FORBIDDEN);
+
+    // An ended turn of the same session and an unrelated task are both forbidden.
+    let ended_put = fixture
+        .call(raw_request(
+            "PUT",
+            &format!("/v1/tasks/{ended_turn}/artifacts/late.txt"),
+            &own_session,
+            b"late".to_vec(),
+        ))
+        .await;
+    assert_eq!(ended_put.status(), StatusCode::FORBIDDEN);
+
+    let unrelated_put = fixture
+        .call(raw_request(
+            "PUT",
+            &format!("/v1/tasks/{unrelated_task}/artifacts/other.txt"),
+            &own_session,
+            b"nope".to_vec(),
+        ))
+        .await;
+    assert_eq!(unrelated_put.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn an_ended_task_takes_no_artifacts() {
     let fixture = Fixture::new().await;
     let task = seeded_task(&fixture).await;

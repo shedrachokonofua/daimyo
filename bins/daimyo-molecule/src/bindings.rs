@@ -33,6 +33,9 @@ use crate::agents::{
     AGENTS_PREFIX, ASK_USER_TOOL, AgentCaller, TurnAskState, agent_tool_short_name,
     agent_tool_specs, ask_user_spec, is_memory_agent,
 };
+use crate::artifacts::{
+    ArtifactUploader, UPLOAD_ARTIFACT_TOOL, UploadedArtifact, upload_artifact_spec,
+};
 use crate::grants::{Current, GrantsCell};
 use crate::mcp_cache::{McpScope, McpToolCache};
 use crate::mcp_ext::{
@@ -105,7 +108,8 @@ pub fn classify(name: &str) -> ToolKind {
         | MCP_SKILLS
         | crate::memory::MEMORY_SEARCH_TOOL
         | crate::memory::RECALL_SEARCH_TOOL
-        | ASK_USER_TOOL => ToolKind::Orchestration,
+        | ASK_USER_TOOL
+        | UPLOAD_ARTIFACT_TOOL => ToolKind::Orchestration,
         _ => match mcp_name(name) {
             Some((server, tool)) => ToolKind::Mcp {
                 server: server.to_owned(),
@@ -130,6 +134,7 @@ fn is_meta_tool(name: &str) -> bool {
             | crate::memory::MEMORY_SEARCH_TOOL
             | crate::memory::RECALL_SEARCH_TOOL
             | ASK_USER_TOOL
+            | UPLOAD_ARTIFACT_TOOL
     )
 }
 
@@ -578,9 +583,12 @@ pub struct McpTools {
     work_dir: Option<PathBuf>,
     agent_name: String,
     agent_caller: Arc<AgentCaller>,
+    artifact_uploader: Arc<ArtifactUploader>,
     turn_parent_task: std::sync::Mutex<String>,
     turn_cancel: std::sync::Mutex<CancellationToken>,
     turn_ask: std::sync::Mutex<Option<Arc<TurnAskState>>>,
+    turn_events: std::sync::Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>,
+    turn_artifacts: std::sync::Mutex<Option<mpsc::UnboundedSender<UploadedArtifact>>>,
     call_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -597,6 +605,7 @@ impl McpTools {
                 .with_client_name("daimyo-molecule"),
         );
         let agent_caller = Arc::new(AgentCaller::new(Arc::clone(&grants)));
+        let artifact_uploader = Arc::new(ArtifactUploader::new(Arc::clone(&grants)));
         Self {
             inner,
             grants,
@@ -604,9 +613,12 @@ impl McpTools {
             work_dir: None,
             agent_name: String::new(),
             agent_caller,
+            artifact_uploader,
             turn_parent_task: std::sync::Mutex::new(String::new()),
             turn_cancel: std::sync::Mutex::new(CancellationToken::new()),
             turn_ask: std::sync::Mutex::new(None),
+            turn_events: std::sync::Mutex::new(None),
+            turn_artifacts: std::sync::Mutex::new(None),
             call_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -684,6 +696,10 @@ impl McpTools {
         code_mode: Option<CodeModeContext>,
         elicitation_cb: Option<ElicitationCallback>,
     ) {
+        *self
+            .turn_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = progress_tx.clone();
         let progress_cb: Option<ProgressCallback> = progress_tx.map(|tx| {
             Arc::new(move |ev: ProgressEvent| {
                 let _ = tx.send(AgentEvent::TextDelta {
@@ -728,6 +744,15 @@ impl McpTools {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ask_state);
     }
 
+    /// Installs the per-turn sink that receives uploaded artifact metadata for
+    /// A2A `Task.artifacts` recording and `artifact-update` frames.
+    pub fn set_turn_artifacts(&self, tx: Option<mpsc::UnboundedSender<UploadedArtifact>>) {
+        *self
+            .turn_artifacts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = tx;
+    }
+
     /// Whether `mcp__daimyo__ask_user` is offered on this turn.
     fn offers_ask_user(&self) -> bool {
         !is_memory_agent(&self.agent_name)
@@ -736,6 +761,18 @@ impl McpTools {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_some()
+    }
+
+    /// Whether `mcp__daimyo__upload_artifact` is offered on this turn: requires
+    /// a workspace directory, a live `DaimyoApi` grant, and an active turn task.
+    fn offers_upload_artifact(&self) -> bool {
+        self.work_dir.is_some()
+            && self.grants.current().daimyo_api().is_some()
+            && !self
+                .turn_parent_task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
     }
 
     /// Clears per-turn hooks when a turn ends so closed channels are dropped.
@@ -753,6 +790,10 @@ impl McpTools {
             .turn_ask
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .turn_artifacts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Access to the run's SEP-3415 event hub.
@@ -761,9 +802,12 @@ impl McpTools {
     }
 
     /// Whether the run holds any MCP grant, attached memory stores, delegated
-    /// agents, `ask_user`, or Code Mode.
+    /// agents, `ask_user`, artifact upload, or Code Mode.
     pub fn any(&self) -> bool {
-        if self.inner.has_servers_or_code_mode() || self.offers_ask_user() {
+        if self.inner.has_servers_or_code_mode()
+            || self.offers_ask_user()
+            || self.offers_upload_artifact()
+        {
             return true;
         }
         let current = self.grants.current();
@@ -791,6 +835,9 @@ impl McpTools {
         }
         if self.offers_ask_user() {
             specs.push(ask_user_spec());
+        }
+        if self.offers_upload_artifact() {
+            specs.push(upload_artifact_spec());
         }
     }
 
@@ -909,6 +956,41 @@ impl ToolProvider for McpTools {
                     Some(state) => Ok(state.call_ask_user(&args_json)),
                     None => anyhow::bail!("{ASK_USER_TOOL} is not enabled for this agent"),
                 }
+            }
+            UPLOAD_ARTIFACT_TOOL => {
+                let Some(work_dir) = self.work_dir.as_deref() else {
+                    anyhow::bail!("{UPLOAD_ARTIFACT_TOOL} requires a workspace directory");
+                };
+                let task_id = self
+                    .turn_parent_task
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let cancel = self
+                    .turn_cancel
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let events_tx = self
+                    .turn_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let artifact_tx = self
+                    .turn_artifacts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                self.artifact_uploader
+                    .invoke(
+                        work_dir,
+                        &task_id,
+                        &args_json,
+                        cancel,
+                        events_tx.as_ref(),
+                        artifact_tx.as_ref(),
+                    )
+                    .await
             }
             MCP_CODE_MODE => {
                 anyhow::bail!("{MCP_CODE_MODE} requires SharedMcpTools wrapper")
@@ -2895,5 +2977,160 @@ mod tests {
             .map(|t| t.name)
             .collect();
         assert!(!dreamer_tools.contains(&ASK_USER_TOOL.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn upload_artifact_tool_policy_listing_and_invocation_lifecycle() {
+        let uploaded = Arc::new(Mutex::new(Vec::<(String, String, Vec<u8>)>::new()));
+        let captured = uploaded.clone();
+        let app = axum::Router::new().route(
+            "/v1/tasks/{task}/artifacts/{name}",
+            axum::routing::put(
+                move |axum::extract::Path((task, name)): axum::extract::Path<(String, String)>,
+                      body: bytes::Bytes| {
+                    let captured = captured.clone();
+                    async move {
+                        let size = body.len() as u64;
+                        captured
+                            .lock()
+                            .await
+                            .push((task.clone(), name.clone(), body.to_vec()));
+                        axum::Json(json!({
+                            "key": format!("tasks/p/a/2026/11/{task}/artifacts/{name}"),
+                            "size": size
+                        }))
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let work = std::env::temp_dir().join(format!(
+            "daimyo-molecule-bindings-artifact-{}",
+            ulid::Ulid::generate()
+        ));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("summary.md"), b"# Result\n").unwrap();
+
+        let task_id = daimyo_types::ids::TaskId::generate();
+        let file = daimyo_types::grants::GrantsFile::new(
+            daimyo_types::workload::Workload::Task(task_id.clone()),
+            vec![IssuedGrant::DaimyoApi {
+                name: "daimyo_api".to_owned(),
+                upstream: format!("http://{addr}/").parse().unwrap(),
+                token: SecretString::new("tok-bindings"),
+            }],
+        );
+        let grants = Arc::new(GrantsCell::new(file));
+
+        // Classification, policy allow, and event server=None (built-in meta-tool).
+        assert_eq!(classify(UPLOAD_ARTIFACT_TOOL), ToolKind::Orchestration);
+        assert!(is_meta_tool(UPLOAD_ARTIFACT_TOOL));
+        let policy = Policy::new(grants.clone(), RunControl::new());
+        let verdict = policy
+            .check(&ToolCall {
+                id: "call-art".to_owned(),
+                name: UPLOAD_ARTIFACT_TOOL.to_owned(),
+                args_json: r#"{"path":"summary.md"}"#.to_owned(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(verdict, PolicyVerdict::Allow);
+        let mapped = map_event(Event::ToolCall(ToolCall {
+            id: "call-art".to_owned(),
+            name: UPLOAD_ARTIFACT_TOOL.to_owned(),
+            args_json: r#"{"path":"summary.md"}"#.to_owned(),
+        }))
+        .unwrap();
+        assert!(matches!(
+            mapped,
+            AgentEvent::ToolCall { name, server: None, .. } if name == UPLOAD_ARTIFACT_TOOL
+        ));
+
+        let mcp = McpTools::new(grants, test_scope("acme", "proj", "worker"), Arc::default())
+            .with_dirs(work.clone(), None)
+            .with_agent_name("dreamer");
+        // Without an active turn task, upload_artifact is not advertised.
+        assert!(!mcp.any());
+        assert!(mcp.list().await.unwrap().is_empty());
+
+        // Once a turn starts, even an agent with no MCP grants and no ask_user gets upload_artifact.
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (art_tx, mut art_rx) = mpsc::unbounded_channel();
+        mcp.set_turn_context(Some(events_tx), None, None, None);
+        mcp.set_turn_extras(
+            task_id.to_string(),
+            CancellationToken::new(),
+            Arc::new(TurnAskState::new()),
+        );
+        mcp.set_turn_artifacts(Some(art_tx));
+
+        assert!(mcp.any());
+        let listed: Vec<String> = mcp
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(listed.contains(&UPLOAD_ARTIFACT_TOOL.to_owned()));
+        let direct: Vec<String> = mcp
+            .list_all_direct()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(direct.contains(&UPLOAD_ARTIFACT_TOOL.to_owned()));
+
+        let out = mcp
+            .invoke_rich(
+                UPLOAD_ARTIFACT_TOOL.to_owned(),
+                r#"{"path":"summary.md"}"#.to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "unexpected error: {}", out.text);
+        assert_eq!(
+            events_rx.try_recv().unwrap(),
+            AgentEvent::Artifact {
+                name: "summary.md".to_owned(),
+                uri: format!("/v1/tasks/{task_id}/artifacts/summary.md"),
+            }
+        );
+        let rec = art_rx.try_recv().unwrap();
+        assert_eq!(rec.name, "summary.md");
+        assert_eq!(rec.size, 9);
+
+        let captured = uploaded.lock().await;
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, task_id.as_str());
+        assert_eq!(captured[0].1, "summary.md");
+        assert_eq!(captured[0].2, b"# Result\n");
+        drop(captured);
+
+        // After the turn ends, upload_artifact is hidden and invocations fail cleanly.
+        mcp.clear_turn_context();
+        assert!(!mcp.any());
+        let post_turn = mcp
+            .invoke_rich(
+                UPLOAD_ARTIFACT_TOOL.to_owned(),
+                r#"{"path":"summary.md"}"#.to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(post_turn.is_error);
+        assert!(
+            post_turn.text.contains("no active task"),
+            "{}",
+            post_turn.text
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

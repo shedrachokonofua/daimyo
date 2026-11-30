@@ -75,7 +75,7 @@ pub fn open_root(work: &Path) -> std::io::Result<File> {
 
 /// Maps "no such entry" to [`FileError::NotFound`] and a resolution that
 /// would leave the workspace to [`FileError::Invalid`].
-fn beneath_error(shown: &str, error: std::io::Error) -> FileError {
+pub(crate) fn beneath_error(shown: &str, error: std::io::Error) -> FileError {
     match error.kind() {
         std::io::ErrorKind::NotFound => FileError::NotFound(shown.to_owned()),
         std::io::ErrorKind::PermissionDenied => {
@@ -182,7 +182,7 @@ pub async fn list(
 }
 
 /// `path`, or `.` for the workspace root itself.
-fn dot(path: &Path) -> &Path {
+pub(crate) fn dot(path: &Path) -> &Path {
     if path.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -215,7 +215,7 @@ pub async fn fetch_inputs(
 }
 
 /// Opens a directory beneath `root`.
-fn open_dir(root: &File, relative: &Path, shown: &str) -> Result<File, FileError> {
+pub(crate) fn open_dir(root: &File, relative: &Path, shown: &str) -> Result<File, FileError> {
     let dir = cap_primitives::fs::open_dir(root, relative).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotADirectory => {
             FileError::Invalid(format!("{shown} is not a directory"))
@@ -275,8 +275,10 @@ pub async fn archive(run: &Run, relative: Option<&str>) -> Result<Vec<u8>, FileE
     .await
 }
 
-fn append_tree(
-    builder: &mut tar::Builder<Vec<u8>>,
+/// Appends all entries under `dir` to `builder`; symlinks are archived as
+/// links, never followed.
+pub(crate) fn append_tree<W: Write>(
+    builder: &mut tar::Builder<W>,
     dir: &File,
     prefix: &Path,
 ) -> Result<(), FileError> {
@@ -293,7 +295,7 @@ fn append_tree(
             header.set_mtime(since.as_secs());
         }
         if meta.is_symlink() {
-            let target = cap_primitives::fs::read_link(dir, &name)?;
+            let target = cap_primitives::fs::read_link_contents(dir, &name)?;
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
             builder.append_link(&mut header, &path, &target)?;

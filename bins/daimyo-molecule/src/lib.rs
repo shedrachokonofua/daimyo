@@ -12,6 +12,7 @@
 
 pub mod agents;
 pub mod api;
+pub mod artifacts;
 pub mod bindings;
 pub mod config;
 pub mod files;

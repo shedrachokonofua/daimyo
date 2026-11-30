@@ -134,7 +134,7 @@ You choose the isolation per agent. Every option uses the same `Agent` resource,
 | **Your own image** | A dedicated Kata microVM pod speaking A2A `0.3.0` on `:8080` | Any agent framework, pinned by digest and checked with `daimyoctl conformance` |
 | **`SandboxClass`** | A dedicated Kata microVM pod with a TTL, reaped automatically | On-demand dev environments for agents or people (`create`, streaming `exec`, file transfer) |
 
-Molecule agents can hold only `model`, `git`, `http`, and `mcp` grants. The compiler refuses a Molecule agent that declares `kubernetes`, `s3`, or `tunnel` grants, read-write mounts, sandboxes, web tools, `harness.image`, or `durability.onLost: resume` (condition reason `HarnessUnsupported`). Within those limits, changing `harness.kind` moves an agent between the Wasm pool and a microVM without changing how callers reach it.
+Molecule agents can hold only `model`, `git`, `http`, and `mcp` grants. The compiler refuses a Molecule agent that declares `kubernetes`, `s3`, or `tunnel` grants, read-write mounts, sandboxes, web tools, `harness.image`, or `durability.onLost: resume` (condition reason `HarnessUnsupported`). Within those limits, changing `harness.kind` moves an agent between the Wasm pool and a microVM without changing how callers reach it; Molecule runs upload task artifacts natively via the built-in `mcp__daimyo__upload_artifact` tool, streaming files or `.tar`-packed directories from `/work` to `PUT /v1/tasks/{id}/artifacts/{name}` with the run's workload token.
 
 ### Resources
 
