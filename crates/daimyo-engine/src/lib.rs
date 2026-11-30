@@ -34,7 +34,7 @@ mod supervisor;
 mod trace;
 mod view;
 
-pub use admission::{Admission, BatchTasksResult};
+pub use admission::Admission;
 pub use artifacts::{ArtifactWritten, read_artifact, write_artifact};
 pub use audit::{AuditRecord, Decision, append_in};
 pub use completion::{

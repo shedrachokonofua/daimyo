@@ -201,6 +201,8 @@ pub struct ListTasks {
     pub agent: Option<AgentName>,
     /// Restrict to one state.
     pub state: Option<TaskState>,
+    /// Restrict to tasks whose id appears in this set.
+    pub ids: Option<Vec<TaskId>>,
     /// Maximum number of tasks to return.
     pub limit: u32,
     /// Keyset cursor returned by the previous page.

@@ -40,18 +40,6 @@ pub(crate) const IDEMPOTENCY_SCOPE: &str = "tasks";
 /// How soon a quota rejection tells the caller to try again (§10.1).
 const QUOTA_RETRY_AFTER_SECS: u64 = 30;
 
-/// Result of [`Admission::batch_get`]: authorized tasks and optional latest
-/// tool events per running task.
-#[derive(Clone, Debug, Default)]
-pub struct BatchTasksResult {
-    /// Authorized task views found for the requested ids.
-    pub tasks: Vec<TaskView>,
-    /// Latest matching `tool_call`/`tool_result` events per running task id,
-    /// in ascending sequence order (empty unless requested).
-    pub latest_tool_events:
-        std::collections::BTreeMap<String, Vec<daimyo_types::events::CloudEvent>>,
-}
-
 /// Creates, reads and cancels tasks.
 pub struct Admission {
     deps: Arc<EngineDeps>,
@@ -724,182 +712,6 @@ impl Admission {
         Ok(view)
     }
 
-    /// Reads up to `ids.len()` tasks in one query, filtering per row with Cedar
-    /// `task::read` (and `session::read` for session turns) and recording one
-    /// batch audit decision for the caller's org. Missing and unauthorized
-    /// tasks are omitted.
-    ///
-    /// When `latest_tool_events_limit` is `Some(n)` (`n > 0`), also fetches up
-    /// to `n` latest `tool_call` / `tool_result` events per authorized `running`
-    /// task in one indexed `LATERAL` query.
-    pub async fn batch_get(
-        &self,
-        principal: &Principal,
-        ids: &[TaskId],
-        latest_tool_events_limit: Option<i64>,
-    ) -> Result<BatchTasksResult, Problem> {
-        let mut unique = Vec::with_capacity(ids.len());
-        let mut seen = std::collections::HashSet::with_capacity(ids.len());
-        for id in ids {
-            if seen.insert(id.as_str().to_owned()) {
-                unique.push(id.as_str().to_owned());
-            }
-        }
-        if unique.is_empty() {
-            return Ok(BatchTasksResult::default());
-        }
-
-        let (rows, session_map, caller) = {
-            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-            let caller = caller_context(&mut conn, principal).await;
-            let rows = tasks::get_many(&mut conn, &unique)
-                .await
-                .map_err(unavailable)?;
-            let mut session_ids = Vec::new();
-            let mut seen_sessions = std::collections::HashSet::new();
-            if !principal.is_external() {
-                for row in &rows {
-                    if let Some(sid) = &row.session_id
-                        && seen_sessions.insert(sid.clone())
-                    {
-                        session_ids.push(sid.clone());
-                    }
-                }
-            }
-            let session_rows = daimyo_store::sessions::get_many(&mut conn, &session_ids)
-                .await
-                .map_err(unavailable)?;
-            let session_map: HashMap<String, daimyo_store::sessions::SessionRow> = session_rows
-                .into_iter()
-                .map(|s| (s.id.clone(), s))
-                .collect();
-            (rows, session_map, caller)
-        };
-
-        let authorizer = self.deps.authz.authorizer(principal.org()).await?;
-        let mut views = Vec::with_capacity(rows.len());
-        let mut running_ids = Vec::new();
-        let mut session_allowed: HashMap<String, bool> = HashMap::new();
-        let mut policy_ids = std::collections::BTreeSet::new();
-        let mut denied: usize = 0;
-
-        for row in &rows {
-            let view = TaskView::from_row(row).map_err(row_unreadable)?;
-            let task_decision = authorizer.evaluate(&AuthzRequest {
-                principal: principal.clone(),
-                action: Action::TaskRead,
-                resource: Resource::Task {
-                    org: view.org.clone(),
-                    project: view.project.clone(),
-                    agent: view.agent.clone(),
-                    task: view.id.clone(),
-                    owner: row.principal.clone(),
-                },
-                context: caller.clone(),
-            });
-            for pid in task_decision.policy_ids {
-                policy_ids.insert(pid);
-            }
-            if !task_decision.allowed {
-                denied += 1;
-                continue;
-            }
-            if !principal.is_external()
-                && let Some(sid) = &row.session_id
-            {
-                let allowed = match session_allowed.get(sid) {
-                    Some(a) => *a,
-                    None => {
-                        let ok = match session_map.get(sid) {
-                            Some(srow) => match crate::session::SessionView::from_row(srow) {
-                                Ok(sview) => {
-                                    let d = authorizer.evaluate(&AuthzRequest {
-                                        principal: principal.clone(),
-                                        action: Action::SessionRead,
-                                        resource: Resource::Session {
-                                            org: sview.org.clone(),
-                                            project: sview.project.clone(),
-                                            agent: sview.agent.clone(),
-                                            session: sview.id.clone(),
-                                            owner: sview.owner.clone(),
-                                            call: format!("{}.{}", sview.agent, sview.operation),
-                                        },
-                                        context: caller.clone(),
-                                    });
-                                    for pid in d.policy_ids {
-                                        policy_ids.insert(pid);
-                                    }
-                                    d.allowed
-                                }
-                                Err(_) => false,
-                            },
-                            None => false,
-                        };
-                        session_allowed.insert(sid.clone(), ok);
-                        ok
-                    }
-                };
-                if !allowed {
-                    denied += 1;
-                    continue;
-                }
-            }
-            if view.state == TaskState::Running {
-                running_ids.push(view.id.as_str().to_owned());
-            }
-            views.push(view);
-        }
-
-        let latest_tool_events = match latest_tool_events_limit {
-            Some(limit) if limit > 0 && !running_ids.is_empty() => {
-                let kinds = vec!["tool_call".to_owned(), "tool_result".to_owned()];
-                let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-                let map = daimyo_store::task_events::list_recent_many(
-                    &mut conn,
-                    &running_ids,
-                    Some(&kinds),
-                    limit,
-                )
-                .await
-                .map_err(unavailable)?;
-                map.into_iter()
-                    .map(|(k, rows)| (k, rows.into_iter().map(|r| r.event).collect()))
-                    .collect()
-            }
-            _ => std::collections::BTreeMap::new(),
-        };
-
-        let audit_decision = if !views.is_empty() || denied == 0 {
-            daimyo_store::audit::Decision::Allow
-        } else {
-            daimyo_store::audit::Decision::Deny
-        };
-        self.deps
-            .store
-            .append_audit(&daimyo_store::audit::AuditRecord {
-                org: principal.org().clone(),
-                principal: principal.sub(),
-                act: daimyo_authz::act_chain(principal),
-                action: Action::TaskRead.cedar_id().to_owned(),
-                resource: format!("org:{}/tasks:batch", principal.org()),
-                decision: audit_decision,
-                policy_ids: policy_ids.into_iter().collect(),
-                request_id: None,
-                detail: serde_json::json!({
-                    "requested": unique.len(),
-                    "returned": views.len(),
-                    "denied": denied,
-                }),
-            })
-            .await
-            .map_err(unavailable)?;
-
-        Ok(BatchTasksResult {
-            tasks: views,
-            latest_tool_events,
-        })
-    }
-
     /// Lists tasks, newest first, authorized against the requested scope.
     ///
     /// A request naming an org, project or agent the principal may not read is
@@ -950,6 +762,10 @@ impl Admission {
         .await?
         .or_deny()?;
 
+        let ids_filter: Option<Vec<String>> = query
+            .ids
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| id.as_str().to_owned()).collect());
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let limit = query.limit.max(1) as usize;
         let mut items = Vec::with_capacity(limit);
@@ -963,6 +779,7 @@ impl Admission {
                 project: query.project.as_ref(),
                 agent: query.agent.as_ref(),
                 state: query.state,
+                ids: ids_filter.as_deref(),
                 cursor: cursor.as_deref(),
                 limit: limit as i64,
             };

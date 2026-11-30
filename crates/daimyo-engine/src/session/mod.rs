@@ -261,6 +261,8 @@ pub struct ListSessions {
     pub state: Option<SessionState>,
     /// Restrict to sessions forked from this one (§11a.7).
     pub forked_from: Option<SessionId>,
+    /// Restrict to sessions whose id appears in this set.
+    pub ids: Option<Vec<SessionId>>,
     /// Page size.
     pub limit: u32,
     /// Keyset cursor: sessions with a smaller id.
@@ -603,92 +605,6 @@ impl Sessions {
         load_view(&mut conn, id).await
     }
 
-    /// Reads up to `ids.len()` sessions in one query, filtering per row with
-    /// Cedar `session::read` and recording one batch audit decision for the
-    /// caller's org. Missing and unauthorized sessions are omitted.
-    pub async fn batch_get(
-        &self,
-        principal: &Principal,
-        ids: &[SessionId],
-    ) -> Result<Vec<SessionView>, Problem> {
-        let mut unique = Vec::with_capacity(ids.len());
-        let mut seen = std::collections::HashSet::with_capacity(ids.len());
-        for id in ids {
-            if seen.insert(id.as_str().to_owned()) {
-                unique.push(id.as_str().to_owned());
-            }
-        }
-        if unique.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let (rows, caller) = {
-            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-            let caller = admission::caller_context(&mut conn, principal).await;
-            let rows = sessions::get_many(&mut conn, &unique)
-                .await
-                .map_err(unavailable)?;
-            (rows, caller)
-        };
-
-        let authorizer = self.deps.authz.authorizer(principal.org()).await?;
-        let mut views = Vec::with_capacity(rows.len());
-        let mut policy_ids = std::collections::BTreeSet::new();
-        let mut denied: usize = 0;
-
-        for row in &rows {
-            let view = SessionView::from_row(row)?;
-            let decision = authorizer.evaluate(&AuthzRequest {
-                principal: principal.clone(),
-                action: Action::SessionRead,
-                resource: Resource::Session {
-                    org: view.org.clone(),
-                    project: view.project.clone(),
-                    agent: view.agent.clone(),
-                    session: view.id.clone(),
-                    owner: view.owner.clone(),
-                    call: format!("{}.{}", view.agent, view.operation),
-                },
-                context: caller.clone(),
-            });
-            for pid in decision.policy_ids {
-                policy_ids.insert(pid);
-            }
-            if decision.allowed {
-                views.push(view);
-            } else {
-                denied += 1;
-            }
-        }
-
-        let audit_decision = if !views.is_empty() || denied == 0 {
-            daimyo_store::audit::Decision::Allow
-        } else {
-            daimyo_store::audit::Decision::Deny
-        };
-        self.deps
-            .store
-            .append_audit(&daimyo_store::audit::AuditRecord {
-                org: principal.org().clone(),
-                principal: principal.sub(),
-                act: daimyo_authz::act_chain(principal),
-                action: Action::SessionRead.cedar_id().to_owned(),
-                resource: format!("org:{}/sessions:batch", principal.org()),
-                decision: audit_decision,
-                policy_ids: policy_ids.into_iter().collect(),
-                request_id: None,
-                detail: serde_json::json!({
-                    "requested": unique.len(),
-                    "returned": views.len(),
-                    "denied": denied,
-                }),
-            })
-            .await
-            .map_err(unavailable)?;
-
-        Ok(views)
-    }
-
     /// Lists the sessions the principal may read, newest first.
     ///
     /// `agent::read` gates the requested scope; each session is then
@@ -724,6 +640,11 @@ impl Sessions {
         .await?
         .or_deny()?;
 
+        let ids_filter: Option<Vec<String>> = query
+            .ids
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| id.as_str().to_owned()).collect());
+        let authorizer = self.deps.authz.authorizer(principal.org()).await?;
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let limit = query.limit.max(1) as usize;
         let mut items = Vec::with_capacity(limit);
@@ -738,6 +659,7 @@ impl Sessions {
                     agent: query.agent.as_ref(),
                     state: query.state,
                     forked_from: query.forked_from.as_ref(),
+                    ids: ids_filter.as_deref(),
                     cursor: cursor.as_deref(),
                     limit: limit as i64,
                 },
@@ -746,7 +668,6 @@ impl Sessions {
             .map_err(unavailable)?;
             for row in &rows {
                 let view = SessionView::from_row(row)?;
-                let authorizer = self.deps.authz.authorizer(principal.org()).await?;
                 let decision = authorizer.evaluate(&AuthzRequest {
                     principal: principal.clone(),
                     action: Action::SessionRead,

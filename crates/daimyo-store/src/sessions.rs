@@ -192,6 +192,8 @@ pub struct SessionFilter<'a> {
     pub state: Option<SessionState>,
     /// Restrict to sessions forked from this one (§11a.7).
     pub forked_from: Option<&'a SessionId>,
+    /// Restrict to sessions whose id appears in this set.
+    pub ids: Option<&'a [String]>,
     /// Keyset cursor: sessions with a smaller id.
     pub cursor: Option<&'a str>,
     /// Maximum number of rows.
@@ -238,66 +240,80 @@ pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Sessi
     row.map(|row| session_row!(row)).transpose()
 }
 
-/// Reads all existing session rows whose ids appear in `ids` in one query.
-pub async fn get_many(conn: &mut PgConnection, ids: &[String]) -> Result<Vec<SessionRow>> {
-    use sqlx::Row;
-
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rows = sqlx::query(
-        "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
-                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
-                evict_requested_at, warmed_at, warm_trigger, \
-                lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn \
-         FROM sessions WHERE id = ANY($1)",
-    )
-    .bind(ids)
-    .fetch_all(conn)
-    .await?;
-
-    rows.into_iter()
-        .map(|row| {
-            let state: String = row.try_get("state")?;
-            Ok(SessionRow {
-                id: row.try_get("id")?,
-                org_id: row.try_get("org_id")?,
-                project: row.try_get("project")?,
-                agent: row.try_get("agent")?,
-                revision: row.try_get("revision")?,
-                turn_operation: row.try_get("turn_operation")?,
-                owner: row.try_get("owner")?,
-                state: parse_enum("session state", &state)?,
-                idle_ttl_s: row.try_get("idle_ttl_s")?,
-                max_lifetime_s: row.try_get("max_lifetime_s")?,
-                expires_at: row.try_get("expires_at")?,
-                workspace_ref: row.try_get("workspace_ref")?,
-                workspace_bytes: row.try_get("workspace_bytes")?,
-                checkpoint: row.try_get("checkpoint")?,
-                snapshot_seq: row.try_get("snapshot_seq")?,
-                next_turn: row.try_get("next_turn")?,
-                pod_handle: row.try_get("pod_handle")?,
-                grants_expires_at: row.try_get("grants_expires_at")?,
-                last_activity_at: row.try_get("last_activity_at")?,
-                evict_requested_at: row.try_get("evict_requested_at")?,
-                warmed_at: row.try_get("warmed_at")?,
-                warm_trigger: row.try_get("warm_trigger")?,
-                lease_owner: row.try_get("lease_owner")?,
-                lease_expires_at: row.try_get("lease_expires_at")?,
-                created_at: row.try_get("created_at")?,
-                updated_at: row.try_get("updated_at")?,
-                ended_at: row.try_get("ended_at")?,
-                forked_from: row.try_get("forked_from")?,
-                forked_at_turn: row.try_get("forked_at_turn")?,
-            })
-        })
-        .collect()
-}
-
 /// Lists sessions newest first, filtered and paginated by keyset on the session id.
 pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result<Vec<SessionRow>> {
+    if let Some(ids) = filter.ids {
+        use sqlx::Row;
+
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
+                    idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                    snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                    evict_requested_at, warmed_at, warm_trigger, \
+                    lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
+                    forked_from, forked_at_turn \
+             FROM sessions \
+             WHERE ($1::text IS NULL OR org_id = $1) \
+               AND ($2::text IS NULL OR agent = $2) \
+               AND ($3::text IS NULL OR state = $3) \
+               AND ($4::text IS NULL OR forked_from = $4) \
+               AND ($5::text IS NULL OR id < $5) \
+               AND id = ANY($7::text[]) \
+             ORDER BY CASE WHEN $4::text IS NULL THEN 0 ELSE 1 END, \
+                      CASE WHEN $4::text IS NULL THEN id END DESC, \
+                      created_at ASC, id ASC \
+             LIMIT $6",
+        )
+        .bind(filter.org.map(OrgName::as_str))
+        .bind(filter.agent.map(AgentName::as_str))
+        .bind(filter.state.map(|state| state.to_string()))
+        .bind(filter.forked_from.map(SessionId::as_str))
+        .bind(filter.cursor)
+        .bind(filter.limit)
+        .bind(ids)
+        .fetch_all(conn)
+        .await?;
+        return rows
+            .into_iter()
+            .map(|row| {
+                let state: String = row.try_get("state")?;
+                Ok(SessionRow {
+                    id: row.try_get("id")?,
+                    org_id: row.try_get("org_id")?,
+                    project: row.try_get("project")?,
+                    agent: row.try_get("agent")?,
+                    revision: row.try_get("revision")?,
+                    turn_operation: row.try_get("turn_operation")?,
+                    owner: row.try_get("owner")?,
+                    state: parse_enum("session state", &state)?,
+                    idle_ttl_s: row.try_get("idle_ttl_s")?,
+                    max_lifetime_s: row.try_get("max_lifetime_s")?,
+                    expires_at: row.try_get("expires_at")?,
+                    workspace_ref: row.try_get("workspace_ref")?,
+                    workspace_bytes: row.try_get("workspace_bytes")?,
+                    checkpoint: row.try_get("checkpoint")?,
+                    snapshot_seq: row.try_get("snapshot_seq")?,
+                    next_turn: row.try_get("next_turn")?,
+                    pod_handle: row.try_get("pod_handle")?,
+                    grants_expires_at: row.try_get("grants_expires_at")?,
+                    last_activity_at: row.try_get("last_activity_at")?,
+                    evict_requested_at: row.try_get("evict_requested_at")?,
+                    warmed_at: row.try_get("warmed_at")?,
+                    warm_trigger: row.try_get("warm_trigger")?,
+                    lease_owner: row.try_get("lease_owner")?,
+                    lease_expires_at: row.try_get("lease_expires_at")?,
+                    created_at: row.try_get("created_at")?,
+                    updated_at: row.try_get("updated_at")?,
+                    ended_at: row.try_get("ended_at")?,
+                    forked_from: row.try_get("forked_from")?,
+                    forked_at_turn: row.try_get("forked_at_turn")?,
+                })
+            })
+            .collect();
+    }
     let rows = sqlx::query!(
                 "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
                 idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \

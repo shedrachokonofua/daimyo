@@ -1669,6 +1669,7 @@ async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value
                 agent: args.agent,
                 state: args.state,
                 forked_from: args.forked_from,
+                ids: None,
                 limit: args.limit.unwrap_or(50).clamp(1, 200),
                 cursor,
             },

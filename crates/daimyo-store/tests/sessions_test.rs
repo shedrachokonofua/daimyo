@@ -132,6 +132,7 @@ async fn session_crud_round_trips() {
             agent: None,
             state: None,
             forked_from: None,
+            ids: None,
             cursor: None,
             limit: 10,
         },
@@ -569,6 +570,7 @@ async fn rls_denies_cross_org_access_to_session_tables() {
                 agent: None,
                 state: None,
                 forked_from: None,
+                ids: None,
                 cursor: None,
                 limit: 10,
             }

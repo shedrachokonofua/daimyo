@@ -135,6 +135,44 @@ pub async fn workload_parent(
     }
 }
 
+/// Maximum number of comma-separated ids accepted by the `?id=` collection filter.
+pub(crate) const LIST_ID_FILTER_MAX: usize = 200;
+
+/// Parses a comma-separated `?id=` query filter into unique typed ids.
+pub(crate) fn parse_id_filter<T>(raw: Option<&str>, kind: &str) -> Result<Option<Vec<T>>, Problem>
+where
+    T: std::str::FromStr + Eq + std::hash::Hash,
+{
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail(format!("empty {kind} id in `id` filter")));
+        }
+        let parsed: T = token.parse().map_err(|_| {
+            Problem::new(ProblemKind::InvalidInput)
+                .with_detail(format!("invalid {kind} id in `id` filter: {token:?}"))
+        })?;
+        if seen.insert(token.to_owned()) {
+            out.push(parsed);
+            if out.len() > LIST_ID_FILTER_MAX {
+                return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                    "at most {LIST_ID_FILTER_MAX} {kind} ids may be requested in `id` filter"
+                )));
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
 /// `GET /v1/tasks`.
 #[utoipa::path(
     get,
@@ -145,6 +183,7 @@ pub async fn workload_parent(
         (status = 200, description = "A page of tasks.", body = Page<TaskDoc>),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid query parameter.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -153,12 +192,17 @@ pub async fn list_tasks(
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Query(query): Query<ListTasksQuery>,
 ) -> Response {
+    let ids = match parse_id_filter::<TaskId>(query.id.as_deref(), "task") {
+        Ok(ids) => ids,
+        Err(problem) => return crate::problem_response(problem),
+    };
     let request = ListTasks {
         org: query.org,
         parent: query.parent,
         project: query.project,
         agent: query.agent,
         state: query.state,
+        ids,
         limit: query.limit.unwrap_or(50).clamp(1, 200),
         cursor: match crate::dto::decode_cursor(query.cursor) {
             Ok(cursor) => cursor,
@@ -171,94 +215,6 @@ pub async fn list_tasks(
             next_cursor: crate::dto::encode_cursor(page.next_cursor),
         })
         .into_response(),
-        Err(problem) => crate::problem_response(problem),
-    }
-}
-
-/// Maximum number of task ids accepted by `POST /v1/tasks:batchGet`.
-pub const BATCH_GET_TASKS_MAX_IDS: usize = 200;
-/// Maximum number of latest tool events returned per running task in
-/// `POST /v1/tasks:batchGet`. Large enough to cover parallel tool calls and
-/// their results.
-const BATCH_GET_LATEST_TOOL_EVENTS_LIMIT: i64 = 16;
-
-/// Request body of `POST /v1/tasks:batchGet`.
-#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct BatchGetTasksRequest {
-    /// Task ids to read (at most 200).
-    #[serde(default)]
-    pub ids: Vec<String>,
-    /// When true, also returns up to 4 latest `tool_call`/`tool_result` events
-    /// per authorized `running` task.
-    #[serde(default)]
-    pub include_latest_tool_events: bool,
-}
-
-/// Response body of `POST /v1/tasks:batchGet`.
-#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct BatchGetTasksDoc {
-    /// Authorized tasks found, keyed by task id. Missing or unauthorized ids
-    /// are omitted.
-    pub tasks: std::collections::BTreeMap<String, TaskDoc>,
-    /// Latest `tool_call`/`tool_result` events per authorized `running` task,
-    /// in ascending sequence order (empty unless `includeLatestToolEvents` is
-    /// true).
-    #[schema(value_type = std::collections::BTreeMap<String, Vec<Object>>)]
-    pub latest_tool_events:
-        std::collections::BTreeMap<String, Vec<daimyo_types::events::CloudEvent>>,
-}
-
-/// `POST /v1/tasks:batchGet`.
-#[utoipa::path(
-    post,
-    path = "/v1/tasks:batchGet",
-    tag = "tasks",
-    request_body = BatchGetTasksRequest,
-    responses(
-        (status = 200, description = "Authorized tasks found for the requested ids.", body = BatchGetTasksDoc),
-        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
-        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
-        (status = 422, description = "Too many ids requested.", body = crate::dto::ProblemDoc),
-    ),
-    security(("bearer" = [])),
-)]
-pub async fn batch_get_tasks(
-    State(state): State<Arc<ApiState>>,
-    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
-    Json(body): Json<BatchGetTasksRequest>,
-) -> Response {
-    if body.ids.len() > BATCH_GET_TASKS_MAX_IDS {
-        return crate::problem_response(Problem::new(ProblemKind::InvalidInput).with_detail(
-            format!("at most {BATCH_GET_TASKS_MAX_IDS} task ids may be requested"),
-        ));
-    }
-    let parsed: Vec<TaskId> = body
-        .ids
-        .iter()
-        .filter_map(|raw| raw.parse::<TaskId>().ok())
-        .collect();
-    let limit = body
-        .include_latest_tool_events
-        .then_some(BATCH_GET_LATEST_TOOL_EVENTS_LIMIT);
-    match state
-        .admission()
-        .batch_get(&principal, &parsed, limit)
-        .await
-    {
-        Ok(res) => {
-            let tasks = res
-                .tasks
-                .iter()
-                .map(|view| (view.id.as_str().to_owned(), task_doc(view)))
-                .collect();
-            Json(BatchGetTasksDoc {
-                tasks,
-                latest_tool_events: res.latest_tool_events,
-            })
-            .into_response()
-        }
         Err(problem) => crate::problem_response(problem),
     }
 }
@@ -632,4 +588,30 @@ fn sse_frame(event: &daimyo_types::events::CloudEvent) -> String {
 /// An SSE comment, used as a keep-alive and for stream-level notices.
 fn sse_comment(text: &str) -> String {
     format!(": {text}\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_id_filter_dedups_and_validates() {
+        let a = TaskId::generate();
+        let b = TaskId::generate();
+        assert_eq!(parse_id_filter::<TaskId>(None, "task").unwrap(), None);
+        assert_eq!(parse_id_filter::<TaskId>(Some("  "), "task").unwrap(), None);
+        let parsed = parse_id_filter::<TaskId>(Some(&format!("{a}, {b}, {a}")), "task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed, vec![a.clone(), b]);
+
+        assert!(parse_id_filter::<TaskId>(Some("not-a-ulid"), "task").is_err());
+        assert!(parse_id_filter::<TaskId>(Some(&format!("{a},")), "task").is_err());
+
+        let too_many = (0..=LIST_ID_FILTER_MAX)
+            .map(|_| TaskId::generate().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_id_filter::<TaskId>(Some(&too_many), "task").is_err());
+    }
 }

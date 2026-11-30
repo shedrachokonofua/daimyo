@@ -70,7 +70,6 @@ fn authenticated_routes(
             post(tasks::create_task),
         )
         .route("/v1/tasks", get(tasks::list_tasks))
-        .route("/v1/tasks:batchGet", post(tasks::batch_get_tasks))
         .route("/v1/workload/parent", get(tasks::workload_parent))
         // The cancel route is `POST /v1/tasks/{id}:cancel`. A path parameter
         // spans a whole segment, so the `:cancel` suffix arrives inside `id`
@@ -93,7 +92,6 @@ fn authenticated_routes(
             post(sessions::import_sessions),
         )
         .route("/v1/sessions", get(sessions::list_sessions))
-        .route("/v1/sessions:batchGet", post(sessions::batch_get_sessions))
         // `:close` and `:upgrade` arrive inside the `{id}` segment; the
         // handlers strip them (same as `/v1/tasks/{id}:cancel`).
         .route(

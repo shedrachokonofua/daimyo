@@ -640,6 +640,9 @@ pub struct ListTasksQuery {
     #[param(value_type = Option<String>)]
     #[schema(value_type = Option<String>)]
     pub state: Option<TaskState>,
+    /// Restrict to tasks with these comma-separated ids (at most 200).
+    #[serde(default)]
+    pub id: Option<String>,
     /// Maximum number of rows.
     #[serde(default)]
     pub limit: Option<u32>,
