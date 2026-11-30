@@ -56,6 +56,7 @@ import {
   type ToolStreamGenerator,
 } from "@strands-agents/sdk";
 import { OpenAIModel } from "@strands-agents/sdk/models/openai";
+import { enrichStrandsToolResult } from "./result-enrich.ts";
 
 import {
   BUILTIN_RESULT_LIMIT,
@@ -1183,6 +1184,8 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
     ...definedEnv(env),
     HOME: home,
     TMPDIR: tmp,
+    DAIMYO_SKILLS_DIR: skillsDir,
+    PI_CODING_AGENT_DIR: strandsDir,
     ...(config.timezone !== undefined ? { TZ: config.timezone } : {}),
   };
   const workspaceSandbox = new WorkspaceSandbox(cwd, sandboxEnv);
@@ -1275,19 +1278,33 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
       interventions: [permissionIntervention],
     });
 
-    // Serialize non-read-only tools (`annotations.readOnlyHint === false`) in FIFO order.
+    // Serialize non-read-only tools (`annotations.readOnlyHint === false`) in FIFO order,
+    // and enrich successful tool outputs with local-timezone annotations and untrusted fencing.
     strandsAgent.addMiddleware(ExecuteToolStage, async function* (context, next) {
       const tool: Tool | undefined = context.tool;
       const annotations = (tool?.toolSpec as { annotations?: Record<string, unknown> } | undefined)?.annotations;
+      let execResult;
       if (annotations?.["readOnlyHint"] === false) {
         const release = await writeQueue.acquire();
         try {
-          return yield* next(context);
+          execResult = yield* next(context);
         } finally {
           release();
         }
+      } else {
+        execResult = yield* next(context);
       }
-      return yield* next(context);
+      const toolName = context.toolUse.name;
+      const isMcp = mcp.toolNames.has(toolName) || toolName === MCP_CALL_TOOL_NAME;
+      return {
+        ...execResult,
+        result: enrichStrandsToolResult(execResult.result, {
+          toolName,
+          input: context.toolUse.input,
+          isMcp,
+          timeZone: config.timezone,
+        }),
+      };
     });
 
     // Chunked image eviction so browser loops keep a stable prompt-cache prefix.

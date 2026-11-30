@@ -663,6 +663,7 @@ pub struct McpTools {
     files_client: Arc<std::sync::RwLock<Option<FilesClient>>>,
     file_roots: Arc<std::sync::RwLock<Arc<FileRoots>>>,
     work_dir: Option<PathBuf>,
+    timezone: Option<String>,
     agent_name: String,
     agent_caller: Arc<AgentCaller>,
     artifact_uploader: Arc<ArtifactUploader>,
@@ -708,6 +709,7 @@ impl McpTools {
             files_client,
             file_roots,
             work_dir: None,
+            timezone: None,
             agent_name: String::new(),
             agent_caller,
             artifact_uploader,
@@ -757,6 +759,13 @@ impl McpTools {
             .file_roots
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(roots);
+        self
+    }
+
+    /// Configures the IANA timezone used to annotate ISO-8601 timestamps in
+    /// LLM-facing tool results.
+    pub fn with_timezone(mut self, timezone: Option<String>) -> Self {
+        self.timezone = timezone;
         self
     }
 
@@ -1026,14 +1035,20 @@ impl ToolProvider for SharedMcpTools {
     }
 
     async fn invoke_rich(&self, name: String, args_json: String) -> anyhow::Result<ToolOutput> {
-        if name == MCP_CODE_MODE {
-            return self
-                .0
+        let out = if name == MCP_CODE_MODE {
+            self.0
                 .inner
                 .handle_code_mode(&args_json, Some(Arc::new(CommandMcpTools(self.0.clone()))))
-                .await;
-        }
-        self.0.invoke_rich(name, args_json).await
+                .await?
+        } else {
+            self.0.invoke_rich(name.clone(), args_json.clone()).await?
+        };
+        Ok(crate::result_enrich::enrich_tool_output(
+            &name,
+            &args_json,
+            self.0.timezone.as_deref(),
+            out,
+        ))
     }
 }
 

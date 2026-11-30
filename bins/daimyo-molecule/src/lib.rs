@@ -24,4 +24,5 @@ pub mod mcp_ext;
 pub mod memory;
 pub mod model_limits;
 pub mod pool;
+pub mod result_enrich;
 pub mod run;

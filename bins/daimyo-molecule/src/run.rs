@@ -883,6 +883,7 @@ impl Run {
             daimyo_sidecar::files::FileRoots::new(Some(dirs.work.clone()), file_mount_roots),
         )
         .with_dirs(dirs.work.clone(), dirs.skills.clone())
+        .with_timezone(doc.timezone.clone())
         .with_agent_name(spec.target.agent.to_string());
         if let (Some(journal_handle), Some(annotations)) = (&journal, journal_annotations) {
             mcp = mcp.with_journal(journal_handle.clone(), annotations);
@@ -1295,6 +1296,7 @@ impl Run {
         let mut env: Vec<(String, String)> = [
             ("HOME", "/work"),
             ("TMPDIR", "/work/tmp"),
+            ("DAIMYO_SKILLS_DIR", "/skills"),
             ("PI_CODING_AGENT_DIR", "/"),
             ("DAIMYO_WORKSPACE", "/workspace"),
         ]
