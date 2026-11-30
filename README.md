@@ -1,6 +1,6 @@
 # Daimyo
 
-**A self-hosted control plane that runs any AI agent on your own Kubernetes cluster, with sessions, workflows, and human approvals built in.**
+**A self-hosted, multi-tenant control plane that runs any AI agent on your own Kubernetes cluster, with sessions, workflows, and human approvals built in.**
 
 Daimyo runs on your Kubernetes cluster. You declare an agent as a Kubernetes resource: what it runs, which operations it offers, and what it may reach. Daimyo then runs it in isolation, hands it only scoped, short-lived access, pauses risky tool calls for human approval, and writes every state change and authorization decision to an audit log.
 
