@@ -515,7 +515,7 @@ pub async fn read_bounded(body: Incoming) -> Option<Bytes> {
     collect_bounded(body, BODY_LIMIT).await
 }
 
-async fn collect_bounded<B: Body<Data = Bytes> + Unpin>(
+pub(crate) async fn collect_bounded<B: Body<Data = Bytes> + Unpin>(
     mut body: B,
     limit: usize,
 ) -> Option<Bytes> {

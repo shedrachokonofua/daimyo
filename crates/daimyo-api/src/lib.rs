@@ -31,7 +31,6 @@ pub use routes::router;
 pub use state::{
     ApiState, BaselineAuthz, McpWebhookConfig, StoreAuthz, StorePolicies, WorkflowSetup,
 };
-use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::Request;
@@ -173,6 +172,23 @@ pub fn sse_response(body: axum::body::Body) -> Response {
         .expect("static response builds")
 }
 
+/// Formats one CloudEvent SSE frame with `id`, `event`, and JSON `data`.
+pub(crate) fn sse_cloud_event(
+    sequence: impl std::fmt::Display,
+    event: &daimyo_types::events::CloudEvent,
+) -> String {
+    format!(
+        "id: {sequence}\nevent: {}\ndata: {}\n\n",
+        event.r#type,
+        serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned())
+    )
+}
+
+/// Formats an SSE comment line, used for keep-alives and stream notices.
+pub(crate) fn sse_comment(text: &str) -> String {
+    format!(": {text}\n\n")
+}
+
 /// The wait a 429 or a naming 503 tells the caller to observe: the problem's
 /// `retry_after` member in seconds (§16), or [`DEFAULT_RETRY_AFTER_SECS`]
 /// when the problem names none. The header and the body carry the same
@@ -199,10 +215,6 @@ pub fn router_with_logging(state: ApiState) -> axum::Router {
         .merge(router(state))
         .layer(axum::middleware::from_fn(request_context))
 }
-
-/// Keeps the shared-state alias in scope for the middleware signatures above.
-#[allow(dead_code)]
-type SharedState = Arc<ApiState>;
 
 #[cfg(test)]
 mod tests {

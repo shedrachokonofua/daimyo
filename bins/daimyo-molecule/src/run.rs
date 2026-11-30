@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use daimyo_a2a::server::{status_event, status_of};
 use daimyo_a2a::{
-    Artifact, KIND_ARTIFACT_UPDATE, KIND_MESSAGE, KIND_STATUS_UPDATE, KIND_TASK, Message, Part,
-    Role, StreamResult, Task, TaskArtifactUpdateEvent, TaskState, TaskStatus,
-    TaskStatusUpdateEvent,
+    Artifact, KIND_ARTIFACT_UPDATE, KIND_TASK, Message, Part, StreamResult, Task,
+    TaskArtifactUpdateEvent, TaskState,
 };
 use daimyo_launcher::LaunchSpec;
 use daimyo_sidecar::journal::{IncomingEvent, Journal};
@@ -2208,24 +2208,6 @@ fn failed(message: String) -> Terminal {
     Terminal::Failed { message, budget }
 }
 
-fn status_of(state: TaskState, data: Option<Value>) -> TaskStatus {
-    TaskStatus {
-        state,
-        message: data.map(|data| Message {
-            kind: KIND_MESSAGE.to_owned(),
-            role: Role::Agent,
-            parts: vec![Part::data(data).expect("status data is a json object")],
-            message_id: ulid::Ulid::generate().to_string(),
-            task_id: None,
-            context_id: None,
-            metadata: None,
-            extensions: Vec::new(),
-            reference_task_ids: Vec::new(),
-        }),
-        timestamp: Some(Utc::now().to_rfc3339()),
-    }
-}
-
 fn artifact_event(task_id: &str, context_id: &str, uploaded: UploadedArtifact) -> StreamResult {
     let data = json!({
         "name": uploaded.name,
@@ -2248,23 +2230,6 @@ fn artifact_event(task_id: &str, context_id: &str, uploaded: UploadedArtifact) -
         },
         append: Some(false),
         last_chunk: Some(true),
-        metadata: None,
-    })
-}
-
-fn status_event(
-    task_id: &str,
-    context_id: &str,
-    state: TaskState,
-    data: Option<Value>,
-    is_final: bool,
-) -> StreamResult {
-    StreamResult::StatusUpdate(TaskStatusUpdateEvent {
-        kind: KIND_STATUS_UPDATE.to_owned(),
-        task_id: task_id.to_owned(),
-        context_id: context_id.to_owned(),
-        status: status_of(state, data),
-        is_final,
         metadata: None,
     })
 }

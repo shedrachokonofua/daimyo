@@ -546,7 +546,7 @@ fn parse_deadline(value: Option<&str>) -> Option<Option<Duration>> {
 }
 
 /// The engine's view, re-shaped as the API's document.
-fn task_doc(view: &TaskView) -> TaskDoc {
+pub(super) fn task_doc(view: &TaskView) -> TaskDoc {
     TaskDoc {
         id: view.id.clone(),
         org: view.org.clone(),
@@ -576,19 +576,10 @@ fn task_doc(view: &TaskView) -> TaskDoc {
 
 /// One SSE frame: `id` is the sequence, `event` the CloudEvent type.
 fn sse_frame(event: &daimyo_types::events::CloudEvent) -> String {
-    let mut frame = format!("id: {}\n", event.sequence);
-    frame.push_str(&format!("event: {}\n", event.r#type));
-    frame.push_str(&format!(
-        "data: {}\n\n",
-        serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_owned())
-    ));
-    frame
+    crate::sse_cloud_event(event.sequence, event)
 }
 
-/// An SSE comment, used as a keep-alive and for stream-level notices.
-fn sse_comment(text: &str) -> String {
-    format!(": {text}\n\n")
-}
+use crate::sse_comment;
 
 #[cfg(test)]
 mod tests {

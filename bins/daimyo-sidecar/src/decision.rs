@@ -22,14 +22,14 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Body, Incoming};
+use http_body_util::Full;
+use hyper::body::Incoming;
 use serde_json::{Value, json};
 
 use crate::grants::GrantsWatch;
-use crate::mcp::{Parked, audit, park};
+use crate::mcp::{Parked, audit, collect_bounded, park};
 use crate::policy::PolicyWatch;
 use daimyo_types::tool_policy::ToolDecision;
 
@@ -71,21 +71,59 @@ async fn read_bounded(body: Incoming) -> Option<Bytes> {
     collect_bounded(body, BODY_LIMIT).await
 }
 
-async fn collect_bounded<B: Body<Data = Bytes> + Unpin>(
-    mut body: B,
-    limit: usize,
-) -> Option<Bytes> {
-    let mut bytes = BytesMut::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.ok()?;
-        if let Ok(chunk) = frame.into_data() {
-            if chunk.len() > limit - bytes.len() {
-                return None;
+/// Outcome of evaluating, auditing, and optionally parking a built-in tool call.
+enum BuiltinVerdict {
+    Allow,
+    AuditFailed,
+    DeniedByPolicy(String),
+    ParkedDenied(String),
+    ParkUnavailable(String),
+}
+
+async fn evaluate_builtin(
+    policy: &Arc<crate::policy::PolicyState>,
+    group: &str,
+    args: &Value,
+    background: Option<&(String, String)>,
+) -> BuiltinVerdict {
+    let decision = policy.gate.decide_builtin(group, args);
+    match decision.decision {
+        ToolDecision::Allow => {
+            if audit(
+                policy,
+                None,
+                group,
+                &decision.policy,
+                ToolDecision::Allow,
+                background,
+            )
+            .await
+            {
+                BuiltinVerdict::Allow
+            } else {
+                BuiltinVerdict::AuditFailed
             }
-            bytes.extend_from_slice(&chunk);
+        }
+        ToolDecision::Deny => {
+            audit(
+                policy,
+                None,
+                group,
+                &decision.policy,
+                ToolDecision::Deny,
+                background,
+            )
+            .await;
+            BuiltinVerdict::DeniedByPolicy(decision.policy)
+        }
+        ToolDecision::Ask => {
+            match park(policy, None, group, args, &decision.policy, background).await {
+                Parked::Allow => BuiltinVerdict::Allow,
+                Parked::Deny(note) | Parked::Expired(note) => BuiltinVerdict::ParkedDenied(note),
+                Parked::Unavailable(reason) => BuiltinVerdict::ParkUnavailable(reason),
+            }
         }
     }
-    Some(bytes.freeze())
 }
 
 /// `POST /permission`: one built-in tool call, decided (§9.4).
@@ -120,64 +158,22 @@ async fn permission(
         // a stray call. Allow it, as an agent without policies does.
         return json_response(StatusCode::OK, &json!({"decision": "allow"}));
     };
-    let decision = policy.gate.decide_builtin(tool, &args);
-    match decision.decision {
-        ToolDecision::Allow => {
-            if !audit(
-                &policy,
-                None,
-                tool,
-                &decision.policy,
-                ToolDecision::Allow,
-                background.as_ref(),
-            )
-            .await
-            {
-                // An allow the audit did not record is refused: no decision escapes the audit (§9.4).
-                return json_response(
-                    StatusCode::OK,
-                    &json!({"decision": "deny", "reason": "the decision could not be audited"}),
-                );
-            }
-            json_response(StatusCode::OK, &json!({"decision": "allow"}))
-        }
-        ToolDecision::Deny => {
-            audit(
-                &policy,
-                None,
-                tool,
-                &decision.policy,
-                ToolDecision::Deny,
-                background.as_ref(),
-            )
-            .await;
+    match evaluate_builtin(&policy, tool, &args, background.as_ref()).await {
+        BuiltinVerdict::Allow => json_response(StatusCode::OK, &json!({"decision": "allow"})),
+        BuiltinVerdict::AuditFailed => json_response(
+            StatusCode::OK,
+            &json!({"decision": "deny", "reason": "the decision could not be audited"}),
+        ),
+        BuiltinVerdict::DeniedByPolicy(name) => json_response(
+            StatusCode::OK,
+            &json!({"decision": "deny", "reason": format!("denied by policy ({name})")}),
+        ),
+        BuiltinVerdict::ParkedDenied(reason) | BuiltinVerdict::ParkUnavailable(reason) => {
             json_response(
                 StatusCode::OK,
-                &json!({
-                    "decision": "deny",
-                    "reason": format!("denied by policy ({})", decision.policy),
-                }),
+                &json!({"decision": "deny", "reason": reason}),
             )
         }
-        ToolDecision::Ask => match park(
-            &policy,
-            None,
-            tool,
-            &args,
-            &decision.policy,
-            background.as_ref(),
-        )
-        .await
-        {
-            Parked::Allow => json_response(StatusCode::OK, &json!({"decision": "allow"})),
-            Parked::Deny(note) | Parked::Expired(note) => {
-                json_response(StatusCode::OK, &json!({"decision": "deny", "reason": note}))
-            }
-            Parked::Unavailable(reason) => json_response(
-                StatusCode::OK,
-                &json!({"decision": "deny", "reason": reason}),
-            ),
-        },
     }
 }
 
@@ -295,49 +291,16 @@ async fn decide_claude(
     let Some(policy) = policy else {
         return allow();
     };
-    let decision = policy.gate.decide_builtin(group, input);
-    match decision.decision {
-        ToolDecision::Allow => {
-            if !audit(
-                &policy,
-                None,
-                group,
-                &decision.policy,
-                ToolDecision::Allow,
-                None,
-            )
-            .await
-            {
-                return deny(format!("{tool_name} could not be audited"));
-            }
-            allow()
+    match evaluate_builtin(&policy, group, input, None).await {
+        BuiltinVerdict::Allow => allow(),
+        BuiltinVerdict::AuditFailed => deny(format!("{tool_name} could not be audited")),
+        BuiltinVerdict::DeniedByPolicy(name) => {
+            deny(format!("{tool_name} is denied by policy ({name})"))
         }
-        ToolDecision::Deny => {
-            audit(
-                &policy,
-                None,
-                group,
-                &decision.policy,
-                ToolDecision::Deny,
-                None,
-            )
-            .await;
-            deny(format!(
-                "{tool_name} is denied by policy ({})",
-                decision.policy
-            ))
-        }
-        ToolDecision::Ask => {
-            match park(&policy, None, group, input, &decision.policy, None).await {
-                Parked::Allow => allow(),
-                Parked::Deny(note) | Parked::Expired(note) => {
-                    deny(format!("{tool_name} was denied: {note}"))
-                }
-                Parked::Unavailable(reason) => deny(format!(
-                    "{tool_name} could not be parked for approval: {reason}"
-                )),
-            }
-        }
+        BuiltinVerdict::ParkedDenied(note) => deny(format!("{tool_name} was denied: {note}")),
+        BuiltinVerdict::ParkUnavailable(reason) => deny(format!(
+            "{tool_name} could not be parked for approval: {reason}"
+        )),
     }
 }
 
@@ -432,7 +395,7 @@ mod tests {
     #[tokio::test]
     async fn request_cap_stops_polling_before_accumulating_overflow() {
         struct Chunks(usize);
-        impl Body for Chunks {
+        impl hyper::body::Body for Chunks {
             type Data = Bytes;
             type Error = Infallible;
 

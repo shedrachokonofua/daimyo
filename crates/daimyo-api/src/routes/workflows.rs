@@ -254,16 +254,7 @@ pub fn state_not_open(state: &str) -> Problem {
 
 /// One SSE frame: `id` is the stream sequence, `event` the CloudEvent type.
 pub fn sse_frame(sequence: u64, event: &daimyo_types::events::CloudEvent) -> String {
-    let mut frame = format!("id: {sequence}\n");
-    frame.push_str(&format!("event: {}\n", event.r#type));
-    frame.push_str(&format!(
-        "data: {}\n\n",
-        serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_owned())
-    ));
-    frame
+    crate::sse_cloud_event(sequence, event)
 }
 
-/// An SSE comment, used as a keep-alive and for stream-level notices.
-fn sse_comment(text: &str) -> String {
-    format!(": {text}\n\n")
-}
+use crate::sse_comment;

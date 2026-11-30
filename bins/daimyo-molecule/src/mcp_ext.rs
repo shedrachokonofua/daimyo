@@ -131,51 +131,34 @@ pub fn build_contract_tool_result(
                 truncated = true;
                 continue;
             }
-            if is_full {
-                // Head-clip for MCP / subagents.
-                let mut lo = 0usize;
-                let mut hi = orig.len();
-                while lo < hi {
-                    let mid = (lo + hi).div_ceil(2);
-                    let mut cut = mid;
+            // Head-clip for MCP/subagents (`is_full`), tail-clip for built-in tools.
+            let slice_for = |len: usize| -> &str {
+                if is_full {
+                    let mut cut = len;
                     while cut > 0 && !orig.is_char_boundary(cut) {
                         cut -= 1;
                     }
-                    items.last_mut().unwrap()["text"] = Value::String(orig[..cut].to_owned());
-                    if byte_len(&items) <= limit {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
-                    }
-                }
-                let mut cut = lo;
-                while cut > 0 && !orig.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                items.last_mut().unwrap()["text"] = Value::String(orig[..cut].to_owned());
-            } else {
-                // Tail-clip for built-in tools (bash/files).
-                let mut lo = 0usize;
-                let mut hi = orig.len();
-                while lo < hi {
-                    let mid = (lo + hi).div_ceil(2);
-                    let mut start = orig.len().saturating_sub(mid);
+                    &orig[..cut]
+                } else {
+                    let mut start = orig.len().saturating_sub(len);
                     while start < orig.len() && !orig.is_char_boundary(start) {
                         start += 1;
                     }
-                    items.last_mut().unwrap()["text"] = Value::String(orig[start..].to_owned());
-                    if byte_len(&items) <= limit {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
-                    }
+                    &orig[start..]
                 }
-                let mut start = orig.len().saturating_sub(lo);
-                while start < orig.len() && !orig.is_char_boundary(start) {
-                    start += 1;
+            };
+            let mut lo = 0usize;
+            let mut hi = orig.len();
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                items.last_mut().unwrap()["text"] = Value::String(slice_for(mid).to_owned());
+                if byte_len(&items) <= limit {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
                 }
-                items.last_mut().unwrap()["text"] = Value::String(orig[start..].to_owned());
             }
+            items.last_mut().unwrap()["text"] = Value::String(slice_for(lo).to_owned());
             truncated = true;
         }
     }

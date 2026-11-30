@@ -291,15 +291,6 @@ fn action_suffix(segment: &str) -> &str {
     segment.split_once(':').map(|(id, _)| id).unwrap_or(segment)
 }
 
-/// The task id on a resource route, when the segment parses as one.
-///
-/// Task tokens name their own org directly, so this only serves bearer
-/// tokens on resource routes; the org then comes from the row.
-#[allow(dead_code)]
-fn path_task(request: &Request) -> Option<daimyo_types::ids::TaskId> {
-    let id = path_resource(request)?;
-    daimyo_types::ids::TaskId::new(&id).ok()
-}
 /// Decodes a JWT payload without verifying it.
 pub(crate) fn unverified_claims(token: &str) -> Option<serde_json::Value> {
     use base64::Engine;

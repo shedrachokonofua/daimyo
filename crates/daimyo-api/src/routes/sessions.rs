@@ -1296,49 +1296,17 @@ fn session_doc(view: &SessionView) -> SessionDoc {
 fn turn_doc(turn: &daimyo_engine::session::TurnView) -> TurnDoc {
     TurnDoc {
         session: session_doc(&turn.session),
-        task: TaskDoc {
-            id: turn.task.id.clone(),
-            org: turn.task.org.clone(),
-            project: turn.task.project.clone(),
-            agent: turn.task.agent.clone(),
-            operation: turn.task.operation.clone(),
-            revision: turn.task.revision.clone(),
-            trigger: turn.task.trigger.clone(),
-            state: turn.task.state,
-            failure_reason: turn.task.failure_reason,
-            failure_message: turn.task.failure_message.clone(),
-            result: turn.task.result.clone(),
-            blocked: turn.task.blocked.clone(),
-            created_at: turn.task.created_at,
-            updated_at: turn.task.updated_at,
-            grades: turn.task.grades.clone(),
-            ended_at: turn.task.ended_at,
-            deadline: turn.task.deadline,
-            endpoint: turn.task.endpoint.clone(),
-            config_version: turn.task.config_version,
-            fingerprint: turn.task.fingerprint.clone(),
-            turn: turn.task.turn,
-            parent_turn: turn.task.parent_turn,
-            parent_task_id: turn.task.parent_task_id.clone(),
-        },
+        task: super::tasks::task_doc(&turn.task),
         turn: turn.turn,
     }
 }
 
 /// One SSE frame: `id` is the session-wide sequence, `event` the CloudEvent type.
 fn sse_frame(event: &daimyo_types::events::CloudEvent) -> String {
-    format!(
-        "id: {}\nevent: {}\ndata: {}\n\n",
-        event.sequence,
-        event.r#type,
-        serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned())
-    )
+    crate::sse_cloud_event(event.sequence, event)
 }
 
-/// An SSE comment, used for stream-level notices.
-fn sse_comment(text: &str) -> String {
-    format!(": {text}\n\n")
-}
+use crate::sse_comment;
 
 /// The body of `POST /v1/sessions/{id}:fork` (§8.7).
 #[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]

@@ -61,14 +61,9 @@ use crate::state::ApiState;
 
 /// `message/send`: create a task and block until it is terminal (§14.2).
 const METHOD_MESSAGE_SEND: &str = "message/send";
-/// `message/stream`: create a task and stream its events (§14.2).
-const METHOD_MESSAGE_STREAM: &str = "message/stream";
-/// `tasks/get`: read the task the task id names.
-const METHOD_TASKS_GET: &str = "tasks/get";
-/// `tasks/cancel`: cancel the task the task id names.
-const METHOD_TASKS_CANCEL: &str = "tasks/cancel";
-/// `tasks/resubscribe`: re-stream the task's events from the beginning.
-const METHOD_TASKS_RESUBSCRIBE: &str = "tasks/resubscribe";
+use daimyo_a2a::{
+    METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL, METHOD_TASKS_GET, METHOD_TASKS_RESUBSCRIBE,
+};
 
 /// How long `message/send` waits for the terminal event before giving up.
 const SEND_TIMEOUT: Duration = Duration::from_secs(600);

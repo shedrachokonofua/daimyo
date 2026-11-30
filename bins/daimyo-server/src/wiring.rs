@@ -20,7 +20,6 @@ use daimyo_launcher::{
 use daimyo_store::{Store, orgs};
 use daimyo_types::crd::{
     Agent, ConfigBundle, HarnessKind, Org, Policy, Project, SandboxClass, Schedule, Workflow,
-    config_namespace, tasks_namespace,
 };
 use daimyo_types::ids::OrgName;
 
@@ -1248,17 +1247,6 @@ fn next_0015_utc(now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono:
     }
 }
 
-/// The namespaces a CRD lives in, kept for the `crds` subcommand's callers.
-#[allow(dead_code)]
-fn crd_namespaces(org: &OrgName) -> (String, String) {
-    (config_namespace(org), tasks_namespace(org))
-}
-
-/// The URL the API grant points agents at.
-#[allow(dead_code)]
-fn api_upstream(config: &Config) -> &Url {
-    &config.api_upstream
-}
 /// Records schedule fires on the engine's Prometheus registry (§12.6).
 struct ScheduleMetrics(daimyo_engine::Metrics);
 

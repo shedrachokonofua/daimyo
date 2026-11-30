@@ -764,10 +764,7 @@ fn sse_frame(event: &ExecEvent) -> String {
     )
 }
 
-/// An SSE comment, used for stream-level notices.
-fn sse_comment(text: &str) -> String {
-    format!(": {text}\n\n")
-}
+use crate::sse_comment;
 
 #[cfg(test)]
 mod tests {

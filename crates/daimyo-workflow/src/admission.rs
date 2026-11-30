@@ -18,7 +18,6 @@ use daimyo_types::crd::WorkflowSpec;
 use daimyo_types::ids::{OrgName, ProjectName, is_dns_label};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use serde_json::json;
 use sqlx::PgConnection;
 
 use crate::engine::{self, WorkflowDeps};
@@ -444,12 +443,6 @@ async fn load_view(conn: &mut PgConnection, id: &str) -> Result<WorkflowRunView,
         .await
         .map_err(into_problem)?;
     WorkflowRunView::from_row(&row, step_tasks)
-}
-
-/// Silence the unused import when admission builds a trigger payload itself.
-#[allow(dead_code)]
-fn _trigger_shape() -> serde_json::Value {
-    json!({})
 }
 
 /// Refuses a workflow name that is not a DNS label (§11.5), so the workflow can

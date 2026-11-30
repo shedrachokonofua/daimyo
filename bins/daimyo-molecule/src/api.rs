@@ -2,23 +2,21 @@
 //! `/v1`, bearer-authenticated, and each run's A2A agent under
 //! `/a2a/{workload}/{secret}`, where the secret is the capability.
 
-use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use daimyo_a2a::server::{LagPolicy, decode_params, json_rpc, live_stream, parse_rpc_request, sse};
 use daimyo_a2a::{
-    AgentCapabilities, AgentCard, AgentSkill, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST,
-    CODE_METHOD_NOT_FOUND, CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND, JsonRpcError,
-    JsonRpcRequest, JsonRpcResponse, METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL, METHOD_TASKS_GET,
-    METHOD_TASKS_RESUBSCRIBE, MessageSendParams, StreamResult, TaskIdParams, TaskQueryParams,
+    AgentCapabilities, AgentCard, AgentSkill, CODE_INVALID_PARAMS, CODE_METHOD_NOT_FOUND,
+    CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND, JsonRpcError, JsonRpcResponse,
+    METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL, METHOD_TASKS_GET, METHOD_TASKS_RESUBSCRIBE,
+    MessageSendParams, StreamResult, TaskIdParams, TaskQueryParams,
 };
 use daimyo_launcher::LaunchSpec;
 use daimyo_types::grants::GrantsFile;
@@ -26,7 +24,6 @@ use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
 
 use crate::files::{self, FileError};
 use crate::pool::{CreateError, Pool};
@@ -374,76 +371,57 @@ async fn rpc(
     let Some(run) = agent_run(&app, &workload, &secret).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .starts_with("application/json")
-    {
-        return json_rpc(JsonRpcResponse::<Value>::failure(
-            Value::Null,
-            JsonRpcError::new(
-                CODE_INVALID_REQUEST,
-                "content type must be application/json",
-            ),
-        ));
-    }
-    let request = match serde_json::from_str::<JsonRpcRequest<Value>>(&body) {
-        Ok(request) if request.jsonrpc == "2.0" && !request.method.is_empty() => request,
-        _ => {
-            return json_rpc(JsonRpcResponse::<Value>::failure(
-                Value::Null,
-                JsonRpcError::new(CODE_INVALID_REQUEST, "invalid request"),
-            ));
-        }
+    let request = match parse_rpc_request(&headers, &body) {
+        Ok(request) => request,
+        Err(response) => return response,
     };
     let id = request.id.clone();
     let params = request.params.as_ref();
     let reply = match request.method.as_str() {
-        METHOD_MESSAGE_STREAM => match decode::<MessageSendParams>(params) {
+        METHOD_MESSAGE_STREAM => match decode_params::<MessageSendParams>(params) {
             Ok(params) => run
                 .start_turn(params.message)
                 .await
-                .map(|receiver| Reply::Stream(live_stream(receiver)))
+                .map(|receiver| Reply::Stream(live_stream(receiver, LagPolicy::Close)))
                 .map_err(task_error),
-            Err(message) => Err(rpc_error(message)),
+            Err(err) => Err(err),
         },
-        METHOD_TASKS_GET => match decode::<TaskQueryParams>(params) {
+        METHOD_TASKS_GET => match decode_params::<TaskQueryParams>(params) {
             Ok(params) => run
                 .task(&params.id)
                 .await
                 .map(task_json)
                 .map_err(task_error),
-            Err(message) => Err(rpc_error(message)),
+            Err(err) => Err(err),
         },
-        METHOD_TASKS_CANCEL => match decode::<TaskIdParams>(params) {
+        METHOD_TASKS_CANCEL => match decode_params::<TaskIdParams>(params) {
             Ok(params) => run
                 .cancel(&params.id)
                 .await
                 .map(task_json)
                 .map_err(task_error),
-            Err(message) => Err(rpc_error(message)),
+            Err(err) => Err(err),
         },
-        METHOD_TASKS_RESUBSCRIBE => match decode::<TaskIdParams>(params) {
+        METHOD_TASKS_RESUBSCRIBE => match decode_params::<TaskIdParams>(params) {
             Ok(params) => run
                 .resubscribe(&params.id)
                 .await
                 .map(|(replay, live)| {
                     let tail = match live {
-                        Some(receiver) => live_stream(receiver),
+                        Some(receiver) => live_stream(receiver, LagPolicy::Close),
                         None => stream::empty().boxed(),
                     };
                     Reply::Stream(stream::iter(replay).chain(tail).boxed())
                 })
                 .map_err(task_error),
-            Err(message) => Err(rpc_error(message)),
+            Err(err) => Err(err),
         },
-        "daimyo/jobs" => match decode::<JobControl>(params) {
+        "daimyo/jobs" => match decode_params::<JobControl>(params) {
             Ok(control) => job_control(&run, control)
                 .await
                 .map(Reply::Json)
-                .map_err(rpc_error),
-            Err(message) => Err(rpc_error(message)),
+                .map_err(|message| JsonRpcError::new(CODE_INVALID_PARAMS, message)),
+            Err(err) => Err(err),
         },
         _ => Err(JsonRpcError::new(CODE_METHOD_NOT_FOUND, "method not found")),
     };
@@ -518,15 +496,6 @@ fn task_json(task: daimyo_a2a::Task) -> Reply {
     Reply::Json(serde_json::to_value(task).expect("a task is JSON"))
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: Option<&Value>) -> Result<T, String> {
-    let value = value.ok_or("missing params")?;
-    serde_json::from_value(value.clone()).map_err(|error| error.to_string())
-}
-
-fn rpc_error(message: String) -> JsonRpcError {
-    JsonRpcError::new(CODE_INVALID_PARAMS, message)
-}
-
 fn task_error(error: RunError) -> JsonRpcError {
     match error {
         RunError::NotFound => JsonRpcError::new(CODE_TASK_NOT_FOUND, "task not found"),
@@ -535,50 +504,6 @@ fn task_error(error: RunError) -> JsonRpcError {
         }
         RunError::Invalid(message) => JsonRpcError::new(CODE_INVALID_PARAMS, message),
     }
-}
-
-fn live_stream(receiver: broadcast::Receiver<StreamResult>) -> BoxStream<'static, StreamResult> {
-    stream::unfold((receiver, false), |(mut receiver, done)| async move {
-        if done {
-            return None;
-        }
-        match receiver.recv().await {
-            Ok(event) => {
-                let last = matches!(&event, StreamResult::StatusUpdate(update) if update.is_final);
-                Some((event, (receiver, last)))
-            }
-            // A receiver that fell behind lost durable events it cannot get
-            // back here: end the stream, so the engine resubscribes and
-            // replays the task's recorded events instead.
-            Err(broadcast::error::RecvError::Lagged(_) | broadcast::error::RecvError::Closed) => {
-                None
-            }
-        }
-    })
-    .boxed()
-}
-
-fn sse(id: Value, events: BoxStream<'static, StreamResult>) -> Response {
-    let frames = events.map(move |result| {
-        let response = JsonRpcResponse::success(id.clone(), result);
-        Ok::<_, Infallible>(
-            Event::default()
-                .json_data(response)
-                .unwrap_or_else(|_| Event::default().comment("unserializable")),
-        )
-    });
-    Sse::new(frames)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
-}
-
-fn json_rpc<T: serde::Serialize>(response: JsonRpcResponse<T>) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        Json(response),
-    )
-        .into_response()
 }
 #[cfg(test)]
 mod tests {
