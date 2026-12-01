@@ -226,7 +226,9 @@ fn authenticated_routes(
         )
         .route(
             "/v1/orgs/{org}/bundles/{bundle}",
-            axum::routing::put(managed::put_bundle).delete(managed::remove_bundle),
+            get(managed::get_bundle)
+                .put(managed::put_bundle)
+                .delete(managed::remove_bundle),
         )
         .route("/v1/orgs/{org}/datasets", get(datasets::list_datasets))
         .route(

@@ -8430,3 +8430,129 @@ async fn managed_bundle_writes_enforce_ownership_and_authz() {
         json!({"name": "ci-skills", "version": 1, "unchanged": false})
     );
 }
+
+#[tokio::test]
+async fn get_bundle_returns_versions_latest_skills_404_and_enforces_bundle_read_authz() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed(
+        "ConfigBundle",
+        "gitops-skills",
+        json!({
+            "versions": [
+                {"version": 1, "contents": {"files": {"skills/legacy/SKILL.md": "# Legacy"}}},
+                {"version": 2, "contents": {"files": {
+                    "skills/skill-b/SKILL.md": "# B",
+                    "skills/skill-a/SKILL.md": "# A",
+                    "skills/skill-a/refs/extra.md": "extra",
+                    "skills/not-a-skill/README.md": "no SKILL.md",
+                }}},
+            ]
+        }),
+        false,
+    );
+    let fixture = Fixture::with_managed_store_authz(managed.clone()).await;
+    let admin = fixture.issuer.token("alice", &["admin"]);
+    let bob = fixture.token("bob");
+
+    // 1) Missing bundle returns 404.
+    let missing = fixture
+        .call(request(
+            "GET",
+            &managed_bundle_path("does-not-exist"),
+            Some(&bob),
+            None,
+        ))
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // 2) Non-admin org user can read a GitOps-managed bundle (baseline bundle::read).
+    let read_gitops = fixture
+        .call(request(
+            "GET",
+            &managed_bundle_path("gitops-skills"),
+            Some(&bob),
+            None,
+        ))
+        .await;
+    assert_eq!(read_gitops.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(read_gitops).await,
+        json!({
+            "name": "gitops-skills",
+            "latestVersion": 2,
+            "versions": [1, 2],
+            "skills": ["skill-a", "skill-b"],
+        })
+    );
+
+    // 3) API-published bundle reflects newly appended latestVersion immediately.
+    let put_v1 = fixture
+        .call(request(
+            "PUT",
+            &managed_bundle_path("live-skills"),
+            Some(&admin),
+            Some(json!({"contents": {"files": {"skills/one/SKILL.md": "# 1"}}})),
+        ))
+        .await;
+    assert_eq!(put_v1.status(), StatusCode::ACCEPTED);
+    let put_v2 = fixture
+        .call(request(
+            "PUT",
+            &managed_bundle_path("live-skills"),
+            Some(&admin),
+            Some(json!({"contents": {"files": {
+                "skills/two/SKILL.md": "# 2",
+                "skills/one/SKILL.md": "# 1v2",
+            }}})),
+        ))
+        .await;
+    assert_eq!(put_v2.status(), StatusCode::ACCEPTED);
+    let read_live = fixture
+        .call(request(
+            "GET",
+            &managed_bundle_path("live-skills"),
+            Some(&admin),
+            None,
+        ))
+        .await;
+    assert_eq!(read_live.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(read_live).await,
+        json!({
+            "name": "live-skills",
+            "latestVersion": 2,
+            "versions": [1, 2],
+            "skills": ["one", "two"],
+        })
+    );
+
+    // 4) Invalid bundle name is rejected with 422.
+    let bad_name = fixture
+        .call(request(
+            "GET",
+            &managed_bundle_path("Bad_Name"),
+            Some(&admin),
+            None,
+        ))
+        .await;
+    assert_eq!(bad_name.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5) Org Policy forbidding bundle::read denies the request with 403.
+    write_cached_policy(
+        &fixture,
+        &OrgName::new(ORG).unwrap(),
+        "forbid-bob-bundle-read",
+        r#"forbid(principal == User::"user:bob", action == Action::"bundle::read", resource is Bundle);"#,
+    )
+    .await;
+    let denied = fixture
+        .call(request(
+            "GET",
+            &managed_bundle_path("gitops-skills"),
+            Some(&bob),
+            None,
+        ))
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+}
+

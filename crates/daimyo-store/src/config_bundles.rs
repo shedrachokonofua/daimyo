@@ -65,3 +65,29 @@ pub async fn get(
         contents: row.contents,
     }))
 }
+
+/// Lists every mirrored version of one config bundle, ascending by version.
+pub async fn list_versions(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+) -> Result<Vec<ConfigBundleRow>> {
+    let rows = sqlx::query_as::<_, (String, i32, Value)>(
+        "SELECT name, version, contents \
+         FROM config_bundles \
+         WHERE org_id = $1 AND name = $2 \
+         ORDER BY version ASC",
+    )
+    .bind(org_id)
+    .bind(name)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, version, contents)| ConfigBundleRow {
+            name,
+            version,
+            contents,
+        })
+        .collect())
+}

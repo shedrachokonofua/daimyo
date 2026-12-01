@@ -76,6 +76,23 @@ permit (
   resource is Bundle
 );
 
+// ConfigBundle summary reads mirror agent::read: org users and services may
+// inspect bundle versions and skill listings inside their own org. Rule 1
+// confines them to their own org and any org forbid overrides these permits.
+@id("baseline-default-bundle-read")
+permit (
+  principal is User,
+  action == Action::"bundle::read",
+  resource is Bundle
+);
+
+@id("baseline-default-bundle-read-service")
+permit (
+  principal is Service,
+  action == Action::"bundle::read",
+  resource is Bundle
+);
+
 // Rule 2: a Task principal may invoke only operations listed in its revision's
 // `calls` (context.calls holds "<agent>.<operation>").
 @id("baseline-task-calls")

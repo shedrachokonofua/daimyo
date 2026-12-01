@@ -212,7 +212,7 @@ appliesTo {
   }
 };
 
-action "bundle::create", "bundle::update", "bundle::delete"
+action "bundle::read", "bundle::create", "bundle::update", "bundle::delete"
 appliesTo {
   principal: [User, Service, Task],
   resource: [Bundle],

@@ -1498,6 +1498,131 @@ fn validate_bundle_spec(
     Ok(prev_version)
 }
 
+/// Summary of a ConfigBundle returned by `GET /v1/orgs/{org}/bundles/{bundle}`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleView {
+    /// ConfigBundle name.
+    pub name: String,
+    /// Highest version number present in the bundle (0 when empty).
+    pub latest_version: u32,
+    /// Sorted list of all version numbers present in the bundle.
+    pub versions: Vec<u32>,
+    /// Sorted list of `<name>` directories containing `skills/<name>/SKILL.md` in `latestVersion`.
+    pub skills: Vec<String>,
+}
+
+impl BundleView {
+    fn from_versions(name: String, entries: &[BundleVersion]) -> Self {
+        let mut versions: Vec<u32> = entries.iter().map(|entry| entry.version).collect();
+        versions.sort_unstable();
+        versions.dedup();
+        let latest = entries.iter().max_by_key(|entry| entry.version);
+        let latest_version = latest.map_or(0, |entry| entry.version);
+        let skills = latest.map_or_else(Vec::new, |entry| extract_bundle_skills(&entry.contents.0));
+        Self {
+            name,
+            latest_version,
+            versions,
+            skills,
+        }
+    }
+}
+
+/// Extracts the sorted list of `<name>` skill directories containing
+/// `skills/<name>/SKILL.md` from a ConfigBundle version's `contents`.
+///
+/// Supports both the standard nested `contents.files` map (matching
+/// `daimyo_config::BUNDLE_FILES_KEY` and `daimyoctl bundles publish`) and a
+/// flat `contents` object if present.
+fn extract_bundle_skills(contents: &Value) -> Vec<String> {
+    let mut skills = std::collections::BTreeSet::new();
+    let mut collect_from = |map: &serde_json::Map<String, Value>| {
+        for (path, content) in map {
+            if !content.is_string() {
+                continue;
+            }
+            if let Some(rest) = path.strip_prefix("skills/")
+                && let Some(name) = rest.strip_suffix("/SKILL.md")
+                && !name.is_empty()
+                && !name.contains('/')
+                && name != "."
+                && name != ".."
+            {
+                skills.insert(name.to_owned());
+            }
+        }
+    };
+    if let Some(files) = contents.get("files").and_then(Value::as_object) {
+        collect_from(files);
+    }
+    if let Some(flat) = contents.as_object() {
+        collect_from(flat);
+    }
+    skills.into_iter().collect()
+}
+
+pub(crate) async fn read_bundle(
+    state: &ApiState,
+    principal: &Principal,
+    org: OrgName,
+    bundle: String,
+) -> Result<BundleView, Problem> {
+    if !is_dns_label(&bundle) {
+        return Err(invalid(format!(
+            "bundle name {bundle:?} must be a lowercase DNS label"
+        )));
+    }
+    admit(
+        state,
+        principal,
+        &org,
+        Action::BundleRead,
+        Resource::Bundle {
+            org: org.clone(),
+            bundle: bundle.clone(),
+        },
+    )
+    .await?;
+    if let Some(managed) = state.managed_store.as_deref() {
+        let namespace = state.org_spec(&org).await?.namespaces.config;
+        validate_namespace(&namespace, &org)?;
+        let Some(doc) = managed.get(&namespace, "ConfigBundle", &bundle).await? else {
+            return Err(not_found("bundle", &bundle));
+        };
+        let spec: ConfigBundleSpec = serde_json::from_value(doc["spec"].clone())
+            .map_err(|e| unavailable(format!("live ConfigBundle spec is invalid: {e}")))?;
+        return Ok(BundleView::from_versions(bundle, &spec.versions));
+    }
+    let mut tx = state
+        .store()
+        .org_tx(&org)
+        .await
+        .map_err(unavailable_store)?;
+    let rows = daimyo_store::config_bundles::list_versions(&mut tx, org.as_str(), &bundle)
+        .await
+        .map_err(unavailable_store)?;
+    if rows.is_empty() {
+        return Err(not_found("bundle", &bundle));
+    }
+    let versions: Vec<BundleVersion> = rows
+        .into_iter()
+        .map(|row| {
+            let version = u32::try_from(row.version).map_err(|_| {
+                unavailable(format!(
+                    "stored ConfigBundle version {} is invalid",
+                    row.version
+                ))
+            })?;
+            Ok(BundleVersion {
+                version,
+                contents: FreeformJson(row.contents),
+            })
+        })
+        .collect::<Result<_, Problem>>()?;
+    Ok(BundleView::from_versions(bundle, &versions))
+}
+
 pub(crate) async fn write_bundle(
     state: &ApiState,
     principal: &Principal,
@@ -1955,6 +2080,26 @@ pub async fn remove_workflow(
         )
         .await,
     )
+}
+
+/// Reads a ConfigBundle's version summary and latest-version skills.
+#[utoipa::path(get, path="/v1/orgs/{org}/bundles/{bundle}", params(("org" = String, Path), ("bundle" = String, Path)), responses((status=200, body=BundleView), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+pub async fn get_bundle(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<ManagedPath>,
+) -> Response {
+    match read_bundle(
+        &state,
+        &principal,
+        path.org,
+        path.bundle.expect("route bundle"),
+    )
+    .await
+    {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
 }
 
 /// Creates or appends to an API-managed ConfigBundle (accepts full `{ versions }` or idempotent `{ contents }`).
@@ -2710,6 +2855,58 @@ mod bundle_validation_tests {
                 .unwrap_err()
                 .kind,
             ProblemKind::Conflict
+        );
+    }
+
+    #[test]
+    fn bundle_view_extracts_sorted_skills_from_latest_version_nested_and_flat() {
+        let bundle = spec(&[
+            (1, json!({"files": {"skills/old-only/SKILL.md": "# Old"}})),
+            (
+                3,
+                json!({
+                    "files": {
+                        "skills/zeta/SKILL.md": "# Zeta",
+                        "skills/alpha/SKILL.md": "# Alpha",
+                        "skills/alpha/refs/guide.md": "# Ref",
+                        "skills/incomplete/README.md": "no skill md",
+                        "skills/nested/sub/SKILL.md": "nested dir ignored",
+                        "skills/non-string/SKILL.md": 42,
+                        "agents/worker.md": "# Worker",
+                    }
+                }),
+            ),
+            (2, json!({"files": {"skills/mid/SKILL.md": "# Mid"}})),
+        ]);
+        let view = BundleView::from_versions("foundry-skills".to_owned(), &bundle.versions);
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            json!({
+                "name": "foundry-skills",
+                "latestVersion": 3,
+                "versions": [1, 2, 3],
+                "skills": ["alpha", "zeta"],
+            })
+        );
+
+        // Flat contents (without nested `files` object) are also supported gracefully.
+        let flat = spec(&[(
+            1,
+            json!({
+                "skills/skill-b/SKILL.md": "# B",
+                "skills/skill-a/SKILL.md": "# A",
+                "skills/no-md/notes.md": "skip",
+            }),
+        )]);
+        let flat_view = BundleView::from_versions("flat-skills".to_owned(), &flat.versions);
+        assert_eq!(
+            serde_json::to_value(&flat_view).unwrap(),
+            json!({
+                "name": "flat-skills",
+                "latestVersion": 1,
+                "versions": [1],
+                "skills": ["skill-a", "skill-b"],
+            })
         );
     }
 }

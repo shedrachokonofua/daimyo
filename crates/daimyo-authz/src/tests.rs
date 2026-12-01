@@ -437,6 +437,7 @@ fn configuration_write_actions_have_stable_wire_names() {
         (Action::WorkflowCreate, "workflow::create"),
         (Action::WorkflowUpdate, "workflow::update"),
         (Action::WorkflowDelete, "workflow::delete"),
+        (Action::BundleRead, "bundle::read"),
         (Action::BundleCreate, "bundle::create"),
         (Action::BundleUpdate, "bundle::update"),
         (Action::BundleDelete, "bundle::delete"),
@@ -526,6 +527,7 @@ fn configuration_write_actions_reject_wrong_resource_types() {
         );
     }
     for action in [
+        Action::BundleRead,
         Action::BundleCreate,
         Action::BundleUpdate,
         Action::BundleDelete,
@@ -631,6 +633,70 @@ fn ci_service_policy_can_permit_workflow_and_bundle_writes_in_org_only() {
                 .allowed
         );
     }
+}
+
+#[test]
+fn bundle_read_defaults_to_org_users_and_services_and_honors_org_boundary_and_forbid() {
+    let authz = authorizer(&[]);
+    let bundle = bundle_resource("seven30");
+    let other_org = bundle_resource("attaining");
+
+    // Org user and service may read bundles in their own org.
+    for principal in [
+        user("seven30", "bob", &[]),
+        user("seven30", "alice", &["admin"]),
+        service("seven30", "ci:foundry"),
+    ] {
+        let allowed = authz.evaluate(&request(
+            principal.clone(),
+            Action::BundleRead,
+            bundle.clone(),
+        ));
+        assert!(
+            allowed.allowed,
+            "{principal:?} must read in-org bundle: {allowed:?}"
+        );
+        let cross_org = authz.evaluate(&request(principal, Action::BundleRead, other_org.clone()));
+        assert!(!cross_org.allowed, "cross-org bundle::read must be denied");
+        assert!(
+            cross_org
+                .policy_ids
+                .iter()
+                .any(|id| id == "baseline-org-boundary")
+        );
+    }
+
+    // Tasks get no default bundle::read permit unless an org policy grants it.
+    let task_denied = authz.evaluate(&request(
+        task_principal("seven30"),
+        Action::BundleRead,
+        bundle.clone(),
+    ));
+    assert!(!task_denied.allowed);
+
+    // An org forbid overrides the baseline permit.
+    let restricted = authorizer(&[(
+        "deny-bundle-read",
+        r#"forbid(principal == User::"user:bob", action == Action::"bundle::read", resource is Bundle);"#,
+    )]);
+    assert!(
+        !restricted
+            .evaluate(&request(
+                user("seven30", "bob", &[]),
+                Action::BundleRead,
+                bundle.clone(),
+            ))
+            .allowed
+    );
+    assert!(
+        restricted
+            .evaluate(&request(
+                user("seven30", "alice", &["admin"]),
+                Action::BundleRead,
+                bundle,
+            ))
+            .allowed
+    );
 }
 
 #[test]

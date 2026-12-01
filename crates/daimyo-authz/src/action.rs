@@ -38,6 +38,8 @@ pub enum Action {
     WorkflowUpdate,
     /// `workflow::delete` — delete a workflow definition inside a project.
     WorkflowDelete,
+    /// `bundle::read` — read a config bundle inside an organization.
+    BundleRead,
     /// `bundle::create` — create a config bundle inside an organization.
     BundleCreate,
     /// `bundle::update` — update a config bundle inside an organization.
@@ -134,6 +136,7 @@ impl Action {
             Self::WorkflowCreate => "workflow::create",
             Self::WorkflowUpdate => "workflow::update",
             Self::WorkflowDelete => "workflow::delete",
+            Self::BundleRead => "bundle::read",
             Self::BundleCreate => "bundle::create",
             Self::BundleUpdate => "bundle::update",
             Self::BundleDelete => "bundle::delete",
