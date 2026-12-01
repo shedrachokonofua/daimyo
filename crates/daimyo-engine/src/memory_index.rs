@@ -397,6 +397,22 @@ pub(crate) async fn read_object_in(
         .map_err(unavailable)
 }
 
+/// Reads one archived JSON Lines object of the org bucket as plain text,
+/// compressed or written before compression (§15.1); `None` when it is absent.
+pub(crate) async fn read_jsonl_in(
+    deps: &EngineDeps,
+    org: &OrgName,
+    key: &str,
+) -> Result<Option<Bytes>, Problem> {
+    let archive = deps
+        .archive
+        .as_ref()
+        .ok_or_else(|| Problem::new(ProblemKind::Unavailable).with_detail(NO_STORAGE))?;
+    daimyo_archive::read_jsonl(archive.stores(), &org_bucket(deps, org).await?, key)
+        .await
+        .map_err(unavailable)
+}
+
 /// The org's bucket and the object store that serves it (§15.1).
 pub(crate) async fn org_objects(
     deps: &EngineDeps,

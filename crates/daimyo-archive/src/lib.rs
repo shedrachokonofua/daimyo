@@ -17,12 +17,12 @@ mod session;
 mod store;
 mod workspace;
 
-pub use archive::{DatasetMeta, MAX_ARTIFACT_BYTES, TaskArchive, validate_name};
+pub use archive::{DatasetMeta, MAX_ARTIFACT_BYTES, TaskArchive, read_jsonl, validate_name};
 pub use audit::{AuditExporter, ExportReport};
 pub use error::{ArchiveError, Result};
 pub use record::{
-    ArchiveRef, ArchivedGrant, ArchivedRevision, ArchivedTurn, ArtifactRef, Cost, SessionRecord,
-    TaskKey, TaskRecord, Timings, events_key,
+    ArchiveRef, ArchivedGrant, ArchivedRevision, ArchivedTurn, ArtifactRef, Cost, JSONL_ZST,
+    SessionRecord, TaskKey, TaskRecord, Timings, events_key,
 };
 pub use session::{
     DEFAULT_PRESIGN_TTL, MAX_WORKSPACE_BYTES, SessionWorkspace, session_workspace_key,

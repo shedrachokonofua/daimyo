@@ -232,7 +232,7 @@ pub async fn publish_batch(
             }
         }
     }
-    outbox::mark_published(&mut tx, &published).await?;
+    outbox::delete_published(&mut tx, &published).await?;
     tx.commit()
         .await
         .map_err(|err| Error::Store(daimyo_store::StoreError::Sql(err)))?;

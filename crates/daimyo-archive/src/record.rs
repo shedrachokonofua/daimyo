@@ -197,13 +197,27 @@ fn prefix_of(
     )
 }
 
-/// The key of a task's archived `events.jsonl` (§15.1), from what the
+/// The key of a task's archived `events.jsonl.zst` (§15.1), from what the
 /// task's row holds, for a reader that has the row and not the record.
 pub fn events_key(project: &str, agent: &str, task: &str, created_at: DateTime<Utc>) -> String {
     format!(
-        "{}/events.jsonl",
+        "{}/events.{JSONL_ZST}",
         prefix_of(project, agent, task, created_at)
     )
+}
+
+/// The extension of an archived JSON Lines object: zstd-compressed, about a
+/// tenth of the plain text (§15.1). Archives written before compression hold
+/// the plain `.jsonl` instead; [`crate::archive::read_jsonl`] reads either.
+pub const JSONL_ZST: &str = "jsonl.zst";
+
+/// The zstd level archived JSON Lines are written at: most of level 19's
+/// ratio on event text at a fraction of its CPU.
+const JSONL_ZSTD_LEVEL: i32 = 9;
+
+/// `text`, JSON Lines, compressed as the archive stores it.
+pub(crate) fn compress_jsonl(text: &str) -> std::io::Result<bytes::Bytes> {
+    zstd::bulk::compress(text.as_bytes(), JSONL_ZSTD_LEVEL).map(bytes::Bytes::from)
 }
 
 /// One turn as a session's archive lists it (§11a.3).
@@ -284,9 +298,9 @@ pub(crate) fn artifact_key(key: &TaskKey, name: &str) -> String {
     format!("{}/artifacts/{name}", task_prefix(key))
 }
 
-/// The audit export key for one UTC day: `audit/<yyyy>/<mm>/<dd>.jsonl`.
+/// The audit export key for one UTC day: `audit/<yyyy>/<mm>/<dd>.jsonl.zst`.
 pub(crate) fn audit_key(day: NaiveDate) -> String {
-    format!("audit/{}.jsonl", day.format("%Y/%m/%d"))
+    format!("audit/{}.{JSONL_ZST}", day.format("%Y/%m/%d"))
 }
 
 /// Serializes `events` as JSON Lines, one CloudEvent per line.

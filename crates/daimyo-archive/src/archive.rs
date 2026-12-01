@@ -15,8 +15,8 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{ArchiveError, Result};
 use crate::record::{
-    ArchiveRef, ArtifactRef, SessionRecord, TaskKey, TaskRecord, artifact_key, events_jsonl,
-    task_prefix,
+    ArchiveRef, ArtifactRef, JSONL_ZST, SessionRecord, TaskKey, TaskRecord, artifact_key,
+    compress_jsonl, events_jsonl, task_prefix,
 };
 use crate::store::ObjectStores;
 
@@ -54,7 +54,7 @@ impl TaskArchive {
     /// Writes the task's archive and returns where it landed.
     ///
     /// Layout: `tasks/<project>/<agent>/<yyyy>/<mm>/<task_id>/` holding
-    /// `task.json`, `events.jsonl`, `input.json` and `result.json`.
+    /// `task.json`, `events.jsonl.zst`, `input.json` and `result.json`.
     pub async fn write(
         &self,
         bucket: &str,
@@ -67,8 +67,8 @@ impl TaskArchive {
         put_json(&store, &format!("{prefix}/task.json"), record).await?;
         put_bytes(
             &store,
-            &format!("{prefix}/events.jsonl"),
-            Bytes::from(events_jsonl(events)?),
+            &format!("{prefix}/events.{JSONL_ZST}"),
+            compress_jsonl(&events_jsonl(events)?)?,
         )
         .await?;
         put_json(&store, &format!("{prefix}/input.json"), &record.input).await?;
@@ -88,9 +88,9 @@ impl TaskArchive {
     /// Writes a closed session's archive and returns where it landed (§15.1).
     ///
     /// Layout: `sessions/<project>/<agent>/<yyyy>/<mm>/<session_id>/` holding
-    /// `session.json` (the record) and `transcript.jsonl` (every event across
-    /// the turns, in session order). Each turn's own archive stays under its
-    /// task prefix.
+    /// `session.json` (the record) and `transcript.jsonl.zst` (every event
+    /// across the turns, in session order). Each turn's own archive stays
+    /// under its task prefix.
     pub async fn write_session(
         &self,
         bucket: &str,
@@ -102,8 +102,8 @@ impl TaskArchive {
         put_json(&store, &format!("{prefix}/session.json"), record).await?;
         put_bytes(
             &store,
-            &format!("{prefix}/transcript.jsonl"),
-            Bytes::from(events_jsonl(transcript)?),
+            &format!("{prefix}/transcript.{JSONL_ZST}"),
+            compress_jsonl(&events_jsonl(transcript)?)?,
         )
         .await?;
         Ok(ArchiveRef {
@@ -357,6 +357,22 @@ pub async fn read_object(stores: &ObjectStores, bucket: &str, key: &str) -> Resu
         Ok(data) => Ok(Some(data.bytes().await?)),
         Err(error) if matches!(&error, object_store::Error::NotFound { .. }) => Ok(None),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Reads an archived JSON Lines object as plain text; `None` when it does not
+/// exist. `key` names the compressed `.jsonl.zst` object; an archive written
+/// before compression holds the plain `.jsonl` beside it, read when the
+/// compressed one is absent.
+pub async fn read_jsonl(stores: &ObjectStores, bucket: &str, key: &str) -> Result<Option<Bytes>> {
+    if let Some(compressed) = read_object(stores, bucket, key).await? {
+        return Ok(Some(Bytes::from(zstd::stream::decode_all(
+            &compressed[..],
+        )?)));
+    }
+    match key.strip_suffix(".zst") {
+        Some(plain) => read_object(stores, bucket, plain).await,
+        None => Ok(None),
     }
 }
 

@@ -533,15 +533,26 @@ async fn outbox_row_is_published_once_across_a_crash() {
         tx.commit().await.expect("commit");
     }
 
-    // First publish acks and marks the row. Unmarking it replays the crash
-    // between the ack and the mark committing.
+    // First publish acks and deletes the row. Committing the same event again
+    // replays a crash between the ack and the delete: the row comes back.
     let published = publish_batch(&store, &nats, None).await.expect("publish");
     assert_eq!(published, 1);
     assert!(unpublished(&store).await.is_empty());
-
     {
         let mut tx = store.engine_tx().await.expect("tx");
-        outbox::unmark_all(&mut tx).await.expect("unmark");
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("count");
+        assert_eq!(left, 0, "a published row leaves the outbox");
+        outbox::insert(
+            &mut tx,
+            org.as_str(),
+            &subject,
+            &serde_json::to_value(&event).unwrap(),
+        )
+        .await
+        .expect("insert again");
         tx.commit().await.expect("commit");
     }
     let republished = publish_batch(&store, &nats, None).await.expect("republish");

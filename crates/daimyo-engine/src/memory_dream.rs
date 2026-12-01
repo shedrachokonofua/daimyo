@@ -43,7 +43,7 @@ use crate::memory::{
     delete_in_namespace, requested_namespace, restore_in_namespace, task_context, task_mount,
     write_in_namespace,
 };
-use crate::memory_index::{org_objects, read_object_in, version_body};
+use crate::memory_index::{org_objects, read_jsonl_in, read_object_in, version_body};
 use crate::memory_transcript::{asked, turn_text, without_shared_opening};
 use crate::view::CreateTask;
 
@@ -2231,7 +2231,7 @@ async fn write_conversations(
         let mut previous: Option<String> = None;
         let mut shown = 0usize;
         for turn in &turns {
-            let Some(body) = read_object_in(deps, org, &turn.key).await? else {
+            let Some(body) = read_jsonl_in(deps, org, &turn.key).await? else {
                 warn!(key = %turn.key, "a finished turn has no archived transcript; the dream reads on without it");
                 continue;
             };

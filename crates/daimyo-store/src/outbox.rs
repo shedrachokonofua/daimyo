@@ -1,4 +1,9 @@
 //! Queries over the `outbox` table (§8.1).
+//!
+//! The outbox is a queue, not a log: a row lives until JetStream acknowledges
+//! its event, then it is deleted. The event itself stays in its own table
+//! (`task_events`, `audit`, …) and in the stream, so nothing reads a row once
+//! it is published (§12.2).
 
 use std::time::Duration;
 
@@ -11,7 +16,7 @@ use crate::error::Result;
 /// A committed event awaiting publication to JetStream.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutboxRow {
-    /// Row id, used as the publication cursor.
+    /// Row id; rows are published in id order.
     pub id: i64,
     /// Org the event belongs to.
     pub org_id: String,
@@ -72,15 +77,16 @@ pub async fn get(conn: &mut PgConnection, id: i64) -> Result<Option<OutboxRow>> 
     Ok(row)
 }
 
-/// Marks rows published once JetStream acknowledged them (§12.2).
-pub async fn mark_published(conn: &mut PgConnection, ids: &[i64]) -> Result<()> {
+/// Deletes rows once JetStream acknowledged them (§12.2). A crash between the
+/// ack and this delete leaves the row, which the next pass publishes again;
+/// JetStream drops the repeat by its `Nats-Msg-Id`.
+pub async fn delete_published(conn: &mut PgConnection, ids: &[i64]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
     sqlx::query!(
         r#"
-        UPDATE outbox
-        SET published_at = now()
+        DELETE FROM outbox
         WHERE id = ANY($1::bigint[])
         "#,
         ids
@@ -174,15 +180,6 @@ pub async fn insert(
     .fetch_one(conn)
     .await?;
     Ok(id)
-}
-
-/// Clears `published_at` on every row, so a test can replay a crash between
-/// the JetStream ack and the mark.
-pub async fn unmark_all(conn: &mut PgConnection) -> Result<()> {
-    sqlx::query!("UPDATE outbox SET published_at = NULL")
-        .execute(conn)
-        .await?;
-    Ok(())
 }
 
 /// Makes every backing-off row due now, so a test can replay a retry without

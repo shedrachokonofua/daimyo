@@ -5,6 +5,37 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Outbox rows deleted on publish; compressed archives (no migrations)
+
+Branch `feat/outbox-delete-zstd-archives`, 2026-12-01. SPEC-0001 §6.5,
+§12.2, §15.1, §15.2. The outbox publisher now deletes each row JetStream
+acknowledged instead of setting `published_at`, so the table holds only
+events still to publish. On aether it had kept every event since 2026-10-09
+(about 10M rows, 11 GB, half the database) and filled the volume on
+2026-11-28. Task `events.jsonl`, session `transcript.jsonl` and the daily
+audit export are written zstd-compressed as `*.jsonl.zst`, about a tenth of
+the plain size; the dream reads either name, so older archives stay readable.
+
+After the server rolls, delete the rows published before it, walking the
+primary key in ranges so each transaction is small and nothing rescans rows
+already deleted, as the database owner on the primary:
+
+```sh
+kubectl -n daimyo-system exec <primary> -c postgres -- psql -U postgres -d daimyo -c "
+DO \$\$ DECLARE lo bigint; hi bigint; BEGIN
+  SELECT min(id), max(id) INTO lo, hi FROM outbox;
+  WHILE lo <= hi LOOP
+    DELETE FROM outbox WHERE id >= lo AND id < lo + 20000 AND published_at IS NOT NULL;
+    COMMIT;
+    lo := lo + 20000;
+  END LOOP;
+END \$\$;"
+kubectl -n daimyo-system exec <primary> -c postgres -- psql -U postgres -d daimyo -c "VACUUM (ANALYZE) outbox;"
+```
+
+Dead-lettered rows (`dead_at` set) are never published and stay. `VACUUM`
+returns the space to Postgres for reuse; the volume itself does not shrink.
+
 ## Memory stores owned by a person or shared
 
 Released on aether 2026-11-30 at 00:40 UTC (aether `c0ef8364`, `d82f9084`,

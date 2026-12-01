@@ -509,7 +509,9 @@ async fn failed_outbox_rows_back_off_without_hiding_later_rows() {
     let due = outbox::fetch_unpublished(&mut tx, 10).await.expect("fetch");
     let due: Vec<i64> = due.iter().map(|row| row.id).collect();
     assert_eq!(due, vec![first, second], "a due row is retried in id order");
-    outbox::mark_published(&mut tx, &due).await.expect("mark");
+    outbox::delete_published(&mut tx, &due)
+        .await
+        .expect("delete");
     assert!(
         outbox::count_failing_by_org(&mut tx)
             .await

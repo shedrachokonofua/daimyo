@@ -8,7 +8,7 @@ use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 
 use crate::error::Result;
-use crate::record::audit_key;
+use crate::record::{audit_key, compress_jsonl};
 use crate::store::ObjectStores;
 
 /// What one day's export wrote and whether its chain verified.
@@ -48,7 +48,7 @@ impl AuditExporter {
     /// export rolls back and leaves the day for the next attempt.
     ///
     /// The day's records are read with [`audit::list_day`] and written to
-    /// `audit/<yyyy>/<mm>/<dd>.jsonl` whether or not the chain holds: a broken
+    /// `audit/<yyyy>/<mm>/<dd>.jsonl.zst` whether or not the chain holds: a broken
     /// chain is reported in [`ExportReport::broken`], not hidden.
     pub async fn export_day(
         &self,
@@ -82,7 +82,7 @@ impl AuditExporter {
         client
             .put(
                 &Path::from(key.as_str()),
-                bytes::Bytes::from(rows_jsonl(&rows)?).into(),
+                compress_jsonl(&rows_jsonl(&rows)?)?.into(),
             )
             .await?;
 

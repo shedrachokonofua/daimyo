@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use daimyo_archive::{
     ArchiveError, ArchivedGrant, ArchivedRevision, ArchivedTurn, ArtifactRef, AuditExporter, Cost,
     ExportReport, ObjectStores, SessionRecord, StorageConfig, TaskArchive, TaskRecord, Timings,
+    read_jsonl,
 };
 use daimyo_store::Store;
 use daimyo_store::audit::{self, AuditRecord, ChainBreak, Decision};
@@ -189,7 +190,7 @@ async fn write_lays_out_the_task_directory_and_keeps_grant_secrets_out() {
     assert_eq!(
         keys_under(&reference.prefix).await,
         vec![
-            reference.key("events.jsonl"),
+            reference.key("events.jsonl.zst"),
             reference.key("input.json"),
             reference.key("result.json"),
             reference.key("task.json"),
@@ -254,16 +255,24 @@ async fn events_are_one_cloud_event_per_line_in_order() {
         .await
         .expect("write");
 
-    let store = ObjectStores::new(&storage())
+    let stored = ObjectStores::new(&storage())
         .for_bucket(BUCKET)
-        .expect("store");
-    let bytes = store
-        .get(&Path::from(reference.key("events.jsonl")))
+        .expect("store")
+        .get(&Path::from(reference.key("events.jsonl.zst")))
         .await
         .expect("object")
         .bytes()
         .await
         .expect("body");
+    assert_eq!(&stored[..4], b"\x28\xb5\x2f\xfd", "stored zstd-compressed");
+    let bytes = read_jsonl(
+        &ObjectStores::new(&storage()),
+        BUCKET,
+        &reference.key("events.jsonl.zst"),
+    )
+    .await
+    .expect("read")
+    .expect("object");
     let text = String::from_utf8(bytes.to_vec()).expect("utf8");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 3);
@@ -322,7 +331,7 @@ async fn a_closed_session_lays_out_its_record_and_transcript() {
         keys_under(&reference.prefix).await,
         vec![
             reference.key("session.json"),
-            reference.key("transcript.jsonl")
+            reference.key("transcript.jsonl.zst")
         ]
     );
     let stored = read_json(&reference.key("session.json")).await;
@@ -330,16 +339,14 @@ async fn a_closed_session_lays_out_its_record_and_transcript() {
     assert_eq!(stored["turns"][0]["turn"], 1);
     assert_eq!(stored["turns"][0]["task"], task.to_string());
 
-    let store = ObjectStores::new(&storage())
-        .for_bucket(BUCKET)
-        .expect("store");
-    let bytes = store
-        .get(&Path::from(reference.key("transcript.jsonl")))
-        .await
-        .expect("object")
-        .bytes()
-        .await
-        .expect("body");
+    let bytes = read_jsonl(
+        &ObjectStores::new(&storage()),
+        BUCKET,
+        &reference.key("transcript.jsonl.zst"),
+    )
+    .await
+    .expect("read")
+    .expect("object");
     let ids: Vec<String> = String::from_utf8(bytes.to_vec())
         .expect("utf8")
         .lines()
@@ -550,25 +557,44 @@ async fn export_writes_the_days_records_and_verifies_the_chain() {
     assert_eq!(
         report,
         ExportReport {
-            key: format!("audit/{}.jsonl", day.format("%Y/%m/%d")),
+            key: format!("audit/{}.jsonl.zst", day.format("%Y/%m/%d")),
             records: 3,
             broken: None,
         }
     );
 
-    let store = ObjectStores::new(&storage())
-        .for_bucket(BUCKET)
-        .expect("store");
-    let bytes = store
-        .get(&Path::from(report.key.as_str()))
+    let bytes = read_jsonl(&ObjectStores::new(&storage()), BUCKET, &report.key)
         .await
-        .expect("object")
-        .bytes()
-        .await
-        .expect("body");
+        .expect("read")
+        .expect("object");
     let text = String::from_utf8(bytes.to_vec()).expect("utf8");
     assert_eq!(text.lines().count(), 3);
     assert!(text.contains("agent::invoke1"));
+}
+
+/// An archive written before compression holds plain `.jsonl`; reading the
+/// compressed key finds it, so old archives stay readable (§15.1).
+#[tokio::test]
+async fn read_jsonl_falls_back_to_an_archive_written_before_compression() {
+    let stores = ObjectStores::new(&storage());
+    let key = format!("legacy/{}/events.jsonl", TaskId::generate());
+    stores
+        .for_bucket(BUCKET)
+        .expect("store")
+        .put(
+            &Path::from(key.as_str()),
+            Bytes::from_static(b"{\"a\":1}\n").into(),
+        )
+        .await
+        .expect("put");
+    let read = read_jsonl(&stores, BUCKET, &format!("{key}.zst"))
+        .await
+        .expect("read");
+    assert_eq!(read.as_deref(), Some(&b"{\"a\":1}\n"[..]));
+    let missing = read_jsonl(&stores, BUCKET, "legacy/none/events.jsonl.zst")
+        .await
+        .expect("read");
+    assert_eq!(missing, None);
 }
 
 #[tokio::test]

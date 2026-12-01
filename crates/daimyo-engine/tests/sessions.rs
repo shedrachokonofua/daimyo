@@ -4537,11 +4537,13 @@ async fn a_closed_session_is_archived_with_its_transcript() {
     assert_eq!(record["turns"][0]["task"], task.to_string());
     assert_eq!(record["turns"][0]["state"], "canceled");
 
-    let transcript: Vec<CloudEvent> = String::from_utf8(read("transcript.jsonl").await.to_vec())
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let compressed = read("transcript.jsonl.zst").await;
+    let transcript: Vec<CloudEvent> =
+        String::from_utf8(zstd::stream::decode_all(&compressed[..]).expect("zstd"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
     let streamed = replay(&harness, &created.id, None).await;
     assert_eq!(transcript, streamed, "the transcript is the session stream");
     assert_eq!(transcript.last().unwrap().data["state"], "closed");

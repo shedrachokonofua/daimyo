@@ -15,7 +15,7 @@ pub const LIMITS_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// How long `TRIGGERS` keeps an unacknowledged message (§12.2).
 pub const TRIGGERS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// JetStream deduplicates republishes of the same `Nats-Msg-Id` for at least
-/// this long, covering a crash between publish and `mark_published` (§12.2).
+/// this long, covering a crash between publish and `delete_published` (§12.2).
 pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(2 * 60);
 /// `TRIGGERS` deduplicates message ids this long: longer than the 10 minutes
 /// a signed webhook timestamp stays acceptable, so a replayed webhook delivery
