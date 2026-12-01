@@ -9218,6 +9218,176 @@ async fn corrupt_journal_restore_with_older_or_unproven_snapshot_fails_cold_with
     }
 }
 
+struct SpecRecordingBackend {
+    inner: FakeBackend,
+    specs: parking_lot::Mutex<Vec<LaunchSpec>>,
+}
+
+#[async_trait]
+impl Backend for SpecRecordingBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.specs.lock().push(spec.clone());
+        self.inner.start(spec).await
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, args, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+async fn multi_increment_journal_fixture(
+    snapshot_position: Option<(u64, u64, u64)>,
+    snapshot_bytes: i64,
+) -> (
+    Harness,
+    Arc<EngineDeps>,
+    SessionId,
+    Arc<SpecRecordingBackend>,
+    String,
+) {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let created = harness
+        .sessions()
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let prefix = daimyo_archive::journal::session_prefix(PROJECT, AGENT, created.id.as_str());
+    let base_key = format!("{prefix}state/base-3.tar.zst");
+    let inc1_key = format!("{prefix}state/inc-3-1.tar.zst");
+    let inc2_key = format!("{prefix}state/inc-3-2.tar.zst");
+    let snapshot_key = format!(
+        "sessions/{PROJECT}/{AGENT}/{}/workspace-2.tar.zst",
+        created.id
+    );
+    let backend = Arc::new(SpecRecordingBackend {
+        inner: FakeBackend::new(),
+        specs: parking_lot::Mutex::new(Vec::new()),
+    });
+    let deps = deps_with(&harness, backend.clone(), true).await;
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let manifest = json!({
+        "version": 1,
+        "lastSequence": 12,
+        "segments": [],
+        "chains": [{
+            "generation": 3,
+            "base": {"key": base_key, "bytes": 10_000, "sha256": "00"},
+            "increments": [
+                {"key": inc1_key, "bytes": 15_000, "sha256": "01"},
+                {"key": inc2_key, "bytes": 15_000, "sha256": "02"}
+            ]
+        }],
+        "updated": "2026-10-13T00:00:00Z"
+    });
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(5);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "saved.txt", &b"saved"[..])
+        .unwrap();
+    let complete_snapshot = zstd::stream::encode_all(&tar.into_inner().unwrap()[..], 1).unwrap();
+    for (key, body) in [
+        (
+            format!("{prefix}manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        ),
+        (snapshot_key.clone(), complete_snapshot),
+    ] {
+        daimyo_archive::journal::write_object(
+            &stores,
+            "daimyo-dev",
+            &key,
+            bytes::Bytes::from(body),
+        )
+        .await
+        .unwrap();
+    }
+    let manifest: daimyo_archive::journal::Manifest = serde_json::from_value(manifest).unwrap();
+    let watermark = snapshot_position.map(|(last_sequence, generation, increments)| {
+        let mut position = manifest.committed_position().unwrap();
+        position.last_sequence = last_sequence;
+        position.generation = generation;
+        position.increments = increments;
+        json!({"workspace": snapshot_key, "position": position})
+    });
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET workspace_ref = $2, workspace_bytes = $3, workspace_journal_position = $4 WHERE id = $1")
+        .bind(created.id.as_str())
+        .bind(&snapshot_key)
+        .bind(snapshot_bytes)
+        .bind(watermark)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    (harness, deps, created.id, backend, snapshot_key)
+}
+
+#[tokio::test]
+async fn cold_resume_prefers_smaller_covering_snapshot_over_multi_increment_journal() {
+    let (harness, deps, session, backend, snapshot) =
+        multi_increment_journal_fixture(Some((12, 3, 2)), 12_000).await;
+    let (engine, shutdown) = start(deps.clone());
+    let turns = until_turn(&harness, &session, |turn| turn.state.is_terminal()).await;
+    assert_eq!(turns[0].state, TaskState::Succeeded, "{turns:?}");
+    {
+        let specs = backend.specs.lock();
+        assert_eq!(specs.len(), 1, "single direct launch via covering snapshot");
+        assert!(
+            specs[0].journal_restore.is_none(),
+            "stale multi-increment journal chain should be bypassed"
+        );
+        assert!(
+            specs[0]
+                .restore
+                .as_ref()
+                .expect("covering snapshot restore URL")
+                .path()
+                .ends_with(&snapshot)
+        );
+    }
+    shutdown.cancel();
+    engine.await.unwrap();
+}
+
+#[tokio::test]
+async fn cold_resume_keeps_journal_when_snapshot_does_not_cover_latest_increments() {
+    let (harness, deps, session, backend, _snapshot) =
+        multi_increment_journal_fixture(Some((12, 3, 1)), 12_000).await;
+    let (engine, shutdown) = start(deps.clone());
+    let turns = until_turn(&harness, &session, |turn| turn.state.is_terminal()).await;
+    assert_eq!(turns[0].state, TaskState::Succeeded, "{turns:?}");
+    {
+        let specs = backend.specs.lock();
+        assert_eq!(specs.len(), 1);
+        assert!(
+            specs[0].journal_restore.is_some(),
+            "lagging snapshot must not bypass newer journal increments"
+        );
+        assert!(specs[0].restore.is_none());
+    }
+    shutdown.cancel();
+    engine.await.unwrap();
+}
+
 /// Rewind, edit and branch of a session (§11a.7).
 ///
 /// The journal is written the way the fork test writes one: objects in the

@@ -2000,7 +2000,9 @@ impl Turn {
             }))
             .policy_hook(policy)
             .event_sink(Arc::new(
-                Events::new(events_tx, run.jobs.clone()).with_checkpoints(checkpoint_tx),
+                Events::new(events_tx, run.jobs.clone())
+                    .with_checkpoints(checkpoint_tx)
+                    .with_work_dir(run.dirs.work.clone()),
             ))
             .git_remote(Arc::new(GrantGit::new(
                 run.grants.clone(),

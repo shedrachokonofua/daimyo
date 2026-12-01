@@ -59,6 +59,21 @@ pub fn build_contract_tool_result(
     output: &str,
     blocks: &[ContentBlock],
 ) -> (Option<Value>, bool) {
+    build_contract_tool_result_with_work(is_full, output, blocks, None)
+}
+
+/// Variant of [`build_contract_tool_result`] that resolves compact
+/// `ContentBlock::ImageRef` blocks from `work/.molecule/blobs/<sha256>` when
+/// the image fits the contract event byte limit (preserving UI screenshot
+/// previews for MCP/subagent tool results).
+pub fn build_contract_tool_result_with_work(
+    is_full: bool,
+    output: &str,
+    blocks: &[ContentBlock],
+    work: Option<&Path>,
+) -> (Option<Value>, bool) {
+    use base64::Engine as _;
+
     let limit = if is_full {
         MCP_RESULT_LIMIT
     } else {
@@ -79,6 +94,30 @@ pub fn build_contract_tool_result(
                     "data": img.data_base64,
                     "mimeType": img.mime_type,
                 })),
+                ContentBlock::ImageRef(img_ref) => {
+                    let b64_estimate = (img_ref.bytes as usize).saturating_mul(4) / 3;
+                    let resolved = if is_full && b64_estimate < limit {
+                        work.and_then(|dir| {
+                            molecule_host::blobs::load_workspace_blob(dir, &img_ref.sha256)
+                                .ok()
+                                .flatten()
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(bytes) = resolved {
+                        items.push(json!({
+                            "type": "image",
+                            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                            "mimeType": img_ref.mime_type,
+                        }));
+                    } else {
+                        items.push(json!({
+                            "type": "text",
+                            "text": format!("[image: {} ({} bytes)]", img_ref.mime_type, img_ref.bytes),
+                        }));
+                    }
+                }
                 ContentBlock::Audio(aud) => items.push(json!({
                     "type": "text",
                     "text": format!("[audio: {} ({} base64 chars)]", aud.mime_type, aud.data_base64.len()),
@@ -192,5 +231,46 @@ mod tests {
         let text = val.unwrap()[0]["text"].as_str().unwrap().to_owned();
         assert!(text.ends_with("-TAIL-MARKER"));
         assert!(!text.contains("HEAD-MARKER"));
+    }
+
+    #[test]
+    fn image_ref_resolves_for_compact_mcp_results_and_summarizes_for_builtins() {
+        let dir = std::env::temp_dir().join(format!("daimyo-mcp-ext-{}", ulid::Ulid::generate()));
+        let blobs = dir.join(molecule_host::blobs::BLOB_DIR_REL);
+        std::fs::create_dir_all(&blobs).unwrap();
+        let sha = "a".repeat(64);
+        let payload = b"RIFF\x10\x00\x00\x00WEBPVP8 ";
+        std::fs::write(blobs.join(&sha), payload).unwrap();
+
+        let block = ContentBlock::ImageRef(molecule_host::hooks::ImageRefBlock {
+            mime_type: "image/webp".to_owned(),
+            sha256: sha,
+            bytes: payload.len() as u64,
+        });
+
+        let (mcp_val, mcp_trunc) = build_contract_tool_result_with_work(
+            true,
+            "",
+            std::slice::from_ref(&block),
+            Some(&dir),
+        );
+        assert!(!mcp_trunc);
+        let mcp_items = mcp_val.unwrap();
+        assert_eq!(mcp_items[0]["type"], "image");
+        assert_eq!(mcp_items[0]["mimeType"], "image/webp");
+        assert!(!mcp_items[0]["data"].as_str().unwrap().is_empty());
+
+        let (builtin_val, _) =
+            build_contract_tool_result_with_work(false, "", &[block], Some(&dir));
+        let builtin_items = builtin_val.unwrap();
+        assert_eq!(builtin_items[0]["type"], "text");
+        assert!(
+            builtin_items[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("image/webp")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

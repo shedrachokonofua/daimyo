@@ -916,18 +916,55 @@ impl Guard {
         // to the backend call, `total` to the pod being ready.
         let launch_started = Instant::now();
         let journal_manifest = self.journal_manifest().await;
-        let journal_restore = match &journal_manifest {
-            Some(manifest) => {
-                crate::journal::restore(
-                    &self.deps,
-                    &self.bucket().await?,
-                    &self.journal_prefix(),
-                    manifest,
-                )
-                .await
+        // On a normal cold resume (no in-flight turn recovery), when a session's
+        // journal chain has accumulated increments and a proven covering cold
+        // snapshot (`workspace-N.tar.zst`) is strictly smaller than the full
+        // chain, restore that single clean snapshot instead of downloading and
+        // replaying stale increments. The next workspace write will open a new
+        // compacted base generation automatically.
+        let mut restore = None;
+        let mut journal_restore = None;
+        if self.resume_turn.is_none()
+            && let Some(manifest) = journal_manifest.as_ref()
+            && let Some(chain) = manifest.restore_chain()
+            && !chain.increments.is_empty()
+        {
+            let chain_bytes = chain.base.bytes.saturating_add(
+                chain
+                    .increments
+                    .iter()
+                    .map(|increment| increment.bytes)
+                    .sum::<u64>(),
+            );
+            let snapshot_bytes = self.row.workspace_bytes.unwrap_or(0);
+            if snapshot_bytes > 0
+                && (snapshot_bytes as u64) < chain_bytes
+                && let Some(url) = self.covered_snapshot().await?
+            {
+                tracing::info!(
+                    session = %self.row.id,
+                    chain_bytes,
+                    chain_increments = chain.increments.len(),
+                    snapshot_bytes,
+                    "preferring proven covering cold snapshot over multi-increment journal chain",
+                );
+                restore = Some(url);
             }
-            None => None,
-        };
+        }
+        if restore.is_none() {
+            journal_restore = match &journal_manifest {
+                Some(manifest) => {
+                    crate::journal::restore(
+                        &self.deps,
+                        &self.bucket().await?,
+                        &self.journal_prefix(),
+                        manifest,
+                    )
+                    .await
+                }
+                None => None,
+            };
+        }
         if let Some(turn) = self.resume_turn.clone() {
             match self
                 .resume_context(&turn, journal_manifest.as_ref())
@@ -947,11 +984,9 @@ impl Guard {
         }
         // A fork restores its copied journal chain; otherwise the saved
         // workspace snapshot remains the cold path (§11a.2, §8.7).
-        let restore = if journal_restore.is_some() {
-            None
-        } else {
-            self.restore_url().await?
-        };
+        if restore.is_none() && journal_restore.is_none() {
+            restore = self.restore_url().await?;
+        }
         let resumed = restore.is_some() || journal_restore.is_some();
         // A cold→hot transition this supervisor is the first to serve
         // starts the cold-resume span (§15.4): the stamp names when the

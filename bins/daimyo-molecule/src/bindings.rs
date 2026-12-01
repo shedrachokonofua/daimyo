@@ -40,7 +40,7 @@ use crate::artifacts::{
 use crate::grants::{Current, GrantsCell};
 use crate::mcp_cache::{McpScope, McpToolCache};
 use crate::mcp_ext::{
-    McpEventHub, PendingMrtr, build_contract_tool_result, rmcp_result_to_tool_output,
+    McpEventHub, PendingMrtr, build_contract_tool_result_with_work, rmcp_result_to_tool_output,
     save_pending_mrtr,
 };
 
@@ -1256,6 +1256,7 @@ pub struct Events {
     jobs: Option<molecule_host::jobs::SessionJobs>,
     call_names: std::sync::Mutex<HashMap<String, String>>,
     checkpoint_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    work_dir: Option<std::path::PathBuf>,
 }
 
 impl Events {
@@ -1269,12 +1270,20 @@ impl Events {
             jobs,
             call_names: std::sync::Mutex::new(HashMap::new()),
             checkpoint_tx: None,
+            work_dir: None,
         }
     }
 
     /// Attaches a channel receiving mid-turn `Event::Checkpoint` snapshots.
     pub fn with_checkpoints(mut self, tx: mpsc::UnboundedSender<Vec<u8>>) -> Self {
         self.checkpoint_tx = Some(tx);
+        self
+    }
+
+    /// Attaches the run workspace directory so compact `ImageRef` tool blocks
+    /// can be resolved back into inline preview images within the event budget.
+    pub fn with_work_dir(mut self, work_dir: std::path::PathBuf) -> Self {
+        self.work_dir = Some(work_dir);
         self
     }
 }
@@ -1322,7 +1331,7 @@ impl EventSink for Events {
             }
             _ => false,
         };
-        if let Some(mapped) = map_event_with_scope(event, is_full) {
+        if let Some(mapped) = map_event_with_scope(event, is_full, self.work_dir.as_deref()) {
             let _ = self.tx.send(mapped);
         }
     }
@@ -1340,10 +1349,14 @@ fn event_text(event: &Event) -> Option<String> {
 /// for what the contract does not carry (usage: spend comes from LiteLLM;
 /// checkpoints: persisted directly by the runner).
 pub fn map_event(event: Event) -> Option<AgentEvent> {
-    map_event_with_scope(event, true)
+    map_event_with_scope(event, true, None)
 }
 
-fn map_event_with_scope(event: Event, is_full_tool_result: bool) -> Option<AgentEvent> {
+fn map_event_with_scope(
+    event: Event,
+    is_full_tool_result: bool,
+    work_dir: Option<&std::path::Path>,
+) -> Option<AgentEvent> {
     Some(match event {
         Event::Text(text) => AgentEvent::Text {
             text: text.text,
@@ -1383,8 +1396,12 @@ fn map_event_with_scope(event: Event, is_full_tool_result: bool) -> Option<Agent
             }
         }
         Event::ToolResult(result) => {
-            let (full_result, result_truncated) =
-                build_contract_tool_result(is_full_tool_result, &result.output, &result.blocks);
+            let (full_result, result_truncated) = build_contract_tool_result_with_work(
+                is_full_tool_result,
+                &result.output,
+                &result.blocks,
+                work_dir,
+            );
             AgentEvent::ToolResult {
                 id: result.id,
                 ok: !result.is_error,

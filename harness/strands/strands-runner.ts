@@ -56,6 +56,7 @@ import {
   type ToolStreamGenerator,
 } from "@strands-agents/sdk";
 import { OpenAIModel } from "@strands-agents/sdk/models/openai";
+import { normalizeMessagesImages, normalizeToolResultImages } from "./image-normalize.ts";
 import { enrichStrandsToolResult } from "./result-enrich.ts";
 
 import {
@@ -1305,9 +1306,10 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
       }
       const toolName = context.toolUse.name;
       const isMcp = mcp.toolNames.has(toolName) || toolName === MCP_CALL_TOOL_NAME;
+      const normalized = await normalizeToolResultImages(execResult.result);
       return {
         ...execResult,
-        result: enrichStrandsToolResult(execResult.result, {
+        result: enrichStrandsToolResult(normalized, {
           toolName,
           input: context.toolUse.input,
           isMcp,
@@ -1316,10 +1318,12 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
       };
     });
 
-    // Chunked image eviction so browser loops keep a stable prompt-cache prefix.
-    strandsAgent.addMiddleware(InvokeModelStage.Input, (context) => ({
+    // Normalize any un-normalized images (e.g. user attachments or resumed
+    // sessions) and apply chunked image eviction so browser loops keep a stable
+    // prompt-cache prefix.
+    strandsAgent.addMiddleware(InvokeModelStage.Input, async (context) => ({
       ...context,
-      messages: evictImagesInChunks(context.messages, imageBudget),
+      messages: await normalizeMessagesImages(evictImagesInChunks(context.messages, imageBudget)),
     }));
 
     return strandsAgent;
