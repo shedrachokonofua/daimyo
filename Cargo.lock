@@ -1421,6 +1421,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.13.5",
  "rmcp",
+ "rust_decimal",
  "rustls",
  "schemars 1.2.2",
  "serde",

@@ -280,6 +280,9 @@ pub struct TaskView {
     /// Optional per-task reasoning effort override admitted on this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Recorded spend of this task in USD from the spend ledger, when present.
+    #[serde(default, rename = "costUsd", skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 /// An arbitrary JSON document, for endpoints whose body is not a fixed shape.

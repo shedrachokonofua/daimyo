@@ -691,3 +691,59 @@ async fn migrate_rehashes_rows_from_the_legacy_chain_version() {
         .await
         .expect_err("the trigger is re-enabled");
 }
+
+#[tokio::test]
+async fn ledger_cost_usd_and_batched_costs_usd_return_recorded_spend() {
+    let (_db, owner_url) = fresh_database().await;
+    let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+    let month = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+    // Empty batch returns an empty map without error.
+    assert!(ledger::costs_usd(&mut conn, &[]).await.unwrap().is_empty());
+    assert_eq!(
+        ledger::cost_usd(&mut conn, "task-missing").await.unwrap(),
+        None
+    );
+
+    let row_a = LedgerRow {
+        org: OrgName::new("seven30").unwrap(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: "marrow".to_owned(),
+        task_id: "01J0000000000000000000000A".to_owned(),
+        month,
+        usd: Decimal::new(123456, 6),
+        provisional: false,
+    };
+    let row_b = LedgerRow {
+        task_id: "01J0000000000000000000000B".to_owned(),
+        usd: Decimal::new(5000, 6),
+        provisional: true,
+        ..row_a.clone()
+    };
+    ledger::record(&mut conn, &row_a).await.unwrap();
+    ledger::record(&mut conn, &row_b).await.unwrap();
+
+    assert_eq!(
+        ledger::cost_usd(&mut conn, &row_a.task_id).await.unwrap(),
+        Some(0.123456)
+    );
+    assert_eq!(
+        ledger::cost_usd(&mut conn, &row_b.task_id).await.unwrap(),
+        Some(0.005)
+    );
+
+    let batch = ledger::costs_usd(
+        &mut conn,
+        &[
+            row_a.task_id.clone(),
+            "01J0000000000000000000000C".to_owned(),
+            row_b.task_id.clone(),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch.get(&row_a.task_id).copied(), Some(0.123456));
+    assert_eq!(batch.get(&row_b.task_id).copied(), Some(0.005));
+    assert!(!batch.contains_key("01J0000000000000000000000C"));
+}

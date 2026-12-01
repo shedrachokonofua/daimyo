@@ -174,6 +174,38 @@ pub async fn entry(conn: &mut PgConnection, task_id: &str) -> Result<Option<Ledg
     }))
 }
 
+/// The recorded spend of one task in USD, if it has a ledger row.
+pub async fn cost_usd(conn: &mut PgConnection, task_id: &str) -> Result<Option<f64>> {
+    let usd = sqlx::query_scalar::<_, Decimal>("SELECT usd FROM ledger WHERE task_id = $1")
+        .bind(task_id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(usd.and_then(|amount| amount.to_f64()))
+}
+
+/// Recorded spend in USD for a batch of task ids, keyed by `task_id`.
+///
+/// Uses a single `ANY($1)` query so list endpoints avoid N+1 lookups. Tasks
+/// without a ledger row are omitted from the returned map.
+pub async fn costs_usd(
+    conn: &mut PgConnection,
+    task_ids: &[String],
+) -> Result<std::collections::HashMap<String, f64>> {
+    if task_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, (String, Decimal)>(
+        "SELECT task_id, usd FROM ledger WHERE task_id = ANY($1)",
+    )
+    .bind(task_ids)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(task_id, usd)| Some((task_id, usd.to_f64()?)))
+        .collect())
+}
+
 /// Adds `delta` to a task's spend and settles the row when `settle` (§8.4).
 ///
 /// Only a session turn's figure moves this way. Each reading of the session's

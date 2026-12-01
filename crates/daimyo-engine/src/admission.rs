@@ -859,7 +859,7 @@ impl Admission {
                         continue;
                     }
                 }
-                items.push(view_of(row, &mut tx).await?);
+                items.push(view_of_without_cost(row, &mut tx).await?);
                 if items.len() == limit {
                     next_cursor = Some(row.id.clone());
                     break 'pages;
@@ -869,6 +869,18 @@ impl Admission {
                 break;
             }
             cursor = rows.last().map(|row| row.id.clone());
+        }
+        if !items.is_empty() {
+            let task_ids: Vec<String> = items
+                .iter()
+                .map(|item| item.id.as_str().to_owned())
+                .collect();
+            let costs = daimyo_store::ledger::costs_usd(&mut tx, &task_ids)
+                .await
+                .map_err(unavailable)?;
+            for item in &mut items {
+                item.cost_usd = costs.get(item.id.as_str()).copied();
+            }
         }
         Ok(Page { items, next_cursor })
     }
@@ -1770,8 +1782,14 @@ async fn load_view(conn: &mut PgConnection, task: &TaskId) -> Result<TaskView, P
     view_of(&load_row(conn, task).await?, conn).await
 }
 
-/// The task view, with its grades once it has ended (§6.4).
-async fn view_of(row: &tasks::TaskRow, conn: &mut PgConnection) -> Result<TaskView, Problem> {
+/// The task view with its grades once ended (§6.4), without querying the ledger.
+///
+/// [`Admission::list`] uses this and then populates `cost_usd` in one batched
+/// [`daimyo_store::ledger::costs_usd`] query for the whole page.
+async fn view_of_without_cost(
+    row: &tasks::TaskRow,
+    conn: &mut PgConnection,
+) -> Result<TaskView, Problem> {
     let mut view = TaskView::from_row(row).map_err(row_unreadable)?;
     view.parent_task_id = tasks::parent(conn, &view.id).await.map_err(unavailable)?;
     if row.state.is_terminal()
@@ -1785,6 +1803,15 @@ async fn view_of(row: &tasks::TaskRow, conn: &mut PgConnection) -> Result<TaskVi
             .map(|grade| grade.grade())
             .collect();
     }
+    Ok(view)
+}
+
+/// The task view, with its grades once ended (§6.4) and recorded ledger spend.
+async fn view_of(row: &tasks::TaskRow, conn: &mut PgConnection) -> Result<TaskView, Problem> {
+    let mut view = view_of_without_cost(row, conn).await?;
+    view.cost_usd = daimyo_store::ledger::cost_usd(conn, &row.id)
+        .await
+        .map_err(unavailable)?;
     Ok(view)
 }
 

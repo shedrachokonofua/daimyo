@@ -575,6 +575,7 @@ pub(super) fn task_doc(view: &TaskView) -> TaskDoc {
         parent_task_id: view.parent_task_id.clone(),
         model: view.model.clone(),
         reasoning_effort: view.reasoning_effort.clone(),
+        cost_usd: view.cost_usd,
     }
 }
 
@@ -608,5 +609,52 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         assert!(parse_id_filter::<TaskId>(Some(&too_many), "task").is_err());
+    }
+
+    #[test]
+    fn task_view_serializes_cost_usd_only_when_present() {
+        let now = chrono::Utc::now();
+        let mut view = TaskView {
+            id: TaskId::generate(),
+            parent_task_id: None,
+            org: OrgName::new("seven30").unwrap(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("marrow").unwrap(),
+            operation: OperationName::new("say").unwrap(),
+            revision: daimyo_types::ids::RevisionId::new("r-1").unwrap(),
+            trigger: daimyo_types::task::TriggerInfo::new(TriggerKind::Api, "user:alice"),
+            state: daimyo_types::task::TaskState::Succeeded,
+            failure_reason: None,
+            failure_message: None,
+            result: Some(json!({"ok": true})),
+            blocked: None,
+            created_at: now,
+            updated_at: now,
+            ended_at: Some(now),
+            deadline: now,
+            grades: Vec::new(),
+            endpoint: Some("stable".to_owned()),
+            config_version: 0,
+            fingerprint: None,
+            turn: None,
+            parent_turn: None,
+            model: None,
+            reasoning_effort: None,
+            cost_usd: None,
+        };
+
+        let without_cost = serde_json::to_value(task_doc(&view)).unwrap();
+        assert!(
+            without_cost.get("costUsd").is_none(),
+            "costUsd must be omitted when None: {without_cost}"
+        );
+        let parsed_without: TaskDoc = serde_json::from_value(without_cost).unwrap();
+        assert_eq!(parsed_without.cost_usd, None);
+
+        view.cost_usd = Some(0.0425);
+        let with_cost = serde_json::to_value(task_doc(&view)).unwrap();
+        assert_eq!(with_cost["costUsd"], json!(0.0425));
+        let parsed_with: TaskDoc = serde_json::from_value(with_cost).unwrap();
+        assert_eq!(parsed_with.cost_usd, Some(0.0425));
     }
 }

@@ -4015,7 +4015,13 @@ async fn the_openapi_document_lists_attestation_revocation_and_the_task_fields()
     assert!(paths.contains_key("/v1/orgs/{org}/attestations/{id}:revoke"));
     assert!(paths.contains_key("/v1/orgs/{org}/attestations/{id}"));
     let task = &doc["components"]["schemas"]["TaskView"]["properties"];
-    for field in ["endpoint", "configVersion", "fingerprint", "trigger"] {
+    for field in [
+        "endpoint",
+        "configVersion",
+        "fingerprint",
+        "trigger",
+        "costUsd",
+    ] {
         assert!(
             task.get(field).is_some(),
             "TaskView documents {field}: {task}"
@@ -8556,3 +8562,99 @@ async fn get_bundle_returns_versions_latest_skills_404_and_enforces_bundle_read_
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn task_get_and_list_expose_cost_usd_from_ledger() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+
+    // Create two tasks: one will get a ledger row, the other will not.
+    let create = |key: &str| {
+        let mut req = request(
+            "POST",
+            &tasks_path(),
+            Some(&token),
+            Some(json!({"input": {"text": key}})),
+        );
+        req.headers_mut()
+            .insert("idempotency-key", key.parse().unwrap());
+        req
+    };
+    let first = json_body(fixture.call(create("cost-first")).await).await;
+    let second = json_body(fixture.call(create("cost-second")).await).await;
+    let first_id = first["id"].as_str().unwrap().to_owned();
+    let second_id = second["id"].as_str().unwrap().to_owned();
+
+    // Newly admitted tasks have no ledger row, so costUsd is absent.
+    assert!(first.get("costUsd").is_none(), "{first}");
+    assert!(second.get("costUsd").is_none(), "{second}");
+
+    // Record spend for the first task only.
+    {
+        let mut conn = fixture.store.engine_conn().await.unwrap();
+        daimyo_store::ledger::record(
+            &mut conn,
+            &daimyo_store::ledger::LedgerRow {
+                org: OrgName::new(ORG).unwrap(),
+                project: ProjectName::new(PROJECT).unwrap(),
+                agent: AGENT.to_owned(),
+                task_id: first_id.clone(),
+                month: chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+                usd: rust_decimal::Decimal::new(17500, 6),
+                provisional: false,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // GET /v1/tasks/{id} returns costUsd when recorded and omits it when absent.
+    let got_first = json_body(
+        fixture
+            .call(request(
+                "GET",
+                &format!("/v1/tasks/{first_id}"),
+                Some(&token),
+                None,
+            ))
+            .await,
+    )
+    .await;
+    assert_eq!(got_first["costUsd"], json!(0.0175));
+
+    let got_second = json_body(
+        fixture
+            .call(request(
+                "GET",
+                &format!("/v1/tasks/{second_id}"),
+                Some(&token),
+                None,
+            ))
+            .await,
+    )
+    .await;
+    assert!(got_second.get("costUsd").is_none(), "{got_second}");
+
+    // GET /v1/tasks populates costUsd in a single batched lookup for the page.
+    let listed = json_body(
+        fixture
+            .call(request(
+                "GET",
+                &format!("/v1/tasks?org={ORG}&limit=10"),
+                Some(&token),
+                None,
+            ))
+            .await,
+    )
+    .await;
+    let items = listed["items"].as_array().unwrap();
+    let first_in_list = items
+        .iter()
+        .find(|item| item["id"] == first_id)
+        .expect("first task in list");
+    let second_in_list = items
+        .iter()
+        .find(|item| item["id"] == second_id)
+        .expect("second task in list");
+    assert_eq!(first_in_list["costUsd"], json!(0.0175));
+    assert!(second_in_list.get("costUsd").is_none(), "{second_in_list}");
+}

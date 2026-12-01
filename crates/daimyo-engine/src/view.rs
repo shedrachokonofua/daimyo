@@ -135,6 +135,9 @@ pub struct TaskView {
     /// Optional per-task reasoning effort override admitted on this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Recorded spend of this task in USD from the spend ledger, when present.
+    #[serde(default, rename = "costUsd", skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 impl TaskView {
@@ -186,6 +189,7 @@ impl TaskView {
                 .transpose()?,
             model: row.model.clone(),
             reasoning_effort: row.reasoning_effort.clone(),
+            cost_usd: None,
         })
     }
 }
