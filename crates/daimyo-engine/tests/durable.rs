@@ -350,6 +350,10 @@ struct DurableBackend {
     agents: Mutex<std::collections::HashMap<String, Instance>>,
     grants: Mutex<std::collections::HashMap<String, GrantsFile>>,
     specs: Mutex<std::collections::HashMap<String, Vec<LaunchSpec>>>,
+    /// Every `spec.image` passed to `start`, including rejected attempts.
+    attempted_images: Mutex<Vec<String>>,
+    /// Agent components rejected with `LaunchError::MissingComponent`.
+    missing_components: Mutex<std::collections::HashSet<String>>,
     /// Killed instances a deleted pod still answers for: the URL and the checks left.
     dying: Mutex<std::collections::HashMap<String, (Url, u32)>>,
     fail_starts: AtomicU64,
@@ -410,6 +414,17 @@ impl DurableBackend {
             .cloned()
             .unwrap_or_default()
     }
+
+    fn reject_missing_component(&self, image: impl Into<String>) {
+        self.missing_components
+            .lock()
+            .expect("backend lock")
+            .insert(image.into());
+    }
+
+    fn attempted_images(&self) -> Vec<String> {
+        self.attempted_images.lock().expect("backend lock").clone()
+    }
 }
 
 fn task_of(handle: &Handle) -> Result<String, LaunchError> {
@@ -424,6 +439,26 @@ fn task_of(handle: &Handle) -> Result<String, LaunchError> {
 #[async_trait]
 impl Backend for DurableBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.attempted_images
+            .lock()
+            .expect("backend lock")
+            .push(spec.image.clone());
+        if self
+            .missing_components
+            .lock()
+            .expect("backend lock")
+            .contains(&spec.image)
+        {
+            return Err(LaunchError::MissingComponent {
+                task: spec.target.workload.to_string(),
+                component: spec.image.clone(),
+                timeout: Duration::ZERO,
+                detail: format!(
+                    "no molecule runner holds the agent component {}",
+                    spec.image
+                ),
+            });
+        }
         if self
             .fail_starts
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -661,6 +696,14 @@ impl Rig {
 
     /// Engine dependencies with a broker that can build journal sinks.
     fn deps(&self, lease_ttl: Duration) -> Arc<daimyo_engine::EngineDeps> {
+        self.deps_with_molecule_component(lease_ttl, None)
+    }
+
+    fn deps_with_molecule_component(
+        &self,
+        lease_ttl: Duration,
+        molecule_agent_component: Option<&str>,
+    ) -> Arc<daimyo_engine::EngineDeps> {
         let storage = daimyo_archive::StorageConfig::from_env();
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([self.org.clone()]));
         let issuer = Arc::new(TaskTokenIssuer::new(
@@ -712,6 +755,7 @@ impl Rig {
                 cancel_grace: Duration::from_millis(500),
                 poll_interval: Duration::from_millis(20),
                 adoption_interval: Duration::from_millis(20),
+                molecule_agent_component: molecule_agent_component.map(str::to_owned),
                 ..EngineConfig::default()
             },
             sandbox: None,
@@ -3010,4 +3054,110 @@ async fn molecule_session_turn_deleted_mid_run_resumes_and_completes() {
     assert_eq!(seen.len(), 4);
     assert!(seen[2].task.resume.is_some());
     assert!(seen[3].task.resume.is_none());
+}
+
+/// A Molecule session pinned to a retired agent component falls back to the
+/// server's current pool component once no runner holds the retired digest.
+#[tokio::test]
+async fn molecule_session_falls_back_from_retired_component_to_current_pool_component() {
+    let rig = Rig::new_with_harness(resume_durable(Some(3)), Some(HarnessKind::Molecule)).await;
+    let retired = "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f";
+    let current =
+        "molecule-agent@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    rig.backend.reject_missing_component(retired);
+
+    let deps = rig.deps_with_molecule_component(Duration::from_secs(30), Some(current));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let turn = rig
+        .send_turn(&service, &created.id, json!({"mode": "echo", "turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps);
+    let finished = rig.terminal(&turn).await;
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+
+    assert_eq!(finished.state, TaskState::Succeeded);
+    assert_eq!(rig.backend.attempted_images(), vec![retired, current]);
+    let specs = rig.backend.specs(created.id.as_str());
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].runtime, Runtime::Molecule);
+    assert_eq!(specs[0].image, current);
+}
+
+/// When the pool is missing the *current* molecule component itself, the
+/// session does not loop or silently substitute — it fails `start` naming it.
+#[tokio::test]
+async fn molecule_session_fails_when_current_component_is_missing_from_all_runners() {
+    let rig = Rig::new_with_harness(resume_durable(Some(3)), Some(HarnessKind::Molecule)).await;
+    let current = "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f";
+    rig.backend.reject_missing_component(current);
+
+    let deps = rig.deps_with_molecule_component(Duration::from_secs(30), Some(current));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let turn = rig
+        .send_turn(&service, &created.id, json!({"mode": "echo", "turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps);
+    let finished = rig.terminal(&turn).await;
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+
+    assert_eq!(finished.state, TaskState::Failed);
+    assert_eq!(finished.failure_reason, Some(FailureReason::Start));
+    assert!(
+        finished
+            .failure_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("no molecule runner holds"),
+        "unexpected failure message: {:?}",
+        finished.failure_message
+    );
+    assert!(rig.backend.specs(created.id.as_str()).is_empty());
+}
+
+/// A one-shot Molecule task whose revision pins a retired agent component also
+/// falls back cleanly to the server's current pool component.
+#[tokio::test]
+async fn molecule_task_falls_back_from_retired_component_to_current_pool_component() {
+    let rig = Rig::new_with_harness(resume_durable(Some(3)), Some(HarnessKind::Molecule)).await;
+    let retired = "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f";
+    let current =
+        "molecule-agent@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    rig.backend.reject_missing_component(retired);
+
+    let deps = rig.deps_with_molecule_component(Duration::from_secs(30), Some(current));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &rig.principal(),
+            &rig.request(json!({"mode": "echo", "opportunity": "retired-component"})),
+        )
+        .await
+        .expect("admitted");
+
+    let shutdown = CancellationToken::new();
+    let engine = {
+        let deps = deps.clone();
+        let token = shutdown.clone();
+        tokio::spawn(async move { Engine::new(deps).run(token).await })
+    };
+    let row = rig.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(rig.backend.attempted_images(), vec![retired, current]);
+    let specs = rig.backend.specs(created.id.as_str());
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].runtime, Runtime::Molecule);
+    assert_eq!(specs[0].image, current);
 }

@@ -1080,7 +1080,25 @@ impl Guard {
         )?;
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec).await?;
         let prepared = Instant::now();
-        let (handle, url) = match self.deps.backend.start(&spec).await {
+        let started = match self.deps.backend.start(&spec).await {
+            Err(err @ daimyo_launcher::LaunchError::MissingComponent { .. }) => {
+                if let Some(current) = self.deps.retired_molecule_fallback(&spec) {
+                    warn!(
+                        session = %self.row.id,
+                        revision = %self.pod_revision,
+                        retired = %spec.image,
+                        current,
+                        "no molecule runner holds the session revision's retired agent component; launching on the pool's current component"
+                    );
+                    spec.image = current.to_owned();
+                    self.deps.backend.start(&spec).await
+                } else {
+                    Err(err)
+                }
+            }
+            other => other,
+        };
+        let (handle, url) = match started {
             Ok(started) => started,
             Err(err @ daimyo_launcher::LaunchError::Restore { .. }) => {
                 let fallback = if matches!(&err, daimyo_launcher::LaunchError::Restore { container, .. } if container == "restore-journal")

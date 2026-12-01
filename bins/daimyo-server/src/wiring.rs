@@ -174,6 +174,11 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                     .get(&HarnessKind::ClaudeCode)
                     .cloned()
             }),
+        molecule_agent_component: config
+            .harness
+            .harness_images()
+            .get(&HarnessKind::Molecule)
+            .cloned(),
         memory_max_mount_bytes: config.memory.max_mount_bytes,
         memory_upkeep: config.memory.upkeep.clone(),
         memory_upkeep_interval: std::time::Duration::from_secs(

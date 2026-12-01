@@ -118,4 +118,22 @@ impl EngineDeps {
         }
         Ok(())
     }
+
+    /// Returns the server's current molecule agent component when `spec` is a
+    /// molecule launch whose pinned component has been retired (`!= current`).
+    ///
+    /// Returns `None` when the launch is not molecule, when no current
+    /// component is configured, or when `spec.image` already names the current
+    /// component (so a misconfigured or in-progress rollout still fails or
+    /// retries rather than looping).
+    pub(crate) fn retired_molecule_fallback<'a>(
+        &'a self,
+        spec: &daimyo_launcher::LaunchSpec,
+    ) -> Option<&'a str> {
+        if spec.runtime != daimyo_launcher::Runtime::Molecule {
+            return None;
+        }
+        let current = self.cfg.molecule_agent_component.as_deref()?;
+        (current != spec.image).then_some(current)
+    }
 }

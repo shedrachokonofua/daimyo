@@ -106,6 +106,11 @@ pub struct EngineConfig {
     /// Image of the claude-code harness the built-in dreamer runs, pinned by
     /// digest (`[harness.images].claude-code`); `None` when none is configured.
     pub dreamer_image: Option<String>,
+    /// Current molecule agent component pinned by digest
+    /// (`[harness.images].molecule`, SPEC-0003 D-M4); `None` when none is
+    /// configured. Used when a session or durable task pinned to a retired
+    /// molecule component digest can no longer find a runner holding it.
+    pub molecule_agent_component: Option<String>,
     /// How many archived conversations one dream reads at most (§11c.3): a
     /// guard against a store with years of them and no `since`, not a size
     /// the dreamer has to fit.
@@ -150,6 +155,7 @@ impl Default for EngineConfig {
             memory_observer_model: None,
             memory_observer_budget_usd: 1.0,
             dreamer_image: None,
+            molecule_agent_component: None,
             memory_dream_transcripts: 1000,
             memory_upkeep: daimyo_types::memory::Upkeep::default(),
             memory_upkeep_interval: Duration::from_secs(5 * 60),

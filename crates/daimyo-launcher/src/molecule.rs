@@ -821,8 +821,9 @@ impl Backend for MoleculeBackend {
                 refused.join("; ")
             )))
         } else {
-            Err(LaunchError::Start {
+            Err(LaunchError::MissingComponent {
                 task: workload.to_owned(),
+                component: spec.image.clone(),
                 timeout: Duration::ZERO,
                 detail: format!(
                     "no molecule runner holds the agent component {}: {}",

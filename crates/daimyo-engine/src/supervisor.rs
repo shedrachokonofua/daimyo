@@ -575,28 +575,48 @@ impl Supervisor {
         spec: &LaunchSpec,
         shutdown: &CancellationToken,
     ) -> Result<Launch, StepError> {
+        let mut spec = spec.clone();
         let mut backoff = LAUNCH_RETRY_FIRST;
         let mut dropped = 0;
         loop {
             // Readiness may outlast the lease; keep this claim alive while
             // the backend is starting, not just during retry backoff.
-            let backend = self.deps.backend.clone();
-            let start = backend.start(spec);
-            tokio::pin!(start);
-            let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
-            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let started = loop {
-                tokio::select! {
-                    started = &mut start => break started,
-                    _ = heartbeat.tick() => {
-                        if !self.touch_lease().await {
-                            return Ok(Launch::Ended(SuperviseOutcome::LostLease));
-                        }
-                    },
+            let started = {
+                let backend = self.deps.backend.clone();
+                let start = backend.start(&spec);
+                tokio::pin!(start);
+                let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
+                heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        started = &mut start => break started,
+                        _ = heartbeat.tick() => {
+                            if !self.touch_lease().await {
+                                return Ok(Launch::Ended(SuperviseOutcome::LostLease));
+                            }
+                        },
+                    }
                 }
             };
             let err = match started {
                 Ok(started) => return Ok(Launch::Started(started)),
+                Err(daimyo_launcher::LaunchError::MissingComponent { .. })
+                    if self.deps.retired_molecule_fallback(&spec).is_some() =>
+                {
+                    let current = self
+                        .deps
+                        .retired_molecule_fallback(&spec)
+                        .expect("checked above")
+                        .to_owned();
+                    warn!(
+                        task = %self.row.id,
+                        retired = %spec.image,
+                        current = %current,
+                        "no molecule runner holds the revision's retired agent component; launching on the pool's current component"
+                    );
+                    spec.image = current;
+                    continue;
+                }
                 Err(err) if err.is_capacity() => err,
                 Err(err)
                     if err.is_transport()

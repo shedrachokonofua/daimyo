@@ -640,10 +640,14 @@ async fn start_is_start_not_capacity_when_every_runner_misses_the_component() {
         .await
         .expect_err("no runner holds the component");
     match &error {
-        LaunchError::Start {
-            detail, timeout, ..
+        LaunchError::MissingComponent {
+            component,
+            detail,
+            timeout,
+            ..
         } => {
             assert_eq!(*timeout, Duration::ZERO);
+            assert_eq!(component, &spec(Runtime::Molecule).image);
             assert!(detail.contains("no molecule runner holds"), "{detail}");
         }
         other => panic!("{other}"),

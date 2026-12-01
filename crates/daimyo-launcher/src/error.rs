@@ -16,6 +16,24 @@ pub enum LaunchError {
         /// What was observed instead of readiness.
         detail: String,
     },
+    /// Every molecule runner in the pool refused the launch because none holds
+    /// the pinned agent component digest (SPEC-0003 D-M4).
+    ///
+    /// When the missing digest belongs to a retired revision superseded by the
+    /// server's current `[harness.images].molecule`, the engine can relaunch
+    /// the pinned revision on the current pool component; otherwise it fails
+    /// `start` naming the component.
+    #[error("task {task} did not start within {timeout:?}: {detail}")]
+    MissingComponent {
+        /// The task or session workload the launch belonged to.
+        task: String,
+        /// The pinned agent component (`molecule-agent@sha256:...`) no runner held.
+        component: String,
+        /// How long readiness was waited for.
+        timeout: Duration,
+        /// What was observed across the runner pool.
+        detail: String,
+    },
     /// A workspace restore init container exited unsuccessfully. Retrying the
     /// same saved state cannot safely produce a usable workspace.
     #[error("workspace restore {container} failed (exit {exit_code}): {detail}")]

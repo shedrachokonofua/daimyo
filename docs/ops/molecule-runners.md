@@ -60,8 +60,11 @@ set — the same gate as a missing harness image.
 `molecule.agentComponent` pins the wasm agent component by digest, exactly
 like a harness image pin (D-M4): revisions record and fingerprint it. A runner
 that does not hold the pinned digest answers 409 and the engine tries the next
-runner (so a rolling upgrade keeps placing runs); when no runner holds it the
-task fails `start`, naming the component.
+runner (so a rolling upgrade keeps placing runs); when no runner holds it, a
+session or task pinned to an older retired digest (`!= molecule.agentComponent`)
+falls back to the pool's current `molecule.agentComponent` while preserving its
+pinned revision config, whereas a launch for the current component itself still
+fails `start` naming the component.
 It is a wasm component digest, not an OCI image: the pre-pull DaemonSet skips
 the `molecule` key.
 
@@ -80,7 +83,7 @@ session background jobs patch applied; bumping the runner image without updating
 as one deploy.
 
 For a fresh checkout, run `bash scripts/prepare-molecule.sh` before invoking
-Cargo directly. It clones revision `104ae4ff80c9429957baa7d2d52914910d472a2c`
+Cargo directly. It clones revision `b871c6f36454f04f0650b94443bd27701bbdb01b`
 into the ignored `.daimyo-sources/molecule` tree. `.cargo/config.toml` uses
 that repo-relative tree for both native Molecule crates. The lint, build,
 test and sqlx:prepare tasks, `scripts/cargo.sh`, and CI Rust jobs prepare it
