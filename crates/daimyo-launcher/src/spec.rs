@@ -182,6 +182,43 @@ impl std::fmt::Debug for LaunchSpec {
     }
 }
 
+/// Default Kubernetes `sizeLimit` for a pod's writable `/nix` emptyDir.
+pub const DEFAULT_NIX_STORE_SIZE_LIMIT: &str = "10Gi";
+
+/// Always-on static Nix runtime configuration injected into every Kata task
+/// and session pod.
+///
+/// When present on [`KataConfig`], every pod-backed task/session container gets
+/// an `install-nix` initContainer, a read-only `/opt/daimyo/nix` binary mount,
+/// a writable `/nix` store emptyDir outside `/workspace`, `/etc/nix/nix.conf`,
+/// and `NIX_CONF_DIR=/etc/nix` + `/opt/daimyo/nix/bin` on `PATH`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NixConfig {
+    /// OCI image carrying the static `nix` binary, symlinks, CA certs, and
+    /// `/install-nix` helper script.
+    pub image: String,
+    /// Binary cache URLs written to `substituters` in `/etc/nix/nix.conf`.
+    pub substituters: Vec<String>,
+    /// Public keys written to `trusted-public-keys` in `/etc/nix/nix.conf`.
+    pub trusted_public_keys: Vec<String>,
+    /// Kubernetes quantity (`sizeLimit`) for the pod's `/nix` emptyDir
+    /// (defaults to [`DEFAULT_NIX_STORE_SIZE_LIMIT`], `"10Gi"`).
+    pub store_size_limit: String,
+}
+
+impl NixConfig {
+    /// A Nix config for `image` with the default `"10Gi"` store limit and no
+    /// custom substituters.
+    pub fn new(image: impl Into<String>) -> Self {
+        Self {
+            image: image.into(),
+            substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
+            store_size_limit: DEFAULT_NIX_STORE_SIZE_LIMIT.to_owned(),
+        }
+    }
+}
+
 /// How [`crate::KataPodBackend`] places task pods.
 #[derive(Clone, Debug)]
 pub struct KataConfig {
@@ -206,6 +243,9 @@ pub struct KataConfig {
     /// OTLP/HTTP traces endpoint the sidecar exports its proxy spans to
     /// (§15.4); `None` keeps the sidecar's spans local.
     pub otlp_traces_endpoint: Option<String>,
+    /// Always-on static Nix configuration injected into every Kata task and
+    /// session pod; `None` leaves Nix unconfigured.
+    pub nix: Option<NixConfig>,
 }
 
 impl Default for KataConfig {
@@ -219,6 +259,7 @@ impl Default for KataConfig {
             agent_port: daimyo_types::contract::ports::AGENT,
             start_timeout_secs: 300,
             otlp_traces_endpoint: None,
+            nix: None,
         }
     }
 }

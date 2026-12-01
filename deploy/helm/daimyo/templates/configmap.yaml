@@ -148,6 +148,22 @@ data:
     {{- with .Values.config.launcher.snapshotTimeoutSecs }}
     snapshotTimeoutSecs = {{ . }}
     {{- end }}
+    {{- with .Values.config.nix }}
+    {{- if .image }}
+
+    [nix]
+    image = {{ .image | quote }}
+    {{- with .substituters }}
+    substituters = {{ . | toJson }}
+    {{- end }}
+    {{- with .trustedPublicKeys }}
+    trustedPublicKeys = {{ . | toJson }}
+    {{- end }}
+    {{- with .storeSizeLimit }}
+    storeSizeLimit = {{ . | quote }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
     {{- with .Values.config.sandbox.runtimeClass }}
 
     [sandbox]

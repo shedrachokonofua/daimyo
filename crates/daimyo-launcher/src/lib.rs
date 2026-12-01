@@ -25,12 +25,15 @@ pub use fake::FakeBackend;
 pub use kata::{
     KataPodBackend, LAUNCH_STAGES, LAUNCH_WORKLOADS, LaunchLabels, LaunchObserver, START_TIMEOUT,
 };
-pub use manifest::SIDECAR_BIN;
+pub use manifest::{INSTALL_NIX_CONTAINER, SIDECAR_BIN};
 pub use molecule::{
     ExecOutput, MOLECULE_RUNTIME, MoleculeBackend, MoleculeHandle, MoleculeRunners, RunInfo,
     RunnerEntry, RunnerEntryKind, RunnerError, RunnerHealth,
 };
 pub use routed::RoutedBackend;
-pub use spec::{JournalRestore, KataConfig, LaunchSpec, LaunchTarget, Runtime, git_identity_env};
+pub use spec::{
+    DEFAULT_NIX_STORE_SIZE_LIMIT, JournalRestore, KataConfig, LaunchSpec, LaunchTarget, NixConfig,
+    Runtime, git_identity_env,
+};
 #[cfg(test)]
 mod tests;

@@ -109,6 +109,36 @@ printf '%s\n' "$extra" | grep -Fqx '        - name: image-omp-dev' \
   || fail "a prepull.images entry is not an image-<name> initContainer"
 printf '%s\n' "$extra" | grep -Fqx "          image: $dev" \
   || fail "a prepull.images entry is not pulled"
+# Static Nix init image is pulled and rendered into daimyo.toml when configured,
+# and absent from both when left empty.
+if printf '%s\n' "$bare" | grep -Fqx '        - name: nix'; then
+  fail "bare render pulls nix although config.nix.image is empty"
+fi
+bare_cm="$(render | docs_of_kind ConfigMap)"
+if printf '%s\n' "$bare_cm" | grep -Fq '[nix]'; then
+  fail "bare render ConfigMap includes [nix] although config.nix.image is empty"
+fi
+nix_img="registry.example/daimyo-nix@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+with_nix="$(prepull --set config.nix.image="$nix_img")"
+printf '%s\n' "$with_nix" | grep -Fqx '        - name: nix' \
+  || fail "config.nix.image does not add a nix initContainer to the pre-pull DaemonSet"
+printf '%s\n' "$with_nix" | grep -Fqx "          image: $nix_img" \
+  || fail "config.nix.image is not pulled by the pre-pull DaemonSet"
+nix_cm="$(render \
+  --set config.nix.image="$nix_img" \
+  --set-json 'config.nix.substituters=["http://ncps.nix-cache.svc.cluster.local:8501","https://cache.nixos.org"]' \
+  --set-json 'config.nix.trustedPublicKeys=["nix-cache.home.shdr.ch:AAA=","cache.nixos.org-1:BBB="]' \
+  --set config.nix.storeSizeLimit=15Gi | docs_of_kind ConfigMap)"
+printf '%s\n' "$nix_cm" | grep -Fq '[nix]' \
+  || fail "config.nix.image does not render [nix] in ConfigMap"
+printf '%s\n' "$nix_cm" | grep -Fq "image = \"$nix_img\"" \
+  || fail "config.nix.image is missing from rendered [nix]"
+printf '%s\n' "$nix_cm" | grep -Fq 'storeSizeLimit = "15Gi"' \
+  || fail "config.nix.storeSizeLimit is missing from rendered [nix]"
+printf '%s\n' "$nix_cm" | grep -Fq 'substituters = ["http://ncps.nix-cache.svc.cluster.local:8501","https://cache.nixos.org"]' \
+  || fail "config.nix.substituters is missing from rendered [nix]"
+printf '%s\n' "$nix_cm" | grep -Fq 'trustedPublicKeys = ["nix-cache.home.shdr.ch:AAA=","cache.nixos.org-1:BBB="]' \
+  || fail "config.nix.trustedPublicKeys is missing from rendered [nix]"
 # Placement is the DaemonSet's own, not the server pod's.
 placed="$(prepull \
   --set-json 'nodeSelector={"pool":"server"}' \

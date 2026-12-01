@@ -759,6 +759,7 @@ async fn backend(
             cfg.image_pull_secrets = config.launcher.image_pull_secrets.clone();
             // The sidecar exports its proxy spans where the server does (§15.4).
             cfg.otlp_traces_endpoint = config.otel.endpoint.clone();
+            cfg.nix = config.nix.to_launcher_config();
             Arc::new(
                 KataPodBackend::new(
                     client.ok_or_else(|| {

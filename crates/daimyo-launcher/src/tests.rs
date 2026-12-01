@@ -772,42 +772,51 @@ fn rendered_pods_never_nest_writable_mounts_under_read_only_mounts() {
         for session in [false, true] {
             for with_inputs in [false, true] {
                 for with_journal in [false, true] {
-                    let mut spec = if with_memory { memory_spec() } else { spec() };
-                    spec.workspace_readonly_in_sidecar = session;
-                    spec.files = with_inputs.then(|| {
-                        json!([{"url": "https://s3.example/n.txt", "path": "n.txt"}]).to_string()
-                    });
-                    if with_journal {
-                        spec.journal_restore = Some(crate::spec::JournalRestore {
-                            manifest: Url::parse("https://s3.example/journal/manifest.json")
-                                .unwrap(),
-                            objects: vec![
-                                Url::parse("https://s3.example/journal/1.tar.zst").unwrap(),
-                            ],
+                    for with_nix in [false, true] {
+                        let mut spec = if with_memory { memory_spec() } else { spec() };
+                        spec.workspace_readonly_in_sidecar = session;
+                        spec.files = with_inputs.then(|| {
+                            json!([{"url": "https://s3.example/n.txt", "path": "n.txt"}])
+                                .to_string()
                         });
-                    }
-                    let pod = manifest::task_objects(&spec, &config()).pod.spec.unwrap();
-                    for container in pod
-                        .containers
-                        .iter()
-                        .chain(pod.init_containers.iter().flatten())
-                    {
-                        let mounts = container.volume_mounts.as_deref().unwrap_or_default();
-                        for writable in mounts.iter().filter(|mount| mount.read_only != Some(true))
+                        if with_journal {
+                            spec.journal_restore = Some(crate::spec::JournalRestore {
+                                manifest: Url::parse("https://s3.example/journal/manifest.json")
+                                    .unwrap(),
+                                objects: vec![
+                                    Url::parse("https://s3.example/journal/1.tar.zst").unwrap(),
+                                ],
+                            });
+                        }
+                        let mut cfg = config();
+                        if with_nix {
+                            cfg.nix =
+                                Some(crate::NixConfig::new("registry.example/daimyo-nix:main"));
+                        }
+                        let pod = manifest::task_objects(&spec, &cfg).pod.spec.unwrap();
+                        for container in pod
+                            .containers
+                            .iter()
+                            .chain(pod.init_containers.iter().flatten())
                         {
-                            for read_only in
-                                mounts.iter().filter(|mount| mount.read_only == Some(true))
+                            let mounts = container.volume_mounts.as_deref().unwrap_or_default();
+                            for writable in
+                                mounts.iter().filter(|mount| mount.read_only != Some(true))
                             {
-                                assert!(
-                                    !mount_is_nested_under(
-                                        &writable.mount_path,
-                                        &read_only.mount_path,
-                                    ),
-                                    "container {} nests writable {} under read-only {} (memory={with_memory}, session={session}, inputs={with_inputs}, journal={with_journal})",
-                                    container.name,
-                                    writable.mount_path,
-                                    read_only.mount_path,
-                                );
+                                for read_only in
+                                    mounts.iter().filter(|mount| mount.read_only == Some(true))
+                                {
+                                    assert!(
+                                        !mount_is_nested_under(
+                                            &writable.mount_path,
+                                            &read_only.mount_path,
+                                        ),
+                                        "container {} nests writable {} under read-only {} (memory={with_memory}, session={session}, inputs={with_inputs}, journal={with_journal}, nix={with_nix})",
+                                        container.name,
+                                        writable.mount_path,
+                                        read_only.mount_path,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1555,4 +1564,251 @@ async fn fake_grants_reservation_does_not_start_an_agent_and_keeps_uid_until_fin
         backend.prepare_grants(&spec.target).await.unwrap().uid,
         binding.uid
     );
+}
+
+#[test]
+fn unconfigured_nix_adds_no_init_container_volumes_or_env() {
+    let objects = manifest::task_objects(&spec(), &config());
+    let data = objects.config_map.data.expect("configmap data");
+    assert!(!data.contains_key(manifest::NIX_CONFIG_KEY));
+
+    let pod = objects.pod.spec.expect("pod spec");
+    let init = pod.init_containers.expect("init containers");
+    assert!(
+        init.iter()
+            .all(|container| container.name != manifest::INSTALL_NIX_CONTAINER)
+    );
+    let volumes = pod.volumes.expect("volumes");
+    for forbidden in ["nix-bin", "nix-store", "nix-config"] {
+        assert!(volumes.iter().all(|v| v.name != forbidden), "{forbidden}");
+    }
+    let agent = &pod.containers[0];
+    let env: BTreeMap<_, _> = agent
+        .env
+        .as_ref()
+        .expect("agent env")
+        .iter()
+        .map(|var| (var.name.as_str(), var.value.as_deref().unwrap()))
+        .collect();
+    for forbidden in ["NIX_CONF_DIR", "NIX_REMOTE", "NIX_SSL_CERT_FILE", "PATH"] {
+        assert!(!env.contains_key(forbidden), "{forbidden}");
+    }
+    let mounts = agent.volume_mounts.as_ref().expect("agent mounts");
+    for forbidden in ["/opt/daimyo/nix", "/nix", "/etc/nix"] {
+        assert!(
+            mounts.iter().all(|mount| mount.mount_path != forbidden),
+            "{forbidden}"
+        );
+    }
+}
+
+#[test]
+fn configured_nix_injects_init_container_store_conf_and_env_into_task_and_session_pods() {
+    let nix_cfg = crate::NixConfig {
+        image: "registry.example/daimyo-nix@sha256:1234567890abcdef".to_owned(),
+        substituters: vec![
+            "http://ncps.nix-cache.svc.cluster.local:8501".to_owned(),
+            "http://attic.nix-cache.svc.cluster.local:8080/aether".to_owned(),
+            "https://cache.nixos.org".to_owned(),
+        ],
+        trusted_public_keys: vec![
+            "nix-cache.home.shdr.ch:AAA=".to_owned(),
+            "aether:BBB=".to_owned(),
+            "cache.nixos.org-1:CCC=".to_owned(),
+        ],
+        store_size_limit: "20Gi".to_owned(),
+    };
+    let mut cfg = config();
+    cfg.nix = Some(nix_cfg.clone());
+
+    for session in [false, true] {
+        let mut launch = spec();
+        launch.workspace_readonly_in_sidecar = session;
+        let objects = manifest::task_objects(&launch, &cfg);
+
+        // Per-task ConfigMap holds nix.conf alongside bundle.json.
+        let cm_data = objects.config_map.data.as_ref().expect("configmap data");
+        assert!(cm_data.contains_key("bundle.json"));
+        let nix_conf = cm_data
+            .get(manifest::NIX_CONFIG_KEY)
+            .expect("nix.conf in ConfigMap");
+        assert!(nix_conf.contains("experimental-features = nix-command flakes"));
+        assert!(nix_conf.contains("sandbox = false"));
+        assert!(nix_conf.contains("build-users-group ="));
+        assert!(nix_conf.contains(
+            "substituters = http://ncps.nix-cache.svc.cluster.local:8501 http://attic.nix-cache.svc.cluster.local:8080/aether https://cache.nixos.org"
+        ));
+        assert!(nix_conf.contains(
+            "trusted-public-keys = nix-cache.home.shdr.ch:AAA= aether:BBB= cache.nixos.org-1:CCC="
+        ));
+
+        let pod = objects.pod.spec.expect("pod spec");
+        // Pod security context owns the emptyDirs as uid/gid 65534.
+        let pod_sc = pod.security_context.as_ref().expect("pod security context");
+        assert_eq!(pod_sc.run_as_user, Some(65534));
+        assert_eq!(pod_sc.run_as_group, Some(65534));
+        assert_eq!(pod_sc.fs_group, Some(65534));
+
+        // install-nix initContainer runs before the native sidecar with restricted securityContext.
+        let init = pod.init_containers.as_ref().expect("init containers");
+        let install_idx = init
+            .iter()
+            .position(|c| c.name == manifest::INSTALL_NIX_CONTAINER)
+            .expect("install-nix init container");
+        let sidecar_idx = init
+            .iter()
+            .position(|c| c.name == SIDECAR_CONTAINER)
+            .expect("sidecar container");
+        assert!(
+            install_idx < sidecar_idx,
+            "install-nix runs before the native sidecar"
+        );
+        let install = &init[install_idx];
+        assert_eq!(install.image.as_deref(), Some(nix_cfg.image.as_str()));
+        assert_eq!(
+            install.command.as_deref(),
+            Some(&["/install-nix".to_owned()][..])
+        );
+        assert_eq!(install.restart_policy, None);
+        let install_sc = install
+            .security_context
+            .as_ref()
+            .expect("install-nix securityContext");
+        assert_eq!(install_sc.run_as_non_root, Some(true));
+        assert_eq!(install_sc.run_as_user, Some(65534));
+        assert_eq!(install_sc.run_as_group, Some(65534));
+        assert_eq!(install_sc.read_only_root_filesystem, Some(true));
+        assert_eq!(install_sc.allow_privilege_escalation, Some(false));
+        let install_mounts = install.volume_mounts.as_ref().expect("install mounts");
+        assert!(install_mounts.iter().any(|m| {
+            m.name == "nix-bin" && m.mount_path == "/opt/daimyo/nix" && m.read_only == Some(false)
+        }));
+        assert!(install_mounts.iter().any(|m| {
+            m.name == "nix-store" && m.mount_path == "/nix" && m.read_only == Some(false)
+        }));
+
+        // Sidecar never mounts /nix (strictly outside /workspace and session journal).
+        let sidecar = &init[sidecar_idx];
+        let sidecar_mounts = sidecar.volume_mounts.as_ref().expect("sidecar mounts");
+        assert!(
+            sidecar_mounts
+                .iter()
+                .all(|m| !matches!(m.name.as_str(), "nix-bin" | "nix-store" | "nix-config")),
+            "sidecar must not mount nix volumes (session={session})"
+        );
+
+        // Volumes carry the configured sizeLimit and ConfigMap projection.
+        let volumes = pod.volumes.as_ref().expect("volumes");
+        let store_vol = volumes
+            .iter()
+            .find(|v| v.name == "nix-store")
+            .expect("nix-store volume");
+        assert_eq!(
+            store_vol
+                .empty_dir
+                .as_ref()
+                .and_then(|e| e.size_limit.as_ref())
+                .map(|q| q.0.as_str()),
+            Some("20Gi")
+        );
+        let bin_vol = volumes
+            .iter()
+            .find(|v| v.name == "nix-bin")
+            .expect("nix-bin volume");
+        assert!(bin_vol.empty_dir.is_some());
+        let conf_vol = volumes
+            .iter()
+            .find(|v| v.name == "nix-config")
+            .expect("nix-config volume");
+        let cm_src = conf_vol.config_map.as_ref().expect("configMap source");
+        assert_eq!(
+            cm_src.name,
+            objects.config_map.metadata.name.as_deref().unwrap()
+        );
+        assert_eq!(
+            cm_src.items.as_ref().unwrap()[0].key,
+            manifest::NIX_CONFIG_KEY
+        );
+
+        // Agent container mounts nix-bin RO, nix-store RW outside /workspace, nix-config RO.
+        let agent = &pod.containers[0];
+        let agent_mounts = agent.volume_mounts.as_ref().expect("agent mounts");
+        assert!(agent_mounts.iter().any(|m| {
+            m.name == "nix-bin" && m.mount_path == "/opt/daimyo/nix" && m.read_only == Some(true)
+        }));
+        assert!(agent_mounts.iter().any(|m| {
+            m.name == "nix-store" && m.mount_path == "/nix" && m.read_only == Some(false)
+        }));
+        assert!(agent_mounts.iter().any(|m| {
+            m.name == "nix-config" && m.mount_path == "/etc/nix" && m.read_only == Some(true)
+        }));
+
+        // Agent env gets NIX_CONF_DIR, NIX_REMOTE, NIX_SSL_CERT_FILE, and /opt/daimyo/nix/bin on PATH.
+        let env: BTreeMap<_, _> = agent
+            .env
+            .as_ref()
+            .expect("agent env")
+            .iter()
+            .map(|var| (var.name.as_str(), var.value.as_deref().unwrap()))
+            .collect();
+        assert_eq!(env.get("NIX_CONF_DIR").copied(), Some("/etc/nix"));
+        assert_eq!(env.get("NIX_REMOTE").copied(), Some("local"));
+        assert_eq!(
+            env.get("NIX_SSL_CERT_FILE").copied(),
+            Some("/opt/daimyo/nix/etc/ssl/certs/ca-certificates.crt")
+        );
+        let path = env.get("PATH").copied().expect("PATH set on agent");
+        let segments: Vec<&str> = path.split(':').collect();
+        assert!(segments.contains(&"/opt/daimyo/nix/bin"), "{path}");
+        assert!(segments.contains(&"/usr/local/bin"), "{path}");
+        assert!(segments.contains(&"/usr/bin"), "{path}");
+        assert!(segments.contains(&"/opt/venv/bin"), "{path}");
+        assert!(segments.contains(&"/opt/cargo/bin"), "{path}");
+    }
+}
+
+#[test]
+fn configured_nix_preserves_custom_path_and_omits_empty_substituters() {
+    let mut launch = spec();
+    launch
+        .env
+        .insert("PATH".to_owned(), "/custom/bin:/usr/bin".to_owned());
+    launch
+        .env
+        .insert("NIX_CONF_DIR".to_owned(), "/wrong/nix".to_owned());
+    let mut cfg = config();
+    cfg.nix = Some(crate::NixConfig::new("registry.example/daimyo-nix:main"));
+
+    let objects = manifest::task_objects(&launch, &cfg);
+    let nix_conf = &objects.config_map.data.unwrap()[manifest::NIX_CONFIG_KEY];
+    assert!(nix_conf.contains("experimental-features = nix-command flakes"));
+    assert!(nix_conf.contains("sandbox = false"));
+    assert!(nix_conf.contains("build-users-group ="));
+    assert!(!nix_conf.contains("substituters ="));
+    assert!(!nix_conf.contains("trusted-public-keys ="));
+
+    let pod = objects.pod.spec.unwrap();
+    let store_vol = pod
+        .volumes
+        .unwrap()
+        .into_iter()
+        .find(|v| v.name == "nix-store")
+        .unwrap();
+    assert_eq!(
+        store_vol.empty_dir.unwrap().size_limit.unwrap().0,
+        crate::DEFAULT_NIX_STORE_SIZE_LIMIT
+    );
+    let agent_env = pod.containers[0].env.as_ref().unwrap();
+    let path_vars: Vec<_> = agent_env.iter().filter(|v| v.name == "PATH").collect();
+    assert_eq!(path_vars.len(), 1, "no duplicate PATH entries");
+    assert_eq!(
+        path_vars[0].value.as_deref(),
+        Some("/custom/bin:/usr/bin:/opt/daimyo/nix/bin")
+    );
+    let conf_vars: Vec<_> = agent_env
+        .iter()
+        .filter(|v| v.name == "NIX_CONF_DIR")
+        .collect();
+    assert_eq!(conf_vars.len(), 1, "no duplicate NIX_CONF_DIR entries");
+    assert_eq!(conf_vars[0].value.as_deref(), Some("/etc/nix"));
 }

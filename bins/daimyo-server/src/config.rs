@@ -58,6 +58,9 @@ pub struct Config {
     pub mcp_webhooks: McpWebhooksSection,
     /// Where task pods come from.
     pub launcher: LauncherSection,
+    /// Always-on static Nix runtime injected into every Kata task/session pod.
+    #[serde(default)]
+    pub nix: NixSection,
     /// The molecule runner pool (SPEC-0003 §4); absent means this server has
     /// no pool and molecule launches are refused.
     #[serde(default)]
@@ -515,6 +518,64 @@ pub struct LauncherSection {
     /// it is abandoned and the pod torn down anyway (§11a.2).
     #[serde(default = "default_snapshot_timeout_secs")]
     pub snapshot_timeout_secs: u64,
+}
+
+/// Always-on static Nix configuration for Kata task and session pods.
+///
+/// When `image` is set (non-empty), every pod-backed task/session pod receives
+/// an `install-nix` init container, a writable `/nix` emptyDir outside
+/// `/workspace`, `/etc/nix/nix.conf`, and `/opt/daimyo/nix/bin` on `PATH`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct NixSection {
+    /// OCI image carrying the static `nix` binary, CA certs, and `/install-nix`.
+    pub image: Option<String>,
+    /// Binary cache URLs written to `substituters` in `/etc/nix/nix.conf`.
+    pub substituters: Vec<String>,
+    /// Public keys written to `trusted-public-keys` in `/etc/nix/nix.conf`.
+    pub trusted_public_keys: Vec<String>,
+    /// Kubernetes quantity (`sizeLimit`) for the pod's `/nix` emptyDir.
+    #[serde(default = "default_nix_store_size_limit")]
+    pub store_size_limit: String,
+}
+
+impl Default for NixSection {
+    fn default() -> Self {
+        Self {
+            image: None,
+            substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
+            store_size_limit: default_nix_store_size_limit(),
+        }
+    }
+}
+
+impl NixSection {
+    /// Converts this section into [`daimyo_launcher::NixConfig`], returning
+    /// `None` when `image` is unset or empty.
+    pub fn to_launcher_config(&self) -> Option<daimyo_launcher::NixConfig> {
+        let image = self
+            .image
+            .as_deref()
+            .map(str::trim)
+            .filter(|image| !image.is_empty())?
+            .to_owned();
+        let store_size_limit = if self.store_size_limit.trim().is_empty() {
+            default_nix_store_size_limit()
+        } else {
+            self.store_size_limit.trim().to_owned()
+        };
+        Some(daimyo_launcher::NixConfig {
+            image,
+            substituters: self.substituters.clone(),
+            trusted_public_keys: self.trusted_public_keys.clone(),
+            store_size_limit,
+        })
+    }
+}
+
+fn default_nix_store_size_limit() -> String {
+    daimyo_launcher::DEFAULT_NIX_STORE_SIZE_LIMIT.to_owned()
 }
 
 /// How sandbox pods are placed (§10.1).
@@ -1197,6 +1258,46 @@ mod tests {
     }
 
     #[test]
+    fn nix_section_defaults_to_disabled_and_parses_overrides() {
+        let default_cfg = dev("").unwrap().nix;
+        assert_eq!(default_cfg.image, None);
+        assert!(default_cfg.substituters.is_empty());
+        assert!(default_cfg.trusted_public_keys.is_empty());
+        assert_eq!(default_cfg.store_size_limit, "10Gi");
+        assert_eq!(default_cfg.to_launcher_config(), None);
+
+        let blank = dev("[nix]\nimage = \"\"\n").unwrap().nix;
+        assert_eq!(blank.to_launcher_config(), None);
+
+        let custom = dev(
+            "[nix]\n\
+             image = \"registry.example/daimyo-nix@sha256:abcd\"\n\
+             substituters = [\"http://ncps.nix-cache.svc.cluster.local:8501\", \"https://cache.nixos.org\"]\n\
+             trustedPublicKeys = [\"nix-cache.home.shdr.ch:AAA=\", \"cache.nixos.org-1:BBB=\"]\n\
+             storeSizeLimit = \"20Gi\"\n",
+        )
+        .unwrap()
+        .nix
+        .to_launcher_config()
+        .expect("configured nix");
+        assert_eq!(custom.image, "registry.example/daimyo-nix@sha256:abcd");
+        assert_eq!(
+            custom.substituters,
+            [
+                "http://ncps.nix-cache.svc.cluster.local:8501",
+                "https://cache.nixos.org"
+            ]
+        );
+        assert_eq!(
+            custom.trusted_public_keys,
+            ["nix-cache.home.shdr.ch:AAA=", "cache.nixos.org-1:BBB="]
+        );
+        assert_eq!(custom.store_size_limit, "20Gi");
+
+        assert!(dev("[nix]\nunknownKey = true\n").is_err());
+    }
+
+    #[test]
     fn nats_connections_take_a_creds_file_or_a_password_user() {
         let config = dev("").unwrap();
         assert_eq!(config.nats.default.auth, NatsAuth::None, "dev: one account");
@@ -1284,6 +1385,44 @@ mod tests {
                 .as_secs(),
             60
         );
+    }
+
+    #[test]
+    fn chart_renders_default_and_overridden_nix_config() {
+        assert!(
+            rendered_config(&render_chart(&[]))
+                .nix
+                .to_launcher_config()
+                .is_none()
+        );
+        let configured = rendered_config(&render_chart(&[
+            "--set",
+            "config.nix.image=registry.example.test/daimyo-nix:v1",
+            "--set",
+            "config.nix.substituters[0]=http://ncps.nix-cache.svc.cluster.local:8501",
+            "--set",
+            "config.nix.substituters[1]=https://cache.nixos.org",
+            "--set",
+            "config.nix.trustedPublicKeys[0]=nix-cache:AAA=",
+            "--set",
+            "config.nix.storeSizeLimit=12Gi",
+        ]))
+        .nix
+        .to_launcher_config()
+        .expect("configured nix section produces launcher NixConfig");
+        assert_eq!(configured.image, "registry.example.test/daimyo-nix:v1");
+        assert_eq!(
+            configured.substituters,
+            vec![
+                "http://ncps.nix-cache.svc.cluster.local:8501".to_owned(),
+                "https://cache.nixos.org".to_owned(),
+            ]
+        );
+        assert_eq!(
+            configured.trusted_public_keys,
+            vec!["nix-cache:AAA=".to_owned()]
+        );
+        assert_eq!(configured.store_size_limit, "12Gi");
     }
 
     #[test]

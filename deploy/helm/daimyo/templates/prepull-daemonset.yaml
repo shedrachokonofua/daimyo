@@ -12,6 +12,9 @@
        each deploy rolls the DaemonSet and pulls again. */ -}}
 {{- if .Values.prepull.enabled }}
 {{- $images := list (dict "name" "sidecar" "image" (default (include "daimyo.sidecarImage" .) .Values.config.launcher.sidecarImage)) }}
+{{- with (.Values.config.nix).image }}
+{{- $images = append $images (dict "name" "nix" "image" .) }}
+{{- end }}
 {{- range $kind, $image := (.Values.config.harness).images }}
 {{- /* `molecule` pins a wasm component digest (`molecule-agent@sha256:…`,
        D-M4), not an OCI image: there is nothing to pull. */ -}}

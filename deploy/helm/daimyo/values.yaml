@@ -345,6 +345,19 @@ config:
     # -- Seconds a session workspace snapshot may run in the sidecar before the
     # engine abandons it and tears the pod down anyway (spec §11a.2).
     snapshotTimeoutSecs: 120
+  # -- Always-on static Nix runtime injected into every Kata task and session
+  # pod (strictly outside `/workspace` so it never enters the session journal).
+  # Empty `image` leaves Nix injection disabled.
+  nix:
+    # -- OCI image carrying the static `nix` binary, CA certs, and `/install-nix`
+    # (built by `deploy/images/nix/Dockerfile`, published as `daimyo-nix`).
+    image: ""
+    # -- Nix binary cache URLs written to `substituters` in `/etc/nix/nix.conf`.
+    substituters: []
+    # -- Public keys for `substituters`, written to `trusted-public-keys`.
+    trustedPublicKeys: []
+    # -- Kubernetes `sizeLimit` for the pod's writable `/nix` emptyDir.
+    storeSizeLimit: 10Gi
   sandbox:
     # -- `runtimeClassName` for sandbox pods; empty uses `launcher.runtimeClass`.
     runtimeClass: ""
