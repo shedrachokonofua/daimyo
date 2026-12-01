@@ -10,14 +10,15 @@
 //! `http` (port [`ports::HTTP`](daimyo_types::contract::ports::HTTP), named path prefixes) as new
 //! modules beside this one; both reuse [`forward`].
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use daimyo_types::contract::ports;
 use http::{Request, Response, StatusCode, header};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
@@ -137,6 +138,8 @@ pub struct Clients {
     pub(crate) agents: Arc<crate::agents::AgentState>,
     /// The turns that already used their one `ask_user`.
     pub(crate) ask: Arc<crate::ask::AskState>,
+    /// Per-model cooldown expiry instants for `fallbackModels` failover.
+    pub(crate) model_cooldowns: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
 }
 
 impl Clients {
@@ -155,6 +158,7 @@ impl Clients {
             kubernetes: Arc::new(std::sync::Mutex::new(None)),
             agents: Arc::default(),
             ask: Arc::default(),
+            model_cooldowns: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -398,6 +402,21 @@ pub async fn forward(
         )
         .await;
     }
+    if route.bind.port() == ports::MODEL
+        && !route.fallbacks.is_empty()
+        && method == http::Method::POST
+    {
+        return forward_model_with_fallbacks(
+            route,
+            target,
+            clients,
+            upstream_uri,
+            request,
+            method,
+            started,
+        )
+        .await;
+    }
     let kubernetes_client;
     let client = if let crate::config::PathRule::Kubernetes { ca_pem } = &route.rule {
         kubernetes_client = match clients.kubernetes(ca_pem) {
@@ -455,6 +474,210 @@ async fn forward_plain(
             problem(StatusCode::BAD_GATEWAY, "bad gateway")
         }
     }
+}
+
+/// Max model request body buffered when `fallbackModels` is configured (32 MiB,
+/// large enough for multi-screenshot vision requests).
+const MAX_MODEL_FALLBACK_BODY_BYTES: usize = 32 * 1024 * 1024;
+const COOLDOWN_RATE_LIMIT: Duration = Duration::from_secs(60);
+const COOLDOWN_UPSTREAM_5XX: Duration = Duration::from_secs(15);
+const COOLDOWN_ACCESS_REFUSAL: Duration = Duration::from_secs(300);
+
+fn is_budget_exhausted(body: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    lower.contains("budget has been exceeded")
+        || lower.contains("exceededbudget")
+        || lower.contains("exceededtokenbudget")
+        || lower.contains("budget_exceeded")
+}
+
+fn fallback_cooldown(status: StatusCode, body: &[u8]) -> Option<Duration> {
+    if is_budget_exhausted(body) {
+        return None;
+    }
+    match status.as_u16() {
+        429 => Some(COOLDOWN_RATE_LIMIT),
+        500 | 502..=504 | 529 => Some(COOLDOWN_UPSTREAM_5XX),
+        401..=403 => Some(COOLDOWN_ACCESS_REFUSAL),
+        _ => None,
+    }
+}
+
+fn ordered_candidates(
+    primary: &str,
+    fallbacks: &[String],
+    cooldowns: &std::sync::Mutex<HashMap<String, Instant>>,
+) -> Vec<String> {
+    let mut chain = Vec::with_capacity(1 + fallbacks.len());
+    chain.push(primary.to_owned());
+    for alias in fallbacks {
+        if !chain.iter().any(|existing| existing == alias) {
+            chain.push(alias.clone());
+        }
+    }
+    let now = Instant::now();
+    let guard = cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active = Vec::new();
+    let mut benched: Vec<(Instant, String)> = Vec::new();
+    for alias in chain {
+        match guard.get(&alias).copied() {
+            Some(until) if until > now => benched.push((until, alias)),
+            _ => active.push(alias),
+        }
+    }
+    benched.sort_by_key(|(until, _)| *until);
+    active.extend(benched.into_iter().map(|(_, alias)| alias));
+    active
+}
+
+fn bench_model(
+    cooldowns: &std::sync::Mutex<HashMap<String, Instant>>,
+    model: &str,
+    duration: Duration,
+) {
+    let until = Instant::now() + duration;
+    let mut guard = cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(model.to_owned()).or_insert(until);
+    if until > *entry {
+        *entry = until;
+    }
+}
+
+/// Model proxy path when `fallbackModels` is configured: buffers the JSON
+/// request body so a retryable upstream failure (429/5xx/quota, never task
+/// budget exhaustion) can transparently retry with the next fallback alias
+/// while keeping successful responses streamed without buffering.
+async fn forward_model_with_fallbacks(
+    route: &ProxyRoute,
+    target: &str,
+    clients: &Clients,
+    upstream_uri: http::Uri,
+    request: Request<Incoming>,
+    method: http::Method,
+    started: Instant,
+) -> Response<ProxyBody> {
+    let (mut parts, body) = request.into_parts();
+    parts.headers.remove(header::AUTHORIZATION);
+    parts.headers.remove(X_API_KEY);
+    parts.headers.remove(header::HOST);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    route.credential.apply(&mut parts.headers);
+
+    let collected = match Limited::new(body, MAX_MODEL_FALLBACK_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) => {
+            tracing::warn!(error = %error, "failed reading model request body for fallback routing");
+            record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
+            return problem(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+    };
+
+    let parsed_json = serde_json::from_slice::<serde_json::Value>(&collected).ok();
+    let requested_model = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    let candidates = match requested_model
+        .as_deref()
+        .and_then(|m| route.fallbacks.get(m).map(|fb| (m, fb)))
+    {
+        Some((primary, fb)) if !fb.is_empty() => {
+            ordered_candidates(primary, fb, &clients.model_cooldowns)
+        }
+        _ => vec![String::new()],
+    };
+
+    let total = candidates.len();
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let payload =
+            if !candidate.is_empty() && requested_model.as_deref() != Some(candidate.as_str()) {
+                match parsed_json.clone() {
+                    Some(mut doc) => {
+                        doc["model"] = serde_json::Value::String(candidate.clone());
+                        Bytes::from(serde_json::to_vec(&doc).unwrap_or_else(|_| collected.to_vec()))
+                    }
+                    None => collected.clone(),
+                }
+            } else {
+                collected.clone()
+            };
+
+        let mut req_builder = Request::builder()
+            .method(parts.method.clone())
+            .uri(upstream_uri.clone());
+        if let Some(headers) = req_builder.headers_mut() {
+            *headers = parts.headers.clone();
+            if let Ok(len) = http::HeaderValue::from_str(&payload.len().to_string()) {
+                headers.insert(header::CONTENT_LENGTH, len);
+            }
+        }
+        let upstream = match req_builder.body(Full::new(payload)) {
+            Ok(req) => req,
+            Err(error) => {
+                tracing::debug!(error = %error, "failed building upstream model request");
+                record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+                return problem(StatusCode::BAD_GATEWAY, "bad gateway");
+            }
+        };
+
+        match clients.buffered.request(upstream).await {
+            Ok(response) => {
+                let status = response.status();
+                if status.as_u16() < 400 || is_last {
+                    let bytes = response.body().size_hint().lower();
+                    record(&method, target, status, bytes, started);
+                    return response.map(ProxyBody::upstream);
+                }
+                let (resp_parts, resp_body) = response.into_parts();
+                let err_bytes = match Limited::new(resp_body, 256 * 1024).collect().await {
+                    Ok(c) => c.to_bytes(),
+                    Err(_) => Bytes::new(),
+                };
+                if let Some(cooldown) = fallback_cooldown(status, &err_bytes) {
+                    if !candidate.is_empty() {
+                        bench_model(&clients.model_cooldowns, candidate, cooldown);
+                    }
+                    tracing::warn!(
+                        model = %candidate,
+                        status = %status,
+                        next = %candidates[idx + 1],
+                        cooldown_s = cooldown.as_secs(),
+                        "model call failed; failing over to fallback model"
+                    );
+                    continue;
+                }
+                let bytes = err_bytes.len() as u64;
+                record(&method, target, status, bytes, started);
+                return Response::from_parts(resp_parts, ProxyBody::once(err_bytes));
+            }
+            Err(error) => {
+                if !is_last {
+                    if !candidate.is_empty() {
+                        bench_model(&clients.model_cooldowns, candidate, COOLDOWN_UPSTREAM_5XX);
+                    }
+                    tracing::warn!(
+                        model = %candidate,
+                        next = %candidates[idx + 1],
+                        error = %error,
+                        "upstream model transport error; failing over to fallback model"
+                    );
+                    continue;
+                }
+                record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+                tracing::debug!(error = %error, "upstream model request failed");
+                return problem(StatusCode::BAD_GATEWAY, "bad gateway");
+            }
+        }
+    }
+
+    record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+    problem(StatusCode::BAD_GATEWAY, "bad gateway")
 }
 
 /// A response body that streams upstream frames, or a small synthesized error body.

@@ -31,6 +31,18 @@ impl Current {
         })
     }
 
+    /// Fallback model aliases declared on the first model grant.
+    pub fn model_fallbacks(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        self.file
+            .grants
+            .iter()
+            .find_map(|grant| match grant {
+                IssuedGrant::Model { fallbacks, .. } => Some(fallbacks.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
     /// The Daimyo API grant upstream and task/session token (rotated live via `replace`).
     pub fn daimyo_api(&self) -> Option<(&url::Url, &SecretString)> {
         self.file.grants.iter().find_map(|grant| match grant {

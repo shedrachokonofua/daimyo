@@ -530,6 +530,14 @@ spec:
                     items:
                       type: string
                     type: array
+                  fallbackModels:
+                    description: |-
+                      Ordered fallback model aliases tried automatically by the sidecar model
+                      proxy when the primary model returns a retryable error (429/5xx/quota;
+                      never on task budget exhaustion). Every alias must be in a model grant.
+                    items:
+                      type: string
+                    type: array
                   image:
                     description: |-
                       Image to run instead of the built-in image for `kind` (§6.3), pinned

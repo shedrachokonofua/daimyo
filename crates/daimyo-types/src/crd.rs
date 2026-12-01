@@ -1742,6 +1742,11 @@ pub struct HarnessSpec {
     /// must be in a model grant, and the kind must support the slot.
     #[serde(default, skip_serializing_if = "HarnessModelSlots::is_empty")]
     pub models: HarnessModelSlots,
+    /// Ordered fallback model aliases tried automatically by the sidecar model
+    /// proxy when the primary model returns a retryable error (429/5xx/quota;
+    /// never on task budget exhaustion). Every alias must be in a model grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_models: Vec<String>,
 }
 
 impl HarnessSpec {

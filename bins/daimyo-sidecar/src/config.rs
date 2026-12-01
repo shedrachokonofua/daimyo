@@ -329,6 +329,8 @@ pub struct ProxyRoute {
     pub tools: Option<Vec<String>>,
     /// The MCP grant's file rules (§9.6); empty for every other grant kind.
     pub files: Vec<McpFileRule>,
+    /// Ordered fallback aliases per requested model alias for the model proxy.
+    pub fallbacks: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// One loopback listener and the grants it serves.
@@ -434,14 +436,19 @@ impl SidecarConfig {
                     name,
                     upstream,
                     token,
-                } => route(
-                    ports::MODEL,
-                    name,
-                    upstream,
-                    Credential::bearer(token.clone()),
-                    PathRule::Any,
-                    None,
-                )?,
+                    fallbacks,
+                } => {
+                    let mut route = route(
+                        ports::MODEL,
+                        name,
+                        upstream,
+                        Credential::bearer(token.clone()),
+                        PathRule::Any,
+                        None,
+                    )?;
+                    route.fallbacks = fallbacks.clone();
+                    route
+                }
                 IssuedGrant::DaimyoApi {
                     name,
                     upstream,
@@ -668,6 +675,7 @@ fn route(
         rule,
         tools,
         files: Vec::new(),
+        fallbacks: std::collections::BTreeMap::new(),
     })
 }
 
@@ -770,6 +778,7 @@ mod tests {
             name: "later".into(),
             upstream: "http://second.internal".parse().unwrap(),
             token: SecretString::new("other"),
+            fallbacks: Default::default(),
         });
         let config = SidecarConfig::from_grants(file).unwrap();
         assert_eq!(config.routes().count(), 1);
@@ -1170,6 +1179,7 @@ mod tests {
             name: "primary".into(),
             upstream: url::Url::parse("http://relative").unwrap(),
             token: SecretString::new("sekrit"),
+            fallbacks: Default::default(),
         };
         // `http://relative` is absolute; a scheme-relative URL cannot be a `url::Url`.
         assert!(SidecarConfig::from_grants(file).is_ok());

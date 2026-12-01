@@ -68,6 +68,7 @@ fn spec() -> LaunchSpec {
                 name: "models".to_owned(),
                 upstream: Url::parse("https://litellm.example").unwrap(),
                 token: SecretString::new(GRANTS_TOKEN),
+                fallbacks: Default::default(),
             }],
         ),
         config_bundle: json!({"model": "marrow-author"}),

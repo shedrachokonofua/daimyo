@@ -123,6 +123,7 @@ fn make_spec(
             name: "models".to_owned(),
             upstream: model_url.parse().unwrap(),
             token: SecretString::new("bench-key"),
+            fallbacks: Default::default(),
         }],
     );
     LaunchSpec {

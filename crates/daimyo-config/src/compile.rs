@@ -524,7 +524,7 @@ impl CompiledRevision {
     }
 
     /// Narrowed LiteLLM model list for a harness task:
-    /// `[effective_model, ...harness.models.{small,subagent,compaction}]`
+    /// `[effective_model, ...harness.models.{small,subagent,compaction}, ...harness.fallbackModels]`
     /// deduplicated in order. Returns `None` for image agents (which keep
     /// their full declared grant model list untouched).
     pub fn harness_narrowed_models(
@@ -552,7 +552,86 @@ impl CompiledRevision {
                 }
             }
         }
+        if let Some(fallbacks) = self
+            .config_contents
+            .get("harness")
+            .and_then(|h| h.get("fallbackModels"))
+            .and_then(Value::as_array)
+        {
+            for alias in fallbacks.iter().filter_map(Value::as_str) {
+                if self.allows_model(alias) && !models.iter().any(|existing| existing == alias) {
+                    models.push(alias.to_owned());
+                }
+            }
+        }
         Some(models)
+    }
+
+    /// Sidecar model fallback chains derived from `harness.fallbackModels`.
+    /// Maps the effective primary model to every distinct granted fallback
+    /// alias in order, and maps any secondary slot alias that appears in
+    /// `fallbackModels` to the tail following it (so subagents on `strong`
+    /// also fail over to `balanced` when `fallbackModels: [strong, balanced]`).
+    pub fn harness_model_fallbacks(
+        &self,
+        operation: Option<&OperationName>,
+        task_model: Option<&str>,
+    ) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut out = std::collections::BTreeMap::new();
+        let Some(harness) = self.config_contents.get("harness") else {
+            return out;
+        };
+        let Some(raw) = harness.get("fallbackModels").and_then(Value::as_array) else {
+            return out;
+        };
+        let ordered: Vec<String> = raw
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|alias| self.allows_model(alias))
+            .map(str::to_owned)
+            .collect();
+        if ordered.is_empty() {
+            return out;
+        }
+        let primary = operation
+            .and_then(|op| self.effective_harness_model(op, task_model))
+            .or_else(|| {
+                harness
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        if let Some(primary) = primary {
+            let chain: Vec<String> = ordered
+                .iter()
+                .filter(|alias| **alias != primary)
+                .cloned()
+                .collect();
+            if !chain.is_empty() {
+                out.insert(primary, chain);
+            }
+        }
+        if let Some(slots) = harness.get("models").and_then(Value::as_object) {
+            for slot in ["small", "subagent", "compaction"] {
+                let Some(alias) = slots.get(slot).and_then(Value::as_str) else {
+                    continue;
+                };
+                if out.contains_key(alias) {
+                    continue;
+                }
+                if let Some(pos) = ordered.iter().position(|item| item == alias) {
+                    let tail: Vec<String> = ordered[pos + 1..]
+                        .iter()
+                        .filter(|next| next.as_str() != alias)
+                        .cloned()
+                        .collect();
+                    if !tail.is_empty() {
+                        out.insert(alias.to_owned(), tail);
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1623,6 +1702,7 @@ mod tests {
             temperature: None,
             reasoning_effort: None,
             models: Default::default(),
+            fallback_models: Vec::new(),
         });
         spec.grants = vec![GrantSpec {
             name: "models".to_owned(),

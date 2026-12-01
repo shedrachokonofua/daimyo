@@ -16,7 +16,9 @@ pub struct Caps {
 impl Default for Caps {
     fn default() -> Self {
         Self {
-            max_event_bytes: 64 * 1024,
+            // Sized above Molecule's 256 KiB MCP_RESULT_LIMIT plus JSON event
+            // envelope overhead so large tool results never trip the cap.
+            max_event_bytes: 384 * 1024,
             max_result_bytes: 1024 * 1024,
             max_events: 50_000,
         }
@@ -206,5 +208,10 @@ mod tests {
         let limits = super::EngineConfig::default().agent_call_limits;
         assert_eq!(limits, daimyo_types::grants::AgentCallLimits::default());
         assert_eq!((limits.concurrent, limits.total), (4, 16));
+    }
+
+    #[test]
+    fn default_max_event_bytes_accommodates_molecule_mcp_limit() {
+        assert_eq!(super::Caps::default().max_event_bytes, 384 * 1024);
     }
 }

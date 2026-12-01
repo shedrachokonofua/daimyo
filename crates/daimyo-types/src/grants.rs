@@ -190,6 +190,10 @@ pub enum IssuedGrant {
         upstream: url::Url,
         /// The virtual key.
         token: SecretString,
+        /// Optional ordered fallback aliases per requested model alias; tried
+        /// transparently by the sidecar model proxy on retryable upstream errors.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        fallbacks: std::collections::BTreeMap<String, Vec<String>>,
     },
     /// A task token for the Daimyo API, proxied on port 15003.
     DaimyoApi {

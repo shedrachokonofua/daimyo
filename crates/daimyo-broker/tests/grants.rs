@@ -117,6 +117,7 @@ fn context() -> MintContext {
         session: None,
         effective_model: None,
         narrowed_models: None,
+        model_fallbacks: Default::default(),
     }
 }
 

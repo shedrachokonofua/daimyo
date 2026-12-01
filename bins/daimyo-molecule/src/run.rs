@@ -1360,14 +1360,24 @@ impl DeliveryAdmission {
     }
 }
 
-/// Loopback HTTP forwarder that injects a pinned `temperature` into OpenAI
-/// `/chat/completions` JSON bodies before forwarding to the model upstream.
+/// Loopback HTTP forwarder for OpenAI `/chat/completions` that injects an
+/// optional pinned `temperature` and transparently fails over across
+/// `fallbackModels` on retryable upstream errors (429/5xx/quota, never task
+/// budget exhaustion).
 ///
-/// Spawned only when `HarnessDoc::temperature` is set; aborted automatically
+/// Spawned only when `temperature` or `fallbacks` is set; aborted automatically
 /// when dropped at the end of the turn.
 struct TemperatureProxy {
     base_url: String,
     task: tokio::task::JoinHandle<()>,
+}
+
+struct ModelProxyState {
+    client: molecule_reqwest::Client,
+    upstream_endpoint: String,
+    temperature: Option<f64>,
+    fallbacks: std::collections::BTreeMap<String, Vec<String>>,
+    cooldowns: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
 }
 
 impl Drop for TemperatureProxy {
@@ -1380,12 +1390,19 @@ impl TemperatureProxy {
     async fn start(
         client: molecule_reqwest::Client,
         upstream_base: String,
-        temperature: f64,
+        temperature: Option<f64>,
+        fallbacks: std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<Self, std::io::Error> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let upstream_endpoint = format!("{}/chat/completions", upstream_base.trim_end_matches('/'));
-        let state = Arc::new((client, upstream_endpoint, temperature));
+        let state = Arc::new(ModelProxyState {
+            client,
+            upstream_endpoint,
+            temperature,
+            fallbacks,
+            cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
         let app = axum::Router::new()
             .route(
                 "/chat/completions",
@@ -1402,60 +1419,180 @@ impl TemperatureProxy {
     }
 }
 
+fn molecule_budget_exhausted(body: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    lower.contains("budget has been exceeded")
+        || lower.contains("exceededbudget")
+        || lower.contains("exceededtokenbudget")
+        || lower.contains("budget_exceeded")
+}
+
+fn molecule_fallback_cooldown(status: u16, body: &[u8]) -> Option<Duration> {
+    if molecule_budget_exhausted(body) {
+        return None;
+    }
+    match status {
+        429 => Some(Duration::from_secs(60)),
+        500 | 502..=504 | 529 => Some(Duration::from_secs(15)),
+        401..=403 => Some(Duration::from_secs(300)),
+        _ => None,
+    }
+}
+
+fn molecule_ordered_candidates(
+    primary: &str,
+    fallbacks: &[String],
+    cooldowns: &std::sync::Mutex<std::collections::HashMap<String, Instant>>,
+) -> Vec<String> {
+    let mut chain = Vec::with_capacity(1 + fallbacks.len());
+    chain.push(primary.to_owned());
+    for alias in fallbacks {
+        if !chain.iter().any(|existing| existing == alias) {
+            chain.push(alias.clone());
+        }
+    }
+    let now = Instant::now();
+    let guard = cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active = Vec::new();
+    let mut benched: Vec<(Instant, String)> = Vec::new();
+    for alias in chain {
+        match guard.get(&alias).copied() {
+            Some(until) if until > now => benched.push((until, alias)),
+            _ => active.push(alias),
+        }
+    }
+    benched.sort_by_key(|(until, _)| *until);
+    active.extend(benched.into_iter().map(|(_, alias)| alias));
+    active
+}
+
 async fn forward_chat_completions(
-    axum::extract::State(state): axum::extract::State<Arc<(molecule_reqwest::Client, String, f64)>>,
+    axum::extract::State(state): axum::extract::State<Arc<ModelProxyState>>,
     headers: http::HeaderMap,
     body: bytes::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let (client, upstream_endpoint, temperature) = &*state;
-    let payload = match serde_json::from_slice::<Value>(&body) {
-        Ok(Value::Object(mut map)) => {
-            map.insert("temperature".to_owned(), json!(temperature));
-            match serde_json::to_vec(&Value::Object(map)) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    return (
-                        http::StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("serializing temperature request: {error}"),
-                    )
-                        .into_response();
+    let mut base_doc = serde_json::from_slice::<Value>(&body).ok();
+    if let (Some(Value::Object(map)), Some(temp)) = (base_doc.as_mut(), state.temperature) {
+        map.insert("temperature".to_owned(), json!(temp));
+    }
+    let requested_model = base_doc
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let candidates = match requested_model
+        .as_deref()
+        .and_then(|m| state.fallbacks.get(m).map(|fb| (m, fb)))
+    {
+        Some((primary, fb)) if !fb.is_empty() => {
+            molecule_ordered_candidates(primary, fb, &state.cooldowns)
+        }
+        _ => vec![String::new()],
+    };
+
+    let total = candidates.len();
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let payload = match base_doc.clone() {
+            Some(Value::Object(mut map)) => {
+                if !candidate.is_empty() {
+                    map.insert("model".to_owned(), Value::String(candidate.clone()));
+                }
+                match serde_json::to_vec(&Value::Object(map)) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return (
+                            http::StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("serializing model request: {error}"),
+                        )
+                            .into_response();
+                    }
                 }
             }
+            _ => body.to_vec(),
+        };
+        let mut req = state
+            .client
+            .post(&state.upstream_endpoint)
+            .header("content-type", "application/json")
+            .body(payload);
+        if let Some(auth) = headers.get(http::header::AUTHORIZATION) {
+            req = req.header(http::header::AUTHORIZATION.as_str(), auth.as_bytes());
         }
-        _ => body.to_vec(),
-    };
-    let mut req = client
-        .post(upstream_endpoint)
-        .header("content-type", "application/json")
-        .body(payload);
-    if let Some(auth) = headers.get(http::header::AUTHORIZATION) {
-        req = req.header(http::header::AUTHORIZATION.as_str(), auth.as_bytes());
-    }
-    if let Some(accept) = headers.get(http::header::ACCEPT) {
-        req = req.header(http::header::ACCEPT.as_str(), accept.as_bytes());
-    }
-    match req.send().await {
-        Ok(resp) => {
-            let status = http::StatusCode::from_u16(resp.status().as_u16())
-                .unwrap_or(http::StatusCode::BAD_GATEWAY);
-            let mut builder = axum::response::Response::builder().status(status);
-            if let Some(ct) = resp.headers().get("content-type")
-                && let Ok(val) = http::HeaderValue::from_bytes(ct.as_bytes())
-            {
-                builder = builder.header(http::header::CONTENT_TYPE, val);
+        if let Some(accept) = headers.get(http::header::ACCEPT) {
+            req = req.header(http::header::ACCEPT.as_str(), accept.as_bytes());
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let status =
+                    http::StatusCode::from_u16(code).unwrap_or(http::StatusCode::BAD_GATEWAY);
+                if code < 400 || is_last {
+                    let mut builder = axum::response::Response::builder().status(status);
+                    if let Some(ct) = resp.headers().get("content-type")
+                        && let Ok(val) = http::HeaderValue::from_bytes(ct.as_bytes())
+                    {
+                        builder = builder.header(http::header::CONTENT_TYPE, val);
+                    }
+                    return builder
+                        .body(axum::body::Body::from_stream(resp.bytes_stream()))
+                        .unwrap_or_else(|_| http::StatusCode::BAD_GATEWAY.into_response());
+                }
+                let ct = resp.headers().get("content-type").cloned();
+                let err_bytes = resp.bytes().await.unwrap_or_default();
+                if let Some(cooldown) = molecule_fallback_cooldown(code, &err_bytes) {
+                    if !candidate.is_empty() {
+                        let until = Instant::now() + cooldown;
+                        let mut guard = state.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+                        let entry = guard.entry(candidate.clone()).or_insert(until);
+                        if until > *entry {
+                            *entry = until;
+                        }
+                    }
+                    tracing::warn!(
+                        model = %candidate,
+                        status = code,
+                        next = %candidates[idx + 1],
+                        "molecule model call failed; failing over to fallback model"
+                    );
+                    continue;
+                }
+                let mut builder = axum::response::Response::builder().status(status);
+                if let Some(ct) = ct
+                    && let Ok(val) = http::HeaderValue::from_bytes(ct.as_bytes())
+                {
+                    builder = builder.header(http::header::CONTENT_TYPE, val);
+                }
+                return builder
+                    .body(axum::body::Body::from(err_bytes))
+                    .unwrap_or_else(|_| http::StatusCode::BAD_GATEWAY.into_response());
             }
-            builder
-                .body(axum::body::Body::from_stream(resp.bytes_stream()))
-                .unwrap_or_else(|_| http::StatusCode::BAD_GATEWAY.into_response())
+            Err(error) => {
+                if !is_last {
+                    if !candidate.is_empty() {
+                        let until = Instant::now() + Duration::from_secs(15);
+                        let mut guard = state.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.insert(candidate.clone(), until);
+                    }
+                    tracing::warn!(
+                        model = %candidate,
+                        next = %candidates[idx + 1],
+                        error = %error,
+                        "molecule upstream transport error; failing over to fallback model"
+                    );
+                    continue;
+                }
+                return (
+                    http::StatusCode::BAD_GATEWAY,
+                    format!("forwarding chat completion: {error}"),
+                )
+                    .into_response();
+            }
         }
-        Err(error) => (
-            http::StatusCode::BAD_GATEWAY,
-            format!("forwarding chat completion: {error}"),
-        )
-            .into_response(),
     }
+    http::StatusCode::BAD_GATEWAY.into_response()
 }
 
 async fn build_model_provider(
@@ -1464,6 +1601,7 @@ async fn build_model_provider(
     model_name: String,
     api_key: String,
     temperature: Option<f64>,
+    fallbacks: std::collections::BTreeMap<String, Vec<String>>,
 ) -> Result<
     (
         Arc<dyn molecule_host::hooks::ModelProvider>,
@@ -1471,15 +1609,15 @@ async fn build_model_provider(
     ),
     String,
 > {
-    let (effective_url, proxy) = match temperature {
-        Some(temp) => {
-            let proxy = TemperatureProxy::start(client.clone(), model_url.to_owned(), temp)
+    let (effective_url, proxy) = if temperature.is_some() || !fallbacks.is_empty() {
+        let proxy =
+            TemperatureProxy::start(client.clone(), model_url.to_owned(), temperature, fallbacks)
                 .await
-                .map_err(|error| format!("starting temperature proxy: {error}"))?;
-            let url = proxy.base_url.clone();
-            (url, Some(proxy))
-        }
-        None => (model_url.to_owned(), None),
+                .map_err(|error| format!("starting model proxy: {error}"))?;
+        let url = proxy.base_url.clone();
+        (url, Some(proxy))
+    } else {
+        (model_url.to_owned(), None)
     };
     let inner = molecule_cli::model::provider_with_key(
         client,
@@ -1977,6 +2115,7 @@ impl Turn {
             effective.model.clone(),
             model_key.expose().to_owned(),
             effective.temperature,
+            current.model_fallbacks(),
         )
         .await
         {
@@ -3104,6 +3243,7 @@ mod tests {
             "foundry/judge".to_owned(),
             "sk-test-1".to_owned(),
             Some(0.0),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -3124,6 +3264,7 @@ mod tests {
             "foundry/judge".to_owned(),
             "sk-test-2".to_owned(),
             None,
+            Default::default(),
         )
         .await
         .unwrap();

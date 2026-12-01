@@ -3850,6 +3850,7 @@ impl Guard {
             session: Some(session),
             effective_model: None,
             narrowed_models: None,
+            model_fallbacks: self.compiled.harness_model_fallbacks(None, None),
         })
     }
 

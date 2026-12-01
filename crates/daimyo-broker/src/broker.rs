@@ -168,9 +168,12 @@ pub struct MintContext {
     /// metadata (`metadata["model"]`). `None` for image agents.
     pub effective_model: Option<String>,
     /// Narrowed LiteLLM model allowlist for a harness workload (`[effective_model,
-    /// ...harness.models]`). `None` for image agents, which keep their full
-    /// declared grant `models` list untouched.
+    /// ...harness.models, ...harness.fallbackModels]`). `None` for image agents,
+    /// which keep their full declared grant `models` list untouched.
     pub narrowed_models: Option<Vec<String>>,
+    /// Ordered fallback aliases per requested model alias for the sidecar model
+    /// proxy (derived from `harness.fallbackModels`). Empty when unset.
+    pub model_fallbacks: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Mints per-task grants and revokes them when the task ends (§9).
@@ -496,6 +499,23 @@ impl Broker {
                         }
                         None => model.models.clone(),
                     };
+                    let allowed_set: std::collections::HashSet<&str> =
+                        models.iter().map(String::as_str).collect();
+                    let fallbacks: std::collections::BTreeMap<String, Vec<String>> = context
+                        .model_fallbacks
+                        .iter()
+                        .filter_map(|(primary, chain)| {
+                            let filtered: Vec<String> = chain
+                                .iter()
+                                .filter(|alias| {
+                                    alias.as_str() != primary.as_str()
+                                        && allowed_set.contains(alias.as_str())
+                                })
+                                .cloned()
+                                .collect();
+                            (!filtered.is_empty()).then(|| (primary.clone(), filtered))
+                        })
+                        .collect();
                     let mut request = ModelKeyRequest::new(
                         model.budget_usd,
                         duration_seconds(context.deadline),
@@ -512,6 +532,7 @@ impl Broker {
                         name: spec.name.clone(),
                         upstream: self.cfg.litellm_upstream.clone(),
                         token,
+                        fallbacks,
                     });
                 }
                 (None, Some(git_grant), None, None, None, None, None) => {
@@ -1730,6 +1751,7 @@ mod tests {
             session: None,
             effective_model: None,
             narrowed_models: None,
+            model_fallbacks: Default::default(),
         };
         let prefixes = [S3Prefix {
             prefix: "agents/<self>/home/".to_owned(),

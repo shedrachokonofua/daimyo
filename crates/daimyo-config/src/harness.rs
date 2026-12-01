@@ -256,6 +256,20 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
         }
     }
 
+    for alias in &harness.fallback_models {
+        let granted = agent
+            .grants
+            .iter()
+            .filter_map(|grant| grant.model.as_ref())
+            .any(|model| model.models.iter().any(|granted| granted == alias));
+        if !granted {
+            conditions.push(not_ready(
+                ConditionReason::HarnessModelNotGranted,
+                format!("harness fallback model {alias:?} is not in any model grant's models"),
+            ));
+        }
+    }
+
     // Only omp reads task-agent definitions from its agent directory (§6.3).
     if !harness.agents.is_empty() && harness.kind != HarnessKind::Omp {
         conditions.push(not_ready(
@@ -574,6 +588,9 @@ fn document(
     if !harness.models.is_empty() {
         document["models"] =
             serde_json::to_value(&harness.models).expect("harness model slots serialize");
+    }
+    if !harness.fallback_models.is_empty() {
+        document["fallbackModels"] = json!(harness.fallback_models);
     }
     json!({ "harness": document })
 }

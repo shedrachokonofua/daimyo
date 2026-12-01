@@ -1553,6 +1553,58 @@ async fn harness_model_slots_compile_into_the_config() {
     assert!(compiled.config_contents["harness"].get("models").is_none());
 }
 
+#[tokio::test]
+async fn harness_fallback_models_validate_narrow_and_build_chains() {
+    let mut spec = researcher_with_slots("omp", json!({"subagent": "moira/smol"}));
+    // Add a third granted alias so primary -> smol -> backup all validate.
+    spec.grants[0]
+        .model
+        .as_mut()
+        .unwrap()
+        .models
+        .push("moira/backup".to_owned());
+    spec.harness.as_mut().unwrap().fallback_models =
+        vec!["moira/smol".to_owned(), "moira/backup".to_owned()];
+
+    let compiled = compile_revision(&spec, None, &InMemorySchemas::new(), &slot_images(), &[])
+        .await
+        .expect("granted fallbackModels compile");
+    assert_eq!(
+        compiled.config_contents["harness"]["fallbackModels"],
+        json!(["moira/smol", "moira/backup"])
+    );
+    let op: daimyo_types::ids::OperationName = "ask".parse().unwrap();
+    let narrowed = compiled.harness_narrowed_models(&op, None).unwrap();
+    assert!(narrowed.contains(&"moira/smol".to_owned()));
+    assert!(narrowed.contains(&"moira/backup".to_owned()));
+
+    let chains = compiled.harness_model_fallbacks(Some(&op), None);
+    let primary = spec.harness.as_ref().unwrap().model.clone();
+    assert_eq!(
+        chains.get(&primary).cloned(),
+        Some(vec!["moira/smol".to_owned(), "moira/backup".to_owned()])
+    );
+    assert_eq!(
+        chains.get("moira/smol").cloned(),
+        Some(vec!["moira/backup".to_owned()])
+    );
+
+    // Ungranted fallback alias fails admission cleanly.
+    spec.harness
+        .as_mut()
+        .unwrap()
+        .fallback_models
+        .push("moira/ungranted".to_owned());
+    let conditions = compile_revision(&spec, None, &InMemorySchemas::new(), &slot_images(), &[])
+        .await
+        .expect_err("ungranted fallback model must be refused");
+    assert!(
+        conditions
+            .iter()
+            .any(|c| c.message.contains("moira/ungranted"))
+    );
+}
+
 /// An http grant reading `path` with a static secret sent as a declared
 /// header, under org `seven30`.
 fn http_secret_grant(path: &str) -> daimyo_types::crd::GrantSpec {

@@ -2005,6 +2005,9 @@ impl Supervisor {
             self.compiled
                 .harness_narrowed_models(op, context.model.as_deref())
         });
+        let model_fallbacks = self
+            .compiled
+            .harness_model_fallbacks(operation.as_ref(), context.model.as_deref());
         MintContext {
             trust: self.compiled.trust,
             workload: Workload::Task(context.id.clone()),
@@ -2017,6 +2020,7 @@ impl Supervisor {
             session: context.session.as_ref().map(|session| session.id.clone()),
             effective_model,
             narrowed_models,
+            model_fallbacks,
         }
     }
 

@@ -261,6 +261,7 @@ fn mint_context(task: &TaskContext) -> MintContext {
         session: None,
         effective_model: None,
         narrowed_models: None,
+        model_fallbacks: Default::default(),
     }
 }
 

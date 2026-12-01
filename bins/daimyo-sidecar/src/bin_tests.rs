@@ -198,6 +198,7 @@ fn model_grants(upstream: &str) -> GrantsFile {
             name: "primary".into(),
             upstream: upstream.parse().unwrap(),
             token: SecretString::new(GRANT_TOKEN),
+            fallbacks: Default::default(),
         }],
     )
 }
@@ -973,4 +974,145 @@ async fn kubernetes_rejects_an_api_server_not_signed_by_grant_ca() {
     assert!(seen.lock().unwrap().is_empty());
     shutdown.cancel();
     handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn model_proxy_fails_over_on_429_and_never_fails_over_on_budget_exhausted() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    let seen_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_models);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    let upstream = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_req = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let seen_req = Arc::clone(&seen_req);
+                            async move {
+                                let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                                let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                                let model = doc["model"].as_str().unwrap_or("").to_owned();
+                                seen_req.lock().unwrap().push(model.clone());
+                                let resp = match model.as_str() {
+                                    "moira/frontier" => Response::builder()
+                                        .status(StatusCode::TOO_MANY_REQUESTS)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(
+                                            r#"{"error":{"message":"rate limit exceeded"}}"#,
+                                        )))
+                                        .unwrap(),
+                                    "moira/budget-hit" => Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(
+                                            r#"{"error":{"message":"Budget has been exceeded! Max budget: 5.0"}}"#,
+                                        )))
+                                        .unwrap(),
+                                    _ => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(format!(
+                                            r#"{{"model":"{model}","ok":true}}"#
+                                        ))))
+                                        .unwrap(),
+                                };
+                                Ok::<_, Infallible>(resp)
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let mut fallbacks = BTreeMap::new();
+    fallbacks.insert(
+        "moira/frontier".to_owned(),
+        vec!["moira/strong".to_owned(), "moira/balanced".to_owned()],
+    );
+    fallbacks.insert(
+        "moira/budget-hit".to_owned(),
+        vec!["moira/strong".to_owned()],
+    );
+    let grants = GrantsFile::new(
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
+        vec![IssuedGrant::Model {
+            name: "primary".into(),
+            upstream: format!("http://127.0.0.1:{upstream_port}").parse().unwrap(),
+            token: SecretString::new(GRANT_TOKEN),
+            fallbacks,
+        }],
+    );
+    let (shutdown, handle, _server) = start(grants).await;
+
+    // 1. Primary 429s -> proxy transparently fails over to moira/strong and returns 200.
+    let req1 = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            ports::MODEL
+        ))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(
+            r#"{"model":"moira/frontier","messages":[]}"#,
+        )))
+        .unwrap();
+    let resp1 = client().request(req1).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body1).contains("moira/strong"));
+
+    // 2. Second request jumps straight to moira/strong because moira/frontier is benched.
+    let req2 = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            ports::MODEL
+        ))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(
+            r#"{"model":"moira/frontier","messages":[]}"#,
+        )))
+        .unwrap();
+    let resp2 = client().request(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+
+    // 3. BudgetExceededError never fails over to another model.
+    let req3 = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            ports::MODEL
+        ))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(
+            r#"{"model":"moira/budget-hit","messages":[]}"#,
+        )))
+        .unwrap();
+    let resp3 = client().request(req3).await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::BAD_REQUEST);
+
+    assert_eq!(
+        *seen_models.lock().unwrap(),
+        vec![
+            "moira/frontier",
+            "moira/strong",
+            "moira/strong",
+            "moira/budget-hit"
+        ]
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+    upstream.abort();
 }

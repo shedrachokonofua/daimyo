@@ -125,6 +125,7 @@ fn context() -> MintContext {
         session: None,
         effective_model: None,
         narrowed_models: None,
+        model_fallbacks: Default::default(),
     }
 }
 
@@ -432,6 +433,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
             name,
             upstream,
             token,
+            ..
         } => {
             assert_eq!(name, "models");
             assert_eq!(upstream.as_str(), "https://litellm.home.shdr.ch/");

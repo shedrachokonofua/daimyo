@@ -227,6 +227,7 @@ fn memory_agent_spec(
             temperature: None,
             reasoning_effort: None,
             models: Default::default(),
+            fallback_models: Vec::new(),
         }),
         // These agents read files and wait on their model: they ask the
         // scheduler for little and keep the default limits. Asking for the
