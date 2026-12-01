@@ -59,6 +59,48 @@ pub const CHAINS_KEPT: usize = 8;
 /// in any kept segment); a fork copies the segments of the turns it takes.
 pub const SEGMENTS_KEPT: usize = 64;
 
+/// Reproducible build and cache directory names excluded at any depth from
+/// workspace snapshots and journal archives (G16).
+///
+/// Harness state under `.daimyo/` is preserved, while caches inside
+/// `.daimyo/harness/home/` (such as `.cache`, `.bun`, `.cargo`) are excluded.
+pub const EXCLUDED_WORKSPACE_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".bun",
+    ".cache",
+    ".cargo",
+    ".svelte-kit",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+    "__pycache__",
+    ".venv",
+];
+
+/// Whether a directory named `name` is one of [`EXCLUDED_WORKSPACE_DIRS`].
+pub fn is_excluded_workspace_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| EXCLUDED_WORKSPACE_DIRS.contains(&name))
+}
+
+/// Whether `relative` lies beneath any directory in [`EXCLUDED_WORKSPACE_DIRS`].
+///
+/// Only ancestor directory components are checked, so a regular file whose own
+/// filename matches an excluded directory name (e.g. a script named `build`)
+/// is still archived.
+pub fn has_excluded_workspace_ancestor(relative: &std::path::Path) -> bool {
+    relative
+        .parent()
+        .into_iter()
+        .flat_map(std::path::Path::components)
+        .any(|component| match component {
+            std::path::Component::Normal(name) => is_excluded_workspace_dir(name),
+            _ => false,
+        })
+}
+
 /// The journal manifest: the recovery point of a task or session (§8.7).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -415,6 +457,55 @@ mod tests {
             session_prefix("marrow", "marrow", "01J9Z9"),
             "sessions/marrow/marrow/01J9Z9/journal/"
         );
+    }
+
+    #[test]
+    fn excluded_workspace_dirs_match_expected_build_and_cache_dirs() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        for dir in [
+            "node_modules",
+            "target",
+            ".bun",
+            ".cache",
+            ".cargo",
+            ".svelte-kit",
+            "dist",
+            "build",
+            ".next",
+            ".turbo",
+            "__pycache__",
+            ".venv",
+        ] {
+            assert!(is_excluded_workspace_dir(OsStr::new(dir)), "{dir}");
+            assert!(
+                has_excluded_workspace_ancestor(Path::new(&format!("{dir}/file.txt"))),
+                "{dir}/file.txt"
+            );
+            assert!(
+                has_excluded_workspace_ancestor(Path::new(&format!("pkg/sub/{dir}/deep/file.txt"))),
+                "pkg/sub/{dir}/deep/file.txt"
+            );
+            // A regular file whose own name matches an excluded dir is not excluded by ancestor check.
+            assert!(
+                !has_excluded_workspace_ancestor(Path::new(dir)),
+                "file named {dir}"
+            );
+            assert!(
+                !has_excluded_workspace_ancestor(Path::new(&format!("scripts/{dir}"))),
+                "scripts/{dir}"
+            );
+        }
+        for kept in [
+            ".daimyo",
+            ".daimyo/harness/sessions.json",
+            "src/main.rs",
+            "web/src/routes/+page.svelte",
+        ] {
+            assert!(!is_excluded_workspace_dir(OsStr::new(kept)), "{kept}");
+            assert!(!has_excluded_workspace_ancestor(Path::new(kept)), "{kept}");
+        }
     }
 }
 

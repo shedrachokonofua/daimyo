@@ -45,7 +45,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use daimyo_archive::journal::{
     CHAINS_KEPT, COMPACT_AFTER, Chain, JournalLine, JournalPosition, MANIFEST_KEY,
-    MANIFEST_VERSION, Manifest, SEGMENTS_KEPT, Segment, StateObject, now_rfc3339,
+    MANIFEST_VERSION, Manifest, SEGMENTS_KEPT, Segment, StateObject,
+    has_excluded_workspace_ancestor, is_excluded_workspace_dir, now_rfc3339,
 };
 use daimyo_types::contract::{AgentEvent, InterruptedToolCall};
 use daimyo_types::grants::JournalSink;
@@ -971,7 +972,9 @@ fn scan(workspace: &Path) -> Result<HashMap<String, FileState>, String> {
             // directory is journaled as the link it is.
             let meta = entry.metadata().map_err(|error| error.to_string())?;
             if meta.is_dir() {
-                pending.push(path);
+                if !is_excluded_workspace_dir(&entry.file_name()) {
+                    pending.push(path);
+                }
                 continue;
             }
             if !meta.is_file() && !meta.is_symlink() {
@@ -1096,6 +1099,9 @@ fn pack_changed_into(
         let mut builder = tar::Builder::new(&mut encoder);
         builder.follow_symlinks(false);
         for relative in paths {
+            if has_excluded_workspace_ancestor(Path::new(relative)) {
+                continue;
+            }
             let path = workspace.join(relative);
             // A path already gone before open has no body to tear; retain
             // the existing preflight behavior for transient workspace files.
@@ -1439,5 +1445,181 @@ mod streaming_tests {
             hex::encode(writer.hash.finalize()),
             hex::encode(Sha256::digest(b"ab"))
         );
+    }
+
+    #[tokio::test]
+    async fn journal_base_and_incremental_archives_omit_excluded_dirs_and_keep_daimyo_state() {
+        use daimyo_types::grants::SecretString;
+        use http_body_util::{BodyExt, Full};
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::collections::BTreeMap;
+        use std::sync::Mutex as StdMutex;
+
+        // In-memory S3 stub capturing every PUT body by key.
+        let objects: Arc<StdMutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(StdMutex::new(BTreeMap::new()));
+        let store = objects.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let store = store.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let store = store.clone();
+                        async move {
+                            let method = req.method().clone();
+                            let path = req.uri().path().to_owned();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let resp = match method {
+                                Method::GET => match store.lock().unwrap().get(&path).cloned() {
+                                    Some(bytes) => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from(bytes)))
+                                        .unwrap(),
+                                    None => Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                },
+                                Method::PUT => {
+                                    store.lock().unwrap().insert(path, body.to_vec());
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()
+                                }
+                                _ => Response::builder()
+                                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), svc)
+                        .await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("dmy-jexcl-{}", ulid::Ulid::generate()));
+        let ws = root.join("ws");
+        let staging = root.join("staging");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), b"pub fn a() {}").unwrap();
+        std::fs::create_dir_all(ws.join(".daimyo/harness")).unwrap();
+        std::fs::write(ws.join(".daimyo/harness/sessions.json"), b"{\"v\":1}").unwrap();
+        for dir in daimyo_archive::journal::EXCLUDED_WORKSPACE_DIRS {
+            let nested = ws.join("app").join(dir);
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::write(nested.join("base.bin"), b"ignored").unwrap();
+        }
+
+        let sink = JournalSink {
+            endpoint: endpoint.parse().unwrap(),
+            region: "us-east-1".to_owned(),
+            bucket: "b".to_owned(),
+            prefix: "p/".to_owned(),
+            access_key_id: "k".to_owned(),
+            secret_access_key: SecretString::new("s"),
+            interval_secs: 60,
+            start_sequence: 1,
+            resume_guard: Vec::new(),
+        };
+        let mut journal = Journal::open(sink, ws.clone(), staging.clone())
+            .await
+            .unwrap();
+
+        // 1) Base sync: excluded dirs must be absent; source + .daimyo/ preserved.
+        journal.sync().await.unwrap();
+        let base_key = format!("/b/{}", journal.manifest().chains[0].base.key);
+        let base_bytes = objects.lock().unwrap()[&base_key].clone();
+        let base_entries = tar_entry_paths(&base_bytes);
+        assert!(
+            base_entries.iter().any(|p| p == "src/lib.rs"),
+            "{base_entries:?}"
+        );
+        assert!(
+            base_entries
+                .iter()
+                .any(|p| p == ".daimyo/harness/sessions.json"),
+            "{base_entries:?}"
+        );
+        for dir in daimyo_archive::journal::EXCLUDED_WORKSPACE_DIRS {
+            assert!(
+                base_entries
+                    .iter()
+                    .all(|p| !p.contains(&format!("/{dir}")) && p != dir),
+                "base archive must omit {dir}: {base_entries:?}"
+            );
+        }
+
+        // 2) Mutating ONLY excluded dirs produces no incremental archive at all.
+        std::fs::write(ws.join("app/node_modules/added.js"), b"more junk").unwrap();
+        std::fs::create_dir_all(ws.join("target/debug")).unwrap();
+        std::fs::write(ws.join("target/debug/bin"), b"elf").unwrap();
+        std::fs::create_dir_all(ws.join(".daimyo/harness/home/.cache/bun")).unwrap();
+        std::fs::write(ws.join(".daimyo/harness/home/.cache/bun/x"), b"cache").unwrap();
+        journal.sync().await.unwrap();
+        assert!(
+            journal.manifest().chains[0].increments.is_empty(),
+            "changes inside excluded dirs must not emit an increment"
+        );
+
+        // 3) Mutating both source/.daimyo and excluded dirs archives ONLY source/.daimyo.
+        std::fs::write(ws.join("src/new.rs"), b"pub fn b() {}").unwrap();
+        std::fs::write(ws.join(".daimyo/harness/sessions.json"), b"{\"v\":2}").unwrap();
+        std::fs::write(ws.join("app/dist/bundle.js"), b"compiled").unwrap();
+        std::fs::create_dir_all(ws.join(".venv/lib")).unwrap();
+        std::fs::write(ws.join(".venv/lib/site.py"), b"venv").unwrap();
+        journal.sync().await.unwrap();
+        assert_eq!(journal.manifest().chains[0].increments.len(), 1);
+        let inc_key = format!("/b/{}", journal.manifest().chains[0].increments[0].key);
+        let inc_bytes = objects.lock().unwrap()[&inc_key].clone();
+        let inc_entries = tar_entry_paths(&inc_bytes);
+        assert!(
+            inc_entries.iter().any(|p| p == "src/new.rs"),
+            "{inc_entries:?}"
+        );
+        assert!(
+            inc_entries
+                .iter()
+                .any(|p| p == ".daimyo/harness/sessions.json"),
+            "{inc_entries:?}"
+        );
+        for dir in daimyo_archive::journal::EXCLUDED_WORKSPACE_DIRS {
+            assert!(
+                inc_entries
+                    .iter()
+                    .all(|p| !p.contains(&format!("{dir}/")) && p != dir),
+                "incremental archive must omit {dir}: {inc_entries:?}"
+            );
+        }
+
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn tar_entry_paths(zst_bytes: &[u8]) -> Vec<String> {
+        let decoder = zstd::stream::read::Decoder::new(zst_bytes).unwrap();
+        let mut archive = tar::Archive::new(decoder);
+        archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let raw = entry.path().unwrap();
+                raw.strip_prefix(".")
+                    .unwrap_or(&raw)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
     }
 }

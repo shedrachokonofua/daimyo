@@ -10,6 +10,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
+use daimyo_archive::journal::is_excluded_workspace_dir;
 use sha2::{Digest, Sha256};
 
 use crate::error::Error;
@@ -92,7 +93,9 @@ fn dir_bytes(workspace: &Path) -> Result<u64, Error> {
                 source,
             })?;
             if meta.is_dir() {
-                pending.push(entry.path());
+                if !is_excluded_workspace_dir(&entry.file_name()) {
+                    pending.push(entry.path());
+                }
             } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
                 if total > MAX_ARCHIVE_BYTES {
@@ -257,9 +260,13 @@ fn append_tree<W: Write>(
         builder.append_dir(name, path)?;
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
+            let entry_path = entry.path();
+            if entry.file_type()?.is_dir() && is_excluded_workspace_dir(&entry.file_name()) {
+                continue;
+            }
             append_tree(
                 builder,
-                &entry.path(),
+                &entry_path,
                 &name.join(entry.file_name()),
                 changed_files,
             )?;
@@ -716,6 +723,67 @@ mod consistency_tests {
         assert_eq!(std::fs::read(root.join("out/kept.txt")).unwrap(), b"kept");
         assert!(root.join("out/run").is_dir());
         assert!(root.join("out/run/b.sock").symlink_metadata().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn build_and_cache_directories_are_excluded_at_any_depth_while_daimyo_state_is_kept() {
+        let root = std::env::temp_dir().join(format!("dmy-excl-{}", ulid::Ulid::generate()));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/app.ts"), b"export const ok = true;").unwrap();
+        // A regular file named `build` (not a directory) is still kept.
+        std::fs::write(ws.join("build"), b"#!/bin/sh\necho build\n").unwrap();
+        // Harness state under `.daimyo/` must be preserved.
+        std::fs::create_dir_all(ws.join(".daimyo/harness/home/.omp")).unwrap();
+        std::fs::write(ws.join(".daimyo/harness/sessions.json"), b"{\"s\":1}").unwrap();
+        std::fs::write(ws.join(".daimyo/harness/home/.omp/state.json"), b"{}").unwrap();
+        // Caches under `.daimyo/harness/home/` are still excluded.
+        std::fs::create_dir_all(ws.join(".daimyo/harness/home/.cache/nix")).unwrap();
+        std::fs::write(ws.join(".daimyo/harness/home/.cache/nix/eval.sqlite"), b"x").unwrap();
+
+        for dir in daimyo_archive::journal::EXCLUDED_WORKSPACE_DIRS {
+            if *dir != "build" {
+                std::fs::create_dir_all(ws.join(dir)).unwrap();
+                std::fs::write(ws.join(dir).join("artifact.bin"), b"junk").unwrap();
+            }
+            let nested = ws.join("packages/web").join(dir).join("deep");
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::write(nested.join("nested.bin"), b"junk").unwrap();
+        }
+
+        std::fs::create_dir_all(root.join("spool")).unwrap();
+        let packed = pack(&ws, &root.join("spool")).unwrap();
+        let out = root.join("out");
+        unpack(&packed.path, &out).unwrap();
+        packed.remove();
+
+        assert_eq!(
+            std::fs::read(out.join("src/app.ts")).unwrap(),
+            b"export const ok = true;"
+        );
+        assert_eq!(
+            std::fs::read(out.join("build")).unwrap(),
+            b"#!/bin/sh\necho build\n"
+        );
+        assert_eq!(
+            std::fs::read(out.join(".daimyo/harness/sessions.json")).unwrap(),
+            b"{\"s\":1}"
+        );
+        assert_eq!(
+            std::fs::read(out.join(".daimyo/harness/home/.omp/state.json")).unwrap(),
+            b"{}"
+        );
+        assert!(!out.join(".daimyo/harness/home/.cache").exists());
+        for dir in daimyo_archive::journal::EXCLUDED_WORKSPACE_DIRS {
+            if *dir != "build" {
+                assert!(!out.join(dir).exists(), "top-level {dir} must be excluded");
+            }
+            assert!(
+                !out.join("packages/web").join(dir).exists(),
+                "nested packages/web/{dir} must be excluded"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }
