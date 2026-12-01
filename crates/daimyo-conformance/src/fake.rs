@@ -167,12 +167,22 @@ async fn models() -> impl IntoResponse {
 /// The canned reply both protocols return.
 const FAKE_MODEL_REPLY: &str = "Daimyo conformance fake model reply.";
 
-/// The canned chat completion.
-async fn chat_completions(Json(body): Json<Value>) -> impl IntoResponse {
+/// The canned chat completion, streamed or not.
+async fn chat_completions(Json(body): Json<Value>) -> axum::response::Response {
     if !body.is_object() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": {"message": "request body must be a JSON object"}})),
+        )
+            .into_response();
+    }
+    if body.get("stream").and_then(Value::as_bool) == Some(true) {
+        return (
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            openai_sse(),
         )
             .into_response();
     }
@@ -189,6 +199,42 @@ async fn chat_completions(Json(body): Json<Value>) -> impl IntoResponse {
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
     }))
     .into_response()
+}
+
+/// The OpenAI Chat Completions SSE chunks Strands / OpenAI-streaming harnesses
+/// read from `/v1/chat/completions` when `stream: true`.
+fn openai_sse() -> String {
+    let chunk = |delta: Value, finish_reason: Value, usage: Option<Value>| {
+        let mut obj = json!({
+            "id": "chatcmpl-fake",
+            "object": "chat.completion.chunk",
+            "created": 1_700_000_000_u64,
+            "model": "daimyo-fake-model",
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }],
+        });
+        if let Some(u) = usage {
+            obj["usage"] = u;
+        }
+        format!("data: {obj}\n\n")
+    };
+    format!(
+        "{}{}{}data: [DONE]\n\n",
+        chunk(
+            json!({"role": "assistant", "content": ""}),
+            Value::Null,
+            None
+        ),
+        chunk(json!({"content": FAKE_MODEL_REPLY}), Value::Null, None),
+        chunk(
+            json!({}),
+            json!("stop"),
+            Some(json!({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})),
+        ),
+    )
 }
 
 /// The canned Anthropic message, streamed or not.
@@ -446,6 +492,36 @@ mod tests {
             .unwrap();
         assert_eq!(completion["object"], "chat.completion");
         assert_eq!(completion["choices"][0]["message"]["role"], "assistant");
+    }
+
+    #[tokio::test]
+    async fn the_fake_model_streams_an_openai_chat_completion_for_strands() {
+        let fake = FakeServices::start_on(0, 0, Canary::generate(), BTreeMap::new())
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+        let response = http
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                fake.model_port()
+            ))
+            .json(&json!({
+                "model": "daimyo-fake-model",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/event-stream"
+        );
+        let body = response.text().await.unwrap();
+        assert!(body.contains("\"chat.completion.chunk\""));
+        assert!(body.contains(FAKE_MODEL_REPLY));
+        assert!(body.contains("data: [DONE]"));
     }
 
     #[tokio::test]
