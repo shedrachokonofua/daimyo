@@ -1408,6 +1408,7 @@ impl TemperatureProxy {
                 "/chat/completions",
                 axum::routing::post(forward_chat_completions),
             )
+            .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
             .with_state(state);
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
