@@ -57,6 +57,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "memory_list",
     "memory_read",
     "memory_write",
+    "memory_patch",
     "memory_delete",
     "memory_versions",
     "memory_restore",
@@ -279,6 +280,7 @@ fn handler_for(name: &str) -> Handler {
         "memory_list" => wrap_complete(|ctx| Box::pin(memory_list(ctx))),
         "memory_read" => wrap_complete(|ctx| Box::pin(memory_read(ctx))),
         "memory_write" => wrap_complete(|ctx| Box::pin(memory_write(ctx))),
+        "memory_patch" => wrap_complete(|ctx| Box::pin(memory_patch(ctx))),
         "memory_delete" => wrap_complete(|ctx| Box::pin(memory_delete(ctx))),
         "memory_versions" => wrap_complete(|ctx| Box::pin(memory_versions(ctx))),
         "memory_restore" => wrap_complete(|ctx| Box::pin(memory_restore(ctx))),
@@ -895,12 +897,43 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "store": { "type": "string" },
                     "path": { "type": "string" },
                     "content": { "type": "string", "description": "the document's text" },
+                    "expectedVersion": {
+                        "type": "integer",
+                        "description": "optional optimistic-concurrency version guard (0 for a new/deleted document)",
+                    },
                     "user": {
                         "type": "string",
                         "description": "the per-user namespace to address, as the caller's sub",
                     },
                 },
                 "required": ["store", "path", "content"],
+            }),
+        ),
+        "memory_patch" => (
+            "Applies one exact substring replacement (oldStr -> newStr) to a UTF-8 memory document (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "path": { "type": "string" },
+                    "oldStr": {
+                        "type": "string",
+                        "description": "exact text to replace (must match once)",
+                    },
+                    "newStr": {
+                        "type": "string",
+                        "description": "replacement text (empty string deletes oldStr)",
+                    },
+                    "expectedVersion": {
+                        "type": "integer",
+                        "description": "optional optimistic-concurrency version guard",
+                    },
+                    "user": {
+                        "type": "string",
+                        "description": "the per-user namespace to address, as the caller's sub",
+                    },
+                },
+                "required": ["store", "path", "oldStr", "newStr"],
             }),
         ),
         "memory_delete" => (
@@ -2463,6 +2496,7 @@ mod tests {
             "memory_list" => MemoryListArgs,
             "memory_read" => MemoryReadArgs,
             "memory_write" => MemoryWriteArgs,
+            "memory_patch" => MemoryPatchArgs,
             "memory_delete" => MemoryDeleteArgs,
             "memory_versions" => MemoryVersionsArgs,
             "memory_restore" => MemoryRestoreArgs,
@@ -2827,6 +2861,19 @@ struct MemoryWriteArgs {
     store: String,
     path: String,
     content: String,
+    expected_version: Option<i64>,
+    user: Option<String>,
+}
+/// Arguments of `memory_patch` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemoryPatchArgs {
+    store: String,
+    path: String,
+    old_str: String,
+    new_str: String,
+    expected_version: Option<i64>,
     user: Option<String>,
 }
 /// Arguments of `memory_delete` (advertised by [`tool_shape`]).
@@ -2938,18 +2985,38 @@ async fn memory_read(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
     doc["contents"] = json!(contents);
     Ok(doc)
 }
-/// `memory_write {store, path, content, user?}` — writes one document as a
-/// new version (§11c.3).
+/// `memory_write {store, path, content, expectedVersion?, user?}` — writes one
+/// document as a new version (§11c.3).
 async fn memory_write(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: MemoryWriteArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    let view = daimyo_engine::memory::write_memory(
+    let view = daimyo_engine::memory::write_memory_checked(
         &state.engine,
         principal,
         &args.store,
         &args.path,
         args.content.as_bytes(),
         args.user.as_deref(),
+        args.expected_version,
+        None,
+    )
+    .await?;
+    Ok(memory_doc(view))
+}
+/// `memory_patch {store, path, oldStr, newStr, expectedVersion?, user?}` —
+/// replaces one exact substring in a UTF-8 memory document (§11c.3).
+async fn memory_patch(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemoryPatchArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let view = daimyo_engine::memory::patch_memory(
+        &state.engine,
+        principal,
+        &args.store,
+        &args.path,
+        &args.old_str,
+        &args.new_str,
+        args.user.as_deref(),
+        args.expected_version,
         None,
     )
     .await?;

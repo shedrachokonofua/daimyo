@@ -200,6 +200,20 @@ async fn start_kind(
         (DreamKind::Observation, _) => builtin_observer(deps, &row)?,
     };
     let agent_name = agent.as_str().to_owned();
+    let store_upkeep: daimyo_types::memory::Upkeep =
+        serde_json::from_value(row.upkeep.clone()).unwrap_or_default();
+    let store_instructions = store_upkeep
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let call_instructions = instructions.map(str::trim).filter(|s| !s.is_empty());
+    let effective_instructions = match (store_instructions, call_instructions) {
+        (Some(store_inst), Some(call_inst)) => Some(format!("{store_inst}\n\n{call_inst}")),
+        (Some(store_inst), None) => Some(store_inst.to_owned()),
+        (None, Some(call_inst)) => Some(call_inst.to_owned()),
+        (None, None) => None,
+    };
     let id = ulid::Ulid::generate().to_string();
     let created_at = Utc::now();
     let since_at = since.map(|window| created_at - window);
@@ -214,7 +228,7 @@ async fn start_kind(
                 project: row.project.clone(),
                 namespace: namespace.clone(),
                 since: since_at,
-                instructions: instructions.map(str::to_owned),
+                instructions: effective_instructions.clone(),
                 auto_apply,
                 created_by: principal.sub(),
                 kind: kind.as_str().to_owned(),
@@ -232,7 +246,7 @@ async fn start_kind(
         &row,
         &namespace,
         since_at,
-        instructions,
+        effective_instructions.as_deref(),
     )
     .await;
     let (input, files) = match built {
@@ -974,14 +988,20 @@ async fn start_check(
         .flatten()
         .map(|document| json!({ "path": document["path"], "file": document["file"] }))
         .collect();
-    let input = json!({
-        "store": dream.store,
-        "project": dream.project,
-        "dir": format!("/workspace/inputs/{INPUT_DIR}"),
-        "documents": documents,
-        "proposed": proposed,
-        "conversations": index["conversations"],
-    });
+    let mut input_map = Map::new();
+    input_map.insert("store".to_owned(), json!(dream.store));
+    input_map.insert("project".to_owned(), json!(dream.project));
+    input_map.insert(
+        "dir".to_owned(),
+        json!(format!("/workspace/inputs/{INPUT_DIR}")),
+    );
+    input_map.insert("documents".to_owned(), json!(documents));
+    input_map.insert("proposed".to_owned(), json!(proposed));
+    input_map.insert("conversations".to_owned(), index["conversations"].clone());
+    if let Some(instructions) = dream.instructions.as_deref().filter(|s| !s.is_empty()) {
+        input_map.insert("instructions".to_owned(), json!(instructions));
+    }
+    let input = Value::Object(input_map);
     put_input(
         &objects,
         format!("{prefix}check.json"),

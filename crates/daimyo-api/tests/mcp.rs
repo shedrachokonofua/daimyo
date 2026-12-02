@@ -42,6 +42,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     "memory_list",
     "memory_read",
     "memory_write",
+    "memory_patch",
     "memory_delete",
     "memory_versions",
     "memory_restore",

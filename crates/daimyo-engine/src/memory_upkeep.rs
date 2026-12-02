@@ -87,6 +87,14 @@ pub fn settings(upkeep: &Upkeep) -> Result<Settings, String> {
             .map_err(|_| format!("timezone {name:?} is not an IANA time zone"))?,
     };
     let dream = upkeep.dream.unwrap_or(true);
+    if let Some(instructions) = upkeep.instructions.as_deref()
+        && instructions.len() > daimyo_types::memory::MAX_INSTRUCTIONS_BYTES
+    {
+        return Err(format!(
+            "upkeep instructions are at most {} bytes",
+            daimyo_types::memory::MAX_INSTRUCTIONS_BYTES
+        ));
+    }
     Ok(Settings {
         dream,
         dream_at,

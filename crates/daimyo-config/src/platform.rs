@@ -314,7 +314,8 @@ fn check_input_schema() -> Value {
                     }
                 }
             },
-            "conversations": {"type": "array"}
+            "conversations": {"type": "array"},
+            "instructions": {"type": "string"}
         }
     })
 }

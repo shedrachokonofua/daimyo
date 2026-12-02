@@ -943,6 +943,59 @@ struct ShownEntry {
 struct MemoryFile {
     path: String,
     modified_ms: i64,
+    description: Option<String>,
+}
+
+/// Maximum byte length of a frontmatter `description:` shown in the memory brief.
+const MAX_FRONTMATTER_DESC_CHARS: usize = 150;
+/// Only inspect the opening bytes of a markdown file when reading frontmatter.
+const MAX_FRONTMATTER_READ_BYTES: usize = 2048;
+
+/// Reads a single-line `description:` field from optional YAML frontmatter
+/// (`---\n...\n---`) at the start of a markdown file.
+fn frontmatter_description(path: &Path) -> Option<String> {
+    if path.extension().and_then(|e| e.to_str()) != Some("md") {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; MAX_FRONTMATTER_READ_BYTES];
+    let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+    let head = std::str::from_utf8(&buf[..n]).ok()?;
+    parse_frontmatter_description(head)
+}
+
+fn parse_frontmatter_description(text: &str) -> Option<String> {
+    let rest = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))?;
+    for raw_line in rest.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == "---" || line == "..." {
+            return None;
+        }
+        if let Some(value) = line.strip_prefix("description:") {
+            let trimmed = value.trim();
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
+                .unwrap_or(trimmed);
+            let single_line: String = unquoted.split_whitespace().collect::<Vec<_>>().join(" ");
+            if single_line.is_empty() {
+                return None;
+            }
+            let capped: String = single_line
+                .chars()
+                .take(MAX_FRONTMATTER_DESC_CHARS)
+                .collect();
+            return Some(capped);
+        }
+    }
+    None
 }
 
 /// Renders the `[Your memory: ...]` block prepended to a turn prompt when one
@@ -1023,13 +1076,19 @@ fn walk_memory_files(root: &Path) -> Vec<MemoryFile> {
             if meta.is_dir() {
                 pending.push(path);
             } else if meta.is_file() {
+                let full_path = root.join(&path);
                 let modified_ms = meta
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                files.push(MemoryFile { path, modified_ms });
+                let description = frontmatter_description(&full_path);
+                files.push(MemoryFile {
+                    path,
+                    modified_ms,
+                    description,
+                });
             }
             if files.len() >= MAX_WALKED {
                 break;
@@ -1064,7 +1123,15 @@ fn store_lines(files: &[MemoryFile]) -> Vec<String> {
     let mut lines: Vec<String> = top
         .iter()
         .take(MAX_LISTED)
-        .map(|f| format!("- {}, written {}", f.path, format_stamp(f.modified_ms)))
+        .map(|f| match f.description.as_deref() {
+            Some(desc) => format!(
+                "- {} — {} (written {})",
+                f.path,
+                desc,
+                format_stamp(f.modified_ms)
+            ),
+            None => format!("- {}, written {}", f.path, format_stamp(f.modified_ms)),
+        })
         .collect();
     if top.len() > MAX_LISTED {
         lines.push(format!(
@@ -1185,5 +1252,28 @@ mod tests {
         assert_eq!(hash.len(), 64);
         let error = hash_document(std::io::repeat(b'x')).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn frontmatter_description_parses_and_caps_safely() {
+        assert_eq!(
+            parse_frontmatter_description(
+                "---\ndescription: \"Project architecture notes\"\n---\n# Body\n"
+            )
+            .as_deref(),
+            Some("Project architecture notes")
+        );
+        assert_eq!(
+            parse_frontmatter_description("# No frontmatter\ndescription: ignored\n"),
+            None
+        );
+        let long = format!("---\ndescription: {}\n---\n", "a".repeat(200));
+        assert_eq!(
+            parse_frontmatter_description(&long)
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_FRONTMATTER_DESC_CHARS
+        );
     }
 }

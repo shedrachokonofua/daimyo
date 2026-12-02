@@ -674,9 +674,96 @@ pub async fn write_memory(
     user: Option<&str>,
     request_id: Option<&str>,
 ) -> Result<MemoryView, Problem> {
+    write_memory_checked(
+        deps, principal, store, path, content, user, None, request_id,
+    )
+    .await
+}
+
+/// Writes a document as a new version, optionally enforcing optimistic
+/// concurrency via `expected_version` (`0` means the document must not exist
+/// or must currently be deleted). On version mismatch returns `Conflict` with
+/// `currentVersion` and current UTF-8 `contents` so callers can merge & retry.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_memory_checked(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+    content: &[u8],
+    user: Option<&str>,
+    expected_version: Option<i64>,
+    request_id: Option<&str>,
+) -> Result<MemoryView, Problem> {
     let namespace = requested_namespace(user)?;
-    write_in_namespace(
-        deps, principal, store, path, content, &namespace, request_id,
+    write_in_namespace_checked(
+        deps,
+        principal,
+        store,
+        path,
+        content,
+        &namespace,
+        expected_version,
+        request_id,
+    )
+    .await
+}
+
+/// Applies one exact substring replacement (`old_str` -> `new_str`) to an
+/// existing UTF-8 memory document, optionally verifying `expected_version`.
+/// Fails with `InvalidInput` if `old_str` is empty or does not match exactly
+/// once, and with `Conflict` if the document version changed concurrently.
+#[allow(clippy::too_many_arguments)]
+pub async fn patch_memory(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+    old_str: &str,
+    new_str: &str,
+    user: Option<&str>,
+    expected_version: Option<i64>,
+    request_id: Option<&str>,
+) -> Result<MemoryView, Problem> {
+    if old_str.is_empty() {
+        return Err(invalid("oldStr must not be empty".to_owned()));
+    }
+    let body = read_memory(deps, principal, store, path, None, user).await?;
+    let current_version = body.view.version;
+    let current_text = String::from_utf8(body.content).map_err(|_| {
+        Problem::new(ProblemKind::Unavailable).with_detail("the memory document is not UTF-8 text")
+    })?;
+    if let Some(expected) = expected_version
+        && expected != current_version
+    {
+        return Err(Problem::new(ProblemKind::Conflict)
+            .with_detail(format!(
+                "version conflict on {path}: expected version {expected}, current version is {current_version}"
+            ))
+            .with_extra("currentVersion", json!(current_version))
+            .with_extra("contents", json!(current_text)));
+    }
+    let matches = current_text.matches(old_str).count();
+    if matches == 0 {
+        return Err(invalid(format!(
+            "oldStr not found in {path} (version {current_version})"
+        )));
+    }
+    if matches > 1 {
+        return Err(invalid(format!(
+            "oldStr matched {matches} times in {path}; include more surrounding context so it matches once"
+        )));
+    }
+    let updated = current_text.replacen(old_str, new_str, 1);
+    write_memory_checked(
+        deps,
+        principal,
+        store,
+        path,
+        updated.as_bytes(),
+        user,
+        Some(current_version),
+        request_id,
     )
     .await
 }
@@ -691,6 +778,23 @@ pub(crate) async fn write_in_namespace(
     path: &str,
     content: &[u8],
     namespace: &str,
+    request_id: Option<&str>,
+) -> Result<MemoryView, Problem> {
+    write_in_namespace_checked(
+        deps, principal, store, path, content, namespace, None, request_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_in_namespace_checked(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+    content: &[u8],
+    namespace: &str,
+    expected_version: Option<i64>,
     request_id: Option<&str>,
 ) -> Result<MemoryView, Problem> {
     let org = principal.org().clone();
@@ -722,6 +826,31 @@ pub(crate) async fn write_in_namespace(
     let current = rows::get_document(&mut tx, org.as_str(), &row.name, namespace, &path)
         .await
         .map_err(|err| *unavailable(err))?;
+    if let Some(expected) = expected_version {
+        let live_version = match &current {
+            Some(doc) if !doc.deleted => doc.current_version,
+            _ => 0,
+        };
+        if expected != live_version {
+            let current_sha = current
+                .as_ref()
+                .filter(|d| !d.deleted)
+                .and_then(|d| d.sha256.clone());
+            drop(tx);
+            let mut problem = Problem::new(ProblemKind::Conflict)
+                .with_detail(format!(
+                    "version conflict on {path}: expected version {expected}, current version is {live_version}"
+                ))
+                .with_extra("currentVersion", json!(live_version));
+            if let Some(sha_hex) = current_sha
+                && let Ok(bytes) = read_body(deps, &org, &row.name, &sha_hex).await
+                && let Ok(text) = String::from_utf8(bytes.to_vec())
+            {
+                problem = problem.with_extra("contents", json!(text));
+            }
+            return Err(problem);
+        }
+    }
     if let Some(current) = &current
         && !current.deleted
         && current.sha256.as_deref() == Some(sha.as_str())

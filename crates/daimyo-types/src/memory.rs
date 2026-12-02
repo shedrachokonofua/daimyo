@@ -663,6 +663,10 @@ pub struct Upkeep {
     /// observed. Default `10`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observe_after_minutes: Option<u32>,
+    /// Store-specific upkeep instructions passed to the observer, dreamer,
+    /// and checker (e.g. taxonomy, domain status rules, pruning guidance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 impl Upkeep {
@@ -676,6 +680,10 @@ impl Upkeep {
             timezone: self.timezone.clone().or_else(|| under.timezone.clone()),
             observe: self.observe.or(under.observe),
             observe_after_minutes: self.observe_after_minutes.or(under.observe_after_minutes),
+            instructions: self
+                .instructions
+                .clone()
+                .or_else(|| under.instructions.clone()),
         }
     }
 }

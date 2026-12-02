@@ -161,6 +161,19 @@ pub struct UserQuery {
     pub user: Option<String>,
 }
 
+/// Query parameters of a document write.
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteQuery {
+    /// The per-user namespace to address, as the caller's `sub`.
+    pub user: Option<String>,
+    /// Optional optimistic-concurrency guard: require the current live version
+    /// to equal this value (`0` for a new or deleted document), returning 409
+    /// Conflict with `currentVersion` and `contents` on mismatch.
+    pub expected_version: Option<i64>,
+}
+
 /// Query parameters of the version listing.
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -197,6 +210,10 @@ pub struct UpkeepDoc {
     /// How many minutes a conversation has to be quiet before it is observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observe_after_minutes: Option<u32>,
+    /// Store-specific upkeep instructions passed to the observer, dreamer,
+    /// and checker (at most 4096 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 impl From<UpkeepDoc> for daimyo_types::memory::Upkeep {
@@ -207,6 +224,7 @@ impl From<UpkeepDoc> for daimyo_types::memory::Upkeep {
             timezone: doc.timezone,
             observe: doc.observe,
             observe_after_minutes: doc.observe_after_minutes,
+            instructions: doc.instructions,
         }
     }
 }
@@ -219,6 +237,7 @@ impl From<daimyo_types::memory::Upkeep> for UpkeepDoc {
             timezone: upkeep.timezone,
             observe: upkeep.observe,
             observe_after_minutes: upkeep.observe_after_minutes,
+            instructions: upkeep.instructions,
         }
     }
 }
@@ -880,7 +899,7 @@ pub async fn read_memory(
     tag = "memory",
     params(
         MemoryPath,
-        UserQuery,
+        WriteQuery,
         ("org" = Option<String>, Query, description = "The org to act in; a user token names none of its own."),
     ),
     request_body(content = String, description = "The document's text, sent as `text/plain`."),
@@ -897,7 +916,7 @@ pub async fn write_memory(
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<MemoryPath>,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
-    Query(query): Query<UserQuery>,
+    Query(query): Query<WriteQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -906,13 +925,14 @@ pub async fn write_memory(
         Ok(doc) => doc,
         Err(problem) => return crate::problem_response(problem),
     };
-    match daimyo_engine::memory::write_memory(
+    match daimyo_engine::memory::write_memory_checked(
         &state.engine,
         &principal,
         &path.store,
         doc,
         &body.0,
         query.user.as_deref(),
+        query.expected_version,
         Some(&request_id),
     )
     .await
