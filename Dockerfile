@@ -127,6 +127,11 @@ RUN cd /molecule \
 # by sha256. The pin file next to it is what operators copy into the chart's
 # molecule.agentComponent. `.cwasm` precompiles happen in memory at runner
 # start (the runtime root fs is read-only), so only .wasm/.names ship.
+# Pinned TLA+ model checker (WASI P2 command component) for Marrow's model gate.
+ARG EVERYSTATE_URL=https://github.com/shedrachokonofua/everystate/releases/download/v0.4.5-marrow.1/everystate.wasm
+ARG EVERYSTATE_SHA256=7d81d321fce62577bf5efc19fb7ca26e599cf1706c6c25b2f7554084d414589f
+RUN curl -fsSL "${EVERYSTATE_URL}" -o /molecule/target/components/everystate.wasm \
+    && echo "${EVERYSTATE_SHA256}  /molecule/target/components/everystate.wasm" | sha256sum -c -
 RUN cd /molecule/target/components \
     && mkdir -p agents \
     && mv molecule-agent.wasm agents/molecule-agent.wasm \
