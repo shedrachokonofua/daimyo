@@ -10,8 +10,9 @@ use std::fmt;
 pub const MAX_KEY_BYTES: usize = 1024;
 
 /// The fixed prefixes of an org bucket (§11c.1).
-pub const PREFIXES: [&str; 7] = [
+pub const PREFIXES: [&str; 8] = [
     "agents/",
+    "bundles/",
     "memory/",
     "sessions/",
     "tasks/",
@@ -22,8 +23,8 @@ pub const PREFIXES: [&str; 7] = [
 
 /// The only prefixes the files API writes (§11c.2): a person's own
 /// `users/<sub>/` and a project's `projects/<project>/`. Every other §11c.1
-/// prefix (`agents/`, `tasks/`, `sessions/`, `memory/`, `datasets/`) is
-/// written by the engine or a workspace grant, never through this API.
+/// prefix (`agents/`, `bundles/`, `tasks/`, `sessions/`, `memory/`, `datasets/`)
+/// is written by the engine or a workspace grant, never through this API.
 pub const WRITABLE_PREFIXES: [&str; 2] = ["users/", "projects/"];
 
 /// Why an object key was refused.
@@ -355,6 +356,10 @@ mod tests {
                 "{prefix}"
             );
         }
+        let bundle_key =
+            validate_key("bundles/seven30-skills/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json")
+                .unwrap();
+        assert!(!api_writable(&bundle_key));
     }
 
     #[test]

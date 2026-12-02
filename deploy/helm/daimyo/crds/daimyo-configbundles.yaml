@@ -26,18 +26,44 @@ spec:
                   description: One version of a config bundle (P2).
                   properties:
                     contents:
-                      description: The bundle contents.
+                      description: Inline bundle contents. Exactly one of `contents` and `storage` is set.
+                      nullable: true
                       type: object
                       x-kubernetes-preserve-unknown-fields: true
+                    storage:
+                      description: |-
+                        External bundle contents stored in the org bucket. Exactly one of
+                        `contents` and `storage` is set.
+                      nullable: true
+                      properties:
+                        key:
+                          description: Object key in the org bucket (under `bundles/<bundle>/`).
+                          type: string
+                        sha256:
+                          description: Canonical lowercase hex SHA-256 of the bundle's JSON contents.
+                          type: string
+                        skills:
+                          description: |-
+                            Sorted `<name>` skill directories containing `skills/<name>/SKILL.md`,
+                            cached on the CR so summary reads do not need an object-store fetch.
+                          items:
+                            type: string
+                          type: array
+                      required:
+                      - key
+                      - sha256
+                      type: object
                     version:
                       description: Version number, starting at 1.
                       format: uint32
                       minimum: 0.0
                       type: integer
                   required:
-                  - contents
                   - version
                   type: object
+                  x-kubernetes-validations:
+                  - message: exactly one of contents and storage must be set
+                    rule: '(has(self.contents) ? 1 : 0) + (has(self.storage) ? 1 : 0) == 1'
                 type: array
             required:
             - versions

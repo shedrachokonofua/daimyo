@@ -347,10 +347,10 @@ pub fn validate_name(name: &str) -> Result<()> {
     }
 }
 
-/// Reads one journal object of the org bucket; `None` when it does not exist.
+/// Reads one object from the org bucket; `None` when it does not exist.
 ///
-/// The engine reads a journal's manifest and its last event segment with
-/// this; presigned URLs are not needed server-side (§8.7).
+/// Used server-side for journal files (§8.7) and storage-backed config
+/// bundles; presigned URLs are not needed server-side.
 pub async fn read_object(stores: &ObjectStores, bucket: &str, key: &str) -> Result<Option<Bytes>> {
     let store: Arc<dyn ObjectStore> = stores.for_bucket(bucket)?;
     match store.get(&Path::from(key)).await {
@@ -391,10 +391,10 @@ pub async fn presign_get_object(
     Ok(url)
 }
 
-/// Writes one object of the org bucket (§8.7).
+/// Writes one object to the org bucket.
 ///
-/// The engine plants journal objects with this in tests, and a fork writes
-/// its own manifest with it.
+/// Used server-side for journal files (§8.7) and storage-backed config
+/// bundles.
 pub async fn write_object(
     stores: &ObjectStores,
     bucket: &str,

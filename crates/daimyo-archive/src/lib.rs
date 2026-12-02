@@ -17,7 +17,10 @@ mod session;
 mod store;
 mod workspace;
 
-pub use archive::{DatasetMeta, MAX_ARTIFACT_BYTES, TaskArchive, read_jsonl, validate_name};
+pub use archive::{
+    DatasetMeta, MAX_ARTIFACT_BYTES, TaskArchive, read_jsonl, read_object, validate_name,
+    write_object,
+};
 pub use audit::{AuditExporter, ExportReport};
 pub use error::{ArchiveError, Result};
 pub use record::{

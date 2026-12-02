@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use futures::{FutureExt, Stream, StreamExt};
@@ -104,6 +105,9 @@ pub struct ControllerConfig {
     /// This install's instance: only CRs labelled [`INSTANCE_LABEL`] with
     /// this value are reconciled (§18). Must be a Kubernetes label value.
     pub instance: String,
+    /// Object stores used to read storage-backed `ConfigBundle` versions from
+    /// each org's S3 bucket. `None` in tests that only use inline bundles.
+    pub object_stores: Option<Arc<daimyo_archive::ObjectStores>>,
 }
 
 impl Default for ControllerConfig {
@@ -115,6 +119,7 @@ impl Default for ControllerConfig {
             attestation_recheck_interval: std::time::Duration::from_secs(300),
             harness_images: HarnessImages::new(),
             instance: DEFAULT_INSTANCE.to_owned(),
+            object_stores: None,
         }
     }
 }
@@ -147,6 +152,9 @@ pub enum ControllerError {
     /// the server's configured image (§11.5, §11c.3).
     #[error("the built-in platform agent is not ready: {0}")]
     PlatformNotReady(String),
+    /// A storage-backed `ConfigBundle` version could not be fetched or verified.
+    #[error("bundle storage: {0}")]
+    BundleStorage(String),
 }
 
 /// Mirrors one agent and compiles a revision when its content changed.
@@ -243,7 +251,14 @@ async fn mirror_agent(
     )
     .await?;
     if let (Some(bundle), Some(config_ref)) = (bundle, &agent.config) {
-        mirror_versions(&mut tx, org.as_str(), &config_ref.bundle, bundle).await?;
+        mirror_versions(
+            &mut tx,
+            org.as_str(),
+            &config_ref.bundle,
+            bundle,
+            config.object_stores.as_deref(),
+        )
+        .await?;
     }
     let contents = bundle_contents(&mut tx, org.as_str(), agent, bundle).await?;
 
@@ -865,16 +880,68 @@ async fn mirror_versions(
     org: &str,
     name: &str,
     bundle: &ConfigBundleSpec,
-) -> Result<(), daimyo_store::StoreError> {
+    object_stores: Option<&daimyo_archive::ObjectStores>,
+) -> Result<(), ControllerError> {
+    let mut cached_bucket: Option<String> = None;
     for version in &bundle.versions {
-        daimyo_store::config_bundles::upsert_version(
-            conn,
-            org,
-            name,
-            i32::try_from(version.version).unwrap_or(i32::MAX),
-            &version.contents,
-        )
-        .await?;
+        let ver = i32::try_from(version.version).unwrap_or(i32::MAX);
+        match (&version.contents, &version.storage) {
+            (Some(contents), None) => {
+                daimyo_store::config_bundles::upsert_version(conn, org, name, ver, &contents.0)
+                    .await?;
+            }
+            (None, Some(storage)) => {
+                crate::bundles::validate_bundle_storage_ref(name, storage)
+                    .map_err(ControllerError::BundleStorage)?;
+                if let Some(existing) =
+                    daimyo_store::config_bundles::get(conn, org, name, ver).await?
+                    && compile::content_hash(&existing.contents) == storage.sha256
+                {
+                    continue;
+                }
+                let stores = object_stores.ok_or_else(|| {
+                    ControllerError::BundleStorage(format!(
+                        "bundle {name} version {} uses object storage, but object storage is not configured",
+                        version.version
+                    ))
+                })?;
+                let bucket = match cached_bucket.as_deref() {
+                    Some(bucket) => bucket,
+                    None => {
+                        let org_row = daimyo_store::orgs::get(conn, org).await?.ok_or_else(|| {
+                            ControllerError::BundleStorage(format!(
+                                "org {org} is not mirrored yet; cannot resolve storage bucket for bundle {name}"
+                            ))
+                        })?;
+                        let bucket = org_row
+                            .spec
+                            .pointer("/storage/bucket")
+                            .and_then(Value::as_str)
+                            .filter(|bucket| !bucket.is_empty())
+                            .ok_or_else(|| {
+                                ControllerError::BundleStorage(format!(
+                                    "org {org} has no spec.storage.bucket configured for bundle {name}"
+                                ))
+                            })?
+                            .to_owned();
+                        cached_bucket = Some(bucket);
+                        cached_bucket.as_deref().expect("bucket set above")
+                    }
+                };
+                let contents =
+                    crate::bundles::read_bundle_from_storage(stores, bucket, name, storage)
+                        .await
+                        .map_err(ControllerError::BundleStorage)?;
+                daimyo_store::config_bundles::upsert_version(conn, org, name, ver, &contents)
+                    .await?;
+            }
+            _ => {
+                return Err(ControllerError::BundleStorage(format!(
+                    "bundle {name} version {} must set exactly one of contents or storage",
+                    version.version
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -895,7 +962,7 @@ async fn bundle_contents(
             .versions
             .iter()
             .find(|version| version.version == config_ref.version)
-            .map(|version| version.contents.clone())
+            .and_then(|version| version.contents.clone())
     }) {
         return Ok(Some(contents.into()));
     }
@@ -2399,7 +2466,26 @@ pub async fn apply_bundle(
     let org = org_from_namespace(&namespace)?;
     let name = bundle.name_any();
     let mut tx = store.engine_tx().await?;
-    mirror_versions(&mut tx, org.as_str(), &name, &bundle.spec).await?;
+    if let Err(err) = mirror_versions(
+        &mut tx,
+        org.as_str(),
+        &name,
+        &bundle.spec,
+        config.object_stores.as_deref(),
+    )
+    .await
+    {
+        drop(tx);
+        let api: Api<ConfigBundle> = Api::namespaced(client, &namespace);
+        let status = status_from(&[Condition::new(
+            "Ready",
+            "False",
+            compile::reason::BUNDLE_STORAGE_ERROR,
+            err.to_string(),
+        )]);
+        let _ = patch_status(&api, &name, bundle.status.as_ref(), status).await;
+        return Err(err);
+    }
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
     recompile_agents(

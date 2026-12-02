@@ -11,6 +11,7 @@
 //! bundle.
 #![warn(missing_docs)]
 
+mod bundles;
 mod cel;
 mod compile;
 mod controller;
@@ -21,6 +22,11 @@ mod resolve;
 mod schedule_resource;
 mod schedules;
 mod watched;
+pub use bundles::{
+    BUNDLE_STORAGE_PREFIX, bundle_storage_key, bundle_version_hash, bundle_version_skills,
+    extract_bundle_skills, is_valid_sha256, read_bundle_from_storage, validate_bundle_storage_ref,
+    write_bundle_to_storage,
+};
 pub use cel::{CEL_INVALID, cel_invalid, validate_agent_cel, validate_policy, validate_workflow};
 pub use compile::{
     CompiledOperation, CompiledRevision, ConditionReason, InMemorySchemas, KubeConfigMapSchemas,

@@ -96,10 +96,7 @@ fn bundle(versions: &[(u32, Value)]) -> ConfigBundleSpec {
     ConfigBundleSpec {
         versions: versions
             .iter()
-            .map(|(version, contents)| BundleVersion {
-                version: *version,
-                contents: contents.clone().into(),
-            })
+            .map(|(version, contents)| BundleVersion::inline(*version, contents.clone()))
             .collect(),
     }
 }

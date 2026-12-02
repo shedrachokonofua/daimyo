@@ -8563,6 +8563,132 @@ async fn get_bundle_returns_versions_latest_skills_404_and_enforces_bundle_read_
 }
 
 #[tokio::test]
+async fn bundle_publish_offloads_inline_versions_to_s3_and_validates_agent_pins() {
+    let managed = Arc::new(ManagedFixture::default());
+    managed.seed("Project", PROJECT, json!({}), true);
+    let v1_contents = json!({
+        "files": {
+            "skills/legacy/SKILL.md": "# Legacy v1"
+        }
+    });
+    managed.seed(
+        "ConfigBundle",
+        "s3-skills",
+        json!({
+            "versions": [
+                {"version": 1, "contents": v1_contents}
+            ]
+        }),
+        true,
+    );
+    let fixture = Fixture::with_managed(managed.clone()).await;
+    let admin = fixture.issuer.token("alice", &["admin"]);
+    let path = managed_bundle_path("s3-skills");
+
+    // 1) Publishing v2 offloads both legacy v1 and new v2 to S3 and drops inline contents.
+    let v2_contents = json!({
+        "files": {
+            "skills/beta/SKILL.md": "# Beta",
+            "skills/alpha/SKILL.md": "# Alpha"
+        }
+    });
+    let pub2 = fixture
+        .call(request(
+            "PUT",
+            &path,
+            Some(&admin),
+            Some(json!({"contents": v2_contents})),
+        ))
+        .await;
+    assert_eq!(pub2.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        json_body(pub2).await,
+        json!({"name": "s3-skills", "version": 2, "unchanged": false})
+    );
+
+    let live = managed.object("ConfigBundle", "s3-skills").unwrap();
+    let versions = live["spec"]["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2);
+    for (entry, expected_contents, expected_skills) in [
+        (&versions[0], &v1_contents, vec!["legacy"]),
+        (&versions[1], &v2_contents, vec!["alpha", "beta"]),
+    ] {
+        assert!(
+            entry.get("contents").is_none(),
+            "published CR version must not store inline contents: {entry}"
+        );
+        let expected_sha = daimyo_config::content_hash(expected_contents);
+        let expected_key = daimyo_config::bundle_storage_key("s3-skills", &expected_sha);
+        assert_eq!(entry["storage"]["key"], json!(expected_key));
+        assert_eq!(entry["storage"]["sha256"], json!(expected_sha));
+        assert_eq!(entry["storage"]["skills"], json!(expected_skills));
+    }
+
+    // 2) Both S3 objects verify back against their canonical SHA-256.
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    for (entry, expected_contents) in [(&versions[0], &v1_contents), (&versions[1], &v2_contents)] {
+        let sref: daimyo_types::crd::BundleStorageRef =
+            serde_json::from_value(entry["storage"].clone()).unwrap();
+        let fetched =
+            daimyo_config::read_bundle_from_storage(&stores, "daimyo-dev", "s3-skills", &sref)
+                .await
+                .expect("S3 bundle payload reads and verifies");
+        assert_eq!(
+            daimyo_config::content_hash(&fetched),
+            daimyo_config::content_hash(expected_contents)
+        );
+    }
+
+    // 3) GET returns the cached skills from storage without inline contents.
+    let summary = fixture
+        .call(request("GET", &path, Some(&admin), None))
+        .await;
+    assert_eq!(summary.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(summary).await,
+        json!({
+            "name": "s3-skills",
+            "latestVersion": 2,
+            "versions": [1, 2],
+            "skills": ["alpha", "beta"],
+        })
+    );
+
+    // 4) Agent admission validates a pinned storage-backed bundle version directly from S3.
+    let mut agent_spec = managed_agent_spec();
+    agent_spec["config"] = json!({"bundle": "s3-skills", "version": 2});
+    let put_agent = fixture
+        .call(request(
+            "PUT",
+            &managed_agent_path("s3-bundle-consumer"),
+            Some(&admin),
+            Some(agent_spec),
+        ))
+        .await;
+    assert_eq!(put_agent.status(), StatusCode::ACCEPTED);
+
+    // 5) Declarative PUT referencing a missing S3 object is refused with 422.
+    let missing_sha = "f".repeat(64);
+    let broken_put = fixture
+        .call(request(
+            "PUT",
+            &managed_bundle_path("broken-s3-bundle"),
+            Some(&admin),
+            Some(json!({
+                "versions": [{
+                    "version": 1,
+                    "storage": {
+                        "key": daimyo_config::bundle_storage_key("broken-s3-bundle", &missing_sha),
+                        "sha256": missing_sha
+                    }
+                }]
+            })),
+        ))
+        .await;
+    assert_eq!(broken_put.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn task_get_and_list_expose_cost_usd_from_ledger() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");

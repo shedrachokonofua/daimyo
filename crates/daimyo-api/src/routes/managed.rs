@@ -1078,17 +1078,17 @@ pub(crate) async fn write_agent(
         true,
     ));
     let bundle = if let Some(config) = &typed.config {
-        let bundle = store
-            .get(namespace, "ConfigBundle", config.bundle.as_str())
-            .await?;
-        bundle.and_then(|bundle| {
-            bundle["spec"]["versions"].as_array().and_then(|versions| {
-                versions
-                    .iter()
-                    .find(|v| v["version"].as_u64() == Some(u64::from(config.version)))
-                    .map(|v| v["contents"].clone())
-            })
-        })
+        resolve_bundle_version_contents(
+            state,
+            store,
+            &mut lock,
+            &org,
+            &org_spec,
+            namespace,
+            &config.bundle,
+            config.version,
+        )
+        .await?
     } else {
         None
     };
@@ -1448,9 +1448,75 @@ pub(crate) async fn delete_workflow(
     }))
 }
 
+/// Resolves the JSON contents of one pinned `ConfigBundle` version for
+/// agent-admission compilation, supporting both inline `contents` and
+/// S3-backed `storage` references.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_bundle_version_contents(
+    state: &ApiState,
+    store: &dyn ManagedCrStore,
+    conn: &mut sqlx::PgConnection,
+    org: &OrgName,
+    org_spec: &daimyo_types::crd::OrgSpec,
+    namespace: &str,
+    bundle_name: &str,
+    version: u32,
+) -> Result<Option<Value>, Problem> {
+    let Some(doc) = store.get(namespace, "ConfigBundle", bundle_name).await? else {
+        return Ok(None);
+    };
+    let spec: ConfigBundleSpec = serde_json::from_value(doc["spec"].clone())
+        .map_err(|e| unavailable(format!("live ConfigBundle spec is invalid: {e}")))?;
+    let Some(entry) = spec.versions.iter().find(|v| v.version == version) else {
+        return Ok(None);
+    };
+    if let Some(contents) = &entry.contents {
+        return Ok(Some(contents.0.clone()));
+    }
+    let Some(storage) = &entry.storage else {
+        return Ok(None);
+    };
+    if let Some(mirrored) = daimyo_store::config_bundles::get(
+        conn,
+        org.as_str(),
+        bundle_name,
+        i32::try_from(version).unwrap_or(i32::MAX),
+    )
+    .await
+    .map_err(unavailable_store)?
+        && daimyo_config::content_hash(&mirrored.contents) == storage.sha256
+    {
+        return Ok(Some(mirrored.contents));
+    }
+    let Some(archive) = state.engine.archive.as_deref() else {
+        return Ok(None);
+    };
+    if org_spec.storage.bucket.is_empty() {
+        return Ok(None);
+    }
+    let contents = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        daimyo_config::read_bundle_from_storage(
+            archive.stores(),
+            &org_spec.storage.bucket,
+            bundle_name,
+            storage,
+        ),
+    )
+    .await
+    .map_err(|_| unavailable("config bundle storage lookup timed out"))?
+    .map_err(|error| unavailable(format!("config bundle storage lookup failed: {error}")))?;
+    Ok(Some(contents))
+}
+
 /// Validates a full `ConfigBundleSpec` and enforces the append-only invariant
 /// against any existing live bundle versions.
+///
+/// Existing versions may migrate between inline `contents` and S3 `storage`
+/// references without violating immutability as long as their canonical
+/// SHA-256 content hash is identical.
 fn validate_bundle_spec(
+    bundle: &str,
     spec: &ConfigBundleSpec,
     existing: Option<&ConfigBundleSpec>,
 ) -> Result<u32, Problem> {
@@ -1468,26 +1534,45 @@ fn validate_bundle_spec(
                 "bundle spec.versions must be strictly increasing by version",
             ));
         }
-        if !entry.contents.0.is_object() {
-            return Err(invalid(format!(
-                "bundle version {} contents must be a JSON object",
-                entry.version
-            )));
-        }
+        let hash = match (&entry.contents, &entry.storage) {
+            (Some(contents), None) => {
+                if !contents.0.is_object() {
+                    return Err(invalid(format!(
+                        "bundle version {} contents must be a JSON object",
+                        entry.version
+                    )));
+                }
+                daimyo_config::content_hash(&contents.0)
+            }
+            (None, Some(storage)) => {
+                daimyo_config::validate_bundle_storage_ref(bundle, storage).map_err(invalid)?;
+                storage.sha256.clone()
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "bundle version {} must specify exactly one of \"contents\" or \"storage\"",
+                    entry.version
+                )));
+            }
+        };
         prev_version = entry.version;
-        submitted.insert(entry.version, &entry.contents.0);
+        submitted.insert(entry.version, hash);
     }
     if let Some(existing) = existing {
         for old in &existing.versions {
-            let Some(new_contents) = submitted.get(&old.version) else {
+            let Some(new_hash) = submitted.get(&old.version) else {
                 return Err(conflict(format!(
                     "config bundle is append-only: existing version {} cannot be removed",
                     old.version
                 )));
             };
-            if daimyo_config::content_hash(&old.contents.0)
-                != daimyo_config::content_hash(new_contents)
-            {
+            let Some(old_hash) = daimyo_config::bundle_version_hash(old) else {
+                return Err(unavailable(format!(
+                    "live ConfigBundle version {} has neither contents nor storage",
+                    old.version
+                )));
+            };
+            if old_hash != *new_hash {
                 return Err(conflict(format!(
                     "config bundle is append-only: existing version {} cannot be modified",
                     old.version
@@ -1496,6 +1581,19 @@ fn validate_bundle_spec(
         }
     }
     Ok(prev_version)
+}
+
+/// Whether `next` converts at least one existing inline version to a `storage`
+/// reference (with the same version count).
+fn migrates_inline_to_storage(existing: &ConfigBundleSpec, next: &ConfigBundleSpec) -> bool {
+    existing.versions.iter().any(|old| {
+        old.contents.is_some()
+            && next
+                .versions
+                .iter()
+                .find(|entry| entry.version == old.version)
+                .is_some_and(|entry| entry.storage.is_some())
+    })
 }
 
 /// Summary of a ConfigBundle returned by `GET /v1/orgs/{org}/bundles/{bundle}`.
@@ -1519,7 +1617,7 @@ impl BundleView {
         versions.dedup();
         let latest = entries.iter().max_by_key(|entry| entry.version);
         let latest_version = latest.map_or(0, |entry| entry.version);
-        let skills = latest.map_or_else(Vec::new, |entry| extract_bundle_skills(&entry.contents.0));
+        let skills = latest.map_or_else(Vec::new, daimyo_config::bundle_version_skills);
         Self {
             name,
             latest_version,
@@ -1527,39 +1625,6 @@ impl BundleView {
             skills,
         }
     }
-}
-
-/// Extracts the sorted list of `<name>` skill directories containing
-/// `skills/<name>/SKILL.md` from a ConfigBundle version's `contents`.
-///
-/// Supports both the standard nested `contents.files` map (matching
-/// `daimyo_config::BUNDLE_FILES_KEY` and `daimyoctl bundles publish`) and a
-/// flat `contents` object if present.
-fn extract_bundle_skills(contents: &Value) -> Vec<String> {
-    let mut skills = std::collections::BTreeSet::new();
-    let mut collect_from = |map: &serde_json::Map<String, Value>| {
-        for (path, content) in map {
-            if !content.is_string() {
-                continue;
-            }
-            if let Some(rest) = path.strip_prefix("skills/")
-                && let Some(name) = rest.strip_suffix("/SKILL.md")
-                && !name.is_empty()
-                && !name.contains('/')
-                && name != "."
-                && name != ".."
-            {
-                skills.insert(name.to_owned());
-            }
-        }
-    };
-    if let Some(files) = contents.get("files").and_then(Value::as_object) {
-        collect_from(files);
-    }
-    if let Some(flat) = contents.as_object() {
-        collect_from(flat);
-    }
-    skills.into_iter().collect()
 }
 
 pub(crate) async fn read_bundle(
@@ -1592,7 +1657,27 @@ pub(crate) async fn read_bundle(
         };
         let spec: ConfigBundleSpec = serde_json::from_value(doc["spec"].clone())
             .map_err(|e| unavailable(format!("live ConfigBundle spec is invalid: {e}")))?;
-        return Ok(BundleView::from_versions(bundle, &spec.versions));
+        let mut view = BundleView::from_versions(bundle.clone(), &spec.versions);
+        // Hand-authored IaC storage refs may omit the cached `skills` summary;
+        // enrich from the Postgres mirror when present without hitting S3.
+        if view.skills.is_empty()
+            && spec
+                .versions
+                .iter()
+                .max_by_key(|entry| entry.version)
+                .is_some_and(|entry| entry.storage.is_some())
+            && let Ok(mut tx) = state.store().org_tx(&org).await
+            && let Ok(Some(row)) = daimyo_store::config_bundles::get(
+                &mut tx,
+                org.as_str(),
+                &bundle,
+                i32::try_from(view.latest_version).unwrap_or(i32::MAX),
+            )
+            .await
+        {
+            view.skills = daimyo_config::extract_bundle_skills(&row.contents);
+        }
+        return Ok(view);
     }
     let mut tx = state
         .store()
@@ -1614,10 +1699,7 @@ pub(crate) async fn read_bundle(
                     row.version
                 ))
             })?;
-            Ok(BundleVersion {
-                version,
-                contents: FreeformJson(row.contents),
-            })
+            Ok(BundleVersion::inline(version, FreeformJson(row.contents)))
         })
         .collect::<Result<_, Problem>>()?;
     Ok(BundleView::from_versions(bundle, &versions))
@@ -1698,10 +1780,10 @@ pub(crate) async fn write_bundle(
             return Err(invalid("bundle contents must be a JSON object"));
         }
         let mut versions = existing.map_or_else(Vec::new, |spec| spec.versions);
+        let new_hash = daimyo_config::content_hash(&contents);
         let latest = versions.iter().max_by_key(|entry| entry.version);
         if let Some(last) = latest
-            && daimyo_config::content_hash(&last.contents.0)
-                == daimyo_config::content_hash(&contents)
+            && daimyo_config::bundle_version_hash(last).as_deref() == Some(new_hash.as_str())
         {
             return Ok(json!({
                 "name": bundle,
@@ -1716,10 +1798,47 @@ pub(crate) async fn write_bundle(
                 .ok_or_else(|| conflict("config bundle version overflow"))?,
             None => 1,
         };
-        versions.push(BundleVersion {
-            version: next_version,
-            contents: FreeformJson(contents),
-        });
+        if let Some(archive) = state.engine.archive.as_deref()
+            && !org_spec.storage.bucket.is_empty()
+        {
+            // Transparently offload any pre-existing inline versions to S3 so
+            // existing bundles shrink below etcd's 1.5 MiB object limit on the
+            // next publish without manual CRD intervention.
+            for entry in &mut versions {
+                if let Some(inline) = entry.contents.take() {
+                    let storage = tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        daimyo_config::write_bundle_to_storage(
+                            archive.stores(),
+                            &org_spec.storage.bucket,
+                            &bundle,
+                            &inline.0,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| unavailable("config bundle storage upload timed out"))?
+                    .map_err(|error| {
+                        unavailable(format!("bundle storage upload failed: {error}"))
+                    })?;
+                    entry.storage = Some(storage);
+                }
+            }
+            let storage = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                daimyo_config::write_bundle_to_storage(
+                    archive.stores(),
+                    &org_spec.storage.bucket,
+                    &bundle,
+                    &contents,
+                ),
+            )
+            .await
+            .map_err(|_| unavailable("config bundle storage upload timed out"))?
+            .map_err(|error| unavailable(format!("bundle storage upload failed: {error}")))?;
+            versions.push(BundleVersion::stored(next_version, storage));
+        } else {
+            versions.push(BundleVersion::inline(next_version, FreeformJson(contents)));
+        }
         let spec = serde_json::to_value(ConfigBundleSpec { versions })
             .map_err(|e| invalid(e.to_string()))?;
         (spec, next_version, false)
@@ -1732,16 +1851,44 @@ pub(crate) async fn write_bundle(
         )?;
         let typed: ConfigBundleSpec =
             serde_json::from_value(body.clone()).map_err(|e| invalid(e.to_string()))?;
-        let latest = validate_bundle_spec(&typed, existing.as_ref())?;
-        if existing
-            .as_ref()
-            .is_some_and(|old| old.versions.len() == typed.versions.len())
-        {
+        let latest = validate_bundle_spec(&bundle, &typed, existing.as_ref())?;
+        if existing.as_ref().is_some_and(|old| {
+            old.versions.len() == typed.versions.len() && !migrates_inline_to_storage(old, &typed)
+        }) {
             return Ok(json!({
                 "name": bundle,
                 "version": latest,
                 "unchanged": true,
             }));
+        }
+        if let Some(archive) = state.engine.archive.as_deref()
+            && !org_spec.storage.bucket.is_empty()
+        {
+            for entry in &typed.versions {
+                let Some(storage) = &entry.storage else {
+                    continue;
+                };
+                let already_present = existing.as_ref().is_some_and(|old| {
+                    old.versions.iter().any(|prev| {
+                        prev.version == entry.version && prev.storage.as_ref() == Some(storage)
+                    })
+                });
+                if already_present {
+                    continue;
+                }
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    daimyo_config::read_bundle_from_storage(
+                        archive.stores(),
+                        &org_spec.storage.bucket,
+                        &bundle,
+                        storage,
+                    ),
+                )
+                .await
+                .map_err(|_| unavailable("config bundle storage verification timed out"))?
+                .map_err(invalid)?;
+            }
         }
         (body, latest, false)
     };
@@ -2776,14 +2923,14 @@ mod ownership_transfer_tests {
 #[cfg(test)]
 mod bundle_validation_tests {
     use super::*;
+    use daimyo_types::crd::BundleStorageRef;
 
     fn spec(entries: &[(u32, Value)]) -> ConfigBundleSpec {
         ConfigBundleSpec {
             versions: entries
                 .iter()
-                .map(|(version, contents)| BundleVersion {
-                    version: *version,
-                    contents: FreeformJson(contents.clone()),
+                .map(|(version, contents)| {
+                    BundleVersion::inline(*version, FreeformJson(contents.clone()))
                 })
                 .collect(),
         }
@@ -2792,41 +2939,46 @@ mod bundle_validation_tests {
     #[test]
     fn accepts_strictly_increasing_versions_and_canonical_key_reordering() {
         let v1 = spec(&[(1, json!({"files": {"b": "2", "a": "1"}}))]);
-        assert_eq!(validate_bundle_spec(&v1, None).unwrap(), 1);
+        assert_eq!(validate_bundle_spec("demo", &v1, None).unwrap(), 1);
 
         let appended = spec(&[
             (1, json!({"files": {"a": "1", "b": "2"}})),
             (2, json!({"files": {"a": "1", "c": "3"}})),
         ]);
-        assert_eq!(validate_bundle_spec(&appended, Some(&v1)).unwrap(), 2);
+        assert_eq!(
+            validate_bundle_spec("demo", &appended, Some(&v1)).unwrap(),
+            2
+        );
     }
 
     #[test]
     fn rejects_empty_zero_non_increasing_and_non_object_versions() {
         assert_eq!(
-            validate_bundle_spec(&spec(&[]), None).unwrap_err().kind,
-            ProblemKind::InvalidInput
-        );
-        assert_eq!(
-            validate_bundle_spec(&spec(&[(0, json!({}))]), None)
+            validate_bundle_spec("demo", &spec(&[]), None)
                 .unwrap_err()
                 .kind,
             ProblemKind::InvalidInput
         );
         assert_eq!(
-            validate_bundle_spec(&spec(&[(2, json!({})), (2, json!({}))]), None)
+            validate_bundle_spec("demo", &spec(&[(0, json!({}))]), None)
                 .unwrap_err()
                 .kind,
             ProblemKind::InvalidInput
         );
         assert_eq!(
-            validate_bundle_spec(&spec(&[(2, json!({})), (1, json!({}))]), None)
+            validate_bundle_spec("demo", &spec(&[(2, json!({})), (2, json!({}))]), None)
                 .unwrap_err()
                 .kind,
             ProblemKind::InvalidInput
         );
         assert_eq!(
-            validate_bundle_spec(&spec(&[(1, json!(["not-an-object"]))]), None)
+            validate_bundle_spec("demo", &spec(&[(2, json!({})), (1, json!({}))]), None)
+                .unwrap_err()
+                .kind,
+            ProblemKind::InvalidInput
+        );
+        assert_eq!(
+            validate_bundle_spec("demo", &spec(&[(1, json!(["not-an-object"]))]), None)
                 .unwrap_err()
                 .kind,
             ProblemKind::InvalidInput
@@ -2841,7 +2993,7 @@ mod bundle_validation_tests {
         ]);
         let dropped = spec(&[(2, json!({"files": {"skills/a/SKILL.md": "v2"}}))]);
         assert_eq!(
-            validate_bundle_spec(&dropped, Some(&existing))
+            validate_bundle_spec("demo", &dropped, Some(&existing))
                 .unwrap_err()
                 .kind,
             ProblemKind::Conflict
@@ -2851,7 +3003,7 @@ mod bundle_validation_tests {
             (2, json!({"files": {"skills/a/SKILL.md": "v2"}})),
         ]);
         assert_eq!(
-            validate_bundle_spec(&mutated, Some(&existing))
+            validate_bundle_spec("demo", &mutated, Some(&existing))
                 .unwrap_err()
                 .kind,
             ProblemKind::Conflict
@@ -2859,7 +3011,108 @@ mod bundle_validation_tests {
     }
 
     #[test]
-    fn bundle_view_extracts_sorted_skills_from_latest_version_nested_and_flat() {
+    fn validates_storage_refs_and_allows_hash_preserving_inline_to_storage_migration() {
+        let v1_body = json!({"files": {"skills/a/SKILL.md": "v1"}});
+        let v2_body = json!({"files": {"skills/b/SKILL.md": "v2"}});
+        let h1 = daimyo_config::content_hash(&v1_body);
+        let h2 = daimyo_config::content_hash(&v2_body);
+        let existing_inline = spec(&[(1, v1_body.clone())]);
+
+        let migrated = ConfigBundleSpec {
+            versions: vec![
+                BundleVersion::stored(
+                    1,
+                    BundleStorageRef {
+                        key: daimyo_config::bundle_storage_key("demo", &h1),
+                        sha256: h1.clone(),
+                        skills: vec!["a".to_owned()],
+                    },
+                ),
+                BundleVersion::stored(
+                    2,
+                    BundleStorageRef {
+                        key: daimyo_config::bundle_storage_key("demo", &h2),
+                        sha256: h2.clone(),
+                        skills: vec!["b".to_owned()],
+                    },
+                ),
+            ],
+        };
+        assert_eq!(
+            validate_bundle_spec("demo", &migrated, Some(&existing_inline)).unwrap(),
+            2
+        );
+        assert!(migrates_inline_to_storage(&existing_inline, &migrated));
+
+        // Wrong sha256 on v1 fails append-only immutability with Conflict.
+        let tampered_storage = ConfigBundleSpec {
+            versions: vec![BundleVersion::stored(
+                1,
+                BundleStorageRef {
+                    key: daimyo_config::bundle_storage_key("demo", &h2),
+                    sha256: h2.clone(),
+                    skills: vec!["b".to_owned()],
+                },
+            )],
+        };
+        assert_eq!(
+            validate_bundle_spec("demo", &tampered_storage, Some(&existing_inline))
+                .unwrap_err()
+                .kind,
+            ProblemKind::Conflict
+        );
+
+        // Setting both contents and storage, or neither, is InvalidInput.
+        let both = ConfigBundleSpec {
+            versions: vec![BundleVersion {
+                version: 1,
+                contents: Some(FreeformJson(v1_body)),
+                storage: Some(BundleStorageRef {
+                    key: daimyo_config::bundle_storage_key("demo", &h1),
+                    sha256: h1.clone(),
+                    skills: Vec::new(),
+                }),
+            }],
+        };
+        assert_eq!(
+            validate_bundle_spec("demo", &both, None).unwrap_err().kind,
+            ProblemKind::InvalidInput
+        );
+        let neither = ConfigBundleSpec {
+            versions: vec![BundleVersion {
+                version: 1,
+                contents: None,
+                storage: None,
+            }],
+        };
+        assert_eq!(
+            validate_bundle_spec("demo", &neither, None)
+                .unwrap_err()
+                .kind,
+            ProblemKind::InvalidInput
+        );
+
+        // Cross-bundle storage key is refused with InvalidInput.
+        let cross_bundle = ConfigBundleSpec {
+            versions: vec![BundleVersion::stored(
+                1,
+                BundleStorageRef {
+                    key: daimyo_config::bundle_storage_key("other", &h1),
+                    sha256: h1,
+                    skills: Vec::new(),
+                },
+            )],
+        };
+        assert_eq!(
+            validate_bundle_spec("demo", &cross_bundle, None)
+                .unwrap_err()
+                .kind,
+            ProblemKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn bundle_view_extracts_sorted_skills_from_latest_version_nested_flat_and_storage() {
         let bundle = spec(&[
             (1, json!({"files": {"skills/old-only/SKILL.md": "# Old"}})),
             (
@@ -2906,6 +3159,27 @@ mod bundle_validation_tests {
                 "latestVersion": 1,
                 "versions": [1],
                 "skills": ["skill-a", "skill-b"],
+            })
+        );
+
+        // Storage-backed versions report their cached sorted skill names without S3 reads.
+        let sha = "a".repeat(64);
+        let stored_versions = vec![BundleVersion::stored(
+            4,
+            BundleStorageRef {
+                key: daimyo_config::bundle_storage_key("s3-skills", &sha),
+                sha256: sha,
+                skills: vec!["zeta".to_owned(), "alpha".to_owned()],
+            },
+        )];
+        let stored_view = BundleView::from_versions("s3-skills".to_owned(), &stored_versions);
+        assert_eq!(
+            serde_json::to_value(&stored_view).unwrap(),
+            json!({
+                "name": "s3-skills",
+                "latestVersion": 4,
+                "versions": [4],
+                "skills": ["alpha", "zeta"],
             })
         );
     }

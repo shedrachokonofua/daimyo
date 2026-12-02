@@ -31,6 +31,8 @@ pub mod reason {
     pub const SCHEMA_INVALID: &str = "SchemaInvalid";
     /// The pinned config bundle version does not exist.
     pub const BUNDLE_VERSION_MISSING: &str = "BundleVersionMissing";
+    /// A storage-backed config bundle version could not be read or verified.
+    pub const BUNDLE_STORAGE_ERROR: &str = "BundleStorageError";
     /// Two operations share a name.
     pub const DUPLICATE_OPERATION: &str = "DuplicateOperation";
     /// A `configmap://` schema reference could not be resolved.

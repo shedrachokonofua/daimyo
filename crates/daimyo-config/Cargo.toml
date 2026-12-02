@@ -9,10 +9,12 @@ publish.workspace = true
 
 [dependencies]
 daimyo-types.workspace = true
+daimyo-archive.workspace = true
 daimyo-expr.workspace = true
 daimyo-authz.workspace = true
 daimyo-cron.workspace = true
 async-trait.workspace = true
+bytes.workspace = true
 daimyo-store.workspace = true
 daimyo-supervise.workspace = true
 kube.workspace = true

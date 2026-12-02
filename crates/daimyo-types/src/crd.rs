@@ -1930,13 +1930,103 @@ fn default_contract() -> String {
     "v1".to_owned()
 }
 
+/// Reference to a config bundle version's JSON contents stored in the org's
+/// S3-compatible bucket (`Org.spec.storage.bucket`).
+///
+/// Keeping large payloads in object storage lets `ConfigBundle` remain the
+/// authoritative, append-only Kubernetes resource without running into etcd's
+/// 1.5 MiB object size limit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleStorageRef {
+    /// Object key in the org bucket (under `bundles/<bundle>/`).
+    pub key: String,
+    /// Canonical lowercase hex SHA-256 of the bundle's JSON contents.
+    pub sha256: String,
+    /// Sorted `<name>` skill directories containing `skills/<name>/SKILL.md`,
+    /// cached on the CR so summary reads do not need an object-store fetch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+}
+
 /// One version of a config bundle (P2).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+///
+/// Exactly one of `contents` (inline JSON object) and `storage` (content-addressed
+/// object reference in the org's storage bucket) is set. The generated CRD
+/// enforces this with an `x-kubernetes-validations` CEL rule.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BundleVersion {
     /// Version number, starting at 1.
     pub version: u32,
-    /// The bundle contents.
-    pub contents: FreeformJson,
+    /// Inline bundle contents. Exactly one of `contents` and `storage` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contents: Option<FreeformJson>,
+    /// External bundle contents stored in the org bucket. Exactly one of
+    /// `contents` and `storage` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<BundleStorageRef>,
+}
+
+impl BundleVersion {
+    /// Constructs a bundle version whose JSON contents live inline on the CR.
+    pub fn inline(version: u32, contents: impl Into<FreeformJson>) -> Self {
+        Self {
+            version,
+            contents: Some(contents.into()),
+            storage: None,
+        }
+    }
+
+    /// Constructs a bundle version whose JSON contents live in the org bucket.
+    pub fn stored(version: u32, storage: BundleStorageRef) -> Self {
+        Self {
+            version,
+            contents: None,
+            storage: Some(storage),
+        }
+    }
+}
+
+impl schemars::JsonSchema for BundleVersion {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("BundleVersion")
+    }
+
+    /// The derived schema plus the exactly-one-of rule the apiserver enforces
+    /// as a CEL validation (`x-kubernetes-validations`): setting both
+    /// `contents` and `storage`, or neither, is rejected at apply time.
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = generator.subschema_for::<BundleVersionSchema>();
+        if let Some(object) = schema.as_object_mut() {
+            object.insert(
+                "x-kubernetes-validations".to_owned(),
+                serde_json::json!([{
+                    "rule": "(has(self.contents) ? 1 : 0) + (has(self.storage) ? 1 : 0) == 1",
+                    "message": "exactly one of contents and storage must be set",
+                }]),
+            );
+        }
+        schema
+    }
+}
+
+/// The derived-schema shape of `BundleVersion`, kept separate so the manual
+/// `JsonSchema` impl above can add the exactly-one-of validation without
+/// recursing into itself.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(description = "One version of a config bundle (P2).")]
+struct BundleVersionSchema {
+    /// Version number, starting at 1.
+    version: u32,
+    /// Inline bundle contents. Exactly one of `contents` and `storage` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contents: Option<FreeformJson>,
+    /// External bundle contents stored in the org bucket. Exactly one of
+    /// `contents` and `storage` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage: Option<BundleStorageRef>,
 }
 
 /// `ConfigBundle` spec: append-only versions (P2).
@@ -2770,15 +2860,33 @@ mod tests {
 
     #[test]
     fn config_bundle_is_append_only_versions() {
+        let sha = "a".repeat(64);
         let spec: ConfigBundleSpec = serde_json::from_value(json!({
             "versions": [
                 { "version": 1, "contents": { "prompt": "one" } },
-                { "version": 2, "contents": { "prompt": "two" } }
+                { "version": 2, "contents": { "prompt": "two" } },
+                {
+                    "version": 3,
+                    "storage": {
+                        "key": format!("bundles/demo/{sha}.json"),
+                        "sha256": sha,
+                        "skills": ["alpha", "beta"]
+                    }
+                }
             ]
         }))
         .unwrap();
-        assert_eq!(spec.versions.len(), 2);
-        assert_eq!(spec.versions[1].contents["prompt"], "two");
+        assert_eq!(spec.versions.len(), 3);
+        assert_eq!(spec.versions[1].contents.as_ref().unwrap()["prompt"], "two");
+        assert!(spec.versions[1].storage.is_none());
+        assert!(spec.versions[2].contents.is_none());
+        let storage = spec.versions[2].storage.as_ref().unwrap();
+        assert_eq!(storage.key, format!("bundles/demo/{sha}.json"));
+        assert_eq!(storage.sha256, sha);
+        assert_eq!(storage.skills, vec!["alpha", "beta"]);
+        let rendered = serde_json::to_value(&spec).unwrap();
+        assert!(rendered["versions"][1].get("storage").is_none());
+        assert!(rendered["versions"][2].get("contents").is_none());
     }
 
     #[test]

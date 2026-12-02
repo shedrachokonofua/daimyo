@@ -561,6 +561,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                     require_attestations: config.require_attestations,
                     harness_images: config.harness.harness_images(),
                     instance: config.controller.instance.clone(),
+                    object_stores: Some(Arc::new(daimyo_archive::ObjectStores::new(&storage))),
                     ..daimyo_config::ControllerConfig::default()
                 };
                 spawn_supervised(
