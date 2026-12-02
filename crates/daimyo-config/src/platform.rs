@@ -76,6 +76,11 @@ const DREAMER_MAX_TURNS: u32 = 2000;
 /// a store with a week of conversations to read.
 const DREAMER_DEADLINE: &str = "4h";
 
+/// How long one script workflow runner job may run. The workflow's own
+/// `spec.timeout` bounds the run; matching the engine's 8h `deadline_max`
+/// stops the 1h default operation deadline from cutting long workflows short.
+const RUNNER_DEADLINE: &str = "8h";
+
 /// Whether `name` is the name of a platform agent. Such names are reserved:
 /// an `Agent` cannot use them.
 pub fn is_platform_agent(name: &str) -> bool {
@@ -110,7 +115,7 @@ pub fn runner_spec(image: &str) -> AgentSpec {
             name: OperationName::new(RUNNER_OPERATION).expect("job is a valid operation name"),
             input_schema: Some(SchemaRef::Inline(FreeformJson(runner_input_schema()))),
             output_schema: Some(SchemaRef::Inline(FreeformJson(json!({})))),
-            deadline: None,
+            deadline: Some(Duration::parse(RUNNER_DEADLINE).expect("the deadline parses")),
             prompt_template: None,
             harness: None,
         }],
@@ -498,4 +503,20 @@ fn dream_output_schema() -> Value {
             "error": {"type": "string"}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runner_spec_sets_eight_hour_operation_deadline() {
+        let spec = runner_spec("registry.example/workflow-runner@sha256:0000");
+        assert_eq!(spec.operations.len(), 1);
+        assert_eq!(spec.operations[0].name.as_str(), RUNNER_OPERATION);
+        assert_eq!(
+            spec.operations[0].deadline,
+            Some(Duration::parse(RUNNER_DEADLINE).expect("valid runner deadline"))
+        );
+    }
 }
