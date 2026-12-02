@@ -2059,6 +2059,15 @@ impl Turn {
             None
         };
 
+        // Stage raw task input JSON at /work/.daimyo/input.json so tools/scripts can read
+        // structured inputs directly without asking the model to re-emit large payloads.
+        let daimyo_meta_dir = run.dirs.work.join(".daimyo");
+        if std::fs::create_dir_all(&daimyo_meta_dir).is_ok()
+            && let Ok(bytes) = serde_json::to_vec(&message.input)
+        {
+            let _ = std::fs::write(daimyo_meta_dir.join("input.json"), bytes);
+        }
+
         let mut input = base_input;
         if let Some(note) = resumed_note {
             input = format!("{note}\n\n{input}");
