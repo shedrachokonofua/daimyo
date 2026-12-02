@@ -15,8 +15,9 @@ use daimyo_types::memory::{MemoryAccess, PodMount, mount_dir, validate_store};
 use daimyo_types::mounts::AgentMount;
 use daimyo_workload::api::ApiEndpoint;
 use daimyo_workload::memory::{
-    BriefMount, DirectS3Store, MemorySyncer, memory_search_tool, recall_search_tool, search_memory,
-    search_recall, sync_client,
+    BriefMount, DirectS3Store, MemorySyncer, RecallListParams, RecallSearchParams, list_recall,
+    memory_search_tool, query_recall, read_recall, recall_list_tool, recall_query_tool,
+    recall_read_tool, recall_search_tool, search_memory, search_recall, sync_client,
 };
 use molecule_host::hooks::{ToolOutput, ToolSpec};
 use molecule_host::workspace::{ExtraMount, WorkspaceMode};
@@ -32,6 +33,15 @@ pub const MEMORY_SEARCH_TOOL: &str = "mcp__daimyo__memory_search";
 
 /// Built-in MCP tool name for searching past conversations alone.
 pub const RECALL_SEARCH_TOOL: &str = "mcp__daimyo__recall_search";
+
+/// Built-in MCP tool name for listing past conversations or grouped counts.
+pub const RECALL_LIST_TOOL: &str = "mcp__daimyo__recall_list";
+
+/// Built-in MCP tool name for reading verbatim turns of one conversation.
+pub const RECALL_READ_TOOL: &str = "mcp__daimyo__recall_read";
+
+/// Built-in MCP tool name for running a read-only Postgres SQL query over recall.
+pub const RECALL_QUERY_TOOL: &str = "mcp__daimyo__recall_query";
 
 // ---------------------------------------------------------------------------
 // Org-scoped Read-Only PVC Mount Resolution (`spec.mounts`)
@@ -315,6 +325,33 @@ pub fn recall_search_spec() -> ToolSpec {
     )
 }
 
+/// Tool spec for `mcp__daimyo__recall_list`.
+pub fn recall_list_spec() -> ToolSpec {
+    spec_from_mcp_tool(
+        RECALL_LIST_TOOL,
+        "List Past Conversations",
+        recall_list_tool(),
+    )
+}
+
+/// Tool spec for `mcp__daimyo__recall_read`.
+pub fn recall_read_spec() -> ToolSpec {
+    spec_from_mcp_tool(
+        RECALL_READ_TOOL,
+        "Read Past Conversation",
+        recall_read_tool(),
+    )
+}
+
+/// Tool spec for `mcp__daimyo__recall_query`.
+pub fn recall_query_spec() -> ToolSpec {
+    spec_from_mcp_tool(
+        RECALL_QUERY_TOOL,
+        "Query Past Conversations (SQL)",
+        recall_query_tool(),
+    )
+}
+
 /// Executes `mcp__daimyo__memory_search` against the run's live attached stores
 /// and Daimyo API token.
 pub async fn exec_memory_search(
@@ -363,7 +400,105 @@ pub async fn exec_recall_search(
         .get("query")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("recall_search requires a string 'query'"))?;
-    let limit = args.get("limit").and_then(Value::as_u64);
+    let params = RecallSearchParams {
+        limit: args.get("limit").and_then(Value::as_u64),
+        since: args.get("since").and_then(Value::as_str),
+        until: args.get("until").and_then(Value::as_str),
+        agent: args.get("agent").and_then(Value::as_str),
+        conversation: args.get("conversation").and_then(Value::as_str),
+        tool: args.get("tool").and_then(Value::as_str),
+    };
+    let current = grants.current();
+    let (api_url, api_token) = current
+        .daimyo_api()
+        .ok_or_else(|| anyhow::anyhow!("the run holds no Daimyo API grant"))?;
+    let endpoint = ApiEndpoint::direct(api_url.clone(), api_token.expose());
+    let text = search_recall(&sync_client(), &endpoint, query, params)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(ToolOutput {
+        text,
+        blocks: Vec::new(),
+        structured_json: None,
+        meta_json: None,
+        is_error: false,
+    })
+}
+
+/// Executes `mcp__daimyo__recall_list` against Daimyo API `/v1/recall:list`.
+pub async fn exec_recall_list(grants: &GrantsCell, args_json: &str) -> anyhow::Result<ToolOutput> {
+    let args: Value = if args_json.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(args_json)?
+    };
+    let params = RecallListParams {
+        since: args.get("since").and_then(Value::as_str),
+        until: args.get("until").and_then(Value::as_str),
+        agent: args.get("agent").and_then(Value::as_str),
+        tool: args.get("tool").and_then(Value::as_str),
+        status: args.get("status").and_then(Value::as_str),
+        limit: args.get("limit").and_then(Value::as_u64),
+        group_by: args.get("groupBy").and_then(Value::as_str),
+    };
+    let current = grants.current();
+    let (api_url, api_token) = current
+        .daimyo_api()
+        .ok_or_else(|| anyhow::anyhow!("the run holds no Daimyo API grant"))?;
+    let endpoint = ApiEndpoint::direct(api_url.clone(), api_token.expose());
+    let text = list_recall(&sync_client(), &endpoint, params)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(ToolOutput {
+        text,
+        blocks: Vec::new(),
+        structured_json: None,
+        meta_json: None,
+        is_error: false,
+    })
+}
+
+/// Executes `mcp__daimyo__recall_read` against Daimyo API `/v1/recall:read`.
+pub async fn exec_recall_read(grants: &GrantsCell, args_json: &str) -> anyhow::Result<ToolOutput> {
+    let args: Value = serde_json::from_str(args_json)?;
+    let conversation = args
+        .get("conversation")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("recall_read requires a string 'conversation'"))?;
+    let from_turn = args.get("fromTurn").and_then(Value::as_u64);
+    let to_turn = args.get("toTurn").and_then(Value::as_u64);
+    let include_tools = args.get("includeTools").and_then(Value::as_bool);
+    let current = grants.current();
+    let (api_url, api_token) = current
+        .daimyo_api()
+        .ok_or_else(|| anyhow::anyhow!("the run holds no Daimyo API grant"))?;
+    let endpoint = ApiEndpoint::direct(api_url.clone(), api_token.expose());
+    let text = read_recall(
+        &sync_client(),
+        &endpoint,
+        conversation,
+        from_turn,
+        to_turn,
+        include_tools,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(ToolOutput {
+        text,
+        blocks: Vec::new(),
+        structured_json: None,
+        meta_json: None,
+        is_error: false,
+    })
+}
+
+/// Executes `mcp__daimyo__recall_query` against Daimyo API `/v1/recall:query`.
+pub async fn exec_recall_query(grants: &GrantsCell, args_json: &str) -> anyhow::Result<ToolOutput> {
+    let args: Value = serde_json::from_str(args_json)?;
+    let sql = args
+        .get("sql")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("recall_query requires a string 'sql'"))?;
     let since = args.get("since").and_then(Value::as_str);
     let until = args.get("until").and_then(Value::as_str);
     let current = grants.current();
@@ -371,7 +506,7 @@ pub async fn exec_recall_search(
         .daimyo_api()
         .ok_or_else(|| anyhow::anyhow!("the run holds no Daimyo API grant"))?;
     let endpoint = ApiEndpoint::direct(api_url.clone(), api_token.expose());
-    let text = search_recall(&sync_client(), &endpoint, query, limit, since, until)
+    let text = query_recall(&sync_client(), &endpoint, sql, since, until)
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))?;
     Ok(ToolOutput {
@@ -535,8 +670,26 @@ mod tests {
             )
             .route(
                 "/v1/recall:search",
-                axum::routing::post(|| async {
-                    axum::Json(json!({"items": [{"text": "earlier chat"}]}))
+                axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({"items": [{"text": "earlier chat", "filter": body}]}))
+                }),
+            )
+            .route(
+                "/v1/recall:list",
+                axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({"items": [{"conversation": "s1"}], "echo": body}))
+                }),
+            )
+            .route(
+                "/v1/recall:read",
+                axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({"conversation": body["conversation"], "text": "user: hi"}))
+                }),
+            )
+            .route(
+                "/v1/recall:query",
+                axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({"columns": ["n"], "rows": [[1]], "sql": body["sql"]}))
                 }),
             );
 
@@ -596,10 +749,33 @@ mod tests {
             .unwrap();
         assert!(search_out.text.contains("MEMORY.md"));
         assert!(search_out.text.contains("earlier chat"));
-        let recall_out = exec_recall_search(&cell, r#"{"query":"Toronto","limit":5}"#)
+        let recall_out = exec_recall_search(
+            &cell,
+            r#"{"query":"Toronto","limit":5,"agent":"planner","tool":"maps"}"#,
+        )
+        .await
+        .unwrap();
+        assert!(recall_out.text.contains("earlier chat"));
+        assert!(recall_out.text.contains("\"agent\":\"planner\""));
+        assert!(recall_out.text.contains("\"tool\":\"maps\""));
+
+        let list_out = exec_recall_list(&cell, r#"{"groupBy":"agent","status":"ok"}"#)
             .await
             .unwrap();
-        assert!(recall_out.text.contains("earlier chat"));
+        assert!(list_out.text.contains("\"groupBy\":\"agent\""));
+
+        let read_out = exec_recall_read(
+            &cell,
+            r#"{"conversation":"s1","fromTurn":1,"toTurn":3,"includeTools":true}"#,
+        )
+        .await
+        .unwrap();
+        assert!(read_out.text.contains("\"conversation\":\"s1\""));
+
+        let query_out = exec_recall_query(&cell, r#"{"sql":"SELECT COUNT(*) AS n FROM turns"}"#)
+            .await
+            .unwrap();
+        assert!(query_out.text.contains("SELECT COUNT(*)"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

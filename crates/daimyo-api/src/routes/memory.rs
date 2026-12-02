@@ -1263,17 +1263,20 @@ pub struct RecallDoc {
     pub since: Option<String>,
     /// Only what was said before this, written the same way.
     pub until: Option<String>,
+    /// Restrict hits to one agent within the caller's authorized recall circle.
+    pub agent: Option<String>,
+    /// Restrict hits to one conversation id (session id or standalone task id).
+    pub conversation: Option<String>,
+    /// Restrict hits to turns that invoked this tool name.
+    pub tool: Option<String>,
 }
 
 /// `POST /v1/recall:search` — search the caller's own past conversations
 /// (§11c.3).
 ///
-/// The passages are whole chunks of finished turns, what the person said and
-/// what the agent answered, each with when it was said and with which agent.
-/// A person reads every agent's conversations with them; a task or session
-/// reads those of the agents that share a memory store with its own agent,
-/// for the person it acts for, when policy lets it read that store. The
-/// sidecar's built-in `recall_search` tool posts here.
+/// The passages are whole chunks of finished turns, what the person said,
+/// compact scrubbed tool summaries, and what the agent answered, each with
+/// when it was said, which agent, turn number, and `conv:<id>#t<n>` ref.
 #[utoipa::path(
     post,
     path = "/v1/recall:search",
@@ -1308,9 +1311,187 @@ pub async fn search_recall(
         limit: request.limit.unwrap_or(8),
         since,
         until,
+        agent: request.agent,
+        conversation: request.conversation,
+        tool: request.tool,
     };
     match daimyo_engine::recall::search(&state.engine, &principal, &query).await {
         Ok(hits) => Json(serde_json::json!({ "items": hits })).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Request body for `POST /v1/recall:list`.
+#[derive(Default, Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallListDoc {
+    /// Only conversations whose last turn ended on or after this date or RFC 3339 time.
+    pub since: Option<String>,
+    /// Only conversations whose last turn ended before this date or RFC 3339 time.
+    pub until: Option<String>,
+    /// Restrict to one agent within the caller's authorized recall circle.
+    pub agent: Option<String>,
+    /// Restrict to conversations that invoked this tool name.
+    pub tool: Option<String>,
+    /// Restrict by status: `ok` or `error`.
+    pub status: Option<String>,
+    /// Maximum conversations or groups to return (default 20, max 100).
+    pub limit: Option<i64>,
+    /// Optional rollup grouping: `agent`, `day`, or `tool`.
+    pub group_by: Option<String>,
+}
+
+/// `POST /v1/recall:list` — list authorized past conversations or rollup counts.
+#[utoipa::path(
+    post,
+    path = "/v1/recall:list",
+    tag = "memory",
+    request_body = RecallListDoc,
+    responses(
+        (status = 200, description = "Conversations under `items`, or grouped counts under `groups`.", body = crate::dto::JsonDoc),
+        (status = 422, description = "Invalid filter, window, status, groupBy, or the caller mounts no memory store.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy lets the workload read none of the memory stores it mounts.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_recall(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    body: Bytes,
+) -> Response {
+    let request: RecallListDoc = if body.0.is_empty() {
+        RecallListDoc::default()
+    } else {
+        match parse_body(&body) {
+            Ok(request) => request,
+            Err(problem) => return crate::problem_response(problem),
+        }
+    };
+    let (since, until) = match (
+        parse_when("since", request.since.as_deref()),
+        parse_when("until", request.until.as_deref()),
+    ) {
+        (Ok(since), Ok(until)) => (since, until),
+        (Err(problem), _) | (_, Err(problem)) => return crate::problem_response(problem),
+    };
+    let query = daimyo_engine::recall::RecallListQuery {
+        since,
+        until,
+        agent: request.agent,
+        tool: request.tool,
+        status: request.status,
+        limit: request.limit,
+        group_by: request.group_by,
+    };
+    match daimyo_engine::recall::list(&state.engine, &principal, &query).await {
+        Ok(result) => Json(result).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Request body for `POST /v1/recall:read`.
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallReadDoc {
+    /// Conversation id (session id, standalone task id, or `conv:<id>`).
+    pub conversation: String,
+    /// 1-based starting turn number (inclusive). Defaults to 1.
+    pub from_turn: Option<usize>,
+    /// 1-based ending turn number (inclusive).
+    pub to_turn: Option<usize>,
+    /// Whether to include scrubbed & fenced tool calls/results. Defaults to `true`.
+    pub include_tools: Option<bool>,
+}
+
+/// `POST /v1/recall:read` — read verbatim turns of one authorized conversation.
+#[utoipa::path(
+    post,
+    path = "/v1/recall:read",
+    tag = "memory",
+    request_body = RecallReadDoc,
+    responses(
+        (status = 200, description = "Verbatim turns and scrubbed/fenced tool outputs.", body = crate::dto::JsonDoc),
+        (status = 404, description = "Conversation not found in caller recall scope.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid turn range or conversation id.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy lets the workload read none of the memory stores it mounts.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn read_recall(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    body: Bytes,
+) -> Response {
+    let request: RecallReadDoc = match parse_body(&body) {
+        Ok(request) => request,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    let query = daimyo_engine::recall::RecallReadQuery {
+        conversation: request.conversation,
+        from_turn: request.from_turn,
+        to_turn: request.to_turn,
+        include_tools: request.include_tools.unwrap_or(true),
+    };
+    match daimyo_engine::recall::read(&state.engine, &principal, &query).await {
+        Ok(result) => Json(result).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Request body for `POST /v1/recall:query`.
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallQueryDoc {
+    /// Read-only Postgres `SELECT` statement over `conversations`, `turns`,
+    /// and `tool_calls` (supports `fts()`, `fts_rank()`, `snippet()`, `fuzzy()`,
+    /// `semantic_score()`, window functions, CTEs, and `ILIKE`).
+    pub sql: String,
+    /// Optional start of time window (date `YYYY-MM-DD` or RFC 3339).
+    pub since: Option<String>,
+    /// Optional end of time window (date `YYYY-MM-DD` or RFC 3339).
+    pub until: Option<String>,
+}
+
+/// `POST /v1/recall:query` — compile and run a safe read-only Postgres query
+/// directly over the caller's full authorized conversations, turns, and tool calls.
+#[utoipa::path(
+    post,
+    path = "/v1/recall:query",
+    tag = "memory",
+    request_body = RecallQueryDoc,
+    responses(
+        (status = 200, description = "Columns, rows, rowCount, and truncated.", body = crate::dto::JsonDoc),
+        (status = 422, description = "Invalid SQL, disallowed statement, timeout, or invalid window.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy lets the workload read none of the memory stores it mounts.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn query_recall(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    body: Bytes,
+) -> Response {
+    let request: RecallQueryDoc = match parse_body(&body) {
+        Ok(request) => request,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    let (since, until) = match (
+        parse_when("since", request.since.as_deref()),
+        parse_when("until", request.until.as_deref()),
+    ) {
+        (Ok(since), Ok(until)) => (since, until),
+        (Err(problem), _) | (_, Err(problem)) => return crate::problem_response(problem),
+    };
+    let query = daimyo_engine::recall::RecallSqlQuery {
+        sql: request.sql,
+        since,
+        until,
+    };
+    match daimyo_engine::recall::query(&state.engine, &principal, &query).await {
+        Ok(result) => Json(result).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }

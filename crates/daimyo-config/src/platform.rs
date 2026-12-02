@@ -303,7 +303,8 @@ fn check_input_schema() -> Value {
                     "required": ["path", "file"],
                     "properties": {
                         "path": {"type": "string"},
-                        "file": {"type": "string"}
+                        "file": {"type": "string"},
+                        "origin": {"enum": ["user", "derived"]}
                     }
                 }
             },
@@ -347,6 +348,10 @@ fn observe_output_schema() -> Value {
                             "kind": {"type": "string"},
                             "about": {"type": "array", "items": {"type": "string"}},
                             "conversation": {"type": "string"},
+                            "ref": {"type": "string"},
+                            "modality": {"enum": ["stated", "considering", "owns", "prefers", "retracted"]},
+                            "scope": {"enum": ["one-off", "standing"]},
+                            "quote": {"type": "string"},
                             "unverified": {"type": "boolean"}
                         }
                     }
@@ -380,6 +385,19 @@ fn check_output_schema() -> Value {
                         "path": {"type": "string", "minLength": 1},
                         "line": {"type": "integer", "minimum": 1},
                         "fact": {"type": "string"}
+                    }
+                }
+            },
+            "ungrounded": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["path", "claim", "reason"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1},
+                        "claim": {"type": "string"},
+                        "ref": {"type": "string"},
+                        "reason": {"type": "string"}
                     }
                 }
             },
@@ -444,6 +462,7 @@ fn dream_input_schema() -> Value {
                     "properties": {
                         "path": {"type": "string"},
                         "file": {"type": "string"},
+                        "origin": {"enum": ["user", "derived"]},
                         "updatedAt": {"type": "string"},
                         "bytes": {"type": "integer"}
                     }
@@ -518,5 +537,88 @@ mod tests {
             spec.operations[0].deadline,
             Some(Duration::parse(RUNNER_DEADLINE).expect("valid runner deadline"))
         );
+    }
+}
+
+#[cfg(test)]
+mod prompt_invariant_tests {
+    use super::*;
+
+    #[test]
+    fn observer_prompt_requires_provenance_modality_scope_and_quote() {
+        for needle in [
+            "conv:<id>#t<n>",
+            "modality",
+            "stated",
+            "considering",
+            "owns",
+            "prefers",
+            "retracted",
+            "scope",
+            "one-off",
+            "standing",
+            "quote",
+            "Never upgrade `considering`",
+            "Never upgrade `one-off`",
+        ] {
+            assert!(
+                OBSERVER_PROMPT.contains(needle),
+                "observer prompt missing required invariant: {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn dreamer_prompt_enforces_l2_pointer_index_episodes_and_origin_protection() {
+        for needle in [
+            "recall_search",
+            "recall_list",
+            "recall_read",
+            "recall_query",
+            "episodes.md",
+            "conv:<id>#t<n>",
+            "origin: user",
+            "Single home per fact",
+            "Replace in place",
+            "Avoid growing net store size",
+        ] {
+            assert!(
+                DREAMER_PROMPT.contains(needle),
+                "dreamer prompt missing required invariant: {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn checker_prompt_verifies_retention_origin_and_claim_grounding() {
+        for needle in [
+            "origin: user",
+            "conv:<id>#t<n>",
+            "modality collapse",
+            "scope inflation",
+            "ungrounded",
+        ] {
+            assert!(
+                CHECKER_PROMPT.contains(needle),
+                "checker prompt missing required invariant: {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_prompts_remain_domain_agnostic() {
+        for (name, prompt) in [
+            ("observer", OBSERVER_PROMPT),
+            ("dreamer", DREAMER_PROMPT),
+            ("checker", CHECKER_PROMPT),
+        ] {
+            let lower = prompt.to_ascii_lowercase();
+            for forbidden in ["oura", "mounjaro", "dentist", "shdrch", "karen"] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "{name} prompt leaked domain-specific term: {forbidden}"
+                );
+            }
+        }
     }
 }

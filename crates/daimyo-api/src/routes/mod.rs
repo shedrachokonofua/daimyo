@@ -299,6 +299,9 @@ fn authenticated_routes(
         // Recall is the caller's own past conversations, so it names no
         // store and no org: the principal decides both.
         .route("/v1/recall:search", post(memory::search_recall))
+        .route("/v1/recall:list", post(memory::list_recall))
+        .route("/v1/recall:read", post(memory::read_recall))
+        .route("/v1/recall:query", post(memory::query_recall))
         .route("/v1/recall:forget", post(memory::forget_recall))
         .route(
             "/v1/orgs/{org}/attestations",

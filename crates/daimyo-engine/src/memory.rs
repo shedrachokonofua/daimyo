@@ -768,10 +768,11 @@ pub async fn patch_memory(
     .await
 }
 
-/// [`write_memory`] into a namespace already resolved by
-/// [`requested_namespace`]: a dream's approval writes the namespace its row
-/// recorded rather than naming a user again.
-pub(crate) async fn write_in_namespace(
+/// Writes a document into a resolved namespace for a dream candidate write:
+/// marks newly created documents as `origin = 'derived'` (unless frontmatter
+/// declares `origin: user`), while preserving sticky `origin = 'user'` on
+/// existing user-owned documents.
+pub(crate) async fn write_in_namespace_for_dream(
     deps: &EngineDeps,
     principal: &Principal,
     store: &str,
@@ -780,8 +781,8 @@ pub(crate) async fn write_in_namespace(
     namespace: &str,
     request_id: Option<&str>,
 ) -> Result<MemoryView, Problem> {
-    write_in_namespace_checked(
-        deps, principal, store, path, content, namespace, None, request_id,
+    write_in_namespace_inner(
+        deps, principal, store, path, content, namespace, None, true, request_id,
     )
     .await
 }
@@ -795,6 +796,32 @@ pub(crate) async fn write_in_namespace_checked(
     content: &[u8],
     namespace: &str,
     expected_version: Option<i64>,
+    request_id: Option<&str>,
+) -> Result<MemoryView, Problem> {
+    write_in_namespace_inner(
+        deps,
+        principal,
+        store,
+        path,
+        content,
+        namespace,
+        expected_version,
+        false,
+        request_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_in_namespace_inner(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+    content: &[u8],
+    namespace: &str,
+    expected_version: Option<i64>,
+    is_dream: bool,
     request_id: Option<&str>,
 ) -> Result<MemoryView, Problem> {
     let org = principal.org().clone();
@@ -882,6 +909,7 @@ pub(crate) async fn write_in_namespace_checked(
     )
     .await?;
     let (task_id, session_id) = attribution(deps, principal).await?;
+    let origin = effective_origin(principal, content, is_dream);
     record_version(
         deps,
         principal,
@@ -897,8 +925,10 @@ pub(crate) async fn write_in_namespace_checked(
             session_id,
             author: principal.sub(),
         },
+        origin,
+        false,
         request_id,
-        json!({"op": "put", "sha256": sha}),
+        json!({"op": "put", "sha256": sha, "origin": origin}),
     )
     .await
 }
@@ -954,6 +984,8 @@ pub(crate) async fn delete_in_namespace(
             session_id,
             author: principal.sub(),
         },
+        rows::ORIGIN_DERIVED,
+        matches!(principal, Principal::User { .. }),
         request_id,
         json!({"op": "delete"}),
     )
@@ -1075,6 +1107,11 @@ pub(crate) async fn restore_in_namespace(
         })?;
     drop(tx);
     let (task_id, session_id) = attribution(deps, principal).await?;
+    let restore_origin = if matches!(principal, Principal::User { .. }) {
+        rows::ORIGIN_USER
+    } else {
+        rows::ORIGIN_DERIVED
+    };
     record_version(
         deps,
         principal,
@@ -1090,6 +1127,8 @@ pub(crate) async fn restore_in_namespace(
             session_id,
             author: principal.sub(),
         },
+        restore_origin,
+        matches!(principal, Principal::User { .. }),
         request_id,
         json!({"op": "restore", "from": version}),
     )
@@ -1904,6 +1943,8 @@ async fn sync_change(
                 session_id,
                 author: principal.sub(),
             },
+            rows::ORIGIN_DERIVED,
+            false,
             None,
             json!({"op": "sync-delete"}),
         )
@@ -1983,6 +2024,7 @@ async fn sync_change(
     }
     write_body(deps, org, store, &sha, &body).await?;
     let _ = bucket;
+    let origin = effective_origin(principal, &body, false);
     let version = record_version(
         deps,
         principal,
@@ -1998,8 +2040,10 @@ async fn sync_change(
             session_id,
             author: principal.sub(),
         },
+        origin,
+        false,
         None,
-        json!({"op": "sync"}),
+        json!({"op": "sync", "origin": origin}),
     )
     .await?;
     Ok(Synced::Version(version))
@@ -2050,6 +2094,7 @@ async fn merge_change(
     let merged_sha = sha256_hex(&merged);
     write_body(deps, org, store, &merged_sha, &merged).await?;
     put_live(deps, org, store, namespace, &path, &merged).await?;
+    let origin = effective_origin(principal, &merged, false);
     let version = record_version(
         deps,
         principal,
@@ -2065,6 +2110,8 @@ async fn merge_change(
             session_id,
             author: principal.sub(),
         },
+        origin,
+        false,
         None,
         json!({"op": op, "base": base_sha, "theirs": theirs_sha, "ours": ours_sha}),
     )
@@ -2449,13 +2496,72 @@ async fn count_documents(deps: &EngineDeps, org: &OrgName, name: &str) -> Result
     Ok(count)
 }
 
+/// Parses an optional `origin: user` or `origin: derived` field from YAML
+/// frontmatter at the start of a memory document.
+pub(crate) fn frontmatter_origin(content: &[u8]) -> Option<&'static str> {
+    let head_len = content.len().min(4096);
+    let head = std::str::from_utf8(&content[..head_len]).ok()?;
+    let rest = head
+        .strip_prefix("---\n")
+        .or_else(|| head.strip_prefix("---\r\n"))?;
+    for raw_line in rest.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == "---" || line == "..." {
+            return None;
+        }
+        if let Some(value) = line.strip_prefix("origin:") {
+            let trimmed = value.trim();
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
+                .unwrap_or(trimmed)
+                .trim();
+            if unquoted.eq_ignore_ascii_case(rows::ORIGIN_USER) {
+                return Some(rows::ORIGIN_USER);
+            }
+            if unquoted.eq_ignore_ascii_case(rows::ORIGIN_DERIVED) {
+                return Some(rows::ORIGIN_DERIVED);
+            }
+        }
+    }
+    None
+}
+
+/// Computes the `origin` recorded for a memory document write.
+///
+/// Frontmatter `origin: user` always yields `"user"`; direct writes by
+/// `Principal::User` yield `"user"` unless the write is a dream consolidation
+/// pass (`is_dream = true`), which defaults to `"derived"` while leaving any
+/// already-`"user"` live document sticky in Postgres.
+pub(crate) fn effective_origin(
+    principal: &Principal,
+    content: &[u8],
+    is_dream: bool,
+) -> &'static str {
+    if frontmatter_origin(content) == Some(rows::ORIGIN_USER) {
+        return rows::ORIGIN_USER;
+    }
+    if !is_dream && matches!(principal, Principal::User { .. }) {
+        return rows::ORIGIN_USER;
+    }
+    rows::ORIGIN_DERIVED
+}
+
 /// Records one version and its audit row in one transaction.
+#[allow(clippy::too_many_arguments)]
 async fn record_version(
     deps: &EngineDeps,
     principal: &Principal,
     org: &OrgName,
     store: &str,
     version: rows::NewVersion,
+    origin: &str,
+    reset_origin_on_delete: bool,
     request_id: Option<&str>,
     detail: serde_json::Value,
 ) -> Result<MemoryView, Problem> {
@@ -2466,9 +2572,16 @@ async fn record_version(
         .engine_tx()
         .await
         .map_err(|err| *unavailable(err))?;
-    let recorded = rows::put_version(&mut tx, org.as_str(), store, &version)
-        .await
-        .map_err(|err| *unavailable(err))?;
+    let recorded = rows::put_version_with_origin(
+        &mut tx,
+        org.as_str(),
+        store,
+        &version,
+        origin,
+        reset_origin_on_delete,
+    )
+    .await
+    .map_err(|err| *unavailable(err))?;
     let action = if version.deleted {
         "memory::delete"
     } else {
@@ -3262,5 +3375,48 @@ mod search_tests {
         assert_eq!(hits[0].matched, Matched::Vector);
         assert_eq!(hits[0].snippet, "b.md 2 from its start");
         assert_eq!(hits[0].version, 4);
+    }
+
+    #[test]
+    fn frontmatter_and_effective_origin_protect_user_documents() {
+        let org = OrgName::new("acme").unwrap();
+        let user = Principal::User {
+            org: org.clone(),
+            id: "ada".to_owned(),
+            groups: Vec::new(),
+        };
+        let service = Principal::Service {
+            org,
+            id: "service:memory-upkeep".to_owned(),
+        };
+
+        assert_eq!(
+            frontmatter_origin(b"---\ndescription: Rules\norigin: user\n---\n# Body\n"),
+            Some("user")
+        );
+        assert_eq!(
+            frontmatter_origin(b"---\norigin: \"USER\"\n---\nBody"),
+            Some("user")
+        );
+        assert_eq!(
+            frontmatter_origin(b"---\norigin: derived\n---\nBody"),
+            Some("derived")
+        );
+        assert_eq!(
+            frontmatter_origin(b"# No frontmatter\norigin: user\n"),
+            None
+        );
+
+        // Direct user write -> user; dream write -> derived unless frontmatter says user.
+        assert_eq!(effective_origin(&user, b"# My notes\n", false), "user");
+        assert_eq!(
+            effective_origin(&user, b"# Derived index\n", true),
+            "derived"
+        );
+        assert_eq!(
+            effective_origin(&service, b"---\norigin: user\n---\n# Keep\n", true),
+            "user"
+        );
+        assert_eq!(effective_origin(&service, b"# Derived\n", false), "derived");
     }
 }

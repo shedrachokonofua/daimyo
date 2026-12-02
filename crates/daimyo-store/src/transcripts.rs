@@ -7,8 +7,11 @@
 //! succeeds (migration 0065). `transcript_turns` is the ledger of turns the
 //! index has read, so a turn is read once.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
@@ -538,10 +541,897 @@ pub async fn forget(
         conversation,
         containing,
     )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        r#"
+        DELETE FROM transcript_tool_calls
+        WHERE org_id = $1 AND owner = $2
+          AND ($3::text IS NULL OR conversation = $3)
+          AND ($4::text IS NULL
+               OR position(lower($4) in lower(tool_name || ' ' || args_summary || ' ' || result_summary)) > 0)
+        "#,
+    )
+    .bind(org_id)
+    .bind(owner)
+    .bind(conversation)
+    .bind(containing)
     .execute(conn)
     .await?;
     Ok(Forgotten {
         passages: removed.rows_affected(),
         turns: skipped.rows_affected(),
     })
+}
+
+/// One structured tool call extracted from a finished turn, already scrubbed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewToolCall {
+    /// 1-based index of the call within its turn.
+    pub call_index: i32,
+    /// Tool name as recorded in the `tool_call` event.
+    pub tool_name: String,
+    /// Whether the tool call succeeded.
+    pub ok: bool,
+    /// Compact scrubbed summary of arguments.
+    pub args_summary: String,
+    /// Compact scrubbed summary of result or error.
+    pub result_summary: String,
+}
+
+/// Metadata needed to archive-resolve and number a turn during recall indexing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnMeta {
+    /// When the turn task was created (used to locate archived S3 `events.jsonl`).
+    pub created_at: DateTime<Utc>,
+    /// 1-based chronological turn sequence within its conversation.
+    pub turn_seq: i32,
+}
+
+/// Loads `created_at` and 1-based `turn_seq` for each task in `task_ids`.
+pub async fn turn_metadata(
+    conn: &mut PgConnection,
+    task_ids: &[String],
+) -> Result<HashMap<String, TurnMeta>> {
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query(
+        r#"
+        SELECT t.id, t.created_at,
+               (SELECT COUNT(*)::int FROM tasks t2
+                WHERE t2.org_id = t.org_id
+                  AND COALESCE(t2.session_id, t2.id) = COALESCE(t.session_id, t.id)
+                  AND t2.ended_at IS NOT NULL
+                  AND (t2.created_at, t2.id) <= (t.created_at, t.id)) AS turn_seq
+        FROM tasks t
+        WHERE t.id = ANY($1)
+        "#,
+    )
+    .bind(task_ids)
+    .fetch_all(conn)
+    .await?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let created_at: DateTime<Utc> = row.try_get("created_at")?;
+        let turn_seq: i32 = row.try_get("turn_seq")?;
+        map.insert(
+            id,
+            TurnMeta {
+                created_at,
+                turn_seq: turn_seq.max(1),
+            },
+        );
+    }
+    Ok(map)
+}
+
+/// Looks up 1-based `turn_seq` within each conversation for a set of task IDs.
+pub async fn turn_seqs_for_tasks(
+    conn: &mut PgConnection,
+    org_id: &str,
+    task_ids: &[String],
+) -> Result<HashMap<String, i32>> {
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query(
+        r#"
+        SELECT t.id,
+               (SELECT COUNT(*)::int FROM tasks t2
+                WHERE t2.org_id = t.org_id
+                  AND COALESCE(t2.session_id, t2.id) = COALESCE(t.session_id, t.id)
+                  AND t2.ended_at IS NOT NULL
+                  AND (t2.created_at, t2.id) <= (t.created_at, t.id)) AS turn_seq
+        FROM tasks t
+        WHERE t.org_id = $1 AND t.id = ANY($2)
+        "#,
+    )
+    .bind(org_id)
+    .bind(task_ids)
+    .fetch_all(conn)
+    .await?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let turn_seq: i32 = row.try_get("turn_seq")?;
+        map.insert(id, turn_seq.max(1));
+    }
+    Ok(map)
+}
+
+/// Inserts scrubbed structured tool calls for an indexed turn.
+pub async fn insert_tool_calls(
+    conn: &mut PgConnection,
+    turn: &UnindexedTurn,
+    turn_seq: i32,
+    calls: &[NewToolCall],
+) -> Result<()> {
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let (kind, conversation) = match &turn.session_id {
+        Some(session) => ("session", session.as_str()),
+        None => ("task", turn.task_id.as_str()),
+    };
+    for call in calls {
+        sqlx::query(
+            r#"
+            INSERT INTO transcript_tool_calls
+                (org_id, project, agent, owner, kind, conversation, task_id,
+                 turn_seq, call_index, at, tool_name, ok, args_summary, result_summary)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            ON CONFLICT (task_id, call_index) DO NOTHING
+            "#,
+        )
+        .bind(&turn.org_id)
+        .bind(&turn.project)
+        .bind(&turn.agent)
+        .bind(&turn.owner)
+        .bind(kind)
+        .bind(conversation)
+        .bind(&turn.task_id)
+        .bind(turn_seq)
+        .bind(call.call_index)
+        .bind(turn.ended_at)
+        .bind(&call.tool_name)
+        .bind(call.ok)
+        .bind(&call.args_summary)
+        .bind(&call.result_summary)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Optional extra filters on recall search (`conversation` and `tool`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchFilters<'a> {
+    /// Restrict hits to one conversation id (session id or standalone task id).
+    pub conversation: Option<&'a str>,
+    /// Restrict hits to turns that invoked this tool (exact or suffix match).
+    pub tool: Option<&'a str>,
+}
+
+/// Full-text recall search with optional `conversation` and `tool` filters.
+pub async fn search_lexical_filtered(
+    conn: &mut PgConnection,
+    scope: &Scope<'_>,
+    filters: &SearchFilters<'_>,
+    query: &str,
+    limit: i64,
+) -> Result<Vec<Hit>> {
+    let rows = sqlx::query(
+        r#"
+        WITH terms AS MATERIALIZED (
+            SELECT lexeme AS term FROM unnest(to_tsvector('english', $6))
+        ),
+        scope AS MATERIALIZED (
+            SELECT c.task_id, c.chunk, c.agent, c.kind, c.conversation, c.at, c.tsv, c.content
+            FROM transcript_chunks c
+            WHERE c.org_id = $1 AND c.owner = $2
+              AND ($3::text[] IS NULL OR c.agent = ANY($3))
+              AND ($4::timestamptz IS NULL OR c.at >= $4)
+              AND ($5::timestamptz IS NULL OR c.at < $5)
+              AND ($8::text IS NULL OR c.conversation = $8)
+              AND ($9::text IS NULL OR EXISTS (
+                  SELECT 1 FROM transcript_tool_calls tc
+                  WHERE tc.org_id = c.org_id
+                    AND tc.task_id = c.task_id
+                    AND (tc.tool_name = $9 OR tc.tool_name LIKE '%__' || $9)
+              ))
+        ),
+        total AS MATERIALIZED (SELECT count(*)::float8 AS n FROM scope),
+        matched AS MATERIALIZED (
+            SELECT s.task_id, s.chunk, t.term
+            FROM terms t
+            JOIN scope s ON s.tsv @@ quote_literal(t.term)::tsquery
+        ),
+        weight AS MATERIALIZED (
+            SELECT m.term,
+                   ln(1 + (total.n - count(*)::float8 + 0.5) / (count(*)::float8 + 0.5)) AS idf
+            FROM matched m, total
+            GROUP BY m.term, total.n
+        ),
+        scored AS MATERIALIZED (
+            SELECT m.task_id, m.chunk, sum(w.idf)::float8 AS score
+            FROM matched m
+            JOIN weight w USING (term)
+            GROUP BY m.task_id, m.chunk
+        ),
+        every AS MATERIALIZED (
+            SELECT string_agg(quote_literal(term), ' | ')::tsquery AS query FROM terms
+        )
+        SELECT s.task_id, s.chunk, s.agent, s.kind, s.conversation, s.at, x.score, s.content
+        FROM scored x
+        JOIN scope s USING (task_id, chunk)
+        CROSS JOIN every
+        ORDER BY x.score DESC, ts_rank_cd(s.tsv, every.query) DESC, s.at DESC, s.task_id, s.chunk
+        LIMIT $7
+        "#,
+    )
+    .bind(scope.org_id)
+    .bind(scope.owner)
+    .bind(scope.agents)
+    .bind(scope.since)
+    .bind(scope.until)
+    .bind(query)
+    .bind(limit)
+    .bind(filters.conversation)
+    .bind(filters.tool)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(Hit {
+                task_id: row.try_get("task_id")?,
+                chunk: row.try_get("chunk")?,
+                agent: row.try_get("agent")?,
+                kind: row.try_get("kind")?,
+                conversation: row.try_get("conversation")?,
+                at: row.try_get("at")?,
+                score: row.try_get("score")?,
+                content: row.try_get("content")?,
+            })
+        })
+        .collect()
+}
+
+/// Vector recall search with optional `conversation` and `tool` filters.
+pub async fn search_vector_filtered(
+    conn: &mut PgConnection,
+    scope: &Scope<'_>,
+    filters: &SearchFilters<'_>,
+    embedding: &[f32],
+    limit: i64,
+) -> Result<Vec<Hit>> {
+    if embedding.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        r#"
+        WITH asked AS MATERIALIZED (SELECT $6::real[]::vector AS embedding)
+        SELECT c.task_id, c.chunk, c.agent, c.kind, c.conversation, c.at,
+               (c.embedding <=> (SELECT embedding FROM asked))::float8 AS distance,
+               c.content
+        FROM transcript_chunks c
+        WHERE c.org_id = $1 AND c.owner = $2
+          AND ($3::text[] IS NULL OR c.agent = ANY($3))
+          AND ($4::timestamptz IS NULL OR c.at >= $4)
+          AND ($5::timestamptz IS NULL OR c.at < $5)
+          AND ($8::text IS NULL OR c.conversation = $8)
+          AND ($9::text IS NULL OR EXISTS (
+              SELECT 1 FROM transcript_tool_calls tc
+              WHERE tc.org_id = c.org_id
+                AND tc.task_id = c.task_id
+                AND (tc.tool_name = $9 OR tc.tool_name LIKE '%__' || $9)
+          ))
+          AND c.embedding_dims = cardinality($6::real[])
+        ORDER BY 7, c.at DESC, c.task_id, c.chunk
+        LIMIT $7
+        "#,
+    )
+    .bind(scope.org_id)
+    .bind(scope.owner)
+    .bind(scope.agents)
+    .bind(scope.since)
+    .bind(scope.until)
+    .bind(embedding)
+    .bind(limit)
+    .bind(filters.conversation)
+    .bind(filters.tool)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let distance: f64 = row.try_get("distance")?;
+            Ok(Hit {
+                task_id: row.try_get("task_id")?,
+                chunk: row.try_get("chunk")?,
+                agent: row.try_get("agent")?,
+                kind: row.try_get("kind")?,
+                conversation: row.try_get("conversation")?,
+                at: row.try_get("at")?,
+                score: crate::memory::similarity(distance),
+                content: row.try_get("content")?,
+            })
+        })
+        .collect()
+}
+
+/// Summary row of one conversation returned by [`list_conversations`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConversationRow {
+    /// Session id or standalone task id.
+    pub conversation: String,
+    /// `session` or `task`.
+    pub kind: String,
+    /// Agent name.
+    pub agent: String,
+    /// Timestamp of the first finished turn.
+    pub started_at: DateTime<Utc>,
+    /// Timestamp of the last finished turn.
+    pub ended_at: DateTime<Utc>,
+    /// Total finished turns in the conversation.
+    pub turn_count: i64,
+    /// Raw JSON input of the first turn (for rendering a preview).
+    pub first_input: Value,
+}
+
+/// One grouped rollup bucket returned by [`list_conversations_grouped`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupCountRow {
+    /// Bucket label (`agent` name, `YYYY-MM-DD` UTC day, or `tool_name`).
+    pub key: String,
+    /// Distinct conversations in this bucket.
+    pub conversations: i64,
+    /// Total finished turns in this bucket.
+    pub turns: i64,
+    /// Total tool calls (populated when `group_by = "tool"`).
+    pub calls: Option<i64>,
+}
+
+/// Lists authorized past conversations, newest first, with optional filters.
+pub async fn list_conversations(
+    conn: &mut PgConnection,
+    scope: &Scope<'_>,
+    tool: Option<&str>,
+    status: Option<&str>,
+    limit: i64,
+) -> Result<Vec<ConversationRow>> {
+    let rows = sqlx::query(
+        r#"
+        WITH scoped_turns AS (
+            SELECT t.id, t.project, t.agent, t.session_id, t.state, t.input,
+                   t.created_at, t.ended_at,
+                   CASE WHEN t.session_id IS NOT NULL THEN 'session' ELSE 'task' END AS kind,
+                   COALESCE(t.session_id, t.id) AS conversation
+            FROM tasks t
+            LEFT JOIN sessions s ON s.id = t.session_id
+            WHERE t.org_id = $1
+              AND t.ended_at IS NOT NULL
+              AND COALESCE(s.owner, t.trigger->>'by') = $2
+              AND ($3::text[] IS NULL OR t.agent = ANY($3))
+              AND NOT EXISTS (
+                  SELECT 1 FROM transcript_turns x
+                  WHERE x.task_id = t.id AND x.chunks = 0
+              )
+        ),
+        grouped AS (
+            SELECT conversation,
+                   MIN(kind) AS kind,
+                   MIN(agent) AS agent,
+                   MIN(created_at) AS started_at,
+                   MAX(ended_at) AS ended_at,
+                   COUNT(*)::bigint AS turn_count,
+                   (ARRAY_AGG(input ORDER BY created_at ASC, id ASC))[1] AS first_input,
+                   BOOL_OR(state <> 'succeeded') AS has_failed_turn,
+                   EXISTS (
+                       SELECT 1 FROM transcript_tool_calls tc
+                       WHERE tc.org_id = $1 AND tc.owner = $2
+                         AND tc.conversation = scoped_turns.conversation
+                         AND NOT tc.ok
+                   ) AS has_failed_tool
+            FROM scoped_turns
+            GROUP BY conversation
+        )
+        SELECT g.conversation, g.kind, g.agent, g.started_at, g.ended_at, g.turn_count, g.first_input
+        FROM grouped g
+        WHERE ($4::timestamptz IS NULL OR g.ended_at >= $4)
+          AND ($5::timestamptz IS NULL OR g.ended_at < $5)
+          AND ($6::text IS NULL OR EXISTS (
+              SELECT 1 FROM transcript_tool_calls tc
+              WHERE tc.org_id = $1 AND tc.owner = $2
+                AND tc.conversation = g.conversation
+                AND (tc.tool_name = $6 OR tc.tool_name LIKE '%__' || $6)
+          ))
+          AND ($7::text IS NULL
+               OR ($7 = 'ok' AND NOT g.has_failed_turn AND NOT g.has_failed_tool)
+               OR ($7 = 'error' AND (g.has_failed_turn OR g.has_failed_tool)))
+        ORDER BY g.ended_at DESC, g.conversation DESC
+        LIMIT $8
+        "#,
+    )
+    .bind(scope.org_id)
+    .bind(scope.owner)
+    .bind(scope.agents)
+    .bind(scope.since)
+    .bind(scope.until)
+    .bind(tool)
+    .bind(status)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(ConversationRow {
+                conversation: row.try_get("conversation")?,
+                kind: row.try_get("kind")?,
+                agent: row.try_get("agent")?,
+                started_at: row.try_get("started_at")?,
+                ended_at: row.try_get("ended_at")?,
+                turn_count: row.try_get("turn_count")?,
+                first_input: row.try_get("first_input")?,
+            })
+        })
+        .collect()
+}
+
+/// Lightweight rollup counts grouped by `agent`, `day`, or `tool`.
+pub async fn list_conversations_grouped(
+    conn: &mut PgConnection,
+    scope: &Scope<'_>,
+    tool: Option<&str>,
+    status: Option<&str>,
+    group_by: &str,
+    limit: i64,
+) -> Result<Vec<GroupCountRow>> {
+    if group_by == "tool" {
+        let rows = sqlx::query(
+            r#"
+            SELECT tc.tool_name AS key,
+                   COUNT(DISTINCT tc.conversation)::bigint AS conversations,
+                   COUNT(DISTINCT tc.task_id)::bigint AS turns,
+                   COUNT(*)::bigint AS calls
+            FROM transcript_tool_calls tc
+            WHERE tc.org_id = $1 AND tc.owner = $2
+              AND ($3::text[] IS NULL OR tc.agent = ANY($3))
+              AND ($4::timestamptz IS NULL OR tc.at >= $4)
+              AND ($5::timestamptz IS NULL OR tc.at < $5)
+              AND ($6::text IS NULL OR tc.tool_name = $6 OR tc.tool_name LIKE '%__' || $6)
+              AND ($7::text IS NULL
+                   OR ($7 = 'ok' AND tc.ok)
+                   OR ($7 = 'error' AND NOT tc.ok))
+            GROUP BY tc.tool_name
+            ORDER BY calls DESC, tc.tool_name ASC
+            LIMIT $8
+            "#,
+        )
+        .bind(scope.org_id)
+        .bind(scope.owner)
+        .bind(scope.agents)
+        .bind(scope.since)
+        .bind(scope.until)
+        .bind(tool)
+        .bind(status)
+        .bind(limit)
+        .fetch_all(conn)
+        .await?;
+        return rows
+            .into_iter()
+            .map(|row| {
+                Ok(GroupCountRow {
+                    key: row.try_get("key")?,
+                    conversations: row.try_get("conversations")?,
+                    turns: row.try_get("turns")?,
+                    calls: Some(row.try_get("calls")?),
+                })
+            })
+            .collect();
+    }
+
+    let sql: &'static str = match group_by {
+        "agent" => {
+            r#"
+            WITH scoped_turns AS (
+                SELECT t.id, t.agent, t.session_id, t.state, t.ended_at,
+                       COALESCE(t.session_id, t.id) AS conversation
+                FROM tasks t
+                LEFT JOIN sessions s ON s.id = t.session_id
+                WHERE t.org_id = $1
+                  AND t.ended_at IS NOT NULL
+                  AND COALESCE(s.owner, t.trigger->>'by') = $2
+                  AND ($3::text[] IS NULL OR t.agent = ANY($3))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM transcript_turns x
+                      WHERE x.task_id = t.id AND x.chunks = 0
+                  )
+            ),
+            grouped AS (
+                SELECT conversation,
+                       MIN(agent) AS agent,
+                       MAX(ended_at) AS ended_at,
+                       COUNT(*)::bigint AS turn_count,
+                       BOOL_OR(state <> 'succeeded') AS has_failed_turn,
+                       EXISTS (
+                           SELECT 1 FROM transcript_tool_calls tc
+                           WHERE tc.org_id = $1 AND tc.owner = $2
+                             AND tc.conversation = scoped_turns.conversation
+                             AND NOT tc.ok
+                       ) AS has_failed_tool
+                FROM scoped_turns
+                GROUP BY conversation
+            )
+            SELECT g.agent AS key,
+                   COUNT(*)::bigint AS conversations,
+                   COALESCE(SUM(g.turn_count), 0)::bigint AS turns
+            FROM grouped g
+            WHERE ($4::timestamptz IS NULL OR g.ended_at >= $4)
+              AND ($5::timestamptz IS NULL OR g.ended_at < $5)
+              AND ($6::text IS NULL OR EXISTS (
+                  SELECT 1 FROM transcript_tool_calls tc
+                  WHERE tc.org_id = $1 AND tc.owner = $2
+                    AND tc.conversation = g.conversation
+                    AND (tc.tool_name = $6 OR tc.tool_name LIKE '%__' || $6)
+              ))
+              AND ($7::text IS NULL
+                   OR ($7 = 'ok' AND NOT g.has_failed_turn AND NOT g.has_failed_tool)
+                   OR ($7 = 'error' AND (g.has_failed_turn OR g.has_failed_tool)))
+            GROUP BY 1
+            ORDER BY conversations DESC, key ASC
+            LIMIT $8
+            "#
+        }
+        "day" => {
+            r#"
+            WITH scoped_turns AS (
+                SELECT t.id, t.agent, t.session_id, t.state, t.ended_at,
+                       COALESCE(t.session_id, t.id) AS conversation
+                FROM tasks t
+                LEFT JOIN sessions s ON s.id = t.session_id
+                WHERE t.org_id = $1
+                  AND t.ended_at IS NOT NULL
+                  AND COALESCE(s.owner, t.trigger->>'by') = $2
+                  AND ($3::text[] IS NULL OR t.agent = ANY($3))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM transcript_turns x
+                      WHERE x.task_id = t.id AND x.chunks = 0
+                  )
+            ),
+            grouped AS (
+                SELECT conversation,
+                       MIN(agent) AS agent,
+                       MAX(ended_at) AS ended_at,
+                       COUNT(*)::bigint AS turn_count,
+                       BOOL_OR(state <> 'succeeded') AS has_failed_turn,
+                       EXISTS (
+                           SELECT 1 FROM transcript_tool_calls tc
+                           WHERE tc.org_id = $1 AND tc.owner = $2
+                             AND tc.conversation = scoped_turns.conversation
+                             AND NOT tc.ok
+                       ) AS has_failed_tool
+                FROM scoped_turns
+                GROUP BY conversation
+            )
+            SELECT to_char(g.ended_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS key,
+                   COUNT(*)::bigint AS conversations,
+                   COALESCE(SUM(g.turn_count), 0)::bigint AS turns
+            FROM grouped g
+            WHERE ($4::timestamptz IS NULL OR g.ended_at >= $4)
+              AND ($5::timestamptz IS NULL OR g.ended_at < $5)
+              AND ($6::text IS NULL OR EXISTS (
+                  SELECT 1 FROM transcript_tool_calls tc
+                  WHERE tc.org_id = $1 AND tc.owner = $2
+                    AND tc.conversation = g.conversation
+                    AND (tc.tool_name = $6 OR tc.tool_name LIKE '%__' || $6)
+              ))
+              AND ($7::text IS NULL
+                   OR ($7 = 'ok' AND NOT g.has_failed_turn AND NOT g.has_failed_tool)
+                   OR ($7 = 'error' AND (g.has_failed_turn OR g.has_failed_tool)))
+            GROUP BY 1
+            ORDER BY key DESC
+            LIMIT $8
+            "#
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let rows = sqlx::query(sql)
+        .bind(scope.org_id)
+        .bind(scope.owner)
+        .bind(scope.agents)
+        .bind(scope.since)
+        .bind(scope.until)
+        .bind(tool)
+        .bind(status)
+        .bind(limit)
+        .fetch_all(conn)
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(GroupCountRow {
+                key: row.try_get("key")?,
+                conversations: row.try_get("conversations")?,
+                turns: row.try_get("turns")?,
+                calls: None,
+            })
+        })
+        .collect()
+}
+
+/// One finished turn of an authorized conversation for `recall_read`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConversationTurnRow {
+    /// Task id of the turn.
+    pub task_id: String,
+    /// Project the task ran in.
+    pub project: String,
+    /// Agent that answered.
+    pub agent: String,
+    /// `session` or `task`.
+    pub kind: String,
+    /// Who started the turn (`user:...` or trigger principal).
+    pub by: String,
+    /// What was asked.
+    pub input: Value,
+    /// What was answered.
+    pub result: Option<Value>,
+    /// When the turn started.
+    pub created_at: DateTime<Utc>,
+    /// When the turn ended.
+    pub ended_at: DateTime<Utc>,
+}
+
+/// Loads all finished turns of `conversation` if and only if the conversation
+/// belongs to `scope.owner` and an agent in `scope.agents`.
+pub async fn conversation_turns(
+    conn: &mut PgConnection,
+    scope: &Scope<'_>,
+    conversation: &str,
+) -> Result<Vec<ConversationTurnRow>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT t.id, t.project, t.agent,
+               CASE WHEN t.session_id IS NOT NULL THEN 'session' ELSE 'task' END AS kind,
+               COALESCE(t.trigger->>'by', s.owner, '') AS by,
+               t.input, t.result, t.created_at, t.ended_at
+        FROM tasks t
+        LEFT JOIN sessions s ON s.id = t.session_id
+        WHERE t.org_id = $1
+          AND COALESCE(t.session_id, t.id) = $2
+          AND t.ended_at IS NOT NULL
+          AND COALESCE(s.owner, t.trigger->>'by') = $3
+          AND ($4::text[] IS NULL OR t.agent = ANY($4))
+          AND NOT EXISTS (
+              SELECT 1 FROM transcript_turns x
+              WHERE x.task_id = t.id AND x.chunks = 0
+          )
+        ORDER BY t.created_at ASC, t.id ASC
+        "#,
+    )
+    .bind(scope.org_id)
+    .bind(conversation)
+    .bind(scope.owner)
+    .bind(scope.agents)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(ConversationTurnRow {
+                task_id: row.try_get("id")?,
+                project: row.try_get("project")?,
+                agent: row.try_get("agent")?,
+                kind: row.try_get("kind")?,
+                by: row.try_get("by")?,
+                input: row.try_get("input")?,
+                result: row.try_get("result")?,
+                created_at: row.try_get("created_at")?,
+                ended_at: row.try_get("ended_at")?,
+            })
+        })
+        .collect()
+}
+
+/// A typed user bind parameter (`$6..`) passed to [`execute_recall_sql`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum RecallSqlParam {
+    /// Bound as `text`.
+    Text(String),
+    /// Bound as `int4`.
+    Int32(i32),
+    /// Bound as `int8`.
+    Int64(i64),
+    /// Bound as `float8`.
+    Float64(f64),
+    /// Bound as `bool`.
+    Bool(bool),
+    /// Bound as `real[]` (cast to `::vector` by the compiled query).
+    VecF32(Vec<f32>),
+}
+
+/// Raw decoded columns and rows returned by [`execute_recall_sql`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RawSqlRows {
+    /// Column names in projection order.
+    pub columns: Vec<String>,
+    /// Decoded JSON cell values per row.
+    pub rows: Vec<Vec<Value>>,
+}
+
+/// Executes a pre-compiled, AST-validated, tenant-scoped `recall_query` SQL
+/// statement inside a read-only Postgres transaction with bounded timeouts and
+/// work memory.
+///
+/// The compiled SQL binds `$1..=$5` to `scope` (`org_id`, `owner`, `agents`,
+/// `since`, `until`) and `$6..` to `params`.
+pub async fn execute_recall_sql(
+    conn: &mut PgConnection,
+    scope: &Scope<'_>,
+    compiled_sql: &str,
+    params: &[RecallSqlParam],
+    timeout_ms: u64,
+) -> Result<RawSqlRows> {
+    // Enforce read-only execution, wall-clock timeout, lock timeout, and
+    // bounded sort/hash memory for the remainder of this transaction.
+    sqlx::query("SET LOCAL transaction_read_only = on")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(format!("{timeout_ms}ms"))
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("SET LOCAL lock_timeout = '500ms'")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("SET LOCAL work_mem = '8MB'")
+        .execute(&mut *conn)
+        .await?;
+
+    // SAFETY: `compiled_sql` is emitted exclusively by `daimyo_engine::recall_sql`'s
+    // AST allowlist compiler with all user literals bound via `$6..` parameters.
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(compiled_sql))
+        .bind(scope.org_id)
+        .bind(scope.owner)
+        .bind(scope.agents)
+        .bind(scope.since)
+        .bind(scope.until);
+    for param in params {
+        q = match param {
+            RecallSqlParam::Text(v) => q.bind(v.as_str()),
+            RecallSqlParam::Int32(v) => q.bind(*v),
+            RecallSqlParam::Int64(v) => q.bind(*v),
+            RecallSqlParam::Float64(v) => q.bind(*v),
+            RecallSqlParam::Bool(v) => q.bind(*v),
+            RecallSqlParam::VecF32(v) => q.bind(v.as_slice()),
+        };
+    }
+
+    let pg_rows = q.fetch_all(&mut *conn).await?;
+    let Some(first) = pg_rows.first() else {
+        return Ok(RawSqlRows::default());
+    };
+    let columns: Vec<String> = first
+        .columns()
+        .iter()
+        .map(|col| sqlx::Column::name(col).to_owned())
+        .collect();
+    let col_count = columns.len();
+    let mut rows = Vec::with_capacity(pg_rows.len());
+    for row in &pg_rows {
+        let mut cells = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            cells.push(decode_pg_cell(row, idx));
+        }
+        rows.push(cells);
+    }
+    Ok(RawSqlRows { columns, rows })
+}
+
+fn decode_pg_cell(row: &sqlx::postgres::PgRow, idx: usize) -> Value {
+    use sqlx::{Column, TypeInfo, ValueRef};
+    let raw = match row.try_get_raw(idx) {
+        Ok(raw) => raw,
+        Err(_) => return Value::Null,
+    };
+    if raw.is_null() {
+        return Value::Null;
+    }
+    let type_name = row.column(idx).type_info().name();
+    match type_name {
+        "BOOL" => row
+            .try_get::<bool, _>(idx)
+            .map(Value::Bool)
+            .unwrap_or(Value::Null),
+        "INT2" => row
+            .try_get::<i16, _>(idx)
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "INT4" => row
+            .try_get::<i32, _>(idx)
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "INT8" => row
+            .try_get::<i64, _>(idx)
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "FLOAT4" => row
+            .try_get::<f32, _>(idx)
+            .ok()
+            .and_then(|v| serde_json::Number::from_f64(f64::from(v)).map(Value::Number))
+            .unwrap_or(Value::Null),
+        "FLOAT8" => row
+            .try_get::<f64, _>(idx)
+            .ok()
+            .and_then(|v| serde_json::Number::from_f64(v).map(Value::Number))
+            .unwrap_or(Value::Null),
+        "NUMERIC" => row
+            .try_get::<rust_decimal::Decimal, _>(idx)
+            .ok()
+            .map(|d| {
+                if let Some(f) = rust_decimal::prelude::ToPrimitive::to_f64(&d)
+                    && let Some(n) = serde_json::Number::from_f64(f)
+                {
+                    return Value::Number(n);
+                }
+                Value::String(d.to_string())
+            })
+            .unwrap_or(Value::Null),
+        "TIMESTAMPTZ" => row
+            .try_get::<DateTime<Utc>, _>(idx)
+            .map(|dt| Value::String(dt.to_rfc3339()))
+            .unwrap_or(Value::Null),
+        "TIMESTAMP" => row
+            .try_get::<chrono::NaiveDateTime, _>(idx)
+            .map(|dt| Value::String(dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string()))
+            .unwrap_or(Value::Null),
+        "DATE" => row
+            .try_get::<chrono::NaiveDate, _>(idx)
+            .map(|d| Value::String(d.to_string()))
+            .unwrap_or(Value::Null),
+        "JSON" | "JSONB" => row.try_get::<Value, _>(idx).unwrap_or(Value::Null),
+        "TEXT[]" | "_TEXT" | "VARCHAR[]" | "_VARCHAR" => row
+            .try_get::<Vec<Option<String>>, _>(idx)
+            .map(|items| {
+                Value::Array(
+                    items
+                        .into_iter()
+                        .map(|o| o.map(Value::String).unwrap_or(Value::Null))
+                        .collect(),
+                )
+            })
+            .unwrap_or(Value::Null),
+        "INT4[]" | "_INT4" => row
+            .try_get::<Vec<Option<i32>>, _>(idx)
+            .map(|items| {
+                Value::Array(
+                    items
+                        .into_iter()
+                        .map(|o| o.map(Value::from).unwrap_or(Value::Null))
+                        .collect(),
+                )
+            })
+            .unwrap_or(Value::Null),
+        "INT8[]" | "_INT8" => row
+            .try_get::<Vec<Option<i64>>, _>(idx)
+            .map(|items| {
+                Value::Array(
+                    items
+                        .into_iter()
+                        .map(|o| o.map(Value::from).unwrap_or(Value::Null))
+                        .collect(),
+                )
+            })
+            .unwrap_or(Value::Null),
+        "INTERVAL" => row
+            .try_get::<sqlx::postgres::types::PgInterval, _>(idx)
+            .map(|iv| {
+                let secs = iv.microseconds as f64 / 1_000_000.0;
+                Value::String(format!("{}m {}d {:.3}s", iv.months, iv.days, secs))
+            })
+            .unwrap_or(Value::Null),
+        _ => row
+            .try_get::<String, _>(idx)
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    }
 }

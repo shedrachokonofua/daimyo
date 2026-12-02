@@ -118,6 +118,9 @@ pub fn classify(name: &str) -> ToolKind {
         | MCP_SKILLS
         | crate::memory::MEMORY_SEARCH_TOOL
         | crate::memory::RECALL_SEARCH_TOOL
+        | crate::memory::RECALL_LIST_TOOL
+        | crate::memory::RECALL_READ_TOOL
+        | crate::memory::RECALL_QUERY_TOOL
         | ASK_USER_TOOL
         | UPLOAD_ARTIFACT_TOOL => ToolKind::Orchestration,
         _ => match mcp_name(name) {
@@ -143,6 +146,9 @@ fn is_meta_tool(name: &str) -> bool {
             | MCP_CODE_MODE
             | crate::memory::MEMORY_SEARCH_TOOL
             | crate::memory::RECALL_SEARCH_TOOL
+            | crate::memory::RECALL_LIST_TOOL
+            | crate::memory::RECALL_READ_TOOL
+            | crate::memory::RECALL_QUERY_TOOL
             | ASK_USER_TOOL
             | UPLOAD_ARTIFACT_TOOL
     )
@@ -971,6 +977,9 @@ impl McpTools {
         {
             specs.push(crate::memory::memory_search_spec());
             specs.push(crate::memory::recall_search_spec());
+            specs.push(crate::memory::recall_list_spec());
+            specs.push(crate::memory::recall_read_spec());
+            specs.push(crate::memory::recall_query_spec());
         }
         if self.offers_ask_user() {
             specs.push(ask_user_spec());
@@ -1090,6 +1099,15 @@ impl ToolProvider for McpTools {
             }
             crate::memory::RECALL_SEARCH_TOOL => {
                 crate::memory::exec_recall_search(&self.grants, &args_json).await
+            }
+            crate::memory::RECALL_LIST_TOOL => {
+                crate::memory::exec_recall_list(&self.grants, &args_json).await
+            }
+            crate::memory::RECALL_READ_TOOL => {
+                crate::memory::exec_recall_read(&self.grants, &args_json).await
+            }
+            crate::memory::RECALL_QUERY_TOOL => {
+                crate::memory::exec_recall_query(&self.grants, &args_json).await
             }
             ASK_USER_TOOL => {
                 let ask = self

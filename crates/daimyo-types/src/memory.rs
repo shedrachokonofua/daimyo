@@ -454,12 +454,21 @@ pub fn prompt_note(mounts: &[MemoryMount]) -> Option<String> {
         ));
     }
     note.push_str(
-        "\n\nMemory holds what was worth keeping, not everything that was said. The \
-         `memory_search` tool searches these files and, with them, your earlier conversations \
-         with the person: when they ask about themselves or refer to something said before \
-         (\"the site you mentioned\", \"what did we decide\"), search before you say you do not \
-         know. `recall_search` searches the conversations alone, for more passages or a span of \
-         dates.",
+        "\n\nMemory holds curated working context, not everything that was said. Past \
+         conversations and tool calls remain permanently archived in L2 recall:\n\
+         - `memory_search`: searches mounted memory files and top past-conversation passages.\n\
+         - `recall_search`: hybrid search over past conversations and tool outputs, with optional \
+         `since`, `until`, `agent`, `conversation`, and `tool` filters; each hit returns a \
+         `conv:<id>#t<n>` ref.\n\
+         - `recall_list`: lists past conversations (or grouped counts by `agent`, `day`, or \
+         `tool`) filtered by date window, agent, tool, or status.\n\
+         - `recall_read`: reads verbatim turns (and scrubbed tool outputs) of a conversation by \
+         id or `conv:<id>#t<n>` ref.\n\
+         - `recall_query`: runs a read-only Postgres `SELECT` query directly across your full \
+         authorized `conversations`, `turns`, and `tool_calls` history — supporting `fts()`, \
+         `fts_rank()`, `snippet()`, `ILIKE`/`fuzzy()`, `semantic_score()`, window functions, \
+         CTEs, and cross-conversation joins.\n\
+         Search or check recall before saying you do not know something from earlier work.",
     );
     Some(note)
 }
@@ -841,6 +850,15 @@ mod tests {
             note.contains("`/memory/policy/` (read-only): no description"),
             "{note}"
         );
+        for tool in [
+            "`memory_search`",
+            "`recall_search`",
+            "`recall_list`",
+            "`recall_read`",
+            "`recall_query`",
+        ] {
+            assert!(note.contains(tool), "prompt_note missing {tool}: {note}");
+        }
         assert_eq!(prompt_note(&[]), None);
     }
 

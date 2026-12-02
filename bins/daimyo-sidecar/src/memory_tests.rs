@@ -226,6 +226,24 @@ async fn api_route(
             .body(axum::body::Body::from(SEARCH_BODY))
             .unwrap();
     }
+    if full.ends_with(":list") {
+        return json_reply(
+            StatusCode::OK,
+            json!({ "items": [{ "conversation": "s1", "kind": "session", "agent": "planner", "turnCount": 2 }] }),
+        );
+    }
+    if full.ends_with(":read") {
+        return json_reply(
+            StatusCode::OK,
+            json!({ "conversation": "s1", "totalTurns": 2, "fromTurn": 1, "toTurn": 2, "truncated": false, "text": "user: hi" }),
+        );
+    }
+    if full.ends_with(":query") {
+        return json_reply(
+            StatusCode::OK,
+            json!({ "columns": ["n"], "rows": [[2]], "rowCount": 1, "truncated": false, "snapshotTruncated": false }),
+        );
+    }
     json_reply(StatusCode::NOT_FOUND, json!({"error": "unexpected route"}))
 }
 
@@ -1342,6 +1360,92 @@ async fn the_built_in_mcp_endpoint_searches_past_conversations() {
         .await;
         assert_eq!(body["error"]["code"], -32602, "{body}");
     }
+
+    // Filtered recall_search forwards agent, conversation, and tool.
+    let (status, _, body) = post_mcp(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "recall_search",
+            "arguments": {
+                "query": "deploy",
+                "agent": "ops",
+                "conversation": "s1",
+                "tool": "k8s_status"
+            },
+        },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], false);
+    let searches = rig.api.requests.ending_with(":search");
+    let last_sent: Value = serde_json::from_slice(&searches.last().unwrap().body).unwrap();
+    assert_eq!(
+        last_sent,
+        json!({ "query": "deploy", "agent": "ops", "conversation": "s1", "tool": "k8s_status" })
+    );
+
+    // recall_list, recall_read, recall_query proxy cleanly through the API with bearer token.
+    let (status, _, body) = post_mcp(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "recall_list",
+            "arguments": { "groupBy": "agent", "status": "ok", "limit": 10 },
+        },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], false);
+    let lists = rig.api.requests.ending_with(":list");
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].path, "/v1/recall:list");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&lists[0].body).unwrap(),
+        json!({ "groupBy": "agent", "status": "ok", "limit": 10 })
+    );
+
+    let (status, _, body) = post_mcp(&json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+            "name": "recall_read",
+            "arguments": { "conversation": "s1", "fromTurn": 1, "toTurn": 2, "includeTools": false },
+        },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], false);
+    let reads = rig.api.requests.ending_with(":read");
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].path, "/v1/recall:read");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reads[0].body).unwrap(),
+        json!({ "conversation": "s1", "fromTurn": 1, "toTurn": 2, "includeTools": false })
+    );
+
+    let (status, _, body) = post_mcp(&json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+            "name": "recall_query",
+            "arguments": { "sql": "SELECT COUNT(*) AS n FROM turns", "since": "2026-11-01" },
+        },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], false);
+    let queries = rig.api.requests.ending_with(":query");
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].path, "/v1/recall:query");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&queries[0].body).unwrap(),
+        json!({ "sql": "SELECT COUNT(*) AS n FROM turns", "since": "2026-11-01" })
+    );
 }
 
 /// The path a grant route would take for this server must be the built-in
@@ -1380,7 +1484,17 @@ async fn tools_list_advertises_memory_search_then_ask_user() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["memory_search", "recall_search", "ask_user"]);
+    assert_eq!(
+        names,
+        [
+            "memory_search",
+            "recall_search",
+            "recall_list",
+            "recall_read",
+            "recall_query",
+            "ask_user"
+        ]
+    );
     let schema = &tools[0]["inputSchema"];
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["required"], json!(["query"]));

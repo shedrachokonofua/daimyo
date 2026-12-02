@@ -38,6 +38,15 @@ pub const SEARCH_TOOL: &str = "memory_search";
 /// Built-in conversation recall search tool name.
 pub const RECALL_TOOL: &str = "recall_search";
 
+/// Built-in conversation recall list tool name.
+pub const RECALL_LIST_TOOL: &str = "recall_list";
+
+/// Built-in conversation recall verbatim read tool name.
+pub const RECALL_READ_TOOL: &str = "recall_read";
+
+/// Built-in conversation recall read-only SQL query tool name.
+pub const RECALL_QUERY_TOOL: &str = "recall_query";
+
 /// Content type carried by synced memory document uploads.
 pub const DOC_CONTENT_TYPE: &str = "text/markdown; charset=utf-8";
 
@@ -754,20 +763,120 @@ pub fn memory_search_tool() -> Value {
 pub fn recall_search_tool() -> Value {
     json!({
         "name": RECALL_TOOL,
-        "description": "Searches your past conversations with the person you are working for, and nothing else: what they said and what was answered, by you or by another agent that shares this memory. memory_search already returns the best few passages; use this one for more of them or for a span of dates. Each hit is a passage with when it was said.",
+        "description": "Searches past conversations and tool summaries within your authorized memory circle. Returns ranked passages with timestamps, turn numbers, and compact `conv:<id>#t<n>` refs you can pass to `recall_read`. Supports optional date, agent, conversation, and tool filters.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "What to look for, as a question or as words." },
+                "query": { "type": "string", "description": "What to look for, as a question or keywords." },
                 "limit": { "type": "integer", "description": "Most passages to return (default 8, at most 20)." },
-                "since": { "type": "string", "description": "Only what was said on or after this date (2026-11-01) or RFC 3339 time." },
-                "until": { "type": "string", "description": "Only what was said before this date or time." },
+                "since": { "type": "string", "description": "Only turns ending on or after this date (YYYY-MM-DD) or RFC 3339 time." },
+                "until": { "type": "string", "description": "Only turns ending before this date or time." },
+                "agent": { "type": "string", "description": "Optional agent name filter within your authorized circle." },
+                "conversation": { "type": "string", "description": "Optional conversation id (or conv:<id>) to search within." },
+                "tool": { "type": "string", "description": "Optional tool name filter (only turns that invoked this tool)." },
             },
             "required": ["query"],
             "additionalProperties": false,
         },
         "annotations": { "readOnlyHint": true, "idempotentHint": true },
     })
+}
+
+/// Canonical MCP `tools/list` entry for `recall_list`.
+pub fn recall_list_tool() -> Value {
+    json!({
+        "name": RECALL_LIST_TOOL,
+        "description": "Lists past conversations within your authorized memory circle (newest first), or returns grouped rollup counts when `groupBy` is set (`agent`, `day`, or `tool`). Use this to discover conversation IDs for `recall_read` or summarize activity across time, agents, or tools.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since": { "type": "string", "description": "Only conversations ending on or after this date (YYYY-MM-DD) or RFC 3339 time." },
+                "until": { "type": "string", "description": "Only conversations ending before this date or time." },
+                "agent": { "type": "string", "description": "Optional agent name filter within your authorized circle." },
+                "tool": { "type": "string", "description": "Optional tool name filter (only conversations that invoked this tool)." },
+                "status": { "type": "string", "enum": ["ok", "error"], "description": "Optional status filter (`ok` or `error`)." },
+                "limit": { "type": "integer", "description": "Maximum conversations or groups to return (default 20, max 100)." },
+                "groupBy": { "type": "string", "enum": ["agent", "day", "tool"], "description": "Optional rollup grouping dimension instead of listing individual conversations." },
+            },
+            "additionalProperties": false,
+        },
+        "annotations": { "readOnlyHint": true, "idempotentHint": true },
+    })
+}
+
+/// Canonical MCP `tools/list` entry for `recall_read`.
+pub fn recall_read_tool() -> Value {
+    json!({
+        "name": RECALL_READ_TOOL,
+        "description": "Reads verbatim turns of one authorized past conversation (accepts a bare conversation id or `conv:<id>#t<n>` ref), including scrubbed and fenced historical tool calls/results when `includeTools` is true.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation": { "type": "string", "description": "Conversation id (session id, standalone task id, or `conv:<id>`)." },
+                "fromTurn": { "type": "integer", "minimum": 1, "description": "1-based starting turn number (inclusive). Default 1." },
+                "toTurn": { "type": "integer", "minimum": 1, "description": "1-based ending turn number (inclusive)." },
+                "includeTools": { "type": "boolean", "description": "Whether to include scrubbed & fenced tool calls/results (default true)." },
+            },
+            "required": ["conversation"],
+            "additionalProperties": false,
+        },
+        "annotations": { "readOnlyHint": true, "idempotentHint": true },
+    })
+}
+
+/// Canonical MCP `tools/list` entry for `recall_query`.
+pub fn recall_query_tool() -> Value {
+    json!({
+        "name": RECALL_QUERY_TOOL,
+        "description": "Runs a single read-only Postgres SELECT query directly across your full authorized recall history (no snapshot cap). Tables: `conversations(conversation, kind, agent, started_at, ended_at, turn_count)`, `turns(conversation, kind, task_id, turn_seq, agent, at, text)`, `tool_calls(conversation, task_id, turn_seq, call_index, agent, at, tool_name, ok, args_summary, result_summary)`. Supports full-text search `fts([col,] 'query')`, `fts_rank([col,] 'query')`, `snippet(col, 'query')`, trigram substring `ILIKE` & `fuzzy(col, 'term')`, pgvector `semantic_score([task_id,] 'natural language query')`, window functions (`ROW_NUMBER`, `LAG`, `LEAD`, `OVER`), CTEs, JOINs, `GROUP BY`, `FILTER`, `DISTINCT ON`, `DATE_TRUNC`, `INTERVAL`, and regex (`~*`). Output capped at 2000 rows, 240 KiB, and 2s timeout (use LIMIT/OFFSET to paginate).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sql": { "type": "string", "description": "A single read-only Postgres SELECT statement." },
+                "since": { "type": "string", "description": "Optional start of time window (YYYY-MM-DD or RFC 3339)." },
+                "until": { "type": "string", "description": "Optional end of time window (YYYY-MM-DD or RFC 3339)." },
+            },
+            "required": ["sql"],
+            "additionalProperties": false,
+        },
+        "annotations": { "readOnlyHint": true, "idempotentHint": true },
+    })
+}
+
+/// Optional filter parameters for [`search_recall`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecallSearchParams<'a> {
+    /// Most passages to return.
+    pub limit: Option<u64>,
+    /// Start of date/time window.
+    pub since: Option<&'a str>,
+    /// End of date/time window.
+    pub until: Option<&'a str>,
+    /// Optional agent name filter.
+    pub agent: Option<&'a str>,
+    /// Optional conversation id filter.
+    pub conversation: Option<&'a str>,
+    /// Optional tool name filter.
+    pub tool: Option<&'a str>,
+}
+
+/// Optional parameters for [`list_recall`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecallListParams<'a> {
+    /// Start of date/time window.
+    pub since: Option<&'a str>,
+    /// End of date/time window.
+    pub until: Option<&'a str>,
+    /// Optional agent filter.
+    pub agent: Option<&'a str>,
+    /// Optional tool filter.
+    pub tool: Option<&'a str>,
+    /// Optional status filter (`ok` or `error`).
+    pub status: Option<&'a str>,
+    /// Maximum conversations or groups to return.
+    pub limit: Option<u64>,
+    /// Optional rollup grouping (`agent`, `day`, `tool`).
+    pub group_by: Option<&'a str>,
 }
 
 /// Searches `stores` and past conversations in parallel, merging multi-store
@@ -791,21 +900,99 @@ pub async fn search_recall(
     client: &reqwest::Client,
     api: &ApiEndpoint,
     query: &str,
-    limit: Option<u64>,
+    params: RecallSearchParams<'_>,
+) -> Result<String, String> {
+    let mut body = json!({ "query": query });
+    if let Some(limit) = params.limit {
+        body["limit"] = json!(limit);
+    }
+    if let Some(since) = params.since {
+        body["since"] = json!(since);
+    }
+    if let Some(until) = params.until {
+        body["until"] = json!(until);
+    }
+    if let Some(agent) = params.agent {
+        body["agent"] = json!(agent);
+    }
+    if let Some(conversation) = params.conversation {
+        body["conversation"] = json!(conversation);
+    }
+    if let Some(tool) = params.tool {
+        body["tool"] = json!(tool);
+    }
+    search_one(client, api, "v1/recall:search", &body).await
+}
+
+/// Lists past conversations (or grouped rollups) via `POST /v1/recall:list`.
+pub async fn list_recall(
+    client: &reqwest::Client,
+    api: &ApiEndpoint,
+    params: RecallListParams<'_>,
+) -> Result<String, String> {
+    let mut body = json!({});
+    if let Some(since) = params.since {
+        body["since"] = json!(since);
+    }
+    if let Some(until) = params.until {
+        body["until"] = json!(until);
+    }
+    if let Some(agent) = params.agent {
+        body["agent"] = json!(agent);
+    }
+    if let Some(tool) = params.tool {
+        body["tool"] = json!(tool);
+    }
+    if let Some(status) = params.status {
+        body["status"] = json!(status);
+    }
+    if let Some(limit) = params.limit {
+        body["limit"] = json!(limit);
+    }
+    if let Some(group_by) = params.group_by {
+        body["groupBy"] = json!(group_by);
+    }
+    search_one(client, api, "v1/recall:list", &body).await
+}
+
+/// Reads verbatim turns of one conversation via `POST /v1/recall:read`.
+pub async fn read_recall(
+    client: &reqwest::Client,
+    api: &ApiEndpoint,
+    conversation: &str,
+    from_turn: Option<u64>,
+    to_turn: Option<u64>,
+    include_tools: Option<bool>,
+) -> Result<String, String> {
+    let mut body = json!({ "conversation": conversation });
+    if let Some(from_turn) = from_turn {
+        body["fromTurn"] = json!(from_turn);
+    }
+    if let Some(to_turn) = to_turn {
+        body["toTurn"] = json!(to_turn);
+    }
+    if let Some(include_tools) = include_tools {
+        body["includeTools"] = json!(include_tools);
+    }
+    search_one(client, api, "v1/recall:read", &body).await
+}
+
+/// Runs a read-only SQL query over the caller's authorized recall history via `POST /v1/recall:query`.
+pub async fn query_recall(
+    client: &reqwest::Client,
+    api: &ApiEndpoint,
+    sql: &str,
     since: Option<&str>,
     until: Option<&str>,
 ) -> Result<String, String> {
-    let mut body = json!({ "query": query });
-    if let Some(limit) = limit {
-        body["limit"] = json!(limit);
-    }
+    let mut body = json!({ "sql": sql });
     if let Some(since) = since {
         body["since"] = json!(since);
     }
     if let Some(until) = until {
         body["until"] = json!(until);
     }
-    search_one(client, api, "v1/recall:search", &body).await
+    search_one(client, api, "v1/recall:query", &body).await
 }
 
 async fn search_stores(
@@ -1275,5 +1462,51 @@ mod tests {
                 .count(),
             MAX_FRONTMATTER_DESC_CHARS
         );
+    }
+
+    #[test]
+    fn recall_tool_schemas_expose_all_v2_filters_and_tools() {
+        let search = recall_search_tool();
+        assert_eq!(search["name"], RECALL_TOOL);
+        let search_props = search["inputSchema"]["properties"].as_object().unwrap();
+        for key in [
+            "query",
+            "limit",
+            "since",
+            "until",
+            "agent",
+            "conversation",
+            "tool",
+        ] {
+            assert!(
+                search_props.contains_key(key),
+                "recall_search missing {key}"
+            );
+        }
+
+        let list = recall_list_tool();
+        assert_eq!(list["name"], RECALL_LIST_TOOL);
+        let list_props = list["inputSchema"]["properties"].as_object().unwrap();
+        for key in [
+            "since", "until", "agent", "tool", "status", "limit", "groupBy",
+        ] {
+            assert!(list_props.contains_key(key), "recall_list missing {key}");
+        }
+
+        let read = recall_read_tool();
+        assert_eq!(read["name"], RECALL_READ_TOOL);
+        assert_eq!(read["inputSchema"]["required"], json!(["conversation"]));
+        let read_props = read["inputSchema"]["properties"].as_object().unwrap();
+        for key in ["conversation", "fromTurn", "toTurn", "includeTools"] {
+            assert!(read_props.contains_key(key), "recall_read missing {key}");
+        }
+
+        let query = recall_query_tool();
+        assert_eq!(query["name"], RECALL_QUERY_TOOL);
+        assert_eq!(query["inputSchema"]["required"], json!(["sql"]));
+        let query_props = query["inputSchema"]["properties"].as_object().unwrap();
+        for key in ["sql", "since", "until"] {
+            assert!(query_props.contains_key(key), "recall_query missing {key}");
+        }
     }
 }

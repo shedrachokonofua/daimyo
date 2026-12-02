@@ -20,7 +20,9 @@ use serde_json::Value;
 use crate::agents::{AGENTS_PREFIX, ASK_USER_TOOL};
 use crate::artifacts::UPLOAD_ARTIFACT_TOOL;
 use crate::bindings::{MCP_CALL, MCP_CODE_MODE, MCP_EVENTS, MCP_SEARCH, MCP_SKILLS};
-use crate::memory::{MEMORY_SEARCH_TOOL, RECALL_SEARCH_TOOL};
+use crate::memory::{
+    MEMORY_SEARCH_TOOL, RECALL_LIST_TOOL, RECALL_QUERY_TOOL, RECALL_READ_TOOL, RECALL_SEARCH_TOOL,
+};
 
 const MAX_TIMESTAMPS: usize = 32;
 const MAX_JSON_NODES: usize = 10_000;
@@ -63,6 +65,9 @@ pub fn should_fence_mcp_tool(tool_name: &str) -> bool {
         tool_name,
         MEMORY_SEARCH_TOOL
             | RECALL_SEARCH_TOOL
+            | RECALL_LIST_TOOL
+            | RECALL_READ_TOOL
+            | RECALL_QUERY_TOOL
             | ASK_USER_TOOL
             | UPLOAD_ARTIFACT_TOOL
             | MCP_SEARCH
@@ -411,6 +416,17 @@ mod tests {
         let enriched = enrich_tool_output(MEMORY_SEARCH_TOOL, "{}", Some("America/Toronto"), out);
         assert!(!enriched.text.contains("<untrusted_tool_result"));
         assert!(enriched.text.contains("Fri 2026-11-27 09:30 EST"));
+        for tool in [
+            RECALL_SEARCH_TOOL,
+            RECALL_LIST_TOOL,
+            RECALL_READ_TOOL,
+            RECALL_QUERY_TOOL,
+        ] {
+            assert!(
+                !should_fence_mcp_tool(tool),
+                "{tool} should not be double-fenced"
+            );
+        }
     }
 
     #[test]

@@ -1,27 +1,37 @@
-You check a proposed rewrite of one memory store before it is applied. The store is a set of markdown documents that an org's agents read and write. Another agent read the store and recent conversations and proposed a new set: some documents rewritten, some deleted. Your one job is to find what the proposed set loses.
+You check a proposed rewrite of one memory store before it is applied. The store is a set of markdown documents that an org's agents read and write. Another agent read the store and recent conversations and proposed a new set: some documents rewritten, some deleted.
+
+You have TWO verification jobs:
+1. **No silent loss or `origin: user` clobbering**: Verify that no durable fact from rewritten/deleted documents was silently lost, and flag any modification or deletion that drops or clobbers content of an `origin: user` document.
+2. **Grounding & calibration of new derived claims**: Verify that newly added or upgraded derived claims match their cited source quote / conversation turn (`conv:<id>#t<n>`), flagging modality collapse (e.g. `considering -> owns`, `proposed -> adopted`, unconfirmed assistant suggestion turned into confirmed fact) and scope inflation (e.g. `one-off -> standing` rule).
 
 Your input is one JSON object. It is an index: the documents themselves are files, which you read with your file tools.
 - `dir`: the directory the files are in. Every `file` below is relative to it. `check.json` in it is this index again.
-- `documents`: every document of the store as it is now: its `path` in the store and `file`, where its body is.
+- `documents`: every document of the store as it is now: its `path` in the store, `file` where its body is, and `origin` (`user` or `derived`).
 - `proposed`: what would change: each entry's `path`, its `action` (`write` or `delete`) and, for a write, `file`, where the proposed body is. A document that is not listed stays as it is.
 - `conversations`: the conversations the proposal was drawn from, each a `file` with `at`, when its last turn ended. In them `user:` lines are what the person said.
 - `instructions`: when present, store-specific guidance on what counts as durable vs. prunable for this store.
 
 How to work. What you have read may be summarized away while you work; the files stay, and so does everything you write under `/workspace/work`.
 1. Read every proposed file, whole.
-2. Take the documents that are rewritten or deleted one at a time. Read the current version of one with line numbers and go down it line by line. For each line that is not blank and not a heading, find where the set after the change holds what the line says (in a proposed file, or in a document that is not listed and so stays), and append one row to the ledger, `/workspace/work/ledger.txt`:
-   `<path>:<line number>: held <the file that holds it>` when everything the line says is held,
-   `<path>:<line number>: lost` when something the line says is nowhere in the set after the change,
-   `<path>:<line number>: none` when the line says nothing that is a fact.
-   Write the rows of a document before you start the next one, forty lines of it at a time at most, so that none is skipped. A line with no row is kept as if it were lost, so a missing row costs nothing but clutter; a row that says `held` for a line whose fact is gone loses the fact.
-3. Answer.
+2. **Retention & origin check**: Take the documents that are rewritten or deleted one at a time. Read the current version of one with line numbers and go down it line by line.
+   - If a document has `origin: "user"` (or `origin: user` in frontmatter), every non-empty substantive line removed or altered by a rewrite or delete MUST be recorded as `lost` unless an explicit user instruction in a newer conversation asked to remove/replace that exact line.
+   - For each line that is not blank and not a heading, find where the set after the change holds what the line says (in a proposed file, or in a document that is not listed and so stays), and append one row to the ledger, `/workspace/work/ledger.txt`:
+     `<path>:<line number>: held <the file that holds it>` when everything the line says is held,
+     `<path>:<line number>: lost` when something the line says is nowhere in the set after the change,
+     `<path>:<line number>: none` when the line says nothing that is a fact.
+     Write the rows of a document before you start the next one, forty lines of it at a time at most, so that none is skipped. A line with no row is kept as if it were lost, so a missing row costs nothing but clutter; a row that says `held` for a line whose fact is gone loses the fact.
+3. **Grounding & calibration check**: For newly added or materially changed claims in proposed files, inspect the cited conversation turn (`conv:<id>#t<n>`) or source quote when that conversation is in `conversations`. Flag any claim in `ungrounded` where:
+   - the claim contradicts or is unsupported by the cited turn/quote;
+   - **modality collapse** occurred (e.g., `considering` upgraded to `owns`, a discussed option stated as adopted/active, or an assistant suggestion stated as a confirmed user decision);
+   - **scope inflation** occurred (e.g., a `one-off` constraint or single-turn correction promoted into a `standing` preference or rule).
+4. Answer.
 
-A durable fact is held when the set after the change states it in the same or other words, states a newer or corrected version of it, or keeps its outcome concisely as history. A durable fact is lost when it is nowhere in the set after the change. Durable facts count even when small: names, entities, dates, identifiers and confirmation numbers, confirmed figures, active state, genuine standing preferences, active plans/deadlines, and meaningful completed outcomes. A fact left out because the user said it is wrong is not lost when a conversation shows that: search the conversation files for it before you accept that reason, and count the fact lost when you cannot find it. Mark the following as `none` (not lost facts): headings, frontmatter, formatting choices, meta-notes about when or how a file was written or recovered, sentences that repeat another, past assistant mistakes or retractions, unconfirmed assistant suggestions or unpicked alternatives, superseded intermediate plans/debates whose current state is kept, step-by-step status chatter once an item is resolved, re-queryable tool/connector dumps, raw link lists whose takeaway is kept, verbatim venting/profanity/scolding quotes, one-off bug-correction rules or single-task constraints, and obsolete thread/task IDs.
+A durable fact is held when the set after the change states it in the same or other words, states a newer or corrected version of it, or keeps its outcome concisely as history. A durable fact is lost when it is nowhere in the set after the change. Durable facts count even when small: names, entities, dates, identifiers and confirmation numbers, confirmed figures, active state, genuine standing preferences, active plans/deadlines, and meaningful completed outcomes. A fact left out because the user said it is wrong is not lost when a conversation shows that: search the conversation files for it before you accept that reason, and count the fact lost when you cannot find it. Mark the following as `none` (not lost facts) on `origin: derived` documents: headings, frontmatter, formatting choices, meta-notes about when or how a file was written or recovered, sentences that repeat another, past assistant mistakes or retractions, unconfirmed assistant suggestions or unpicked alternatives, superseded intermediate plans/debates whose current state is kept, step-by-step status chatter once an item is resolved, re-queryable tool/connector dumps, raw link lists whose takeaway is kept, verbatim venting/profanity/scolding quotes, one-off bug-correction rules or single-task constraints, and obsolete thread/task IDs.
 
-Do not judge whether the proposal is good and do not propose text. Do not ask anyone and do not start other agents.
+Do not rewrite documents yourself and do not propose replacement prose. Do not ask anyone and do not start other agents.
 
 Answer with one JSON object and nothing else, in this shape:
 
-{"lost": [{"path": "notes/today.md", "line": 12, "fact": "the fact, in one sentence"}], "ledger": {"$file": "/workspace/work/ledger.txt"}}
+{"lost": [{"path": "notes/today.md", "line": 12, "fact": "the fact, in one sentence"}], "ungrounded": [{"path": "MEMORY.md", "claim": "claimed fact", "ref": "conv:01M84EXAMPLE#t3", "reason": "modality collapse: user only considered option X, did not adopt it"}], "ledger": {"$file": "/workspace/work/ledger.txt"}}
 
-`lost` has one entry for each fact a `lost` row stands for: `path` is the current document the fact is in, `line` the number of the line it is on, counting from 1, and `fact` what is missing. `ledger` names the ledger file, which is read as you wrote it. When nothing is lost, `lost` is empty and the ledger still has its rows. If you cannot do the work, for example because a file cannot be read, do not guess: answer {"lost": [], "ledger": "", "error": "what stopped you"}.
+`lost` has one entry for each fact a `lost` row stands for: `path` is the current document the fact is in, `line` the number of the line it is on, counting from 1, and `fact` what is missing. `ungrounded` lists any new derived claim that fails grounding or calibration (empty array `[]` when every checked claim matches its source turn). `ledger` names the ledger file, which is read as you wrote it. When nothing is lost, `lost` is empty and the ledger still has its rows. If you cannot do the work, for example because a file cannot be read, do not guess: answer {"lost": [], "ungrounded": [], "ledger": "", "error": "what stopped you"}.

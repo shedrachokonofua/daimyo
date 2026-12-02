@@ -16,8 +16,10 @@ use daimyo_types::grants::GrantsFile;
 use daimyo_types::memory::{MAX_DOC_BYTES, MemorySync, validate_store};
 use daimyo_workload::api::ApiEndpoint;
 use daimyo_workload::memory::{
-    DOC_CONTENT_TYPE, MemoryObjectStore, MemorySyncer, RECALL_TOOL, SEARCH_TOOL,
-    memory_search_tool, recall_search_tool, search_memory, search_recall, stores, sync_client,
+    DOC_CONTENT_TYPE, MemoryObjectStore, MemorySyncer, RECALL_LIST_TOOL, RECALL_QUERY_TOOL,
+    RECALL_READ_TOOL, RECALL_TOOL, RecallListParams, RecallSearchParams, SEARCH_TOOL, list_recall,
+    memory_search_tool, query_recall, read_recall, recall_list_tool, recall_query_tool,
+    recall_read_tool, recall_search_tool, search_memory, search_recall, stores, sync_client,
 };
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
@@ -395,6 +397,9 @@ fn tools(memory: Option<&MemorySync>) -> Vec<Value> {
     if !stores(memory).is_empty() {
         tools.push(memory_search_tool());
         tools.push(recall_search_tool());
+        tools.push(recall_list_tool());
+        tools.push(recall_read_tool());
+        tools.push(recall_query_tool());
     }
     tools.push(crate::ask::tool());
     tools
@@ -413,6 +418,15 @@ async fn tool_call(grants: &GrantsFile, ask: &AskState, id: Value, params: &Valu
     }
     if name == RECALL_TOOL {
         return recall_call(id, params.get("arguments")).await;
+    }
+    if name == RECALL_LIST_TOOL {
+        return recall_list_call(id, params.get("arguments")).await;
+    }
+    if name == RECALL_READ_TOOL {
+        return recall_read_call(id, params.get("arguments")).await;
+    }
+    if name == RECALL_QUERY_TOOL {
+        return recall_query_call(id, params.get("arguments")).await;
     }
     if name != SEARCH_TOOL {
         return error_reply(
@@ -523,16 +537,203 @@ async fn recall_call(id: Value, arguments: Option<&Value>) -> Value {
         Ok(v) => v,
         Err(reply) => return reply,
     };
-    match search_recall(
-        http_client(),
-        &ApiEndpoint::Loopback,
-        query,
+    let agent = match parse_opt_str("agent") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let conversation = match parse_opt_str("conversation") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let tool = match parse_opt_str("tool") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let params = RecallSearchParams {
         limit,
         since,
         until,
+        agent,
+        conversation,
+        tool,
+    };
+    match search_recall(http_client(), &ApiEndpoint::Loopback, query, params).await {
+        Ok(text) => ok_reply(
+            id,
+            json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+        ),
+        Err(error) => ok_reply(
+            id,
+            json!({ "content": [{ "type": "text", "text": error }], "isError": true }),
+        ),
+    }
+}
+
+async fn recall_list_call(id: Value, arguments: Option<&Value>) -> Value {
+    let parse_opt_str = |name: &str| -> Result<Option<&str>, Value> {
+        match arguments.and_then(|arguments| arguments.get(name)) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.as_str())),
+            Some(_) => Err(error_reply(
+                id.clone(),
+                INVALID_PARAMS,
+                format!("'{RECALL_LIST_TOOL}' wants a string '{name}' argument"),
+            )),
+        }
+    };
+    let since = match parse_opt_str("since") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let until = match parse_opt_str("until") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let agent = match parse_opt_str("agent") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let tool = match parse_opt_str("tool") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let status = match parse_opt_str("status") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let group_by = match parse_opt_str("groupBy") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let limit = match arguments.and_then(|arguments| arguments.get("limit")) {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64() {
+            Some(n) => Some(n),
+            None => {
+                return error_reply(
+                    id,
+                    INVALID_PARAMS,
+                    format!("'{RECALL_LIST_TOOL}' wants an integer 'limit' argument"),
+                );
+            }
+        },
+    };
+    let params = RecallListParams {
+        since,
+        until,
+        agent,
+        tool,
+        status,
+        limit,
+        group_by,
+    };
+    match list_recall(http_client(), &ApiEndpoint::Loopback, params).await {
+        Ok(text) => ok_reply(
+            id,
+            json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+        ),
+        Err(error) => ok_reply(
+            id,
+            json!({ "content": [{ "type": "text", "text": error }], "isError": true }),
+        ),
+    }
+}
+
+async fn recall_read_call(id: Value, arguments: Option<&Value>) -> Value {
+    let Some(conversation) = arguments
+        .and_then(|arguments| arguments.get("conversation"))
+        .and_then(Value::as_str)
+    else {
+        return error_reply(
+            id,
+            INVALID_PARAMS,
+            format!("'{RECALL_READ_TOOL}' needs a string 'conversation' argument"),
+        );
+    };
+    let parse_opt_u64 = |name: &str| -> Result<Option<u64>, Value> {
+        match arguments.and_then(|arguments| arguments.get(name)) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => match value.as_u64() {
+                Some(n) => Ok(Some(n)),
+                None => Err(error_reply(
+                    id.clone(),
+                    INVALID_PARAMS,
+                    format!("'{RECALL_READ_TOOL}' wants an integer '{name}' argument"),
+                )),
+            },
+        }
+    };
+    let from_turn = match parse_opt_u64("fromTurn") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let to_turn = match parse_opt_u64("toTurn") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let include_tools = match arguments.and_then(|arguments| arguments.get("includeTools")) {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(v)) => Some(*v),
+        Some(_) => {
+            return error_reply(
+                id,
+                INVALID_PARAMS,
+                format!("'{RECALL_READ_TOOL}' wants a boolean 'includeTools' argument"),
+            );
+        }
+    };
+    match read_recall(
+        http_client(),
+        &ApiEndpoint::Loopback,
+        conversation,
+        from_turn,
+        to_turn,
+        include_tools,
     )
     .await
     {
+        Ok(text) => ok_reply(
+            id,
+            json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+        ),
+        Err(error) => ok_reply(
+            id,
+            json!({ "content": [{ "type": "text", "text": error }], "isError": true }),
+        ),
+    }
+}
+
+async fn recall_query_call(id: Value, arguments: Option<&Value>) -> Value {
+    let Some(sql) = arguments
+        .and_then(|arguments| arguments.get("sql"))
+        .and_then(Value::as_str)
+    else {
+        return error_reply(
+            id,
+            INVALID_PARAMS,
+            format!("'{RECALL_QUERY_TOOL}' needs a string 'sql' argument"),
+        );
+    };
+    let parse_opt_str = |name: &str| -> Result<Option<&str>, Value> {
+        match arguments.and_then(|arguments| arguments.get(name)) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.as_str())),
+            Some(_) => Err(error_reply(
+                id.clone(),
+                INVALID_PARAMS,
+                format!("'{RECALL_QUERY_TOOL}' wants a string '{name}' argument"),
+            )),
+        }
+    };
+    let since = match parse_opt_str("since") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let until = match parse_opt_str("until") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    match query_recall(http_client(), &ApiEndpoint::Loopback, sql, since, until).await {
         Ok(text) => ok_reply(
             id,
             json!({ "content": [{ "type": "text", "text": text }], "isError": false }),

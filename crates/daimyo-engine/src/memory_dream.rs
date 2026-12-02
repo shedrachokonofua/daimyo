@@ -41,7 +41,7 @@ use crate::admission::Admission;
 use crate::deps::EngineDeps;
 use crate::memory::{
     delete_in_namespace, requested_namespace, restore_in_namespace, task_context, task_mount,
-    write_in_namespace,
+    write_in_namespace_for_dream,
 };
 use crate::memory_index::{org_objects, read_jsonl_in, read_object_in, version_body};
 use crate::memory_transcript::{asked, turn_text, without_shared_opening};
@@ -384,6 +384,57 @@ pub async fn approve(
     principal: &Principal,
     id: &str,
 ) -> Result<DreamView, Problem> {
+    approve_inner(deps, principal, id, is_automated_upkeep(principal)).await
+}
+
+/// Whether `principal` is the engine's automated upkeep service.
+pub(crate) fn is_automated_upkeep(principal: &Principal) -> bool {
+    matches!(principal, Principal::Service { id, .. } if id == UPKEEP_SERVICE)
+}
+
+/// Evaluates whether an automated upkeep apply must refuse `entries` because
+/// one or more entries would modify or delete a live `origin = 'user'` document.
+fn check_protected_user_entries(
+    entries: &[Value],
+    existing: &std::collections::HashMap<String, (bool, String, Option<String>)>,
+) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut blocked = Vec::new();
+    for entry in entries {
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some((deleted, origin, current_sha)) = existing.get(path) else {
+            continue;
+        };
+        if *deleted || origin != rows::ORIGIN_USER {
+            continue;
+        }
+        let is_delete = entry.get("action").and_then(Value::as_str) != Some("write");
+        if is_delete {
+            blocked.push(path.to_owned());
+            continue;
+        }
+        let content = entry
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let new_sha = hex::encode(Sha256::digest(content.as_bytes()));
+        if current_sha.as_deref() != Some(new_sha.as_str()) {
+            blocked.push(path.to_owned());
+        }
+    }
+    blocked
+}
+
+async fn approve_inner(
+    deps: &EngineDeps,
+    principal: &Principal,
+    id: &str,
+    automated: bool,
+) -> Result<DreamView, Problem> {
     let org = principal.org().clone();
     let mut dream = load_dream(deps, &org, id).await?;
     if dream.state != "candidate" {
@@ -392,6 +443,35 @@ pub async fn approve(
     let store = load_store(deps, &org, &dream.store).await?;
     authorize_dream(deps, principal, &org, &store, &dream.namespace).await?;
     let entries = candidate_entries(&dream.candidate).map_err(invalid)?;
+    if automated {
+        let mut existing = std::collections::HashMap::new();
+        {
+            let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+            for entry in &entries {
+                if let Some(path) = entry.get("path").and_then(Value::as_str)
+                    && let Some(doc) = rows::get_document(
+                        &mut tx,
+                        org.as_str(),
+                        &dream.store,
+                        &dream.namespace,
+                        path,
+                    )
+                    .await
+                    .map_err(unavailable)?
+                {
+                    existing.insert(path.to_owned(), (doc.deleted, doc.origin, doc.sha256));
+                }
+            }
+        }
+        let blocked = check_protected_user_entries(&entries, &existing);
+        if !blocked.is_empty() {
+            return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+                "automated upkeep cannot overwrite or delete user-owned memory documents ({}); \
+                 the dream remains in candidate state awaiting human approval",
+                blocked.join(", ")
+            )));
+        }
+    }
     let claimed = move_state(deps, &org, id, "candidate", "applying", None, None, None).await?;
     if !claimed {
         return Err(conflict(id, "already claimed by another approval"));
@@ -411,7 +491,7 @@ pub async fn approve(
                     .get("content")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                write_in_namespace(
+                write_in_namespace_for_dream(
                     deps,
                     principal,
                     &dream.store,
@@ -923,7 +1003,7 @@ async fn apply_on_record(deps: &EngineDeps, dream: &rows::DreamTask) {
             return;
         }
     };
-    match approve(deps, &principal, &dream.id).await {
+    match approve_inner(deps, &principal, &dream.id, true).await {
         Err(problem) if !matches!(problem.kind, ProblemKind::Conflict) => {
             let error = problem_text(&problem);
             warn!(dream = %dream.id, error, "an auto-applied dream was not applied; it waits for an approval");
@@ -986,7 +1066,13 @@ async fn start_check(
         .as_array()
         .into_iter()
         .flatten()
-        .map(|document| json!({ "path": document["path"], "file": document["file"] }))
+        .map(|document| {
+            json!({
+                "path": document["path"],
+                "file": document["file"],
+                "origin": document.get("origin").and_then(Value::as_str).unwrap_or(rows::ORIGIN_DERIVED),
+            })
+        })
         .collect();
     let mut input_map = Map::new();
     input_map.insert("store".to_owned(), json!(dream.store));
@@ -1517,16 +1603,53 @@ fn journal_line(entry: &Value, day: &str) -> Option<String> {
     if !about.is_empty() {
         notes.push(format!("about {}", about.join(", ")));
     }
-    // `003-session-01M8….md` names the conversation as `session 01M8…`.
-    let source = entry
-        .get("conversation")
+    let modality = entry
+        .get("modality")
         .and_then(Value::as_str)
-        .map(|file| file.trim().trim_end_matches(".md"))
-        .and_then(|file| file.split_once('-'))
-        .and_then(|(_, rest)| rest.split_once('-'))
-        .filter(|(kind, id)| !kind.is_empty() && !id.is_empty());
-    if let Some((kind, id)) = source {
-        notes.push(format!("from {kind} {id}"));
+        .map(str::trim)
+        .filter(|m| {
+            matches!(
+                *m,
+                "stated" | "considering" | "owns" | "prefers" | "retracted"
+            )
+        });
+    if let Some(modality) = modality {
+        notes.push(format!("modality={modality}"));
+    }
+    let scope = entry
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| matches!(*s, "one-off" | "standing"));
+    if let Some(scope) = scope {
+        notes.push(format!("scope={scope}"));
+    }
+    let provenance_ref = entry
+        .get("ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    if let Some(provenance_ref) = provenance_ref {
+        notes.push(provenance_ref.to_owned());
+    } else {
+        // `003-session-01M8….md` names the conversation as `session 01M8…`.
+        let source = entry
+            .get("conversation")
+            .and_then(Value::as_str)
+            .map(|file| file.trim().trim_end_matches(".md"))
+            .and_then(|file| file.split_once('-'))
+            .and_then(|(_, rest)| rest.split_once('-'))
+            .filter(|(kind, id)| !kind.is_empty() && !id.is_empty());
+        if let Some((kind, id)) = source {
+            notes.push(format!("from {kind} {id}"));
+        }
+    }
+    if let Some(quote) = entry.get("quote").and_then(Value::as_str) {
+        let compact: String = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !compact.is_empty() {
+            let capped: String = compact.chars().take(160).collect();
+            notes.push(format!("quote: \"{capped}\""));
+        }
     }
     if entry.get("unverified").and_then(Value::as_bool) == Some(true) {
         notes.push("unverified".to_owned());
@@ -2127,20 +2250,29 @@ async fn write_documents(
     store: &rows::StoreRow,
     namespace: &str,
 ) -> Result<Vec<Value>, Problem> {
-    let manifest = {
+    let (manifest, origins) = {
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-        rows::manifest(&mut tx, org.as_str(), &store.name, namespace)
+        let manifest = rows::manifest(&mut tx, org.as_str(), &store.name, namespace)
             .await
-            .map_err(unavailable)?
+            .map_err(unavailable)?;
+        let origins = rows::list_document_origins(&mut tx, org.as_str(), &store.name, namespace)
+            .await
+            .map_err(unavailable)?;
+        (manifest, origins)
     };
     let mut entries = Vec::with_capacity(manifest.len());
     for entry in manifest {
         let body = version_body(deps, org, &store.name, &entry.sha256).await?;
         let file = format!("documents/{}", entry.path);
         put_input(objects, format!("{prefix}{file}"), body).await?;
+        let origin = origins
+            .get(&entry.path)
+            .map(String::as_str)
+            .unwrap_or(rows::ORIGIN_DERIVED);
         entries.push(json!({
             "path": entry.path,
             "file": file,
+            "origin": origin,
             "updatedAt": entry.updated_at.to_rfc3339(),
             "bytes": entry.size_bytes,
         }));
@@ -2932,6 +3064,97 @@ health.md:7: lost\n"}))
                 &journal_head("2026-11-23")
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn automated_upkeep_blocks_overwriting_or_deleting_user_owned_documents() {
+        use sha2::{Digest, Sha256};
+
+        let org = OrgName::new("acme").unwrap();
+        let upkeep = Principal::Service {
+            org: org.clone(),
+            id: UPKEEP_SERVICE.to_owned(),
+        };
+        let human = Principal::User {
+            org,
+            id: "ada".to_owned(),
+            groups: Vec::new(),
+        };
+        assert!(is_automated_upkeep(&upkeep));
+        assert!(!is_automated_upkeep(&human));
+
+        let user_body = "My explicit standing instructions.\n";
+        let user_sha = hex::encode(Sha256::digest(user_body.as_bytes()));
+        let mut existing = std::collections::HashMap::new();
+        existing.insert(
+            "rules.md".to_owned(),
+            (false, rows::ORIGIN_USER.to_owned(), Some(user_sha)),
+        );
+        existing.insert(
+            "MEMORY.md".to_owned(),
+            (
+                false,
+                rows::ORIGIN_DERIVED.to_owned(),
+                Some("abc".to_owned()),
+            ),
+        );
+        existing.insert(
+            "deleted-user.md".to_owned(),
+            (true, rows::ORIGIN_USER.to_owned(), None),
+        );
+
+        // Modifying a live user-owned doc is blocked.
+        let blocked = check_protected_user_entries(
+            &[
+                json!({"path": "rules.md", "action": "write", "content": "Overwritten"}),
+                json!({"path": "MEMORY.md", "action": "write", "content": "Updated"}),
+            ],
+            &existing,
+        );
+        assert_eq!(blocked, vec!["rules.md".to_owned()]);
+
+        // Deleting a live user-owned doc is blocked.
+        let blocked_del = check_protected_user_entries(
+            &[json!({"path": "rules.md", "action": "delete"})],
+            &existing,
+        );
+        assert_eq!(blocked_del, vec!["rules.md".to_owned()]);
+
+        // Identical no-op write on user-owned doc, derived docs, and deleted docs are allowed.
+        let allowed = check_protected_user_entries(
+            &[
+                json!({"path": "rules.md", "action": "write", "content": user_body}),
+                json!({"path": "MEMORY.md", "action": "write", "content": "Updated"}),
+                json!({"path": "deleted-user.md", "action": "write", "content": "New"}),
+                json!({"path": "episodes.md", "action": "write", "content": "- 2026-11-23 | planner | Deployed | conv:s1"}),
+            ],
+            &existing,
+        );
+        assert!(allowed.is_empty(), "{allowed:?}");
+    }
+
+    #[test]
+    fn journal_line_preserves_provenance_modality_scope_and_quote() {
+        let entry = json!({
+            "text": "Team is evaluating PostgreSQL 17 for analytics.",
+            "date": "2026-11-23",
+            "kind": "plan",
+            "about": ["PostgreSQL 17"],
+            "conversation": "001-session-01M84EXAMPLE.md",
+            "ref": "conv:01M84EXAMPLE#t4",
+            "modality": "considering",
+            "scope": "one-off",
+            "quote": "We are considering PostgreSQL 17 for this benchmark.",
+            "unverified": false
+        });
+        let line = journal_line(&entry, "2026-11-23").expect("renders");
+        assert!(line.contains("modality=considering"), "{line}");
+        assert!(line.contains("scope=one-off"), "{line}");
+        assert!(line.contains("conv:01M84EXAMPLE#t4"), "{line}");
+        assert!(
+            line.contains("quote: \"We are considering PostgreSQL 17 for this benchmark.\""),
+            "{line}"
         );
     }
 }

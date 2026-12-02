@@ -27,6 +27,8 @@ pub mod memory_upkeep;
 mod metrics;
 mod outcome;
 pub mod recall;
+pub mod recall_scrub;
+pub mod recall_sql;
 mod redact;
 pub mod session;
 mod store_rows;

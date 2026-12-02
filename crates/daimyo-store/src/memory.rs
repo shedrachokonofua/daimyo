@@ -12,11 +12,19 @@
 //! `users/<person>` for a `perUser` one, the bare name `users/<person>/` files
 //! use (§11c.2), so one store keeps several people's memories apart.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+
+/// Origin value for a user-owned memory document.
+pub const ORIGIN_USER: &str = "user";
+/// Origin value for a system/agent-derived memory document.
+pub const ORIGIN_DERIVED: &str = "derived";
 /// Maps the columns every dream query selects into a [`DreamRow`].
 ///
 /// `sqlx::query!` types each row privately, so the four dream queries share
@@ -840,6 +848,8 @@ pub struct DocumentRow {
     pub size_bytes: i64,
     /// Whether the document is deleted.
     pub deleted: bool,
+    /// Who owns this document's authorship: `"user"` or `"derived"`.
+    pub origin: String,
     /// The principal that wrote the newest version.
     pub author: String,
     /// The task that wrote the newest version, when a task did.
@@ -862,34 +872,38 @@ pub async fn get_document(
     namespace: &str,
     path: &str,
 ) -> Result<Option<DocumentRow>> {
-    let row = sqlx::query!(
+    let row = sqlx::query(
         r#"
         SELECT path, namespace, current_version, sha256, size_bytes, deleted,
-               indexed_version, updated_at, created_at, author, task_id, session_id
+               origin, indexed_version, updated_at, created_at, author, task_id, session_id
         FROM memory_documents
         WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path = $4
         "#,
-        org_id,
-        store,
-        namespace,
-        path,
     )
+    .bind(org_id)
+    .bind(store)
+    .bind(namespace)
+    .bind(path)
     .fetch_optional(conn)
     .await?;
-    Ok(row.map(|row| DocumentRow {
-        path: row.path,
-        namespace: row.namespace,
-        current_version: row.current_version,
-        sha256: row.sha256,
-        size_bytes: row.size_bytes,
-        deleted: row.deleted,
-        author: row.author,
-        task_id: row.task_id,
-        session_id: row.session_id,
-        indexed_version: row.indexed_version,
-        updated_at: row.updated_at,
-        created_at: row.created_at,
-    }))
+    row.map(|row| {
+        Ok(DocumentRow {
+            path: row.try_get("path")?,
+            namespace: row.try_get("namespace")?,
+            current_version: row.try_get("current_version")?,
+            sha256: row.try_get("sha256")?,
+            size_bytes: row.try_get("size_bytes")?,
+            deleted: row.try_get("deleted")?,
+            origin: row.try_get("origin")?,
+            author: row.try_get("author")?,
+            task_id: row.try_get("task_id")?,
+            session_id: row.try_get("session_id")?,
+            indexed_version: row.try_get("indexed_version")?,
+            updated_at: row.try_get("updated_at")?,
+            created_at: row.try_get("created_at")?,
+        })
+    })
+    .transpose()
 }
 
 /// Lists a namespace's live documents whose path starts with `path_prefix`,
@@ -908,10 +922,10 @@ pub async fn list_documents(
     limit: i64,
 ) -> Result<Vec<DocumentRow>> {
     let prefix = format!("{path_prefix}%");
-    let rows = sqlx::query!(
+    let rows = sqlx::query(
         r#"
         SELECT path, namespace, current_version, sha256, size_bytes, deleted,
-               indexed_version, updated_at, created_at, author, task_id, session_id
+               origin, indexed_version, updated_at, created_at, author, task_id, session_id
         FROM memory_documents
         WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4
           AND NOT deleted
@@ -919,32 +933,63 @@ pub async fn list_documents(
         ORDER BY path
         LIMIT $6
         "#,
-        org_id,
-        store,
-        namespace,
-        prefix,
-        cursor,
-        limit,
     )
+    .bind(org_id)
+    .bind(store)
+    .bind(namespace)
+    .bind(prefix)
+    .bind(cursor)
+    .bind(limit)
     .fetch_all(conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| DocumentRow {
-            path: row.path,
-            namespace: row.namespace,
-            current_version: row.current_version,
-            sha256: row.sha256,
-            size_bytes: row.size_bytes,
-            deleted: row.deleted,
-            author: row.author,
-            task_id: row.task_id,
-            session_id: row.session_id,
-            indexed_version: row.indexed_version,
-            updated_at: row.updated_at,
-            created_at: row.created_at,
+    rows.into_iter()
+        .map(|row| {
+            Ok(DocumentRow {
+                path: row.try_get("path")?,
+                namespace: row.try_get("namespace")?,
+                current_version: row.try_get("current_version")?,
+                sha256: row.try_get("sha256")?,
+                size_bytes: row.try_get("size_bytes")?,
+                deleted: row.try_get("deleted")?,
+                origin: row.try_get("origin")?,
+                author: row.try_get("author")?,
+                task_id: row.try_get("task_id")?,
+                session_id: row.try_get("session_id")?,
+                indexed_version: row.try_get("indexed_version")?,
+                updated_at: row.try_get("updated_at")?,
+                created_at: row.try_get("created_at")?,
+            })
         })
-        .collect())
+        .collect()
+}
+
+/// Returns `path -> origin` (`"user"` | `"derived"`) for every live document in
+/// one namespace of `store`.
+pub async fn list_document_origins(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+) -> Result<HashMap<String, String>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT path, origin
+        FROM memory_documents
+        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND NOT deleted
+        "#,
+    )
+    .bind(org_id)
+    .bind(store)
+    .bind(namespace)
+    .fetch_all(conn)
+    .await?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let path: String = row.try_get("path")?;
+        let origin: String = row.try_get("origin")?;
+        map.insert(path, origin);
+    }
+    Ok(map)
 }
 
 /// One live document a mount fetches: its path, hash, size and when its
@@ -1043,22 +1088,44 @@ pub struct NewVersion {
 /// Records a new version of a document and makes it the document's current
 /// one, in a single statement (§11c.3).
 ///
-/// The version number comes from the document row's counter, so concurrent
-/// writers each get their own: the loser of the race waits on the row lock and
-/// then counts from the winner's committed version.
+/// Uses `"derived"` as the write's origin (preserving sticky `"user"` origin on
+/// existing live documents). Call [`put_version_with_origin`] when the caller
+/// knows the explicit origin (e.g. a user write or frontmatter `origin: user`).
 pub async fn put_version(
     conn: &mut PgConnection,
     org_id: &str,
     store: &str,
     version: &NewVersion,
 ) -> Result<VersionRow> {
-    let row = sqlx::query!(
+    put_version_with_origin(conn, org_id, store, version, ORIGIN_DERIVED, false).await
+}
+
+/// Records a new version of a document with explicit `origin` (`"user"` or
+/// `"derived"`).
+///
+/// A live document with `origin = 'user'` keeps its `'user'` origin across
+/// subsequent updates unless explicitly deleted with `reset_origin_on_delete =
+/// true` (e.g. a human deleting their own document).
+pub async fn put_version_with_origin(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    version: &NewVersion,
+    origin: &str,
+    reset_origin_on_delete: bool,
+) -> Result<VersionRow> {
+    let normalized_origin = if origin == ORIGIN_USER {
+        ORIGIN_USER
+    } else {
+        ORIGIN_DERIVED
+    };
+    let row = sqlx::query(
         r#"
         WITH document AS (
             INSERT INTO memory_documents
                 (org_id, store, namespace, path, current_version, sha256, size_bytes, deleted,
-                 author, task_id, session_id)
-            VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $10, $8, $9)
+                 author, task_id, session_id, origin)
+            VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $10, $8, $9, $11)
             ON CONFLICT (org_id, store, namespace, path) DO UPDATE
             SET current_version = memory_documents.current_version + 1,
                 sha256 = EXCLUDED.sha256,
@@ -1067,6 +1134,11 @@ pub async fn put_version(
                 author = EXCLUDED.author,
                 task_id = EXCLUDED.task_id,
                 session_id = EXCLUDED.session_id,
+                origin = CASE
+                    WHEN EXCLUDED.deleted AND $12 THEN 'derived'
+                    WHEN memory_documents.origin = 'user' AND NOT memory_documents.deleted THEN 'user'
+                    ELSE EXCLUDED.origin
+                END,
                 updated_at = now()
             RETURNING current_version
         )
@@ -1077,30 +1149,32 @@ pub async fn put_version(
         FROM document
         RETURNING version, sha256, size_bytes, deleted, task_id, session_id, author, created_at
         "#,
-        org_id,
-        store,
-        version.namespace,
-        version.path,
-        version.sha256,
-        version.size_bytes,
-        version.deleted,
-        version.task_id,
-        version.session_id,
-        version.author,
     )
+    .bind(org_id)
+    .bind(store)
+    .bind(&version.namespace)
+    .bind(&version.path)
+    .bind(&version.sha256)
+    .bind(version.size_bytes)
+    .bind(version.deleted)
+    .bind(&version.task_id)
+    .bind(&version.session_id)
+    .bind(&version.author)
+    .bind(normalized_origin)
+    .bind(reset_origin_on_delete)
     .fetch_one(conn)
     .await?;
     Ok(VersionRow {
         path: version.path.clone(),
         namespace: version.namespace.clone(),
-        version: row.version,
-        sha256: row.sha256,
-        size_bytes: row.size_bytes,
-        deleted: row.deleted,
-        task_id: row.task_id,
-        session_id: row.session_id,
-        author: row.author,
-        created_at: row.created_at,
+        version: row.try_get("version")?,
+        sha256: row.try_get("sha256")?,
+        size_bytes: row.try_get("size_bytes")?,
+        deleted: row.try_get("deleted")?,
+        task_id: row.try_get("task_id")?,
+        session_id: row.try_get("session_id")?,
+        author: row.try_get("author")?,
+        created_at: row.try_get("created_at")?,
     })
 }
 
