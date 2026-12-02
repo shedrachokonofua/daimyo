@@ -305,10 +305,16 @@ impl PolicyHook for Policy {
         };
         let args: Value = serde_json::from_str(&call.args_json)
             .unwrap_or_else(|_| Value::Object(Default::default()));
-        let decision = match &server {
+        let mut decision = match &server {
             Some(server) => policy.gate.decide_mcp(server, &tool, &args),
             None => policy.gate.decide_builtin(&tool, &args),
         };
+        // Declared `spec.calls` tools (synthetic server "agents") already passed `mcp_allowed`;
+        // allow them by default unless an org policy explicitly overrode the decision.
+        if server.as_deref() == Some("agents") && decision.policy == "default:mcp-ask" {
+            decision.decision = ToolDecision::Allow;
+            decision.policy = "default:agent-call-allow".to_owned();
+        }
         Ok(match decision.decision {
             ToolDecision::Allow => {
                 if audit(
