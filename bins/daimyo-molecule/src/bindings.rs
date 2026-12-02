@@ -79,6 +79,14 @@ pub const MCP_CODE_MODE: &str = "mcp__daimyo__code_mode";
 /// The longest tool result summary a `tool_result` event carries.
 const SUMMARY_MAX_BYTES: usize = 4096;
 
+/// Hard ceilings below `daimyo-engine`'s 384 KiB `max_event_bytes` cap so a
+/// single runaway reasoning/text/tool_call progress event never kills a task.
+const EVENT_TEXT_MAX_BYTES: usize = 160 * 1024;
+const EVENT_REASONING_MAX_BYTES: usize = 128 * 1024;
+const EVENT_TOOL_ARGS_MAX_BYTES: usize = 160 * 1024;
+const EVENT_PLAN_MAX_BYTES: usize = 64 * 1024;
+const EVENT_DELTA_MAX_BYTES: usize = 64 * 1024;
+
 /// What a tool call is, for the policy engine (SPEC-0003 §6.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolKind {
@@ -837,7 +845,7 @@ impl McpTools {
                     block: 0,
                     kind: ContractDeltaKind::ToolOutput,
                     offset: 0,
-                    text: ev.text,
+                    text: truncate_for_json(&ev.text, EVENT_DELTA_MAX_BYTES),
                 });
             }) as ProgressCallback
         });
@@ -1365,12 +1373,12 @@ fn map_event_with_scope(
 ) -> Option<AgentEvent> {
     Some(match event {
         Event::Text(text) => AgentEvent::Text {
-            text: text.text,
+            text: truncate_for_json(&text.text, EVENT_TEXT_MAX_BYTES),
             msg: Some(text.msg),
             block: Some(text.block),
         },
         Event::Reasoning(text) => AgentEvent::Reasoning {
-            text: text.text,
+            text: truncate_for_json(&text.text, EVENT_REASONING_MAX_BYTES),
             msg: Some(text.msg),
             block: Some(text.block),
         },
@@ -1384,7 +1392,7 @@ fn map_event_with_scope(
                 DeltaKind::ToolOutput => ContractDeltaKind::ToolOutput,
             },
             offset: delta.offset,
-            text: delta.text,
+            text: truncate_for_json(&delta.text, EVENT_DELTA_MAX_BYTES),
         },
         Event::ToolCall(call) => {
             let unwrapped = (call.name == MCP_CALL)
@@ -1394,8 +1402,10 @@ fn map_event_with_scope(
             let server = (!is_meta_tool(&name))
                 .then(|| mcp_name(&name).map(|(server, _)| server.to_owned()))
                 .flatten();
+            let raw_args = serde_json::from_str(&args_json).unwrap_or(Value::String(args_json));
+            let args = bound_tool_call_args(raw_args, EVENT_TOOL_ARGS_MAX_BYTES);
             AgentEvent::ToolCall {
-                args: serde_json::from_str(&args_json).unwrap_or(Value::String(args_json)),
+                args,
                 id: call.id,
                 name,
                 server,
@@ -1418,7 +1428,7 @@ fn map_event_with_scope(
         }
         Event::Plan(plan) => AgentEvent::Checkpoint {
             label: "plan".to_owned(),
-            state: json!({ "plan": plan }),
+            state: json!({ "plan": truncate_for_json(&plan, EVENT_PLAN_MAX_BYTES) }),
         },
         Event::Usage(_) | Event::Checkpoint(_) => return None,
     })
@@ -1431,6 +1441,61 @@ fn text_output(text: String) -> ToolOutput {
         structured_json: None,
         meta_json: None,
         is_error: false,
+    }
+}
+
+/// Clips `text` so its JSON-encoded representation fits within `max_json_bytes`.
+fn truncate_for_json(text: &str, max_json_bytes: usize) -> String {
+    let encoded_len = serde_json::to_string(text)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if encoded_len <= max_json_bytes {
+        return text.to_owned();
+    }
+    let suffix = format!("\n... [truncated {} bytes]", text.len());
+    let budget = max_json_bytes.saturating_sub(suffix.len() + 32);
+    let mut lo = 0usize;
+    let mut hi = text.len().min(budget);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut end = mid;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let candidate = &text[..end];
+        let clen = serde_json::to_string(candidate)
+            .map(|s| s.len())
+            .unwrap_or(usize::MAX);
+        if clen <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut end = lo;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &text[..end])
+}
+
+/// Bounds `AgentEvent::ToolCall.args` for observability relay without mutating
+/// the actual arguments passed to the tool.
+fn bound_tool_call_args(args: Value, max_json_bytes: usize) -> Value {
+    let raw_bytes = serde_json::to_vec(&args)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if raw_bytes <= max_json_bytes {
+        return args;
+    }
+    let compact = daimyo_types::tool_policy::redact_arguments(&args);
+    let compact_bytes = serde_json::to_vec(&compact)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if compact_bytes <= max_json_bytes {
+        compact
+    } else {
+        json!({ "truncated": true, "bytes": raw_bytes })
     }
 }
 
@@ -2141,6 +2206,39 @@ mod tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn map_event_clips_oversized_text_reasoning_plan_and_tool_call_under_engine_cap() {
+        const ENGINE_CAP: usize = 384 * 1024;
+        let giant = "x\n\"".repeat(220_000);
+
+        let text_ev = map_event(Event::Text(molecule_host::hooks::TextEvent {
+            msg: "m1".into(),
+            block: 0,
+            text: giant.clone(),
+        }))
+        .unwrap();
+        assert!(serde_json::to_vec(&text_ev).unwrap().len() < ENGINE_CAP);
+
+        let reasoning_ev = map_event(Event::Reasoning(molecule_host::hooks::TextEvent {
+            msg: "m1".into(),
+            block: 0,
+            text: giant.clone(),
+        }))
+        .unwrap();
+        assert!(serde_json::to_vec(&reasoning_ev).unwrap().len() < ENGINE_CAP);
+
+        let plan_ev = map_event(Event::Plan(giant.clone())).unwrap();
+        assert!(serde_json::to_vec(&plan_ev).unwrap().len() < ENGINE_CAP);
+
+        let call_ev = map_event(Event::ToolCall(ToolCall {
+            id: "c1".into(),
+            name: "mcp__agents__foundry_research_checker_verify_claims".into(),
+            args_json: serde_json::to_string(&json!({ "dossier": giant })).unwrap(),
+        }))
+        .unwrap();
+        assert!(serde_json::to_vec(&call_ev).unwrap().len() < ENGINE_CAP);
     }
 
     #[tokio::test]
