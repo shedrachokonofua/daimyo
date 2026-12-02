@@ -79,13 +79,14 @@ pub const MCP_CODE_MODE: &str = "mcp__daimyo__code_mode";
 /// The longest tool result summary a `tool_result` event carries.
 const SUMMARY_MAX_BYTES: usize = 4096;
 
-/// Hard ceilings below `daimyo-engine`'s 384 KiB `max_event_bytes` cap so a
-/// single runaway reasoning/text/tool_call progress event never kills a task.
-const EVENT_TEXT_MAX_BYTES: usize = 160 * 1024;
-const EVENT_REASONING_MAX_BYTES: usize = 128 * 1024;
-const EVENT_TOOL_ARGS_MAX_BYTES: usize = 160 * 1024;
-const EVENT_PLAN_MAX_BYTES: usize = 64 * 1024;
-const EVENT_DELTA_MAX_BYTES: usize = 64 * 1024;
+/// Hard ceilings below `daimyo-engine`'s 1 MiB `max_event_bytes` cap (and
+/// NATS's 1 MiB default payload limit after CloudEvent framing) so a single
+/// runaway reasoning/text/tool_call progress event never kills a task.
+const EVENT_TEXT_MAX_BYTES: usize = 768 * 1024;
+const EVENT_REASONING_MAX_BYTES: usize = 768 * 1024;
+const EVENT_TOOL_ARGS_MAX_BYTES: usize = 768 * 1024;
+const EVENT_PLAN_MAX_BYTES: usize = 256 * 1024;
+const EVENT_DELTA_MAX_BYTES: usize = 256 * 1024;
 
 /// What a tool call is, for the policy engine (SPEC-0003 §6.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2210,8 +2211,8 @@ mod tests {
 
     #[test]
     fn map_event_clips_oversized_text_reasoning_plan_and_tool_call_under_engine_cap() {
-        const ENGINE_CAP: usize = 384 * 1024;
-        let giant = "x\n\"".repeat(220_000);
+        const ENGINE_CAP: usize = 1024 * 1024;
+        let giant = "x\n\"".repeat(500_000);
 
         let text_ev = map_event(Event::Text(molecule_host::hooks::TextEvent {
             msg: "m1".into(),

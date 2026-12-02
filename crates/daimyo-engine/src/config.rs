@@ -16,9 +16,9 @@ pub struct Caps {
 impl Default for Caps {
     fn default() -> Self {
         Self {
-            // Sized above Molecule's 256 KiB MCP_RESULT_LIMIT plus JSON event
-            // envelope overhead so large tool results never trip the cap.
-            max_event_bytes: 384 * 1024,
+            // 1 MiB ceiling so verbose reasoning/text/tool-call progress events
+            // and Molecule's 256 KiB MCP_RESULT_LIMIT never trip the cap.
+            max_event_bytes: 1024 * 1024,
             max_result_bytes: 1024 * 1024,
             max_events: 50_000,
         }
@@ -212,6 +212,6 @@ mod tests {
 
     #[test]
     fn default_max_event_bytes_accommodates_molecule_mcp_limit() {
-        assert_eq!(super::Caps::default().max_event_bytes, 384 * 1024);
+        assert_eq!(super::Caps::default().max_event_bytes, 1024 * 1024);
     }
 }
