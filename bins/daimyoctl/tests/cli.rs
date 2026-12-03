@@ -501,6 +501,19 @@ struct ChatLog {
 /// `say` operation requires `prompt`, then returns the base URL once the
 /// listener accepts connections and the log of what it saw.
 async fn chat_api() -> (String, std::sync::Arc<parking_lot::Mutex<ChatLog>>) {
+    let (server, log, _) = chat_api_with_pending(false).await;
+    (server, log)
+}
+
+async fn chat_api_with_pending(
+    pending: bool,
+) -> (
+    String,
+    std::sync::Arc<parking_lot::Mutex<ChatLog>>,
+    std::sync::Arc<tokio::sync::Notify>,
+) {
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let released = std::sync::Arc::new(tokio::sync::Notify::new());
     let log = std::sync::Arc::new(parking_lot::Mutex::new(ChatLog::default()));
     let session = Json(json!({
         "id": "01JA0EXK2CHVARG90P8QW3S7D5", "org": "seven30",
@@ -553,6 +566,7 @@ async fn chat_api() -> (String, std::sync::Arc<parking_lot::Mutex<ChatLog>>) {
             axum::routing::post({
                 let session = session.clone();
                 let log = log.clone();
+                let released = released.clone();
                 move |Json(body): Json<Value>| {
                     let session = session.clone();
                     // A turn whose text is `fail` is rejected, as a schema
@@ -560,7 +574,14 @@ async fn chat_api() -> (String, std::sync::Arc<parking_lot::Mutex<ChatLog>>) {
                     let fail = body["input"]
                         .as_object()
                         .is_some_and(|input| input.values().any(|value| value == "fail"));
-                    log.lock().inputs.push(body["input"].clone());
+                    let count = {
+                        let mut log = log.lock();
+                        log.inputs.push(body["input"].clone());
+                        log.inputs.len()
+                    };
+                    if count == 2 {
+                        released.notify_one();
+                    }
                     async move {
                         use axum::response::IntoResponse;
                         if fail {
@@ -594,8 +615,20 @@ async fn chat_api() -> (String, std::sync::Arc<parking_lot::Mutex<ChatLog>>) {
         )
         .route(
             "/v1/tasks/{id}/events",
-            get(|| async {
-                "id: 1\nevent: daimyo.task.state.v1\ndata: {\"sequence\":1,\"type\":\"daimyo.task.state.v1\",\"data\":{\"state\":\"succeeded\"}}\n\n"
+            get({
+                let started = started.clone();
+                let released = released.clone();
+                move || {
+                    let started = started.clone();
+                    let released = released.clone();
+                    async move {
+                        if pending {
+                            started.notify_one();
+                            released.notified().await;
+                        }
+                        "id: 1\nevent: daimyo.task.state.v1\ndata: {\"sequence\":1,\"type\":\"daimyo.task.state.v1\",\"data\":{\"state\":\"succeeded\"}}\n\n"
+                    }
+                }
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -605,7 +638,7 @@ async fn chat_api() -> (String, std::sync::Arc<parking_lot::Mutex<ChatLog>>) {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    (format!("http://{address}"), log)
+    (format!("http://{address}"), log, started)
 }
 
 /// Runs `chat_from` against the mock with `script` as stdin.
@@ -657,6 +690,48 @@ async fn chat_scripts_two_messages_and_leaves() {
         vec![json!({"prompt": "hello"}), json!({"prompt": "second"})]
     );
     assert_eq!(log.closes, 0, "/quit leaves the session hot");
+}
+
+#[tokio::test]
+async fn chat_accepts_input_before_the_reply_finishes() {
+    use tokio::io::AsyncWriteExt;
+
+    let (server, log, started) = chat_api_with_pending(true).await;
+    let client = Client::new(ClientConfig {
+        server,
+        token: Some("token".to_owned()),
+        config_dir: None,
+    })
+    .unwrap();
+    let (mut input, reader) = tokio::io::duplex(1024);
+    let chat = tokio::spawn(async move {
+        daimyoctl::commands::chat_from(
+            &client,
+            "seven30/marrow/echo.say",
+            None,
+            None,
+            None,
+            None,
+            Format::Table,
+            reader,
+        )
+        .await
+    });
+    input.write_all(b"hello\n").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("reply stream starts");
+    input.write_all(b"second\n").await.unwrap();
+    input.shutdown().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), chat)
+        .await
+        .expect("second input reaches the running turn")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        log.lock().inputs,
+        vec![json!({"prompt": "hello"}), json!({"prompt": "second"})]
+    );
 }
 
 #[tokio::test]
