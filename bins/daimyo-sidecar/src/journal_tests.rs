@@ -1092,7 +1092,7 @@ async fn streaming_growth_and_shrink_restore_header_length_then_recapture() {
         std::fs::write(&file, b"increment").unwrap();
 
         let changing = file.clone();
-        crate::archive::on_next_file_read(move || {
+        crate::archive::on_next_file_read(&file, move || {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .append(growing)
@@ -1160,7 +1160,7 @@ async fn a_dirty_file_is_recaptured_even_when_its_stat_matches_the_baseline() {
     std::fs::write(&file, b"increment").unwrap();
     let baseline = std::fs::metadata(&file).unwrap();
     let changing = file.clone();
-    crate::archive::on_next_file_read(move || {
+    crate::archive::on_next_file_read(&file, move || {
         std::fs::OpenOptions::new()
             .append(true)
             .open(changing)?
@@ -1218,7 +1218,7 @@ async fn deleting_a_dirty_file_records_a_deletion_in_the_following_manifest() {
     journal.sync().await.unwrap();
     std::fs::write(&file, b"increment").unwrap();
     let changing = file.clone();
-    crate::archive::on_next_file_read(move || {
+    crate::archive::on_next_file_read(&file, move || {
         std::fs::OpenOptions::new()
             .append(true)
             .open(changing)?
@@ -1265,7 +1265,7 @@ async fn a_failed_recapture_manifest_put_keeps_the_file_dirty_for_the_next_sync(
     std::fs::write(&file, b"increment").unwrap();
     let baseline = std::fs::metadata(&file).unwrap();
     let changing = file.clone();
-    crate::archive::on_next_file_read(move || {
+    crate::archive::on_next_file_read(&file, move || {
         std::fs::OpenOptions::new()
             .append(true)
             .open(changing)?

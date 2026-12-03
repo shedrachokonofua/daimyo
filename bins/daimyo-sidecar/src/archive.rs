@@ -213,6 +213,8 @@ pub(crate) fn append_entry<W: Write>(
         inner: (&mut file).take(before.len()),
         remaining: before.len(),
         padded: false,
+        #[cfg(test)]
+        on_read: take_file_read_hook(path),
     };
     builder.append_data(&mut header, name, &mut reader)?;
     let changed = reader.padded
@@ -230,17 +232,17 @@ struct PaddedReader<R> {
     inner: R,
     remaining: u64,
     padded: bool,
+    /// A test's mutation to run before this file's first read.
+    #[cfg(test)]
+    on_read: Option<ReadMutation>,
 }
 
 impl<R: Read> Read for PaddedReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         #[cfg(test)]
-        NEXT_FILE_READ.with(|action| {
-            if let Some(action) = action.borrow_mut().take() {
-                action()?;
-            }
-            Ok::<_, io::Error>(())
-        })?;
+        if let Some(action) = self.on_read.take() {
+            action()?;
+        }
         let capacity = self.remaining.min(buffer.len() as u64) as usize;
         if capacity == 0 {
             return Ok(0);
@@ -261,17 +263,41 @@ impl<R: Read> Read for PaddedReader<R> {
 }
 
 #[cfg(test)]
-type ReadMutation = Box<dyn FnOnce() -> io::Result<()>>;
+type ReadMutation = Box<dyn FnOnce() -> io::Result<()> + Send>;
 
 #[cfg(test)]
 thread_local! {
-    static NEXT_FILE_READ: std::cell::RefCell<Option<ReadMutation>> = const { std::cell::RefCell::new(None) };
     static NEXT_FILE_OPEN: std::cell::RefCell<Option<ReadMutation>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Mutations tests queue for a file's next read, keyed by the file's path.
+/// Process-wide because packing runs on a blocking thread, not the test's;
+/// keyed by path so tests running in parallel never take each other's.
 #[cfg(test)]
-pub(crate) fn on_next_file_read(action: impl FnOnce() -> io::Result<()> + 'static) {
-    NEXT_FILE_READ.with(|pending| *pending.borrow_mut() = Some(Box::new(action)));
+static NEXT_FILE_READ: std::sync::Mutex<Vec<(std::path::PathBuf, ReadMutation)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Runs `action` just before the archiver next reads `path`.
+#[cfg(test)]
+pub(crate) fn on_next_file_read(
+    path: &Path,
+    action: impl FnOnce() -> io::Result<()> + Send + 'static,
+) {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    NEXT_FILE_READ
+        .lock()
+        .expect("the read hooks are not poisoned")
+        .push((path, Box::new(action)));
+}
+
+#[cfg(test)]
+fn take_file_read_hook(path: &Path) -> Option<ReadMutation> {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let mut pending = NEXT_FILE_READ
+        .lock()
+        .expect("the read hooks are not poisoned");
+    let index = pending.iter().position(|(queued, _)| *queued == path)?;
+    Some(pending.swap_remove(index).1)
 }
 
 fn same_file_state(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
