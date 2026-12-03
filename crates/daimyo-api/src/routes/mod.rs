@@ -179,7 +179,7 @@ fn authenticated_routes(
         // poll it while it waits, and audit every rule decision.
         .route(
             "/v1/tasks/{id}/tool-approvals",
-            post(tool_calls::park_tool_call),
+            tool_approval_body_limit(post(tool_calls::park_tool_call)),
         )
         .route(
             "/v1/tasks/{id}/tool-approvals/{approval}",
@@ -191,7 +191,7 @@ fn authenticated_routes(
         )
         .route(
             "/v1/sessions/{id}/tool-approvals",
-            post(tool_calls::park_session_tool_call),
+            tool_approval_body_limit(post(tool_calls::park_session_tool_call)),
         )
         .route(
             "/v1/sessions/{id}/tool-approvals/{approval}",
@@ -374,6 +374,46 @@ async fn file_body_problem(response: axum::response::Response) -> axum::response
     }
     let problem = Problem::new(ProblemKind::PayloadTooLarge)
         .with_detail("file request body exceeds the size limit")
+        .to_json();
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        [(header::CONTENT_TYPE, "application/problem+json")],
+        axum::Json(problem),
+    )
+        .into_response()
+}
+
+/// The park routes' body cap as a route layer (§9.4). The cap is the one
+/// axum applies by default, stated here so it is a decision rather than an
+/// accident: an approval is read by a person, and megabytes of arguments are
+/// not one (file content travels by the `$file` rules, §9.6). An oversize
+/// park answers a `payload-too-large` problem that says so, in place of the
+/// `Json` extractor's "failed to buffer the request body".
+fn tool_approval_body_limit<S>(route: MethodRouter<S>) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    route
+        .layer(DefaultBodyLimit::max(
+            daimyo_types::tool_policy::TOOL_APPROVAL_BODY_LIMIT,
+        ))
+        .layer(axum::middleware::map_response(tool_approval_body_problem))
+}
+
+async fn tool_approval_body_problem(
+    response: axum::response::Response,
+) -> axum::response::Response {
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+    if response.status() != StatusCode::PAYLOAD_TOO_LARGE {
+        return response;
+    }
+    let problem = Problem::new(ProblemKind::PayloadTooLarge)
+        .with_detail(format!(
+            "the tool approval request exceeds {} bytes: a call with arguments this large \
+             cannot be parked for approval",
+            daimyo_types::tool_policy::TOOL_APPROVAL_BODY_LIMIT
+        ))
         .to_json();
     (
         StatusCode::PAYLOAD_TOO_LARGE,
@@ -717,6 +757,58 @@ mod tests {
         assert!(
             unauthorized.is_empty(),
             "bearer-protected operations without a documented 401 or 403: {unauthorized:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_approval_park_refuses_an_oversize_body_with_a_problem() {
+        use daimyo_types::tool_policy::TOOL_APPROVAL_BODY_LIMIT;
+        async fn park(
+            crate::extract::Json(body): crate::extract::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({ "tool": body["tool"] }))
+        }
+        let app = Router::new().route(
+            "/v1/sessions/{id}/tool-approvals",
+            tool_approval_body_limit(post(park)),
+        );
+        let request = |args: String| {
+            Request::post("/v1/sessions/s/tool-approvals")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "tool": "device_write_file", "args": { "content": args } })
+                        .to_string(),
+                ))
+                .unwrap()
+        };
+        let small = app
+            .clone()
+            .oneshot(request("a".repeat(1024)))
+            .await
+            .unwrap();
+        assert_eq!(small.status(), StatusCode::OK);
+        let large = app
+            .oneshot(request("a".repeat(TOOL_APPROVAL_BODY_LIMIT)))
+            .await
+            .unwrap();
+        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            large.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        let problem: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(large.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(problem["status"], 413);
+        assert_eq!(
+            problem["type"],
+            "https://daimyo.home.shdr.ch/errors/payload-too-large"
+        );
+        let detail = problem["detail"].as_str().unwrap();
+        assert!(detail.contains("cannot be parked for approval"), "{detail}");
+        assert!(
+            detail.contains(&TOOL_APPROVAL_BODY_LIMIT.to_string()),
+            "{detail}"
         );
     }
 

@@ -1631,6 +1631,7 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 | Workspace volume | 2 GiB | 20 GiB |
 | Approval timeout | 72 h | 30 d |
 | Tool approval timeout | 10 min | the task's deadline |
+| Tool approval park request body (arguments included) | — | 2 MiB (413 `payload-too-large`; the sidecar refuses the call before sending it) |
 | Outcome iterations | 3 | 10 |
 | Outcome rubric | — | 64 KiB |
 | Workflow run timeout | 24 h | 30 d |

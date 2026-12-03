@@ -861,6 +861,44 @@ async fn an_unaudited_person_allow_is_refused() {
     assert!(upstream.calls.lock().await.is_empty());
 }
 
+/// An `ask` call whose arguments are too large to park is refused with that
+/// reason, not parked and not forwarded (§9.4).
+#[tokio::test]
+async fn an_ask_with_oversize_arguments_is_refused_with_the_reason() {
+    let api = Api::new(Duration::from_secs(60));
+    let upstream = Arc::new(Upstream::default());
+    let api_url = spawn_api(api.clone()).await;
+    let mcp_url = spawn_upstream(upstream.clone()).await;
+    let (policies, tools) = policies(
+        Vec::new(),
+        Some(vec![entry("desktop_open", ToolPolicy::Ask)]),
+    );
+    let _running = start(grants(&mcp_url, &api_url, policies, tools)).await;
+    let content = "a".repeat(daimyo_types::tool_policy::TOOL_APPROVAL_BODY_LIMIT);
+    let refused = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "tools/call",
+        "params": { "name": "desktop_open", "arguments": { "content": content } },
+    }))
+    .await;
+    assert_eq!(
+        refused["error"]["code"],
+        json!(crate::mcp::TOOL_POLICY_UNAVAILABLE),
+        "{}",
+        refused["error"]
+    );
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(
+            "tool 'desktop_open' was refused: the approval request was rejected: 413 payload too large"
+        ),
+        "{message}"
+    );
+    assert!(api.approvals.lock().await.is_empty(), "nothing was parked");
+    assert!(upstream.calls.lock().await.is_empty());
+}
+
 /// POSTs one built-in call to the decision port, as Claude Code's hook does,
 /// and reads the decision.
 async fn builtin(tool: &str) -> Value {

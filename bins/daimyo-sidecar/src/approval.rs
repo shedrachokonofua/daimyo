@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
-use daimyo_types::tool_policy::ToolDecision;
+use daimyo_types::tool_policy::{TOOL_APPROVAL_BODY_LIMIT, ToolDecision};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -129,6 +129,14 @@ impl ApprovalApi {
         });
         if let Some((generation, native_id)) = background {
             body["backgroundJob"] = json!({ "id": native_id, "generation": generation });
+        }
+        // An oversize park is refused here, before megabytes of arguments
+        // are uploaded only for the API to answer 413.
+        let size = serde_json::to_vec(&body)
+            .map_err(|_| ApprovalError::Shape)?
+            .len();
+        if size > TOOL_APPROVAL_BODY_LIMIT {
+            return Err(ApprovalError::TooLarge { size: Some(size) });
         }
         let response = self
             .post(&format!("{}tool-approvals", self.root()), &body)
@@ -250,6 +258,8 @@ impl ApprovalApi {
             Ok(response)
         } else if response.status() == reqwest::StatusCode::CONFLICT {
             Err(ApprovalError::NoRunningTurn)
+        } else if response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            Err(ApprovalError::TooLarge { size: None })
         } else {
             Err(ApprovalError::Status(response.status().as_u16()))
         }
@@ -268,9 +278,31 @@ pub enum ApprovalError {
     /// The task or session has no running turn to receive the call.
     #[error("the approval API answered 409: session/task has no running turn")]
     NoRunningTurn,
+    /// The request is over [`TOOL_APPROVAL_BODY_LIMIT`]: refused before it
+    /// was sent (`size` is the request's JSON size), or answered 413 by the
+    /// API or something in front of it.
+    #[error("{}", too_large(*.size))]
+    TooLarge {
+        /// Bytes of JSON the request came to, when the sidecar measured it.
+        size: Option<usize>,
+    },
     /// The API's answer was not the shape the sidecar reads.
     #[error("the approval API's answer was not the expected shape")]
     Shape,
+}
+
+/// The agent-facing text of [`ApprovalError::TooLarge`]. It names sizes
+/// only, never the arguments.
+fn too_large(size: Option<usize>) -> String {
+    let request = match size {
+        Some(size) => format!("the call's arguments make a {size}-byte request"),
+        None => "the call's arguments are too large".to_owned(),
+    };
+    format!(
+        "the approval request was rejected: 413 payload too large ({request}; an approval \
+         carries at most {TOOL_APPROVAL_BODY_LIMIT} bytes). Pass large content as a file, \
+         not inline in the arguments"
+    )
 }
 
 impl ApprovalError {
@@ -282,7 +314,9 @@ impl ApprovalError {
         match self {
             ApprovalError::Transport(err) => !err.is_decode(),
             ApprovalError::Status(code) => *code >= 500,
-            ApprovalError::NoRunningTurn | ApprovalError::Shape => false,
+            ApprovalError::NoRunningTurn
+            | ApprovalError::TooLarge { .. }
+            | ApprovalError::Shape => false,
         }
     }
 }
@@ -457,6 +491,60 @@ mod tests {
         for secret in ["private problem body", "private argument", TOKEN] {
             assert!(!debug.contains(secret));
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_oversize_park_is_refused_before_it_is_sent() {
+        let requests = Requests::default();
+        let app = axum::Router::new()
+            .route("/v1/sessions/{session}/tool-approvals", post(record))
+            .with_state(requests.clone());
+        let (upstream, server) = spawn(app).await;
+        let api = ApprovalApi::from_grants(&grants(upstream)).unwrap();
+        let args = json!({"content": "private".repeat(TOOL_APPROVAL_BODY_LIMIT / 7 + 1)});
+        let error = api
+            .park(Some("devices"), "device_write_file", &args, "ask", 60, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ApprovalError::TooLarge { size: Some(size) } if size > TOOL_APPROVAL_BODY_LIMIT)
+        );
+        assert!(!error.is_transient());
+        let text = error.to_string();
+        assert!(
+            text.starts_with("the approval request was rejected: 413 payload too large"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("at most {TOOL_APPROVAL_BODY_LIMIT} bytes")),
+            "{text}"
+        );
+        assert!(!text.contains("private"));
+        assert!(requests.lock().await.is_empty(), "nothing was uploaded");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_413_answer_reports_the_request_as_too_large() {
+        let app = axum::Router::new().route(
+            "/v1/sessions/{session}/tool-approvals",
+            post(|| async { StatusCode::PAYLOAD_TOO_LARGE }),
+        );
+        let (upstream, server) = spawn(app).await;
+        let api = ApprovalApi::from_grants(&grants(upstream)).unwrap();
+        let error = api
+            .park(None, "read", &json!({}), "ask", 60, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApprovalError::TooLarge { size: None }));
+        assert!(!error.is_transient());
+        assert!(
+            error
+                .to_string()
+                .starts_with("the approval request was rejected: 413 payload too large"),
+            "{error}"
+        );
         server.abort();
     }
 }

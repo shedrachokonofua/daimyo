@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use daimyo_sidecar::files::{Broker, FileRoots, FilesClient, Plan};
 use daimyo_sidecar::journal::{BatchVerdict, Journal, ToolAnnotationStore};
-use daimyo_sidecar::mcp::{Parked, audit, park};
+use daimyo_sidecar::mcp::{ParkStart, Parked, audit, park_start, park_wait};
 use daimyo_types::contract::{AgentEvent, DeltaKind as ContractDeltaKind};
 use daimyo_types::crd::GitAccess;
 use daimyo_types::git_pattern::RepoPattern;
@@ -360,22 +360,51 @@ impl PolicyHook for Policy {
                 PolicyVerdict::Deny(format!("denied by policy ({})", decision.policy))
             }
             ToolDecision::Ask => {
+                // The park request is made here, not in the spawned wait:
+                // molecule's approval control is a bare `approved` flag, so
+                // a refusal sent through it reaches the model as "approval
+                // denied" whatever happened. A call the API would not park
+                // (or already allows for the session) is decided now, and a
+                // refusal carries its reason as the `Deny` text.
+                let pending = match park_start(
+                    &policy,
+                    server.as_deref(),
+                    &tool,
+                    &args,
+                    &decision.policy,
+                    background.as_ref(),
+                )
+                .await
+                {
+                    ParkStart::Settled(Parked::Allow) => return Ok(PolicyVerdict::Allow),
+                    ParkStart::Settled(parked) => {
+                        return Ok(PolicyVerdict::Deny(refusal(&tool, &parked)));
+                    }
+                    ParkStart::Pending(pending) => pending,
+                };
                 let id = format!("approval-{}", call.id);
                 let control = self.control.clone();
                 let approval = id.clone();
                 tokio::spawn(async move {
-                    let approved = matches!(
-                        park(
-                            &policy,
-                            server.as_deref(),
-                            &tool,
-                            &args,
-                            &decision.policy,
-                            background.as_ref()
-                        )
-                        .await,
-                        Parked::Allow
-                    );
+                    let parked = park_wait(
+                        &policy,
+                        server.as_deref(),
+                        &tool,
+                        &pending,
+                        background.as_ref(),
+                    )
+                    .await;
+                    let approved = matches!(parked, Parked::Allow);
+                    if !approved {
+                        // The control below cannot carry this; the log is
+                        // the only place the reason survives.
+                        tracing::warn!(
+                            tool = %tool,
+                            approval = %approval,
+                            reason = %refusal(&tool, &parked),
+                            "a parked tool call was not approved; molecule reports it as \"approval denied\""
+                        );
+                    }
                     control
                         .send_for_job(
                             background,
@@ -389,6 +418,19 @@ impl PolicyHook for Policy {
                 PolicyVerdict::Ask(id)
             }
         })
+    }
+}
+
+/// Why a parked `ask` did not allow `tool`, in the words the sidecar's MCP
+/// proxy answers the same outcomes with (`daimyo_sidecar::mcp`): a person's
+/// denial with their note, an expiry, or a call that could not be parked or
+/// polled and failed closed.
+fn refusal(tool: &str, parked: &Parked) -> String {
+    match parked {
+        Parked::Allow => format!("tool '{tool}' was allowed"),
+        Parked::Deny(note) => format!("tool '{tool}' was denied: {note}"),
+        Parked::Expired(reason) => reason.clone(),
+        Parked::Unavailable(reason) => format!("tool '{tool}' was refused: {reason}"),
     }
 }
 
@@ -1537,52 +1579,258 @@ mod tests {
     use molecule_mcp::{GrantedTool, MCP_SEARCH_MAX, search_tools as search};
 
     use super::*;
+    use axum::http::StatusCode;
     use daimyo_types::grants::SecretString;
+
+    /// A fake Daimyo API for the approval routes: every POST is recorded;
+    /// a park answers `park_status` with `park`, an audit answers `{}`, and
+    /// a poll answers `poll`.
+    struct FakeApprovals {
+        address: std::net::SocketAddr,
+        posts: Arc<Mutex<Vec<Value>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl FakeApprovals {
+        async fn spawn(park_status: StatusCode, park: Value, poll: Value) -> Self {
+            let posts = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let requests = posts.clone();
+            let app = axum::Router::new().route(
+                "/{*path}",
+                axum::routing::post(
+                    move |uri: axum::http::Uri, axum::Json(body): axum::Json<Value>| {
+                        let requests = requests.clone();
+                        let park = park.clone();
+                        async move {
+                            requests.lock().await.push(body);
+                            if uri.path().ends_with("/tool-approvals") {
+                                (park_status, axum::Json(park))
+                            } else {
+                                (StatusCode::OK, axum::Json(serde_json::json!({})))
+                            }
+                        }
+                    },
+                )
+                .get(move || {
+                    let poll = poll.clone();
+                    async move { axum::Json(poll) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self {
+                address,
+                posts,
+                server,
+            }
+        }
+
+        /// A session's grants file whose API grant is this fake, with
+        /// `harness` as its harness policies.
+        fn grants(
+            &self,
+            harness: Vec<daimyo_types::tool_policy::ToolPolicyEntry>,
+        ) -> daimyo_types::grants::GrantsFile {
+            use daimyo_types::tool_policy::{ToolPolicies, ToolPolicyContext};
+            let session = daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap();
+            let mut file = daimyo_types::grants::GrantsFile::new(
+                daimyo_types::workload::Workload::Session(session),
+                vec![IssuedGrant::DaimyoApi {
+                    name: "api".to_owned(),
+                    upstream: format!("http://{}/", self.address).parse().unwrap(),
+                    token: SecretString::new("token"),
+                }],
+            );
+            file.tool_policies = Some(ToolPolicies {
+                org: Vec::new(),
+                harness,
+                approval_timeout_secs: 60,
+                context: ToolPolicyContext {
+                    org: "qa".to_owned(),
+                    project: "test".to_owned(),
+                    agent: "agent".to_owned(),
+                    id: "01J9Z8GYB2M3N4P5Q6R7S8T9V0".to_owned(),
+                    workload_kind: daimyo_types::workload::WorkloadKind::Session,
+                    session: Some("01J9Z8GYB2M3N4P5Q6R7S8T9V0".to_owned()),
+                },
+            });
+            file
+        }
+
+        /// A policy over this fake that asks before every `bash` call.
+        fn asking_policy(&self) -> (Policy, RunControl) {
+            use daimyo_types::tool_policy::{ToolPolicy, ToolPolicyEntry};
+            let file = self.grants(vec![ToolPolicyEntry {
+                name: "bash".to_owned(),
+                policy: ToolPolicy::Ask,
+                when: None,
+            }]);
+            let controls = RunControl::new();
+            (
+                Policy::new(Arc::new(GrantsCell::new(file)), controls.clone()),
+                controls,
+            )
+        }
+    }
+
+    fn bash_call(args_json: String) -> ToolCall {
+        ToolCall {
+            id: "call-1".to_owned(),
+            name: "bash".to_owned(),
+            args_json,
+        }
+    }
+
+    /// The approval control a pending `ask` resolves with.
+    async fn next_approval(controls: &RunControl) -> ApprovalPayload {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(Control::Approval(approval)) = controls.poll().await.pop() {
+                    return approval;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the ask resolves")
+    }
+
+    /// The production failure: the API answers the park 413. The model must
+    /// see that, not "approval denied" (which molecule prints for every
+    /// `approved: false` control).
+    #[tokio::test]
+    async fn an_ask_the_api_will_not_park_is_denied_with_the_reason() {
+        let api = FakeApprovals::spawn(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::json!({"detail": "private problem body"}),
+            Value::Null,
+        )
+        .await;
+        let (policy, controls) = api.asking_policy();
+        let verdict = policy.check(&bash_call("{}".to_owned())).await.unwrap();
+        let PolicyVerdict::Deny(reason) = verdict else {
+            panic!("expected a denial carrying the reason, got {verdict:?}");
+        };
+        assert!(
+            reason.starts_with(
+                "tool 'bash' was refused: the approval request was rejected: 413 payload too large"
+            ),
+            "{reason}"
+        );
+        assert!(!reason.contains("private problem body"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            controls.poll().await.is_empty(),
+            "no approval control follows a refusal"
+        );
+        api.server.abort();
+    }
+
+    /// Arguments over the approval body limit never leave the runner.
+    #[tokio::test]
+    async fn an_ask_with_oversize_arguments_is_denied_before_it_is_sent() {
+        let api = FakeApprovals::spawn(StatusCode::OK, Value::Null, Value::Null).await;
+        let (policy, _controls) = api.asking_policy();
+        let content = "a".repeat(daimyo_types::tool_policy::TOOL_APPROVAL_BODY_LIMIT);
+        let args = serde_json::json!({ "command": content }).to_string();
+        let verdict = policy.check(&bash_call(args)).await.unwrap();
+        let PolicyVerdict::Deny(reason) = verdict else {
+            panic!("expected a denial carrying the reason, got {verdict:?}");
+        };
+        assert!(
+            reason.starts_with(
+                "tool 'bash' was refused: the approval request was rejected: 413 payload too large"
+            ),
+            "{reason}"
+        );
+        assert!(reason.len() < 512, "the reason never echoes the arguments");
+        assert!(api.posts.lock().await.is_empty());
+        api.server.abort();
+    }
+
+    /// A prior `allow_session` resolution allows the call outright.
+    #[tokio::test]
+    async fn an_ask_a_session_allow_covers_is_allowed_without_a_control() {
+        let api = FakeApprovals::spawn(
+            StatusCode::OK,
+            serde_json::json!({"allowed": true}),
+            Value::Null,
+        )
+        .await;
+        let (policy, controls) = api.asking_policy();
+        assert_eq!(
+            policy.check(&bash_call("{}".to_owned())).await.unwrap(),
+            PolicyVerdict::Allow
+        );
+        assert!(controls.poll().await.is_empty());
+        let posts = api.posts.lock().await;
+        assert_eq!(posts.len(), 2, "the park and its audit");
+        assert_eq!(posts[1]["policy"], "session-allow");
+        api.server.abort();
+    }
+
+    /// Once a call is parked, molecule's control carries only `approved`: a
+    /// person's denial and an expiry both resolve it `false`.
+    #[tokio::test]
+    async fn a_parked_ask_resolves_false_when_denied_or_expired() {
+        for poll in [
+            serde_json::json!({"id": "approval-1", "state": "resolved", "decision": "deny", "note": "not now"}),
+            serde_json::json!({"id": "approval-1", "state": "expired"}),
+        ] {
+            let api = FakeApprovals::spawn(
+                StatusCode::OK,
+                serde_json::json!({"approvalId": "approval-1", "allowed": false}),
+                poll,
+            )
+            .await;
+            let (policy, controls) = api.asking_policy();
+            let verdict = policy.check(&bash_call("{}".to_owned())).await.unwrap();
+            assert_eq!(verdict, PolicyVerdict::Ask("approval-call-1".to_owned()));
+            let approval = next_approval(&controls).await;
+            assert_eq!(approval.id, "approval-call-1");
+            assert!(!approval.approved);
+            api.server.abort();
+        }
+    }
+
+    #[test]
+    fn refusals_read_as_the_sidecar_proxy_words_them() {
+        assert_eq!(
+            refusal("bash", &Parked::Deny("not now".to_owned())),
+            "tool 'bash' was denied: not now"
+        );
+        assert_eq!(
+            refusal(
+                "bash",
+                &Parked::Expired(
+                    "approval expired: no decision before the approval timeout".to_owned()
+                )
+            ),
+            "approval expired: no decision before the approval timeout"
+        );
+        assert_eq!(
+            refusal(
+                "bash",
+                &Parked::Unavailable("the approval API answered 503".to_owned())
+            ),
+            "tool 'bash' was refused: the approval API answered 503"
+        );
+    }
 
     #[tokio::test]
     async fn background_policy_audits_and_approvals_keep_the_native_origin() {
-        use daimyo_types::tool_policy::{
-            ToolPolicies, ToolPolicy, ToolPolicyContext, ToolPolicyEntry,
-        };
-        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let requests = captured.clone();
-        let app = axum::Router::new().route(
-            "/{*path}",
-            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
-                let requests = requests.clone();
-                async move {
-                    requests.lock().await.push(body);
-                    axum::Json(serde_json::json!({"allowed": true}))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let session = daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap();
-        let mut file = daimyo_types::grants::GrantsFile::new(
-            daimyo_types::workload::Workload::Session(session),
-            vec![IssuedGrant::DaimyoApi {
-                name: "api".to_owned(),
-                upstream: format!("http://{address}/").parse().unwrap(),
-                token: SecretString::new("token"),
-            }],
-        );
-        file.tool_policies = Some(ToolPolicies {
-            org: Vec::new(),
-            harness: Vec::new(),
-            approval_timeout_secs: 60,
-            context: ToolPolicyContext {
-                org: "qa".to_owned(),
-                project: "test".to_owned(),
-                agent: "agent".to_owned(),
-                id: "01J9Z8GYB2M3N4P5Q6R7S8T9V0".to_owned(),
-                workload_kind: daimyo_types::workload::WorkloadKind::Session,
-                session: Some("01J9Z8GYB2M3N4P5Q6R7S8T9V0".to_owned()),
-            },
-        });
+        use daimyo_types::tool_policy::{ToolPolicy, ToolPolicyEntry};
+        let api = FakeApprovals::spawn(
+            StatusCode::OK,
+            serde_json::json!({"approvalId": "approval-1", "allowed": false}),
+            serde_json::json!({"id": "approval-1", "state": "resolved", "decision": "allow_once"}),
+        )
+        .await;
+        let captured = api.posts.clone();
+        let mut file = api.grants(Vec::new());
         let grants = Arc::new(GrantsCell::new(file.clone()));
         let controls = RunControl::new();
         let policy = Policy::new(grants.clone(), controls.clone());
@@ -1645,7 +1893,7 @@ mod tests {
         assert!(requests.len() >= 2);
         assert!(requests.iter().all(|body| body["backgroundJob"]
             == serde_json::json!({"generation": "generation-1", "id": "job-1"})));
-        server.abort();
+        api.server.abort();
     }
 
     /// A fake Streamable-HTTP MCP server and what it saw.

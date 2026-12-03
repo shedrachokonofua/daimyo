@@ -24,6 +24,13 @@ use crate::workload::WorkloadKind;
 /// denies after it, while the task keeps running.
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u32 = 600;
 
+/// The largest body a tool-approval park request may carry (§9.4): the whole
+/// JSON document, arguments included. A person reads the arguments to decide,
+/// so megabytes of them are not an approval; file content travels by the
+/// `$file` rules instead (§9.6). The API refuses a larger body with 413 and
+/// the sidecar refuses to send one.
+pub const TOOL_APPROVAL_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
 /// The harness built-in tool groups a policy may name (§6.3, §9.4).
 pub const BUILTIN_GROUPS: [&str; 3] = ["bash", "files", "web"];
 

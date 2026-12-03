@@ -184,6 +184,7 @@ pub struct AuditToolCallRequest {
         (status = 403, description = "The token is not this task's.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
         (status = 409, description = "The task has ended.", body = crate::dto::ProblemDoc),
+        (status = 413, description = "The request, arguments included, is over the 2 MiB an approval may carry.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -213,6 +214,7 @@ pub async fn park_tool_call(
         (status = 403, description = "The token is not this session's.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
         (status = 409, description = "The session has no running turn.", body = crate::dto::ProblemDoc),
+        (status = 413, description = "The request, arguments included, is over the 2 MiB an approval may carry.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

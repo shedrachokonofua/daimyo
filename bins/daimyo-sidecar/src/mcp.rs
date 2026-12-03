@@ -344,8 +344,47 @@ pub async fn park(
     label: &str,
     background: Option<&(String, String)>,
 ) -> Parked {
+    match park_start(policy, server, tool, args, label, background).await {
+        ParkStart::Settled(parked) => parked,
+        ParkStart::Pending(pending) => park_wait(policy, server, tool, &pending, background).await,
+    }
+}
+
+/// An `ask` call parked on an approval nobody has resolved yet (§9.4).
+pub struct PendingApproval {
+    /// The approval the call is parked on.
+    approval: String,
+    /// When the sidecar stops polling it.
+    deadline: std::time::Instant,
+}
+
+/// What asking the API to park one `ask` call produced (§9.4).
+pub enum ParkStart {
+    /// The call is decided without a person: a prior `allow_session`
+    /// resolution covers it, or it could not be parked and fails closed.
+    Settled(Parked),
+    /// The call waits on a person; [`park_wait`] reads the resolution.
+    Pending(PendingApproval),
+}
+
+/// Asks the API to park one `ask` call, without waiting for a person (§9.4).
+///
+/// [`park`] is this followed by [`park_wait`]. A caller that cannot carry
+/// [`park`]'s reason to the agent once it is waiting (the Molecule runtime's
+/// approval control is a bare yes or no) calls the two itself, so a call the
+/// API would not park is refused with its reason before any wait begins.
+pub async fn park_start(
+    policy: &std::sync::Arc<crate::policy::PolicyState>,
+    server: Option<&str>,
+    tool: &str,
+    args: &Value,
+    label: &str,
+    background: Option<&(String, String)>,
+) -> ParkStart {
     let Some(api) = &policy.api else {
-        return Parked::Unavailable("the task has no Daimyo API grant".to_owned());
+        return ParkStart::Settled(Parked::Unavailable(
+            "the task has no Daimyo API grant".to_owned(),
+        ));
     };
     let timeout = policy.gate.approval_timeout();
     let deadline = std::time::Instant::now() + timeout + PARK_GRACE;
@@ -362,26 +401,44 @@ pub async fn park(
     {
         // A prior `allow_session` resolution covers the call.
         Ok(None) => {
-            return if audit(
-                policy,
-                server,
-                tool,
-                "session-allow",
-                daimyo_types::tool_policy::ToolDecision::Allow,
-                background,
-            )
-            .await
-            {
-                Parked::Allow
-            } else {
-                Parked::Unavailable("the decision could not be audited".to_owned())
-            };
+            return ParkStart::Settled(
+                if audit(
+                    policy,
+                    server,
+                    tool,
+                    "session-allow",
+                    daimyo_types::tool_policy::ToolDecision::Allow,
+                    background,
+                )
+                .await
+                {
+                    Parked::Allow
+                } else {
+                    Parked::Unavailable("the decision could not be audited".to_owned())
+                },
+            );
         }
         Ok(Some(id)) => id,
-        Err(err) => return Parked::Unavailable(err.to_string()),
+        Err(err) => return ParkStart::Settled(Parked::Unavailable(err.to_string())),
     };
     tracing::info!(server = server.unwrap_or("<builtin>"), tool, approval = %approval, "parked a tool call on an approval");
-    let poll = match api.poll(&approval, deadline).await {
+    ParkStart::Pending(PendingApproval { approval, deadline })
+}
+
+/// Waits for the resolution of a call [`park_start`] parked, and audits it
+/// (§9.4).
+pub async fn park_wait(
+    policy: &std::sync::Arc<crate::policy::PolicyState>,
+    server: Option<&str>,
+    tool: &str,
+    pending: &PendingApproval,
+    background: Option<&(String, String)>,
+) -> Parked {
+    let Some(api) = &policy.api else {
+        return Parked::Unavailable("the task has no Daimyo API grant".to_owned());
+    };
+    let PendingApproval { approval, deadline } = pending;
+    let poll = match api.poll(approval, *deadline).await {
         Ok(poll) => poll,
         Err(err) => return Parked::Unavailable(err.to_string()),
     };
