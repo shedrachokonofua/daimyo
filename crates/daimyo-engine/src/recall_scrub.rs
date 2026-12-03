@@ -195,7 +195,7 @@ fn scrub_bearer_tokens(input: &str) -> String {
     while i + 7 <= len {
         let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         if boundary
-            && input[i..i + 6].eq_ignore_ascii_case("bearer")
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
             && matches!(bytes[i + 6], b' ' | b'\t')
         {
             let mut tok_start = i + 7;
@@ -229,6 +229,10 @@ fn scrub_prefixed_and_jwt_tokens(input: &str) -> String {
     let mut i = 0;
     let mut last = 0;
     while i < len {
+        if !bytes[i].is_ascii() {
+            i += 1;
+            continue;
+        }
         let boundary = i == 0 || !is_word_char(bytes[i - 1]);
         if boundary {
             if let Some(end) = match_jwt(input, i) {
@@ -366,6 +370,10 @@ fn scrub_kv_secrets(input: &str) -> String {
     let mut last = 0;
 
     while i < len {
+        if !bytes[i].is_ascii() {
+            i += 1;
+            continue;
+        }
         let boundary = i == 0 || !is_key_char(bytes[i - 1]);
         if !boundary {
             i += 1;
@@ -373,7 +381,8 @@ fn scrub_kv_secrets(input: &str) -> String {
         }
         let mut matched_key_end = None;
         for key in KEYS {
-            if i + key.len() <= len && input[i..i + key.len()].eq_ignore_ascii_case(key) {
+            if i + key.len() <= len && bytes[i..i + key.len()].eq_ignore_ascii_case(key.as_bytes())
+            {
                 let after = i + key.len();
                 // Ensure the key ends on a boundary (not part of a longer identifier).
                 if after < len && is_key_char(bytes[after]) {
@@ -590,6 +599,20 @@ mod tests {
         assert!(fenced.ends_with("</untrusted_tool_result>"));
         assert_eq!(fenced.matches("</untrusted_tool_result>").count(), 1);
         assert!(fenced.contains("</untrusted-tool-result>"));
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_without_panicking() {
+        let sample = "中文说明：Authorization: Bearer secret_token_12345 — 密钥：password=\"秘密🔑\\中\" \
+             以及 sk-proj-1234567890abcdef1234567890 和 \
+             eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U 🚀";
+        let scrubbed = scrub_secrets(sample);
+        assert!(scrubbed.contains("中文说明：Authorization: Bearer [REDACTED]"));
+        assert!(scrubbed.contains("password=\"[REDACTED]\""));
+        assert!(!scrubbed.contains("secret_token_12345"));
+        assert!(!scrubbed.contains("sk-proj-"));
+        assert!(!scrubbed.contains("eyJhbGci"));
+        assert!(scrubbed.ends_with("🚀"));
     }
 
     #[test]
