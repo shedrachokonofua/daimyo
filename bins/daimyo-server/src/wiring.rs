@@ -45,7 +45,8 @@ fn broker_config(config: &Config) -> Result<BrokerConfig, Error> {
     // Written into every grants file that carries a policy block, so the
     // sidecar and the API agree on when an `ask` approval denies (§9.4).
     .with_tool_approval_timeout(config.tool_policies.approval_timeout_secs);
-    broker.call_deadline_default = EngineConfig::default().deadline_default;
+    let (deadline_default, _) = config.deadlines.resolve().map_err(Error::Usage)?;
+    broker.call_deadline_default = deadline_default;
     broker.agent_call_limits = config.agent_calls;
     broker.deskplane_release_url = config.deskplane_release_url.clone();
     broker.git_admin_token_secret = config.git.admin_token_secret.clone();
@@ -142,7 +143,10 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         daimyo_archive::ObjectStores::new(&storage),
     ));
 
+    let (deadline_default, deadline_max) = config.deadlines.resolve().map_err(Error::Usage)?;
     let engine_cfg = EngineConfig {
+        deadline_default,
+        deadline_max,
         poll_interval: work_backstop,
         agent_call_limits: config.agent_calls,
         sidecar_image: config.launcher.sidecar_image.clone(),
@@ -954,7 +958,10 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
                     endpoint: req.endpoint,
                     idempotency_key: req.idempotency_key,
                     trigger: req.trigger,
-                    deadline: None,
+                    deadline: req
+                        .deadline
+                        .filter(|d| !d.is_zero())
+                        .map(|d| d.min(self.deps.cfg.deadline_max)),
                     request_id: None,
                     files: Vec::new(),
                     outcome: None,

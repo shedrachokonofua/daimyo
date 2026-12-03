@@ -296,6 +296,7 @@ async fn start_runner_task(
                 trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
                 model: None,
                 reasoning_effort: None,
+                deadline: spec.timeout.map(|timeout| timeout.to_std()),
             },
         )
         .await
@@ -583,6 +584,7 @@ async fn start_agent(
                 trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
                 model: model.clone(),
                 reasoning_effort: reasoning_effort.clone(),
+                deadline: None,
             },
         )
         .await?;

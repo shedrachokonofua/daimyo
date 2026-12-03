@@ -76,11 +76,6 @@ const DREAMER_MAX_TURNS: u32 = 2000;
 /// a store with a week of conversations to read.
 const DREAMER_DEADLINE: &str = "4h";
 
-/// How long one script workflow runner job may run. The workflow's own
-/// `spec.timeout` bounds the run; matching the engine's 8h `deadline_max`
-/// stops the 1h default operation deadline from cutting long workflows short.
-const RUNNER_DEADLINE: &str = "8h";
-
 /// Whether `name` is the name of a platform agent. Such names are reserved:
 /// an `Agent` cannot use them.
 pub fn is_platform_agent(name: &str) -> bool {
@@ -102,7 +97,8 @@ pub fn is_memory_agent(name: &str) -> bool {
 /// grants: the runner reaches the Daimyo API through the sidecar's contract
 /// environment, and every agent call it makes runs under the workflow run's
 /// own principal, not the runner's.
-pub fn runner_spec(image: &str) -> AgentSpec {
+pub fn runner_spec(image: &str, deadline: std::time::Duration) -> AgentSpec {
+    let deadline_secs = deadline.as_secs().max(1);
     AgentSpec {
         trust: Default::default(),
         project: ProjectName::new(PLATFORM_PROJECT).expect("platform project name is valid"),
@@ -115,7 +111,7 @@ pub fn runner_spec(image: &str) -> AgentSpec {
             name: OperationName::new(RUNNER_OPERATION).expect("job is a valid operation name"),
             input_schema: Some(SchemaRef::Inline(FreeformJson(runner_input_schema()))),
             output_schema: Some(SchemaRef::Inline(FreeformJson(json!({})))),
-            deadline: Some(Duration::parse(RUNNER_DEADLINE).expect("the deadline parses")),
+            deadline: Some(Duration::from_secs(deadline_secs)),
             prompt_template: None,
             harness: None,
         }],
@@ -529,13 +525,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runner_spec_sets_eight_hour_operation_deadline() {
-        let spec = runner_spec("registry.example/workflow-runner@sha256:0000");
+    fn runner_spec_sets_configured_operation_deadline() {
+        let twenty_four_hours = std::time::Duration::from_secs(24 * 3600);
+        let spec = runner_spec(
+            "registry.example/workflow-runner@sha256:0000",
+            twenty_four_hours,
+        );
         assert_eq!(spec.operations.len(), 1);
         assert_eq!(spec.operations[0].name.as_str(), RUNNER_OPERATION);
         assert_eq!(
             spec.operations[0].deadline,
-            Some(Duration::parse(RUNNER_DEADLINE).expect("valid runner deadline"))
+            Some(Duration::from_secs(24 * 3600))
         );
     }
 }

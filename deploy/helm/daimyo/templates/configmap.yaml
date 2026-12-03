@@ -204,6 +204,15 @@ data:
     approvalTimeoutSecs = {{ . }}
     {{- end }}
     {{- end }}
+    {{- with .Values.config.deadlines }}
+    [deadlines]
+    {{- with .default }}
+    default = {{ . | quote }}
+    {{- end }}
+    {{- with .max }}
+    max = {{ . | quote }}
+    {{- end }}
+    {{- end }}
     {{- with .Values.config.memory }}
     [memory]
     {{- with .embeddingModel }}

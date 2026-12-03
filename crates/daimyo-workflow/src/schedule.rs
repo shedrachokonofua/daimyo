@@ -583,6 +583,7 @@ async fn start_run(
                     trigger,
                     model: None,
                     reasoning_effort: None,
+                    deadline: None,
                 },
             )
             .await

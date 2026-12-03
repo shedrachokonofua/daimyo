@@ -49,6 +49,16 @@ impl Duration {
         Ok(Self(StdDuration::from_secs(seconds)))
     }
 
+    /// Builds a duration from whole seconds.
+    pub const fn from_secs(secs: u64) -> Self {
+        Self(StdDuration::from_secs(secs))
+    }
+
+    /// The duration as a standard-library [`StdDuration`].
+    pub const fn to_std(&self) -> StdDuration {
+        self.0
+    }
+
     /// The duration in seconds.
     pub fn as_secs(&self) -> u64 {
         self.0.as_secs()

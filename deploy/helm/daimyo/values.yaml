@@ -380,6 +380,13 @@ config:
   # -- Tool permission policies (spec §9.4). Empty keeps the server defaults.
   toolPolicies: {}
     # approvalTimeoutSecs: 600
+  # -- Task and workflow-runner deadline defaults and ceilings (spec §17).
+  # Empty keeps the server defaults (`default: 1h`, `max: 8h`). Raising `max`
+  # also updates the built-in `workflow-runner/job` operation deadline on the
+  # next script run so long-running workflows are bounded by `Workflow.spec.timeout`.
+  deadlines: {}
+    # default: "1h"
+    # max: "8h"
   # -- Memory stores (spec §11c.3). Empty keeps the server defaults:
   # embedding alias `text-embedding-3-small`, indexer every 30 s, and no
   # built-in dreamer model. Set `embeddingModel` to an embedding alias your

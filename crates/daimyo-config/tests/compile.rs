@@ -1947,9 +1947,14 @@ async fn org_tool_policy_conditions_validate_when_and_auto_shape() {
 async fn the_built_in_runner_is_ready_without_an_attestation() {
     let store = fresh_store().await;
     let image = format!("registry.example/daimyo-harness-workflow-runner@{DIGEST}");
-    daimyo_config::ensure_runner(&store, &org(), &image)
-        .await
-        .expect("the runner mirrors");
+    daimyo_config::ensure_runner(
+        &store,
+        &org(),
+        &image,
+        std::time::Duration::from_secs(8 * 3600),
+    )
+    .await
+    .expect("the runner mirrors");
     let mut tx = store.engine_tx().await.unwrap();
     let resolved = resolve_endpoint(
         &mut tx,
@@ -2024,9 +2029,14 @@ async fn an_agent_may_not_take_the_built_in_runner_name() {
 #[tokio::test]
 async fn a_runner_image_that_is_not_a_digest_is_refused() {
     let store = fresh_store().await;
-    let error = daimyo_config::ensure_runner(&store, &org(), "registry.example/runner:latest")
-        .await
-        .expect_err("a tag is not a pinned image");
+    let error = daimyo_config::ensure_runner(
+        &store,
+        &org(),
+        "registry.example/runner:latest",
+        std::time::Duration::from_secs(8 * 3600),
+    )
+    .await
+    .expect_err("a tag is not a pinned image");
     assert!(
         matches!(
             &error,

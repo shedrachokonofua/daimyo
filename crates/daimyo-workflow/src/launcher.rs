@@ -39,6 +39,9 @@ pub struct CreateTaskRequest {
     pub model: Option<String>,
     /// Optional bounded per-task reasoning effort override.
     pub reasoning_effort: Option<String>,
+    /// Optional task deadline (e.g. a script workflow's `spec.timeout`, clamped
+    /// by the server's configured `deadlines.max`).
+    pub deadline: Option<std::time::Duration>,
 }
 
 /// The task an agent step created, or the one its idempotency key already had.

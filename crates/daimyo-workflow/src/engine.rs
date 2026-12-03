@@ -881,6 +881,7 @@ async fn start_agent(
                 trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
                 model: call.model.clone(),
                 reasoning_effort: call.reasoning_effort.clone(),
+                deadline: None,
             },
         )
         .await

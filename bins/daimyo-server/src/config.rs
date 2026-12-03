@@ -94,6 +94,9 @@ pub struct Config {
     /// Child-call budgets enforced per parent turn by the agents MCP server.
     #[serde(default)]
     pub agent_calls: daimyo_types::grants::AgentCallLimits,
+    /// Task and workflow-runner deadline defaults and maximums (§17).
+    #[serde(default)]
+    pub deadlines: DeadlinesSection,
 }
 
 /// Policy and delivery settings for MCP SEP-3415 webhook event subscriptions.
@@ -897,6 +900,50 @@ fn default_runtime_class() -> String {
     "kata".to_owned()
 }
 
+/// Task and workflow-runner deadline defaults and ceilings (§17).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct DeadlinesSection {
+    /// Default deadline when neither the request nor the operation sets one
+    /// (default: `1h`).
+    pub default: Option<daimyo_types::crd::Duration>,
+    /// Maximum deadline any task or built-in workflow-runner job may use
+    /// (default: `8h`).
+    pub max: Option<daimyo_types::crd::Duration>,
+}
+
+impl DeadlinesSection {
+    /// Resolves `(deadline_default, deadline_max)` against [`EngineConfig::default`],
+    /// rejecting zero durations or `default > max`.
+    pub fn resolve(&self) -> Result<(std::time::Duration, std::time::Duration), String> {
+        let engine = EngineConfig::default();
+        let max = match self.max {
+            Some(d) if d.as_secs() == 0 => {
+                return Err("deadlines.max must be greater than 0s".to_owned());
+            }
+            Some(d) => d.to_std(),
+            None => engine.deadline_max,
+        };
+        let default = match self.default {
+            Some(d) if d.as_secs() == 0 => {
+                return Err("deadlines.default must be greater than 0s".to_owned());
+            }
+            Some(d) => {
+                let dur = d.to_std();
+                if dur > max {
+                    return Err(format!(
+                        "deadlines.default ({d}) cannot exceed deadlines.max ({})",
+                        daimyo_types::crd::Duration::from_secs(max.as_secs())
+                    ));
+                }
+                dur
+            }
+            None => engine.deadline_default.min(max),
+        };
+        Ok((default, max))
+    }
+}
+
 /// The default session snapshot timeout, in seconds (§11a.2).
 fn default_snapshot_timeout_secs() -> u64 {
     120
@@ -1020,6 +1067,34 @@ impl Roles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deadlines_defaults_overrides_and_validation() {
+        let defaults: DeadlinesSection = toml::from_str("").unwrap();
+        let (def, max) = defaults.resolve().unwrap();
+        assert_eq!(def, EngineConfig::default().deadline_default);
+        assert_eq!(max, EngineConfig::default().deadline_max);
+
+        let extended: DeadlinesSection = toml::from_str("default = '2h'\nmax = '24h'").unwrap();
+        let (def, max) = extended.resolve().unwrap();
+        assert_eq!(def, std::time::Duration::from_secs(2 * 3600));
+        assert_eq!(max, std::time::Duration::from_secs(24 * 3600));
+
+        let tight: DeadlinesSection = toml::from_str("max = '30m'").unwrap();
+        let (def, max) = tight.resolve().unwrap();
+        assert_eq!(def, std::time::Duration::from_secs(30 * 60));
+        assert_eq!(max, std::time::Duration::from_secs(30 * 60));
+
+        let invalid: DeadlinesSection = toml::from_str("default = '10h'\nmax = '8h'").unwrap();
+        assert!(invalid.resolve().is_err());
+
+        let zero_max: DeadlinesSection = toml::from_str("max = '0s'").unwrap();
+        assert!(zero_max.resolve().is_err());
+
+        let zero_def: DeadlinesSection = toml::from_str("default = '0s'").unwrap();
+        assert!(zero_def.resolve().is_err());
+    }
+
     #[test]
     fn kubernetes_defaults_and_overrides() {
         let defaults: KubernetesSection = toml::from_str("").unwrap();

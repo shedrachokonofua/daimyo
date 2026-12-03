@@ -554,6 +554,7 @@ pub async fn ensure_runner(
     store: &Store,
     org: &OrgName,
     image: &str,
+    deadline: std::time::Duration,
 ) -> Result<(), ControllerError> {
     let name =
         AgentName::new(platform::RUNNER_AGENT).expect("the runner name is a valid agent name");
@@ -564,7 +565,7 @@ pub async fn ensure_runner(
         org,
         &name,
         generation,
-        &platform::runner_spec(image),
+        &platform::runner_spec(image, deadline),
         None,
         &ControllerConfig::default(),
         Origin::Platform,

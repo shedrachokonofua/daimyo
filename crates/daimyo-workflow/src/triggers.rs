@@ -411,6 +411,7 @@ impl TriggerConsumer {
                     trigger: TriggerInfo::new(TriggerKind::Trigger, principal.sub()),
                     model: None,
                     reasoning_effort: None,
+                    deadline: None,
                 },
             )
             .await

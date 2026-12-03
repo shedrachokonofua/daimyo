@@ -549,7 +549,7 @@ impl Admission {
                 .with_detail("the workflow-runner image is not configured")
                 .with_extra("agent", json!(daimyo_config::RUNNER_AGENT)));
         };
-        daimyo_config::ensure_runner(&self.deps.store, org, image)
+        daimyo_config::ensure_runner(&self.deps.store, org, image, self.deps.cfg.deadline_max)
             .await
             .map_err(|err| platform_problem(err, daimyo_config::RUNNER_AGENT))
     }
