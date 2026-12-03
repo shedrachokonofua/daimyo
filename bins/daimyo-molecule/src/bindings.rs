@@ -196,13 +196,14 @@ fn unwrap_mcp_call(args_json: &str) -> Result<(String, String), String> {
 
 /// Controls queued per (session, job) for background jobs.
 type JobControls = HashMap<(String, String), Vec<Control>>;
+type QueuedControl = (Control, Option<oneshot::Sender<()>>);
 
 /// The control source of one run: approvals the policy hook resolves, and
 /// the cancel the engine asks for, delivered between the agent's steps.
 #[derive(Clone)]
 pub struct RunControl {
-    tx: mpsc::UnboundedSender<(Control, Option<oneshot::Sender<()>>)>,
-    rx: Arc<Mutex<mpsc::UnboundedReceiver<(Control, Option<oneshot::Sender<()>>)>>>,
+    tx: mpsc::UnboundedSender<QueuedControl>,
+    rx: Arc<Mutex<mpsc::UnboundedReceiver<QueuedControl>>>,
     jobs: Arc<Mutex<JobControls>>,
 }
 

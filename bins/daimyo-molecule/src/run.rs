@@ -703,6 +703,8 @@ pub struct Shared {
     pub model_limits: Arc<crate::model_limits::ModelLimitsCache>,
 }
 
+type SteerReceipt = watch::Receiver<Option<(bool, bool)>>;
+
 /// One A2A task of a run: one turn's events, kept for replay.
 struct TaskRecord {
     task: Task,
@@ -712,7 +714,7 @@ struct TaskRecord {
     live: broadcast::Sender<StreamResult>,
     cancel: watch::Sender<bool>,
     control: RunControl,
-    steers: std::collections::HashMap<String, (Value, watch::Receiver<Option<(bool, bool)>>)>,
+    steers: std::collections::HashMap<String, (Value, SteerReceipt)>,
     accepting_steers: bool,
     turn_number: Option<u32>,
     operation: crate::harness::Operation,
