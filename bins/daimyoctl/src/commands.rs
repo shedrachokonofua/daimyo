@@ -789,22 +789,48 @@ async fn chat_loop(
     format: Format,
     reader: impl tokio::io::AsyncRead + Unpin,
 ) -> Result<ChatEnd> {
+    use futures::stream::{FuturesUnordered, StreamExt};
     use tokio::io::AsyncBufReadExt;
     let mut lines = tokio::io::BufReader::new(reader).lines();
-    while let Some(line) = lines.next_line().await.context("stdin could not be read")? {
-        match chat_line(&line) {
-            None => {}
-            Some(ChatLine::Quit) => return Ok(ChatEnd::Quit),
-            Some(ChatLine::Close) => return Ok(ChatEnd::Close),
-            Some(ChatLine::Message(text)) => {
-                send_turn(client, session, field, &text, false, format).await?;
+    let mut streams = FuturesUnordered::new();
+    let mut following = std::collections::HashSet::new();
+    let mut eof = false;
+    loop {
+        if eof && streams.is_empty() {
+            return Ok(ChatEnd::Eof);
+        }
+        tokio::select! {
+            line = lines.next_line(), if !eof => {
+                let Some(line) = line.context("stdin could not be read")? else {
+                    eof = true;
+                    continue;
+                };
+                let (text, interrupt) = match chat_line(&line) {
+                    None => continue,
+                    Some(ChatLine::Quit) => return Ok(ChatEnd::Quit),
+                    Some(ChatLine::Close) => return Ok(ChatEnd::Close),
+                    Some(ChatLine::Message(text)) => (text, false),
+                    Some(ChatLine::Interrupt(text)) => (text, true),
+                };
+                let task = send_turn(client, session, field, &text, interrupt, format).await?;
+                if following.insert(task.clone()) {
+                    let client = client.clone();
+                    streams.push(async move {
+                        let path = format!("/v1/tasks/{task}/events");
+                        let result = client.follow(&path, None, |_sequence, event_type, data| {
+                            print_event(event_type, data, format);
+                            client::task_frame_is_terminal(event_type, data)
+                        }).await;
+                        (task, result)
+                    });
+                }
             }
-            Some(ChatLine::Interrupt(text)) => {
-                send_turn(client, session, field, &text, true, format).await?;
+            Some((task, result)) = streams.next(), if !streams.is_empty() => {
+                following.remove(&task);
+                result?;
             }
         }
     }
-    Ok(ChatEnd::Eof)
 }
 
 /// Closes `session` and reports its final state.
@@ -878,7 +904,7 @@ pub fn chat_input_field(schema: Option<&Value>) -> String {
     "text".to_owned()
 }
 
-/// Sends one turn and streams its events until the turn's task ends.
+/// Sends one session message and returns its task to follow.
 async fn send_turn(
     client: &Client,
     session: &str,
@@ -886,7 +912,7 @@ async fn send_turn(
     text: &str,
     interrupt: bool,
     format: Format,
-) -> Result<()> {
+) -> Result<String> {
     let mut input = serde_json::Map::new();
     input.insert(field.to_owned(), Value::String(text.to_owned()));
     let turn: TurnDoc = client
@@ -899,13 +925,7 @@ async fn send_turn(
     if format == Format::Table {
         println!("turn {} task {}", turn.turn, turn.task.id);
     }
-    let path = format!("/v1/tasks/{}/events", turn.task.id);
-    client
-        .follow(&path, None, |_sequence, event_type, data| {
-            print_event(event_type, data, format);
-            client::task_frame_is_terminal(event_type, data)
-        })
-        .await
+    Ok(turn.task.id)
 }
 
 /// Lists, reads, closes or upgrades sessions.
