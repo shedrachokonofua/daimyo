@@ -712,7 +712,7 @@ struct TaskRecord {
     live: broadcast::Sender<StreamResult>,
     cancel: watch::Sender<bool>,
     control: RunControl,
-    steers: std::collections::HashMap<String, (Value, watch::Receiver<Option<bool>>)>,
+    steers: std::collections::HashMap<String, (Value, watch::Receiver<Option<(bool, bool)>>)>,
     accepting_steers: bool,
     turn_number: Option<u32>,
     operation: crate::harness::Operation,
@@ -1164,8 +1164,12 @@ impl Run {
                         break;
                     }
                 }
-                if *receipt.borrow() != Some(true) {
-                    queued.push(id.clone());
+                match *receipt.borrow() {
+                    Some((true, false)) => {
+                        terminal = failed("the steering delivery could not be journaled".to_owned())
+                    }
+                    Some((true, true)) => {}
+                    _ => queued.push(id.clone()),
                 }
             }
             if !receipts.is_empty()
@@ -1220,6 +1224,7 @@ impl Run {
             let turn_number = record.turn_number;
             tokio::spawn(async move {
                 let accepted = receipt.await.is_ok();
+                let mut journaled = true;
                 if accepted {
                     let mut tasks = run.tasks.write().await;
                     if let Some(record) = tasks.iter_mut().find(|record| record.task.id == task_id)
@@ -1245,7 +1250,7 @@ impl Run {
                             .push(message);
                     }
                     drop(tasks);
-                    Turn {
+                    journaled = Turn {
                         run: run.clone(),
                         task_id,
                         context_id,
@@ -1259,13 +1264,13 @@ impl Run {
                     )
                     .await;
                 }
-                let _ = tx.send(Some(accepted));
+                let _ = tx.send(Some((accepted, journaled)));
             });
             result
         };
         let state = match *result.borrow_and_update() {
-            Some(true) => "delivered",
-            Some(false) | None => "queued",
+            Some((true, _)) => "delivered",
+            Some((false, _)) | None => "queued",
         };
         Ok(state)
     }
@@ -2592,8 +2597,9 @@ impl Turn {
 
     /// Relays one agent event: durable events go to the journal and the
     /// task's replay record; deltas only live.
-    async fn forward(&self, event: AgentEvent, turn: Option<u32>) {
+    async fn forward(&self, event: AgentEvent, turn: Option<u32>) -> bool {
         let delta = matches!(event, AgentEvent::TextDelta { .. });
+        let mut journaled = true;
         if !delta
             && !self.run.retired()
             && let Some(journal) = &self.run.journal
@@ -2609,6 +2615,7 @@ impl Turn {
                     .await
             });
             if let Err(error) = appended {
+                journaled = false;
                 tracing::warn!(workload = %self.run.workload, %error, "an event could not be journaled");
             }
         }
@@ -2621,6 +2628,7 @@ impl Turn {
             false,
         );
         self.run.record(&self.task_id, update, !delta).await;
+        journaled
     }
 
     async fn emit_artifact(&self, uploaded: UploadedArtifact) {
