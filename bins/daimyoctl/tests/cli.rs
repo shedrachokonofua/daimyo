@@ -660,25 +660,25 @@ async fn chat_scripts_two_messages_and_leaves() {
 }
 
 #[tokio::test]
-async fn chat_closes_the_session_at_end_of_input() {
+async fn chat_leaves_the_session_open_at_end_of_input() {
     let (server, log) = chat_api().await;
     chat_script(server, Some("text".to_owned()), "hello\n")
         .await
         .expect("chat succeeds");
     let log = log.lock();
     assert_eq!(log.inputs, vec![json!({"text": "hello"})], "--field wins");
-    assert_eq!(log.closes, 1, "EOF closes the session");
+    assert_eq!(log.closes, 0, "EOF never closes the session");
 }
 
 #[tokio::test]
-async fn chat_closes_the_session_on_a_fatal_error() {
+async fn chat_leaves_the_session_open_on_a_fatal_error() {
     let (server, log) = chat_api().await;
     chat_script(server, None, "fail\nnever sent\n")
         .await
         .expect_err("the rejected turn is fatal");
     let log = log.lock();
     assert_eq!(log.inputs.len(), 1, "chat stops at the fatal turn");
-    assert_eq!(log.closes, 1, "a fatal error closes the session");
+    assert_eq!(log.closes, 0, "a fatal error never closes the session");
 }
 
 #[tokio::test]
@@ -703,6 +703,15 @@ async fn chat_leaves_a_given_session_open_on_a_fatal_error() {
         0,
         "an error leaves a --session session open"
     );
+}
+
+#[tokio::test]
+async fn chat_closes_a_created_session_on_close() {
+    let (server, log) = chat_api().await;
+    chat_script(server, None, "hello\n/close\n")
+        .await
+        .expect("chat succeeds");
+    assert_eq!(log.lock().closes, 1, "/close closes it");
 }
 
 #[tokio::test]

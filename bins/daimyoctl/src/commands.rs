@@ -676,9 +676,9 @@ struct TurnDoc {
 /// Creates the session (or continues `--session`), then reads stdin: each
 /// line is a turn whose events are streamed as they arrive. `/interrupt`
 /// cancels the running turn, `/close` ends the session, `/quit` leaves.
-/// End of input and fatal errors close a session this command created, so a
-/// scripted run leaves nothing hot. A session passed with `--session` belongs
-/// to someone else: only `/close` closes it.
+/// Only `/close` closes the session. End of input and fatal errors leave it
+/// open, whether this command created it or it came from `--session`: it
+/// cools on its idle TTL like any other session.
 ///
 /// Each line fills the input property `field`, else the one
 /// [`chat_input_field`] picks from the operation's input schema.
@@ -729,7 +729,6 @@ pub async fn chat_from(
             chat_input_field(schema.as_ref())
         }
     };
-    let created = session.is_none();
     let session = match session {
         Some(session) => session,
         None => {
@@ -760,18 +759,13 @@ pub async fn chat_from(
             Ok(ExitCode::SUCCESS)
         }
         Ok(ChatEnd::Eof) => {
-            if created {
-                close_session(client, &session, format).await?;
-            } else if format == Format::Table {
+            if format == Format::Table {
                 println!("session {session} is left open");
             }
             Ok(ExitCode::SUCCESS)
         }
         Err(error) => {
-            // A fatal error must not leave a session this command created hot.
-            if created && let Err(close) = close_session(client, &session, format).await {
-                eprintln!("session {session} could not be closed: {close:#}");
-            }
+            eprintln!("session {session} is left open");
             Err(error)
         }
     }
@@ -783,7 +777,7 @@ enum ChatEnd {
     Quit,
     /// `/close`: close the session.
     Close,
-    /// End of input: close the session only if this command created it.
+    /// End of input: leave the session open.
     Eof,
 }
 
