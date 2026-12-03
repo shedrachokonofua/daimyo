@@ -2217,7 +2217,7 @@ impl Guard {
                     }
                 }
                 Err(daimyo_a2a::A2aError::Rpc {
-                    code: -32001 | -32002 | -32003,
+                    code: -32003..=-32001,
                     ..
                 }) => {
                     self.fallback_steers(&turn.id, Some(&steer.message_id))
