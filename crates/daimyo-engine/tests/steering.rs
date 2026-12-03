@@ -1217,3 +1217,38 @@ async fn fallback_keeps_parent_after_workload_ends() {
     shutdown.cancel();
     engine.await.unwrap();
 }
+
+#[tokio::test]
+async fn queued_steer_is_not_resent_after_supervisor_restart() {
+    let (h, runner, deps, sessions, id, engine, _shutdown) = steer_fixture().await;
+    sessions
+        .send(&h.principal(), &id, &steer_message())
+        .await
+        .unwrap();
+    wait_state(&h, &id, "queued").await;
+    let row = steer_row(&h, &id).await;
+    engine.abort();
+    let _ = engine.await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(deps_with(&h, deps.backend.clone(), false).await);
+    wait_until(|| runner.resumed.load(std::sync::atomic::Ordering::SeqCst) > 0).await;
+    sessions
+        .send(&h.principal(), &id, &steer_message())
+        .await
+        .unwrap();
+    // Give the adopter multiple dispatch polls while the message remains queued.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert_eq!(runner.calls.lock().unwrap().len(), 1);
+    runner.deliver(&row.message_id);
+    wait_state(&h, &id, "delivered").await;
+    runner.finish();
+    until_turn(&h, &id, |turn| turn.state.is_terminal()).await;
+    assert_eq!(h.turns(&id).await.len(), 1);
+    shutdown.cancel();
+    engine.await.unwrap();
+}
