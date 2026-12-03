@@ -27,7 +27,7 @@ use molecule_mcp::{
     ProgressCallback, ProgressEvent, ServerSource,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::{
@@ -201,8 +201,8 @@ type JobControls = HashMap<(String, String), Vec<Control>>;
 /// the cancel the engine asks for, delivered between the agent's steps.
 #[derive(Clone)]
 pub struct RunControl {
-    tx: mpsc::UnboundedSender<Control>,
-    rx: Arc<Mutex<mpsc::UnboundedReceiver<Control>>>,
+    tx: mpsc::UnboundedSender<(Control, Option<oneshot::Sender<()>>)>,
+    rx: Arc<Mutex<mpsc::UnboundedReceiver<(Control, Option<oneshot::Sender<()>>)>>>,
     jobs: Arc<Mutex<JobControls>>,
 }
 
@@ -226,7 +226,21 @@ impl RunControl {
 
     /// Queues `control` for the agent's next poll.
     pub fn send(&self, control: Control) {
-        let _ = self.tx.send(control);
+        let _ = self.tx.send((control, None));
+    }
+
+    /// Resolves only once the agent polls this steer; closing the turn rejects it.
+    pub fn steer(&self, text: String) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send((Control::Steer(text), Some(tx)));
+        rx
+    }
+
+    /// Reject queued controls once the turn can no longer poll them.
+    pub async fn close(&self) {
+        let mut rx = self.rx.lock().await;
+        rx.close();
+        while rx.try_recv().is_ok() {}
     }
 }
 
@@ -253,8 +267,11 @@ impl ControlSource for RunControl {
     async fn poll(&self) -> Vec<Control> {
         let mut rx = self.rx.lock().await;
         let mut items = Vec::new();
-        while let Ok(control) = rx.try_recv() {
+        while let Ok((control, receipt)) = rx.try_recv() {
             items.push(control);
+            if let Some(receipt) = receipt {
+                let _ = receipt.send(());
+            }
         }
         items
     }
@@ -1581,6 +1598,28 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
     use daimyo_types::grants::SecretString;
+
+    #[tokio::test]
+    async fn steer_receipt_is_delivered_only_when_polled() {
+        let control = RunControl::new();
+        let mut receipt = control.steer("change direction".to_owned());
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let items = control.poll().await;
+        assert!(matches!(items.as_slice(), [Control::Steer(text)] if text == "change direction"));
+        assert!(receipt.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn ending_turn_rejects_unpolled_steers() {
+        let control = RunControl::new();
+        let receipt = control.steer("try next turn".to_owned());
+        control.close().await;
+        assert!(receipt.await.is_err());
+        assert!(control.poll().await.is_empty());
+    }
 
     /// A fake Daimyo API for the approval routes: every POST is recorded;
     /// a park answers `park_status` with `park`, an audit answers `{}`, and

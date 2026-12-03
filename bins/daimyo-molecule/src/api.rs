@@ -386,6 +386,19 @@ async fn rpc(
                 .map_err(task_error),
             Err(err) => Err(err),
         },
+        "daimyo/steer" => match decode_params::<Steer>(params) {
+            Ok(params) => run
+                .steer(
+                    &params.task_id,
+                    params.message_id,
+                    &params.operation,
+                    params.input,
+                )
+                .await
+                .map(|state| Reply::Json(json!({"state": state})))
+                .map_err(task_error),
+            Err(err) => Err(err),
+        },
         METHOD_TASKS_GET => match decode_params::<TaskQueryParams>(params) {
             Ok(params) => run
                 .task(&params.id)
@@ -430,6 +443,15 @@ async fn rpc(
         Ok(Reply::Stream(events)) => sse(id, events),
         Err(error) => json_rpc(JsonRpcResponse::<Value>::failure(id, error)),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Steer {
+    task_id: String,
+    message_id: String,
+    operation: String,
+    input: Value,
 }
 
 #[derive(Deserialize)]
@@ -501,6 +523,9 @@ fn task_error(error: RunError) -> JsonRpcError {
         RunError::NotFound => JsonRpcError::new(CODE_TASK_NOT_FOUND, "task not found"),
         RunError::NotCancelable => {
             JsonRpcError::new(CODE_TASK_NOT_CANCELABLE, "task cannot be canceled")
+        }
+        RunError::NotSteerable => {
+            JsonRpcError::new(-32003, "task is not steerable for this operation")
         }
         RunError::Invalid(message) => JsonRpcError::new(CODE_INVALID_PARAMS, message),
     }

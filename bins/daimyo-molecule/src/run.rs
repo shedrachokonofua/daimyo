@@ -711,6 +711,11 @@ struct TaskRecord {
     events: Vec<StreamResult>,
     live: broadcast::Sender<StreamResult>,
     cancel: watch::Sender<bool>,
+    control: RunControl,
+    steers: std::collections::HashMap<String, (Value, watch::Receiver<Option<bool>>)>,
+    accepting_steers: bool,
+    turn_number: Option<u32>,
+    operation: crate::harness::Operation,
 }
 
 impl TaskRecord {
@@ -787,6 +792,9 @@ pub enum RunError {
     /// The message is not a contract message for this run.
     #[error("{0}")]
     Invalid(String),
+    /// A different operation cannot steer this turn.
+    #[error("task is not steerable for this operation")]
+    NotSteerable,
     /// No such A2A task.
     #[error("task not found")]
     NotFound,
@@ -1093,6 +1101,7 @@ impl Run {
             .unwrap_or_else(|| task_message.task.id.to_string());
         let (live, receiver) = broadcast::channel(1024);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let control = RunControl::new();
         let task = Task {
             kind: KIND_TASK.to_owned(),
             id: task_id.clone(),
@@ -1111,6 +1120,15 @@ impl Run {
                 events: vec![opening.clone()],
                 live: live.clone(),
                 cancel: cancel_tx,
+                control: control.clone(),
+                steers: std::collections::HashMap::new(),
+                accepting_steers: true,
+                turn_number: task_message
+                    .task
+                    .session
+                    .as_ref()
+                    .map(|session| session.turn),
+                operation: operation.clone(),
             });
         }
         live.send(opening).ok();
@@ -1122,10 +1140,133 @@ impl Run {
                 task_id,
                 context_id,
             };
-            let terminal = turn.execute(task_message, operation, cancel_rx).await;
-            turn.emit(terminal).await;
+            let mut terminal = turn
+                .execute(task_message, operation, cancel_rx, control.clone())
+                .await;
+            let mut receipts = {
+                let mut tasks = run.tasks.write().await;
+                let record = tasks
+                    .iter_mut()
+                    .find(|record| record.task.id == turn.task_id)
+                    .expect("turn record");
+                record.accepting_steers = false;
+                record
+                    .steers
+                    .iter()
+                    .map(|(id, (_, receipt))| (id.clone(), receipt.clone()))
+                    .collect::<Vec<_>>()
+            };
+            control.close().await;
+            let mut queued = Vec::new();
+            for (id, receipt) in &mut receipts {
+                while receipt.borrow_and_update().is_none() {
+                    if receipt.changed().await.is_err() {
+                        break;
+                    }
+                }
+                if *receipt.borrow() != Some(true) {
+                    queued.push(id.clone());
+                }
+            }
+            if !receipts.is_empty()
+                && let Some(journal) = &run.journal
+                && !run.retired()
+                && let Err(error) = offload(async { journal.lock().await.sync().await })
+            {
+                terminal = failed(format!("the steering journal could not be synced: {error}"));
+            }
+            turn.emit(terminal, queued).await;
         });
         Ok(receiver)
+    }
+
+    /// Queue a stable-id user message for a running turn.
+    pub async fn steer(
+        self: &Arc<Self>,
+        id: &str,
+        message_id: String,
+        operation: &str,
+        input: Value,
+    ) -> Result<&'static str, RunError> {
+        let mut tasks = self.tasks.write().await;
+        let record = tasks
+            .iter_mut()
+            .find(|record| record.task.id == id)
+            .ok_or(RunError::NotFound)?;
+        if record.operation.name != operation {
+            return Err(RunError::NotSteerable);
+        }
+        let mut result = if let Some((previous, result)) = record.steers.get(&message_id) {
+            if previous != &input {
+                return Err(RunError::Invalid(
+                    "messageId was already used with different input".to_owned(),
+                ));
+            }
+            result.clone()
+        } else {
+            if !record.accepting_steers || record.task.status.state.is_terminal() {
+                return Err(RunError::NotCancelable);
+            }
+            let text = render_prompt(&record.operation, &input, &[], &[], false)
+                .map_err(RunError::Invalid)?;
+            let receipt = record.control.steer(text.clone());
+            let (tx, result) = watch::channel(None);
+            record
+                .steers
+                .insert(message_id.clone(), (input, result.clone()));
+            let run = Arc::clone(self);
+            let task_id = id.to_owned();
+            let context_id = record.task.context_id.clone();
+            let turn_number = record.turn_number;
+            tokio::spawn(async move {
+                let accepted = receipt.await.is_ok();
+                if accepted {
+                    let mut tasks = run.tasks.write().await;
+                    if let Some(record) = tasks.iter_mut().find(|record| record.task.id == task_id)
+                    {
+                        let message = Message {
+                            kind: daimyo_a2a::KIND_MESSAGE.to_owned(),
+                            role: daimyo_a2a::Role::User,
+                            parts: vec![Part::Text {
+                                text,
+                                metadata: None,
+                            }],
+                            message_id: message_id.clone(),
+                            task_id: Some(task_id.clone()),
+                            context_id: Some(context_id.clone()),
+                            metadata: None,
+                            extensions: Vec::new(),
+                            reference_task_ids: Vec::new(),
+                        };
+                        record
+                            .task
+                            .history
+                            .get_or_insert_with(Vec::new)
+                            .push(message);
+                    }
+                    drop(tasks);
+                    Turn {
+                        run: run.clone(),
+                        task_id,
+                        context_id,
+                    }
+                    .forward(
+                        AgentEvent::Checkpoint {
+                            label: "steer_delivered".to_owned(),
+                            state: json!({"messageId": message_id}),
+                        },
+                        turn_number,
+                    )
+                    .await;
+                }
+                let _ = tx.send(Some(accepted));
+            });
+            result
+        };
+        Ok(match *result.borrow_and_update() {
+            Some(true) => "delivered",
+            Some(false) | None => "queued",
+        })
     }
 
     /// `tasks/get`.
@@ -1888,6 +2029,7 @@ impl Turn {
         message: TaskMessage,
         operation: crate::harness::Operation,
         mut cancel: watch::Receiver<bool>,
+        control: RunControl,
     ) -> Terminal {
         let run = &self.run;
         let _one_at_a_time = run.turn.lock().await;
@@ -1986,7 +2128,6 @@ impl Turn {
             admitted: tokio::sync::OnceCell::new(),
             seen: std::sync::atomic::AtomicBool::new(false),
         });
-        let control = RunControl::new();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let (artifact_tx, mut artifact_rx) = mpsc::unbounded_channel::<UploadedArtifact>();
         let (checkpoint_tx, mut checkpoint_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -2492,8 +2633,8 @@ impl Turn {
     }
 
     /// Sends the turn's final status.
-    async fn emit(&self, terminal: Terminal) {
-        let (state, data) = match terminal {
+    async fn emit(&self, terminal: Terminal, queued: Vec<String>) {
+        let (state, mut data) = match terminal {
             Terminal::Completed(data) => (TaskState::Completed, Some(data)),
             Terminal::Canceled => (TaskState::Canceled, None),
             Terminal::Failed { message, budget } => {
@@ -2504,6 +2645,9 @@ impl Turn {
                 (TaskState::Failed, Some(data))
             }
         };
+        if !queued.is_empty() {
+            data.get_or_insert_with(|| json!({}))["queuedSteerIds"] = json!(queued);
+        }
         let update = status_event(&self.task_id, &self.context_id, state, data, true);
         self.run.record(&self.task_id, update, true).await;
     }
@@ -2864,6 +3008,11 @@ mod tests {
             events: Vec::new(),
             live,
             cancel,
+            control: RunControl::new(),
+            steers: std::collections::HashMap::new(),
+            accepting_steers: true,
+            turn_number: None,
+            operation: serde_json::from_value(json!({"name": "test"})).unwrap(),
         };
         assert!(record.task.artifacts.is_none());
 
