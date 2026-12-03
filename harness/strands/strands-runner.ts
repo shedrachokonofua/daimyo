@@ -36,6 +36,8 @@ import {
   InvokeModelStage,
   McpClient,
   Message,
+  ModelNetworkError,
+  ModelThrottledError,
   Sandbox,
   SandboxIsADirectoryError,
   SandboxPathNotFoundError,
@@ -1094,6 +1096,33 @@ function convertToolResult(
   return { summary, blocks: clipped.blocks, truncated: clipped.truncated };
 }
 
+const TRANSIENT_STREAM_ERROR_PATTERNS = [
+  /apitimeouterror/i,
+  /apiconnectionerror/i,
+  /timeout on reading data from socket/i,
+  /request timed out/i,
+  /stopped its answer with finish_reason content_filter/i,
+  /premature close/i,
+  /socket hang up/i,
+  /\beconnreset\b/i,
+  /\betimedout\b/i,
+  /network connection lost/i,
+];
+
+/**
+ * Classifies mid-stream SSE/transport errors emitted after HTTP 200 headers
+ * (e.g. LiteLLM `APITimeoutError` on an upstream socket-read stall, or Moira's
+ * late `content_filter` abort) so Strands' `DefaultModelRetryStrategy` retries
+ * the turn cleanly instead of aborting the whole task.
+ */
+export function isTransientStreamError(err: unknown): boolean {
+  if (err instanceof ModelNetworkError || err instanceof ModelThrottledError) return false;
+  if (!(err instanceof Error)) return false;
+  if (err.name === "AbortError" || err.name === "APIUserAbortError") return false;
+  const text = `${err.name}: ${err.message}`;
+  return TRANSIENT_STREAM_ERROR_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 /**
  * Workaround for `@strands-agents/sdk@1.27.0` chat-adapter framing: when a
  * Chat Completions response streams text before tool calls or multiple
@@ -1101,6 +1130,10 @@ function convertToolResult(
  * closing the previous one and emits redundant stop events at `finish_reason`.
  * Balancing start/stop events ensures `Model.streamAggregated` keeps every
  * block intact (text + all parallel tool calls).
+ *
+ * Also converts mid-stream LiteLLM/proxy timeout and connection errors into
+ * `ModelNetworkError` so Strands' built-in `DefaultModelRetryStrategy` discards
+ * the partial turn and retries cleanly.
  */
 class BalancedChatOpenAIModel extends OpenAIModel {
   override async *stream(
@@ -1108,27 +1141,35 @@ class BalancedChatOpenAIModel extends OpenAIModel {
     options?: Parameters<OpenAIModel["stream"]>[1],
   ): ReturnType<OpenAIModel["stream"]> {
     let blockOpen = false;
-    for await (const event of super.stream(messages, options)) {
-      if (event.type === "modelContentBlockStartEvent") {
-        if (blockOpen) {
-          yield { type: "modelContentBlockStopEvent" };
-        }
-        blockOpen = true;
-        yield event;
-      } else if (event.type === "modelContentBlockStopEvent") {
-        if (blockOpen) {
-          blockOpen = false;
+    try {
+      for await (const event of super.stream(messages, options)) {
+        if (event.type === "modelContentBlockStartEvent") {
+          if (blockOpen) {
+            yield { type: "modelContentBlockStopEvent" };
+          }
+          blockOpen = true;
+          yield event;
+        } else if (event.type === "modelContentBlockStopEvent") {
+          if (blockOpen) {
+            blockOpen = false;
+            yield event;
+          }
+        } else if (event.type === "modelMessageStopEvent") {
+          if (blockOpen) {
+            blockOpen = false;
+            yield { type: "modelContentBlockStopEvent" };
+          }
+          yield event;
+        } else {
           yield event;
         }
-      } else if (event.type === "modelMessageStopEvent") {
-        if (blockOpen) {
-          blockOpen = false;
-          yield { type: "modelContentBlockStopEvent" };
-        }
-        yield event;
-      } else {
-        yield event;
       }
+    } catch (err) {
+      if (isTransientStreamError(err)) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new ModelNetworkError(message, { cause: err });
+      }
+      throw err;
     }
   }
 }

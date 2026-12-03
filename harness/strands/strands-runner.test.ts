@@ -16,7 +16,7 @@ import { resultOf, statusDataOf, statusOf, type Frame } from "../../sdk/typescri
 import { startFakeOpenAI, type FakeOpenAI, type Script } from "../../sdk/typescript/daimyo-agent-sdk/tests/fake-openai.ts";
 import { startFakeMcp } from "../../sdk/typescript/daimyo-agent-sdk/tests/fake-mcp.ts";
 import { runTask, TASK, type TaskOutcome } from "../../sdk/typescript/daimyo-agent-sdk/tests/harness-run.ts";
-import { createStrandsAgent, evictImagesInChunks } from "./strands-runner.ts";
+import { createStrandsAgent, evictImagesInChunks, isTransientStreamError } from "./strands-runner.ts";
 
 let fake: FakeOpenAI | undefined;
 let workspace: string | undefined;
@@ -869,5 +869,103 @@ describe("daimyo strands harness", () => {
     const taskOutcome = await runSessionTask(agent, "deep", { prompt: "loop again" }, { model: "moira/balanced" });
     expect(taskOutcome.state).toBe("failed");
     expect(fake.calls()[callsBefore]?.body["model"]).toBe("moira/balanced");
+  }, 30_000);
+
+  test("mid-stream LiteLLM socket timeout retries cleanly via DefaultModelRetryStrategy", async () => {
+    expect(
+      isTransientStreamError(
+        new Error("litellm.Timeout: APITimeoutError - Request timed out. Error_str: Timeout on reading data from socket"),
+      ),
+    ).toBe(true);
+    expect(
+      isTransientStreamError(
+        new Error("litellm.APIConnectionError: APIConnectionError: OpenAIException - Timeout on reading data from socket"),
+      ),
+    ).toBe(true);
+    expect(
+      isTransientStreamError(new Error("seven30/glm-5.4 stopped its answer with finish_reason content_filter")),
+    ).toBe(true);
+    expect(isTransientStreamError(new Error("400 invalid_request_error: bad schema"))).toBe(false);
+    const abortErr = new Error("Request was aborted.");
+    abortErr.name = "AbortError";
+    expect(isTransientStreamError(abortErr)).toBe(false);
+
+    let attempts = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (!url.pathname.endsWith("/chat/completions")) return new Response("not found", { status: 404 });
+        attempts += 1;
+        if (attempts === 1) {
+          // Simulate LiteLLM flushing HTTP 200 + partial delta, then emitting an SSE error mid-stream.
+          const partial = `data: ${JSON.stringify({
+            id: "chatcmpl_1",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "test-model",
+            choices: [{ index: 0, delta: { role: "assistant", content: "partial " }, finish_reason: null }],
+          })}\n\n`;
+          const sseErr = `data: ${JSON.stringify({
+            error: {
+              message: "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Timeout on reading data from socket",
+              type: "timeout",
+              code: "408",
+            },
+          })}\n\n`;
+          return new Response(partial + sseErr, { headers: { "content-type": "text/event-stream" } });
+        }
+        const ok =
+          `data: ${JSON.stringify({
+            id: "chatcmpl_2",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "test-model",
+            choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
+          })}\n\n` +
+          `data: ${JSON.stringify({
+            id: "chatcmpl_2",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "test-model",
+            choices: [{ index: 0, delta: { content: "recovered after timeout" }, finish_reason: null }],
+          })}\n\n` +
+          `data: ${JSON.stringify({
+            id: "chatcmpl_2",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "test-model",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          })}\n\n` +
+          "data: [DONE]\n\n";
+        return new Response(ok, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    cleanups.push(() => void server.stop(true));
+
+    const ws = mkdtempSync(join(tmpdir(), "strands-timeout-retry-"));
+    workspace = ws;
+    const agent = createStrandsAgent({
+      config: parseHarnessConfig({
+        harness: {
+          kind: "strands",
+          model: "test-model",
+          tools: { bash: false, files: false, web: false },
+          operations: [{ name: "run", inputSchema: { type: "object" }, outputSchema: { type: "object" }, structured: false }],
+        },
+      }),
+      workspace: ws,
+      modelBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+      mcpServers: [],
+      env: { PATH: process.env["PATH"], HOME: ws },
+    });
+    cleanups.push(() => agent.shutdown());
+
+    const outcome = await runTask(agent, "run", { prompt: "hi" });
+    expect(outcome.state).toBe("completed");
+    expect(attempts).toBe(2);
+    expect(resultOf(outcome.terminal as Frame)).toEqual({ text: "recovered after timeout" });
   }, 30_000);
 });
