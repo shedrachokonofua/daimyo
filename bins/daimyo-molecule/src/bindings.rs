@@ -1438,9 +1438,8 @@ fn event_text(event: &Event) -> Option<String> {
     }
 }
 
-/// One molecule event as an agent contract event (SPEC-0003 §6.4); `None`
-/// for what the contract does not carry (usage: spend comes from LiteLLM;
-/// checkpoints: persisted directly by the runner).
+/// One molecule event as an agent contract event (SPEC-0003 §6.4).
+/// Usage is recorded on model-call spans; checkpoints are persisted directly.
 pub fn map_event(event: Event) -> Option<AgentEvent> {
     map_event_with_scope(event, true, None)
 }
@@ -2509,7 +2508,8 @@ mod tests {
         assert!(
             map_event(Event::Usage(molecule_host::hooks::Usage {
                 input_tokens: 1,
-                output_tokens: 1
+                output_tokens: 1,
+                cached_input_tokens: None,
             }))
             .is_none()
         );

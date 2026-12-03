@@ -41,6 +41,15 @@ pub struct HarnessDoc {
     /// Maximum model turns per run.
     #[serde(default)]
     pub max_turns: Option<u32>,
+    /// Optional limits and recovery policy, otherwise Molecule defaults apply.
+    #[serde(default)]
+    pub child_max_turns: Option<u32>,
+    /// Optional number of schema repair attempts.
+    #[serde(default)]
+    pub answer_repair_attempts: Option<u32>,
+    /// Optional repeated identical failure termination threshold.
+    #[serde(default)]
+    pub max_identical_failures: Option<u32>,
     /// Optional sampling temperature forwarded to the model provider.
     #[serde(default)]
     pub temperature: Option<f64>,
@@ -98,6 +107,12 @@ pub struct EffectiveHarness {
     pub temperature: Option<f64>,
     /// Effective max model turns, when set.
     pub max_turns: Option<u32>,
+    /// Maximum turns per child agent.
+    pub child_max_turns: Option<u32>,
+    /// Maximum answer schema repair attempts.
+    pub answer_repair_attempts: Option<u32>,
+    /// Repeated identical failure threshold.
+    pub max_identical_failures: Option<u32>,
     /// Effective skills map (`skill -> (relative path -> text)`).
     pub skills: BTreeMap<String, BTreeMap<String, String>>,
     /// Whether the effective skills differ from the run's full `doc.skills`
@@ -148,6 +163,13 @@ impl HarnessDoc {
             .or_else(|| self.reasoning_effort.clone());
         let temperature = ov.and_then(|o| o.temperature).or(self.temperature);
         let max_turns = ov.and_then(|o| o.max_turns).or(self.max_turns);
+        let child_max_turns = ov.and_then(|o| o.child_max_turns).or(self.child_max_turns);
+        let answer_repair_attempts = ov
+            .and_then(|o| o.answer_repair_attempts)
+            .or(self.answer_repair_attempts);
+        let max_identical_failures = ov
+            .and_then(|o| o.max_identical_failures)
+            .or(self.max_identical_failures);
         let selected_names = ov
             .and_then(|o| o.skills.as_deref())
             .or(self.default_skills.as_deref());
@@ -166,6 +188,9 @@ impl HarnessDoc {
             reasoning_effort,
             temperature,
             max_turns,
+            child_max_turns,
+            answer_repair_attempts,
+            max_identical_failures,
             skills,
             narrowed_skills,
         }
@@ -876,6 +901,9 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(without_dials.temperature, None);
+        assert_eq!(without_dials.child_max_turns, None);
+        assert_eq!(without_dials.answer_repair_attempts, None);
+        assert_eq!(without_dials.max_identical_failures, None);
         assert_eq!(without_dials.reasoning_effort, None);
     }
 
@@ -888,6 +916,9 @@ mod tests {
                 "temperature": 0.4,
                 "reasoningEffort": "medium",
                 "maxTurns": 20,
+                "childMaxTurns": 9,
+                "answerRepairAttempts": 2,
+                "maxIdenticalFailures": 3,
                 "tools": {"bash": false, "files": false, "web": false},
                 "skills": {
                     "base": {"SKILL.md": "# base"},
@@ -903,6 +934,9 @@ mod tests {
                             "reasoningEffort": "high",
                             "temperature": 0.1,
                             "maxTurns": 8,
+                            "childMaxTurns": 4,
+                            "answerRepairAttempts": 5,
+                            "maxIdenticalFailures": 6,
                             "skills": ["deep"]
                         }
                     }
@@ -934,6 +968,9 @@ mod tests {
         assert_eq!(eff_plain.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(eff_plain.temperature, Some(0.4));
         assert_eq!(eff_plain.max_turns, Some(20));
+        assert_eq!(eff_plain.child_max_turns, Some(9));
+        assert_eq!(eff_plain.answer_repair_attempts, Some(2));
+        assert_eq!(eff_plain.max_identical_failures, Some(3));
         assert_eq!(
             eff_plain.skills.keys().cloned().collect::<Vec<_>>(),
             vec!["base".to_owned()]
@@ -944,6 +981,9 @@ mod tests {
         assert_eq!(eff_deep.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(eff_deep.temperature, Some(0.1));
         assert_eq!(eff_deep.max_turns, Some(8));
+        assert_eq!(eff_deep.child_max_turns, Some(4));
+        assert_eq!(eff_deep.answer_repair_attempts, Some(5));
+        assert_eq!(eff_deep.max_identical_failures, Some(6));
         assert_eq!(
             eff_deep.skills.keys().cloned().collect::<Vec<_>>(),
             vec!["deep".to_owned()]

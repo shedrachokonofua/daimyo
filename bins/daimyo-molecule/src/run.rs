@@ -1787,18 +1787,56 @@ struct TimedModel {
     admission: Arc<DeliveryAdmission>,
 }
 
+struct TracedModelStream {
+    inner: Box<dyn molecule_host::hooks::ModelCompletionStream>,
+    span: tracing::Span,
+}
+
+#[async_trait::async_trait]
+impl molecule_host::hooks::ModelCompletionStream for TracedModelStream {
+    async fn next_delta(&mut self) -> anyhow::Result<Option<molecule_host::hooks::ModelDelta>> {
+        self.inner.next_delta().await
+    }
+
+    async fn finish(&mut self) -> anyhow::Result<molecule_host::hooks::Completion> {
+        let completion = self.inner.finish().await?;
+        self.span
+            .record("input_tokens", completion.usage.input_tokens);
+        self.span
+            .record("output_tokens", completion.usage.output_tokens);
+        if let Some(cached) = completion.usage.cached_input_tokens {
+            self.span.record("cached_input_tokens", cached);
+        }
+        Ok(completion)
+    }
+}
+
 #[async_trait::async_trait]
 impl molecule_host::hooks::ModelProvider for TimedModel {
+    fn model_name(&self) -> Option<&str> {
+        self.inner.model_name()
+    }
+
     async fn complete(
         &self,
         request: molecule_host::hooks::ChatRequest,
     ) -> anyhow::Result<Box<dyn molecule_host::hooks::ModelCompletionStream>> {
         let _ = self.first_call.set(self.started.elapsed());
+        let span = tracing::info_span!(
+            "model_call",
+            model = self.inner.model_name(),
+            input_tokens = tracing::field::Empty,
+            output_tokens = tracing::field::Empty,
+            cached_input_tokens = tracing::field::Empty
+        );
         let stream = self.inner.complete(request).await?;
         // No receipt may precede actual provider context admission. Every
         // completion in this prompt is seen before any individual receipt.
         self.admission.accept().await;
-        Ok(stream)
+        Ok(Box::new(TracedModelStream {
+            inner: stream,
+            span,
+        }))
     }
 }
 
@@ -1973,7 +2011,30 @@ fn prune(tasks: &mut Vec<TaskRecord>) {
 enum Terminal {
     Completed(Value),
     Canceled,
-    Failed { message: String, budget: bool },
+    Failed {
+        message: String,
+        budget: bool,
+    },
+    Limit {
+        reason: &'static str,
+        partial: String,
+    },
+}
+
+fn cache_key<'a>(session_id: Option<&'a str>, task_id: &'a str) -> &'a str {
+    session_id.unwrap_or(task_id)
+}
+
+fn limit_result(status: Status, answer: String) -> Terminal {
+    let reason = match status {
+        Status::MaxTurns => "max_turns",
+        Status::Deadline => "deadline",
+        _ => unreachable!("not a limit status"),
+    };
+    Terminal::Limit {
+        reason,
+        partial: answer,
+    }
 }
 
 /// One turn in flight.
@@ -2254,6 +2315,7 @@ impl Turn {
                 limits: AgentLimits {
                     max_turns: effective.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
                     deadline_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+                    child_max_turns: effective.child_max_turns,
                     context_window,
                     spawn_depth_remaining: run.shared.spawn.max_depth,
                     spawn_max_concurrency: run.shared.spawn.max_concurrency,
@@ -2264,6 +2326,15 @@ impl Turn {
                     .flatten(),
                 plan: true,
                 reasoning_effort: effective.reasoning_effort.clone(),
+                cache_key: Some(
+                    cache_key(
+                        session.map(|session| session.id.as_ref()),
+                        message.task.id.as_ref(),
+                    )
+                    .to_owned(),
+                ),
+                answer_repair_attempts: effective.answer_repair_attempts,
+                max_identical_failures: effective.max_identical_failures,
             },
             session: start.session,
         };
@@ -2588,6 +2659,7 @@ impl Turn {
             Status::Stuck => Terminal::Completed(json!({
                 "blocked": {"reason": "stuck", "details": {"answer": outcome.answer}},
             })),
+            Status::MaxTurns | Status::Deadline => limit_result(outcome.status, outcome.answer),
             Status::Canceled => Terminal::Canceled,
             Status::Failed => failed(if outcome.answer.is_empty() {
                 "the agent failed".to_owned()
@@ -2648,6 +2720,13 @@ impl Turn {
         let (state, mut data) = match terminal {
             Terminal::Completed(data) => (TaskState::Completed, Some(data)),
             Terminal::Canceled => (TaskState::Canceled, None),
+            Terminal::Limit { reason, partial } => {
+                let message = format!("{reason}: {partial}");
+                (
+                    TaskState::Failed,
+                    Some(json!({"message": message, "reason": reason, "partial": partial})),
+                )
+            }
             Terminal::Failed { message, budget } => {
                 let mut data = json!({ "message": message });
                 if budget {
@@ -2700,6 +2779,27 @@ fn artifact_event(task_id: &str, context_id: &str, uploaded: UploadedArtifact) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_key_prefers_session_over_task() {
+        assert_eq!(cache_key(Some("session-1"), "task-1"), "session-1");
+        assert_eq!(cache_key(None, "task-1"), "task-1");
+    }
+
+    #[test]
+    fn limit_statuses_preserve_partial_answer_with_distinct_reasons() {
+        for (status, expected) in [
+            (Status::MaxTurns, "max_turns"),
+            (Status::Deadline, "deadline"),
+        ] {
+            let Terminal::Limit { reason, partial } = limit_result(status, "partial".to_owned())
+            else {
+                panic!("expected limit failure");
+            };
+            assert_eq!(reason, expected);
+            assert_eq!(partial, "partial");
+        }
+    }
 
     fn report_fixture(native: &str) -> daimyo_types::jobs::JobReport {
         serde_json::from_value(json!({
@@ -2915,6 +3015,7 @@ mod tests {
             max_tokens: None,
             tool_choice: molecule_host::hooks::ToolChoice::Auto,
             reasoning_effort: None,
+            cache_key: None,
         };
         let mut model = TimedModel {
             inner: Arc::new(AdmissionProvider { accept: false }),
@@ -3404,6 +3505,7 @@ mod tests {
             max_tokens: None,
             tool_choice: molecule_host::hooks::ToolChoice::Auto,
             reasoning_effort: effort.map(str::to_owned),
+            cache_key: None,
         };
 
         // 1) Both temperature = 0.0 and reasoning_effort = "high" arrive on the wire.

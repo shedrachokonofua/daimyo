@@ -77,18 +77,17 @@ crane export "$CI_REGISTRY_IMAGE/daimyo-molecule:<sha>" - \
 ```
 
 Copy that string into `molecule.agentComponent` and upgrade. The component
-comes from so/molecule at the rev the workspace pins, with the checked-in
-session background jobs patch applied; bumping the runner image without updating
-`agentComponent` strands the pool unable to serve new revisions, so treat both
-as one deploy.
+comes from so/molecule at the rev the workspace pins; bumping the runner image
+without updating `agentComponent` strands the pool unable to serve new
+revisions, so treat both as one deploy.
 
 For a fresh checkout, run `bash scripts/prepare-molecule.sh` before invoking
-Cargo directly. It clones revision `28f1812c36e204b92adc208e2e7041e35a936f51`
+Cargo directly. It clones revision `58b5dafc015afcde1f748dcdb1f1b19ad128b79f`
 into the ignored `.daimyo-sources/molecule` tree. `.cargo/config.toml` uses
 that repo-relative tree for both native Molecule crates. The lint, build,
 test and sqlx:prepare tasks, `scripts/cargo.sh`, and CI Rust jobs prepare it
 automatically. Docker prepares it once in its source stage and shares the
-same patched tree with the dependency planner/cache, native host, and wasm
+same tree with the dependency planner/cache, native host, and wasm
 component builds so their WIT stays aligned.
 
 Preparation fails without changing an existing tree if its revision, patch
