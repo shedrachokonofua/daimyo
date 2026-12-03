@@ -1561,7 +1561,11 @@ pub async fn forget_recall(
 
 /// Parses an optional point in time: an RFC 3339 time, or a date, which is
 /// the start of that day in UTC.
-fn parse_when(name: &str, value: Option<&str>) -> Result<Option<DateTime<Utc>>, Problem> {
+/// Parses an optional `since` / `until` date (`YYYY-MM-DD`) or RFC 3339 timestamp.
+pub(crate) fn parse_when(
+    name: &str,
+    value: Option<&str>,
+) -> Result<Option<DateTime<Utc>>, Problem> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };

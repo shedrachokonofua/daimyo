@@ -65,6 +65,10 @@ pub const TOOL_NAMES: &[&str] = &[
     "memory_dream",
     "memory_dream_get",
     "memory_dream_resolve",
+    "recall_search",
+    "recall_list",
+    "recall_read",
+    "recall_query",
 ];
 
 /// Longest `task_events_tail`/`session_events_tail`/`session_send(wait)` wait (§14.3).
@@ -290,6 +294,10 @@ fn handler_for(name: &str) -> Handler {
         }
         "memory_dream_get" => wrap_complete(|ctx| Box::pin(memory_dream_get(ctx))),
         "memory_dream_resolve" => wrap_complete(|ctx| Box::pin(memory_dream_resolve(ctx))),
+        "recall_search" => wrap_complete(|ctx| Box::pin(recall_search(ctx))),
+        "recall_list" => wrap_complete(|ctx| Box::pin(recall_list(ctx))),
+        "recall_read" => wrap_complete(|ctx| Box::pin(recall_read(ctx))),
+        "recall_query" => wrap_complete(|ctx| Box::pin(recall_query(ctx))),
         "sandbox_delete" => wrap_complete(|ctx| Box::pin(sandbox_delete(ctx))),
         other => {
             let name = other.to_owned();
@@ -1057,6 +1065,62 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "decision": { "type": "string", "enum": ["approve", "deny", "revert"] },
                 },
                 "required": ["dreamId", "decision"],
+            }),
+        ),
+        "recall_search" => (
+            "Hybrid-searches past conversations and tool summaries within the caller's authorized recall circle (§11c.3). Returns ranked passages with timestamps, turn numbers, and compact `conv:<id>#t<n>` refs.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "What to look for, as a question or keywords." },
+                    "limit": { "type": "integer", "description": "Most passages to return (default 8, at most 20)." },
+                    "since": { "type": "string", "description": "Only turns ending on or after this date (YYYY-MM-DD) or RFC 3339 time." },
+                    "until": { "type": "string", "description": "Only turns ending before this date or time." },
+                    "agent": { "type": "string", "description": "Optional agent name filter within the caller's authorized circle." },
+                    "conversation": { "type": "string", "description": "Optional conversation id (or conv:<id>) to search within." },
+                    "tool": { "type": "string", "description": "Optional tool name filter (only turns that invoked this tool)." },
+                },
+                "required": ["query"],
+            }),
+        ),
+        "recall_list" => (
+            "Lists past conversations within the caller's authorized recall circle (newest first), or returns grouped rollup counts when `groupBy` is set (`agent`, `day`, or `tool`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "since": { "type": "string", "description": "Only conversations ending on or after this date (YYYY-MM-DD) or RFC 3339 time." },
+                    "until": { "type": "string", "description": "Only conversations ending before this date or time." },
+                    "agent": { "type": "string", "description": "Optional agent name filter within the caller's authorized circle." },
+                    "tool": { "type": "string", "description": "Optional tool name filter (only conversations that invoked this tool)." },
+                    "status": { "type": "string", "enum": ["ok", "error"], "description": "Optional status filter (`ok` or `error`)." },
+                    "limit": { "type": "integer", "description": "Maximum conversations or groups to return (default 20, max 100)." },
+                    "groupBy": { "type": "string", "enum": ["agent", "day", "tool"], "description": "Optional rollup grouping dimension instead of listing conversations." },
+                },
+            }),
+        ),
+        "recall_read" => (
+            "Reads verbatim turns of one authorized past conversation (accepts a bare conversation id or `conv:<id>#t<n>` ref), including scrubbed & fenced historical tool calls/results when `includeTools` is true.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "conversation": { "type": "string", "description": "Conversation id (session id, standalone task id, or `conv:<id>`)." },
+                    "fromTurn": { "type": "integer", "minimum": 1, "description": "1-based starting turn number (inclusive). Default 1." },
+                    "toTurn": { "type": "integer", "minimum": 1, "description": "1-based ending turn number (inclusive)." },
+                    "includeTools": { "type": "boolean", "description": "Whether to include scrubbed & fenced tool calls/results (default true)." },
+                },
+                "required": ["conversation"],
+            }),
+        ),
+        "recall_query" => (
+            "Runs a single read-only Postgres SELECT query directly across the caller's full authorized recall history (`conversations`, `turns`, `tool_calls`). Supports GIN `fts([col,] 'q')`, `fts_rank()`, `snippet(col, 'q')`, `pg_trgm` `ILIKE`/`fuzzy(col, 'term')`, `pgvector` `semantic_score([task_id,] 'q')`, window functions, CTEs, JOINs, `GROUP BY`, `FILTER`, `DISTINCT ON`, `DATE_TRUNC`, `INTERVAL`, and regex (`~*`). Output capped at 2000 rows, 240 KiB, and 2s timeout.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sql": { "type": "string", "description": "A single read-only Postgres SELECT statement." },
+                    "since": { "type": "string", "description": "Optional start of time window (YYYY-MM-DD or RFC 3339)." },
+                    "until": { "type": "string", "description": "Optional end of time window (YYYY-MM-DD or RFC 3339)." },
+                },
+                "required": ["sql"],
             }),
         ),
         _ => (
@@ -2504,6 +2568,10 @@ mod tests {
             "memory_dream" => MemoryDreamArgs,
             "memory_dream_get" => MemoryDreamGetArgs,
             "memory_dream_resolve" => MemoryDreamResolveArgs,
+            "recall_search" => RecallSearchArgs,
+            "recall_list" => RecallListArgs,
+            "recall_read" => RecallReadArgs,
+            "recall_query" => RecallQueryArgs,
         )
     }
 
@@ -3193,6 +3261,136 @@ async fn memory_dream_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Resul
         "applied": dream.applied,
         "error": dream.error,
     }))
+}
+
+/// Arguments of `recall_search` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct RecallSearchArgs {
+    query: String,
+    limit: Option<i64>,
+    since: Option<String>,
+    until: Option<String>,
+    agent: Option<String>,
+    conversation: Option<String>,
+    tool: Option<String>,
+}
+
+/// `recall_search` — hybrid-searches past conversations and tool summaries.
+async fn recall_search(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: RecallSearchArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let since = crate::routes::memory::parse_when("since", args.since.as_deref())?;
+    let until = crate::routes::memory::parse_when("until", args.until.as_deref())?;
+    let query = daimyo_engine::recall::RecallQuery {
+        query: args.query,
+        limit: args
+            .limit
+            .unwrap_or(8)
+            .clamp(1, daimyo_engine::recall::MAX_HITS),
+        since,
+        until,
+        agent: args.agent,
+        conversation: args.conversation,
+        tool: args.tool,
+    };
+    let hits = daimyo_engine::recall::search(&state.engine, principal, &query).await?;
+    Ok(json!({ "items": hits }))
+}
+
+/// Arguments of `recall_list` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct RecallListArgs {
+    since: Option<String>,
+    until: Option<String>,
+    agent: Option<String>,
+    tool: Option<String>,
+    status: Option<String>,
+    limit: Option<i64>,
+    group_by: Option<String>,
+}
+
+/// `recall_list` — lists authorized past conversations or grouped rollups.
+async fn recall_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: RecallListArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let since = crate::routes::memory::parse_when("since", args.since.as_deref())?;
+    let until = crate::routes::memory::parse_when("until", args.until.as_deref())?;
+    let query = daimyo_engine::recall::RecallListQuery {
+        since,
+        until,
+        agent: args.agent,
+        tool: args.tool,
+        status: args.status,
+        limit: args.limit,
+        group_by: args.group_by,
+    };
+    let result = daimyo_engine::recall::list(&state.engine, principal, &query).await?;
+    serde_json::to_value(result).map_err(|error| {
+        Problem::new(ProblemKind::Internal)
+            .with_detail(format!("the recall list could not be rendered: {error}"))
+    })
+}
+
+/// Arguments of `recall_read` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct RecallReadArgs {
+    conversation: String,
+    from_turn: Option<usize>,
+    to_turn: Option<usize>,
+    include_tools: Option<bool>,
+}
+
+/// `recall_read` — reads verbatim turns and scrubbed tool outputs of a conversation.
+async fn recall_read(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: RecallReadArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let query = daimyo_engine::recall::RecallReadQuery {
+        conversation: args.conversation,
+        from_turn: args.from_turn,
+        to_turn: args.to_turn,
+        include_tools: args.include_tools.unwrap_or(true),
+    };
+    let result = daimyo_engine::recall::read(&state.engine, principal, &query).await?;
+    serde_json::to_value(result).map_err(|error| {
+        Problem::new(ProblemKind::Internal).with_detail(format!(
+            "the recall transcript could not be rendered: {error}"
+        ))
+    })
+}
+
+/// Arguments of `recall_query` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct RecallQueryArgs {
+    sql: String,
+    since: Option<String>,
+    until: Option<String>,
+}
+
+/// `recall_query` — compiles and runs a safe read-only Postgres SELECT over recall.
+async fn recall_query(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: RecallQueryArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let since = crate::routes::memory::parse_when("since", args.since.as_deref())?;
+    let until = crate::routes::memory::parse_when("until", args.until.as_deref())?;
+    let query = daimyo_engine::recall::RecallSqlQuery {
+        sql: args.sql,
+        since,
+        until,
+    };
+    let result = daimyo_engine::recall::query(&state.engine, principal, &query).await?;
+    serde_json::to_value(result).map_err(|error| {
+        Problem::new(ProblemKind::Internal).with_detail(format!(
+            "the recall query result could not be rendered: {error}"
+        ))
+    })
 }
 /// One memory entry as the tools show it (§11c.3).
 fn memory_doc(view: daimyo_engine::memory::MemoryView) -> Value {

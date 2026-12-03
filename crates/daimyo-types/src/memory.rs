@@ -455,20 +455,21 @@ pub fn prompt_note(mounts: &[MemoryMount]) -> Option<String> {
     }
     note.push_str(
         "\n\nMemory holds curated working context, not everything that was said. Past \
-         conversations and tool calls remain permanently archived in L2 recall:\n\
+         conversations and tool calls remain permanently archived in L2 recall (prefer \
+         helpers first, escalate to SQL for counts/joins/substrings/timelines):\n\
          - `memory_search`: searches mounted memory files and top past-conversation passages.\n\
-         - `recall_search`: hybrid search over past conversations and tool outputs, with optional \
-         `since`, `until`, `agent`, `conversation`, and `tool` filters; each hit returns a \
-         `conv:<id>#t<n>` ref.\n\
-         - `recall_list`: lists past conversations (or grouped counts by `agent`, `day`, or \
-         `tool`) filtered by date window, agent, tool, or status.\n\
-         - `recall_read`: reads verbatim turns (and scrubbed tool outputs) of a conversation by \
-         id or `conv:<id>#t<n>` ref.\n\
-         - `recall_query`: runs a read-only Postgres `SELECT` query directly across your full \
-         authorized `conversations`, `turns`, and `tool_calls` history — supporting `fts()`, \
-         `fts_rank()`, `snippet()`, `ILIKE`/`fuzzy()`, `semantic_score()`, window functions, \
-         CTEs, and cross-conversation joins.\n\
-         Search or check recall before saying you do not know something from earlier work.",
+         - `recall_search`: hybrid lexical+vector+reranked search over past turns and tool \
+         summaries (`since`, `until`, `agent`, `conversation`, `tool`); returns `conv:<id>#t<n>` refs.\n\
+         - `recall_list`: lists past conversations or rollups (`groupBy`: `agent`, `day`, `tool`).\n\
+         - `recall_read`: reads a bounded verbatim turn slice (`fromTurn..toTurn`) and scrubbed \
+         tool outputs by conversation id or `conv:<id>#t<n>` ref.\n\
+         - `recall_query`: read-only Postgres `SELECT` directly over your full authorized \
+         `conversations`, `turns`, and `tool_calls` tables — supports GIN `fts([col,] 'q')`, \
+         `fts_rank()`, `snippet(col, 'q')`, `pg_trgm` `ILIKE`/`fuzzy(col, 'term')` (for IDs, \
+         URLs, error codes, tool names), `pgvector` `semantic_score([task_id,] 'q')`, CTEs, \
+         JOINs, and window functions. Use `snippet()` or `LEFT(text, 250)` + `LIMIT` instead \
+         of dumping full turns, then `recall_read` exact turns.\n\
+         Check memory or recall before saying you do not know something from earlier work.",
     );
     Some(note)
 }
