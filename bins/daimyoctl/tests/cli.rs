@@ -614,6 +614,16 @@ async fn chat_script(
     field: Option<String>,
     script: &'static str,
 ) -> anyhow::Result<std::process::ExitCode> {
+    chat_script_in(server, None, field, script).await
+}
+
+/// [`chat_script`], continuing `session` when one is given.
+async fn chat_script_in(
+    server: String,
+    session: Option<String>,
+    field: Option<String>,
+    script: &'static str,
+) -> anyhow::Result<std::process::ExitCode> {
     let client = Client::new(ClientConfig {
         server,
         token: Some("token".to_owned()),
@@ -623,7 +633,7 @@ async fn chat_script(
     daimyoctl::commands::chat_from(
         &client,
         "seven30/marrow/echo.say",
-        None,
+        session,
         None,
         None,
         field,
@@ -669,6 +679,44 @@ async fn chat_closes_the_session_on_a_fatal_error() {
     let log = log.lock();
     assert_eq!(log.inputs.len(), 1, "chat stops at the fatal turn");
     assert_eq!(log.closes, 1, "a fatal error closes the session");
+}
+
+#[tokio::test]
+async fn chat_leaves_a_given_session_open_at_end_of_input() {
+    let (server, log) = chat_api().await;
+    chat_script_in(server, Some("ses_given".to_owned()), None, "hello\n")
+        .await
+        .expect("chat succeeds");
+    let log = log.lock();
+    assert_eq!(log.inputs.len(), 1, "the turn is sent");
+    assert_eq!(log.closes, 0, "EOF leaves a --session session open");
+}
+
+#[tokio::test]
+async fn chat_leaves_a_given_session_open_on_a_fatal_error() {
+    let (server, log) = chat_api().await;
+    chat_script_in(server, Some("ses_given".to_owned()), None, "fail\n")
+        .await
+        .expect_err("the rejected turn is fatal");
+    assert_eq!(
+        log.lock().closes,
+        0,
+        "an error leaves a --session session open"
+    );
+}
+
+#[tokio::test]
+async fn chat_closes_a_given_session_on_close() {
+    let (server, log) = chat_api().await;
+    chat_script_in(
+        server,
+        Some("ses_given".to_owned()),
+        None,
+        "hello\n/close\n",
+    )
+    .await
+    .expect("chat succeeds");
+    assert_eq!(log.lock().closes, 1, "/close still closes it");
 }
 
 #[test]

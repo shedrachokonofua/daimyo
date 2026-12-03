@@ -101,7 +101,8 @@ pub enum Command {
     Chat {
         /// `<org>/<project>/<agent>.<operation>`.
         target: String,
-        /// Continue an existing session instead of creating one.
+        /// Continue an existing session instead of creating one. It is left
+        /// open at end of input; only `/close` closes it.
         #[arg(long)]
         session: Option<String>,
         /// Idle time for a new session, e.g. `10m`.

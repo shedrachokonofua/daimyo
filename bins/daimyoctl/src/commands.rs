@@ -676,7 +676,9 @@ struct TurnDoc {
 /// Creates the session (or continues `--session`), then reads stdin: each
 /// line is a turn whose events are streamed as they arrive. `/interrupt`
 /// cancels the running turn, `/close` ends the session, `/quit` leaves.
-/// End of input and fatal errors close the session too.
+/// End of input and fatal errors close a session this command created, so a
+/// scripted run leaves nothing hot. A session passed with `--session` belongs
+/// to someone else: only `/close` closes it.
 ///
 /// Each line fills the input property `field`, else the one
 /// [`chat_input_field`] picks from the operation's input schema.
@@ -727,6 +729,7 @@ pub async fn chat_from(
             chat_input_field(schema.as_ref())
         }
     };
+    let created = session.is_none();
     let session = match session {
         Some(session) => session,
         None => {
@@ -756,9 +759,17 @@ pub async fn chat_from(
             close_session(client, &session, format).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Ok(ChatEnd::Eof) => {
+            if created {
+                close_session(client, &session, format).await?;
+            } else if format == Format::Table {
+                println!("session {session} is left open");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Err(error) => {
-            // A fatal error must not leave the session hot.
-            if let Err(close) = close_session(client, &session, format).await {
+            // A fatal error must not leave a session this command created hot.
+            if created && let Err(close) = close_session(client, &session, format).await {
                 eprintln!("session {session} could not be closed: {close:#}");
             }
             Err(error)
@@ -770,8 +781,10 @@ pub async fn chat_from(
 enum ChatEnd {
     /// `/quit`: leave the session hot.
     Quit,
-    /// `/close` or end of input: close the session.
+    /// `/close`: close the session.
     Close,
+    /// End of input: close the session only if this command created it.
+    Eof,
 }
 
 /// Reads REPL lines from `reader` and sends each as a turn.
@@ -797,7 +810,7 @@ async fn chat_loop(
             }
         }
     }
-    Ok(ChatEnd::Close)
+    Ok(ChatEnd::Eof)
 }
 
 /// Closes `session` and reports its final state.
