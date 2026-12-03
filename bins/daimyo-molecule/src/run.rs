@@ -1263,10 +1263,11 @@ impl Run {
             });
             result
         };
-        Ok(match *result.borrow_and_update() {
+        let state = match *result.borrow_and_update() {
             Some(true) => "delivered",
             Some(false) | None => "queued",
-        })
+        };
+        Ok(state)
     }
 
     /// `tasks/get`.
