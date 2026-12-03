@@ -50,9 +50,9 @@ daimyo-sidecar = { path = "bins/daimyo-sidecar", version = "0.1.0" }
 # --- molecule (SPEC-0003): the wasm agent host the molecule runner embeds ---
 # Pinned by revision: the runner and its component registry must agree on the
 # WIT the agent component was built against.
-molecule-host = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "61756b38585550e10c0b1f6c4cb4d645f848d467" }
-molecule-cli = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "61756b38585550e10c0b1f6c4cb4d645f848d467" }
-molecule-mcp = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "61756b38585550e10c0b1f6c4cb4d645f848d467" }
+molecule-host = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "28f1812c36e204b92adc208e2e7041e35a936f51" }
+molecule-cli = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "28f1812c36e204b92adc208e2e7041e35a936f51" }
+molecule-mcp = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "28f1812c36e204b92adc208e2e7041e35a936f51" }
 
 # --- async runtime ---------------------------------------------------------
 tokio = { version = "1.53.2", features = ["full"] }
