@@ -2534,6 +2534,74 @@ impl daimyo_engine::SandboxCleaner for RecordingCleaner {
 }
 
 #[tokio::test]
+async fn undelivered_steer_becomes_one_next_turn() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"sleepMs": 3000}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(harness.deps.clone());
+    let turns = until_turn(&harness, &created.id, |turn| {
+        turn.state == TaskState::Running
+    })
+    .await;
+    let running = turns
+        .iter()
+        .find(|turn| turn.state == TaskState::Running)
+        .unwrap();
+    let mut owner = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET pod_handle = pod_handle || '{\"runtime\":\"molecule\"}'::jsonb WHERE id = $1")
+        .bind(created.id.as_str()).execute(&mut owner).await.unwrap();
+    let message = SendMessage {
+        input: json!({"n": 2}),
+        interrupt: false,
+        idempotency_key: "steer-fallback".into(),
+        trigger: daimyo_types::task::TriggerKind::Api,
+        files: Vec::new(),
+        outcome: None,
+    };
+    let admitted = sessions
+        .send(&principal, &created.id, &message)
+        .await
+        .expect("admitted");
+    let duplicate = sessions
+        .send(&principal, &created.id, &message)
+        .await
+        .expect("duplicate");
+    assert_eq!(admitted.task.id.as_str(), running.id);
+    assert_eq!(duplicate.task.id, admitted.task.id);
+    let steer = daimyo_store::session_steers::get(&mut owner, &created.id, "steer-fallback")
+        .await
+        .unwrap()
+        .expect("durable steer");
+    assert_eq!(steer.task_id, running.id);
+    let turns = until_turn(&harness, &created.id, |turn| turn.input == json!({"n": 2})).await;
+    assert_eq!(
+        turns
+            .iter()
+            .filter(|turn| turn.input == json!({"n": 2}))
+            .count(),
+        1
+    );
+    let duplicate = sessions
+        .send(&principal, &created.id, &message)
+        .await
+        .expect("duplicate after fallback");
+    assert_eq!(
+        duplicate.task.id.as_str(),
+        turns
+            .iter()
+            .find(|turn| turn.input == json!({"n": 2}))
+            .unwrap()
+            .id
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
 async fn an_interrupt_cancels_the_running_turn() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let sessions = harness.sessions();

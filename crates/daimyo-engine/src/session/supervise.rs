@@ -17,7 +17,7 @@ use daimyo_a2a::{A2aClient, A2aStream, StreamItem, Terminal};
 use daimyo_broker::{MintContext, MintedSet};
 use daimyo_config::CompiledRevision;
 use daimyo_launcher::{Handle, LaunchTarget};
-use daimyo_store::{log_wake::LogWake, revisions, sessions, tasks};
+use daimyo_store::{log_wake::LogWake, revisions, session_steers, sessions, tasks};
 use daimyo_types::contract::{
     SessionCheckpoint, SessionContext, SessionHistoryEntry, SessionRole, TaskContext, TaskMessage,
     TaskResume, env, ports,
@@ -633,6 +633,7 @@ impl Guard {
         if self.row.expires_at <= Utc::now() {
             return self.close_expired().await;
         }
+        self.recover_steers().await?;
         let Some(mut url) = self.ensure_pod().await? else {
             return Ok(());
         };
@@ -658,6 +659,7 @@ impl Guard {
             }
             self.maintain_grants().await;
             let session = self.session()?;
+            self.recover_steers().await?;
             // A turn the dead supervisor left in flight runs before any queued
             // turn, so the next one never races it (§8.5).
             let next = if self.adopt.is_empty() {
@@ -871,6 +873,9 @@ impl Guard {
                 Ok(None) => {
                     // Durable turns resume first (§8.7); otherwise apply the
                     // established lost/cold behavior (D-K2-4).
+                    for turn in self.in_flight_turns().await? {
+                        self.fallback_steers(&turn.id, None).await?;
+                    }
                     let resuming = self.prepare_resume().await?;
                     let cold = if resuming {
                         false
@@ -1758,6 +1763,7 @@ impl Guard {
                 _ = lost.cancelled() => return self.check_lease().map(|_| TurnFlow::Ended),
                 _ = cancel_poll.tick() => {
                     self.refresh_tool_policies().await;
+                    self.dispatch_steers(client, turn).await?;
                     if self.turn_canceled(task).await? {
                         self.cancel_turn(client, task, turn, events, false).await?;
                         return Ok(TurnFlow::Ended);
@@ -1837,7 +1843,8 @@ impl Guard {
                                 }
                                 self.observe_cold_resume(&resume);
                             }
-                            if let daimyo_types::contract::AgentEvent::Checkpoint { label, state } = &event {
+                            if let daimyo_types::contract::AgentEvent::Checkpoint { label, state } = &event
+                                && label != "steer_delivered" {
                                 self.note_checkpoint(label, state).await?;
                             }
                             let mut data = serde_json::to_value(&event).expect("agent event serializes");
@@ -2141,10 +2148,179 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
+        if data.get("type").and_then(Value::as_str) == Some("checkpoint")
+            && data.get("label").and_then(Value::as_str) == Some("steer_delivered")
+            && let Some(message_id) = data
+                .get("state")
+                .and_then(|s| s.get("messageId"))
+                .and_then(Value::as_str)
+        {
+            session_steers::mark_delivered(&mut tx, &self.session()?, message_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         let event = events.progress(data);
         daimyo_store::task_events::append_progress(&mut tx, task, event, &events.event_subject())
             .await
             .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn dispatch_steers(
+        &self,
+        client: &A2aClient,
+        turn: &tasks::TaskRow,
+    ) -> Result<(), String> {
+        let session = self.session()?;
+        let mut conn = self
+            .deps
+            .store
+            .engine_conn()
+            .await
+            .map_err(|e| e.to_string())?;
+        let steers = session_steers::for_turn(&mut conn, &session, &turn.id)
+            .await
+            .map_err(|e| e.to_string())?;
+        drop(conn);
+        for steer in steers.into_iter().filter(|s| s.state == "pending") {
+            let result: Result<Value, _> = client
+                .call(
+                    "daimyo/steer",
+                    &json!({
+                        "taskId": steer.runner_task_id, "messageId": steer.message_id,
+                        "operation": turn.operation, "input": steer.input,
+                    }),
+                )
+                .await;
+            match result {
+                Ok(result)
+                    if matches!(
+                        result.get("state").and_then(Value::as_str),
+                        Some("queued" | "delivered")
+                    ) =>
+                {
+                    let mut conn = self
+                        .deps
+                        .store
+                        .engine_conn()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if result.get("state").and_then(Value::as_str) == Some("delivered") {
+                        session_steers::mark_delivered(&mut conn, &session, &steer.message_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        session_steers::mark_queued(&mut conn, &session, &steer.message_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                Err(daimyo_a2a::A2aError::Rpc {
+                    code: -32001 | -32002 | -32003,
+                    ..
+                }) => {
+                    self.fallback_steers(&turn.id, Some(&steer.message_id))
+                        .await?;
+                }
+                Err(error) => warn!(error = %error, "steer delivery will be retried"),
+                Ok(_) => return Err("invalid steer response".to_owned()),
+            }
+        }
+        Ok(())
+    }
+
+    async fn recover_steers(&self) -> Result<(), String> {
+        let session = self.session()?;
+        let mut conn = self
+            .deps
+            .store
+            .engine_conn()
+            .await
+            .map_err(|e| e.to_string())?;
+        let steers = session_steers::for_session(&mut conn, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        for steer in steers {
+            let id: TaskId = steer
+                .task_id
+                .parse()
+                .map_err(|e: daimyo_types::ids::IdError| e.to_string())?;
+            let task = tasks::get(&mut conn, &id)
+                .await
+                .map_err(|e| e.to_string())?;
+            if task.as_ref().is_none_or(|task| task.state.is_terminal()) {
+                drop(conn);
+                self.fallback_steers(&steer.task_id, None).await?;
+                conn = self
+                    .deps
+                    .store
+                    .engine_conn()
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn fallback_steers(&self, task: &str, only: Option<&str>) -> Result<(), String> {
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let row = sessions::get(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("session {session} disappeared"))?;
+        for steer in session_steers::lock_for_turn(&mut tx, &session, task)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if only.is_some_and(|id| id != steer.message_id) {
+                continue;
+            }
+            let admission: super::SteerAdmission = serde_json::from_value(steer.principal.clone())
+                .map_err(|e| format!("invalid steer admission: {e}"))?;
+            let principal = admission.principal;
+            let trigger = serde_json::from_value(steer.trigger.clone())
+                .map_err(|e| format!("invalid steer trigger: {e}"))?;
+            let parent = admission.parent_task;
+            let fallback = super::queue_turn_inner(
+                &self.deps,
+                &mut tx,
+                &principal,
+                &row,
+                &steer.input,
+                false,
+                &steer.idempotency_key,
+                trigger,
+                &[],
+                None,
+                Some(parent),
+            )
+            .await
+            .map_err(|e| format!("steer fallback admission: {e:?}"))?;
+            session_steers::claim_fallback(
+                &mut tx,
+                &session,
+                &steer.message_id,
+                fallback.task.id.as_str(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            crate::audit::append_in(&mut tx, &crate::audit::AuditRecord {
+                org: self.org()?, principal: principal.sub(), act: daimyo_authz::act_chain(&principal),
+                action: "session::steer_fallback".to_owned(), resource: format!("agents/{}/sessions/{session}", row.agent),
+                decision: crate::audit::Decision::Allow, policy_ids: Vec::new(), request_id: None,
+                detail: json!({"messageId": steer.message_id, "task": fallback.task.id.to_string()}),
+            }).await.map_err(|e| e.to_string())?;
+        }
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -2809,6 +2985,9 @@ impl Guard {
     /// relaunch a pod for (D-K2-4).
     async fn lose_inflight(&mut self) -> Result<bool, String> {
         let turns = self.in_flight_turns().await?;
+        for turn in &turns {
+            self.fallback_steers(&turn.id, None).await?;
+        }
         let (accepted, undelivered): (Vec<_>, Vec<_>) = turns
             .into_iter()
             .partition(|turn| turn.a2a_task_id.is_some());
@@ -2937,6 +3116,9 @@ impl Guard {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return Ok(false);
         };
+        for turn in self.in_flight_turns().await? {
+            self.fallback_steers(&turn.id, None).await?;
+        }
         let resuming = self.prepare_resume().await?;
         if !resuming {
             self.lose_inflight().await?;

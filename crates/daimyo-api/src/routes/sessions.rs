@@ -486,9 +486,10 @@ pub async fn get_session(
 
 /// `POST /v1/sessions/{id}/messages`.
 ///
-/// Queues `{input, interrupt?, files?, outcome?}` as the session's next turn
-/// and returns the turn's task (§14.1). A repeated `Idempotency-Key` returns
-/// the same turn.
+/// Sends input to a running Molecule turn when it has no files, outcome or
+/// interrupt; otherwise queues the next turn (§14.1). If the running turn
+/// ends before delivery, the input runs as the next turn. A repeated
+/// `Idempotency-Key` returns the same admission.
 #[utoipa::path(
     post,
     path = "/v1/sessions/{id}/messages",

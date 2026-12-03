@@ -35,7 +35,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use daimyo_authz::{Action, AuthzRequest, Decision, Resource};
 use daimyo_config::{CompiledRevision, ResolveError, resolve_endpoint};
-use daimyo_store::{agents, idempotency, orgs, revisions, sessions, tasks};
+use daimyo_store::{agents, idempotency, orgs, revisions, session_steers, sessions, tasks};
 use daimyo_types::crd::{AgentSpec, OrgSpec};
 use daimyo_types::events::{CloudEvent, SESSION_V1, session_resource, session_subject, source};
 use daimyo_types::ids::{
@@ -559,6 +559,28 @@ impl Sessions {
         id: &SessionId,
         msg: &SendMessage,
     ) -> Result<TurnView, Problem> {
+        self.send_inner(principal, id, msg, None).await
+    }
+
+    /// Sends a message carrying an explicitly requested operation.
+    /// A different operation retains the existing next-turn behavior.
+    pub async fn send_for_operation(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        msg: &SendMessage,
+        operation: &OperationName,
+    ) -> Result<TurnView, Problem> {
+        self.send_inner(principal, id, msg, Some(operation)).await
+    }
+
+    async fn send_inner(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        msg: &SendMessage,
+        operation: Option<&OperationName>,
+    ) -> Result<TurnView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let row = load_row(&mut tx, id).await?;
         let caller = admission::caller_context(&mut tx, principal).await;
@@ -571,6 +593,14 @@ impl Sessions {
             tx.commit().await.map_err(unavailable)?;
             supervise::release_closed(&self.deps, id.clone(), ended);
             return Err(closed(id));
+        }
+        let steer_allowed =
+            operation.is_none_or(|operation| operation.as_str() == row.turn_operation);
+        if let Some(turn) =
+            admit_steer(&self.deps, &mut tx, principal, &row, msg, steer_allowed).await?
+        {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(turn);
         }
         let turn = queue_turn(
             &self.deps,
@@ -1047,6 +1077,139 @@ pub async fn session_log_page(
     Ok((closed, page))
 }
 
+#[derive(Serialize, Deserialize)]
+struct SteerAdmission {
+    principal: Principal,
+    parent_task: Option<TaskId>,
+}
+
+async fn admit_steer(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    row: &sessions::SessionRow,
+    msg: &SendMessage,
+    steer_allowed: bool,
+) -> Result<Option<TurnView>, Problem> {
+    let session = row.session_id().map_err(row_unreadable)?;
+    let org = row.org().map_err(row_unreadable)?;
+    let (state, _) = sessions::lock_state(conn, &session)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| not_found(&session))?;
+    if state.is_terminal() {
+        return Err(closed(&session));
+    }
+    let current = sessions::get(conn, &session)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| not_found(&session))?;
+    if let Some(existing) = session_steers::get(conn, &session, &msg.idempotency_key)
+        .await
+        .map_err(unavailable)?
+    {
+        let task = existing
+            .fallback_task_id
+            .as_deref()
+            .unwrap_or(&existing.task_id);
+        let task = parse::<TaskId>("task", task)?;
+        let task = admission::load_row(conn, &task).await?;
+        let current = sessions::get(conn, &session)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(&session))?;
+        return Ok(Some(TurnView {
+            session: SessionView::from_row(&current)?,
+            turn: u32::try_from(task.turn.unwrap_or(0)).unwrap_or(0),
+            task: TaskView::from_row(&task).map_err(row_unreadable)?,
+        }));
+    }
+    if msg.interrupt
+        || !steer_allowed
+        || !msg.files.is_empty()
+        || msg.outcome.is_some()
+        || matches!(msg.trigger, TriggerKind::Job)
+        || current
+            .pod_handle
+            .as_ref()
+            .and_then(|h| h.get("runtime"))
+            .and_then(Value::as_str)
+            != Some("molecule")
+        || idempotency::get(conn, org.as_str(), TASK_SCOPE, &msg.idempotency_key)
+            .await
+            .map_err(unavailable)?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let Some(running) = sessions::running_turn(conn, &session)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(None);
+    };
+    let Some(runner_task_id) = running.a2a_task_id.clone() else {
+        return Ok(None);
+    };
+    if running.operation != row.turn_operation {
+        return Ok(None);
+    }
+    let workload_parent = admission::admit_workload_call(conn, principal, &deps.cfg, true).await?;
+    let agent = parse::<AgentName>("agent", &row.agent)?;
+    let operation = parse::<OperationName>("operation", &running.operation)?;
+    let revision = parse::<RevisionId>("revision", &running.revision)?;
+    let compiled = load_revision(conn, &org, &agent, &revision).await?;
+    let spec = require_operation(&compiled, &operation, &revision)?;
+    validate_turn_input(&msg.input, msg.trigger, &spec.input_schema, &operation)?;
+    let message_id = TaskId::generate().to_string();
+    session_steers::admit(
+        conn,
+        &session_steers::NewSteer {
+            org_id: org.to_string(),
+            session_id: session.clone(),
+            task_id: running.id.clone(),
+            runner_task_id,
+            idempotency_key: msg.idempotency_key.clone(),
+            message_id: message_id.clone(),
+            input: msg.input.clone(),
+            principal: serde_json::to_value(SteerAdmission {
+                principal: principal.clone(),
+                parent_task: workload_parent,
+            })
+            .expect("steer admission serializes"),
+            trigger: serde_json::to_value(msg.trigger).expect("trigger serializes"),
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    sessions::touch(conn, &session).await.map_err(unavailable)?;
+    let project = parse::<ProjectName>("project", &row.project)?;
+    sessions::append_event(
+        conn,
+        &session,
+        CloudEvent::new(
+            source(&org, &project),
+            session_resource(&agent, &session),
+            SESSION_V1,
+            0,
+            json!({"session": session.to_string(), "task": running.id, "messageId": message_id,
+            "input": msg.input, "principal": principal.sub(), "action": "steer_admitted"}),
+        ),
+        Some(&session_subject(&org, &project, &agent, &session)),
+    )
+    .await
+    .map_err(unavailable)?;
+    let current = sessions::get(conn, &session)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| not_found(&session))?;
+    Ok(Some(TurnView {
+        session: SessionView::from_row(&current)?,
+        turn: u32::try_from(running.turn.unwrap_or(0)).unwrap_or(0),
+        task: TaskView::from_row(&running).map_err(row_unreadable)?,
+    }))
+}
+
 /// Queues one turn inside the caller's transaction and returns it.
 ///
 /// A cold session is warmed first. The turn is a `pending` task pinned to the
@@ -1063,6 +1226,26 @@ async fn queue_turn(
     trigger: TriggerKind,
     files: &[daimyo_types::files::FileInput],
     outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
+) -> Result<TurnView, Problem> {
+    queue_turn_inner(
+        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn queue_turn_inner(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    row: &sessions::SessionRow,
+    input: &Value,
+    interrupt: bool,
+    key: &str,
+    trigger: TriggerKind,
+    files: &[daimyo_types::files::FileInput],
+    outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
+    preadmitted: Option<Option<TaskId>>,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
@@ -1102,7 +1285,10 @@ async fn queue_turn(
     }
     // Interrupt/close lock the session before its turn. Match that order even
     // when the sender is this session's running turn; retain both through commit.
-    let workload_parent = admission::admit_workload_call(conn, principal, &deps.cfg, true).await?;
+    let workload_parent = match preadmitted {
+        Some(parent) => parent,
+        None => admission::admit_workload_call(conn, principal, &deps.cfg, true).await?,
+    };
     if row.state == SessionState::Cold {
         warm(deps, conn, &mut row, WARMED_BY_MESSAGE).await?;
     } else if stamped {
@@ -1124,34 +1310,7 @@ async fn queue_turn(
     let revision = parse::<RevisionId>("revision", &row.revision)?;
     let compiled = load_revision(conn, &org, &agent, &revision).await?;
     let operation_spec = require_operation(&compiled, &operation, &revision)?;
-    if matches!(trigger, TriggerKind::Job) {
-        // A completion turn carries the engine's fixed envelope, not a user
-        // prompt: validating it against the operation's prompt schema would
-        // reject every batch. Its own typed validation is the whole check.
-        let batch: crate::session::jobs::CompletionBatch = serde_json::from_value(input.clone())
-            .map_err(|err| {
-                Problem::new(ProblemKind::InvalidInput)
-                    .with_detail(format!("completion envelope is malformed: {err}"))
-            })?;
-        batch
-            .validate()
-            .map_err(|detail| Problem::new(ProblemKind::InvalidInput).with_detail(detail))?;
-    } else {
-        let validator = jsonschema::validator_for(&operation_spec.input_schema).map_err(|err| {
-            Problem::new(ProblemKind::Unavailable).with_detail(format!(
-                "input schema of {operation} failed to compile: {err}"
-            ))
-        })?;
-        let errors: Vec<Value> = validator
-            .iter_errors(input)
-            .map(|err| json!({"path": err.instance_path().to_string(), "message": err.to_string()}))
-            .collect();
-        if !errors.is_empty() {
-            return Err(Problem::new(ProblemKind::InvalidInput)
-                .with_detail(format!("input does not match the schema of {operation}"))
-                .with_extra("errors", Value::Array(errors)));
-        }
-    }
+    validate_turn_input(input, trigger, &operation_spec.input_schema, &operation)?;
 
     // The turn's inputs are checked here, exactly as a task's are at
     // admission: an unreadable or missing object queues no turn (§11c.2).
@@ -1234,6 +1393,40 @@ async fn queue_turn(
         task: view,
         turn: u32::try_from(turn).unwrap_or(0),
     })
+}
+
+fn validate_turn_input(
+    input: &Value,
+    trigger: TriggerKind,
+    schema: &Value,
+    operation: &OperationName,
+) -> Result<(), Problem> {
+    if matches!(trigger, TriggerKind::Job) {
+        let batch: crate::session::jobs::CompletionBatch = serde_json::from_value(input.clone())
+            .map_err(|err| {
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(format!("completion envelope is malformed: {err}"))
+            })?;
+        batch
+            .validate()
+            .map_err(|detail| Problem::new(ProblemKind::InvalidInput).with_detail(detail))?;
+    } else {
+        let validator = jsonschema::validator_for(schema).map_err(|err| {
+            Problem::new(ProblemKind::Unavailable).with_detail(format!(
+                "input schema of {operation} failed to compile: {err}"
+            ))
+        })?;
+        let errors: Vec<Value> = validator
+            .iter_errors(input)
+            .map(|err| json!({"path": err.instance_path().to_string(), "message": err.to_string()}))
+            .collect();
+        if !errors.is_empty() {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail(format!("input does not match the schema of {operation}"))
+                .with_extra("errors", Value::Array(errors)));
+        }
+    }
+    Ok(())
 }
 
 /// Moves a cold session to `hot`, evicting the org's least-recently-used

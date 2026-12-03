@@ -829,7 +829,7 @@ async fn session_turn(
     let session = context_session(state, principal, path, context_id).await?;
     let key = format!("a2a:{message_id}");
     let turn = match state.sessions().get(principal, &session).await {
-        Ok(_) => send_turn(state, principal, &session, input, &key).await?,
+        Ok(_) => send_turn(state, principal, &session, input, &key, operation).await?,
         Err(problem) if problem.kind == ProblemKind::NotFound => {
             let created = state
                 .sessions()
@@ -857,7 +857,7 @@ async fn session_turn(
                 // A racing first message on the same context created the
                 // session between the read and the bind: queue onto it.
                 Err(problem) => match state.sessions().get(principal, &session).await {
-                    Ok(_) => send_turn(state, principal, &session, input, &key).await?,
+                    Ok(_) => send_turn(state, principal, &session, input, &key, operation).await?,
                     Err(_) => return Err(problem),
                 },
             }
@@ -874,10 +874,11 @@ async fn send_turn(
     session: &SessionId,
     input: &Value,
     key: &str,
+    operation: &OperationName,
 ) -> Result<daimyo_engine::session::TurnView, Problem> {
     state
         .sessions()
-        .send(
+        .send_for_operation(
             principal,
             session,
             &daimyo_engine::session::SendMessage {
@@ -888,6 +889,7 @@ async fn send_turn(
                 files: Vec::new(),
                 outcome: None,
             },
+            operation,
         )
         .await
 }
