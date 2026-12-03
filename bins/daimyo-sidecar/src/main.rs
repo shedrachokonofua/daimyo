@@ -15,14 +15,29 @@ use daimyo_sidecar::{
     conformance, inputs, install_crypto_provider, install_grants, journal, memory, server, snapshot,
 };
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     // `daimyo-sidecar probe` is the exec readiness probe: kubelet httpGet
     // probes target the pod IP, which a loopback-only listener never
     // answers, so readiness is checked from inside the pod instead.
     if std::env::args().nth(1).as_deref() == Some("probe") {
         return probe();
     }
+    // Under a 500m cgroup quota `available_parallelism()` reports 1. Keep at
+    // least 2 Tokio worker threads so background journal/memory tasks cannot
+    // compete with the proxy LocalSet thread even while driving async S3 I/O.
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .max(2);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .expect("tokio runtime builds");
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     install_crypto_provider();
     // JSON logs on stderr, and OTLP span export when the launcher passed an
     // endpoint (§15.4). Never header values.

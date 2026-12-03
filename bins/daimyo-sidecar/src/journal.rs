@@ -46,7 +46,7 @@ use bytes::Bytes;
 use daimyo_archive::journal::{
     CHAINS_KEPT, COMPACT_AFTER, Chain, JournalLine, JournalPosition, MANIFEST_KEY,
     MANIFEST_VERSION, Manifest, SEGMENTS_KEPT, Segment, StateObject,
-    has_excluded_workspace_ancestor, is_excluded_workspace_dir, now_rfc3339,
+    has_excluded_workspace_ancestor, is_excluded_workspace_path, now_rfc3339,
 };
 use daimyo_types::contract::{AgentEvent, InterruptedToolCall};
 use daimyo_types::grants::JournalSink;
@@ -68,12 +68,14 @@ use crate::error::Error;
 use crate::snapshot::{spool_dir, workspace_dir};
 
 /// One journal, shared by the readiness service, the MCP proxy and the sync loop.
-pub type JournalHandle = Arc<Mutex<Journal>>;
+pub type JournalHandle = Arc<SharedJournal>;
 
-/// The journal of one pod (§8.7).
-pub struct Journal {
-    sink: JournalSink,
-    client: reqwest::Client,
+/// In-memory journal metadata guarded by a short-lived synchronous mutex.
+///
+/// This lock is NEVER held across `spawn_blocking` workspace scans/packing or
+/// S3 network I/O, so MCP replay-guard checks, `/journal/position`, and
+/// `/journal/manifest` stay responsive even while a workspace archive uploads.
+struct JournalState {
     manifest: Manifest,
     /// Advances only after the manifest PUT succeeds, never on a failed sync.
     committed_position: Option<JournalPosition>,
@@ -81,21 +83,42 @@ pub struct Journal {
     pending: Vec<JournalLine>,
     /// The sequence the next accepted event gets.
     next_sequence: u64,
+    /// Highest event sequence known to have completed both flush and workspace
+    /// scan (used to coalesce back-to-back tool-result sync requests).
+    synced_through: u64,
     /// The interrupted calls the pod armed the replay guard with, not yet
     /// answered (§8.7). Each is claimed once.
     guard: Vec<InterruptedToolCall>,
-    /// MCP tool annotations learned from `tools/list`, keyed `server/tool`.
-    annotations: ToolAnnotationStore,
     /// The workspace as the last sync archived it, keyed by relative path.
     snapshot: HashMap<String, FileState>,
     /// Entries captured during a write must be archived again, even if stat is unchanged.
     dirty: HashSet<String>,
-    workspace: PathBuf,
-    staging: PathBuf,
     /// The session turn the pod is serving, when it serves turns.
     turn: Option<u32>,
     /// Whether the first archive of this pod was written.
     based: bool,
+}
+
+/// Concurrent-safe pod journal shared between HTTP routes, MCP replay guard,
+/// and the background sync loop (§8.7).
+pub struct SharedJournal {
+    sink: JournalSink,
+    client: reqwest::Client,
+    /// MCP tool annotations learned from `tools/list`, keyed `server/tool`.
+    annotations: ToolAnnotationStore,
+    workspace: PathBuf,
+    staging: PathBuf,
+    /// Short-lived lock for in-memory state; never held across blocking or S3 I/O.
+    state: std::sync::Mutex<JournalState>,
+    /// Serializes S3 flushes, workspace archiving, and turn transitions.
+    sync_lock: Mutex<()>,
+}
+
+/// The journal of one pod (§8.7).
+pub struct Journal {
+    shared: SharedJournal,
+    /// Latest manifest snapshot for `&self` callers (`Journal::manifest`).
+    manifest: Manifest,
 }
 
 /// The annotations of one MCP tool, as its server advertised them (§8.7).
@@ -199,19 +222,13 @@ pub(crate) struct ListedAnnotations {
     pub(crate) idempotent_hint: Option<bool>,
 }
 
-impl Journal {
-    /// Opens the journal, starting fresh only when S3 reports NotFound.
-    /// An unreadable or invalid existing manifest must never reset its chain.
-    ///
-    /// A workspace this pod restored from the manifest — `restore-journal`
-    /// left its marker, and the marker names the manifest just read — is
-    /// adopted as the baseline: the restored state is already the committed
-    /// chain, so the first sync archives only what the agent changes (§8.7).
-    pub async fn open(
-        sink: JournalSink,
-        workspace: PathBuf,
-        staging: PathBuf,
-    ) -> Result<Self, Error> {
+impl SharedJournal {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, JournalState> {
+        self.state.lock().expect("the journal state lock")
+    }
+
+    /// Opens the shared journal, starting fresh only when S3 reports NotFound.
+    async fn open(sink: JournalSink, workspace: PathBuf, staging: PathBuf) -> Result<Self, Error> {
         let client = reqwest::Client::new();
         let manifest_key = format!("{}{MANIFEST_KEY}", sink.prefix);
         let (manifest, manifest_sha) = match get_object(&client, &sink, &manifest_key).await? {
@@ -236,48 +253,76 @@ impl Journal {
         // committed.
         let mut snapshot = HashMap::new();
         let mut based = false;
-        if manifest.restore_chain().is_some() && restored_baseline(&staging, &manifest_sha) {
-            snapshot = scan(&workspace).map_err(|detail| Error::Io {
-                context: "scanning the restored workspace for the journal".to_owned(),
-                source: std::io::Error::other(detail),
-            })?;
-            based = true;
-            tracing::info!(
-                files = snapshot.len(),
-                "the restored workspace is the journal baseline"
-            );
+        if manifest.restore_chain().is_some() {
+            let ws_for_scan = workspace.clone();
+            let staging_for_check = staging.clone();
+            let sha = manifest_sha;
+            let baseline = tokio::task::spawn_blocking(move || {
+                if !restored_baseline(&staging_for_check, &sha) {
+                    return Ok(None);
+                }
+                scan(&ws_for_scan).map(Some).map_err(|detail| Error::Io {
+                    context: "scanning the restored workspace for the journal".to_owned(),
+                    source: std::io::Error::other(detail),
+                })
+            })
+            .await
+            .map_err(|error| Error::Io {
+                context: "joining the restored workspace scan".to_owned(),
+                source: std::io::Error::other(error),
+            })??;
+            if let Some(scanned) = baseline {
+                snapshot = scanned;
+                based = true;
+                tracing::info!(
+                    files = snapshot.len(),
+                    "the restored workspace is the journal baseline"
+                );
+            }
         }
+        let next_sequence = sink.start_sequence.max(manifest.last_sequence + 1);
+        let committed_position = manifest.committed_position();
+        let synced_through = manifest.last_sequence;
         Ok(Self {
-            next_sequence: sink.start_sequence.max(manifest.last_sequence + 1),
             sink,
             client,
-            committed_position: manifest.committed_position(),
-            manifest,
-            pending: Vec::new(),
-            guard,
             annotations: ToolAnnotationStore::default(),
-            snapshot,
-            dirty: HashSet::new(),
             workspace,
             staging,
-            turn: None,
-            based,
+            state: std::sync::Mutex::new(JournalState {
+                manifest,
+                committed_position,
+                pending: Vec::new(),
+                next_sequence,
+                synced_through,
+                guard,
+                snapshot,
+                dirty: HashSet::new(),
+                turn: None,
+                based,
+            }),
+            sync_lock: Mutex::new(()),
         })
     }
 
-    /// The manifest the journal holds.
-    pub fn manifest(&self) -> &Manifest {
-        &self.manifest
+    /// Snapshot of the current manifest without waiting on an in-flight sync.
+    pub fn manifest_clone(&self) -> Manifest {
+        self.lock_state().manifest.clone()
     }
 
-    /// The recovery point the last committed manifest names; a snapshot
-    /// samples it before and after packing (§11a.2).
+    /// The recovery point the last committed manifest names without waiting on
+    /// an in-flight sync.
     pub fn committed_position(&self) -> Option<JournalPosition> {
-        self.committed_position.clone()
+        self.lock_state().committed_position.clone()
+    }
+
+    /// The annotation store the journal learns `tools/list` answers into.
+    pub fn annotations(&self) -> ToolAnnotationStore {
+        self.annotations.clone()
     }
 
     /// Appends events; a tool result flushes and syncs at once (§8.7).
-    pub async fn append(&mut self, events: Vec<IncomingEvent>) -> Result<u64, Error> {
+    pub async fn append(&self, events: Vec<IncomingEvent>) -> Result<u64, Error> {
         if events
             .iter()
             .any(|event| matches!(event.event, AgentEvent::TextDelta { .. }))
@@ -289,21 +334,434 @@ impl Journal {
         let has_tool_result = events
             .iter()
             .any(|event| matches!(event.event, AgentEvent::ToolResult { .. }));
-        for event in events {
-            if let Some(turn) = event.turn {
-                self.begin_turn(turn).await?;
+        let advances_turn = {
+            let current_turn = self.lock_state().turn;
+            events.iter().any(|event| {
+                event
+                    .turn
+                    .is_some_and(|turn| !current_turn.is_some_and(|current| current >= turn))
+            })
+        };
+        if advances_turn {
+            // Serialize turn transitions before queuing the new turn's events so
+            // the previous turn's workspace archive carries `turn - 1` (§8.7).
+            let sync_guard = self.sync_lock.lock().await;
+            for event in events {
+                if let Some(turn) = event.turn {
+                    self.begin_turn_locked(&sync_guard, turn).await?;
+                }
+                let mut state = self.lock_state();
+                let seq = state.next_sequence;
+                let turn = event.turn.or(state.turn);
+                state.pending.push(JournalLine {
+                    sequence: seq,
+                    turn,
+                    event: serde_json::to_value(&event.event).expect("an event is JSON"),
+                });
+                state.next_sequence += 1;
             }
-            self.pending.push(JournalLine {
-                sequence: self.next_sequence,
-                turn: event.turn.or(self.turn),
-                event: serde_json::to_value(&event.event).expect("an event is JSON"),
-            });
-            self.next_sequence += 1;
+            if has_tool_result {
+                self.sync_locked(&sync_guard).await?;
+            }
+            return Ok(self.lock_state().manifest.last_sequence);
         }
+
+        // Fast path: push events under the short-lived state lock so concurrent
+        // tool results coalesce into a single flush + workspace scan.
+        let (target_seq, last_seq) = {
+            let mut state = self.lock_state();
+            let mut target = state.manifest.last_sequence;
+            for event in events {
+                let seq = state.next_sequence;
+                let turn = event.turn.or(state.turn);
+                state.pending.push(JournalLine {
+                    sequence: seq,
+                    turn,
+                    event: serde_json::to_value(&event.event).expect("an event is JSON"),
+                });
+                state.next_sequence += 1;
+                target = seq;
+            }
+            (target, state.manifest.last_sequence)
+        };
         if has_tool_result {
-            self.sync().await?;
+            let sync_guard = self.sync_lock.lock().await;
+            let already_synced = self.lock_state().synced_through >= target_seq;
+            if !already_synced {
+                self.sync_locked(&sync_guard).await?;
+            }
+            return Ok(self.lock_state().manifest.last_sequence);
         }
-        Ok(self.manifest.last_sequence)
+        Ok(last_seq)
+    }
+
+    /// Starts `turn`: archives what the previous turn left, then tags every
+    /// later archive with `turn` (§8.7).
+    pub async fn begin_turn(&self, turn: u32) -> Result<(), Error> {
+        if self
+            .lock_state()
+            .turn
+            .is_some_and(|current| current >= turn)
+        {
+            return Ok(());
+        }
+        let sync_guard = self.sync_lock.lock().await;
+        self.begin_turn_locked(&sync_guard, turn).await
+    }
+
+    async fn begin_turn_locked(
+        &self,
+        sync_guard: &tokio::sync::MutexGuard<'_, ()>,
+        turn: u32,
+    ) -> Result<(), Error> {
+        if self
+            .lock_state()
+            .turn
+            .is_some_and(|current| current >= turn)
+        {
+            return Ok(());
+        }
+        self.sync_locked(sync_guard).await?;
+        self.lock_state().turn = Some(turn);
+        Ok(())
+    }
+
+    /// Flushes the buffered events and archives the workspace's changes.
+    pub async fn sync(&self) -> Result<(), Error> {
+        let sync_guard = self.sync_lock.lock().await;
+        self.sync_locked(&sync_guard).await
+    }
+
+    async fn sync_locked(&self, sync_guard: &tokio::sync::MutexGuard<'_, ()>) -> Result<(), Error> {
+        // Capture the sequence ceiling observed before flush+scan starts so
+        // coalesced waiters can tell whether their events were covered.
+        let covered_seq = self.lock_state().next_sequence.saturating_sub(1);
+        self.flush_locked(sync_guard).await?;
+        self.archive_state_locked(sync_guard).await?;
+        let mut state = self.lock_state();
+        if covered_seq > state.synced_through {
+            state.synced_through = covered_seq;
+        }
+        Ok(())
+    }
+
+    /// Writes the buffered events as one segment and commits the manifest.
+    async fn flush_locked(
+        &self,
+        _sync_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), Error> {
+        let (lines, first, last, turn) = {
+            let state = self.lock_state();
+            if state.pending.is_empty() {
+                return Ok(());
+            }
+            let first = state.pending[0].sequence;
+            let last = state.pending.last().expect("non-empty").sequence;
+            (state.pending.clone(), first, last, state.turn)
+        };
+        let flush_count = lines.len();
+        let key = format!("{}events-{first:012}.jsonl", self.sink.prefix);
+        let staging = self.staging.clone();
+        let packed = tokio::task::spawn_blocking(move || spool_events(&staging, &lines))
+            .await
+            .map_err(|error| Error::Io {
+                context: "joining the journal event spool".to_owned(),
+                source: std::io::Error::other(error),
+            })??;
+        let uploaded = put_file(
+            &self.client,
+            &self.sink,
+            &key,
+            &packed,
+            "application/x-ndjson",
+        )
+        .await;
+        packed.remove();
+        uploaded?;
+
+        let candidate = {
+            let state = self.lock_state();
+            let mut manifest = state.manifest.clone();
+            manifest.segments.push(Segment {
+                key,
+                first_sequence: first,
+                last_sequence: last,
+                turn,
+            });
+            if manifest.segments.len() > SEGMENTS_KEPT {
+                let drop = manifest.segments.len() - SEGMENTS_KEPT;
+                manifest.segments.drain(..drop);
+            }
+            manifest.last_sequence = last;
+            manifest.version = MANIFEST_VERSION;
+            manifest.updated = now_rfc3339();
+            manifest
+        };
+        self.commit_manifest(&candidate).await?;
+
+        let mut state = self.lock_state();
+        state.manifest = candidate;
+        state.committed_position = state.manifest.committed_position();
+        let drain = flush_count.min(state.pending.len());
+        state.pending.drain(..drain);
+        Ok(())
+    }
+
+    /// Archives the files that changed since the last sync.
+    ///
+    /// Runs all filesystem scanning and tar+zstd compression inside
+    /// `spawn_blocking` without holding `self.state`, so loopback proxy
+    /// traffic, MCP replay-guard calls, and `/journal/manifest` stay
+    /// responsive throughout.
+    async fn archive_state_locked(
+        &self,
+        _sync_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), Error> {
+        let workspace = self.workspace.clone();
+        let current = tokio::task::spawn_blocking(move || {
+            scan(&workspace).map_err(|detail| Error::Io {
+                context: "scanning the workspace for the journal".to_owned(),
+                source: std::io::Error::other(detail),
+            })
+        })
+        .await
+        .map_err(|error| Error::Io {
+            context: "joining the journal workspace scan".to_owned(),
+            source: std::io::Error::other(error),
+        })??;
+
+        let (changed, deleted, fresh, generation, index, turn) = {
+            let state = self.lock_state();
+            let changed: Vec<String> = current
+                .iter()
+                .filter(|(path, file_state)| {
+                    state.dirty.contains(*path) || state.snapshot.get(*path) != Some(*file_state)
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            let deleted: Vec<String> = state
+                .snapshot
+                .keys()
+                .filter(|path| !current.contains_key(*path))
+                .cloned()
+                .collect();
+            let fresh = !state.based
+                || state
+                    .manifest
+                    .chains
+                    .last()
+                    .is_some_and(|chain| chain.increments.len() >= COMPACT_AFTER);
+            if !fresh && changed.is_empty() && deleted.is_empty() {
+                return Ok(());
+            }
+            let generation = state
+                .manifest
+                .chains
+                .last()
+                .map_or(1, |chain| chain.generation + 1);
+            let index = if fresh {
+                0
+            } else {
+                state
+                    .manifest
+                    .chains
+                    .last()
+                    .map_or(0, |chain| chain.increments.len())
+                    + 1
+            };
+            (changed, deleted, fresh, generation, index, state.turn)
+        };
+
+        let name = if fresh {
+            format!("base-{generation}.tar.zst")
+        } else {
+            format!("inc-{generation}-{index}.tar.zst")
+        };
+        let key = format!("{}state/{name}", self.sink.prefix);
+        let workspace = self.workspace.clone();
+        let staging = self.staging.clone();
+        let packed = tokio::task::spawn_blocking(move || {
+            if fresh {
+                archive::pack(&workspace, &staging)
+            } else {
+                pack_changed(&workspace, &staging, &changed)
+            }
+        })
+        .await
+        .map_err(|error| Error::Io {
+            context: "joining the journal workspace archive".to_owned(),
+            source: std::io::Error::other(error),
+        })??;
+        let stored = StateObject {
+            key: key.clone(),
+            bytes: packed.bytes,
+            sha256: packed.sha256.clone(),
+            turn,
+            deleted,
+        };
+        let uploaded = put_file(&self.client, &self.sink, &key, &packed, "application/zstd").await;
+        packed.remove();
+        uploaded?;
+
+        let candidate = {
+            let state = self.lock_state();
+            let mut manifest = state.manifest.clone();
+            if fresh {
+                manifest.chains.push(Chain {
+                    generation,
+                    base: stored,
+                    increments: Vec::new(),
+                });
+                if manifest.chains.len() > CHAINS_KEPT {
+                    let drop = manifest.chains.len() - CHAINS_KEPT;
+                    manifest.chains.drain(..drop);
+                }
+            } else if let Some(chain) = manifest.chains.last_mut() {
+                chain.increments.push(stored);
+            }
+            manifest.version = MANIFEST_VERSION;
+            manifest.updated = now_rfc3339();
+            manifest
+        };
+        let dirty: HashSet<String> = packed.changed_files.into_iter().collect();
+        match self.commit_manifest(&candidate).await {
+            Ok(()) => {
+                let mut state = self.lock_state();
+                state.manifest = candidate;
+                state.committed_position = state.manifest.committed_position();
+                if fresh {
+                    state.based = true;
+                }
+                state.snapshot = current;
+                state.dirty = dirty;
+                Ok(())
+            }
+            Err(error) => {
+                self.lock_state().dirty.extend(dirty);
+                Err(error)
+            }
+        }
+    }
+
+    /// Rewrites the manifest after the objects it names are stored.
+    async fn commit_manifest(&self, manifest: &Manifest) -> Result<(), Error> {
+        let body = serde_json::to_vec(manifest).expect("a manifest is JSON");
+        put_object(
+            &self.client,
+            &self.sink,
+            &format!("{}{MANIFEST_KEY}", self.sink.prefix),
+            Bytes::from(body),
+            "application/json",
+        )
+        .await
+    }
+
+    /// The replay guard's verdict on one request's `tools/call`s (§8.7).
+    ///
+    /// Runs under the short-lived state lock only, never blocking on S3 or
+    /// archive packing.
+    pub fn claim_batch(&self, server: &str, calls: &[(usize, String, Value)]) -> BatchVerdict {
+        let mut state = self.lock_state();
+        // (index in the guard, position in the request)
+        let mut matched: Vec<(usize, usize)> = Vec::new();
+        for (position, name, args) in calls {
+            let index = state.guard.iter().enumerate().position(|(index, call)| {
+                !matched.iter().any(|(claimed, _)| *claimed == index)
+                    && matches_call(call, server, name, args)
+            });
+            if let Some(index) = index {
+                matched.push((index, *position));
+            }
+        }
+        if matched.is_empty() {
+            return BatchVerdict::Pass;
+        }
+        let any_unsafe = matched.iter().any(|(index, _)| {
+            !self
+                .annotations
+                .replay_safe(server, &state.guard[*index].name)
+        });
+        if any_unsafe {
+            matched.retain(|(index, _)| {
+                !self
+                    .annotations
+                    .replay_safe(server, &state.guard[*index].name)
+            });
+        }
+        // Descending index order: each removal leaves the lower indexes in place.
+        matched.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
+        let claimed: Vec<(usize, InterruptedToolCall)> = matched
+            .into_iter()
+            .map(|(index, position)| (position, state.guard.remove(index)))
+            .collect();
+        if !any_unsafe {
+            return BatchVerdict::Forward;
+        }
+        let mut interrupted = Vec::with_capacity(claimed.len());
+        for (position, call) in claimed {
+            close_interrupted(&mut state, &call);
+            interrupted.push((position, interrupted_result(&call)));
+        }
+        BatchVerdict::Interrupt(interrupted)
+    }
+}
+
+/// Closes an interrupted call in the journal. Its `tool_result` is the
+/// `tool_interrupted` answer the agent received, so a later resume does not
+/// find the call still open (§8.7).
+fn close_interrupted(state: &mut JournalState, call: &InterruptedToolCall) {
+    let event = AgentEvent::ToolResult {
+        id: call.id.clone(),
+        ok: false,
+        summary: format!(
+            "tool_interrupted: the {} call was not repeated after its instance was lost",
+            call.name
+        ),
+        result: None,
+        result_truncated: false,
+    };
+    state.pending.push(JournalLine {
+        sequence: state.next_sequence,
+        turn: state.turn,
+        event: serde_json::to_value(&event).expect("an event is JSON"),
+    });
+    state.next_sequence += 1;
+}
+
+impl Journal {
+    /// Opens the journal, starting fresh only when S3 reports NotFound.
+    /// An unreadable or invalid existing manifest must never reset its chain.
+    ///
+    /// A workspace this pod restored from the manifest — `restore-journal`
+    /// left its marker, and the marker names the manifest just read — is
+    /// adopted as the baseline: the restored state is already the committed
+    /// chain, so the first sync archives only what the agent changes (§8.7).
+    pub async fn open(
+        sink: JournalSink,
+        workspace: PathBuf,
+        staging: PathBuf,
+    ) -> Result<Self, Error> {
+        let shared = SharedJournal::open(sink, workspace, staging).await?;
+        let manifest = shared.manifest_clone();
+        Ok(Self { shared, manifest })
+    }
+
+    /// The manifest the journal holds.
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// The recovery point the last committed manifest names; a snapshot
+    /// samples it before and after packing (§11a.2).
+    pub fn committed_position(&self) -> Option<JournalPosition> {
+        self.shared.committed_position()
+    }
+
+    /// Appends events; a tool result flushes and syncs at once (§8.7).
+    pub async fn append(&mut self, events: Vec<IncomingEvent>) -> Result<u64, Error> {
+        let result = self.shared.append(events).await;
+        self.manifest = self.shared.manifest_clone();
+        result
     }
 
     /// Starts `turn`: archives what the previous turn left, then tags every
@@ -316,181 +774,21 @@ impl Journal {
     /// and the turn's first events can arrive only after the CLI has already
     /// written to the workspace. A turn that is not newer is a no-op.
     pub async fn begin_turn(&mut self, turn: u32) -> Result<(), Error> {
-        if self.turn.is_some_and(|current| current >= turn) {
-            return Ok(());
-        }
-        self.sync().await?;
-        self.turn = Some(turn);
-        Ok(())
+        let result = self.shared.begin_turn(turn).await;
+        self.manifest = self.shared.manifest_clone();
+        result
     }
 
     /// Flushes the buffered events and archives the workspace's changes.
     pub async fn sync(&mut self) -> Result<(), Error> {
-        self.flush().await?;
-        self.archive_state().await
-    }
-
-    /// Writes the buffered events as one segment and commits the manifest.
-    async fn flush(&mut self) -> Result<(), Error> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let first = self.pending[0].sequence;
-        let last = self.pending.last().expect("non-empty").sequence;
-        let key = format!("{}events-{first:012}.jsonl", self.sink.prefix);
-        let packed = spool_events(&self.staging, &self.pending)?;
-        let uploaded = put_file(
-            &self.client,
-            &self.sink,
-            &key,
-            &packed,
-            "application/x-ndjson",
-        )
-        .await;
-        packed.remove();
-        uploaded?;
-        self.manifest.segments.push(Segment {
-            key,
-            first_sequence: first,
-            last_sequence: last,
-            turn: self.turn,
-        });
-        if self.manifest.segments.len() > SEGMENTS_KEPT {
-            let drop = self.manifest.segments.len() - SEGMENTS_KEPT;
-            self.manifest.segments.drain(..drop);
-        }
-        self.manifest.last_sequence = last;
-        let flushed = std::mem::take(&mut self.pending);
-        match self.commit().await {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                // The segment is stored but not listed: re-buffer so the next
-                // flush retries it under the same key (an idempotent overwrite).
-                let mut pending = flushed;
-                pending.append(&mut self.pending);
-                self.pending = pending;
-                Err(error)
-            }
-        }
-    }
-
-    /// Archives the files that changed since the last sync.
-    ///
-    /// The first archive of a pod is a full base; later ones are increments
-    /// until the chain reaches [`COMPACT_AFTER`], then a fresh base starts a
-    /// new generation. A pod that adopted its restored baseline never
-    /// writes that first base: its increments continue the restored chain.
-    /// Deletions ride on the manifest entry, not the archive.
-    async fn archive_state(&mut self) -> Result<(), Error> {
-        let current = scan(&self.workspace).map_err(|detail| Error::Io {
-            context: "scanning the workspace for the journal".to_owned(),
-            source: std::io::Error::other(detail),
-        })?;
-        let changed: Vec<String> = current
-            .iter()
-            .filter(|(path, state)| {
-                self.dirty.contains(*path) || self.snapshot.get(*path) != Some(*state)
-            })
-            .map(|(path, _)| path.clone())
-            .collect();
-        let deleted: Vec<String> = self
-            .snapshot
-            .keys()
-            .filter(|path| !current.contains_key(*path))
-            .cloned()
-            .collect();
-        let fresh = !self.based
-            || self
-                .manifest
-                .chains
-                .last()
-                .is_some_and(|chain| chain.increments.len() >= COMPACT_AFTER);
-        if !fresh && changed.is_empty() && deleted.is_empty() {
-            return Ok(());
-        }
-        let generation = self
-            .manifest
-            .chains
-            .last()
-            .map_or(1, |chain| chain.generation + 1);
-        let index = if fresh {
-            0
-        } else {
-            self.manifest
-                .chains
-                .last()
-                .map_or(0, |chain| chain.increments.len())
-                + 1
-        };
-        let name = if fresh {
-            format!("base-{generation}.tar.zst")
-        } else {
-            format!("inc-{generation}-{index}.tar.zst")
-        };
-        let key = format!("{}state/{name}", self.sink.prefix);
-        let packed = if fresh {
-            archive::pack(&self.workspace, &self.staging)?
-        } else {
-            pack_changed(&self.workspace, &self.staging, &changed)?
-        };
-        let stored = StateObject {
-            key: key.clone(),
-            bytes: packed.bytes,
-            sha256: packed.sha256.clone(),
-            turn: self.turn,
-            deleted: deleted.clone(),
-        };
-        let uploaded = put_file(&self.client, &self.sink, &key, &packed, "application/zstd").await;
-        packed.remove();
-        uploaded?;
-        if fresh {
-            self.manifest.chains.push(Chain {
-                generation,
-                base: stored,
-                increments: Vec::new(),
-            });
-            if self.manifest.chains.len() > CHAINS_KEPT {
-                let drop = self.manifest.chains.len() - CHAINS_KEPT;
-                self.manifest.chains.drain(..drop);
-            }
-            self.based = true;
-        } else if let Some(chain) = self.manifest.chains.last_mut() {
-            chain.increments.push(stored);
-        }
-        let dirty = packed.changed_files.into_iter().collect();
-        match self.commit().await {
-            Ok(()) => {
-                self.snapshot = current;
-                self.dirty = dirty;
-                Ok(())
-            }
-            Err(error) => {
-                self.dirty.extend(dirty);
-                Err(error)
-            }
-        }
-    }
-
-    /// Rewrites the manifest after the objects it names are stored.
-    async fn commit(&mut self) -> Result<(), Error> {
-        self.manifest.version = MANIFEST_VERSION;
-        self.manifest.updated = now_rfc3339();
-        let body = serde_json::to_vec(&self.manifest).expect("a manifest is JSON");
-        put_object(
-            &self.client,
-            &self.sink,
-            &format!("{}{MANIFEST_KEY}", self.sink.prefix),
-            Bytes::from(body),
-            "application/json",
-        )
-        .await?;
-        self.committed_position = self.manifest.committed_position();
-        Ok(())
+        let result = self.shared.sync().await;
+        self.manifest = self.shared.manifest_clone();
+        result
     }
 
     /// The annotation store the journal learns `tools/list` answers into.
     pub fn annotations(&self) -> ToolAnnotationStore {
-        self.annotations.clone()
+        self.shared.annotations()
     }
 
     /// The replay guard's verdict on one request's `tools/call`s (§8.7).
@@ -503,69 +801,7 @@ impl Journal {
     /// are claimed and the request is forwarded. Annotations are read at the
     /// claim, so a `tools/list` answered after the resume still counts.
     pub fn claim_batch(&mut self, server: &str, calls: &[(usize, String, Value)]) -> BatchVerdict {
-        // (index in the guard, position in the request)
-        let mut matched: Vec<(usize, usize)> = Vec::new();
-        for (position, name, args) in calls {
-            let index = self.guard.iter().enumerate().position(|(index, call)| {
-                !matched.iter().any(|(claimed, _)| *claimed == index)
-                    && matches_call(call, server, name, args)
-            });
-            if let Some(index) = index {
-                matched.push((index, *position));
-            }
-        }
-        if matched.is_empty() {
-            return BatchVerdict::Pass;
-        }
-        let any_unsafe = matched
-            .iter()
-            .any(|(index, _)| !self.is_safe(server, *index));
-        if any_unsafe {
-            matched.retain(|(index, _)| !self.is_safe(server, *index));
-        }
-        // Descending index order: each removal leaves the lower indexes in place.
-        matched.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
-        let claimed: Vec<(usize, InterruptedToolCall)> = matched
-            .into_iter()
-            .map(|(index, position)| (position, self.guard.remove(index)))
-            .collect();
-        if !any_unsafe {
-            return BatchVerdict::Forward;
-        }
-        let mut interrupted = Vec::with_capacity(claimed.len());
-        for (position, call) in claimed {
-            self.close_interrupted(&call);
-            interrupted.push((position, interrupted_result(&call)));
-        }
-        BatchVerdict::Interrupt(interrupted)
-    }
-
-    /// Whether the guard's call at `index` is known to be safe to repeat.
-    fn is_safe(&self, server: &str, index: usize) -> bool {
-        self.annotations
-            .replay_safe(server, &self.guard[index].name)
-    }
-
-    /// Closes an interrupted call in the journal. Its `tool_result` is the
-    /// `tool_interrupted` answer the agent received, so a later resume does not
-    /// find the call still open (§8.7).
-    fn close_interrupted(&mut self, call: &InterruptedToolCall) {
-        let event = AgentEvent::ToolResult {
-            id: call.id.clone(),
-            ok: false,
-            summary: format!(
-                "tool_interrupted: the {} call was not repeated after its instance was lost",
-                call.name
-            ),
-            result: None,
-            result_truncated: false,
-        };
-        self.pending.push(JournalLine {
-            sequence: self.next_sequence,
-            turn: self.turn,
-            event: serde_json::to_value(&event).expect("an event is JSON"),
-        });
-        self.next_sequence += 1;
+        self.shared.claim_batch(server, calls)
     }
 }
 
@@ -650,10 +886,10 @@ pub async fn open(
         let result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Ok(None),
-            result = Journal::open(sink.clone(), workspace_dir(), staging_dir(&spool_dir())) => result,
+            result = SharedJournal::open(sink.clone(), workspace_dir(), staging_dir(&spool_dir())) => result,
         };
         match result {
-            Ok(journal) => return Ok(Some(Arc::new(Mutex::new(journal)))),
+            Ok(journal) => return Ok(Some(Arc::new(journal))),
             Err(error) => {
                 tracing::warn!(%error, retry_ms = retry.as_millis() as u64, "opening the journal failed; retrying without resetting the manifest");
                 tokio::select! {
@@ -676,7 +912,7 @@ pub async fn serve(
 ) -> Response<Full<Bytes>> {
     if request.method() == Method::GET && request.uri().path() == "/journal/position" {
         let position = match journal {
-            Some(journal) => journal.lock().await.committed_position.clone(),
+            Some(journal) => journal.committed_position(),
             None => None,
         };
         return json_response(
@@ -695,13 +931,12 @@ pub async fn serve(
             return json_response(StatusCode::BAD_REQUEST, json!({"error": "unreadable body"}));
         }
     };
-    let mut journal = journal.lock().await;
     let result = match (method, path.as_str()) {
-        (Method::POST, "/journal/events") => append(&mut journal, &body).await,
+        (Method::POST, "/journal/events") => append(journal, &body).await,
         (Method::POST, "/journal/sync") => journal.sync().await.map(|()| json!({"synced": true})),
-        (Method::POST, "/journal/turn") => start_turn(&mut journal, &body).await,
+        (Method::POST, "/journal/turn") => start_turn(journal, &body).await,
         (Method::GET, "/journal/manifest") => {
-            Ok(serde_json::to_value(journal.manifest()).expect("JSON"))
+            Ok(serde_json::to_value(journal.manifest_clone()).expect("JSON"))
         }
         _ => {
             return json_response(
@@ -720,7 +955,7 @@ pub async fn serve(
 }
 
 /// Appends the posted events.
-async fn append(journal: &mut Journal, body: &Bytes) -> Result<Value, Error> {
+async fn append(journal: &SharedJournal, body: &Bytes) -> Result<Value, Error> {
     let events: Vec<IncomingEvent> =
         serde_json::from_slice(body).map_err(|error| Error::SnapshotRequest(error.to_string()))?;
     let last = journal.append(events).await?;
@@ -728,7 +963,7 @@ async fn append(journal: &mut Journal, body: &Bytes) -> Result<Value, Error> {
 }
 
 /// Starts the posted turn: the archive of the turn before it, then the tag.
-async fn start_turn(journal: &mut Journal, body: &Bytes) -> Result<Value, Error> {
+async fn start_turn(journal: &SharedJournal, body: &Bytes) -> Result<Value, Error> {
     let start: TurnStart =
         serde_json::from_slice(body).map_err(|error| Error::SnapshotRequest(error.to_string()))?;
     journal.begin_turn(start.turn).await?;
@@ -737,10 +972,7 @@ async fn start_turn(journal: &mut Journal, body: &Bytes) -> Result<Value, Error>
 
 /// Syncs the journal every `intervalSecs` and once more on shutdown (§8.7).
 pub async fn run(journal: JournalHandle, shutdown: CancellationToken) {
-    let interval = {
-        let seconds = journal.lock().await.sink.interval_secs.max(1);
-        Duration::from_secs(seconds)
-    };
+    let interval = Duration::from_secs(journal.sink.interval_secs.max(1));
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick fires at once: a pod that dies before the agent posts
@@ -749,13 +981,13 @@ pub async fn run(journal: JournalHandle, shutdown: CancellationToken) {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             _ = tick.tick() => {
-                if let Err(error) = journal.lock().await.sync().await {
+                if let Err(error) = journal.sync().await {
                     tracing::warn!(%error, "a journal sync failed; the next one retries");
                 }
             }
         }
     }
-    if let Err(error) = journal.lock().await.sync().await {
+    if let Err(error) = journal.sync().await {
         tracing::warn!(%error, "the final journal sync failed");
     }
 }
@@ -768,7 +1000,7 @@ pub async fn claim_batch(
     server: &str,
     calls: &[(usize, String, Value)],
 ) -> BatchVerdict {
-    journal.lock().await.claim_batch(server, calls)
+    journal.claim_batch(server, calls)
 }
 
 /// A JSON response.
@@ -958,6 +1190,9 @@ fn re_sign_payload(
 }
 
 /// The files under `workspace`, keyed by their relative path.
+///
+/// Transient entries that vanish between directory enumeration and `stat`
+/// (`NotFound`) are skipped rather than failing the scan.
 fn scan(workspace: &Path) -> Result<HashMap<String, FileState>, String> {
     let mut found = HashMap::new();
     if !workspace.exists() {
@@ -965,14 +1200,32 @@ fn scan(workspace: &Path) -> Result<HashMap<String, FileState>, String> {
     }
     let mut pending = vec![workspace.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && dir != workspace => {
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            };
             let path = entry.path();
             // DirEntry metadata does not follow symlinks, so a link to a
             // directory is journaled as the link it is.
-            let meta = entry.metadata().map_err(|error| error.to_string())?;
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            let relative_path = path
+                .strip_prefix(workspace)
+                .map_err(|error| error.to_string())?;
             if meta.is_dir() {
-                if !is_excluded_workspace_dir(&entry.file_name()) {
+                if !is_excluded_workspace_path(relative_path) {
                     pending.push(path);
                 }
                 continue;
@@ -980,11 +1233,7 @@ fn scan(workspace: &Path) -> Result<HashMap<String, FileState>, String> {
             if !meta.is_file() && !meta.is_symlink() {
                 continue;
             }
-            let relative = path
-                .strip_prefix(workspace)
-                .map_err(|error| error.to_string())?
-                .to_string_lossy()
-                .to_string();
+            let relative = relative_path.to_string_lossy().to_string();
             found.insert(
                 relative,
                 FileState {
@@ -1003,7 +1252,11 @@ fn spool_events(staging: &Path, lines: &[JournalLine]) -> Result<archive::Packed
         context: "creating the journal staging directory".to_owned(),
         source,
     })?;
-    let spool = staging.join(format!("events-{}.jsonl", std::process::id()));
+    let spool = staging.join(format!(
+        "events-{}-{}.jsonl",
+        std::process::id(),
+        archive::next_spool_id()
+    ));
     let result = (|| {
         let file = std::fs::File::create(&spool).map_err(|source| Error::Io {
             context: format!("creating {}", spool.display()),
@@ -1071,7 +1324,11 @@ fn pack_changed(
         context: "creating the journal staging directory".to_owned(),
         source,
     })?;
-    let spool = staging.join(format!("inc-{}.tar.zst", std::process::id()));
+    let spool = staging.join(format!(
+        "inc-{}-{}.tar.zst",
+        std::process::id(),
+        archive::next_spool_id()
+    ));
     let result = pack_changed_into(workspace, paths, &spool);
     if result.is_err() {
         let _ = std::fs::remove_file(&spool);
@@ -1105,15 +1362,18 @@ fn pack_changed_into(
             let path = workspace.join(relative);
             // A path already gone before open has no body to tear; retain
             // the existing preflight behavior for transient workspace files.
-            if path.symlink_metadata().is_ok()
-                && archive::append_entry(&mut builder, &path, Path::new(relative)).map_err(
-                    |source| Error::Io {
-                        context: format!("archiving {relative}"),
-                        source,
-                    },
-                )?
-            {
-                changed_files.push(relative.clone());
+            if path.symlink_metadata().is_ok() {
+                match archive::append_entry(&mut builder, &path, Path::new(relative)) {
+                    Ok(true) => changed_files.push(relative.clone()),
+                    Ok(false) => {}
+                    Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(source) => {
+                        return Err(Error::Io {
+                            context: format!("archiving {relative}"),
+                            source,
+                        });
+                    }
+                }
             }
         }
         builder.finish().map_err(|source| Error::Io {
@@ -1515,6 +1775,14 @@ mod streaming_tests {
         std::fs::write(ws.join("src/lib.rs"), b"pub fn a() {}").unwrap();
         std::fs::create_dir_all(ws.join(".daimyo/harness")).unwrap();
         std::fs::write(ws.join(".daimyo/harness/sessions.json"), b"{\"v\":1}").unwrap();
+        std::fs::create_dir_all(ws.join(".daimyo/harness/tmp/nix-shell.abc")).unwrap();
+        std::fs::write(
+            ws.join(".daimyo/harness/tmp/nix-shell.abc/miniflare.sqlite"),
+            b"scratch",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join("tmp")).unwrap();
+        std::fs::write(ws.join("tmp/keep.txt"), b"user tmp").unwrap();
         for dir in daimyo_archive::journal::EXCLUDED_WORKSPACE_DIRS {
             let nested = ws.join("app").join(dir);
             std::fs::create_dir_all(&nested).unwrap();
@@ -1536,7 +1804,8 @@ mod streaming_tests {
             .await
             .unwrap();
 
-        // 1) Base sync: excluded dirs must be absent; source + .daimyo/ preserved.
+        // 1) Base sync: excluded dirs & harness TMPDIR must be absent; source,
+        // user `tmp/`, and `.daimyo/` state preserved.
         journal.sync().await.unwrap();
         let base_key = format!("/b/{}", journal.manifest().chains[0].base.key);
         let base_bytes = objects.lock().unwrap()[&base_key].clone();
@@ -1546,10 +1815,20 @@ mod streaming_tests {
             "{base_entries:?}"
         );
         assert!(
+            base_entries.iter().any(|p| p == "tmp/keep.txt"),
+            "{base_entries:?}"
+        );
+        assert!(
             base_entries
                 .iter()
                 .any(|p| p == ".daimyo/harness/sessions.json"),
             "{base_entries:?}"
+        );
+        assert!(
+            base_entries
+                .iter()
+                .all(|p| !p.starts_with(".daimyo/harness/tmp")),
+            "base archive must omit harness TMPDIR: {base_entries:?}"
         );
         for dir in daimyo_archive::journal::EXCLUDED_WORKSPACE_DIRS {
             assert!(
@@ -1560,12 +1839,21 @@ mod streaming_tests {
             );
         }
 
-        // 2) Mutating ONLY excluded dirs produces no incremental archive at all.
+        // 2) Mutating ONLY excluded dirs or harness TMPDIR produces no incremental archive at all.
         std::fs::write(ws.join("app/node_modules/added.js"), b"more junk").unwrap();
         std::fs::create_dir_all(ws.join("target/debug")).unwrap();
         std::fs::write(ws.join("target/debug/bin"), b"elf").unwrap();
         std::fs::create_dir_all(ws.join(".daimyo/harness/home/.cache/bun")).unwrap();
         std::fs::write(ws.join(".daimyo/harness/home/.cache/bun/x"), b"cache").unwrap();
+        std::fs::write(
+            ws.join(".daimyo/harness/tmp/nix-shell.abc/more.sqlite"),
+            b"more scratch",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join("e2e/test-results/run1")).unwrap();
+        std::fs::write(ws.join("e2e/test-results/run1/trace.zip"), b"trace").unwrap();
+        std::fs::create_dir_all(ws.join("apps/api/.wrangler/state")).unwrap();
+        std::fs::write(ws.join("apps/api/.wrangler/state/d1.sqlite"), b"d1").unwrap();
         journal.sync().await.unwrap();
         assert!(
             journal.manifest().chains[0].increments.is_empty(),
@@ -1601,6 +1889,128 @@ mod streaming_tests {
                 "incremental archive must omit {dir}: {inc_entries:?}"
             );
         }
+
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manifest_position_and_claim_batch_do_not_block_during_slow_sync() {
+        use daimyo_types::grants::SecretString;
+        use http_body_util::{BodyExt, Full};
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use tokio::sync::Notify;
+
+        // S3 stub that parks state-archive PUTs on `release` so we can verify
+        // readers and MCP replay-guard checks never stall behind an in-flight sync.
+        let put_started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let put_started_srv = Arc::clone(&put_started);
+        let release_srv = Arc::clone(&release);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let put_started = Arc::clone(&put_started_srv);
+                let release = Arc::clone(&release_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let put_started = Arc::clone(&put_started);
+                        let release = Arc::clone(&release);
+                        async move {
+                            let method = req.method().clone();
+                            let path = req.uri().path().to_owned();
+                            let _ = req.into_body().collect().await.unwrap();
+                            if method == Method::PUT && path.contains("/state/") {
+                                put_started.notify_one();
+                                release.notified().await;
+                            }
+                            let status = if method == Method::GET {
+                                StatusCode::NOT_FOUND
+                            } else {
+                                StatusCode::OK
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), svc)
+                        .await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("dmy-jconc-{}", ulid::Ulid::generate()));
+        let ws = root.join("ws");
+        let staging = root.join("staging");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("hello.txt"), b"hello").unwrap();
+
+        let sink = JournalSink {
+            endpoint: endpoint.parse().unwrap(),
+            region: "us-east-1".to_owned(),
+            bucket: "b".to_owned(),
+            prefix: "p/".to_owned(),
+            access_key_id: "k".to_owned(),
+            secret_access_key: SecretString::new("s"),
+            interval_secs: 60,
+            start_sequence: 1,
+            resume_guard: Vec::new(),
+        };
+        let handle = Arc::new(
+            SharedJournal::open(sink, ws.clone(), staging.clone())
+                .await
+                .unwrap(),
+        );
+
+        let sync_handle = Arc::clone(&handle);
+        let sync_task = tokio::spawn(async move { sync_handle.sync().await });
+
+        // Wait until the archive PUT is actively in flight against the parked stub.
+        tokio::time::timeout(Duration::from_secs(5), put_started.notified())
+            .await
+            .expect("sync should reach state archive PUT");
+
+        // While sync holds `sync_lock` across S3 upload, all read/guard/non-sync
+        // operations must complete immediately instead of blocking behind sync.
+        let quick = tokio::time::timeout(Duration::from_millis(200), async {
+            let _ = handle.manifest_clone();
+            let _ = handle.committed_position();
+            assert_eq!(
+                claim_batch(&handle, "cicada", &[(0, "note".to_owned(), json!({}))]).await,
+                BatchVerdict::Pass
+            );
+            let seq = handle
+                .append(vec![IncomingEvent {
+                    turn: None,
+                    event: AgentEvent::Text {
+                        text: "still responsive".to_owned(),
+                        msg: None,
+                        block: None,
+                    },
+                }])
+                .await
+                .unwrap();
+            assert_eq!(seq, 0);
+        })
+        .await;
+        assert!(
+            quick.is_ok(),
+            "manifest/position/claim_batch/append must not block behind an in-flight sync"
+        );
+
+        release.notify_waiters();
+        sync_task.await.unwrap().unwrap();
+        assert_eq!(handle.manifest_clone().chains.len(), 1);
 
         server.abort();
         std::fs::remove_dir_all(root).unwrap();

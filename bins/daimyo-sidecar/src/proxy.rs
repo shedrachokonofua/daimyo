@@ -480,6 +480,8 @@ async fn forward_plain(
 /// large enough for multi-screenshot vision requests).
 const MAX_MODEL_FALLBACK_BODY_BYTES: usize = 32 * 1024 * 1024;
 const COOLDOWN_RATE_LIMIT: Duration = Duration::from_secs(60);
+const COOLDOWN_TIER_EXHAUSTED: Duration = Duration::from_secs(300);
+const COOLDOWN_RATE_LIMIT_MAX: Duration = Duration::from_secs(900);
 const COOLDOWN_UPSTREAM_5XX: Duration = Duration::from_secs(15);
 const COOLDOWN_ACCESS_REFUSAL: Duration = Duration::from_secs(300);
 
@@ -491,12 +493,66 @@ fn is_budget_exhausted(body: &[u8]) -> bool {
         || lower.contains("budget_exceeded")
 }
 
-fn fallback_cooldown(status: StatusCode, body: &[u8]) -> Option<Duration> {
+/// Computes how long to bench a rate-limited (429) model before retrying it.
+///
+/// Honors `Retry-After` (delta seconds) and JSON `earliest_reset` (RFC 3339,
+/// emitted by Moira on `tier_exhausted`), capped at [`COOLDOWN_RATE_LIMIT_MAX`]
+/// so a model recovers promptly if capacity is manually restored.
+fn rate_limit_cooldown(headers: &http::HeaderMap, body: &[u8]) -> Duration {
+    if let Some(secs) = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        && secs > 0
+    {
+        return Duration::from_secs(secs).min(COOLDOWN_RATE_LIMIT_MAX);
+    }
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(reset_str) = find_earliest_reset(&parsed)
+        && let Ok(reset_at) = chrono::DateTime::parse_from_rfc3339(reset_str)
+    {
+        let remaining = reset_at.signed_duration_since(chrono::Utc::now());
+        if remaining.num_seconds() > 0 {
+            return Duration::from_secs(remaining.num_seconds() as u64)
+                .clamp(COOLDOWN_RATE_LIMIT, COOLDOWN_RATE_LIMIT_MAX);
+        }
+    }
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if lower.contains("tier_exhausted")
+        || lower.contains("quota_exceeded")
+        || lower.contains("insufficient_quota")
+    {
+        return COOLDOWN_TIER_EXHAUSTED;
+    }
+    COOLDOWN_RATE_LIMIT
+}
+
+fn find_earliest_reset(value: &serde_json::Value) -> Option<&str> {
+    value
+        .get("earliest_reset")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            value
+                .pointer("/error/earliest_reset")
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| {
+            value
+                .pointer("/detail/earliest_reset")
+                .and_then(serde_json::Value::as_str)
+        })
+}
+
+fn fallback_cooldown(
+    status: StatusCode,
+    headers: &http::HeaderMap,
+    body: &[u8],
+) -> Option<Duration> {
     if is_budget_exhausted(body) {
         return None;
     }
     match status.as_u16() {
-        429 => Some(COOLDOWN_RATE_LIMIT),
+        429 => Some(rate_limit_cooldown(headers, body)),
         500 | 502..=504 | 529 => Some(COOLDOWN_UPSTREAM_5XX),
         401..=403 => Some(COOLDOWN_ACCESS_REFUSAL),
         _ => None,
@@ -569,9 +625,20 @@ async fn forward_model_with_fallbacks(
     {
         Ok(collected) => collected.to_bytes(),
         Err(error) => {
-            tracing::warn!(error = %error, "failed reading model request body for fallback routing");
-            record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
-            return problem(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            if error.is::<http_body_util::LengthLimitError>() {
+                tracing::warn!(
+                    limit = MAX_MODEL_FALLBACK_BODY_BYTES,
+                    "model request body exceeded fallback routing buffer limit"
+                );
+                record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
+                return problem(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+            tracing::warn!(
+                error = %error,
+                "client disconnected while reading model request body for fallback routing"
+            );
+            record(&method, target, StatusCode::BAD_REQUEST, 0, started);
+            return problem(StatusCode::BAD_REQUEST, "incomplete request body");
         }
     };
 
@@ -639,7 +706,7 @@ async fn forward_model_with_fallbacks(
                     Ok(c) => c.to_bytes(),
                     Err(_) => Bytes::new(),
                 };
-                if let Some(cooldown) = fallback_cooldown(status, &err_bytes) {
+                if let Some(cooldown) = fallback_cooldown(status, &resp_parts.headers, &err_bytes) {
                     if !candidate.is_empty() {
                         bench_model(&clients.model_cooldowns, candidate, cooldown);
                     }
@@ -962,6 +1029,55 @@ mod tests {
         assert_eq!(
             named.headers().get("x-session-id").unwrap(),
             "conversation-7"
+        );
+    }
+
+    #[test]
+    fn fallback_cooldown_honors_retry_after_earliest_reset_and_tier_exhausted() {
+        let empty = http::HeaderMap::new();
+        // Plain 429 stays at 60s.
+        assert_eq!(
+            fallback_cooldown(StatusCode::TOO_MANY_REQUESTS, &empty, b"rate limit"),
+            Some(COOLDOWN_RATE_LIMIT)
+        );
+        // Budget exhaustion never fails over.
+        assert_eq!(
+            fallback_cooldown(
+                StatusCode::TOO_MANY_REQUESTS,
+                &empty,
+                b"{\"error\":{\"message\":\"Budget has been exceeded\"}}"
+            ),
+            None
+        );
+        // tier_exhausted without timestamp backs off for 5m instead of spamming every 60s.
+        assert_eq!(
+            fallback_cooldown(
+                StatusCode::TOO_MANY_REQUESTS,
+                &empty,
+                b"{\"type\":\"tier_exhausted\"}"
+            ),
+            Some(COOLDOWN_TIER_EXHAUSTED)
+        );
+        // Retry-After header is honored and capped at COOLDOWN_RATE_LIMIT_MAX.
+        let mut with_retry = http::HeaderMap::new();
+        with_retry.insert(header::RETRY_AFTER, http::HeaderValue::from_static("180"));
+        assert_eq!(
+            fallback_cooldown(StatusCode::TOO_MANY_REQUESTS, &with_retry, b""),
+            Some(Duration::from_secs(180))
+        );
+        with_retry.insert(header::RETRY_AFTER, http::HeaderValue::from_static("7200"));
+        assert_eq!(
+            fallback_cooldown(StatusCode::TOO_MANY_REQUESTS, &with_retry, b""),
+            Some(COOLDOWN_RATE_LIMIT_MAX)
+        );
+        // earliest_reset far in the future clamps to COOLDOWN_RATE_LIMIT_MAX.
+        let far_future = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+        let body = format!(
+            "{{\"error\":{{\"type\":\"tier_exhausted\",\"earliest_reset\":\"{far_future}\"}}}}"
+        );
+        assert_eq!(
+            fallback_cooldown(StatusCode::TOO_MANY_REQUESTS, &empty, body.as_bytes()),
+            Some(COOLDOWN_RATE_LIMIT_MAX)
         );
     }
 }

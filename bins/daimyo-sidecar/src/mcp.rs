@@ -817,10 +817,7 @@ pub async fn forward(
         None => crate::files::Plan::Forward,
     };
     // Where this route's `tools/list` answers are learned, before any filter sees them (§8.7).
-    let learner = match journal.as_ref() {
-        Some(journal) => Some(journal.lock().await.annotations()),
-        None => None,
-    };
+    let learner = journal.as_ref().map(|journal| journal.annotations());
     // The replay guard of a resumed pod (§8.7): the interrupted tool call is
     // answered here, before it reaches the server a second time.
     if let Some(journal) = journal.as_ref() {

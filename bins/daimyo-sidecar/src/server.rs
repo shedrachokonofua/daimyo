@@ -71,19 +71,22 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     let readiness = bind(readiness_addr()).await?;
     let ready = Arc::new(AtomicBool::new(false));
     let local = LocalSet::new();
+    let mut background = Vec::new();
     // The journal's own sync loop (section 8.7): it archives the workspace on
-    // its interval even while the agent posts no events.
+    // its interval even while the agent posts no events. Spawned on the
+    // multi-thread runtime (not the proxy LocalSet) so journal work never
+    // contends with loopback HTTP serving.
     let proxy_journal = journal.clone();
     if let Some(handle) = journal.clone() {
         let journal_shutdown = shutdown.clone();
-        local.spawn_local(journal::run(handle, journal_shutdown));
+        background.push(tokio::spawn(journal::run(handle, journal_shutdown)));
     }
     // The memory sync loop (§11c.3): it writes every `write` mount's changes
     // back through the S3 proxy on its interval, even while the agent is idle.
     let memory = memory::open(config.grants.memory.clone());
     if let Some(handle) = memory.clone() {
         let memory_shutdown = shutdown.clone();
-        local.spawn_local(memory::run(handle, memory_shutdown));
+        background.push(tokio::spawn(memory::run(handle, memory_shutdown)));
     }
     // Tunnel grants: each runs an outbound client for the task's lifetime
     // (§9.5), so the task's own browser session can reach its loopback ports.
@@ -278,8 +281,15 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     tracing::info!("shutdown requested; draining connections");
     ready.store(false, Ordering::Release);
     let _ = drain_tx.send(true);
+    let drain_all = async {
+        tokio::join!(drained.as_mut(), async {
+            for task in background {
+                let _ = task.await;
+            }
+        });
+    };
     tokio::select! {
-        _ = drained.as_mut() => tracing::info!("connections drained"),
+        _ = drain_all => tracing::info!("connections drained"),
         _ = tokio::time::sleep(SHUTDOWN_GRACE) => {
             tracing::warn!("shutdown grace elapsed; exiting with connections open");
         }

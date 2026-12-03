@@ -1027,7 +1027,7 @@ async fn journal_startup_retries_and_adopts_the_existing_manifest() {
     .unwrap()
     .unwrap()
     .unwrap();
-    assert_eq!(handle.lock().await.manifest(), &prior);
+    assert_eq!(handle.manifest_clone(), prior);
     endpoint.assert_reads_only(2);
 }
 

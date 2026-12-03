@@ -59,11 +59,13 @@ pub const CHAINS_KEPT: usize = 8;
 /// in any kept segment); a fork copies the segments of the turns it takes.
 pub const SEGMENTS_KEPT: usize = 64;
 
-/// Reproducible build and cache directory names excluded at any depth from
-/// workspace snapshots and journal archives (G16).
+/// Reproducible build, cache, and test-artifact directory names excluded at
+/// any depth from workspace snapshots and journal archives (G16).
 ///
 /// Harness state under `.daimyo/` is preserved, while caches inside
-/// `.daimyo/harness/home/` (such as `.cache`, `.bun`, `.cargo`) are excluded.
+/// `.daimyo/harness/home/` (such as `.cache`, `.bun`, `.cargo`) and the
+/// harness `TMPDIR` (`.daimyo/harness/tmp`, via [`EXCLUDED_WORKSPACE_PATHS`])
+/// are excluded.
 pub const EXCLUDED_WORKSPACE_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -77,7 +79,21 @@ pub const EXCLUDED_WORKSPACE_DIRS: &[&str] = &[
     ".turbo",
     "__pycache__",
     ".venv",
+    ".wrangler",
+    "test-results",
+    "playwright-report",
+    ".tmp",
 ];
+
+/// Workspace-relative directory prefixes excluded from workspace snapshots and
+/// journal archives (G16).
+///
+/// Task pods run with a read-only root filesystem, so the harness places
+/// `TMPDIR` inside `.daimyo/harness/tmp` and recreates it on every boot.
+/// Excluding it by relative path keeps `TMPDIR` scratch files (e.g.
+/// `nix-shell.*` / `miniflare-*`) out of archives without excluding a user
+/// repository's own `tmp/` directory.
+pub const EXCLUDED_WORKSPACE_PATHS: &[&str] = &[".daimyo/harness/tmp"];
 
 /// Whether a directory named `name` is one of [`EXCLUDED_WORKSPACE_DIRS`].
 pub fn is_excluded_workspace_dir(name: &std::ffi::OsStr) -> bool {
@@ -85,13 +101,34 @@ pub fn is_excluded_workspace_dir(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|name| EXCLUDED_WORKSPACE_DIRS.contains(&name))
 }
 
-/// Whether `relative` lies beneath any directory in [`EXCLUDED_WORKSPACE_DIRS`].
+/// Whether the directory at workspace-relative `relative` should be skipped
+/// (either its basename is in [`EXCLUDED_WORKSPACE_DIRS`] or its relative path
+/// matches [`EXCLUDED_WORKSPACE_PATHS`]).
+pub fn is_excluded_workspace_path(relative: &std::path::Path) -> bool {
+    let trimmed = relative.strip_prefix(".").unwrap_or(relative);
+    if trimmed.file_name().is_some_and(is_excluded_workspace_dir) {
+        return true;
+    }
+    EXCLUDED_WORKSPACE_PATHS
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// Whether `relative` lies beneath any directory in [`EXCLUDED_WORKSPACE_DIRS`]
+/// or [`EXCLUDED_WORKSPACE_PATHS`].
 ///
-/// Only ancestor directory components are checked, so a regular file whose own
-/// filename matches an excluded directory name (e.g. a script named `build`)
-/// is still archived.
+/// For directory-name exclusions, only ancestor directory components are
+/// checked, so a regular file whose own filename matches an excluded directory
+/// name (e.g. a script named `build`) is still archived.
 pub fn has_excluded_workspace_ancestor(relative: &std::path::Path) -> bool {
-    relative
+    let trimmed = relative.strip_prefix(".").unwrap_or(relative);
+    if EXCLUDED_WORKSPACE_PATHS
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return true;
+    }
+    trimmed
         .parent()
         .into_iter()
         .flat_map(std::path::Path::components)
@@ -477,8 +514,13 @@ mod tests {
             ".turbo",
             "__pycache__",
             ".venv",
+            ".wrangler",
+            "test-results",
+            "playwright-report",
+            ".tmp",
         ] {
             assert!(is_excluded_workspace_dir(OsStr::new(dir)), "{dir}");
+            assert!(is_excluded_workspace_path(Path::new(dir)), "path {dir}");
             assert!(
                 has_excluded_workspace_ancestor(Path::new(&format!("{dir}/file.txt"))),
                 "{dir}/file.txt"
@@ -497,13 +539,24 @@ mod tests {
                 "scripts/{dir}"
             );
         }
+        // Harness TMPDIR is excluded by relative path, without excluding user `tmp/` dirs.
+        assert!(is_excluded_workspace_path(Path::new(".daimyo/harness/tmp")));
+        assert!(is_excluded_workspace_path(Path::new(
+            "./.daimyo/harness/tmp"
+        )));
+        assert!(has_excluded_workspace_ancestor(Path::new(
+            ".daimyo/harness/tmp/nix-shell.abc/miniflare/db.sqlite"
+        )));
         for kept in [
             ".daimyo",
             ".daimyo/harness/sessions.json",
+            "tmp/fixture.json",
+            "src/tmp/helper.ts",
             "src/main.rs",
             "web/src/routes/+page.svelte",
         ] {
             assert!(!is_excluded_workspace_dir(OsStr::new(kept)), "{kept}");
+            assert!(!is_excluded_workspace_path(Path::new(kept)), "{kept}");
             assert!(!has_excluded_workspace_ancestor(Path::new(kept)), "{kept}");
         }
     }

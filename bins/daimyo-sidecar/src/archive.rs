@@ -9,11 +9,20 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use daimyo_archive::journal::is_excluded_workspace_dir;
+use daimyo_archive::journal::is_excluded_workspace_path;
 use sha2::{Digest, Sha256};
 
 use crate::error::Error;
+
+/// Monotonic spool filename counter so concurrent packs never share a path.
+static SPOOL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Next unique spool sequence number for this process.
+pub(crate) fn next_spool_id() -> u64 {
+    SPOOL_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Hard cap on a saved workspace (§17). Checked while packing, before upload.
 pub const MAX_ARCHIVE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -51,7 +60,11 @@ pub fn pack(workspace: &Path, spool_dir: &Path) -> Result<Packed, Error> {
         context: "creating the snapshot spool directory".to_owned(),
         source,
     })?;
-    let spool = spool_dir.join(format!("snapshot-{}.tar.zst", std::process::id()));
+    let spool = spool_dir.join(format!(
+        "snapshot-{}-{}.tar.zst",
+        std::process::id(),
+        next_spool_id()
+    ));
     let file = File::create(&spool).map_err(|source| Error::Io {
         context: format!("creating {}", spool.display()),
         source,
@@ -74,27 +87,48 @@ pub fn pack(workspace: &Path, spool_dir: &Path) -> Result<Packed, Error> {
 /// Sums regular-file sizes under `workspace`, stopping past [`MAX_ARCHIVE_BYTES`].
 ///
 /// Symlinks are not followed. The tar overhead is small next to the 5 GiB cap,
-/// so a tree under the cap cannot produce an archive over it.
+/// so a tree under the cap cannot produce an archive over it. Transient child
+/// entries that vanish mid-walk (`NotFound`) are skipped rather than aborting.
 fn dir_bytes(workspace: &Path) -> Result<u64, Error> {
     let mut total = 0_u64;
     let mut pending = vec![workspace.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        let entries = std::fs::read_dir(&dir).map_err(|source| Error::Io {
-            context: format!("reading {}", dir.display()),
-            source,
-        })?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(source) if source.kind() == io::ErrorKind::NotFound && dir != workspace => continue,
+            Err(source) => {
+                return Err(Error::Io {
+                    context: format!("reading {}", dir.display()),
+                    source,
+                });
+            }
+        };
         for entry in entries {
-            let entry = entry.map_err(|source| Error::Io {
-                context: format!("reading {}", dir.display()),
-                source,
-            })?;
-            let meta = entry.metadata().map_err(|source| Error::Io {
-                context: format!("statting {}", entry.path().display()),
-                source,
-            })?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(Error::Io {
+                        context: format!("reading {}", dir.display()),
+                        source,
+                    });
+                }
+            };
+            let entry_path = entry.path();
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(Error::Io {
+                        context: format!("statting {}", entry_path.display()),
+                        source,
+                    });
+                }
+            };
             if meta.is_dir() {
-                if !is_excluded_workspace_dir(&entry.file_name()) {
-                    pending.push(entry.path());
+                let relative = entry_path.strip_prefix(workspace).unwrap_or(&entry_path);
+                if !is_excluded_workspace_path(relative) {
+                    pending.push(entry_path);
                 }
             } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
@@ -256,32 +290,57 @@ fn append_tree<W: Write>(
     name: &Path,
     changed_files: &mut Vec<String>,
 ) -> io::Result<()> {
-    if path.symlink_metadata()?.is_dir() {
-        builder.append_dir(name, path)?;
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
+    let is_root = name == Path::new(".");
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !is_root => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if meta.is_dir() {
+        match builder.append_dir(name, path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !is_root => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let entries = match std::fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !is_root => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             let entry_path = entry.path();
-            if entry.file_type()?.is_dir() && is_excluded_workspace_dir(&entry.file_name()) {
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let child_name = name.join(entry.file_name());
+            if file_type.is_dir() && is_excluded_workspace_path(&child_name) {
                 continue;
             }
-            append_tree(
-                builder,
-                &entry_path,
-                &name.join(entry.file_name()),
-                changed_files,
-            )?;
+            append_tree(builder, &entry_path, &child_name, changed_files)?;
         }
         Ok(())
     } else {
-        if append_entry(builder, path, name)? {
-            changed_files.push(
-                name.strip_prefix(".")
-                    .unwrap_or(name)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+        match append_entry(builder, path, name) {
+            Ok(true) => {
+                changed_files.push(
+                    name.strip_prefix(".")
+                        .unwrap_or(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !is_root => Ok(()),
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 }
 
@@ -738,6 +797,16 @@ mod consistency_tests {
         std::fs::create_dir_all(ws.join(".daimyo/harness/home/.omp")).unwrap();
         std::fs::write(ws.join(".daimyo/harness/sessions.json"), b"{\"s\":1}").unwrap();
         std::fs::write(ws.join(".daimyo/harness/home/.omp/state.json"), b"{}").unwrap();
+        // Harness TMPDIR and caches under `.daimyo/harness/` must be excluded,
+        // while a user repository's own `tmp/` directory is preserved.
+        std::fs::create_dir_all(ws.join(".daimyo/harness/tmp/nix-shell.abc")).unwrap();
+        std::fs::write(
+            ws.join(".daimyo/harness/tmp/nix-shell.abc/miniflare.sqlite"),
+            b"scratch",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join("tmp")).unwrap();
+        std::fs::write(ws.join("tmp/fixture.json"), b"{\"keep\":true}").unwrap();
         // Caches under `.daimyo/harness/home/` are still excluded.
         std::fs::create_dir_all(ws.join(".daimyo/harness/home/.cache/nix")).unwrap();
         std::fs::write(ws.join(".daimyo/harness/home/.cache/nix/eval.sqlite"), b"x").unwrap();
@@ -767,6 +836,10 @@ mod consistency_tests {
             b"#!/bin/sh\necho build\n"
         );
         assert_eq!(
+            std::fs::read(out.join("tmp/fixture.json")).unwrap(),
+            b"{\"keep\":true}"
+        );
+        assert_eq!(
             std::fs::read(out.join(".daimyo/harness/sessions.json")).unwrap(),
             b"{\"s\":1}"
         );
@@ -774,6 +847,7 @@ mod consistency_tests {
             std::fs::read(out.join(".daimyo/harness/home/.omp/state.json")).unwrap(),
             b"{}"
         );
+        assert!(!out.join(".daimyo/harness/tmp").exists());
         assert!(!out.join(".daimyo/harness/home/.cache").exists());
         for dir in daimyo_archive::journal::EXCLUDED_WORKSPACE_DIRS {
             if *dir != "build" {
