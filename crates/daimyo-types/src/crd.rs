@@ -690,6 +690,18 @@ pub struct OperationHarnessOverride {
     /// Maximum agent turns for this operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// Maximum turns per child agent; unset uses the Molecule default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub child_max_turns: Option<u32>,
+    /// Maximum structured-answer repair attempts; unset uses the Molecule default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub answer_repair_attempts: Option<u32>,
+    /// Identical failures before stopping; unset uses the Molecule default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub max_identical_failures: Option<u32>,
     /// Skills override for this operation: directories under `skills/` in the
     /// pinned ConfigBundle version. When present, narrows/replaces the
     /// agent-level `harness.skills` for this operation.
@@ -704,6 +716,9 @@ impl OperationHarnessOverride {
             && self.reasoning_effort.is_none()
             && self.temperature.is_none()
             && self.max_turns.is_none()
+            && self.child_max_turns.is_none()
+            && self.answer_repair_attempts.is_none()
+            && self.max_identical_failures.is_none()
             && self.skills.is_none()
     }
 }
@@ -1739,6 +1754,18 @@ pub struct HarnessSpec {
     /// Maximum agent turns per task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// Maximum turns per child agent; unset uses the Molecule default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub child_max_turns: Option<u32>,
+    /// Maximum structured-answer repair attempts; unset uses the Molecule default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub answer_repair_attempts: Option<u32>,
+    /// Identical failures before stopping; unset uses the Molecule default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub max_identical_failures: Option<u32>,
     /// Optional sampling temperature forwarded to the model provider (`0.0..=2.0`).
     /// Currently supported by the `molecule` harness.
     #[serde(default, skip_serializing_if = "Option::is_none")]

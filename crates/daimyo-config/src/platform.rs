@@ -225,6 +225,9 @@ fn memory_agent_spec(
                 ..HarnessTools::default()
             },
             max_turns: Some(DREAMER_MAX_TURNS),
+            child_max_turns: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
             temperature: None,
             reasoning_effort: None,
             models: Default::default(),

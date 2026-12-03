@@ -328,6 +328,20 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
             &mut conditions,
         );
     }
+    for (name, value) in [
+        ("childMaxTurns", harness.child_max_turns),
+        ("answerRepairAttempts", harness.answer_repair_attempts),
+        ("maxIdenticalFailures", harness.max_identical_failures),
+    ] {
+        if let Some(value) = value {
+            validate_molecule_limit(
+                harness.kind,
+                value,
+                &format!("harness.{name}"),
+                &mut conditions,
+            );
+        }
+    }
 
     for op in &agent.operations {
         let Some(ov) = &op.harness else {
@@ -359,6 +373,20 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
                 &format!("operations[{}].harness.reasoningEffort", op.name),
                 &mut conditions,
             );
+        }
+        for (name, value) in [
+            ("childMaxTurns", ov.child_max_turns),
+            ("answerRepairAttempts", ov.answer_repair_attempts),
+            ("maxIdenticalFailures", ov.max_identical_failures),
+        ] {
+            if let Some(value) = value {
+                validate_molecule_limit(
+                    harness.kind,
+                    value,
+                    &format!("operations[{}].harness.{name}", op.name),
+                    &mut conditions,
+                );
+            }
         }
     }
 
@@ -422,6 +450,25 @@ fn validate_reasoning_effort(
         conditions.push(not_ready(
             ConditionReason::HarnessUnsupported,
             format!("{field} must not be empty"),
+        ));
+    }
+}
+
+fn validate_molecule_limit(
+    kind: HarnessKind,
+    value: u32,
+    field: &str,
+    conditions: &mut Vec<Condition>,
+) {
+    if !kind.is_molecule() {
+        conditions.push(not_ready(
+            ConditionReason::HarnessUnsupported,
+            format!("{field} is not supported by the {kind} harness; only molecule supports it"),
+        ));
+    } else if value == 0 {
+        conditions.push(not_ready(
+            ConditionReason::HarnessUnsupported,
+            format!("{field} must be positive"),
         ));
     }
 }
@@ -578,6 +625,15 @@ fn document(
     }
     if let Some(max_turns) = harness.max_turns {
         document["maxTurns"] = json!(max_turns);
+    }
+    for (name, value) in [
+        ("childMaxTurns", harness.child_max_turns),
+        ("answerRepairAttempts", harness.answer_repair_attempts),
+        ("maxIdenticalFailures", harness.max_identical_failures),
+    ] {
+        if let Some(value) = value {
+            document[name] = json!(value);
+        }
     }
     if let Some(temperature) = harness.temperature {
         document["temperature"] = json!(temperature);

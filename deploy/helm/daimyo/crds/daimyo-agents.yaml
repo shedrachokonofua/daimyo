@@ -530,6 +530,18 @@ spec:
                     items:
                       type: string
                     type: array
+                  answerRepairAttempts:
+                    description: Maximum structured-answer repair attempts; unset uses the Molecule default.
+                    format: uint32
+                    minimum: 1.0
+                    nullable: true
+                    type: integer
+                  childMaxTurns:
+                    description: Maximum turns per child agent; unset uses the Molecule default.
+                    format: uint32
+                    minimum: 1.0
+                    nullable: true
+                    type: integer
                   fallbackModels:
                     description: |-
                       Ordered fallback model aliases tried automatically by the sidecar model
@@ -555,6 +567,12 @@ spec:
                     - molecule
                     - strands
                     type: string
+                  maxIdenticalFailures:
+                    description: Identical failures before stopping; unset uses the Molecule default.
+                    format: uint32
+                    minimum: 1.0
+                    nullable: true
+                    type: integer
                   maxTurns:
                     description: Maximum agent turns per task.
                     format: uint32
@@ -740,6 +758,24 @@ spec:
                         reasoning effort, temperature, max turns, and skills.
                       nullable: true
                       properties:
+                        answerRepairAttempts:
+                          description: Maximum structured-answer repair attempts; unset uses the Molecule default.
+                          format: uint32
+                          minimum: 1.0
+                          nullable: true
+                          type: integer
+                        childMaxTurns:
+                          description: Maximum turns per child agent; unset uses the Molecule default.
+                          format: uint32
+                          minimum: 1.0
+                          nullable: true
+                          type: integer
+                        maxIdenticalFailures:
+                          description: Identical failures before stopping; unset uses the Molecule default.
+                          format: uint32
+                          minimum: 1.0
+                          nullable: true
+                          type: integer
                         maxTurns:
                           description: Maximum agent turns for this operation.
                           format: uint32

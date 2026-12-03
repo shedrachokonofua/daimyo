@@ -1701,6 +1701,9 @@ mod tests {
                 web: daimyo_types::tool_policy::HarnessTool::Toggle(true),
             },
             max_turns: Some(200),
+            child_max_turns: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
             temperature: None,
             reasoning_effort: None,
             models: Default::default(),
@@ -3044,6 +3047,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn molecule_limits_compile_and_validate() {
+        let mut spec = molecule_agent();
+        let compiled = compile_molecule(&spec).await.unwrap();
+        for name in [
+            "childMaxTurns",
+            "answerRepairAttempts",
+            "maxIdenticalFailures",
+        ] {
+            assert!(compiled.config_contents["harness"].get(name).is_none());
+        }
+        let harness = spec.harness.as_mut().unwrap();
+        harness.child_max_turns = Some(10);
+        harness.answer_repair_attempts = Some(2);
+        harness.max_identical_failures = Some(3);
+        let compiled = compile_molecule(&spec).await.unwrap();
+        for (name, value) in [
+            ("childMaxTurns", 10),
+            ("answerRepairAttempts", 2),
+            ("maxIdenticalFailures", 3),
+        ] {
+            assert_eq!(compiled.config_contents["harness"][name], value);
+        }
+        let harness = spec.harness.as_mut().unwrap();
+        harness.child_max_turns = Some(0);
+        harness.answer_repair_attempts = Some(0);
+        harness.max_identical_failures = Some(0);
+        let failure = compile_molecule(&spec).await.unwrap_err();
+        for name in [
+            "childMaxTurns",
+            "answerRepairAttempts",
+            "maxIdenticalFailures",
+        ] {
+            assert!(
+                failure.iter().any(|c| c
+                    .message
+                    .contains(&format!("harness.{name} must be positive"))),
+                "{failure:?}"
+            );
+        }
+        let mut spec = harness_agent();
+        let harness = spec.harness.as_mut().unwrap();
+        harness.child_max_turns = Some(1);
+        harness.answer_repair_attempts = Some(1);
+        harness.max_identical_failures = Some(1);
+        spec.operations.push(OperationSpec {
+            name: OperationName::new("limited").unwrap(),
+            input_schema: None,
+            output_schema: None,
+            deadline: None,
+            prompt_template: None,
+            harness: Some(daimyo_types::crd::OperationHarnessOverride {
+                child_max_turns: Some(1),
+                answer_repair_attempts: Some(1),
+                max_identical_failures: Some(1),
+                ..Default::default()
+            }),
+        });
+        let failure = compile(&spec).await.unwrap_err();
+        for name in [
+            "childMaxTurns",
+            "answerRepairAttempts",
+            "maxIdenticalFailures",
+        ] {
+            for prefix in ["harness", "operations[limited].harness"] {
+                assert!(
+                    failure.iter().any(|c| c
+                        .message
+                        .contains(&format!("{prefix}.{name} is not supported"))),
+                    "{failure:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn operation_harness_overrides_validate_render_fingerprint_and_narrow_models() {
         let mut spec = molecule_agent();
         spec.grants[0].model.as_mut().unwrap().models = vec![
@@ -3077,6 +3155,9 @@ mod tests {
                     reasoning_effort: Some("high".to_owned()),
                     temperature: Some(0.2),
                     max_turns: Some(12),
+                    child_max_turns: Some(4),
+                    answer_repair_attempts: Some(2),
+                    max_identical_failures: Some(3),
                     skills: Some(vec!["deep-only".to_owned()]),
                 }),
             },
@@ -3107,6 +3188,9 @@ mod tests {
         assert_eq!(ops[1]["harness"]["reasoningEffort"], "high");
         assert_eq!(ops[1]["harness"]["temperature"], json!(0.2));
         assert_eq!(ops[1]["harness"]["maxTurns"], 12);
+        assert_eq!(ops[1]["harness"]["childMaxTurns"], 4);
+        assert_eq!(ops[1]["harness"]["answerRepairAttempts"], 2);
+        assert_eq!(ops[1]["harness"]["maxIdenticalFailures"], 3);
         assert_eq!(ops[1]["harness"]["skills"], json!(["deep-only"]));
 
         // Precedence cascade & model narrowing.
