@@ -1475,6 +1475,7 @@ impl Guard {
             if flow == TurnFlow::Ended {
                 break;
             }
+            self.maintain_grants().await;
             let mut tx = self
                 .deps
                 .store
@@ -1762,7 +1763,8 @@ impl Guard {
                 // it here would race that replica's transition.
                 _ = lost.cancelled() => return self.check_lease().map(|_| TurnFlow::Ended),
                 _ = cancel_poll.tick() => {
-                    self.refresh_tool_policies().await;
+                    self.check_lease()?;
+                    self.maintain_grants().await;
                     self.dispatch_steers(client, turn).await?;
                     if self.turn_canceled(task).await? {
                         self.cancel_turn(client, task, turn, events, false).await?;
@@ -3535,9 +3537,11 @@ impl Guard {
         }
     }
 
-    /// Keeps the pod's grants current (X5): revokes the sets a renewal
-    /// replaced once their handoff has passed, and renews when
-    /// [`renewal_due`] says so. A failed renewal waits [`RENEW_RETRY`].
+    /// Keeps the pod's grants current (X5): refreshes mirrored Org policies,
+    /// revokes the sets a renewal replaced once their handoff has passed, and
+    /// renews when [`renewal_due`] says so. Runs for idle sessions and active
+    /// turns alike; a failed renewal waits [`RENEW_RETRY`] without aborting a
+    /// running turn.
     async fn maintain_grants(&mut self) {
         self.refresh_tool_policies().await;
         if self
@@ -3551,9 +3555,12 @@ impl Guard {
         {
             return;
         }
-        if let Err(err) = self.renew_grants().await {
-            warn!(session = %self.row.id, error = %err, "renewing the session's grants failed");
-            self.renew_after = Some(Instant::now() + RENEW_RETRY);
+        match self.renew_grants().await {
+            Ok(()) => self.renew_after = None,
+            Err(err) => {
+                warn!(session = %self.row.id, error = %err, "renewing the session's grants failed");
+                self.renew_after = Some(Instant::now() + RENEW_RETRY);
+            }
         }
     }
 

@@ -5498,6 +5498,273 @@ async fn a_renewal_keeps_the_journal_sink_and_the_memory_block() {
     assert_eq!(renewed.memory, Some(memory), "the memory block survives");
 }
 
+/// A single turn that runs across the grant renewal window renews its grants
+/// and revokes the superseded set after the handoff without waiting for the
+/// turn to end (X5).
+#[tokio::test]
+async fn an_active_turn_renews_grants_and_revokes_the_superseded_set() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60);
+        cfg.lease_renew = Duration::from_secs(10);
+        cfg.grant_handoff = Duration::from_millis(200);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let _listener = daimyo_store::log_wake::LogWake::work(&deps.store, "sessions");
+    daimyo_store::log_wake::listener_attached_for(&deps.store).await;
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    assert_eq!(
+        pod_model_token(&backend, &created.id).as_deref(),
+        Some("sk-test-1")
+    );
+
+    // Put the renewal threshold 2 s out, then start a turn longer than that so
+    // the deadline crosses while `consume` is actively streaming the turn.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE sessions SET grants_expires_at = now() + interval '30 minutes 2 seconds' WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"sleepMs": 6000}),
+                interrupt: false,
+                idempotency_key: "active-turn-renewal".to_owned(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+            },
+        )
+        .await
+        .expect("queued");
+    until_turn(&harness, &created.id, |turn| {
+        turn.state == TaskState::Running
+    })
+    .await;
+    assert_eq!(
+        harness.keys.created(),
+        1,
+        "renewal is not due yet when the turn starts streaming"
+    );
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while harness.keys.created() < 2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("active turn renews grants once the lead window opens");
+    assert!(
+        harness
+            .turns(&created.id)
+            .await
+            .iter()
+            .any(|turn| turn.state == TaskState::Running),
+        "renewal happened while the turn was still running"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while harness.keys.deleted() != ["key-1"] {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("active turn revokes superseded grants after handoff");
+    assert!(
+        harness
+            .turns(&created.id)
+            .await
+            .iter()
+            .any(|turn| turn.state == TaskState::Running),
+        "superseded grant revocation happened while the turn was still running"
+    );
+    assert_eq!(
+        pod_model_token(&backend, &created.id).as_deref(),
+        Some("sk-test-2"),
+        "the live pod holds the renewed grant set"
+    );
+    assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-2"]);
+    let row = harness.row(&created.id).await;
+    assert!(
+        row.grants_expires_at
+            .is_some_and(|at| at > chrono::Utc::now() + chrono::Duration::hours(7)),
+        "grants_expires_at advanced to a fresh window: {:?}",
+        row.grants_expires_at
+    );
+
+    until_turn(&harness, &created.id, |turn| {
+        turn.state == TaskState::Succeeded
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    assert_eq!(harness.keys.created(), 2, "the launch and one renewal");
+    assert_eq!(harness.keys.deleted(), vec!["key-1"]);
+}
+
+/// A [`FakeBackend`] whose `replace_grants` returns a transient error while
+/// `fail` is set, counting how many replacement calls were attempted.
+struct FailingReplace {
+    inner: Arc<FakeBackend>,
+    fail: std::sync::atomic::AtomicBool,
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Backend for FailingReplace {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.inner.start(spec).await
+    }
+
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(LaunchError::Molecule("transient runner error".to_owned()));
+        }
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// A transient grant-renewal error mid-turn logs, revokes the undelivered new
+/// set, backs off before retrying, and lets the running turn finish cleanly.
+#[tokio::test]
+async fn a_transient_renewal_failure_during_an_active_turn_does_not_kill_the_turn() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FailingReplace {
+        inner: Arc::new(FakeBackend::new()),
+        fail: std::sync::atomic::AtomicBool::new(false),
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60);
+        cfg.lease_renew = Duration::from_secs(10);
+        cfg.grant_handoff = Duration::from_millis(200);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let _listener = daimyo_store::log_wake::LogWake::work(&deps.store, "sessions");
+    daimyo_store::log_wake::listener_attached_for(&deps.store).await;
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    assert_eq!(
+        pod_model_token(&backend.inner, &created.id).as_deref(),
+        Some("sk-test-1")
+    );
+
+    backend
+        .fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE sessions SET grants_expires_at = now() + interval '30 minutes 2 seconds' WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"sleepMs": 4000}),
+                interrupt: false,
+                idempotency_key: "active-turn-transient-renewal-error".to_owned(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+            },
+        )
+        .await
+        .expect("queued");
+    until_turn(&harness, &created.id, |turn| {
+        turn.state == TaskState::Running
+    })
+    .await;
+    assert_eq!(harness.keys.created(), 1);
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while harness.keys.deleted() != ["key-2"] {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("failed renewal revokes the undelivered set during the turn");
+    assert!(
+        harness
+            .turns(&created.id)
+            .await
+            .iter()
+            .any(|turn| turn.state == TaskState::Running),
+        "transient renewal failure does not abort the active turn"
+    );
+    assert_eq!(
+        pod_model_token(&backend.inner, &created.id).as_deref(),
+        Some("sk-test-1"),
+        "the pod retains its working grant set"
+    );
+    assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-1"]);
+
+    until_turn(&harness, &created.id, |turn| {
+        turn.state == TaskState::Succeeded
+    })
+    .await;
+    assert_eq!(
+        backend.attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "failed renewal obeys retry backoff across cancel-poll ticks"
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
 /// A pod that died is relaunched with one new set, and the dead pod's set
 /// is revoked once the new pod is up.
 #[tokio::test]
