@@ -968,4 +968,77 @@ describe("daimyo strands harness", () => {
     expect(attempts).toBe(2);
     expect(resultOf(outcome.terminal as Frame)).toEqual({ text: "recovered after timeout" });
   }, 30_000);
+
+  test("429 with huge Retry-After and 503 retry via Strands bounded backoff instead of sleeping", async () => {
+    expect(isTransientStreamError(Object.assign(new Error("Bad Gateway"), { status: 502 }))).toBe(true);
+    expect(isTransientStreamError(Object.assign(new Error("Request Timeout"), { status: 408 }))).toBe(true);
+    expect(isTransientStreamError(Object.assign(new Error("Bad Request"), { status: 400 }))).toBe(false);
+
+    let attempts = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (!url.pathname.endsWith("/chat/completions")) return new Response("not found", { status: 404 });
+        attempts += 1;
+        if (attempts === 1) {
+          return new Response(JSON.stringify({ error: { message: "tier_exhausted" } }), {
+            status: 429,
+            headers: { "content-type": "application/json", "retry-after": "3600" },
+          });
+        }
+        if (attempts === 2) {
+          return new Response(JSON.stringify({ error: { message: "upstream unavailable" } }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        const ok =
+          `data: ${JSON.stringify({
+            id: "chatcmpl_3",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "test-model",
+            choices: [{ index: 0, delta: { role: "assistant", content: "recovered quickly" }, finish_reason: null }],
+          })}\n\n` +
+          `data: ${JSON.stringify({
+            id: "chatcmpl_3",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "test-model",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          })}\n\n` +
+          "data: [DONE]\n\n";
+        return new Response(ok, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    cleanups.push(() => void server.stop(true));
+
+    const ws = mkdtempSync(join(tmpdir(), "strands-429-retry-"));
+    workspace = ws;
+    const agent = createStrandsAgent({
+      config: parseHarnessConfig({
+        harness: {
+          kind: "strands",
+          model: "test-model",
+          tools: { bash: false, files: false, web: false },
+          operations: [{ name: "run", inputSchema: { type: "object" }, outputSchema: { type: "object" }, structured: false }],
+        },
+      }),
+      workspace: ws,
+      modelBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+      mcpServers: [],
+      env: { PATH: process.env["PATH"], HOME: ws },
+    });
+    cleanups.push(() => agent.shutdown());
+
+    const startedAt = Date.now();
+    const outcome = await runTask(agent, "run", { prompt: "hi" });
+    expect(outcome.state).toBe("completed");
+    expect(attempts).toBe(3);
+    expect(Date.now() - startedAt).toBeLessThan(20_000);
+    expect(resultOf(outcome.terminal as Frame)).toEqual({ text: "recovered quickly" });
+  }, 30_000);
 });

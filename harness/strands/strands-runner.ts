@@ -1110,15 +1110,20 @@ const TRANSIENT_STREAM_ERROR_PATTERNS = [
 ];
 
 /**
- * Classifies mid-stream SSE/transport errors emitted after HTTP 200 headers
- * (e.g. LiteLLM `APITimeoutError` on an upstream socket-read stall, or Moira's
- * late `content_filter` abort) so Strands' `DefaultModelRetryStrategy` retries
- * the turn cleanly instead of aborting the whole task.
+ * Classifies transient HTTP (408/409/5xx) and mid-stream SSE/transport errors
+ * emitted after HTTP 200 headers (e.g. LiteLLM `APITimeoutError` on an upstream
+ * socket-read stall, or Moira's late `content_filter` abort) so Strands'
+ * `DefaultModelRetryStrategy` retries the turn cleanly instead of aborting the
+ * whole task.
  */
 export function isTransientStreamError(err: unknown): boolean {
   if (err instanceof ModelNetworkError || err instanceof ModelThrottledError) return false;
   if (!(err instanceof Error)) return false;
   if (err.name === "AbortError" || err.name === "APIUserAbortError") return false;
+  const status = (err as { status?: unknown }).status;
+  if (status === 408 || status === 409 || (typeof status === "number" && status >= 500)) {
+    return true;
+  }
   const text = `${err.name}: ${err.message}`;
   return TRANSIENT_STREAM_ERROR_PATTERNS.some((pattern) => pattern.test(text));
 }
@@ -1183,7 +1188,12 @@ function makeOpenAIModel(
     api: "chat",
     modelId,
     apiKey: PLACEHOLDER_KEY,
-    clientConfig: { baseURL },
+    // Disable OpenAI SDK's built-in retry loop: its `retryRequest` honors
+    // `Retry-After` with no upper bound, so a fallback tier's `tier_exhausted`
+    // 429 (e.g. `Retry-After: 3436`) stalls the task past its deadline even
+    // when an earlier tier clears seconds later. Strands' bounded
+    // `DefaultModelRetryStrategy` owns all 429/408/409/5xx/network retries.
+    clientConfig: { baseURL, maxRetries: 0 },
     ...(limits?.maxOutputTokens !== undefined ? { maxTokens: limits.maxOutputTokens } : {}),
     ...(limits?.contextWindow !== undefined ? { contextWindowLimit: limits.contextWindow } : {}),
   });
