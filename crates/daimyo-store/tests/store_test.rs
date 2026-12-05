@@ -37,6 +37,39 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
 
+#[tokio::test]
+async fn fixtures_reuse_the_migrated_template_but_not_each_others_data() {
+    let base = base_url();
+    let mut admin = PgConnection::connect(&base).await.unwrap();
+    const TEMPLATE_OID: &str =
+        "SELECT oid::bigint FROM pg_database WHERE datname = 'daimyo_test_template'";
+    let first = daimyo_store::TestDatabase::create(&base).await.unwrap();
+    let oid: i64 = sqlx::query_scalar(TEMPLATE_OID)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    let mut writer = PgConnection::connect(&first.url).await.unwrap();
+    sqlx::query("CREATE TABLE fixture_probe (id int)")
+        .execute(&mut writer)
+        .await
+        .unwrap();
+
+    let second = daimyo_store::TestDatabase::create(&base).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(TEMPLATE_OID)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap(),
+        oid
+    );
+    let mut reader = PgConnection::connect(&second.url).await.unwrap();
+    let isolated: bool = sqlx::query_scalar("SELECT to_regclass('fixture_probe') IS NULL")
+        .fetch_one(&mut reader)
+        .await
+        .unwrap();
+    assert!(isolated, "fixtures shared a test-created table");
+}
+
 /// An empty, unmigrated database, dropped when the test ends.
 ///
 /// Stays a raw `CREATE DATABASE` (not [`daimyo_store::TestDatabase`]) because

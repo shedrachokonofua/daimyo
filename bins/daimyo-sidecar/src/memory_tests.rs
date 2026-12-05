@@ -703,41 +703,79 @@ async fn a_renewed_session_grants_file_keeps_the_sync_running() {
 
 #[tokio::test]
 async fn a_report_that_never_answers_does_not_stop_the_sync_loop() {
-    // The engine never answers the first report. A wedged request must not
-    // hold the loop: the sidecar gives up on it and the next tick retries the
-    // same changes. Only a new process (an exec at turn end or close) synced
-    // before this, which is why writes waited for the session to end.
-    let mount = TempDir::new("session-mount");
-    let memory = MemorySync {
-        bucket: BUCKET.into(),
-        token: SecretString::new(SYNC_TOKEN),
-        interval_secs: 1,
-        storage: None,
-        mounts: vec![SyncMount {
-            store: STORE.into(),
-            dir: mount.path().display().to_string(),
-            access: MemoryAccess::Write,
-            prefix: PREFIX.into(),
-            baseline: vec![],
-        }],
-    };
-    let rig = rig(Some(memory)).await;
-    rig.api.hang_next_sync.store(true, Ordering::Release);
-    std::fs::write(mount.path().join("session.md"), "# wedged").unwrap();
-    // The sidecar gives up on the hung report after SYNC_REQUEST_TIMEOUT (60 s)
-    // and retries on the tick after it.
-    let deadline = std::time::Instant::now() + Duration::from_secs(90);
-    while std::time::Instant::now() < deadline && rig.api.requests.ending_with(":sync").len() < 2 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let syncs = rig.api.requests.ending_with(":sync");
-    assert!(
-        syncs.len() >= 2,
-        "the loop retried after the hung report: {syncs:?}"
-    );
-    // Whichever report hung, the one after it carries the document.
-    let report: Value = serde_json::from_slice(&syncs[1].body).unwrap();
-    assert_eq!(report["changes"][0]["path"], "session.md");
+    // Run the real server and its worker on this current-thread runtime so
+    // advancing its clock expires the actual request, not just the test timer.
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _server = SERVER.lock().await;
+            let s3 = Arc::new(S3Upstream::default());
+            let api = Arc::new(ApiUpstream::default());
+            api.hang_next_sync.store(true, Ordering::Release);
+            let s3_base = spawn_s3(s3).await;
+            let api_base = spawn_api(Arc::clone(&api)).await;
+            let mount = TempDir::new("session-mount");
+            std::fs::write(mount.path().join("session.md"), "# wedged").unwrap();
+            let memory = MemorySync {
+                bucket: BUCKET.into(),
+                token: SecretString::new(SYNC_TOKEN),
+                interval_secs: 1,
+                storage: None,
+                mounts: vec![SyncMount {
+                    store: STORE.into(),
+                    dir: mount.path().display().to_string(),
+                    access: MemoryAccess::Write,
+                    prefix: PREFIX.into(),
+                    baseline: vec![],
+                }],
+            };
+            let config =
+                SidecarConfig::from_grants(grants(&s3_base, &api_base, Some(memory))).unwrap();
+            let shutdown = CancellationToken::new();
+            let server = tokio::task::spawn_local(crate::server::serve(config, shutdown.clone()));
+            let ready = format!("http://127.0.0.1:{}/readyz", ports::READINESS);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(response) = client().get(ready.parse().unwrap()).await
+                        && response.status() == StatusCode::OK
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                while api.requests.ending_with(":sync").is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("sidecar starts and sends the first report");
+
+            let first = api.requests.ending_with(":sync");
+            assert_eq!(first.len(), 1, "the first report is still hung");
+            let first_report: Value = serde_json::from_slice(&first[0].body).unwrap();
+            assert_eq!(first_report["changes"][0]["path"], "session.md");
+
+            tokio::time::pause();
+            tokio::time::advance(
+                daimyo_workload::memory::SYNC_REQUEST_TIMEOUT + Duration::from_secs(1),
+            )
+            .await;
+            tokio::time::resume();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while api.requests.ending_with(":sync").len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the loop retries after the hung report times out");
+            let syncs = api.requests.ending_with(":sync");
+            let report: Value = serde_json::from_slice(&syncs[1].body).unwrap();
+            assert_eq!(report["changes"], first_report["changes"]);
+            assert_eq!(report["changes"][0]["path"], "session.md");
+
+            shutdown.cancel();
+            server.await.unwrap().unwrap();
+        })
+        .await;
 }
 
 #[tokio::test]

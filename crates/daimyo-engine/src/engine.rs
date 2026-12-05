@@ -7,7 +7,10 @@
 //! replica was down. Both hand the task to a supervisor, which owns the
 //! deadline, the cancellation and the terminal transition.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use daimyo_store::{AdvisoryLockGuard, LockKey, log_wake::LogWake};
@@ -23,15 +26,33 @@ use crate::supervisor::{self, SuperviseOutcome};
 /// How many tasks one claim round takes.
 const CLAIM_BATCH: i64 = 8;
 
+pub(crate) type ReattachTimer =
+    Arc<dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// One engine replica.
 pub struct Engine {
     deps: Arc<EngineDeps>,
+    reattach_timer: Option<ReattachTimer>,
 }
 
 impl Engine {
     /// An engine over `deps`.
     pub fn new(deps: Arc<EngineDeps>) -> Self {
-        Self { deps }
+        Self {
+            deps,
+            reattach_timer: None,
+        }
+    }
+
+    /// Overrides only severed-stream backoff waits for integration tests.
+    #[doc(hidden)]
+    pub fn with_reattach_timer_for_test<F, Fut>(mut self, timer: F) -> Self
+    where
+        F: Fn(Duration) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.reattach_timer = Some(Arc::new(move |wait| Box::pin(timer(wait))));
+        self
     }
 
     /// Runs the claim and adoption loops until `shutdown` is cancelled.
@@ -74,6 +95,7 @@ impl Engine {
                     &mut supervisors,
                     self.deps.clone(),
                     shutdown.clone(),
+                    self.reattach_timer.clone(),
                     claimed,
                 );
                 while let Ok(task) = adopted_tasks.try_recv() {
@@ -81,6 +103,7 @@ impl Engine {
                         &mut supervisors,
                         self.deps.clone(),
                         shutdown.clone(),
+                        self.reattach_timer.clone(),
                         vec![task],
                     );
                 }
@@ -90,7 +113,13 @@ impl Engine {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 Some(task) = adopted_tasks.recv() => {
-                    spawn(&mut supervisors, self.deps.clone(), shutdown.clone(), vec![task]);
+                    spawn(
+                        &mut supervisors,
+                        self.deps.clone(),
+                        shutdown.clone(),
+                        self.reattach_timer.clone(),
+                        vec![task],
+                    );
                 }
                 Some(_) = supervisors.join_next() => {}
                 _ = wake.changed() => scan = true,
@@ -261,13 +290,15 @@ fn spawn(
     supervisors: &mut JoinSet<()>,
     deps: Arc<EngineDeps>,
     shutdown: CancellationToken,
+    reattach_timer: Option<ReattachTimer>,
     tasks: Vec<TaskId>,
 ) {
     for task in tasks {
         let deps = deps.clone();
         let token = shutdown.clone();
+        let reattach_timer = reattach_timer.clone();
         supervisors.spawn(async move {
-            let outcome = supervisor::supervise(deps, task.clone(), token).await;
+            let outcome = supervisor::supervise(deps, task.clone(), token, reattach_timer).await;
             info!(task_id = %task, terminal = ?outcome.terminal_state(), "supervision ended");
         });
     }
