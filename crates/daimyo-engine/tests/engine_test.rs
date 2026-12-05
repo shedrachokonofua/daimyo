@@ -1020,6 +1020,39 @@ fn start_engine(
     (handle, shutdown)
 }
 
+type ReattachWaits =
+    tokio::sync::mpsc::UnboundedReceiver<(Duration, tokio::sync::oneshot::Sender<()>)>;
+
+/// Controls only the supervisor's severed-stream backoff, not runtime time.
+fn start_engine_with_controlled_reattach(
+    deps: Arc<daimyo_engine::EngineDeps>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    CancellationToken,
+    ReattachWaits,
+) {
+    let (waits, next_wait) = tokio::sync::mpsc::unbounded_channel();
+    let timer = move |duration| {
+        let waits = waits.clone();
+        async move {
+            let (release, wake) = tokio::sync::oneshot::channel();
+            waits
+                .send((duration, release))
+                .expect("test observes each reattach wait");
+            wake.await.expect("test releases each reattach wait");
+        }
+    };
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let engine = tokio::spawn(async move {
+        Engine::new(deps)
+            .with_reattach_timer_for_test(timer)
+            .run(token)
+            .await
+    });
+    (engine, shutdown, next_wait)
+}
+
 #[tokio::test]
 async fn task_claim_wakes_with_a_sixty_second_backstop() {
     task_claim_after_idle(false).await;
@@ -6039,20 +6072,20 @@ async fn a_live_stream_that_never_makes_progress_ends_after_the_bound() {
         )
         .await
         .expect("admitted");
-    let (engine, shutdown) = start_engine(deps);
+    let (engine, shutdown, mut next_wait) = start_engine_with_controlled_reattach(deps);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20 * 60);
-    let row = loop {
-        let row = harness.row(&created.id).await;
-        if row.state.is_terminal() {
-            break row;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the unresponsive bound never ended the task"
-        );
-        tokio::time::sleep(Duration::from_secs(30)).await;
-    };
+    for attempt in 1..=25_u32 {
+        let (wait, release) = tokio::time::timeout(Duration::from_secs(30), next_wait.recv())
+            .await
+            .expect("reattach wait starts")
+            .expect("reattach timer remains open");
+        let expected = Duration::from_millis(500)
+            .saturating_mul(1_u32 << (attempt - 1).min(16))
+            .min(Duration::from_secs(30));
+        assert_eq!(wait, expected, "backoff before reattach {attempt}");
+        release.send(()).expect("supervisor is waiting");
+    }
+    let row = harness.terminal(&created.id).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
     assert_eq!(row.state, TaskState::Lost);
@@ -6061,11 +6094,81 @@ async fn a_live_stream_that_never_makes_progress_ends_after_the_bound() {
         harness.progress(&created.id).await.is_empty(),
         "no progress arrived between the severings"
     );
+    assert_eq!(backend.count("start"), 1, "the agent is not relaunched");
     assert!(
         backend.count("locate") >= 26,
         "every severing located the live instance, got {}",
         backend.count("locate")
     );
+}
+
+/// Cancellation and the real deadline still interrupt a controlled reattach wait.
+async fn interrupted_reattach_wait(cancel: bool) {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Echo).await);
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let admission = Admission::new(deps.clone());
+    let mut request = harness.request(
+        AGENT,
+        json!({
+            "mode": "flap",
+            "sever": u32::MAX,
+            "nonce": ulid::Ulid::generate().to_string(),
+        }),
+    );
+    if !cancel {
+        request.deadline = Some(Duration::from_secs(3));
+    }
+    let created = admission
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect("admitted");
+    let (engine, shutdown, mut waits) = start_engine_with_controlled_reattach(deps);
+    let (wait, release) = tokio::time::timeout(Duration::from_secs(30), waits.recv())
+        .await
+        .expect("reattach wait starts")
+        .expect("reattach timer remains open");
+    assert_eq!(wait, Duration::from_millis(500));
+    if cancel {
+        admission
+            .cancel(&harness.principal(), &created.id, None)
+            .await
+            .expect("cancel");
+    }
+    let row = harness.terminal(&created.id).await;
+    assert_eq!(
+        row.state,
+        if cancel {
+            TaskState::Canceled
+        } else {
+            TaskState::TimedOut
+        }
+    );
+    assert_eq!(
+        row.failure_reason,
+        Some(if cancel {
+            FailureReason::Canceled
+        } else {
+            FailureReason::Timeout
+        })
+    );
+    assert_eq!(backend.count("start"), 1);
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert!(
+        release.send(()).is_err(),
+        "the wait was interrupted without release"
+    );
+}
+
+#[tokio::test]
+async fn cancel_interrupts_a_severed_stream_backoff() {
+    interrupted_reattach_wait(true).await;
+}
+
+#[tokio::test]
+async fn deadline_interrupts_a_severed_stream_backoff() {
+    interrupted_reattach_wait(false).await;
 }
 
 /// A stream that yields only malformed events is treated as severed after

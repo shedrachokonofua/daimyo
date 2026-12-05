@@ -364,12 +364,29 @@ pub async fn create_test_database(admin_url: &str) -> Result<String> {
     let mut conn = PgConnection::connect(admin_url).await?;
     drop_stale_test_databases(&mut conn).await;
     let build = async {
-        let current: Option<String> = sqlx::query_scalar(
-            "SELECT versions FROM daimyo_test_template_meta WHERE id = 1",
-        )
-        .fetch_optional(&mut conn)
-        .await
-        .unwrap_or(None);
+        let template_url = replace_database(admin_url, TEMPLATE);
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_database WHERE datname = $1)")
+            .bind(TEMPLATE)
+            .fetch_one(&mut conn)
+            .await?;
+        let current: Option<String> = if exists {
+            // The fingerprint lives in the template, not in the maintenance
+            // database. Close this connection before copying or rebuilding it.
+            let mut template = PgConnection::connect(&template_url).await?;
+            let versions = sqlx::query_scalar(
+                "SELECT versions FROM daimyo_test_template_meta WHERE id = 1",
+            )
+            .fetch_optional(&mut template)
+            .await;
+            template.close().await?;
+            match versions {
+                // A previous builder may have stopped before writing the marker.
+                Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => None,
+                result => result?,
+            }
+        } else {
+            None
+        };
         if current.as_deref() != Some(migration_versions.as_str()) {
             // No other backend may be connected to a database that is dropped
             // or used as a template source, so evict everyone first. The
@@ -393,7 +410,6 @@ pub async fn create_test_database(admin_url: &str) -> Result<String> {
             .execute(&mut conn)
             .await?;
             conn.close().await?;
-            let template_url = replace_database(admin_url, TEMPLATE);
             Store::migrate(&template_url).await?;
             let mut template = PgConnection::connect(&template_url).await?;
             sqlx::query(

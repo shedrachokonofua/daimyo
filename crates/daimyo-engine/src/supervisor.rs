@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, warn};
 
 use crate::deps::EngineDeps;
+use crate::engine::ReattachTimer;
 use crate::events::TaskEvents;
 use crate::machine::{TaskInput, next_state};
 
@@ -170,8 +171,9 @@ pub async fn supervise(
     deps: Arc<EngineDeps>,
     task: TaskId,
     shutdown: CancellationToken,
+    reattach_timer: Option<ReattachTimer>,
 ) -> SuperviseOutcome {
-    let mut supervisor = match Supervisor::load(&deps, &task).await {
+    let mut supervisor = match Supervisor::load(&deps, &task, reattach_timer).await {
         Ok(supervisor) => supervisor,
         Err(err) => {
             warn!(task_id = %task, error = %err, "supervision could not load the task");
@@ -207,6 +209,7 @@ async fn release_claim(deps: &EngineDeps, task: &TaskId, owner: &str) {
 /// One task's supervision state.
 struct Supervisor {
     deps: Arc<EngineDeps>,
+    reattach_timer: Option<ReattachTimer>,
     events: TaskEvents,
     row: tasks::TaskRow,
     compiled: CompiledRevision,
@@ -243,7 +246,11 @@ struct Supervisor {
 
 impl Supervisor {
     /// Loads everything supervision needs and checks the lease is still ours.
-    async fn load(deps: &Arc<EngineDeps>, task: &TaskId) -> Result<Self, String> {
+    async fn load(
+        deps: &Arc<EngineDeps>,
+        task: &TaskId,
+        reattach_timer: Option<ReattachTimer>,
+    ) -> Result<Self, String> {
         let mut tx = deps
             .store
             .engine_tx()
@@ -268,6 +275,7 @@ impl Supervisor {
         let events = TaskEvents::new(&org, &context.project, &context.agent, task);
         Ok(Self {
             deps: deps.clone(),
+            reattach_timer,
             events,
             row,
             compiled,
@@ -302,7 +310,7 @@ impl Supervisor {
             let backoff = resume_backoff(self.row.resumes_used + 1);
             // Both paths can settle/archive the task. Keep their large
             // state machines out of the supervisor's inline future.
-            match Box::pin(self.wait_for_resume(backoff, shutdown)).await {
+            match Box::pin(self.wait_for_resume(backoff, shutdown, None)).await {
                 Ok(Some(ended)) => {
                     outcome = Ok(ended);
                     break;
@@ -663,8 +671,12 @@ impl Supervisor {
         &mut self,
         wait: Duration,
         shutdown: &CancellationToken,
+        timer: Option<ReattachTimer>,
     ) -> Result<Option<SuperviseOutcome>, StepError> {
-        let wake = tokio::time::sleep(wait);
+        let wake = match timer {
+            Some(timer) => futures::future::Either::Left(timer(wait)),
+            None => futures::future::Either::Right(tokio::time::sleep(wait)),
+        };
         tokio::pin!(wake);
         let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -747,7 +759,8 @@ impl Supervisor {
             // and resubscribes at once.
             if self.reattached > 0 {
                 let wait = sever_backoff(self.reattached);
-                if let Some(ended) = Box::pin(self.wait_for_resume(wait, shutdown)).await? {
+                let timer = self.reattach_timer.clone();
+                if let Some(ended) = Box::pin(self.wait_for_resume(wait, shutdown, timer)).await? {
                     return Ok(ended);
                 }
             }
