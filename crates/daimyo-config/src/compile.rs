@@ -2689,13 +2689,32 @@ mod tests {
         refused(|spec| {
             spec.grants.push(
                 serde_json::from_value(json!({
-                    "name": "bucket",
-                    "s3": {"prefixes": [{"prefix": "data/", "access": "read"}]}
+                    "name": "k8s",
+                    "kubernetes": {"serviceAccount": "default"}
                 }))
                 .unwrap(),
             );
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn molecule_agent_accepts_s3_grant() {
+        let mut spec = molecule_agent();
+        spec.grants.push(
+            serde_json::from_value(json!({
+                "name": "bucket",
+                "s3": {"prefixes": [
+                    {"prefix": "shared/", "access": "read"},
+                    {"prefix": "<self>out/", "access": "write"}
+                ]}
+            }))
+            .unwrap(),
+        );
+        let compiled = compile_molecule(&spec)
+            .await
+            .expect("molecule agents support s3 grants");
+        assert_eq!(compiled.harness, Some(HarnessKind::Molecule));
     }
 
     #[tokio::test]

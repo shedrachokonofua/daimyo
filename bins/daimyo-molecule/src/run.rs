@@ -1428,6 +1428,10 @@ impl Run {
             );
             prompt.push_str(&remotes.join("\n"));
         }
+        if let Some(s3_note) = crate::s3::s3_prompt_section(&self.grants.current().file) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&s3_note);
+        }
         if let Some(own) = &self.doc.system_prompt {
             prompt.push_str("\n\n");
             prompt.push_str(own);
@@ -1471,6 +1475,7 @@ impl Run {
         }
         let current = self.grants.current();
         env.extend(http_grant_env(&current.file));
+        env.extend(crate::s3::s3_grant_env(&current.file));
         if let Some((k, v)) = memory_env_var(mem_mounts) {
             env.push((k, v));
         }

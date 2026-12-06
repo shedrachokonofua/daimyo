@@ -18,6 +18,12 @@
 //!   when and only when those grants are declared on the agent, protected by
 //!   `molecule-host`'s SSRF/DNS-rebinding private-IP guard.
 
+//! - `IssuedGrant::S3 { .. }` gets a virtual S3 proxy route at
+//!   `http://s3.daimyo.internal` (plus virtual-hosted `http://<bucket>.s3.daimyo.internal`)
+//!   advertised via `AWS_ENDPOINT_URL`, `AWS_REGION`, and dummy keys that strips
+//!   guest auth, enforces bucket/prefix/read-write/`memory/` rules, and re-signs
+//!   requests with SigV4 (`UNSIGNED-PAYLOAD`) on the host.
+
 use std::sync::Arc;
 
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
@@ -26,6 +32,7 @@ use molecule_host::http::{
 };
 
 use crate::grants::GrantsCell;
+use crate::s3::{build_s3_http_client, handle_http_request, has_s3_grants, is_s3_virtual_host};
 
 /// Suffix of virtual hostnames served by [`GrantHttpHandler`].
 pub const VIRTUAL_SUFFIX: &str = ".daimyo.internal";
@@ -127,12 +134,16 @@ pub fn policy_for(grants: &GrantsFile) -> HttpEgressPolicy {
 /// Live [`HttpHandler`] backed by a run's [`GrantsCell`].
 pub struct GrantHttpHandler {
     grants: Arc<GrantsCell>,
+    s3_client: reqwest::Client,
 }
 
 impl GrantHttpHandler {
-    /// Creates a handler reading allowed HTTP egress dynamically from `grants`.
+    /// Creates a handler reading allowed HTTP and S3 egress dynamically from `grants`.
     pub fn new(grants: Arc<GrantsCell>) -> Self {
-        Self { grants }
+        Self {
+            grants,
+            s3_client: build_s3_http_client(),
+        }
     }
 }
 
@@ -140,6 +151,14 @@ impl GrantHttpHandler {
 impl HttpHandler for GrantHttpHandler {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let current = self.grants.current();
+        if has_s3_grants(&current.file)
+            && url::Url::parse(&request.uri)
+                .ok()
+                .and_then(|url| url.host_str().map(is_s3_virtual_host))
+                .unwrap_or(false)
+        {
+            return handle_http_request(&self.s3_client, &current.file, request).await;
+        }
         let policy = policy_for(&current.file);
         policy.send(request).await
     }
@@ -336,5 +355,95 @@ mod tests {
         assert!(String::from_utf8_lossy(&b2).contains("Bearer second"));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handler_routes_s3_virtual_host_and_denies_without_s3_grant() {
+        use axum::Router;
+        use axum::routing::get;
+        use daimyo_types::crd::{S3Access, S3Prefix};
+
+        let app = Router::new().route(
+            "/org-bucket/shared/doc.txt",
+            get(|headers: axum::http::HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                format!("ok:{auth}")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let cell = Arc::new(GrantsCell::new(grants_file(Vec::new())));
+        let handler = GrantHttpHandler::new(cell.clone());
+
+        // Without an S3 grant, http://s3.daimyo.internal is denied by HTTP policy.
+        let denied = handler
+            .send(HttpRequest {
+                method: "GET".to_owned(),
+                uri: "http://s3.daimyo.internal/org-bucket/shared/doc.txt".to_owned(),
+                headers: Vec::new(),
+                body: bytes::Bytes::new(),
+                connect_timeout: None,
+                first_byte_timeout: None,
+                between_bytes_timeout: None,
+            })
+            .await;
+        assert!(matches!(denied, Err(HttpError::Denied(_))), "{denied:?}");
+
+        // Live grant update adds S3 grant -> next request succeeds and is SigV4-signed.
+        cell.replace(grants_file(vec![IssuedGrant::S3 {
+            name: "org-files".to_owned(),
+            endpoint: format!("http://{addr}").parse().unwrap(),
+            bucket: "org-bucket".to_owned(),
+            region: "us-east-1".to_owned(),
+            prefixes: vec![S3Prefix {
+                prefix: "shared/".to_owned(),
+                access: S3Access::Read,
+            }],
+            access_key_id: "AKIA_LIVE_KEY".to_owned(),
+            secret_access_key: SecretString::new("SECRET_LIVE_KEY"),
+        }]));
+
+        let ok = handler
+            .send(HttpRequest {
+                method: "GET".to_owned(),
+                uri: "http://s3.daimyo.internal/org-bucket/shared/doc.txt".to_owned(),
+                headers: Vec::new(),
+                body: bytes::Bytes::new(),
+                connect_timeout: None,
+                first_byte_timeout: None,
+                between_bytes_timeout: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 200);
+        let body = collect_body(ok.body).await;
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.starts_with("ok:AWS4-HMAC-SHA256 "), "{text}");
+        assert!(text.contains("AKIA_LIVE_KEY"), "{text}");
+
+        // Outside prefix returns 403 S3 AccessDenied XML.
+        let forbidden = handler
+            .send(HttpRequest {
+                method: "GET".to_owned(),
+                uri: "http://s3.daimyo.internal/org-bucket/private/doc.txt".to_owned(),
+                headers: Vec::new(),
+                body: bytes::Bytes::new(),
+                connect_timeout: None,
+                first_byte_timeout: None,
+                between_bytes_timeout: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status, 403);
+
+        server.abort();
     }
 }

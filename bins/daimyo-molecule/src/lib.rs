@@ -26,3 +26,4 @@ pub mod model_limits;
 pub mod pool;
 pub mod result_enrich;
 pub mod run;
+pub mod s3;

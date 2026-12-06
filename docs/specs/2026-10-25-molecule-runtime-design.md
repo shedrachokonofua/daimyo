@@ -54,7 +54,7 @@ Non-goals (v1 of this runtime):
 
 - Running wasm in daimyo-server. The control plane runs no agent code (D-M1).
 - Arbitrary images or native binaries: molecule's toolset only (molecule §1).
-- `kubernetes`, `s3` and `tunnel` grants, read-write mounted claims (SPEC-0001 §11c.4), and sandboxes for molecule agents (§10).
+- `kubernetes` and `tunnel` grants, read-write mounted claims (SPEC-0001 §11c.4), and sandboxes for molecule agents (§10).
 - A mid-turn "steer" message in daimyo's API. Daimyo has none today: a session message with `interrupt: true` cancels the running turn and runs next (SPEC-0001 §11a.3). That maps onto molecule's cooperative cancel (§8).
 
 ## 3. Decisions
@@ -180,6 +180,7 @@ Each model grant is an `IssuedGrant::Model {upstream, token}`: the LiteLLM virtu
   Inside the runner an MCP tool is `mcp__<grant>__<tool>`, the name the sidecar's journal already splits: policy, audit, approvals and the journal see the tool a call reaches and its own arguments, never the wrapper. The search tool is journaled under no server.
 - **Native Molecule tool names.** Molecule built-in tools (`bash`, `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `task`, `update_plan`, `jobs`) are sent to the model verbatim with no wire-level renaming; Daimyo meta-tools use the `mcp__daimyo__*` namespace.
 - **Task artifact upload (`mcp__daimyo__upload_artifact`).** Because wasm runs have no raw sockets or localhost sidecar proxy, the runner exposes a built-in `mcp__daimyo__upload_artifact {path, name?}` meta-tool whenever a turn is active with a `DaimyoApi` grant (including inside JS Code Mode). It resolves `path` beneath `/work` (accepting `/workspace` as an alias) with `cap-primitives` so neither `..` traversal nor guest-created symlinks can escape the workspace, streams regular files directly or packs directories into a streaming `.tar` archive (archiving nested symlinks as links without dereferencing them) within the 1 GiB `MAX_ARTIFACT_BYTES` cap, validates artifact names (`^[A-Za-z0-9._-]{1,128}$`, defaulting to the basename or `<dirname>.tar` / `workspace.tar`), and streams `PUT /v1/tasks/{id}/artifacts/{name}` with the run's live `DaimyoApi` bearer token. One-shot tasks target their own `TaskId` (guarded against mismatch); session turns target the active turn's `TaskId` (never the session id), and uploads are refused outside an active turn. The API stores the object in org S3, emits `daimyo.task.artifact.v1` (consumed by outcome graders and task archives), and writes the `artifact::write` audit row.
+- **S3 grants (`http://s3.daimyo.internal`).** When a run holds one or more `IssuedGrant::S3` entries, guest env advertises `AWS_ENDPOINT_URL=http://s3.daimyo.internal`, `AWS_REGION`, `DAIMYO_S3_BUCKET`, and dummy AWS keys, and `GrantHttpHandler` routes `s3.daimyo.internal` (path-style) and `<bucket>.s3.daimyo.internal` (virtual-hosted) through `daimyo_sidecar::s3`'s exact bucket, prefix, read/write, 1 GiB `MAX_OBJECT_BYTES`, `memory/` exclusion, and SigV4 `UNSIGNED-PAYLOAD` re-signing rules against the live `GrantsCell`.
 - **Dynamic model context window.** Before running a turn, the runner checks a process-wide cache populated from the model gateway's `GET <upstream>/models` (`max_input_tokens`) and hands that window to `AgentLimits::context_window`, falling back to `contextWindow` in `config.toml` when the gateway omits it or is unreachable.
 - **Every call goes through `molecule:policy`.** The runner maps the call to the sidecar's policy engine:
   - `bash` → built-in group `bash`;
@@ -244,7 +245,7 @@ Compile refuses these on a molecule harness with `HarnessUnsupported`, naming th
 
 - `harness.image` (the component comes from the server's pinned map);
 - `harness.tools.web` (molecule has no web tools; use an MCP grant), and `harness.tools.bash` off (bash is molecule's base tool; policy `deny` still works per call);
-- `kubernetes`, `s3` and `tunnel` grants (only `model`, `git`, `http` and `mcp` grants reach a wasm run);
+- `kubernetes` and `tunnel` grants (only `model`, `git`, `http`, `mcp` and `s3` grants reach a wasm run);
 - read-write mounted claims (`mounts` with `readOnly: false`, SPEC-0001 §11c.4; read-only mounts are supported);
 - `sandboxes`.
 

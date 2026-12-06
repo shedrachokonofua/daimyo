@@ -476,10 +476,10 @@ fn validate_molecule_limit(
 /// What a molecule agent declares that a wasm run cannot serve (SPEC-0003
 /// §10), one message per refusal.
 ///
-/// A molecule run has no network of its own: models, MCP tools and git
-/// remotes are host imports the runner serves from the grants, and nothing
-/// else is reachable, so the other grant kinds would be dead weight that
-/// looks like access.
+/// A molecule run has no network of its own: models, MCP tools, HTTP egress,
+/// S3 access and git remotes are host imports and built-in tools the runner
+/// serves from the grants, and nothing else is reachable, so the remaining
+/// grant kinds would be dead weight that looks like access.
 fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String> {
     let mut refused = Vec::new();
     if harness.image.is_some() {
@@ -500,8 +500,6 @@ fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String>
     for grant in &agent.grants {
         let kind = if grant.kubernetes.is_some() {
             Some("kubernetes")
-        } else if grant.s3.is_some() {
-            Some("s3")
         } else if grant.tunnel.is_some() {
             Some("tunnel")
         } else {
@@ -509,7 +507,7 @@ fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String>
         };
         if let Some(kind) = kind {
             refused.push(format!(
-                "cannot use {kind} grant {:?}: only model, git, http and mcp grants reach a wasm run",
+                "cannot use {kind} grant {:?}: only model, git, http, mcp and s3 grants reach a wasm run",
                 grant.name
             ));
         }

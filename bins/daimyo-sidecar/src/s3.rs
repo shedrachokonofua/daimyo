@@ -41,9 +41,9 @@ pub struct S3Route {
     pub secret_access_key: SecretString,
 }
 
-/// Why a request was refused, named for the tests.
+/// Why an S3 grant request was refused (§11c.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Denial {
+pub enum Denial {
     /// The request names a bucket the grant does not hold.
     OtherBucket,
     /// The key is not inside any granted prefix.
@@ -121,8 +121,12 @@ pub async fn forward(
     }
 }
 
-/// One object through this grant, the §17 file cap.
-const MAX_OBJECT_BYTES: u64 = 1024 * 1024 * 1024;
+/// One object through this grant, the §17 file cap (1 GiB).
+pub const MAX_OBJECT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 403 S3 `AccessDenied` XML body; names no grant material (§9.2).
+pub const ACCESS_DENIED_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"#;
 
 /// The copy source header: a copy reads the object it names.
 const COPY_SOURCE: HeaderName = HeaderName::from_static("x-amz-copy-source");
@@ -157,12 +161,26 @@ const FORWARDED_PREFIXES: [&str; 1] = ["x-amz-meta-"];
 
 /// The bucket and key a request may act on, once authorized.
 #[derive(Debug)]
-struct Target {
+pub struct Target {
     /// Object key inside the org bucket. Empty for a bucket-level operation.
-    key: String,
-    /// Whether the operation writes. Read by the tests.
-    #[allow(dead_code)]
-    write: bool,
+    pub key: String,
+    /// Whether the operation writes.
+    pub write: bool,
+}
+
+/// Authorizes an agent-originated S3 HTTP request against `s3` (§11c.2).
+///
+/// Agent traffic never receives the internal memory sync credential, so
+/// `memory/` is unconditionally refused (§11c.3).
+pub fn authorize_agent_request(
+    s3: &S3Route,
+    method: &Method,
+    host: Option<&str>,
+    path: &str,
+    query: &str,
+    headers: &HeaderMap,
+) -> Result<Target, Denial> {
+    authorize(s3, None, method, host, path, query, headers)
 }
 
 /// Decides a request: the bucket must be the org bucket and the key must sit
@@ -443,6 +461,48 @@ fn query_values(query: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// Builds the SigV4-signed upstream URI and header set (with `UNSIGNED-PAYLOAD`)
+/// for an already-authorized request against `upstream` (§11c.2).
+///
+/// Only safe S3 metadata, conditional, and copy headers from `headers` are
+/// forwarded and signed; client authorization headers are dropped.
+pub fn sign_upstream_headers(
+    upstream: &http::Uri,
+    s3: &S3Route,
+    method: &Method,
+    key: &str,
+    query: &str,
+    headers: &HeaderMap,
+) -> Option<(http::Uri, HeaderMap)> {
+    let canonical_uri = canonical_path(&s3.bucket, key);
+    let host = host_header(upstream).ok()?;
+    let uri = upstream_uri(upstream, &canonical_uri, query).ok()?;
+    let forwarded = forwarded_headers(headers).ok()?;
+    let mut signable = Request::builder()
+        .method(method.clone())
+        .uri(uri.clone())
+        .body(HttpRequestBody::empty())
+        .ok()?;
+    for (name, value) in &forwarded {
+        signable.headers_mut().append(
+            HeaderName::from_bytes(name.as_bytes()).ok()?,
+            header_value(value).ok()?,
+        );
+    }
+    let cred = AwsCredential {
+        key_id: s3.access_key_id.clone(),
+        secret_key: s3.secret_access_key.expose().to_owned(),
+        token: None,
+    };
+    AwsAuthorizer::new(&cred, "s3", &s3.region)
+        .with_sign_payload(false)
+        .try_authorize(&mut signable, None)
+        .ok()?;
+    let mut signed_headers = signable.into_parts().0.headers;
+    signed_headers.insert(header::HOST, header_value(&host).ok()?);
+    Some((uri, signed_headers))
+}
+
 /// Builds the re-signed upstream request using `object_store`'s SigV4
 /// authorizer with `UNSIGNED-PAYLOAD` so the body streams through untouched.
 fn signed_request(
@@ -454,39 +514,14 @@ fn signed_request(
     headers: &HeaderMap,
     body: Incoming,
 ) -> Result<Request<Incoming>, ()> {
-    let canonical_uri = canonical_path(&s3.bucket, &target.key);
-    let host = host_header(&route.upstream)?;
-    let uri = upstream_uri(&route.upstream, &canonical_uri, query)?;
-    let forwarded = forwarded_headers(headers)?;
-    let mut signable = Request::builder()
-        .method(method.clone())
-        .uri(uri.clone())
-        .body(HttpRequestBody::empty())
-        .map_err(|_| ())?;
-    for (name, value) in &forwarded {
-        signable.headers_mut().append(
-            HeaderName::from_bytes(name.as_bytes()).map_err(|_| ())?,
-            header_value(value)?,
-        );
-    }
-    let cred = AwsCredential {
-        key_id: s3.access_key_id.clone(),
-        secret_key: s3.secret_access_key.expose().to_owned(),
-        token: None,
-    };
-    AwsAuthorizer::new(&cred, "s3", &s3.region)
-        .with_sign_payload(false)
-        .try_authorize(&mut signable, None)
-        .map_err(|_| ())?;
+    let (uri, signed_headers) =
+        sign_upstream_headers(&route.upstream, s3, method, &target.key, query, headers).ok_or(())?;
     let mut request = Request::builder()
         .method(method.clone())
         .uri(uri)
         .body(body)
         .map_err(|_| ())?;
-    *request.headers_mut() = signable.into_parts().0.headers;
-    request
-        .headers_mut()
-        .insert(header::HOST, header_value(&host)?);
+    *request.headers_mut() = signed_headers;
     Ok(request)
 }
 
@@ -617,12 +652,10 @@ fn header_value(value: &str) -> Result<HeaderValue, ()> {
 
 /// A 403 S3 `AccessDenied`. The body names no grant material (§9.2).
 fn access_denied() -> Response<ProxyBody> {
-    let body = br#"<?xml version="1.0" encoding="UTF-8"?>
-<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"#;
     Response::builder()
         .status(StatusCode::FORBIDDEN)
         .header(header::CONTENT_TYPE, "application/xml")
-        .body(ProxyBody::once(Bytes::from_static(body)))
+        .body(ProxyBody::once(Bytes::from_static(ACCESS_DENIED_XML)))
         .expect("the access denied response is valid")
 }
 
