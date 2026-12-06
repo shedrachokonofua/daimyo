@@ -663,21 +663,21 @@ build:daimyo-nix:
 tag-unchanged:
   stage: publish
   image:
-    name: gcr.io/go-containerregistry/crane:debug
+    name: quay.io/skopeo/stable:latest@sha256:4c137163f3c9b553155b2abef5baa7f0009f7dde2dd05e701826ff50319d8dcb
     entrypoint: [""]
   interruptible: false
   cache: []
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   script:
-    - crane auth login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+    - echo "$CI_REGISTRY_PASSWORD" | skopeo login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
     - |
       for n in daimyo-server daimyo-sidecar daimyoctl daimyo-molecule daimyo-nix echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-omp daimyo-harness-omp-dev daimyo-harness-strands daimyo-harness-workflow-runner; do
         ref="$CI_REGISTRY_IMAGE/$n"
-        if crane digest "$ref:$CI_COMMIT_SHA" >/dev/null 2>&1; then
+        if skopeo inspect --raw "docker://$ref:$CI_COMMIT_SHA" >/dev/null 2>&1; then
           echo "$n: built in this pipeline"
-        elif crane digest "$ref:main" >/dev/null 2>&1; then
-          crane tag "$ref:main" "$CI_COMMIT_SHA" && echo "$n: tagged :main as $CI_COMMIT_SHA"
+        elif skopeo inspect --raw "docker://$ref:main" >/dev/null 2>&1; then
+          skopeo copy --all "docker://$ref:main" "docker://$ref:$CI_COMMIT_SHA" && echo "$n: tagged :main as $CI_COMMIT_SHA"
         else
           echo "$n: no :main yet, skipped"
         fi
