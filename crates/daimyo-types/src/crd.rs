@@ -862,12 +862,14 @@ pub struct HeaderRef {
 }
 
 /// How an `http` or `mcp` grant authenticates to its upstream (§9.1): a
-/// static secret from OpenBao, a task token with the upstream as `aud`, or
-/// the agent's own GitLab token. A grant without `auth` reaches an upstream
+/// static secret from OpenBao, a task token with the upstream as `aud`, the
+/// agent's own GitLab token, or an OAuth 2.0 `client_credentials` exchange
+/// (on workflow `call` grants). A grant without `auth` reaches an upstream
 /// that takes no client auth with no credential.
 ///
-/// Externally tagged (`auth: {secret: {...}}`, `auth: {taskToken: {...}}` or
-/// `auth: {gitlab: {}}`) so the CRD schema stays structural.
+/// Externally tagged (`auth: {secret: {...}}`, `auth: {taskToken: {...}}`,
+/// `auth: {gitlab: {}}`, or `auth: {oauth2ClientCredentials: {...}}`) so the
+/// CRD schema stays structural.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum GrantAuth {
@@ -892,6 +894,22 @@ pub enum GrantAuth {
     /// `Authorization: Bearer <token>`. Needs the org's `git.identity:
     /// perAgent`, and the grant's upstream must be the server's GitLab host.
     Gitlab {},
+    /// OAuth 2.0 `client_credentials` token exchange (RFC 6749 §4.4),
+    /// supported on workflow `call` step grants. Exchanges `clientId` and the
+    /// OpenBao-backed `clientSecret` at `tokenUrl` and sends
+    /// `Authorization: Bearer <access_token>`.
+    #[serde(rename = "oauth2ClientCredentials", rename_all = "camelCase")]
+    OAuth2ClientCredentials {
+        /// OAuth 2.0 token endpoint URL.
+        token_url: Url,
+        /// OAuth 2.0 client identifier.
+        client_id: String,
+        /// OpenBao path and key holding the OAuth 2.0 client secret.
+        client_secret: SecretRef,
+        /// Optional space-delimited OAuth 2.0 scope string.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
 }
 
 /// An http grant declaration (§9.1).
@@ -1039,15 +1057,17 @@ pub struct GrantSpec {
 
 impl GrantSpec {
     /// The OpenBao secrets the grant reads when it is minted: an `http` or
-    /// `mcp` grant's `secret` auth (§9.1). A git grant's org bot token is
-    /// not declared here.
+    /// `mcp` grant's `secret` or `oauth2ClientCredentials` auth (§9.1). A git
+    /// grant's org bot token is not declared here.
     pub fn secret_refs(&self) -> impl Iterator<Item = &SecretRef> {
         let http = self.http.as_ref().and_then(|http| match &http.auth {
             Some(GrantAuth::Secret { secret, .. }) => Some(secret),
+            Some(GrantAuth::OAuth2ClientCredentials { client_secret, .. }) => Some(client_secret),
             _ => None,
         });
         let mcp = self.mcp.as_ref().and_then(|mcp| match &mcp.auth {
             Some(GrantAuth::Secret { secret, .. }) => Some(secret),
+            Some(GrantAuth::OAuth2ClientCredentials { client_secret, .. }) => Some(client_secret),
             _ => None,
         });
         http.into_iter().chain(mcp)
@@ -4787,5 +4807,44 @@ spec:
                 .unwrap_err()
                 .contains("not allowed")
         );
+    }
+
+    #[test]
+    fn grant_auth_oauth2_client_credentials_serializes_clean_camel_case_and_exposes_secret_ref() {
+        let grant: GrantSpec = serde_json::from_value(json!({
+            "name": "cicada",
+            "http": {
+                "baseUrl": "https://cicada.example",
+                "pathPrefixes": ["/v1/goals"],
+                "auth": {
+                    "oauth2ClientCredentials": {
+                        "tokenUrl": "https://auth.example/realms/seven30/protocol/openid-connect/token",
+                        "clientId": "cicada-automation",
+                        "clientSecret": {
+                            "path": "orgs/seven30/cicada",
+                            "key": "client_secret"
+                        },
+                        "scope": "openid profile"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let rendered = serde_json::to_value(&grant).unwrap();
+        let oauth = &rendered["http"]["auth"]["oauth2ClientCredentials"];
+        assert_eq!(
+            oauth["tokenUrl"],
+            "https://auth.example/realms/seven30/protocol/openid-connect/token"
+        );
+        assert_eq!(oauth["clientId"], "cicada-automation");
+        assert_eq!(oauth["clientSecret"]["path"], "orgs/seven30/cicada");
+        assert_eq!(oauth["clientSecret"]["key"], "client_secret");
+        assert_eq!(oauth["scope"], "openid profile");
+
+        let refs: Vec<_> = grant.secret_refs().collect();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].path, "orgs/seven30/cicada");
+        assert_eq!(refs[0].key, "client_secret");
     }
 }

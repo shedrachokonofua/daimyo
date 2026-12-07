@@ -954,6 +954,9 @@ impl Broker {
                 };
                 Ok((Some(credential), external_ref))
             }
+            GrantAuth::OAuth2ClientCredentials { .. } => Err(BrokerError::Grant(
+                "oauth2ClientCredentials auth is only supported on workflow call grants".into(),
+            )),
         }
     }
 

@@ -61,6 +61,8 @@ spec:
                             - taskToken
                           - required:
                             - gitlab
+                          - required:
+                            - oauth2ClientCredentials
                           properties:
                             gitlab:
                               description: |-
@@ -68,6 +70,42 @@ spec:
                                 added to its scopes, for the GitLab REST API (§9.1). Sent as
                                 `Authorization: Bearer <token>`. Needs the org's `git.identity:
                                 perAgent`, and the grant's upstream must be the server's GitLab host.
+                              type: object
+                            oauth2ClientCredentials:
+                              description: |-
+                                OAuth 2.0 `client_credentials` token exchange (RFC 6749 §4.4),
+                                supported on workflow `call` step grants. Exchanges `clientId` and the
+                                OpenBao-backed `clientSecret` at `tokenUrl` and sends
+                                `Authorization: Bearer <access_token>`.
+                              properties:
+                                clientId:
+                                  description: OAuth 2.0 client identifier.
+                                  type: string
+                                clientSecret:
+                                  description: OpenBao path and key holding the OAuth 2.0 client secret.
+                                  properties:
+                                    key:
+                                      description: Key inside the secret.
+                                      type: string
+                                    path:
+                                      description: OpenBao path.
+                                      type: string
+                                  required:
+                                  - key
+                                  - path
+                                  type: object
+                                scope:
+                                  description: Optional space-delimited OAuth 2.0 scope string.
+                                  nullable: true
+                                  type: string
+                                tokenUrl:
+                                  description: OAuth 2.0 token endpoint URL.
+                                  format: uri
+                                  type: string
+                              required:
+                              - clientId
+                              - clientSecret
+                              - tokenUrl
                               type: object
                             secret:
                               description: A secret from OpenBao, sent in the configured header.
@@ -161,6 +199,8 @@ spec:
                             - taskToken
                           - required:
                             - gitlab
+                          - required:
+                            - oauth2ClientCredentials
                           properties:
                             gitlab:
                               description: |-
@@ -168,6 +208,42 @@ spec:
                                 added to its scopes, for the GitLab REST API (§9.1). Sent as
                                 `Authorization: Bearer <token>`. Needs the org's `git.identity:
                                 perAgent`, and the grant's upstream must be the server's GitLab host.
+                              type: object
+                            oauth2ClientCredentials:
+                              description: |-
+                                OAuth 2.0 `client_credentials` token exchange (RFC 6749 §4.4),
+                                supported on workflow `call` step grants. Exchanges `clientId` and the
+                                OpenBao-backed `clientSecret` at `tokenUrl` and sends
+                                `Authorization: Bearer <access_token>`.
+                              properties:
+                                clientId:
+                                  description: OAuth 2.0 client identifier.
+                                  type: string
+                                clientSecret:
+                                  description: OpenBao path and key holding the OAuth 2.0 client secret.
+                                  properties:
+                                    key:
+                                      description: Key inside the secret.
+                                      type: string
+                                    path:
+                                      description: OpenBao path.
+                                      type: string
+                                  required:
+                                  - key
+                                  - path
+                                  type: object
+                                scope:
+                                  description: Optional space-delimited OAuth 2.0 scope string.
+                                  nullable: true
+                                  type: string
+                                tokenUrl:
+                                  description: OAuth 2.0 token endpoint URL.
+                                  format: uri
+                                  type: string
+                              required:
+                              - clientId
+                              - clientSecret
+                              - tokenUrl
                               type: object
                             secret:
                               description: A secret from OpenBao, sent in the configured header.

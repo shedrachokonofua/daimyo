@@ -12,7 +12,7 @@ use daimyo_broker::SecretStore;
 use daimyo_expr::Scope;
 use daimyo_types::crd::{CallStep, GrantAuth, HttpGrant, McpGrant, WorkflowSpec};
 use daimyo_types::tool_policy::{ToolPolicy, glob_matches};
-use http::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -131,7 +131,15 @@ async fn execute_http(
     let (normalized_path, query) = check_http_path(&raw_path, &grant.path_prefixes)?;
     let url = join_base_url(&grant.base_url, &normalized_path, query.as_deref())?;
 
-    let auth = resolve_auth(secrets, org_openbao_path, grant.auth.as_ref(), &call.grant).await?;
+    let auth = resolve_auth(
+        http,
+        secrets,
+        org_openbao_path,
+        grant.auth.as_ref(),
+        &call.grant,
+        timeout,
+    )
+    .await?;
     let mut headers = eval_headers(&call.headers, scope, step_path, auth.as_ref())?;
     if let Some((auth_name, auth_value)) = auth {
         headers.insert(auth_name, auth_value);
@@ -248,7 +256,15 @@ async fn execute_mcp(
         None => Value::Object(Default::default()),
     };
 
-    let auth = resolve_auth(secrets, org_openbao_path, grant.auth.as_ref(), &call.grant).await?;
+    let auth = resolve_auth(
+        http,
+        secrets,
+        org_openbao_path,
+        grant.auth.as_ref(),
+        &call.grant,
+        timeout,
+    )
+    .await?;
     let mut headers = eval_headers(&call.headers, scope, step_path, auth.as_ref())?;
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers
@@ -365,12 +381,17 @@ fn check_mcp_tool_allowed(grant: &McpGrant, tool: &str, grant_name: &str) -> Res
     Ok(())
 }
 
+/// Maximum timeout applied to an OAuth 2.0 `client_credentials` token request.
+const OAUTH2_TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Resolves a grant's optional authentication into a sensitive HTTP header pair.
 async fn resolve_auth(
+    http: &reqwest::Client,
     secrets: &dyn SecretStore,
     org_openbao_path: Option<&str>,
     auth: Option<&GrantAuth>,
     grant_name: &str,
+    timeout: Duration,
 ) -> Result<Option<(HeaderName, HeaderValue)>, String> {
     let Some(auth) = auth else {
         return Ok(None);
@@ -407,8 +428,88 @@ async fn resolve_auth(
             header_value.set_sensitive(true);
             Ok(Some((header_name, header_value)))
         }
+        GrantAuth::OAuth2ClientCredentials {
+            token_url,
+            client_id,
+            client_secret,
+            scope,
+        } => {
+            let client_id = client_id.trim();
+            if client_id.is_empty() {
+                return Err(format!(
+                    "grant {grant_name:?} oauth2ClientCredentials requires a non-empty clientId"
+                ));
+            }
+            if let Some(org_prefix) = org_openbao_path {
+                client_secret.check_in_org(org_prefix).map_err(|reason| {
+                    format!("grant {grant_name:?} secret path is outside org scope: {reason}")
+                })?;
+            }
+            let secret_val = secrets
+                .read(&client_secret.path, &client_secret.key)
+                .await
+                .map_err(|_| {
+                    format!("failed to read OAuth2 client secret for grant {grant_name:?}")
+                })?;
+
+            let form_body = {
+                let mut form = url::form_urlencoded::Serializer::new(String::new());
+                form.append_pair("grant_type", "client_credentials");
+                form.append_pair("client_id", client_id);
+                form.append_pair("client_secret", secret_val.expose());
+                if let Some(scope) = scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    form.append_pair("scope", scope);
+                }
+                form.finish()
+            };
+
+            let token_timeout = timeout.min(OAUTH2_TOKEN_TIMEOUT);
+            let response = http
+                .post(token_url.clone())
+                .timeout(token_timeout)
+                .header(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-www-form-urlencoded"),
+                )
+                .header(ACCEPT, HeaderValue::from_static("application/json"))
+                .body(form_body)
+                .send()
+                .await
+                .map_err(|err| {
+                    format!("OAuth2 token request for grant {grant_name:?} failed: {err}")
+                })?;
+
+            let status = response.status();
+            let bytes = read_bounded_body(response).await?;
+            if !status.is_success() {
+                return Err(format!(
+                    "OAuth2 token exchange for grant {grant_name:?} returned status {}",
+                    status.as_u16()
+                ));
+            }
+
+            let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| {
+                format!("OAuth2 token response for grant {grant_name:?} is not valid JSON")
+            })?;
+            let access_token = parsed
+                .get("access_token")
+                .and_then(Value::as_str)
+                .filter(|token| !token.trim().is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "OAuth2 token response for grant {grant_name:?} did not contain a non-empty access_token"
+                    )
+                })?;
+
+            let mut header_value =
+                HeaderValue::from_str(&format!("Bearer {access_token}")).map_err(|_| {
+                    format!("OAuth2 access_token for grant {grant_name:?} contains invalid HTTP header bytes")
+                })?;
+            header_value.set_sensitive(true);
+            Ok(Some((AUTHORIZATION, header_value)))
+        }
         GrantAuth::TaskToken { .. } | GrantAuth::Gitlab {} => Err(format!(
-            "grant {grant_name:?} uses auth unsupported by workflow call steps (only `secret` or unauthenticated grants are supported)"
+            "grant {grant_name:?} uses auth unsupported by workflow call steps (only `secret`, `oauth2ClientCredentials`, or unauthenticated grants are supported)"
         )),
     }
 }
@@ -1011,5 +1112,228 @@ mod tests {
         .await
         .expect_err("disallowed MCP tool must fail");
         assert!(err.contains("not allowed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn oauth2_client_credentials_exchanges_token_and_injects_bearer_header() {
+        use wiremock::matchers::body_string;
+
+        let idp = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/realms/seven30/protocol/openid-connect/token"))
+            .and(header("content-type", "application/x-www-form-urlencoded"))
+            .and(body_string(
+                "grant_type=client_credentials&client_id=cicada-automation&client_secret=super-oauth-secret&scope=openid+profile",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "eyJ-mock-oidc-jwt",
+                "token_type": "Bearer",
+                "expires_in": 300
+            })))
+            .expect(1)
+            .mount(&idp)
+            .await;
+
+        let cicada = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/goals"))
+            .and(header("authorization", "Bearer eyJ-mock-oidc-jwt"))
+            .and(body_json(json!({"title": "Fix checkout 500s"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "goal-42"})))
+            .expect(1)
+            .mount(&cicada)
+            .await;
+
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "grants": [{
+                "name": "cicada",
+                "http": {
+                    "baseUrl": cicada.uri(),
+                    "pathPrefixes": ["/v1/goals"],
+                    "auth": {
+                        "oauth2ClientCredentials": {
+                            "tokenUrl": format!("{}/realms/seven30/protocol/openid-connect/token", idp.uri()),
+                            "clientId": "cicada-automation",
+                            "clientSecret": {
+                                "path": "orgs/seven30/cicada",
+                                "key": "client_secret"
+                            },
+                            "scope": "openid profile"
+                        }
+                    }
+                }
+            }],
+            "steps": [{"id": "noop", "timer": {"duration": "1s"}}]
+        }))
+        .unwrap();
+
+        let secrets = StaticSecrets::new().insert(
+            "orgs/seven30/cicada",
+            "client_secret",
+            "super-oauth-secret",
+        );
+        let client = default_http_client();
+        let scope = Scope::new().with_input(json!({"title": "Fix checkout 500s"}));
+
+        let call = CallStep {
+            grant: "cicada".to_owned(),
+            method: Some("POST".to_owned()),
+            path: Some("\"/v1/goals\"".to_owned()),
+            headers: Default::default(),
+            body: Some("{\"title\": input.title}".to_owned()),
+            tool: None,
+            arguments: None,
+            timeout: Some(daimyo_types::crd::Duration::from_secs(10)),
+        };
+
+        let res = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &spec,
+            &call,
+            None,
+            &scope,
+            "steps.create_goal",
+        )
+        .await
+        .expect("OAuth2 HTTP call succeeds");
+        assert_eq!(res.output, json!({"id": "goal-42"}));
+        let recorded = res.input.to_string();
+        assert!(
+            !recorded.contains("super-oauth-secret") && !recorded.contains("eyJ-mock-oidc-jwt"),
+            "neither client_secret nor access_token may appear in recorded input: {recorded}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth2_client_credentials_handles_errors_and_org_secret_boundaries() {
+        let idp = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token-fail"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(
+                json!({"error": "invalid_client", "secret_echo": "super-oauth-secret"}),
+            ))
+            .mount(&idp)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token-empty"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "   "})))
+            .mount(&idp)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token-missing"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"token_type": "Bearer"})))
+            .mount(&idp)
+            .await;
+
+        let target = MockServer::start().await;
+        let secrets = StaticSecrets::new()
+            .insert("orgs/seven30/cicada", "client_secret", "super-oauth-secret")
+            .insert("orgs/other/cicada", "client_secret", "other-org-secret");
+        let client = default_http_client();
+        let scope = Scope::new();
+        let call = CallStep {
+            grant: "cicada".to_owned(),
+            method: Some("GET".to_owned()),
+            path: Some("\"/v1/goals\"".to_owned()),
+            headers: Default::default(),
+            body: None,
+            tool: None,
+            arguments: None,
+            timeout: None,
+        };
+
+        let mk_spec = |token_path: &str, secret_path: &str| -> WorkflowSpec {
+            serde_json::from_value(json!({
+                "project": "inquest",
+                "input": {"schema": {"type": "object"}},
+                "grants": [{
+                    "name": "cicada",
+                    "http": {
+                        "baseUrl": target.uri(),
+                        "pathPrefixes": ["/v1/goals"],
+                        "auth": {
+                            "oauth2ClientCredentials": {
+                                "tokenUrl": format!("{}{token_path}", idp.uri()),
+                                "clientId": "cicada-automation",
+                                "clientSecret": {
+                                    "path": secret_path,
+                                    "key": "client_secret"
+                                }
+                            }
+                        }
+                    }
+                }],
+                "steps": [{"id": "noop", "timer": {"duration": "1s"}}]
+            }))
+            .unwrap()
+        };
+
+        // Non-2xx token endpoint failure (must not leak secret or raw token body).
+        let err = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &mk_spec("/token-fail", "orgs/seven30/cicada"),
+            &call,
+            None,
+            &scope,
+            "steps.fail",
+        )
+        .await
+        .expect_err("non-2xx token response must fail");
+        assert!(err.contains("status 401"), "{err}");
+        assert!(
+            !err.contains("super-oauth-secret"),
+            "error must never leak secret: {err}"
+        );
+
+        // Empty access_token fails.
+        let err = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &mk_spec("/token-empty", "orgs/seven30/cicada"),
+            &call,
+            None,
+            &scope,
+            "steps.empty",
+        )
+        .await
+        .expect_err("empty access_token must fail");
+        assert!(err.contains("access_token"), "{err}");
+
+        // Missing access_token fails.
+        let err = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &mk_spec("/token-missing", "orgs/seven30/cicada"),
+            &call,
+            None,
+            &scope,
+            "steps.missing",
+        )
+        .await
+        .expect_err("missing access_token must fail");
+        assert!(err.contains("access_token"), "{err}");
+
+        // Cross-org secret path is refused before reading secret or calling token_url.
+        let err = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &mk_spec("/token-fail", "orgs/other/cicada"),
+            &call,
+            None,
+            &scope,
+            "steps.cross_org",
+        )
+        .await
+        .expect_err("cross-org secret path must be refused");
+        assert!(err.contains("outside org scope"), "{err}");
     }
 }
