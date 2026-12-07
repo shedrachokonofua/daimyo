@@ -1629,6 +1629,7 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<ToolOu
             &daimyo_engine::session::SendMessage {
                 input: args.input,
                 interrupt: args.interrupt.unwrap_or(false),
+                steer: None,
                 idempotency_key: args
                     .idempotency_key
                     .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),

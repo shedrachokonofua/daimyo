@@ -127,6 +127,10 @@ pub struct SendMessage {
     pub input: Value,
     /// Cancel the running turn and run this message next (§11a.3).
     pub interrupt: bool,
+    /// Whether to steer a running turn instead of queueing a new one (§14.1).
+    /// `None` and `Some(true)` steer when supported; `Some(false)` always queues.
+    /// `Some(true)` together with `interrupt: true` is rejected with 422.
+    pub steer: Option<bool>,
     /// Caller-supplied key making the turn at-most-once (§11a.3).
     pub idempotency_key: String,
     /// How the message arrived (REST, A2A, MCP); the turn's `trigger.kind`.
@@ -183,6 +187,8 @@ pub struct SessionView {
     pub forked_at_turn: Option<u32>,
     /// Background-job capability of the pinned revision (§11a.9).
     pub background_jobs: daimyo_types::jobs::BackgroundJobCapability,
+    /// In-turn steer capability of the session's runtime (§14.1).
+    pub steer: daimyo_types::session::SteerCapability,
     /// Live agent and command jobs, independent of the foreground turn.
     pub job_counts: daimyo_types::jobs::JobCounts,
 }
@@ -219,9 +225,28 @@ impl SessionView {
                 supported: false,
                 kinds: Vec::new(),
             },
+            steer: daimyo_types::session::SteerCapability {
+                supported: row
+                    .pod_handle
+                    .as_ref()
+                    .and_then(|h| h.get("runtime"))
+                    .and_then(Value::as_str)
+                    == Some("molecule"),
+            },
             job_counts: daimyo_types::jobs::JobCounts::default(),
         })
     }
+}
+
+/// Metadata returned when a sent message was admitted as an in-turn steer
+/// rather than queued as a new turn (§14.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerView {
+    /// Stable identifier of the steered message, matching session steer events.
+    pub message_id: String,
+    /// The running turn this steer targets.
+    pub target_turn: u32,
 }
 
 /// The turn [`Sessions::send`] queued, with the task it created.
@@ -233,6 +258,9 @@ pub struct TurnView {
     pub task: TaskView,
     /// The turn number, from the session's `next_turn`.
     pub turn: u32,
+    /// Present when this send was admitted as an in-turn steer rather than a new turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer: Option<SteerView>,
 }
 
 /// The result of [`Sessions::warm_session`]: the session after the warm,
@@ -581,6 +609,10 @@ impl Sessions {
         msg: &SendMessage,
         operation: Option<&OperationName>,
     ) -> Result<TurnView, Problem> {
+        if msg.interrupt && msg.steer == Some(true) {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("steer and interrupt cannot both be set"));
+        }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let row = load_row(&mut tx, id).await?;
         let caller = admission::caller_context(&mut tx, principal).await;
@@ -1118,13 +1150,20 @@ async fn admit_steer(
             .await
             .map_err(unavailable)?
             .ok_or_else(|| not_found(&session))?;
+        let turn_num = u32::try_from(task.turn.unwrap_or(0)).unwrap_or(0);
+        let steer = existing.fallback_task_id.is_none().then(|| SteerView {
+            message_id: existing.message_id.clone(),
+            target_turn: turn_num,
+        });
         return Ok(Some(TurnView {
             session: SessionView::from_row(&current)?,
-            turn: u32::try_from(task.turn.unwrap_or(0)).unwrap_or(0),
+            turn: turn_num,
             task: TaskView::from_row(&task).map_err(row_unreadable)?,
+            steer,
         }));
     }
     if msg.interrupt
+        || msg.steer == Some(false)
         || !steer_allowed
         || !msg.files.is_empty()
         || msg.outcome.is_some()
@@ -1184,6 +1223,7 @@ async fn admit_steer(
     .map_err(unavailable)?;
     sessions::touch(conn, &session).await.map_err(unavailable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
+    let target_turn = u32::try_from(running.turn.unwrap_or(0)).unwrap_or(0);
     sessions::append_event(
         conn,
         &session,
@@ -1192,8 +1232,15 @@ async fn admit_steer(
             session_resource(&agent, &session),
             SESSION_V1,
             0,
-            json!({"session": session.to_string(), "task": running.id, "messageId": message_id,
-            "input": msg.input, "principal": principal.sub(), "action": "steer_admitted"}),
+            json!({
+                "session": session.to_string(),
+                "task": running.id,
+                "turn": target_turn,
+                "messageId": message_id,
+                "input": msg.input,
+                "principal": principal.sub(),
+                "action": "steer_admitted",
+            }),
         ),
         Some(&session_subject(&org, &project, &agent, &session)),
     )
@@ -1205,8 +1252,12 @@ async fn admit_steer(
         .ok_or_else(|| not_found(&session))?;
     Ok(Some(TurnView {
         session: SessionView::from_row(&current)?,
-        turn: u32::try_from(running.turn.unwrap_or(0)).unwrap_or(0),
+        turn: target_turn,
         task: TaskView::from_row(&running).map_err(row_unreadable)?,
+        steer: Some(SteerView {
+            message_id,
+            target_turn,
+        }),
     }))
 }
 
@@ -1268,6 +1319,7 @@ async fn queue_turn_inner(
             session: SessionView::from_row(&current)?,
             turn: current.next_turn.saturating_sub(1).max(1) as u32,
             task: view,
+            steer: None,
         });
     }
 
@@ -1392,6 +1444,7 @@ async fn queue_turn_inner(
         session: SessionView::from_row(&current)?,
         task: view,
         turn: u32::try_from(turn).unwrap_or(0),
+        steer: None,
     })
 }
 
@@ -1884,8 +1937,29 @@ async fn load_view(conn: &mut PgConnection, id: &SessionId) -> Result<SessionVie
     let mut view = SessionView::from_row(&row)?;
     let compiled = load_revision(conn, &view.org, &view.agent, &view.revision).await?;
     view.background_jobs = jobs::capability(&compiled);
+    view.steer = steer_capability(&compiled, &row);
     view.job_counts = jobs::counts(conn, id).await;
     Ok(view)
+}
+
+fn steer_capability(
+    compiled: &CompiledRevision,
+    row: &sessions::SessionRow,
+) -> daimyo_types::session::SteerCapability {
+    let from_revision = compiled
+        .config_contents
+        .pointer("/harness/kind")
+        .and_then(Value::as_str)
+        == Some("molecule");
+    let from_pod = row
+        .pod_handle
+        .as_ref()
+        .and_then(|h| h.get("runtime"))
+        .and_then(Value::as_str)
+        == Some("molecule");
+    daimyo_types::session::SteerCapability {
+        supported: from_revision || from_pod,
+    }
 }
 
 /// Authorizes `action` on the session a turn task belongs to (§11a.5).

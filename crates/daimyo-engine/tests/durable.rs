@@ -1585,6 +1585,7 @@ impl Rig {
                 &SendMessage {
                     input,
                     interrupt: false,
+                    steer: None,
                     idempotency_key: ulid::Ulid::generate().to_string(),
                     trigger: TriggerKind::Api,
                     files: Vec::new(),
@@ -2446,6 +2447,7 @@ async fn a_resumed_session_turn_outcome_retry_does_not_repeat_task_resume() {
             &SendMessage {
                 input: json!({"turn": 1}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: ulid::Ulid::generate().to_string(),
                 trigger: TriggerKind::Api,
                 files: Vec::new(),

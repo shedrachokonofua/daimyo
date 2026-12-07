@@ -96,6 +96,11 @@ pub struct SendMessageRequest {
     /// Cancels the running turn and runs this message next (§11a.3).
     #[serde(default)]
     pub interrupt: bool,
+    /// Whether to steer a running turn instead of queueing a new one (§14.1).
+    /// Omitted or `true` steers when the runtime supports it; `false` always queues.
+    /// `true` together with `interrupt: true` is rejected with 422.
+    #[serde(default)]
+    pub steer: Option<bool>,
     /// Objects copied into `/workspace/inputs` before the turn's agent runs
     /// (§11c.2): at most 32 entries. Each must name a key or prefix the caller
     /// may read; an unreadable or missing object refuses the message.
@@ -106,6 +111,17 @@ pub struct SendMessageRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub outcome: Option<daimyo_types::outcome::OutcomeRequest>,
+}
+
+/// Metadata returned when a message was admitted as an in-turn steer rather
+/// than queued as a new turn (§14.1).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerDoc {
+    /// Stable identifier of the steered message, matching session steer events.
+    pub message_id: String,
+    /// The running turn this steer targets.
+    pub target_turn: u32,
 }
 
 /// One turn as the messages route returns it: the session, the turn's task and
@@ -119,6 +135,9 @@ pub struct TurnDoc {
     pub task: TaskDoc,
     /// This turn's number.
     pub turn: u32,
+    /// Present when this send was admitted as an in-turn steer rather than a new turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer: Option<SteerDoc>,
 }
 
 /// One session as the API returns it (§11a.1).
@@ -178,6 +197,8 @@ pub struct SessionDoc {
     pub forked_at_turn: Option<u32>,
     /// Whether this revision can run background jobs, and which kinds (§11a.9).
     pub background_jobs: crate::dto::BackgroundJobCapabilityDoc,
+    /// Whether this session's runtime can deliver in-turn steers (§14.1).
+    pub steer: crate::dto::SteerCapabilityDoc,
     /// Live agent and command jobs, independent of the foreground turn.
     pub job_counts: crate::dto::JobCountsDoc,
 }
@@ -535,6 +556,7 @@ pub async fn send_message(
     let message = SendMessage {
         input: body.input,
         interrupt: body.interrupt,
+        steer: body.steer,
         idempotency_key: key,
         trigger: daimyo_types::task::TriggerKind::Api,
         files: body.files,
@@ -1285,6 +1307,9 @@ fn session_doc(view: &SessionView) -> SessionDoc {
                 .map(|kind| kind.as_str().to_owned())
                 .collect(),
         },
+        steer: crate::dto::SteerCapabilityDoc {
+            supported: view.steer.supported,
+        },
         job_counts: crate::dto::JobCountsDoc {
             subagent: view.job_counts.subagent,
             command: view.job_counts.command,
@@ -1299,6 +1324,10 @@ fn turn_doc(turn: &daimyo_engine::session::TurnView) -> TurnDoc {
         session: session_doc(&turn.session),
         task: super::tasks::task_doc(&turn.task),
         turn: turn.turn,
+        steer: turn.steer.as_ref().map(|steer| SteerDoc {
+            message_id: steer.message_id.clone(),
+            target_turn: steer.target_turn,
+        }),
     }
 }
 

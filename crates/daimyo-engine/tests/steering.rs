@@ -679,6 +679,7 @@ async fn send(sessions: &Sessions, harness: &Harness, id: &SessionId, n: i64) {
             &SendMessage {
                 input: json!({"n": n}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: format!("turn-{n}"),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -921,6 +922,7 @@ fn steer_message() -> SendMessage {
     SendMessage {
         input: json!({"n":2}),
         interrupt: false,
+        steer: None,
         idempotency_key: "steer-2".into(),
         trigger: daimyo_types::task::TriggerKind::Api,
         files: Vec::new(),
@@ -1249,6 +1251,126 @@ async fn queued_steer_is_not_resent_after_supervisor_restart() {
     runner.finish();
     until_turn(&h, &id, |turn| turn.state.is_terminal()).await;
     assert_eq!(h.turns(&id).await.len(), 1);
+    shutdown.cancel();
+    engine.await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_steer_false_queues_new_turn_and_conflict_is_rejected() {
+    let (h, runner, _deps, sessions, id, engine, shutdown) = steer_fixture().await;
+    let view = sessions.get(&h.principal(), &id).await.unwrap();
+    assert!(view.steer.supported);
+
+    let mut both = steer_message();
+    both.interrupt = true;
+    both.steer = Some(true);
+    let err = sessions.send(&h.principal(), &id, &both).await.unwrap_err();
+    assert_eq!(err.kind, ProblemKind::InvalidInput);
+
+    let mut queued_msg = steer_message();
+    queued_msg.steer = Some(false);
+    queued_msg.idempotency_key = "queue-2".into();
+    let queued = sessions
+        .send(&h.principal(), &id, &queued_msg)
+        .await
+        .unwrap();
+    assert!(queued.steer.is_none());
+    assert_eq!(queued.turn, 2);
+    assert!(runner.calls.lock().unwrap().is_empty());
+
+    runner.finish();
+    let turns = until_turn(&h, &id, |turn| {
+        turn.input == json!({"n":2}) && turn.state.is_terminal()
+    })
+    .await;
+    assert_eq!(turns.len(), 2);
+    assert!(runner.calls.lock().unwrap().is_empty());
+    shutdown.cancel();
+    engine.await.unwrap();
+}
+
+#[tokio::test]
+async fn steer_turn_view_and_session_events_track_delivery_and_fallback() {
+    let (h, runner, _deps, sessions, id, engine, shutdown) = steer_fixture().await;
+    let first = sessions
+        .send(&h.principal(), &id, &steer_message())
+        .await
+        .unwrap();
+    let steer = first.steer.clone().expect("admitted steer metadata");
+    assert_eq!(steer.target_turn, 1);
+    assert_eq!(first.turn, 1);
+    let retry = sessions
+        .send(&h.principal(), &id, &steer_message())
+        .await
+        .unwrap();
+    assert_eq!(retry.steer, Some(steer.clone()));
+
+    wait_state(&h, &id, "queued").await;
+    runner.deliver(&steer.message_id);
+    wait_state(&h, &id, "delivered").await;
+
+    let mut second_msg = steer_message();
+    second_msg.input = json!({"n":3});
+    second_msg.idempotency_key = "steer-3".into();
+    let second = sessions
+        .send(&h.principal(), &id, &second_msg)
+        .await
+        .unwrap();
+    let second_steer = second.steer.clone().expect("second steer metadata");
+    assert_eq!(second_steer.target_turn, 1);
+    assert_ne!(second_steer.message_id, steer.message_id);
+
+    // Let turn 1 finish before second_steer is delivered so it falls back to turn 2.
+    runner.finish();
+    until_turn(&h, &id, |turn| {
+        turn.input == json!({"n":3}) && turn.state.is_terminal()
+    })
+    .await;
+
+    // Retrying after fallback returns the fallback turn with steer == None.
+    let after_fallback = sessions
+        .send(&h.principal(), &id, &second_msg)
+        .await
+        .unwrap();
+    assert!(after_fallback.steer.is_none());
+    assert_eq!(after_fallback.turn, 2);
+
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let events = daimyo_store::sessions::log_after(&mut conn, &id, 0, 200)
+        .await
+        .unwrap();
+    let admitted = events.iter().find(|e| {
+        e.data.get("action").and_then(Value::as_str) == Some("steer_admitted")
+            && e.data.get("messageId").and_then(Value::as_str) == Some(steer.message_id.as_str())
+    });
+    assert_eq!(
+        admitted
+            .and_then(|e| e.data.get("turn"))
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    let delivered = events.iter().find(|e| {
+        e.data.get("action").and_then(Value::as_str) == Some("steer_delivered")
+            && e.data.get("messageId").and_then(Value::as_str) == Some(steer.message_id.as_str())
+    });
+    assert_eq!(
+        delivered
+            .and_then(|e| e.data.get("turn"))
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    let fallback = events.iter().find(|e| {
+        e.data.get("action").and_then(Value::as_str) == Some("steer_fallback")
+            && e.data.get("messageId").and_then(Value::as_str)
+                == Some(second_steer.message_id.as_str())
+    });
+    let fallback = fallback.expect("steer_fallback session event");
+    assert_eq!(
+        fallback.data.get("fallbackTurn").and_then(Value::as_u64),
+        Some(2)
+    );
+    assert_eq!(fallback.data.get("input"), Some(&json!({"n":3})));
+
     shutdown.cancel();
     engine.await.unwrap();
 }

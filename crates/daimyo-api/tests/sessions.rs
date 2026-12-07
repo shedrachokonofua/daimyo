@@ -2491,3 +2491,48 @@ async fn list_sessions_and_tasks_filter_by_id_and_validate_query() {
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
     }
 }
+
+#[tokio::test]
+async fn send_message_rejects_steer_with_interrupt_and_advertises_steer_capability() {
+    let fixture = Fixture::build(false, std::time::Duration::from_secs(60)).await;
+    let alice = fixture.token("alice");
+    let session = create_session(&fixture, &alice, "steer-api-session").await;
+
+    let got = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_eq!(got.status(), StatusCode::OK);
+    let body = json_body(got).await;
+    assert_eq!(body["steer"]["supported"], json!(false));
+
+    let mut both = request(
+        "POST",
+        &format!("/v1/sessions/{session}/messages"),
+        Some(&alice),
+        Some(json!({ "input": { "text": "clash" }, "interrupt": true, "steer": true })),
+    );
+    both.headers_mut()
+        .insert("idempotency-key", "steer-both".parse().unwrap());
+    let resp = fixture.call(both).await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let mut queued = request(
+        "POST",
+        &format!("/v1/sessions/{session}/messages"),
+        Some(&alice),
+        Some(json!({ "input": { "text": "queued" }, "steer": false })),
+    );
+    queued
+        .headers_mut()
+        .insert("idempotency-key", "steer-false".parse().unwrap());
+    let resp = fixture.call(queued).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["turn"], json!(1));
+    assert!(body.get("steer").is_none());
+}

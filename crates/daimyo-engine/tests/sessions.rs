@@ -818,6 +818,7 @@ fn delegation_message() -> SendMessage {
     SendMessage {
         input: json!({}),
         interrupt: false,
+        steer: None,
         idempotency_key: ulid::Ulid::generate().to_string(),
         trigger: daimyo_types::task::TriggerKind::Api,
         files: Vec::new(),
@@ -1225,6 +1226,7 @@ async fn create_makes_a_hot_session_and_three_turns_share_its_context() {
                 &SendMessage {
                     input: json!({"n": n}),
                     interrupt: false,
+                    steer: None,
                     idempotency_key: n.to_string(),
                     trigger: daimyo_types::task::TriggerKind::Api,
                     files: Vec::new(),
@@ -2033,6 +2035,7 @@ async fn session_turns_record_the_trigger_kind_of_their_message() {
             &SendMessage {
                 input: json!({"n": 2}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "a2a".into(),
                 trigger: daimyo_types::task::TriggerKind::A2a,
                 files: Vec::new(),
@@ -2073,6 +2076,7 @@ async fn closing_a_session_ends_it() {
             &SendMessage {
                 input: json!({}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "x".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -2557,6 +2561,7 @@ async fn undelivered_steer_becomes_one_next_turn() {
     let message = SendMessage {
         input: json!({"n": 2}),
         interrupt: false,
+        steer: None,
         idempotency_key: "steer-fallback".into(),
         trigger: daimyo_types::task::TriggerKind::Api,
         files: Vec::new(),
@@ -2632,6 +2637,7 @@ async fn an_interrupt_cancels_the_running_turn() {
             &SendMessage {
                 input: json!({"n": 2}),
                 interrupt: true,
+                steer: None,
                 idempotency_key: "next".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -2766,6 +2772,7 @@ async fn an_unacknowledged_turn_resends_the_original_message_id() {
             &SendMessage {
                 input: json!({"sleepMs": 3000, "n": 1}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "resumed-unacknowledged".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -3996,6 +4003,7 @@ async fn a_message_sent_during_a_turn_runs_after_it() {
             &SendMessage {
                 input: json!({"n": 2}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "second".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -4080,6 +4088,7 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
             &SendMessage {
                 input: json!({"mode": "echo"}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "reply".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -4181,6 +4190,7 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
             &SendMessage {
                 input: json!({"n": 2}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "resume".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -4680,6 +4690,7 @@ async fn send(sessions: &Sessions, harness: &Harness, id: &SessionId, n: i64) {
             &SendMessage {
                 input: json!({"n": n}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: format!("turn-{n}"),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -5542,6 +5553,7 @@ async fn an_active_turn_renews_grants_and_revokes_the_superseded_set() {
             &SendMessage {
                 input: json!({"sleepMs": 6000}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "active-turn-renewal".to_owned(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -5716,6 +5728,7 @@ async fn a_transient_renewal_failure_during_an_active_turn_does_not_kill_the_tur
             &SendMessage {
                 input: json!({"sleepMs": 4000}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "active-turn-transient-renewal-error".to_owned(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -6341,6 +6354,7 @@ impl SendDuring {
                     &SendMessage {
                         input: json!({"n": 2}),
                         interrupt: false,
+                        steer: None,
                         idempotency_key: "turn-2".to_owned(),
                         trigger: daimyo_types::task::TriggerKind::Api,
                         files: Vec::new(),
@@ -7463,6 +7477,7 @@ async fn a_session_turn_file_inputs_reach_the_pod() {
             &SendMessage {
                 input: json!({"n": 1}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "with-inputs".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: vec![daimyo_types::files::FileInput {
@@ -7556,6 +7571,7 @@ async fn interrupted_hot_live_inputs(lose_lease: bool) {
             &SendMessage {
                 input: json!({"n": 2}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "held-inputs".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: vec![daimyo_types::files::FileInput {
@@ -7651,6 +7667,7 @@ async fn hot_live_inputs_scenario(mode: usize) {
                 &SendMessage {
                     input: json!({"n": n}),
                     interrupt: false,
+                    steer: None,
                     idempotency_key: format!("hot-input-{n}"),
                     trigger: daimyo_types::task::TriggerKind::Api,
                     files,
@@ -7755,6 +7772,7 @@ async fn an_unreadable_session_turn_input_queues_no_turn() {
             &SendMessage {
                 input: json!({"n": 1}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "denied".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: vec![daimyo_types::files::FileInput {
@@ -8272,6 +8290,7 @@ async fn org_tool_policies_refresh_idle_sessions_and_active_turns() {
                     &SendMessage {
                         input: json!({"sleepMs": 60000}),
                         interrupt: false,
+                        steer: None,
                         idempotency_key: "policy-turn".to_owned(),
                         trigger: daimyo_types::task::TriggerKind::Api,
                         files: Vec::new(),
@@ -8535,6 +8554,7 @@ async fn two_metered_turns(
             &SendMessage {
                 input: json!({"n": 2}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "2".to_owned(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -9215,6 +9235,7 @@ async fn a_warmed_session_goes_cold_after_its_idle_ttl_and_a_message_reuses_the_
             &SendMessage {
                 input: json!({"n": 2}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "warm-then-message".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -12632,6 +12653,7 @@ async fn background_concurrent_settlement_preserves_admission_and_exact_total() 
             &SendMessage {
                 input: json!({"n":2}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "billing-second".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
@@ -12763,6 +12785,7 @@ async fn background_agent_cancel_releases_claimed_completions() {
             &SendMessage {
                 input: json!({"sleepMs": 30_000, "n": 2}),
                 interrupt: false,
+                steer: None,
                 idempotency_key: "cancel-second".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),

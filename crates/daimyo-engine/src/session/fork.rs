@@ -155,6 +155,7 @@ impl Sessions {
                     &super::SendMessage {
                         input: message.input.clone(),
                         interrupt: false,
+                        steer: None,
                         idempotency_key: format!("{}:turn", req.idempotency_key),
                         trigger: daimyo_types::task::TriggerKind::Api,
                         files: message.files.clone(),
@@ -313,6 +314,7 @@ impl Sessions {
                 &super::SendMessage {
                     input: message.input.clone(),
                     interrupt: false,
+                    steer: None,
                     idempotency_key: format!("{}:turn", req.idempotency_key),
                     trigger: daimyo_types::task::TriggerKind::Api,
                     files: message.files.clone(),

@@ -182,6 +182,14 @@ pub struct BackgroundJobCapabilityDoc {
     pub kinds: Vec<String>,
 }
 
+/// Whether the session's runtime can accept an in-turn steer message (§14.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerCapabilityDoc {
+    /// True when the pinned runtime delivers steers into a running turn.
+    pub supported: bool,
+}
+
 /// Live jobs by kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]

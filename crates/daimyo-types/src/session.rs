@@ -10,6 +10,14 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+/// Whether a session's runtime can accept an in-turn steer message (§14.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerCapability {
+    /// True when the pinned runtime delivers steers into a running turn.
+    pub supported: bool,
+}
+
 /// State of a session (§11a.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

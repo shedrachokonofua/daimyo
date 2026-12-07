@@ -884,6 +884,7 @@ async fn send_turn(
             &daimyo_engine::session::SendMessage {
                 input: input.clone(),
                 interrupt: false,
+                steer: None,
                 idempotency_key: key.to_owned(),
                 trigger: TriggerKind::A2a,
                 files: Vec::new(),

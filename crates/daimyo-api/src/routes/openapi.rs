@@ -25,7 +25,7 @@ use crate::routes::schedules::{ScheduleDoc, ScheduleRunDoc, ScheduleTarget};
 use crate::routes::session_files::{FileEntryDoc, FileListingDoc};
 use crate::routes::sessions::{
     CreateSessionRequest, ImportSessionDoc, ImportSessionsRequest, ImportTurnDoc,
-    ImportedSessionDoc, ImportedSessionsDoc, SendMessageRequest, SessionDoc, TurnDoc,
+    ImportedSessionDoc, ImportedSessionsDoc, SendMessageRequest, SessionDoc, SteerDoc, TurnDoc,
 };
 use crate::state::ApiState;
 
@@ -248,6 +248,7 @@ use crate::state::ApiState;
         ImportedSessionsDoc,
         ImportedSessionDoc,
         SendMessageRequest,
+        SteerDoc,
         TurnDoc,
         crate::dto::BackgroundJobDoc,
         crate::dto::JobListDoc,
@@ -255,6 +256,7 @@ use crate::state::ApiState;
         crate::dto::JobOutputSnapshotDoc,
         crate::dto::JobOutputGapDoc,
         crate::dto::BackgroundJobCapabilityDoc,
+        crate::dto::SteerCapabilityDoc,
         crate::dto::JobCountsDoc,
         crate::routes::sessions::JobOutputQuery,
         crate::routes::tasks::RecentEventsDoc,

@@ -22,6 +22,7 @@ use daimyo_types::contract::{
     SessionCheckpoint, SessionContext, SessionHistoryEntry, SessionRole, TaskContext, TaskMessage,
     TaskResume, env, ports,
 };
+use daimyo_types::events::{CloudEvent, SESSION_V1, session_resource, session_subject, source};
 use daimyo_types::grants::GrantsFile;
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
@@ -2157,15 +2158,58 @@ impl Guard {
                 .and_then(|s| s.get("messageId"))
                 .and_then(Value::as_str)
         {
-            session_steers::mark_delivered(&mut tx, &self.session()?, message_id)
+            let session = self.session()?;
+            if session_steers::mark_delivered(&mut tx, &session, message_id)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+            {
+                let turn_num = tasks::get(&mut tx, task)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .and_then(|row| row.turn);
+                self.append_steer_delivered(&mut tx, &session, task.as_str(), turn_num, message_id)
+                    .await?;
+            }
         }
         let event = events.progress(data);
         daimyo_store::task_events::append_progress(&mut tx, task, event, &events.event_subject())
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn append_steer_delivered(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        session: &SessionId,
+        task: &str,
+        turn: Option<i32>,
+        message_id: &str,
+    ) -> Result<(), String> {
+        let org = self.org()?;
+        let project = self.project()?;
+        let agent = self.agent()?;
+        sessions::append_event(
+            conn,
+            session,
+            CloudEvent::new(
+                source(&org, &project),
+                session_resource(&agent, session),
+                SESSION_V1,
+                0,
+                json!({
+                    "session": session.to_string(),
+                    "task": task,
+                    "turn": turn,
+                    "messageId": message_id,
+                    "action": "steer_delivered",
+                }),
+            ),
+            Some(&session_subject(&org, &project, &agent, session)),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -2202,17 +2246,34 @@ impl Guard {
                         Some("queued" | "delivered")
                     ) =>
                 {
-                    let mut conn = self
-                        .deps
-                        .store
-                        .engine_conn()
-                        .await
-                        .map_err(|e| e.to_string())?;
                     if result.get("state").and_then(Value::as_str) == Some("delivered") {
-                        session_steers::mark_delivered(&mut conn, &session, &steer.message_id)
+                        let mut tx = self
+                            .deps
+                            .store
+                            .engine_tx()
                             .await
                             .map_err(|e| e.to_string())?;
+                        if session_steers::mark_delivered(&mut tx, &session, &steer.message_id)
+                            .await
+                            .map_err(|e| e.to_string())?
+                        {
+                            self.append_steer_delivered(
+                                &mut tx,
+                                &session,
+                                &turn.id,
+                                turn.turn,
+                                &steer.message_id,
+                            )
+                            .await?;
+                        }
+                        tx.commit().await.map_err(|e| e.to_string())?;
                     } else {
+                        let mut conn = self
+                            .deps
+                            .store
+                            .engine_conn()
+                            .await
+                            .map_err(|e| e.to_string())?;
                         session_steers::mark_queued(&mut conn, &session, &steer.message_id)
                             .await
                             .map_err(|e| e.to_string())?;
@@ -2280,6 +2341,16 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("session {session} disappeared"))?;
+        let original_turn = match task.parse::<TaskId>() {
+            Ok(id) => tasks::get(&mut tx, &id)
+                .await
+                .map_err(|e| e.to_string())?
+                .and_then(|row| row.turn),
+            Err(_) => None,
+        };
+        let org = self.org()?;
+        let project = self.project()?;
+        let agent = self.agent()?;
         for steer in session_steers::lock_for_turn(&mut tx, &session, task)
             .await
             .map_err(|e| e.to_string())?
@@ -2316,8 +2387,31 @@ impl Guard {
             )
             .await
             .map_err(|e| e.to_string())?;
+            sessions::append_event(
+                &mut tx,
+                &session,
+                CloudEvent::new(
+                    source(&org, &project),
+                    session_resource(&agent, &session),
+                    SESSION_V1,
+                    0,
+                    json!({
+                        "session": session.to_string(),
+                        "task": task,
+                        "turn": original_turn,
+                        "messageId": steer.message_id,
+                        "fallbackTask": fallback.task.id.to_string(),
+                        "fallbackTurn": fallback.turn,
+                        "input": steer.input,
+                        "action": "steer_fallback",
+                    }),
+                ),
+                Some(&session_subject(&org, &project, &agent, &session)),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             crate::audit::append_in(&mut tx, &crate::audit::AuditRecord {
-                org: self.org()?, principal: principal.sub(), act: daimyo_authz::act_chain(&principal),
+                org: org.clone(), principal: principal.sub(), act: daimyo_authz::act_chain(&principal),
                 action: "session::steer_fallback".to_owned(), resource: format!("agents/{}/sessions/{session}", row.agent),
                 decision: crate::audit::Decision::Allow, policy_ids: Vec::new(), request_id: None,
                 detail: json!({"messageId": steer.message_id, "task": fallback.task.id.to_string()}),
