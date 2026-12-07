@@ -14,6 +14,7 @@ daimyo-supervise.workspace = true
 daimyo-expr.workspace = true
 daimyo-events.workspace = true
 daimyo-authz.workspace = true
+daimyo-broker.workspace = true
 daimyo-cron.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -29,9 +30,13 @@ thiserror.workspace = true
 sqlx.workspace = true
 jsonschema.workspace = true
 ulid.workspace = true
+reqwest.workspace = true
+http.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 sqlx.workspace = true
 serde_yaml.workspace = true
 tokio.workspace = true
+wiremock.workspace = true

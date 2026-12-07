@@ -770,6 +770,7 @@ pub fn step_type_name(kind: &StepKind) -> &'static str {
         StepKind::Map(_) => "map",
         StepKind::Loop(_) => "loop",
         StepKind::Workflow(_) => "workflow",
+        StepKind::Call(_) => "call",
         StepKind::Condition { .. } => "condition",
     }
 }

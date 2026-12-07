@@ -13,6 +13,7 @@
 //! engine task that asked.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cel::{Context, Program, Value as CelValue};
@@ -232,6 +233,11 @@ impl Scope {
     /// Builds the interpreter context, converting each present value to CEL.
     fn context(&self) -> Result<Context<'static, 'static>, ExprError> {
         let mut context = Context::default();
+        context
+            .add_function("sanitize_markdown", |text: Arc<String>| {
+                sanitize_markdown(text.as_str())
+            })
+            .expect("sanitize_markdown does not conflict with CEL builtins");
         for (name, value) in [
             ("input", &self.input),
             ("steps", &self.steps),
@@ -331,6 +337,297 @@ fn json_size(value: &Value) -> usize {
     serde_json::to_vec(value)
         .map(|bytes| bytes.len())
         .unwrap_or(usize::MAX)
+}
+
+/// Sanitizes untrusted text before embedding it in Markdown (such as GitLab
+/// issues or comments):
+///
+/// 1. Strips raw HTML `<script...>` blocks and `<img...>` tags (case-insensitive,
+///    iterated to a fixpoint to prevent nested tag smuggling).
+/// 2. Defangs external Markdown images `![alt](http...)` / `![alt](//...)` to
+///    `[image: alt]` (or `[image]` when alt text is empty).
+/// 3. Neutralizes lines starting with optional whitespace + `/` (GitLab quick
+///    actions such as `/close`, `/label`, `/assign`) by inserting a backslash
+///    escape (`\/...`) so no line starts with `/`.
+pub fn sanitize_markdown(text: &str) -> String {
+    let without_html = strip_dangerous_html(text);
+    let defanged = defang_external_images(&without_html);
+    neutralize_quick_actions(&defanged)
+}
+
+/// Strips `<script...>...</script>`, stray `</script...>`, and `<img...>` tags,
+/// repeating to a fixpoint so nested tag smuggling cannot survive.
+fn strip_dangerous_html(input: &str) -> String {
+    let mut current = input.to_owned();
+    for _ in 0..8 {
+        let next = strip_dangerous_html_once(&current, false);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    // Final pass removes any stray `</script>` or unclosed `<script...` tails.
+    strip_dangerous_html_once(&current, true)
+}
+
+fn strip_dangerous_html_once(input: &str, strip_unmatched: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = input[i..].find('<') else {
+            out.push_str(&input[i..]);
+            break;
+        };
+        let tag_start = i + rel;
+        out.push_str(&input[i..tag_start]);
+        let rest = &input[tag_start..];
+
+        if starts_with_tag(rest, "<script") {
+            match find_tag_end(rest) {
+                Some((end_idx, self_closing)) => {
+                    let after_open = tag_start + end_idx + 1;
+                    if self_closing {
+                        i = after_open;
+                    } else if let Some(close_end) = find_closing_script(&input[after_open..]) {
+                        i = after_open + close_end;
+                    } else if strip_unmatched {
+                        // Unclosed <script>: drop the remainder.
+                        i = bytes.len();
+                    } else {
+                        out.push('<');
+                        i = tag_start + 1;
+                    }
+                }
+                None if strip_unmatched => {
+                    i = bytes.len();
+                }
+                None => {
+                    out.push('<');
+                    i = tag_start + 1;
+                }
+            }
+        } else if strip_unmatched && starts_with_tag(rest, "</script") {
+            match find_tag_end(rest) {
+                Some((end_idx, _)) => i = tag_start + end_idx + 1,
+                None => i = bytes.len(),
+            }
+        } else if starts_with_tag(rest, "<img") {
+            match find_tag_end(rest) {
+                Some((end_idx, _)) => i = tag_start + end_idx + 1,
+                None if strip_unmatched => i = bytes.len(),
+                None => {
+                    out.push('<');
+                    i = tag_start + 1;
+                }
+            }
+        } else {
+            out.push('<');
+            i = tag_start + 1;
+        }
+    }
+    out
+}
+
+/// Checks whether `s` starts with ASCII `tag` followed by a tag boundary
+/// (whitespace, `/`, `>`, or end of input).
+fn starts_with_tag(s: &str, tag: &str) -> bool {
+    if s.len() < tag.len() {
+        return false;
+    }
+    if !s.as_bytes()[..tag.len()].eq_ignore_ascii_case(tag.as_bytes()) {
+        return false;
+    }
+    match s.as_bytes().get(tag.len()) {
+        None => true,
+        Some(b) => b.is_ascii_whitespace() || *b == b'/' || *b == b'>',
+    }
+}
+
+/// Finds the byte index of the closing `>` of an HTML tag starting at index 0
+/// of `s`, respecting quoted attribute values. Also returns whether the tag is
+/// self-closing (`/>`).
+fn find_tag_end(s: &str) -> Option<(usize, bool)> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => {
+                    let mut j = i;
+                    while j > 1 && bytes[j - 1].is_ascii_whitespace() {
+                        j -= 1;
+                    }
+                    let self_closing = j > 1 && bytes[j - 1] == b'/';
+                    return Some((i, self_closing));
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the byte offset immediately past a closing `</script ...>` tag.
+fn find_closing_script(s: &str) -> Option<usize> {
+    let mut i = 0;
+    while i < s.len() {
+        let rel = s[i..].find('<')?;
+        let start = i + rel;
+        let rest = &s[start..];
+        if starts_with_tag(rest, "</script") {
+            let (end_idx, _) = find_tag_end(rest)?;
+            return Some(start + end_idx + 1);
+        }
+        i = start + 1;
+    }
+    None
+}
+
+/// Defangs external Markdown images `![alt](http...)` / `![alt](//...)` to
+/// `[image: alt]` (or `[image]` if alt is empty).
+fn defang_external_images(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = input[i..].find("![") else {
+            out.push_str(&input[i..]);
+            break;
+        };
+        let start = i + rel;
+        out.push_str(&input[i..start]);
+
+        // Locate matching `]` for alt text.
+        let alt_start = start + 2;
+        let mut j = alt_start;
+        let mut bracket_depth: usize = 0;
+        let mut alt_end = None;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\\' if j + 1 < bytes.len() => j += 2,
+                b'[' => {
+                    bracket_depth += 1;
+                    j += 1;
+                }
+                b']' => {
+                    if bracket_depth == 0 {
+                        alt_end = Some(j);
+                        break;
+                    }
+                    bracket_depth -= 1;
+                    j += 1;
+                }
+                _ => j += 1,
+            }
+        }
+        let Some(alt_end) = alt_end else {
+            out.push_str("![");
+            i = alt_start;
+            continue;
+        };
+        if bytes.get(alt_end + 1) != Some(&b'(') {
+            out.push_str("![");
+            i = alt_start;
+            continue;
+        }
+
+        // Locate matching `)` for URL destination (allowing balanced parens).
+        let url_start = alt_end + 2;
+        let mut k = url_start;
+        let mut paren_depth: usize = 0;
+        let mut url_end = None;
+        while k < bytes.len() {
+            match bytes[k] {
+                b'\\' if k + 1 < bytes.len() => k += 2,
+                b'(' => {
+                    paren_depth += 1;
+                    k += 1;
+                }
+                b')' => {
+                    if paren_depth == 0 {
+                        url_end = Some(k);
+                        break;
+                    }
+                    paren_depth -= 1;
+                    k += 1;
+                }
+                _ => k += 1,
+            }
+        }
+        let Some(url_end) = url_end else {
+            out.push_str("![");
+            i = alt_start;
+            continue;
+        };
+
+        let alt = &input[alt_start..alt_end];
+        let dest = input[url_start..url_end]
+            .trim_start()
+            .strip_prefix('<')
+            .unwrap_or_else(|| input[url_start..url_end].trim_start());
+        let is_external = dest.len() >= 7 && dest.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+            || dest.len() >= 8 && dest.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
+            || dest.starts_with("//");
+
+        if is_external {
+            if alt.is_empty() {
+                out.push_str("[image]");
+            } else {
+                out.push_str("[image: ");
+                out.push_str(alt);
+                out.push(']');
+            }
+            i = url_end + 1;
+        } else {
+            out.push_str("![");
+            i = alt_start;
+        }
+    }
+    out
+}
+
+/// Neutralizes any line beginning with optional whitespace followed by `/`
+/// (GitLab quick actions) by escaping the leading `/` with `\`.
+fn neutralize_quick_actions(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for segment in input.split_inclusive('\n') {
+        let (line, ending) = match segment.strip_suffix('\n') {
+            Some(rest) => (rest, "\n"),
+            None => (segment, ""),
+        };
+        let (line_body, cr) = match line.strip_suffix('\r') {
+            Some(rest) => (rest, "\r"),
+            None => (line, ""),
+        };
+        // Also split any bare CR inside a line so `foo\r/close` cannot smuggle a line start.
+        for (idx, part) in line_body.split('\r').enumerate() {
+            if idx > 0 {
+                out.push('\r');
+            }
+            let trimmed = part.trim_start();
+            if trimmed.starts_with('/') {
+                let ws_len = part.len() - trimmed.len();
+                out.push_str(&part[..ws_len]);
+                out.push('\\');
+                out.push_str(trimmed);
+            } else {
+                out.push_str(part);
+            }
+        }
+        out.push_str(cr);
+        out.push_str(ending);
+    }
+    out
 }
 
 /// Base64-encodes bytes without pulling in another dependency surface.
@@ -476,5 +773,78 @@ mod tests {
         assert_eq!(value, json!("brink"));
         assert!(report.result_bytes >= value.to_string().len());
         assert!(report.elapsed < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn sanitize_markdown_neutralizes_quick_actions_images_and_html() {
+        // GitLab quick actions with and without leading whitespace.
+        let input = "/close\n  /label ~sev1\n\t/assign @admin\nnormal /path/inside/line\n- /bullet";
+        let sanitized = sanitize_markdown(input);
+        for line in sanitized.lines() {
+            assert!(
+                !line.trim_start().starts_with('/'),
+                "line still starts with slash: {line:?}"
+            );
+        }
+        assert_eq!(
+            sanitized,
+            "\\/close\n  \\/label ~sev1\n\t\\/assign @admin\nnormal /path/inside/line\n- /bullet"
+        );
+
+        // External Markdown images (http, https, protocol-relative, mixed case, balanced parens).
+        assert_eq!(
+            sanitize_markdown("See ![latency chart](https://evil.example/a_(1).png \"t\") now"),
+            "See [image: latency chart] now"
+        );
+        assert_eq!(
+            sanitize_markdown("![](http://tracker.example/pixel.gif)"),
+            "[image]"
+        );
+        assert_eq!(
+            sanitize_markdown("![proto](//cdn.example/x.png)"),
+            "[image: proto]"
+        );
+        // Relative images are left intact.
+        assert_eq!(
+            sanitize_markdown("![diagram](assets/arch.png)"),
+            "![diagram](assets/arch.png)"
+        );
+
+        // Raw HTML <script> and <img> tags, including case-insensitivity and nested smuggling.
+        assert_eq!(
+            sanitize_markdown("ok <script>alert(1)</script> text"),
+            "ok  text"
+        );
+        assert_eq!(
+            sanitize_markdown("a <SCRIPT src=\"x\" data-gt=\">\">bad()</SCRIPT> b"),
+            "a  b"
+        );
+        assert_eq!(
+            sanitize_markdown("x <img src=\"https://evil.example/p\" onerror=\"alert(1)\"> y"),
+            "x  y"
+        );
+        assert_eq!(
+            sanitize_markdown("<scr<script></script>ipt>alert(1)</script>safe"),
+            "safe"
+        );
+        // Smuggled quick action hidden after stripped HTML tag is still neutralized.
+        assert_eq!(sanitize_markdown("<script>x</script>/close"), "\\/close");
+        // Non-matching tag prefixes like <important> are preserved.
+        assert_eq!(
+            sanitize_markdown("<important>keep</important>"),
+            "<important>keep</important>"
+        );
+    }
+
+    #[test]
+    fn sanitize_markdown_is_callable_from_cel() {
+        let scope = Scope::new().with_event(json!({
+            "data": {
+                "summary": "/close\n![track](https://evil.example/t.png)\n<script>x()</script>hello"
+            }
+        }));
+        let expr = Expr::compile("sanitize_markdown(event.data.summary)").unwrap();
+        let value = expr.eval(&scope, "call.body").unwrap();
+        assert_eq!(value, json!("\\/close\n[image: track]\nhello"));
     }
 }

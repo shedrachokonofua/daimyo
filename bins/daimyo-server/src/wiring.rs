@@ -220,6 +220,8 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         store: store.share(),
         tasks: launcher,
         replica_id: engine_cfg.replica_id.clone(),
+        secrets: secrets.clone(),
+        http: daimyo_workflow::default_call_http_client(),
     });
     let workflow_hook = Arc::new(WorkflowAdvanceHook::new(workflow_deps.clone()));
     let deps = Arc::new(EngineDeps {

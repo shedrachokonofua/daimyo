@@ -39,6 +39,8 @@ pub mod timers;
 pub mod transcripts;
 pub mod workflow_runs;
 pub mod workflow_steps;
+pub mod workflow_trigger_batches;
+pub mod workflow_trigger_keys;
 pub mod workflows;
 
 mod error;

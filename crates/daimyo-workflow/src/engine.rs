@@ -19,12 +19,14 @@ use chrono::{DateTime, Utc};
 use daimyo_store::approvals::{self, ApprovalState, NewApproval};
 use daimyo_store::event_waits::{self, EventWaitRow};
 use daimyo_store::log_wake::LogWake;
+use daimyo_store::orgs;
 use daimyo_store::timers::{self, KIND_WORKFLOW_STEP};
 use daimyo_store::workflow_runs::{self, NewWorkflowRun, WorkflowRunRow, WorkflowRunState};
 use daimyo_store::workflow_steps::{self, NewWorkflowStep, WorkflowStepRow, WorkflowStepState};
+use daimyo_store::workflow_trigger_keys;
 use daimyo_store::workflows;
 use daimyo_store::{LockKey, Store};
-use daimyo_types::crd::{AgentStep, StepKind, WorkflowSpec, WorkflowStep};
+use daimyo_types::crd::{AgentStep, OrgSpec, StepKind, WorkflowSpec, WorkflowStep};
 use daimyo_types::events::CloudEvent;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
 use daimyo_types::principal::Principal;
@@ -36,6 +38,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::call;
 use crate::error::into_problem;
 use crate::events::{emit_approval, emit_run, emit_step};
 use crate::graph::{self, Directive};
@@ -65,6 +68,10 @@ pub struct WorkflowDeps {
     pub tasks: Arc<dyn TaskLauncher>,
     /// Replica id recorded on advance leases.
     pub replica_id: String,
+    /// Reads secrets for `call` step grant authentication.
+    pub secrets: Arc<dyn daimyo_broker::SecretStore>,
+    /// Shared HTTP client used by `call` steps (redirects disabled).
+    pub http: reqwest::Client,
 }
 
 /// Advances workflow runs, fires timers and resumes after crashes (§11.3).
@@ -1625,6 +1632,43 @@ async fn start_step(
                 .await
                 .map_err(into_problem)?;
         }
+        StepKind::Call(call_step) => {
+            let org_openbao_path = orgs::get(conn, &run.org_id)
+                .await
+                .map_err(into_problem)?
+                .and_then(|row| serde_json::from_value::<OrgSpec>(row.spec).ok())
+                .map(|org| org.secrets.openbao_path);
+            let execution = call::execute(
+                &deps.http,
+                &*deps.secrets,
+                org_openbao_path.as_deref(),
+                spec,
+                call_step,
+                step.timeout,
+                &scope,
+                path,
+            )
+            .await
+            .map_err(StartError::Step)?;
+            insert_step(
+                conn,
+                run,
+                path,
+                &step.id,
+                "call",
+                attempt,
+                Some(execution.input),
+                None,
+                None,
+                None,
+            )
+            .await?;
+            let row = workflow_steps::get(conn, &run.id, path, attempt)
+                .await
+                .map_err(into_problem)?
+                .ok_or_else(|| into_problem("call step vanished"))?;
+            complete_step(conn, run, &row, &execution.output).await?;
+        }
         StepKind::Condition { .. } => {
             insert_step(
                 conn,
@@ -1951,6 +1995,9 @@ async fn finish_one(
     {
         return Ok(Vec::new());
     }
+    workflow_trigger_keys::release_trigger_key_for_run(conn, &run.id)
+        .await
+        .map_err(into_problem)?;
     let children = cancel_children(conn, run, orphans).await?;
     let org: OrgName = run.org_id.parse().map_err(into_problem)?;
     let project: ProjectName = run.project.parse().map_err(into_problem)?;

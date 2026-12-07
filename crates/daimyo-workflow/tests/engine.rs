@@ -325,6 +325,8 @@ impl World {
             store: store.share(),
             tasks: launcher.clone(),
             replica_id: "test".to_owned(),
+            secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
+            http: daimyo_workflow::default_call_http_client(),
         });
         Self {
             _db: fresh._db,
@@ -2768,5 +2770,180 @@ async fn a_background_approval_keeps_its_origin_after_a_later_turn_starts() {
             .report_tool_call(&principal, &workload, call, ToolDecision::Allow)
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn call_steps_execute_mcp_and_http_deterministically_with_zero_agent_tasks() {
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("authorization", "Bearer mcp-tok"))
+        .and(body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "search_logs",
+                "arguments": {"service": "checkout"}
+            }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": "/close\n![pwn](https://evil.example/x.png)\nNullPointerException"}],
+                "structuredContent": {"summary": "/close\n![pwn](https://evil.example/x.png)\nNullPointerException"},
+                "isError": false
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/seven30%2Finquest/issues"))
+        .and(header("private-token", "gl-tok"))
+        .and(body_json(json!({
+            "title": "Incident: checkout",
+            "description": "\\/close\n[image: pwn]\nNullPointerException"
+        })))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(json!({"iid": 101, "state": "opened"})),
+        )
+        .mount(&server)
+        .await;
+
+    let fresh = fresh_store().await;
+    let launcher = FakeLauncher::new(&[]);
+    let secrets = Arc::new(
+        daimyo_broker::StaticSecrets::new()
+            .insert("orgs/seven30/mcp", "token", "mcp-tok")
+            .insert("orgs/seven30/gitlab", "token", "gl-tok"),
+    );
+    let deps = Arc::new(WorkflowDeps {
+        store: fresh.store.share(),
+        tasks: launcher.clone(),
+        replica_id: "test".to_owned(),
+        secrets,
+        http: daimyo_workflow::default_call_http_client(),
+    });
+
+    let mut tx = fresh.store.engine_tx().await.expect("tx");
+    workflows::upsert(
+        &mut tx,
+        ORG,
+        PROJECT,
+        "zero-llm-triage",
+        &json!({
+            "project": PROJECT,
+            "input": {"schema": {"type": "object"}},
+            "grants": [
+                {
+                    "name": "obs",
+                    "mcp": {
+                        "url": format!("{}/mcp", server.uri()),
+                        "auth": {
+                            "secret": {
+                                "secret": {"path": "orgs/seven30/mcp", "key": "token"},
+                                "header": {"name": "Authorization"},
+                                "prefix": "Bearer"
+                            }
+                        },
+                        "tools": ["search_logs"]
+                    }
+                },
+                {
+                    "name": "gitlab",
+                    "http": {
+                        "baseUrl": format!("{}/api/v4", server.uri()),
+                        "pathPrefixes": ["/projects/seven30%2Finquest/issues"],
+                        "auth": {
+                            "secret": {
+                                "secret": {"path": "orgs/seven30/gitlab", "key": "token"},
+                                "header": {"name": "PRIVATE-TOKEN"}
+                            }
+                        }
+                    }
+                }
+            ],
+            "steps": [
+                {
+                    "id": "query",
+                    "call": {
+                        "grant": "obs",
+                        "tool": "search_logs",
+                        "arguments": "{\"service\": input.service}"
+                    }
+                },
+                {
+                    "id": "file_issue",
+                    "call": {
+                        "grant": "gitlab",
+                        "method": "POST",
+                        "path": "\"/projects/seven30%2Finquest/issues\"",
+                        "body": "{\"title\": \"Incident: \" + input.service, \"description\": sanitize_markdown(steps.query.output.structuredContent.summary)}"
+                    }
+                }
+            ]
+        }),
+        1,
+    )
+    .await
+    .expect("upsert workflow");
+    tx.commit().await.expect("commit");
+
+    let admission = WorkflowAdmission::new(deps.clone(), Arc::new(BaselineAuthz));
+    let view = admission
+        .start(
+            &Principal::User {
+                org: ORG.parse().unwrap(),
+                id: "alice".to_owned(),
+                groups: vec![],
+            },
+            StartWorkflow {
+                org: ORG.parse().unwrap(),
+                project: PROJECT.parse().unwrap(),
+                workflow: "zero-llm-triage".to_owned(),
+                input: json!({"service": "checkout"}),
+                idempotency_key: Some(ulid::Ulid::generate().to_string()),
+                trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
+            },
+        )
+        .await
+        .expect("start workflow");
+
+    daimyo_workflow::advance_until_idle(&deps, &view.id)
+        .await
+        .expect("advance workflow");
+
+    assert!(
+        launcher.starts().is_empty(),
+        "0-LLM call steps must start zero agent tasks"
+    );
+
+    let mut tx = fresh.store.engine_tx().await.expect("tx");
+    let run = workflow_runs::get(&mut tx, &view.id)
+        .await
+        .expect("get run")
+        .expect("run row");
+    assert_eq!(run.state, WorkflowRunState::Succeeded);
+    let steps = workflow_steps::list_by_run(&mut tx, &view.id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps.len(), 2);
+    let by_id: HashMap<&str, &WorkflowStepRow> = steps
+        .iter()
+        .map(|row| (row.step_id.as_str(), row))
+        .collect();
+    assert_eq!(by_id["query"].step_type, "call");
+    assert_eq!(by_id["query"].state, WorkflowStepState::Succeeded);
+    assert_eq!(by_id["file_issue"].step_type, "call");
+    assert_eq!(by_id["file_issue"].state, WorkflowStepState::Succeeded);
+    assert_eq!(
+        by_id["file_issue"].output,
+        Some(json!({"iid": 101, "state": "opened"}))
     );
 }

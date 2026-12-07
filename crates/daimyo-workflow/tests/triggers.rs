@@ -257,6 +257,8 @@ impl World {
             store: store.share(),
             tasks: launcher.clone(),
             replica_id: "test".to_owned(),
+            secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
+            http: daimyo_workflow::default_call_http_client(),
         });
         let js = nats.for_org(&org);
         ensure_streams(js, &org).await.expect("streams");
@@ -841,4 +843,388 @@ async fn trigger_inventory_wakes_with_sixty_second_backstop() {
 #[tokio::test]
 async fn trigger_inventory_backstop_covers_missing_notification() {
     trigger_inventory_wake_case(true).await;
+}
+
+#[tokio::test]
+async fn keyed_trigger_skips_active_overlap_and_releases_on_terminal() {
+    let world = World::new(&[("siege/investigate", json!({"ok": true}))]).await;
+    world.launcher.hold("siege/investigate");
+    let subject = format!("daimyo.{}.ext.grafana", world.org);
+    world
+        .mirror_workflow(
+            "triage",
+            json!({
+                "project": "siege",
+                "input": {"schema": {"type": "object"}},
+                "triggers": [{
+                    "subject": subject.clone(),
+                    "key": "event.data.alert",
+                    "onOverlap": "skip",
+                    "input": "{\"alert\": event.data.alert, \"seq\": event.data.seq}"
+                }],
+                "steps": [{
+                    "id": "investigate",
+                    "agent": {"agent": "siege", "operation": "investigate", "input": "input"}
+                }],
+            }),
+        )
+        .await;
+    let consumer = world.consumer();
+
+    let mk_event = |alert: &str, seq: i64| {
+        CloudEvent::new(
+            format!("/orgs/{}/webhooks/grafana", world.org),
+            subject.clone(),
+            "daimyo.ext.v1",
+            1,
+            json!({"alert": alert, "seq": seq}),
+        )
+    };
+
+    // First event starts run 1 for key "HighCPU".
+    world.publish(&mk_event("HighCPU", 1), &subject).await;
+    world.drain(&consumer, 1).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let runs = workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), "triage", None, 10)
+        .await
+        .expect("list");
+    assert_eq!(runs.len(), 1);
+    let run1_id = runs[0].id.clone();
+    drop(tx);
+
+    // Advance run 1 so its agent task is created and held running.
+    daimyo_workflow::advance_until_idle(&world.deps, &run1_id)
+        .await
+        .expect("advance run 1");
+
+    // Duplicate key while run 1 is active is skipped and acked cleanly.
+    world.publish(&mk_event("HighCPU", 2), &subject).await;
+    world.drain(&consumer, 2).await;
+
+    // Distinct key starts immediately even while "HighCPU" is active.
+    world.publish(&mk_event("DiskFull", 3), &subject).await;
+    world.drain(&consumer, 3).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let runs = workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), "triage", None, 10)
+        .await
+        .expect("list");
+    assert_eq!(
+        runs.len(),
+        2,
+        "overlap on HighCPU skipped; distinct key DiskFull started"
+    );
+    drop(tx);
+
+    // Complete run 1 so its terminal transition clears active_run_id.
+    world.launcher.complete_all();
+    world.settle(&run1_id).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let key_row =
+        daimyo_store::workflow_trigger_keys::get(&mut tx, world.org.as_str(), "triage", "HighCPU")
+            .await
+            .expect("get key")
+            .expect("key row");
+    assert_eq!(
+        key_row.active_run_id, None,
+        "terminal run must clear active_run_id"
+    );
+    drop(tx);
+
+    // A new event for "HighCPU" now starts a fresh run.
+    world.publish(&mk_event("HighCPU", 4), &subject).await;
+    world.drain(&consumer, 4).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let runs = workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), "triage", None, 10)
+        .await
+        .expect("list");
+    assert_eq!(runs.len(), 3, "key released after terminal state");
+}
+
+#[tokio::test]
+async fn keyed_trigger_respects_cooldown_after_run_finishes() {
+    let world = World::new(&[]).await;
+    let subject = format!("daimyo.{}.ext.grafana", world.org);
+    world
+        .mirror_workflow(
+            "cooled",
+            json!({
+                "project": "siege",
+                "input": {"schema": {"type": "object"}},
+                "triggers": [{
+                    "subject": subject.clone(),
+                    "key": "event.data.alert",
+                    "cooldown": "10m",
+                    "input": "{\"alert\": event.data.alert}"
+                }],
+                "steps": [{"id": "done", "timer": {"duration": "0s"}}],
+            }),
+        )
+        .await;
+    let consumer = world.consumer();
+
+    let mk_event = |alert: &str| {
+        CloudEvent::new(
+            format!("/orgs/{}/webhooks/grafana", world.org),
+            subject.clone(),
+            "daimyo.ext.v1",
+            1,
+            json!({"alert": alert}),
+        )
+    };
+
+    world.publish(&mk_event("OOMKill"), &subject).await;
+    world.drain(&consumer, 1).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let runs = workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), "cooled", None, 10)
+        .await
+        .expect("list");
+    assert_eq!(runs.len(), 1);
+    let run1_id = runs[0].id.clone();
+    drop(tx);
+
+    // Finish run 1: active_run_id clears, but cooldown_until remains active.
+    world.settle(&run1_id).await;
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let key_row =
+        daimyo_store::workflow_trigger_keys::get(&mut tx, world.org.as_str(), "cooled", "OOMKill")
+            .await
+            .expect("get key")
+            .expect("key row");
+    assert_eq!(key_row.active_run_id, None);
+    assert!(key_row.cooldown_until.is_some());
+    drop(tx);
+
+    // Second event with the same key inside cooldown is skipped and acked.
+    world.publish(&mk_event("OOMKill"), &subject).await;
+    world.drain(&consumer, 2).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let runs = workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), "cooled", None, 10)
+        .await
+        .expect("list");
+    assert_eq!(runs.len(), 1, "event within cooldown window is skipped");
+}
+
+#[tokio::test]
+async fn keyed_trigger_queue_overlap_retries_after_active_run_completes() {
+    let world = World::new(&[("siege/investigate", json!({"ok": true}))]).await;
+    world.launcher.hold("siege/investigate");
+    let subject = format!("daimyo.{}.ext.grafana", world.org);
+    world
+        .mirror_workflow(
+            "queued",
+            json!({
+                "project": "siege",
+                "input": {"schema": {"type": "object"}},
+                "triggers": [{
+                    "subject": subject.clone(),
+                    "key": "event.data.alert",
+                    "onOverlap": "queue",
+                    "input": "{\"seq\": event.data.seq}"
+                }],
+                "steps": [{
+                    "id": "investigate",
+                    "agent": {"agent": "siege", "operation": "investigate", "input": "input"}
+                }],
+            }),
+        )
+        .await;
+    let consumer = world.consumer().with_ack_wait(Duration::from_millis(500));
+
+    let mk_event = |seq: i64| {
+        CloudEvent::new(
+            format!("/orgs/{}/webhooks/grafana", world.org),
+            subject.clone(),
+            "daimyo.ext.v1",
+            1,
+            json!({"alert": "API5xx", "seq": seq}),
+        )
+    };
+
+    // Event 1 starts run 1 (held running).
+    world.publish(&mk_event(1), &subject).await;
+    world.drain(&consumer, 1).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let runs = workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), "queued", None, 10)
+        .await
+        .expect("list");
+    assert_eq!(runs.len(), 1);
+    let run1_id = runs[0].id.clone();
+    drop(tx);
+
+    daimyo_workflow::advance_until_idle(&world.deps, &run1_id)
+        .await
+        .expect("advance run 1");
+
+    // Event 2 arrives while run 1 is active: left unacked (no second run yet).
+    world.publish(&mk_event(2), &subject).await;
+    world.drain(&consumer, 2).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let runs = workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), "queued", None, 10)
+        .await
+        .expect("list");
+    assert_eq!(runs.len(), 1, "event 2 waits unacked while run 1 is active");
+    drop(tx);
+
+    // Finish run 1 so the trigger key is released.
+    world.launcher.complete_all();
+    world.settle(&run1_id).await;
+
+    // Wait for ack_wait redelivery and poll again: event 2 now starts run 2.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    world.drain(&consumer, 3).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let runs = workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), "queued", None, 10)
+        .await
+        .expect("list");
+    assert_eq!(
+        runs.len(),
+        2,
+        "redelivered event 2 starts run 2 once run 1 completes"
+    );
+}
+
+#[tokio::test]
+async fn batched_trigger_coalesces_same_key_and_separates_different_keys() {
+    let world = World::new(&[]).await;
+    let subject = format!("daimyo.{}.ext.grafana", world.org);
+    world
+        .mirror_workflow(
+            "batched",
+            json!({
+                "project": "siege",
+                "input": {"schema": {"type": "object"}},
+                "triggers": [{
+                    "subject": subject.clone(),
+                    "key": "event.data.alert",
+                    "batchWindow": "30s",
+                    "input": "{\"alert\": event.data.alert, \"count\": size(events), \"latest\": event.data.seq}"
+                }],
+                "steps": [{"id": "done", "timer": {"duration": "0s"}}],
+            }),
+        )
+        .await;
+    let consumer = world.consumer();
+
+    for (alert, seq) in [
+        ("cpu", 1),
+        ("disk", 10),
+        ("cpu", 2),
+        ("disk", 20),
+        ("cpu", 3),
+    ] {
+        let ev = CloudEvent::new(
+            format!("/orgs/{}/webhooks/grafana", world.org),
+            subject.clone(),
+            "daimyo.ext.v1",
+            1,
+            json!({"alert": alert, "seq": seq}),
+        );
+        world.publish(&ev, &subject).await;
+    }
+
+    // All 5 NATS messages are persisted into Postgres batches and acked immediately.
+    world.drain(&consumer, 5).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let runs_before =
+        workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), "batched", None, 10)
+            .await
+            .expect("list");
+    assert_eq!(
+        runs_before.len(),
+        0,
+        "no workflow runs start before batchWindow elapses"
+    );
+    // Advance flush_at into the past to test window expiry deterministically without wall-clock sleep.
+    sqlx::query(
+        "UPDATE workflow_trigger_batches SET flush_at = now() - interval '1 second' WHERE org = $1",
+    )
+    .bind(world.org.as_str())
+    .execute(&mut *tx)
+    .await
+    .expect("advance flush_at");
+    tx.commit().await.expect("commit");
+
+    let flushed = consumer
+        .flush_due_batches(&world.org)
+        .await
+        .expect("flush due batches");
+    assert_eq!(flushed, 2, "two distinct keys produce two runs");
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let runs = workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), "batched", None, 10)
+        .await
+        .expect("list");
+    assert_eq!(runs.len(), 2);
+    let by_alert: HashMap<String, Value> = runs
+        .into_iter()
+        .map(|run| {
+            let alert = run.input["alert"].as_str().unwrap().to_owned();
+            (alert, run.input)
+        })
+        .collect();
+    assert_eq!(
+        by_alert["cpu"],
+        json!({"alert": "cpu", "count": 3, "latest": 3})
+    );
+    assert_eq!(
+        by_alert["disk"],
+        json!({"alert": "disk", "count": 2, "latest": 20})
+    );
+}
+
+#[tokio::test]
+async fn batched_trigger_flushes_early_when_batch_max_events_is_reached() {
+    let world = World::new(&[]).await;
+    let subject = format!("daimyo.{}.ext.grafana", world.org);
+    world
+        .mirror_workflow(
+            "early-flush",
+            json!({
+                "project": "siege",
+                "input": {"schema": {"type": "object"}},
+                "triggers": [{
+                    "subject": subject.clone(),
+                    "key": "event.data.alert",
+                    "batchWindow": "5m",
+                    "batchMaxEvents": 3
+                }],
+                "steps": [{"id": "done", "timer": {"duration": "0s"}}],
+            }),
+        )
+        .await;
+    let consumer = world.consumer();
+
+    for seq in 1..=3 {
+        let ev = CloudEvent::new(
+            format!("/orgs/{}/webhooks/grafana", world.org),
+            subject.clone(),
+            "daimyo.ext.v1",
+            1,
+            json!({"alert": "oom", "seq": seq}),
+        );
+        world.publish(&ev, &subject).await;
+    }
+
+    // Reaching 3 events must flush immediately despite the 5m batchWindow.
+    world.drain(&consumer, 3).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let runs =
+        workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), "early-flush", None, 10)
+            .await
+            .expect("list");
+    assert_eq!(runs.len(), 1, "3rd event triggered immediate early flush");
+    assert_eq!(runs[0].input["key"], "oom");
+    assert_eq!(runs[0].input["count"], 3);
+    assert_eq!(runs[0].input["events"].as_array().unwrap().len(), 3);
 }

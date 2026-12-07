@@ -1973,6 +1973,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "daimyo-authz",
+ "daimyo-broker",
  "daimyo-cron",
  "daimyo-events",
  "daimyo-expr",
@@ -1980,8 +1981,10 @@ dependencies = [
  "daimyo-supervise",
  "daimyo-types",
  "futures",
+ "http",
  "jsonschema",
  "proptest",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1992,6 +1995,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "ulid 3.0.0",
+ "url",
+ "wiremock",
 ]
 
 [[package]]

@@ -9,6 +9,7 @@
 #![allow(clippy::result_large_err)]
 mod admission;
 mod approvals;
+pub mod call;
 mod engine;
 mod error;
 mod events;
@@ -19,8 +20,11 @@ mod script;
 mod triggers;
 mod view;
 
-pub use admission::{AuthzSource, RunScript, WorkflowAdmission};
+pub use admission::{
+    AuthzSource, RunScript, StartTriggeredOutcome, TriggerKeyPolicy, WorkflowAdmission,
+};
 pub use approvals::{Approvals, ToolApprovalSweep, ToolCall, ToolCallOutcome};
+pub use call::default_http_client as default_call_http_client;
 pub use engine::{
     WorkflowDeps, WorkflowEngine, advance_one, advance_until_idle, fire_due_timers,
     reconcile_terminal_tasks,

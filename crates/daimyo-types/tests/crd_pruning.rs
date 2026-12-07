@@ -19,7 +19,7 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 
 use daimyo_types::crd::{
-    Agent, AgentSpec, AgentStep, ApprovalStep, ConfigBundle, ConfigBundleSpec, Duration,
+    Agent, AgentSpec, AgentStep, ApprovalStep, CallStep, ConfigBundle, ConfigBundleSpec, Duration,
     FreeformJson, LoopStep, MapStep, Org, OrgSpec, ParallelStep, Policy, PolicySpec, Project,
     ProjectSpec, RevisionRef, SandboxClass, SandboxClassSpec, Schedule, ScheduleResourceSpec,
     StepBackoff, StepKind, StepRetry, TimerStep, WaitEventStep, Workflow, WorkflowCallStep,
@@ -406,6 +406,7 @@ fn kind_name(kind: &StepKind) -> &'static str {
         StepKind::Map(_) => "map",
         StepKind::Loop(_) => "loop",
         StepKind::Workflow(_) => "workflow",
+        StepKind::Call(_) => "call",
         StepKind::Condition { .. } => "condition",
     }
 }
@@ -445,6 +446,18 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             workflow: "child".to_owned(),
             input: Some("input".to_owned()),
         }),
+        StepKind::Call(CallStep {
+            grant: "api".to_owned(),
+            method: Some("POST".to_owned()),
+            path: Some("\"/v1/items\"".to_owned()),
+            headers: [("X-Request".to_owned(), "\"abc\"".to_owned())]
+                .into_iter()
+                .collect(),
+            body: Some("{\"ok\": true}".to_owned()),
+            tool: None,
+            arguments: None,
+            timeout: Some(duration("30s")),
+        }),
     ];
     if let Some(below) = depth.checked_sub(1) {
         let nested = |name: &str| every_kind(&format!("{prefix}{name}-"), below);
@@ -480,7 +493,23 @@ fn every_step_kind_survives_structural_pruning_at_every_depth() {
     let mut spec: WorkflowSpec = serde_json::from_value(serde_json::json!({
         "project": "siege",
         "input": {"schema": {"type": "object"}},
-        "triggers": [{"subject": "daimyo.org.ext.ci", "filter": "true", "input": "event.data"}],
+        "triggers": [{
+            "subject": "daimyo.org.ext.ci",
+            "filter": "true",
+            "input": "event.data",
+            "key": "event.data.id",
+            "onOverlap": "skip",
+            "cooldown": "5m",
+            "batchWindow": "30s",
+            "batchMaxEvents": 20
+        }],
+        "grants": [{
+            "name": "api",
+            "http": {
+                "baseUrl": "https://api.example.org",
+                "pathPrefixes": ["/v1/"]
+            }
+        }],
         "timeout": "6h",
         "steps": [],
     }))
@@ -492,7 +521,7 @@ fn every_step_kind_survives_structural_pruning_at_every_depth() {
         .iter()
         .map(|step| kind_name(&step.kind))
         .collect();
-    assert_eq!(kinds.len(), 9, "every step kind is covered: {kinds:?}");
+    assert_eq!(kinds.len(), 10, "every step kind is covered: {kinds:?}");
     spec.validate().expect("the covering workflow is valid");
 
     let crd = serde_json::to_value(Workflow::crd()).expect("CRD serializes");

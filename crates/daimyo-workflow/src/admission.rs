@@ -8,11 +8,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use daimyo_authz::{Action, Authorizer, AuthzRequest, Resource};
 use daimyo_store::idempotency;
 use daimyo_store::workflow_runs::{self, NewWorkflowRun};
 use daimyo_store::workflow_steps;
+use daimyo_store::workflow_trigger_keys::{self, TriggerKeyAcquire};
 use daimyo_store::workflows;
 use daimyo_types::crd::WorkflowSpec;
 use daimyo_types::ids::{OrgName, ProjectName, is_dns_label};
@@ -61,6 +62,33 @@ pub struct RunScript {
     pub trigger: daimyo_types::task::TriggerInfo,
 }
 
+/// Per-key trigger lock and cooldown settings applied atomically when starting
+/// a triggered workflow run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TriggerKeyPolicy {
+    /// Evaluated non-empty trigger key.
+    pub key: String,
+    /// Minimum duration after start before another run for the same key may start.
+    pub cooldown: Option<daimyo_types::crd::Duration>,
+}
+
+/// Outcome of starting a workflow run under an optional [`TriggerKeyPolicy`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum StartTriggeredOutcome {
+    /// A new run was created (or an existing run matched `idempotency_key`).
+    Started(Box<WorkflowRunView>),
+    /// The key is currently inside its cooldown window; no run was started.
+    InCooldown {
+        /// Earliest time another run for this key may start.
+        cooldown_until: DateTime<Utc>,
+    },
+    /// Another non-terminal run holds this key; no run was started.
+    ActiveOverlap {
+        /// Run id currently holding the key.
+        active_run_id: String,
+    },
+}
+
 /// A script stored as a workflow, before it is started.
 struct NewScript {
     org: daimyo_types::ids::OrgName,
@@ -88,6 +116,26 @@ impl WorkflowAdmission {
         principal: &Principal,
         req: StartWorkflow,
     ) -> Result<WorkflowRunView, Problem> {
+        match self.start_with_trigger_key(principal, req, None).await? {
+            StartTriggeredOutcome::Started(view) => Ok(*view),
+            StartTriggeredOutcome::InCooldown { .. }
+            | StartTriggeredOutcome::ActiveOverlap { .. } => {
+                unreachable!("unkeyed start cannot be blocked by a trigger key")
+            }
+        }
+    }
+
+    /// Starts a workflow run while atomically enforcing an optional per-key
+    /// trigger lock and cooldown in the same database transaction.
+    ///
+    /// A repeated `idempotency_key` is resolved before checking the trigger key,
+    /// so redelivering an event whose run already started returns that run.
+    pub async fn start_with_trigger_key(
+        &self,
+        principal: &Principal,
+        req: StartWorkflow,
+        trigger_key: Option<TriggerKeyPolicy>,
+    ) -> Result<StartTriggeredOutcome, Problem> {
         self.authorize(
             principal,
             Action::WorkflowStart,
@@ -105,7 +153,9 @@ impl WorkflowAdmission {
                     .await
                     .map_err(into_problem)?
         {
-            return load_view(&mut tx, &existing).await;
+            return load_view(&mut tx, &existing)
+                .await
+                .map(|view| StartTriggeredOutcome::Started(Box::new(view)));
         }
         let row = workflows::get(&mut tx, req.org.as_str(), &req.workflow)
             .await
@@ -127,10 +177,36 @@ impl WorkflowAdmission {
         })?;
         validate_input(&spec, &req.input)?;
         let id = ulid::Ulid::generate().to_string();
+        let now = Utc::now();
+        if let Some(policy) = trigger_key {
+            let cooldown_until = policy
+                .cooldown
+                .map(|cooldown| now + cooldown.to_time_delta());
+            match workflow_trigger_keys::acquire_trigger_key(
+                &mut tx,
+                req.org.as_str(),
+                &req.workflow,
+                &policy.key,
+                &id,
+                now,
+                cooldown_until,
+            )
+            .await
+            .map_err(into_problem)?
+            {
+                TriggerKeyAcquire::Acquired => {}
+                TriggerKeyAcquire::InCooldown { cooldown_until } => {
+                    return Ok(StartTriggeredOutcome::InCooldown { cooldown_until });
+                }
+                TriggerKeyAcquire::ActiveOverlap { active_run_id } => {
+                    return Ok(StartTriggeredOutcome::ActiveOverlap { active_run_id });
+                }
+            }
+        }
         let deadline = spec
             .timeout
-            .map(|timeout| Utc::now() + timeout.to_time_delta())
-            .or_else(|| Some(Utc::now() + chrono::Duration::hours(24)));
+            .map(|timeout| now + timeout.to_time_delta())
+            .or_else(|| Some(now + chrono::Duration::hours(24)));
         let trigger = serde_json::to_value(&req.trigger).map_err(into_problem)?;
         workflow_runs::insert(
             &mut tx,
@@ -166,7 +242,7 @@ impl WorkflowAdmission {
         .await?;
         let view = load_view(&mut tx, &id).await?;
         tx.commit().await.map_err(into_problem)?;
-        Ok(view)
+        Ok(StartTriggeredOutcome::Started(Box::new(view)))
     }
 
     /// Runs an ad-hoc script (§11.5).
@@ -300,6 +376,7 @@ impl WorkflowAdmission {
             triggers: Vec::new(),
             schedules: Vec::new(),
             timeout: None,
+            grants: Vec::new(),
             steps: Vec::new(),
             script: Some(daimyo_types::crd::ScriptWorkflow {
                 source: daimyo_types::crd::ScriptSource::Code {

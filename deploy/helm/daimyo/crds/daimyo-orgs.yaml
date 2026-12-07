@@ -307,8 +307,24 @@ spec:
                         hmacSha256:
                           description: HMAC-SHA256 over the signed timestamp and the raw body (§12.4).
                           properties:
+                            header:
+                              description: Header carrying the signature (default `"x-daimyo-signature"`).
+                              nullable: true
+                              type: string
+                            prefix:
+                              description: Prefix stripped from the signature header before hex decoding (default `"sha256="`; `""` for raw hex).
+                              nullable: true
+                              type: string
                             secret:
                               description: OpenBao path of the secret.
+                              type: string
+                            separator:
+                              description: Separator between the timestamp and raw body before hashing (default `"."`).
+                              nullable: true
+                              type: string
+                            timestampHeader:
+                              description: Header carrying the Unix-second timestamp (default `"x-daimyo-timestamp"`).
+                              nullable: true
                               type: string
                           required:
                           - secret

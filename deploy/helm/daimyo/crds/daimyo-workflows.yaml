@@ -20,6 +20,405 @@ spec:
           spec:
             description: '`Workflow` spec (§6.1, §11): a graph of steps, an input schema and triggers.'
             properties:
+              grants:
+                description: External HTTP and MCP grants available to `call` steps in this workflow.
+                items:
+                  description: A grant an agent declares; exactly one of the variants is set (§6.1).
+                  properties:
+                    git:
+                      description: The org's GitLab bot token.
+                      nullable: true
+                      properties:
+                        access:
+                          description: Access level.
+                          enum:
+                          - read
+                          - write
+                          type: string
+                        repo:
+                          description: Exact repository path or namespace pattern (`so/sub/*` includes subgroups).
+                          type: string
+                      required:
+                      - access
+                      - repo
+                      type: object
+                    http:
+                      description: |-
+                        A credential for an HTTP API, sent in a declared header or as a
+                        task token (§9.1).
+                      nullable: true
+                      properties:
+                        auth:
+                          description: |-
+                            How the sidecar authenticates to the upstream; absent for an
+                            upstream without client auth (reachable only through network
+                            policy), which the sidecar reaches with no credential.
+                          nullable: true
+                          oneOf:
+                          - required:
+                            - secret
+                          - required:
+                            - taskToken
+                          - required:
+                            - gitlab
+                          properties:
+                            gitlab:
+                              description: |-
+                                The task's per-task PAT of the agent's GitLab user, with `read_api`
+                                added to its scopes, for the GitLab REST API (§9.1). Sent as
+                                `Authorization: Bearer <token>`. Needs the org's `git.identity:
+                                perAgent`, and the grant's upstream must be the server's GitLab host.
+                              type: object
+                            secret:
+                              description: A secret from OpenBao, sent in the configured header.
+                              properties:
+                                header:
+                                  description: Header the credential is sent in.
+                                  properties:
+                                    name:
+                                      description: Header name.
+                                      type: string
+                                  required:
+                                  - name
+                                  type: object
+                                prefix:
+                                  description: Prefix prepended to the secret, e.g. `Bearer` (§9.1).
+                                  nullable: true
+                                  type: string
+                                secret:
+                                  description: OpenBao path and key holding the credential.
+                                  properties:
+                                    key:
+                                      description: Key inside the secret.
+                                      type: string
+                                    path:
+                                      description: OpenBao path.
+                                      type: string
+                                  required:
+                                  - key
+                                  - path
+                                  type: object
+                              required:
+                              - header
+                              - secret
+                              type: object
+                            taskToken:
+                              description: |-
+                                A task token with the configured `aud`, for upstreams that trust
+                                Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                              properties:
+                                audience:
+                                  description: Audience the task token is minted for.
+                                  type: string
+                              required:
+                              - audience
+                              type: object
+                          type: object
+                        baseUrl:
+                          description: Upstream base URL.
+                          format: uri
+                          type: string
+                        internal:
+                          description: |-
+                            An internal grant exists only to carry the file rules of the agent's
+                            `mcp` grants (§9.6): the agent gets no `DAIMYO_HTTP_<NAME>_URL` for
+                            it and the sidecar's http port does not serve it, so its upstream and
+                            credential are reached only through a policy-gated tool call.
+                          type: boolean
+                        pathPrefixes:
+                          description: Allowed path prefixes, percent-encoded.
+                          items:
+                            type: string
+                          type: array
+                      required:
+                      - baseUrl
+                      - pathPrefixes
+                      type: object
+                    kubernetes:
+                      description: A Secret-bound Kubernetes ServiceAccount credential.
+                      nullable: true
+                      properties:
+                        serviceAccount:
+                          description: ServiceAccount name in the org's `<org>-tasks` namespace.
+                          type: string
+                      required:
+                      - serviceAccount
+                      type: object
+                    mcp:
+                      description: An MCP server credential with an optional tool allowlist.
+                      nullable: true
+                      properties:
+                        auth:
+                          description: |-
+                            How the sidecar authenticates to the server; absent for a server
+                            without client auth (reachable only through network policy), which
+                            the sidecar reaches with no credential.
+                          nullable: true
+                          oneOf:
+                          - required:
+                            - secret
+                          - required:
+                            - taskToken
+                          - required:
+                            - gitlab
+                          properties:
+                            gitlab:
+                              description: |-
+                                The task's per-task PAT of the agent's GitLab user, with `read_api`
+                                added to its scopes, for the GitLab REST API (§9.1). Sent as
+                                `Authorization: Bearer <token>`. Needs the org's `git.identity:
+                                perAgent`, and the grant's upstream must be the server's GitLab host.
+                              type: object
+                            secret:
+                              description: A secret from OpenBao, sent in the configured header.
+                              properties:
+                                header:
+                                  description: Header the credential is sent in.
+                                  properties:
+                                    name:
+                                      description: Header name.
+                                      type: string
+                                  required:
+                                  - name
+                                  type: object
+                                prefix:
+                                  description: Prefix prepended to the secret, e.g. `Bearer` (§9.1).
+                                  nullable: true
+                                  type: string
+                                secret:
+                                  description: OpenBao path and key holding the credential.
+                                  properties:
+                                    key:
+                                      description: Key inside the secret.
+                                      type: string
+                                    path:
+                                      description: OpenBao path.
+                                      type: string
+                                  required:
+                                  - key
+                                  - path
+                                  type: object
+                              required:
+                              - header
+                              - secret
+                              type: object
+                            taskToken:
+                              description: |-
+                                A task token with the configured `aud`, for upstreams that trust
+                                Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                              properties:
+                                audience:
+                                  description: Audience the task token is minted for.
+                                  type: string
+                              required:
+                              - audience
+                              type: object
+                          type: object
+                        files:
+                          description: |-
+                            File rules (§9.6): per tool, how a file argument or a file result
+                            travels as plain HTTP through one of the agent's `http` grants
+                            instead of as base64 inside the call. A Daimyo convention, not MCP.
+                          items:
+                            description: |-
+                              One file rule of an `mcp` grant (§9.6): one tool, and how its file
+                              argument (`upload`), its file result (`download`), or both travel.
+                            properties:
+                              download:
+                                description: How a file result of the tool is fetched.
+                                nullable: true
+                                properties:
+                                  path:
+                                    description: |-
+                                      The request path below the grant's base URL, a template as for an
+                                      upload; `{$name}` is the base name of `$out`.
+                                    type: string
+                                  via:
+                                    description: Name of an `http` grant of the same agent.
+                                    type: string
+                                required:
+                                - path
+                                - via
+                                type: object
+                              tool:
+                                description: The tool the rule applies to, by its exact name on the server.
+                                type: string
+                              upload:
+                                description: How a file argument of the tool is sent.
+                                nullable: true
+                                properties:
+                                  argument:
+                                    description: The tool argument that may carry a file.
+                                    type: string
+                                  headers:
+                                    description: Extra request headers.
+                                    items:
+                                      description: |-
+                                        One request header of an upload (§9.6).
+
+                                        Exactly one of `value` and `argument` is set. With `argument` the header
+                                        carries that string argument of the call and is sent only when the call
+                                        has it; with `unlessArgument` the header is sent only when the call lacks
+                                        that argument.
+                                      properties:
+                                        argument:
+                                          description: The string argument of the call whose value is sent.
+                                          nullable: true
+                                          type: string
+                                        name:
+                                          description: The header's name.
+                                          type: string
+                                        unlessArgument:
+                                          description: An argument whose presence in the call suppresses the header.
+                                          nullable: true
+                                          type: string
+                                        value:
+                                          description: A fixed value.
+                                          nullable: true
+                                          type: string
+                                      required:
+                                      - name
+                                      type: object
+                                    type: array
+                                  method:
+                                    default: PUT
+                                    description: The request method; `PUT` when omitted.
+                                    enum:
+                                    - PUT
+                                    - POST
+                                    type: string
+                                  path:
+                                    description: |-
+                                      The request path below the grant's base URL. `{name}` is the call's
+                                      string argument `name`, each of its `/`-separated segments
+                                      percent-encoded; `{$name}` is the file's base name.
+                                    type: string
+                                  via:
+                                    description: |-
+                                      Name of an `http` grant of the same agent: its base URL, path
+                                      prefixes and credential carry the request.
+                                    type: string
+                                required:
+                                - argument
+                                - path
+                                - via
+                                type: object
+                            required:
+                            - tool
+                            type: object
+                          nullable: true
+                          type: array
+                        tools:
+                          description: |-
+                            The grant's tool entries (§9.1, §9.4): its allowlist, each entry a
+                            tool name or glob with its policy (a plain name is `allow`). A tool
+                            no entry matches is denied and hidden. `None` forwards every tool,
+                            each under the §9.4 default policy.
+                          items:
+                            description: 'An mcp grant''s `tools` entry: a tool name or glob (allowed), or `{name, policy, when?}` (§9.4).'
+                            x-kubernetes-preserve-unknown-fields: true
+                          nullable: true
+                          type: array
+                        url:
+                          description: Upstream Streamable HTTP URL of the MCP server.
+                          format: uri
+                          type: string
+                      required:
+                      - url
+                      type: object
+                    model:
+                      description: A LiteLLM virtual key.
+                      nullable: true
+                      properties:
+                        budgetUsd:
+                          description: Maximum spend in US dollars.
+                          format: double
+                          nullable: true
+                          type: number
+                        models:
+                          description: Models the key may call.
+                          items:
+                            type: string
+                          type: array
+                      required:
+                      - models
+                      type: object
+                    name:
+                      description: Grant name; also the `DAIMYO_HTTP_<NAME>_URL` variable name.
+                      type: string
+                    s3:
+                      description: A prefix-scoped credential for the org bucket (section 9.1).
+                      nullable: true
+                      properties:
+                        prefixes:
+                          description: The prefixes the grant may reach.
+                          items:
+                            description: |-
+                              One prefix an s3 grant allows (section 9.1, section 11c.2).
+
+                              `prefix` is a section 11c.1 prefix and may contain the placeholders
+                              `<self>` and `<owner>`, which the broker resolves when it mints the grant.
+                            properties:
+                              access:
+                                description: Whether the prefix may be written.
+                                enum:
+                                - read
+                                - write
+                                type: string
+                              prefix:
+                                description: The object-key prefix, with optional `<self>` and `<owner>` placeholders.
+                                type: string
+                            required:
+                            - access
+                            - prefix
+                            type: object
+                          type: array
+                      required:
+                      - prefixes
+                      type: object
+                    tunnel:
+                      description: A workload tunnel connection dialed out by the sidecar.
+                      nullable: true
+                      properties:
+                        auth:
+                          description: How the sidecar authenticates to the tunnel server.
+                          oneOf:
+                          - required:
+                            - taskToken
+                          properties:
+                            taskToken:
+                              description: |-
+                                A task token with the configured `aud`, for tunnel servers that trust
+                                Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                              properties:
+                                audience:
+                                  description: Audience the task token is minted for.
+                                  type: string
+                              required:
+                              - audience
+                              type: object
+                          type: object
+                        ports:
+                          description: Optional allowlist of loopback ports the tunnel may reach.
+                          items:
+                            format: uint16
+                            maximum: 65535.0
+                            minimum: 0.0
+                            type: integer
+                          nullable: true
+                          type: array
+                        url:
+                          description: Upstream WebSocket URL of the tunnel server (`wss://...`).
+                          format: uri
+                          type: string
+                      required:
+                      - auth
+                      - url
+                      type: object
+                  required:
+                  - name
+                  type: object
+                type: array
               input:
                 description: Input schema the workflow run validates against (§11.1).
                 properties:
@@ -289,6 +688,49 @@ spec:
                       - form
                       - title
                       type: object
+                    call:
+                      description: |-
+                        A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
+                        through a grant declared on `WorkflowSpec.grants`.
+                      properties:
+                        arguments:
+                          description: CEL expression evaluating to a JSON object of arguments for an `mcp` grant.
+                          nullable: true
+                          type: string
+                        body:
+                          description: CEL expression evaluating to the HTTP request body (JSON or string).
+                          nullable: true
+                          type: string
+                        grant:
+                          description: Name of the grant in `WorkflowSpec.grants` to use.
+                          type: string
+                        headers:
+                          additionalProperties:
+                            type: string
+                          description: Optional request headers whose values are CEL expressions.
+                          type: object
+                        method:
+                          description: HTTP method for an `http` grant (default `"GET"`).
+                          nullable: true
+                          type: string
+                        path:
+                          description: |-
+                            CEL expression evaluating to a path relative to `http.baseUrl`,
+                            checked against `http.pathPrefixes`.
+                          nullable: true
+                          type: string
+                        timeout:
+                          description: Per-call timeout (default `30s`).
+                          nullable: true
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                        tool:
+                          description: MCP tool name for an `mcp` grant.
+                          nullable: true
+                          type: string
+                      required:
+                      - grant
+                      type: object
                     condition:
                       description: CEL expression selecting the `then` or `else` branch.
                       type: string
@@ -406,6 +848,49 @@ spec:
                             - decisions
                             - form
                             - title
+                            type: object
+                          call:
+                            description: |-
+                              A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
+                              through a grant declared on `WorkflowSpec.grants`.
+                            properties:
+                              arguments:
+                                description: CEL expression evaluating to a JSON object of arguments for an `mcp` grant.
+                                nullable: true
+                                type: string
+                              body:
+                                description: CEL expression evaluating to the HTTP request body (JSON or string).
+                                nullable: true
+                                type: string
+                              grant:
+                                description: Name of the grant in `WorkflowSpec.grants` to use.
+                                type: string
+                              headers:
+                                additionalProperties:
+                                  type: string
+                                description: Optional request headers whose values are CEL expressions.
+                                type: object
+                              method:
+                                description: HTTP method for an `http` grant (default `"GET"`).
+                                nullable: true
+                                type: string
+                              path:
+                                description: |-
+                                  CEL expression evaluating to a path relative to `http.baseUrl`,
+                                  checked against `http.pathPrefixes`.
+                                nullable: true
+                                type: string
+                              timeout:
+                                description: Per-call timeout (default `30s`).
+                                nullable: true
+                                pattern: ^[0-9]+(s|m|h|d)$
+                                type: string
+                              tool:
+                                description: MCP tool name for an `mcp` grant.
+                                nullable: true
+                                type: string
+                            required:
+                            - grant
                             type: object
                           condition:
                             description: CEL expression selecting the `then` or `else` branch.
@@ -694,6 +1179,49 @@ spec:
                                 - decisions
                                 - form
                                 - title
+                                type: object
+                              call:
+                                description: |-
+                                  A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
+                                  through a grant declared on `WorkflowSpec.grants`.
+                                properties:
+                                  arguments:
+                                    description: CEL expression evaluating to a JSON object of arguments for an `mcp` grant.
+                                    nullable: true
+                                    type: string
+                                  body:
+                                    description: CEL expression evaluating to the HTTP request body (JSON or string).
+                                    nullable: true
+                                    type: string
+                                  grant:
+                                    description: Name of the grant in `WorkflowSpec.grants` to use.
+                                    type: string
+                                  headers:
+                                    additionalProperties:
+                                      type: string
+                                    description: Optional request headers whose values are CEL expressions.
+                                    type: object
+                                  method:
+                                    description: HTTP method for an `http` grant (default `"GET"`).
+                                    nullable: true
+                                    type: string
+                                  path:
+                                    description: |-
+                                      CEL expression evaluating to a path relative to `http.baseUrl`,
+                                      checked against `http.pathPrefixes`.
+                                    nullable: true
+                                    type: string
+                                  timeout:
+                                    description: Per-call timeout (default `30s`).
+                                    nullable: true
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                  tool:
+                                    description: MCP tool name for an `mcp` grant.
+                                    nullable: true
+                                    type: string
+                                required:
+                                - grant
                                 type: object
                               condition:
                                 description: CEL expression selecting the `then` or `else` branch.
@@ -991,6 +1519,49 @@ spec:
                                 - form
                                 - title
                                 type: object
+                              call:
+                                description: |-
+                                  A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
+                                  through a grant declared on `WorkflowSpec.grants`.
+                                properties:
+                                  arguments:
+                                    description: CEL expression evaluating to a JSON object of arguments for an `mcp` grant.
+                                    nullable: true
+                                    type: string
+                                  body:
+                                    description: CEL expression evaluating to the HTTP request body (JSON or string).
+                                    nullable: true
+                                    type: string
+                                  grant:
+                                    description: Name of the grant in `WorkflowSpec.grants` to use.
+                                    type: string
+                                  headers:
+                                    additionalProperties:
+                                      type: string
+                                    description: Optional request headers whose values are CEL expressions.
+                                    type: object
+                                  method:
+                                    description: HTTP method for an `http` grant (default `"GET"`).
+                                    nullable: true
+                                    type: string
+                                  path:
+                                    description: |-
+                                      CEL expression evaluating to a path relative to `http.baseUrl`,
+                                      checked against `http.pathPrefixes`.
+                                    nullable: true
+                                    type: string
+                                  timeout:
+                                    description: Per-call timeout (default `30s`).
+                                    nullable: true
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                  tool:
+                                    description: MCP tool name for an `mcp` grant.
+                                    nullable: true
+                                    type: string
+                                required:
+                                - grant
+                                type: object
                               condition:
                                 description: CEL expression selecting the `then` or `else` branch.
                                 type: string
@@ -1271,6 +1842,49 @@ spec:
                           - form
                           - title
                           type: object
+                        call:
+                          description: |-
+                            A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
+                            through a grant declared on `WorkflowSpec.grants`.
+                          properties:
+                            arguments:
+                              description: CEL expression evaluating to a JSON object of arguments for an `mcp` grant.
+                              nullable: true
+                              type: string
+                            body:
+                              description: CEL expression evaluating to the HTTP request body (JSON or string).
+                              nullable: true
+                              type: string
+                            grant:
+                              description: Name of the grant in `WorkflowSpec.grants` to use.
+                              type: string
+                            headers:
+                              additionalProperties:
+                                type: string
+                              description: Optional request headers whose values are CEL expressions.
+                              type: object
+                            method:
+                              description: HTTP method for an `http` grant (default `"GET"`).
+                              nullable: true
+                              type: string
+                            path:
+                              description: |-
+                                CEL expression evaluating to a path relative to `http.baseUrl`,
+                                checked against `http.pathPrefixes`.
+                              nullable: true
+                              type: string
+                            timeout:
+                              description: Per-call timeout (default `30s`).
+                              nullable: true
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                            tool:
+                              description: MCP tool name for an `mcp` grant.
+                              nullable: true
+                              type: string
+                          required:
+                          - grant
+                          type: object
                         condition:
                           description: CEL expression selecting the `then` or `else` branch.
                           type: string
@@ -1550,6 +2164,49 @@ spec:
                                   - decisions
                                   - form
                                   - title
+                                  type: object
+                                call:
+                                  description: |-
+                                    A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
+                                    through a grant declared on `WorkflowSpec.grants`.
+                                  properties:
+                                    arguments:
+                                      description: CEL expression evaluating to a JSON object of arguments for an `mcp` grant.
+                                      nullable: true
+                                      type: string
+                                    body:
+                                      description: CEL expression evaluating to the HTTP request body (JSON or string).
+                                      nullable: true
+                                      type: string
+                                    grant:
+                                      description: Name of the grant in `WorkflowSpec.grants` to use.
+                                      type: string
+                                    headers:
+                                      additionalProperties:
+                                        type: string
+                                      description: Optional request headers whose values are CEL expressions.
+                                      type: object
+                                    method:
+                                      description: HTTP method for an `http` grant (default `"GET"`).
+                                      nullable: true
+                                      type: string
+                                    path:
+                                      description: |-
+                                        CEL expression evaluating to a path relative to `http.baseUrl`,
+                                        checked against `http.pathPrefixes`.
+                                      nullable: true
+                                      type: string
+                                    timeout:
+                                      description: Per-call timeout (default `30s`).
+                                      nullable: true
+                                      pattern: ^[0-9]+(s|m|h|d)$
+                                      type: string
+                                    tool:
+                                      description: MCP tool name for an `mcp` grant.
+                                      nullable: true
+                                      type: string
+                                  required:
+                                  - grant
                                   type: object
                                 condition:
                                   description: CEL expression selecting the `then` or `else` branch.
@@ -1859,6 +2516,49 @@ spec:
                             - form
                             - title
                             type: object
+                          call:
+                            description: |-
+                              A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
+                              through a grant declared on `WorkflowSpec.grants`.
+                            properties:
+                              arguments:
+                                description: CEL expression evaluating to a JSON object of arguments for an `mcp` grant.
+                                nullable: true
+                                type: string
+                              body:
+                                description: CEL expression evaluating to the HTTP request body (JSON or string).
+                                nullable: true
+                                type: string
+                              grant:
+                                description: Name of the grant in `WorkflowSpec.grants` to use.
+                                type: string
+                              headers:
+                                additionalProperties:
+                                  type: string
+                                description: Optional request headers whose values are CEL expressions.
+                                type: object
+                              method:
+                                description: HTTP method for an `http` grant (default `"GET"`).
+                                nullable: true
+                                type: string
+                              path:
+                                description: |-
+                                  CEL expression evaluating to a path relative to `http.baseUrl`,
+                                  checked against `http.pathPrefixes`.
+                                nullable: true
+                                type: string
+                              timeout:
+                                description: Per-call timeout (default `30s`).
+                                nullable: true
+                                pattern: ^[0-9]+(s|m|h|d)$
+                                type: string
+                              tool:
+                                description: MCP tool name for an `mcp` grant.
+                                nullable: true
+                                type: string
+                            required:
+                            - grant
+                            type: object
                           condition:
                             description: CEL expression selecting the `then` or `else` branch.
                             type: string
@@ -2081,12 +2781,43 @@ spec:
                 items:
                   description: A trigger starting a workflow run from a NATS event (§11.2).
                   properties:
+                    batchMaxEvents:
+                      description: |-
+                        Maximum number of events coalesced before flushing a batch early
+                        (default 50 when `batchWindow` is set; must be 1..=500).
+                      format: uint32
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    batchWindow:
+                      description: |-
+                        Optional durable debounce/batching window (e.g. `"30s"`) coalescing
+                        matching events with the same `key` into one workflow run.
+                      nullable: true
+                      pattern: ^[0-9]+(s|m|h|d)$
+                      type: string
+                    cooldown:
+                      description: Minimum duration after a run starts before another run for the same `key` may start.
+                      nullable: true
+                      pattern: ^[0-9]+(s|m|h|d)$
+                      type: string
                     filter:
                       description: CEL filter deciding whether to start a workflow run.
                       nullable: true
                       type: string
                     input:
                       description: CEL expression building the workflow input.
+                      nullable: true
+                      type: string
+                    key:
+                      description: Optional CEL expression over `event` producing a per-key lock/cooldown key.
+                      nullable: true
+                      type: string
+                    onOverlap:
+                      description: What a keyed workflow trigger does when a run for the same key is still active.
+                      enum:
+                      - skip
+                      - queue
                       nullable: true
                       type: string
                     subject:

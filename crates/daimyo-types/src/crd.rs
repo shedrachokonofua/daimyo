@@ -349,9 +349,22 @@ pub enum WebhookVerify {
         secret: String,
     },
     /// HMAC-SHA256 over the signed timestamp and the raw body (§12.4).
+    #[serde(rename_all = "camelCase")]
     HmacSha256 {
         /// OpenBao path of the secret.
         secret: String,
+        /// Header carrying the signature (default `"x-daimyo-signature"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header: Option<String>,
+        /// Header carrying the Unix-second timestamp (default `"x-daimyo-timestamp"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp_header: Option<String>,
+        /// Separator between the timestamp and raw body before hashing (default `"."`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        separator: Option<String>,
+        /// Prefix stripped from the signature header before hex decoding (default `"sha256="`; `""` for raw hex).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
     },
 }
 
@@ -3491,6 +3504,9 @@ pub struct WorkflowSpec {
     /// Deadline for the whole workflow run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration>,
+    /// External HTTP and MCP grants available to `call` steps in this workflow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<GrantSpec>,
     /// The step graph, executed in order (§11.1).
     ///
     /// Absent on a script workflow, which carries [`Self::script`] instead
@@ -3517,6 +3533,9 @@ impl WorkflowSpec {
             if let Some(input) = &trigger.input {
                 out.push((format!("triggers[{index}].input"), input.as_str()));
             }
+            if let Some(key) = &trigger.key {
+                out.push((format!("triggers[{index}].key"), key.as_str()));
+            }
         }
         for (index, schedule) in self.schedules.iter().enumerate() {
             if let Some(input) = &schedule.input {
@@ -3536,10 +3555,41 @@ impl WorkflowSpec {
     ///
     /// Returns the first shape error, naming the step path it was found at.
     pub fn validate(&self) -> Result<(), String> {
+        for (index, trigger) in self.triggers.iter().enumerate() {
+            if let Some(max_events) = trigger.batch_max_events
+                && !(1..=MAX_BATCH_MAX_EVENTS).contains(&max_events)
+            {
+                return Err(format!(
+                    "triggers[{index}].batchMaxEvents must be between 1 and {MAX_BATCH_MAX_EVENTS}, got {max_events}"
+                ));
+            }
+        }
+        let mut grants = BTreeMap::new();
+        for grant in &self.grants {
+            if grant.name.trim().is_empty() {
+                return Err("workflow grant has an empty name".to_owned());
+            }
+            if grants.insert(grant.name.as_str(), grant).is_some() {
+                return Err(format!("workflow grant {:?} is declared twice", grant.name));
+            }
+            let total_kinds = usize::from(grant.model.is_some())
+                + usize::from(grant.git.is_some())
+                + usize::from(grant.http.is_some())
+                + usize::from(grant.mcp.is_some())
+                + usize::from(grant.s3.is_some())
+                + usize::from(grant.tunnel.is_some())
+                + usize::from(grant.kubernetes.is_some());
+            if total_kinds != 1 || (grant.http.is_none() && grant.mcp.is_none()) {
+                return Err(format!(
+                    "workflow grant {:?} must declare exactly one of `http` or `mcp`",
+                    grant.name
+                ));
+            }
+        }
         match (self.steps.is_empty(), self.script.as_ref()) {
             (true, None) => return Err("workflow has neither steps nor a script".to_owned()),
             (false, Some(_)) => return Err("workflow has both steps and a script".to_owned()),
-            (false, None) => validate_siblings("steps", &self.steps)?,
+            (false, None) => validate_siblings("steps", &self.steps, &grants)?,
             (true, Some(script)) => script.validate()?,
         }
         Ok(())
@@ -3703,8 +3753,29 @@ pub struct WorkflowInput {
     pub schema: FreeformJson,
 }
 
+/// Default maximum number of events coalesced into a single trigger batch when
+/// [`WorkflowTrigger::batch_window`] is set.
+pub const DEFAULT_BATCH_MAX_EVENTS: u32 = 50;
+
+/// Maximum permitted value for [`WorkflowTrigger::batch_max_events`].
+pub const MAX_BATCH_MAX_EVENTS: u32 = 500;
+
+/// What a keyed workflow trigger does when a run for the same key is still active.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerOverlap {
+    /// Skip the event while a run for the same key is still active.
+    #[default]
+    Skip,
+    /// Defer the event (leave unacknowledged for redelivery) until the active run finishes.
+    Queue,
+}
+
 /// A trigger starting a workflow run from a NATS event (§11.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkflowTrigger {
     /// NATS subject to listen on.
     pub subject: String,
@@ -3714,6 +3785,30 @@ pub struct WorkflowTrigger {
     /// CEL expression building the workflow input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    /// Optional CEL expression over `event` producing a per-key lock/cooldown key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Behaviour while a workflow run for the same `key` is still active; `skip` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_overlap: Option<TriggerOverlap>,
+    /// Minimum duration after a run starts before another run for the same `key` may start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown: Option<Duration>,
+    /// Optional durable debounce/batching window (e.g. `"30s"`) coalescing
+    /// matching events with the same `key` into one workflow run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_window: Option<Duration>,
+    /// Maximum number of events coalesced before flushing a batch early
+    /// (default 50 when `batchWindow` is set; must be 1..=500).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_max_events: Option<u32>,
+}
+
+impl WorkflowTrigger {
+    /// Effective maximum events per batch, defaulting to [`DEFAULT_BATCH_MAX_EVENTS`].
+    pub fn max_batch_events(&self) -> u32 {
+        self.batch_max_events.unwrap_or(DEFAULT_BATCH_MAX_EVENTS)
+    }
 }
 
 /// One step of a workflow graph (§11.1).
@@ -3814,6 +3909,7 @@ fn step_schema(generator: &mut schemars::SchemaGenerator, depth: usize) -> schem
             "waitEvent": generator.subschema_for::<WaitEventStep>(),
             "timer": generator.subschema_for::<TimerStep>(),
             "workflow": generator.subschema_for::<WorkflowCallStep>(),
+            "call": generator.subschema_for::<CallStep>(),
             "parallel": {
                 "type": "object",
                 "description": "A `parallel` step (§11.1).",
@@ -3912,6 +4008,8 @@ pub enum StepKind {
     Loop(LoopStep),
     /// Start another workflow and wait for it.
     Workflow(WorkflowCallStep),
+    /// Execute a deterministic 0-LLM HTTP or MCP call using a workflow grant.
+    Call(CallStep),
     /// Evaluate CEL and take the `then` or `else` branch.
     ///
     /// Untagged and last: §11.2 writes `condition`, `then` and `else` as
@@ -3984,6 +4082,20 @@ impl StepKind {
                     out.push((format!("{path}.workflow.input"), input.as_str()));
                 }
             }
+            Self::Call(step) => {
+                if let Some(path_expr) = &step.path {
+                    out.push((format!("{path}.call.path"), path_expr.as_str()));
+                }
+                for (name, expr) in &step.headers {
+                    out.push((format!("{path}.call.headers.{name}"), expr.as_str()));
+                }
+                if let Some(body) = &step.body {
+                    out.push((format!("{path}.call.body"), body.as_str()));
+                }
+                if let Some(arguments) = &step.arguments {
+                    out.push((format!("{path}.call.arguments"), arguments.as_str()));
+                }
+            }
         }
     }
 }
@@ -3995,7 +4107,11 @@ fn collect_steps<'a>(path: &str, steps: &'a [WorkflowStep], out: &mut Vec<(Strin
 }
 
 /// Checks sibling step ids and recurses into every nested graph.
-fn validate_siblings(path: &str, steps: &[WorkflowStep]) -> Result<(), String> {
+fn validate_siblings(
+    path: &str,
+    steps: &[WorkflowStep],
+    grants: &BTreeMap<&str, &GrantSpec>,
+) -> Result<(), String> {
     let mut seen = BTreeMap::new();
     for step in steps {
         if step.id.is_empty() {
@@ -4005,18 +4121,23 @@ fn validate_siblings(path: &str, steps: &[WorkflowStep]) -> Result<(), String> {
             return Err(format!("step id {:?} is duplicated under {path}", step.id));
         }
         let step_path = format!("{path}.{}", step.id);
-        validate_kind(&step_path, &step.kind)?;
+        validate_kind(&step_path, &step.kind, grants)?;
         if let Some(compensation) = &step.on_failure {
             validate_siblings(
                 &format!("{step_path}.onFailure"),
                 std::slice::from_ref(compensation),
+                grants,
             )?;
         }
     }
     Ok(())
 }
 
-fn validate_kind(path: &str, kind: &StepKind) -> Result<(), String> {
+fn validate_kind(
+    path: &str,
+    kind: &StepKind,
+    grants: &BTreeMap<&str, &GrantSpec>,
+) -> Result<(), String> {
     match kind {
         StepKind::Map(step) => {
             if step.max_concurrency == 0 {
@@ -4025,7 +4146,7 @@ fn validate_kind(path: &str, kind: &StepKind) -> Result<(), String> {
             if step.steps.is_empty() {
                 return Err(format!("{path}.map has no steps"));
             }
-            validate_siblings(&format!("{path}.map.steps"), &step.steps)
+            validate_siblings(&format!("{path}.map.steps"), &step.steps, grants)
         }
         StepKind::Loop(step) => {
             if step.max_iterations == 0 {
@@ -4034,11 +4155,11 @@ fn validate_kind(path: &str, kind: &StepKind) -> Result<(), String> {
             if step.steps.is_empty() {
                 return Err(format!("{path}.loop has no steps"));
             }
-            validate_siblings(&format!("{path}.loop.steps"), &step.steps)
+            validate_siblings(&format!("{path}.loop.steps"), &step.steps, grants)
         }
         StepKind::Condition { then, r#else, .. } => {
-            validate_siblings(&format!("{path}.then"), then)?;
-            validate_siblings(&format!("{path}.else"), r#else)
+            validate_siblings(&format!("{path}.then"), then, grants)?;
+            validate_siblings(&format!("{path}.else"), r#else, grants)
         }
         StepKind::Parallel(step) => {
             if step.branches.is_empty() {
@@ -4048,7 +4169,74 @@ fn validate_kind(path: &str, kind: &StepKind) -> Result<(), String> {
                 if branch.is_empty() {
                     return Err(format!("{path}.parallel.branches[{index}] is empty"));
                 }
-                validate_siblings(&format!("{path}.parallel.branches[{index}]"), branch)?;
+                validate_siblings(
+                    &format!("{path}.parallel.branches[{index}]"),
+                    branch,
+                    grants,
+                )?;
+            }
+            Ok(())
+        }
+        StepKind::Call(step) => {
+            let Some(grant) = grants.get(step.grant.as_str()) else {
+                return Err(format!(
+                    "{path}.call references unknown grant {:?}",
+                    step.grant
+                ));
+            };
+            if grant.http.is_some() {
+                if step.tool.is_some() || step.arguments.is_some() {
+                    return Err(format!(
+                        "{path}.call uses http grant {:?} and cannot set `tool` or `arguments`",
+                        step.grant
+                    ));
+                }
+                if let Some(method) = &step.method {
+                    let trimmed = method.trim();
+                    if trimmed.is_empty()
+                        || !trimmed
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    {
+                        return Err(format!(
+                            "{path}.call.method {method:?} is not a valid HTTP method"
+                        ));
+                    }
+                }
+            } else if let Some(mcp) = &grant.mcp {
+                let tool = step
+                    .tool
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "{path}.call uses mcp grant {:?} and requires a non-empty `tool`",
+                            step.grant
+                        )
+                    })?;
+                if step.method.is_some() || step.path.is_some() || step.body.is_some() {
+                    return Err(format!(
+                        "{path}.call uses mcp grant {:?} and cannot set `method`, `path`, or `body`",
+                        step.grant
+                    ));
+                }
+                if let Some(entries) = &mcp.tools {
+                    let matching: Vec<_> = entries
+                        .iter()
+                        .filter(|entry| crate::tool_policy::glob_matches(entry.name(), tool))
+                        .collect();
+                    if matching.is_empty()
+                        || matching.iter().any(|entry| {
+                            entry.entry().policy == crate::tool_policy::ToolPolicy::Deny
+                        })
+                    {
+                        return Err(format!(
+                            "{path}.call tool {tool:?} is not allowed by mcp grant {:?}",
+                            step.grant
+                        ));
+                    }
+                }
             }
             Ok(())
         }
@@ -4169,6 +4357,37 @@ pub struct WorkflowCallStep {
     /// CEL expression building that workflow's input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+}
+
+/// A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
+/// through a grant declared on `WorkflowSpec.grants`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CallStep {
+    /// Name of the grant in `WorkflowSpec.grants` to use.
+    pub grant: String,
+    /// HTTP method for an `http` grant (default `"GET"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// CEL expression evaluating to a path relative to `http.baseUrl`,
+    /// checked against `http.pathPrefixes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Optional request headers whose values are CEL expressions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// CEL expression evaluating to the HTTP request body (JSON or string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// MCP tool name for an `mcp` grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// CEL expression evaluating to a JSON object of arguments for an `mcp` grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+    /// Per-call timeout (default `30s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Duration>,
 }
 
 /// `Policy` spec (§6.1): Cedar text applied to the org or one project.
@@ -4359,5 +4578,214 @@ spec:
                 .unwrap();
         assert!(org_wide.project.is_none());
         assert!(serde_json::to_value(&org_wide).unwrap()["project"].is_null());
+    }
+
+    #[test]
+    fn webhook_verify_hmac_supports_legacy_and_parameterized_camel_case() {
+        let legacy: WebhookVerify = serde_json::from_value(json!({
+            "hmacSha256": { "secret": "orgs/seven30/webhooks/ci" }
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy,
+            WebhookVerify::HmacSha256 {
+                secret: "orgs/seven30/webhooks/ci".to_owned(),
+                header: None,
+                timestamp_header: None,
+                separator: None,
+                prefix: None,
+            }
+        );
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(
+            legacy_json,
+            json!({"hmacSha256": {"secret": "orgs/seven30/webhooks/ci"}})
+        );
+
+        let grafana: WebhookVerify = serde_json::from_value(json!({
+            "hmacSha256": {
+                "secret": "orgs/seven30/webhooks/grafana",
+                "header": "X-Grafana-Alerting-Signature",
+                "timestampHeader": "X-Grafana-Alerting-Timestamp",
+                "separator": ":",
+                "prefix": ""
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            grafana,
+            WebhookVerify::HmacSha256 {
+                secret: "orgs/seven30/webhooks/grafana".to_owned(),
+                header: Some("X-Grafana-Alerting-Signature".to_owned()),
+                timestamp_header: Some("X-Grafana-Alerting-Timestamp".to_owned()),
+                separator: Some(":".to_owned()),
+                prefix: Some(String::new()),
+            }
+        );
+        let grafana_json = serde_json::to_value(&grafana).unwrap();
+        assert_eq!(
+            grafana_json["hmacSha256"]["timestampHeader"],
+            "X-Grafana-Alerting-Timestamp"
+        );
+        assert_eq!(grafana_json["hmacSha256"]["prefix"], "");
+    }
+
+    #[test]
+    fn workflow_trigger_key_overlap_cooldown_and_batch_window_validate_and_collect_cel() {
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "triggers": [{
+                "subject": "daimyo.seven30.ext.grafana",
+                "filter": "event.data.status == \"firing\"",
+                "key": "event.data.commonLabels.alertname",
+                "onOverlap": "queue",
+                "cooldown": "30m",
+                "batchWindow": "45s",
+                "batchMaxEvents": 25,
+                "input": "{\"events\": events}"
+            }],
+            "steps": [{"id": "noop", "timer": {"duration": "1s"}}]
+        }))
+        .unwrap();
+        assert!(spec.validate().is_ok(), "{:?}", spec.validate());
+        assert_eq!(spec.triggers[0].on_overlap, Some(TriggerOverlap::Queue));
+        assert_eq!(spec.triggers[0].cooldown.unwrap().as_secs(), 30 * 60);
+        assert_eq!(spec.triggers[0].batch_window.unwrap().as_secs(), 45);
+        assert_eq!(spec.triggers[0].batch_max_events, Some(25));
+        assert_eq!(spec.triggers[0].max_batch_events(), 25);
+
+        let paths: Vec<_> = spec.cel_expressions().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(
+            paths,
+            vec!["triggers[0].filter", "triggers[0].input", "triggers[0].key",]
+        );
+
+        // batchMaxEvents == 0 is rejected.
+        let zero: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "triggers": [{
+                "subject": "daimyo.seven30.ext.grafana",
+                "batchWindow": "10s",
+                "batchMaxEvents": 0
+            }],
+            "steps": [{"id": "noop", "timer": {"duration": "1s"}}]
+        }))
+        .unwrap();
+        assert!(zero.validate().unwrap_err().contains("batchMaxEvents"));
+
+        // batchMaxEvents > 500 is rejected.
+        let too_high: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "triggers": [{
+                "subject": "daimyo.seven30.ext.grafana",
+                "batchWindow": "10s",
+                "batchMaxEvents": 501
+            }],
+            "steps": [{"id": "noop", "timer": {"duration": "1s"}}]
+        }))
+        .unwrap();
+        assert!(too_high.validate().unwrap_err().contains("batchMaxEvents"));
+    }
+
+    #[test]
+    fn workflow_call_step_validates_grants_and_collects_cel_expressions() {
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "grants": [
+                {
+                    "name": "gitlab",
+                    "http": {
+                        "baseUrl": "https://gitlab.example/api/v4",
+                        "pathPrefixes": ["/projects/1/issues"],
+                        "auth": {
+                            "secret": {
+                                "secret": {"path": "orgs/seven30/gitlab", "key": "token"},
+                                "header": {"name": "PRIVATE-TOKEN"}
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "clickstack",
+                    "mcp": {
+                        "url": "http://clickstack.svc:8080/mcp",
+                        "tools": ["search_logs"]
+                    }
+                }
+            ],
+            "steps": [
+                {
+                    "id": "fetch_logs",
+                    "call": {
+                        "grant": "clickstack",
+                        "tool": "search_logs",
+                        "arguments": "{\"query\": input.service}",
+                        "headers": {"X-Trace": "input.traceId"},
+                        "timeout": "15s"
+                    }
+                },
+                {
+                    "id": "post_issue",
+                    "call": {
+                        "grant": "gitlab",
+                        "method": "POST",
+                        "path": "\"/projects/1/issues\"",
+                        "headers": {"X-Idempotency": "input.key"},
+                        "body": "{\"title\": input.title}"
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(spec.validate().is_ok(), "{:?}", spec.validate());
+        let paths: Vec<_> = spec.cel_expressions().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "steps.fetch_logs.call.headers.X-Trace",
+                "steps.fetch_logs.call.arguments",
+                "steps.post_issue.call.path",
+                "steps.post_issue.call.headers.X-Idempotency",
+                "steps.post_issue.call.body",
+            ]
+        );
+
+        // Unknown grant is rejected.
+        let unknown: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "steps": [{"id": "c", "call": {"grant": "missing", "path": "\"/\""}}]
+        }))
+        .unwrap();
+        assert!(unknown.validate().unwrap_err().contains("unknown grant"));
+
+        // MCP grant without tool is rejected.
+        let missing_tool: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "grants": [{"name": "m", "mcp": {"url": "http://m.svc/mcp"}}],
+            "steps": [{"id": "c", "call": {"grant": "m"}}]
+        }))
+        .unwrap();
+        assert!(missing_tool.validate().unwrap_err().contains("tool"));
+
+        // MCP tool outside allowlist is rejected.
+        let disallowed_tool: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "grants": [{"name": "m", "mcp": {"url": "http://m.svc/mcp", "tools": ["allowed_tool"]}}],
+            "steps": [{"id": "c", "call": {"grant": "m", "tool": "forbidden_tool"}}]
+        }))
+        .unwrap();
+        assert!(
+            disallowed_tool
+                .validate()
+                .unwrap_err()
+                .contains("not allowed")
+        );
     }
 }

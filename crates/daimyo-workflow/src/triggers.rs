@@ -21,21 +21,23 @@ use std::time::Duration;
 
 use async_nats::jetstream::consumer::pull::Config as PullConfig;
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy};
+use chrono::Utc;
 use daimyo_store::log_wake::LogWake;
+use daimyo_store::workflow_trigger_batches::{self, EnqueueTriggerBatch};
 use daimyo_store::{agents, orgs, workflows};
-use daimyo_types::crd::{AgentSpec, WorkflowSpec};
+use daimyo_types::crd::{AgentSpec, MAX_BATCH_MAX_EVENTS, TriggerOverlap, WorkflowSpec};
 use daimyo_types::events::CloudEvent;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures::StreamExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::WorkflowAdmission;
-use crate::admission::AuthzSource;
+use crate::admission::{AuthzSource, StartTriggeredOutcome, TriggerKeyPolicy};
 use crate::engine::{WorkflowDeps, WorkflowEngine};
 use crate::launcher::CreateTaskRequest;
 use crate::view::StartWorkflow;
@@ -79,11 +81,21 @@ fn consumers(org: &OrgName) -> [(String, String, String, DeliverPolicy); 3] {
 }
 
 /// Consumes trigger and state events and starts tasks and workflow runs for them (§12.3, W6).
+///
+/// Keyed workflow triggers (`WorkflowTrigger.key`) enforce per-key overlap and
+/// cooldown policies atomically at admission time:
+/// - If a key is within its `cooldown` window, or if a run for the same key is
+///   still active and `onOverlap` is `skip` (the default), the duplicate event
+///   is logged and acknowledged so the queue keeps moving.
+/// - If a run for the same key is still active and `onOverlap` is `queue`, the
+///   message is left unacknowledged so JetStream redelivers it after `ack_wait`
+///   for retry once the active run reaches a terminal state.
 pub struct TriggerConsumer {
     deps: Arc<WorkflowDeps>,
     authz: Arc<dyn AuthzSource>,
     nats: daimyo_events::NatsRouter,
     backstop: Duration,
+    ack_wait: Duration,
 }
 
 impl TriggerConsumer {
@@ -98,12 +110,20 @@ impl TriggerConsumer {
             authz,
             nats,
             backstop: Duration::from_secs(5),
+            ack_wait: ACK_WAIT,
         }
     }
 
     /// Sets the interval for refreshing the org inventory, not NATS pulls.
     pub fn with_backstop(mut self, backstop: Duration) -> Self {
         self.backstop = backstop;
+        self
+    }
+
+    /// Sets the JetStream `ack_wait` used when creating pull consumers (tests
+    /// use a short wait to verify redelivery of `onOverlap: queue` messages).
+    pub fn with_ack_wait(mut self, ack_wait: Duration) -> Self {
+        self.ack_wait = ack_wait;
         self
     }
 
@@ -153,7 +173,8 @@ impl TriggerConsumer {
         }
     }
 
-    /// Pulls one batch from every stream of `org` and handles each message.
+    /// Pulls one batch from every stream of `org`, handles each message, and
+    /// flushes any due trigger batches for `org`.
     ///
     /// Returns how many messages were fetched; tests poll this until the count
     /// they published is reached.
@@ -173,7 +194,7 @@ impl TriggerConsumer {
                 filter_subject: filter,
                 deliver_policy: deliver,
                 ack_policy: AckPolicy::Explicit,
-                ack_wait: ACK_WAIT,
+                ack_wait: self.ack_wait,
                 max_deliver: MAX_DELIVER,
                 replay_policy: async_nats::jetstream::consumer::ReplayPolicy::Instant,
                 ..Default::default()
@@ -187,7 +208,220 @@ impl TriggerConsumer {
             };
             handled += self.drain(org, consumer).await;
         }
+        if let Err(err) = self.flush_due_batches(org).await {
+            warn!(org = %org, error = %err, "trigger batch flush failed");
+        }
         Ok(handled)
+    }
+
+    /// Claims and flushes due durable trigger batches for `org` (batches whose
+    /// `flush_at <= now` or whose `event_count` reached `batchMaxEvents`).
+    ///
+    /// Multi-replica safe: batches are claimed with `FOR UPDATE SKIP LOCKED`
+    /// and started with a deterministic `batch/<batch_id>/<workflow>`
+    /// idempotency key. Returns the number of workflow runs started.
+    pub async fn flush_due_batches(
+        &self,
+        org: &OrgName,
+    ) -> Result<usize, crate::error::TriggerError> {
+        let triggers = self.load_triggers(org).await;
+        self.flush_due_batches_with(org, &triggers).await
+    }
+
+    async fn flush_due_batches_with(
+        &self,
+        org: &OrgName,
+        triggers: &LoadedTriggers,
+    ) -> Result<usize, crate::error::TriggerError> {
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| crate::error::TriggerError::Messaging(err.to_string()))?;
+        let due = workflow_trigger_batches::claim_due_trigger_batches(
+            &mut tx,
+            org.as_str(),
+            Utc::now(),
+            MAX_BATCH_MAX_EVENTS as i32,
+            BATCH as i64,
+        )
+        .await
+        .map_err(|err| crate::error::TriggerError::Messaging(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| crate::error::TriggerError::Messaging(err.to_string()))?;
+
+        if due.is_empty() {
+            return Ok(0);
+        }
+
+        let admission = WorkflowAdmission::new(self.deps.clone(), self.authz.clone());
+        let mut started = 0;
+
+        for batch in due {
+            let Some((_, project, specs)) = triggers
+                .workflows
+                .iter()
+                .find(|(name, _, _)| *name == batch.workflow)
+            else {
+                warn!(
+                    org = %org,
+                    workflow = %batch.workflow,
+                    batch = %batch.id,
+                    "batched trigger workflow no longer exists; dropping batch"
+                );
+                continue;
+            };
+            let Some(trigger) = specs.get(batch.trigger_index as usize) else {
+                warn!(
+                    org = %org,
+                    workflow = %batch.workflow,
+                    trigger_index = batch.trigger_index,
+                    batch = %batch.id,
+                    "batched trigger index no longer exists; dropping batch"
+                );
+                continue;
+            };
+            let input = match batch_trigger_input(trigger, &batch) {
+                Ok(input) => input,
+                Err(err) => {
+                    warn!(
+                        org = %org,
+                        workflow = %batch.workflow,
+                        batch = %batch.id,
+                        error = %err,
+                        "batched trigger input evaluation failed; dropping batch"
+                    );
+                    continue;
+                }
+            };
+            let principal = Principal::Service {
+                org: org.clone(),
+                id: format!("trigger:{}", trigger.subject),
+            };
+            let key_policy = if trigger.key.is_some()
+                || trigger.cooldown.is_some()
+                || trigger.on_overlap.is_some()
+            {
+                Some(TriggerKeyPolicy {
+                    key: batch.trigger_key.clone(),
+                    cooldown: trigger.cooldown,
+                })
+            } else {
+                None
+            };
+            let idempotency_key = format!("batch/{}/{}", batch.id, batch.workflow);
+            match admission
+                .start_with_trigger_key(
+                    &principal,
+                    StartWorkflow {
+                        org: org.clone(),
+                        project: project.clone(),
+                        workflow: batch.workflow.clone(),
+                        input,
+                        idempotency_key: Some(idempotency_key),
+                        trigger: TriggerInfo::new(TriggerKind::Trigger, principal.sub()),
+                    },
+                    key_policy,
+                )
+                .await
+            {
+                Ok(StartTriggeredOutcome::Started(view)) => {
+                    info!(
+                        org = %org,
+                        workflow = %batch.workflow,
+                        batch = %batch.id,
+                        events = batch.event_count,
+                        run = %view.id,
+                        "batched workflow trigger started a workflow run"
+                    );
+                    started += 1;
+                }
+                Ok(StartTriggeredOutcome::InCooldown { cooldown_until }) => {
+                    info!(
+                        org = %org,
+                        workflow = %batch.workflow,
+                        batch = %batch.id,
+                        key = %batch.trigger_key,
+                        %cooldown_until,
+                        "batched workflow trigger skipped: trigger key is in cooldown"
+                    );
+                }
+                Ok(StartTriggeredOutcome::ActiveOverlap { active_run_id }) => {
+                    match trigger.on_overlap.unwrap_or_default() {
+                        TriggerOverlap::Skip => {
+                            info!(
+                                org = %org,
+                                workflow = %batch.workflow,
+                                batch = %batch.id,
+                                key = %batch.trigger_key,
+                                active_run = %active_run_id,
+                                "batched workflow trigger skipped: active run overlaps trigger key"
+                            );
+                        }
+                        TriggerOverlap::Queue => {
+                            info!(
+                                org = %org,
+                                workflow = %batch.workflow,
+                                batch = %batch.id,
+                                key = %batch.trigger_key,
+                                active_run = %active_run_id,
+                                "batched workflow trigger deferred: active run overlaps trigger key; requeueing batch"
+                            );
+                            if let Err(err) = self.requeue_batch(&batch).await {
+                                warn!(
+                                    org = %org,
+                                    workflow = %batch.workflow,
+                                    batch = %batch.id,
+                                    error = %err,
+                                    "failed to requeue deferred trigger batch"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(problem) if retryable(&problem) => {
+                    warn!(
+                        org = %org,
+                        workflow = %batch.workflow,
+                        batch = %batch.id,
+                        error = %problem.detail.unwrap_or(problem.title),
+                        "batched trigger admission transiently failed; requeueing batch"
+                    );
+                    if let Err(err) = self.requeue_batch(&batch).await {
+                        warn!(
+                            org = %org,
+                            workflow = %batch.workflow,
+                            batch = %batch.id,
+                            error = %err,
+                            "failed to requeue trigger batch after transient error"
+                        );
+                    }
+                }
+                Err(problem) => {
+                    warn!(
+                        org = %org,
+                        workflow = %batch.workflow,
+                        batch = %batch.id,
+                        error = %problem.detail.unwrap_or(problem.title),
+                        "batched workflow trigger failed; dropping batch"
+                    );
+                }
+            }
+        }
+        Ok(started)
+    }
+
+    async fn requeue_batch(
+        &self,
+        batch: &workflow_trigger_batches::WorkflowTriggerBatchRow,
+    ) -> Result<(), daimyo_store::StoreError> {
+        let mut tx = self.deps.store.engine_tx().await?;
+        let retry_at = Utc::now() + chrono::Duration::milliseconds(500);
+        workflow_trigger_batches::requeue_trigger_batch(&mut tx, batch, retry_at).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Messages the org's trigger consumers have not acknowledged yet, summed
@@ -321,9 +555,78 @@ impl TriggerConsumer {
         }
         // Workflow triggers next, with the message id keyed per workflow.
         let admission = WorkflowAdmission::new(self.deps.clone(), self.authz.clone());
+        let mut flush_now = false;
         for (name, project, specs) in &triggers.workflows {
-            for trigger in specs {
+            for (trigger_index, trigger) in specs.iter().enumerate() {
                 if !subject_matches(&trigger.subject, subject) {
+                    continue;
+                }
+                if !trigger_filter(&trigger.filter, &event) {
+                    continue;
+                }
+                if let Some(batch_window) = trigger.batch_window {
+                    let batch_key = match trigger_key(trigger, &event) {
+                        Ok(Some(policy)) => policy.key,
+                        Ok(None) => "default".to_owned(),
+                        Err(err) => {
+                            poison(&err);
+                            continue;
+                        }
+                    };
+                    let event_json = match serde_json::to_value(&event) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            poison(&err.to_string());
+                            continue;
+                        }
+                    };
+                    let max_events = trigger.max_batch_events();
+                    let now = Utc::now();
+                    let flush_at = now + batch_window.to_time_delta();
+                    let batch_id = ulid::Ulid::generate().to_string();
+                    let Ok(mut tx) = self.deps.store.engine_tx().await else {
+                        return false;
+                    };
+                    let row = match workflow_trigger_batches::enqueue_trigger_batch(
+                        &mut tx,
+                        &EnqueueTriggerBatch {
+                            id: &batch_id,
+                            org: org.as_str(),
+                            workflow: name,
+                            project: project.as_str(),
+                            trigger_index: trigger_index as i32,
+                            trigger_key: &batch_key,
+                            event: &event_json,
+                            now,
+                            flush_at,
+                            max_events: max_events as i32,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(row) => row,
+                        Err(err) => {
+                            warn!(
+                                org = %org,
+                                workflow = %name,
+                                error = %err,
+                                "failed to persist trigger batch event; leaving unacked"
+                            );
+                            return false;
+                        }
+                    };
+                    if let Err(err) = tx.commit().await {
+                        warn!(
+                            org = %org,
+                            workflow = %name,
+                            error = %err,
+                            "failed to commit trigger batch event; leaving unacked"
+                        );
+                        return false;
+                    }
+                    if row.event_count as u32 >= max_events {
+                        flush_now = true;
+                    }
                     continue;
                 }
                 let input = match trigger_input(trigger, &event) {
@@ -333,11 +636,15 @@ impl TriggerConsumer {
                         continue;
                     }
                 };
-                if !trigger_filter(&trigger.filter, &event) {
-                    continue;
-                }
+                let key_policy = match trigger_key(trigger, &event) {
+                    Ok(policy) => policy,
+                    Err(err) => {
+                        poison(&err);
+                        continue;
+                    }
+                };
                 let start = admission
-                    .start(
+                    .start_with_trigger_key(
                         &principal,
                         StartWorkflow {
                             org: org.clone(),
@@ -347,16 +654,52 @@ impl TriggerConsumer {
                             idempotency_key: Some(format!("{}/{name}", event.id)),
                             trigger: TriggerInfo::new(TriggerKind::Trigger, principal.sub()),
                         },
+                        key_policy,
                     )
                     .await;
                 match start {
-                    Ok(view) => {
+                    Ok(StartTriggeredOutcome::Started(view)) => {
                         info!(org = %org, workflow = %name, run = %view.id, "workflow trigger started a workflow run")
+                    }
+                    Ok(StartTriggeredOutcome::InCooldown { cooldown_until }) => {
+                        info!(
+                            org = %org,
+                            workflow = %name,
+                            event = %event.id,
+                            %cooldown_until,
+                            "workflow trigger skipped: trigger key is in cooldown"
+                        );
+                    }
+                    Ok(StartTriggeredOutcome::ActiveOverlap { active_run_id }) => {
+                        match trigger.on_overlap.unwrap_or_default() {
+                            TriggerOverlap::Skip => {
+                                info!(
+                                    org = %org,
+                                    workflow = %name,
+                                    event = %event.id,
+                                    active_run = %active_run_id,
+                                    "workflow trigger skipped: active run overlaps trigger key"
+                                );
+                            }
+                            TriggerOverlap::Queue => {
+                                info!(
+                                    org = %org,
+                                    workflow = %name,
+                                    event = %event.id,
+                                    active_run = %active_run_id,
+                                    "workflow trigger deferred: active run overlaps trigger key; leaving message unacked"
+                                );
+                                return false;
+                            }
+                        }
                     }
                     Err(problem) if retryable(&problem) => return false,
                     Err(problem) => poison(&problem.detail.unwrap_or(problem.title)),
                 }
             }
+        }
+        if flush_now && let Err(err) = self.flush_due_batches_with(org, triggers).await {
+            warn!(org = %org, error = %err, "early trigger batch flush failed");
         }
         // Event waits last: a matched wait flags its workflow run, and the
         // match is idempotent, so redelivery is safe.
@@ -513,6 +856,55 @@ fn trigger_input(
     eval_input(source, event)
 }
 
+/// Evaluates a workflow trigger's optional `key` CEL expression into a
+/// [`TriggerKeyPolicy`]. Rejects non-string or empty/whitespace-only keys.
+fn trigger_key(
+    trigger: &daimyo_types::crd::WorkflowTrigger,
+    event: &CloudEvent,
+) -> Result<Option<TriggerKeyPolicy>, String> {
+    let Some(source) = &trigger.key else {
+        return Ok(None);
+    };
+    let expr = daimyo_expr::Expr::compile(source).map_err(|err| err.to_string())?;
+    let value = expr
+        .eval(&event_scope(event), "trigger.key")
+        .map_err(|err| err.to_string())?;
+    match value {
+        Value::String(key) if !key.trim().is_empty() => Ok(Some(TriggerKeyPolicy {
+            key,
+            cooldown: trigger.cooldown,
+        })),
+        Value::String(_) => Err("trigger.key evaluated to an empty string".to_owned()),
+        other => Err(format!(
+            "trigger.key evaluated to {other}, expected a non-empty string"
+        )),
+    }
+}
+
+/// Evaluates a batched workflow trigger's input expression with `events` bound
+/// to the array of coalesced CloudEvent objects and `event` bound to the latest
+/// event. When `trigger.input` is absent, returns `{"key", "count", "events"}`.
+fn batch_trigger_input(
+    trigger: &daimyo_types::crd::WorkflowTrigger,
+    batch: &workflow_trigger_batches::WorkflowTriggerBatchRow,
+) -> Result<Value, String> {
+    let Some(source) = &trigger.input else {
+        return Ok(json!({
+            "key": batch.trigger_key,
+            "count": batch.event_count,
+            "events": batch.events,
+        }));
+    };
+    let mut scope = daimyo_expr::Scope::new();
+    if let Some(latest) = batch.events.as_array().and_then(|arr| arr.last()) {
+        scope = scope.with_event(latest.clone());
+    }
+    scope.add("events", batch.events.clone());
+    let expr = daimyo_expr::Expr::compile(source).map_err(|err| err.to_string())?;
+    expr.eval(&scope, "trigger.input")
+        .map_err(|err| err.to_string())
+}
+
 /// Evaluates one CEL input expression against the event.
 fn eval_input(source: &str, event: &CloudEvent) -> Result<Value, String> {
     let expr = daimyo_expr::Expr::compile(source).map_err(|err| err.to_string())?;
@@ -574,5 +966,82 @@ mod tests {
             &event
         ));
         assert!(!trigger_filter(&Some("event.data.".to_owned()), &event));
+    }
+
+    #[test]
+    fn trigger_key_evaluates_non_empty_string_and_rejects_invalid_values() {
+        let event = CloudEvent::new(
+            "/orgs/seven30/webhooks/grafana",
+            "daimyo.seven30.ext.grafana",
+            "daimyo.ext.v1",
+            0,
+            serde_json::json!({
+                "alertname": "HighLatency",
+                "empty": "   ",
+                "num": 42
+            }),
+        );
+        let mk = |key: Option<&str>| daimyo_types::crd::WorkflowTrigger {
+            subject: "daimyo.seven30.ext.grafana".to_owned(),
+            filter: None,
+            input: None,
+            key: key.map(str::to_owned),
+            on_overlap: None,
+            cooldown: Some(daimyo_types::crd::Duration::from_secs(600)),
+            batch_window: None,
+            batch_max_events: None,
+        };
+
+        assert_eq!(trigger_key(&mk(None), &event).unwrap(), None);
+
+        let policy = trigger_key(&mk(Some("event.data.alertname")), &event)
+            .unwrap()
+            .expect("key policy");
+        assert_eq!(policy.key, "HighLatency");
+        assert_eq!(policy.cooldown.unwrap().as_secs(), 600);
+
+        assert!(trigger_key(&mk(Some("event.data.empty")), &event).is_err());
+        assert!(trigger_key(&mk(Some("event.data.num")), &event).is_err());
+        assert!(trigger_key(&mk(Some("event.data.missing")), &event).is_err());
+    }
+
+    #[test]
+    fn batch_trigger_input_binds_events_and_latest_event_or_uses_default() {
+        let batch = workflow_trigger_batches::WorkflowTriggerBatchRow {
+            id: "01BATCH".to_owned(),
+            org: "seven30".to_owned(),
+            workflow: "inquest".to_owned(),
+            project: "inquest".to_owned(),
+            trigger_index: 0,
+            trigger_key: "HighCPU".to_owned(),
+            events: json!([
+                {"id": "e1", "data": {"host": "a"}},
+                {"id": "e2", "data": {"host": "b"}}
+            ]),
+            event_count: 2,
+            flush_at: Utc::now(),
+            created_at: Utc::now(),
+        };
+        let default_trigger = daimyo_types::crd::WorkflowTrigger {
+            subject: "daimyo.seven30.ext.grafana".to_owned(),
+            filter: None,
+            input: None,
+            key: None,
+            on_overlap: None,
+            cooldown: None,
+            batch_window: Some(daimyo_types::crd::Duration::from_secs(30)),
+            batch_max_events: None,
+        };
+        let default_out = batch_trigger_input(&default_trigger, &batch).unwrap();
+        assert_eq!(default_out["key"], "HighCPU");
+        assert_eq!(default_out["count"], 2);
+        assert_eq!(default_out["events"].as_array().unwrap().len(), 2);
+
+        let custom_trigger = daimyo_types::crd::WorkflowTrigger {
+            input: Some("{\"latestHost\": event.data.host, \"total\": size(events)}".to_owned()),
+            ..default_trigger
+        };
+        let custom_out = batch_trigger_input(&custom_trigger, &batch).unwrap();
+        assert_eq!(custom_out, json!({"latestHost": "b", "total": 2}));
     }
 }

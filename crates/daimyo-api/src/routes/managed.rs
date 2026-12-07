@@ -1343,6 +1343,9 @@ pub(crate) async fn write_workflow(
     )?;
     let typed: WorkflowSpec =
         serde_json::from_value(spec.clone()).map_err(|e| invalid(e.to_string()))?;
+    if !typed.grants.is_empty() {
+        secret_refs(state, &spec["grants"], &org_spec.secrets.openbao_path).await?;
+    }
     let live_project = store
         .get(namespace, "Project", project.as_str())
         .await?

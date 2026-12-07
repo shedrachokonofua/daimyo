@@ -1,0 +1,1015 @@
+//! Deterministic 0-LLM `call` step execution (`http` and `mcp` grants).
+//!
+//! Resolves the named grant on `WorkflowSpec.grants`, authenticates via
+//! [`daimyo_broker::SecretStore`], enforces `http.pathPrefixes` / `mcp.tools`,
+//! executes the HTTP or MCP JSON-RPC `tools/call` request directly via
+//! `reqwest` (no pod, no LLM), and returns structured JSON for `steps.<id>.output`.
+
+use std::borrow::Cow;
+use std::time::Duration;
+
+use daimyo_broker::SecretStore;
+use daimyo_expr::Scope;
+use daimyo_types::crd::{CallStep, GrantAuth, HttpGrant, McpGrant, WorkflowSpec};
+use daimyo_types::tool_policy::{ToolPolicy, glob_matches};
+use http::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::graph;
+
+/// Default timeout for a `call` step when neither `call.timeout` nor
+/// `step.timeout` is set.
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Upper bound on response bytes read from an upstream `call` step (2 MiB).
+pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum error snippet length included in a failed step's error message.
+const ERROR_SNIPPET_BYTES: usize = 512;
+
+/// MCP Streamable HTTP protocol version header value.
+const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Builds the default `reqwest::Client` for `call` steps, with automatic HTTP
+/// redirects disabled so upstreams cannot redirect outside grant `baseUrl` /
+/// `pathPrefixes` or leak injected credentials.
+pub fn default_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("call step reqwest client builds")
+}
+
+/// Recorded input metadata and structured output of one completed `call` step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallExecution {
+    /// Non-sensitive summary recorded in `workflow_steps.input`.
+    pub input: Value,
+    /// Structured result stored in `workflow_steps.output`.
+    pub output: Value,
+}
+
+/// Executes one `call` step against its declared `http` or `mcp` grant.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute(
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+    org_openbao_path: Option<&str>,
+    spec: &WorkflowSpec,
+    call: &CallStep,
+    step_timeout: Option<daimyo_types::crd::Duration>,
+    scope: &Scope,
+    step_path: &str,
+) -> Result<CallExecution, String> {
+    let grant = spec
+        .grants
+        .iter()
+        .find(|grant| grant.name == call.grant)
+        .ok_or_else(|| format!("{step_path}.call references unknown grant {:?}", call.grant))?;
+
+    let timeout = call
+        .timeout
+        .or(step_timeout)
+        .map(|duration| duration.to_std())
+        .unwrap_or(DEFAULT_CALL_TIMEOUT);
+
+    match (&grant.http, &grant.mcp) {
+        (Some(http_grant), None) => {
+            execute_http(
+                http,
+                secrets,
+                org_openbao_path,
+                http_grant,
+                call,
+                timeout,
+                scope,
+                step_path,
+            )
+            .await
+        }
+        (None, Some(mcp_grant)) => {
+            execute_mcp(
+                http,
+                secrets,
+                org_openbao_path,
+                mcp_grant,
+                call,
+                timeout,
+                scope,
+                step_path,
+            )
+            .await
+        }
+        _ => Err(format!(
+            "{step_path}.call grant {:?} must declare exactly one of `http` or `mcp`",
+            call.grant
+        )),
+    }
+}
+
+/// Executes an `http` grant call step.
+#[allow(clippy::too_many_arguments)]
+async fn execute_http(
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+    org_openbao_path: Option<&str>,
+    grant: &HttpGrant,
+    call: &CallStep,
+    timeout: Duration,
+    scope: &Scope,
+    step_path: &str,
+) -> Result<CallExecution, String> {
+    let method_str = call.method.as_deref().unwrap_or("GET").trim();
+    let method = reqwest::Method::from_bytes(method_str.to_ascii_uppercase().as_bytes())
+        .map_err(|err| format!("{step_path}.call.method {method_str:?} is invalid: {err}"))?;
+
+    let raw_path = match &call.path {
+        Some(expr) => graph::eval_string(expr, scope, &format!("{step_path}.call.path"))?,
+        None => "/".to_owned(),
+    };
+    let (normalized_path, query) = check_http_path(&raw_path, &grant.path_prefixes)?;
+    let url = join_base_url(&grant.base_url, &normalized_path, query.as_deref())?;
+
+    let auth = resolve_auth(secrets, org_openbao_path, grant.auth.as_ref(), &call.grant).await?;
+    let mut headers = eval_headers(&call.headers, scope, step_path, auth.as_ref())?;
+    if let Some((auth_name, auth_value)) = auth {
+        headers.insert(auth_name, auth_value);
+    }
+
+    let mut request = http.request(method.clone(), url).timeout(timeout);
+    if let Some(body_expr) = &call.body {
+        let evaluated = graph::eval_input(body_expr, scope, &format!("{step_path}.call.body"))?;
+        match evaluated {
+            Value::String(text) => {
+                if !headers.contains_key(CONTENT_TYPE) {
+                    headers.insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    );
+                }
+                request = request.body(text);
+            }
+            other => {
+                let bytes = serde_json::to_vec(&other)
+                    .map_err(|err| format!("{step_path}.call.body failed to serialize: {err}"))?;
+                if !headers.contains_key(CONTENT_TYPE) {
+                    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                }
+                request = request.body(bytes);
+            }
+        }
+    }
+    request = request.headers(headers);
+
+    let response = request.send().await.map_err(|err| {
+        format!(
+            "http call {} {} on grant {:?} failed: {err}",
+            method, normalized_path, call.grant
+        )
+    })?;
+    let status = response.status();
+    let bytes = read_bounded_body(response).await?;
+
+    if !status.is_success() {
+        let lossy = String::from_utf8_lossy(&bytes);
+        let snippet = truncate_utf8(&lossy, ERROR_SNIPPET_BYTES);
+        return Err(format!(
+            "http call {} {} on grant {:?} returned status {}: {}",
+            method,
+            normalized_path,
+            call.grant,
+            status.as_u16(),
+            snippet
+        ));
+    }
+
+    let output = if !bytes.is_empty()
+        && let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
+    {
+        parsed
+    } else {
+        json!({
+            "status": status.as_u16(),
+            "body": String::from_utf8_lossy(&bytes).into_owned(),
+        })
+    };
+
+    let recorded_path = match &query {
+        Some(q) => format!("{normalized_path}?{q}"),
+        None => normalized_path,
+    };
+    Ok(CallExecution {
+        input: json!({
+            "grant": call.grant,
+            "method": method.as_str(),
+            "path": recorded_path,
+        }),
+        output,
+    })
+}
+
+/// Executes an `mcp` grant `tools/call` step.
+#[allow(clippy::too_many_arguments)]
+async fn execute_mcp(
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+    org_openbao_path: Option<&str>,
+    grant: &McpGrant,
+    call: &CallStep,
+    timeout: Duration,
+    scope: &Scope,
+    step_path: &str,
+) -> Result<CallExecution, String> {
+    let tool = call
+        .tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "{step_path}.call requires a non-empty `tool` for mcp grant {:?}",
+                call.grant
+            )
+        })?;
+
+    check_mcp_tool_allowed(grant, tool, &call.grant)?;
+
+    let arguments = match &call.arguments {
+        Some(expr) => {
+            let value = graph::eval_input(expr, scope, &format!("{step_path}.call.arguments"))?;
+            if !value.is_object() {
+                return Err(format!(
+                    "{step_path}.call.arguments evaluated to {value}, expected a JSON object"
+                ));
+            }
+            value
+        }
+        None => Value::Object(Default::default()),
+    };
+
+    let auth = resolve_auth(secrets, org_openbao_path, grant.auth.as_ref(), &call.grant).await?;
+    let mut headers = eval_headers(&call.headers, scope, step_path, auth.as_ref())?;
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers
+        .entry(ACCEPT)
+        .or_insert_with(|| HeaderValue::from_static("application/json, text/event-stream"));
+    headers
+        .entry(HeaderName::from_static("mcp-protocol-version"))
+        .or_insert_with(|| HeaderValue::from_static(MCP_PROTOCOL_VERSION));
+    if let Some((auth_name, auth_value)) = auth {
+        headers.insert(auth_name, auth_value);
+    }
+
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": arguments,
+        }
+    });
+
+    let response = http
+        .post(grant.url.clone())
+        .timeout(timeout)
+        .headers(headers)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| {
+            format!(
+                "mcp tools/call {tool:?} on grant {:?} failed: {err}",
+                call.grant
+            )
+        })?;
+
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bytes = read_bounded_body(response).await?;
+
+    if !status.is_success() {
+        let lossy = String::from_utf8_lossy(&bytes);
+        let snippet = truncate_utf8(&lossy, ERROR_SNIPPET_BYTES);
+        return Err(format!(
+            "mcp tools/call {tool:?} on grant {:?} returned status {}: {}",
+            call.grant,
+            status.as_u16(),
+            snippet
+        ));
+    }
+
+    let envelope = parse_mcp_response(&content_type, &bytes).ok_or_else(|| {
+        format!(
+            "mcp tools/call {tool:?} on grant {:?} returned an unparseable response",
+            call.grant
+        )
+    })?;
+
+    if let Some(err) = envelope.get("error").filter(|value| !value.is_null()) {
+        return Err(format!(
+            "mcp tools/call {tool:?} on grant {:?} returned JSON-RPC error: {}",
+            call.grant,
+            truncate_utf8(&err.to_string(), ERROR_SNIPPET_BYTES)
+        ));
+    }
+
+    let result = envelope.get("result").cloned().unwrap_or(envelope);
+    if result.get("isError") == Some(&Value::Bool(true)) {
+        let detail = result
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| result.to_string());
+        return Err(format!(
+            "mcp tool {tool:?} on grant {:?} returned isError=true: {}",
+            call.grant,
+            truncate_utf8(&detail, ERROR_SNIPPET_BYTES)
+        ));
+    }
+
+    Ok(CallExecution {
+        input: json!({
+            "grant": call.grant,
+            "tool": tool,
+            "arguments": arguments,
+        }),
+        output: result,
+    })
+}
+
+/// Checks `mcp_grant.tools` allowlist and deny policies for `tool`.
+fn check_mcp_tool_allowed(grant: &McpGrant, tool: &str, grant_name: &str) -> Result<(), String> {
+    let Some(entries) = &grant.tools else {
+        return Ok(());
+    };
+    let matching: Vec<_> = entries
+        .iter()
+        .filter(|entry| glob_matches(entry.name(), tool))
+        .collect();
+    if matching.is_empty()
+        || matching
+            .iter()
+            .any(|entry| entry.entry().policy == ToolPolicy::Deny)
+    {
+        return Err(format!(
+            "mcp tool {tool:?} is not allowed by grant {grant_name:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves a grant's optional authentication into a sensitive HTTP header pair.
+async fn resolve_auth(
+    secrets: &dyn SecretStore,
+    org_openbao_path: Option<&str>,
+    auth: Option<&GrantAuth>,
+    grant_name: &str,
+) -> Result<Option<(HeaderName, HeaderValue)>, String> {
+    let Some(auth) = auth else {
+        return Ok(None);
+    };
+    match auth {
+        GrantAuth::Secret {
+            secret,
+            header,
+            prefix,
+        } => {
+            if let Some(org_prefix) = org_openbao_path {
+                secret.check_in_org(org_prefix).map_err(|reason| {
+                    format!("grant {grant_name:?} secret path is outside org scope: {reason}")
+                })?;
+            }
+            let secret_val = secrets
+                .read(&secret.path, &secret.key)
+                .await
+                .map_err(|_| format!("failed to read secret for grant {grant_name:?}"))?;
+            let header_name = HeaderName::from_bytes(header.name.to_ascii_lowercase().as_bytes())
+                .map_err(|_| {
+                format!(
+                    "grant {grant_name:?} auth header name {:?} is invalid",
+                    header.name
+                )
+            })?;
+            let formatted = match prefix.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                Some(prefix) => format!("{prefix} {}", secret_val.expose()),
+                None => secret_val.expose().to_owned(),
+            };
+            let mut header_value = HeaderValue::from_str(&formatted).map_err(|_| {
+                format!("grant {grant_name:?} secret contains invalid HTTP header bytes")
+            })?;
+            header_value.set_sensitive(true);
+            Ok(Some((header_name, header_value)))
+        }
+        GrantAuth::TaskToken { .. } | GrantAuth::Gitlab {} => Err(format!(
+            "grant {grant_name:?} uses auth unsupported by workflow call steps (only `secret` or unauthenticated grants are supported)"
+        )),
+    }
+}
+
+/// Evaluates step-level CEL header expressions, refusing any attempt to
+/// override the grant's authentication header.
+fn eval_headers(
+    headers: &std::collections::BTreeMap<String, String>,
+    scope: &Scope,
+    step_path: &str,
+    auth: Option<&(HeaderName, HeaderValue)>,
+) -> Result<HeaderMap, String> {
+    let mut map = HeaderMap::new();
+    for (name, expr) in headers {
+        let header_name = HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes())
+            .map_err(|_| format!("{step_path}.call.headers.{name:?} is not a valid header name"))?;
+        if let Some((auth_name, _)) = auth
+            && header_name == *auth_name
+        {
+            return Err(format!(
+                "{step_path}.call.headers cannot override grant auth header {name:?}"
+            ));
+        }
+        let value_str =
+            graph::eval_string(expr, scope, &format!("{step_path}.call.headers.{name}"))?;
+        let header_value = HeaderValue::from_str(&value_str).map_err(|_| {
+            format!("{step_path}.call.headers.{name:?} evaluated to an invalid header value")
+        })?;
+        map.insert(header_name, header_value);
+    }
+    Ok(map)
+}
+
+/// Validates and normalizes `path_and_query` and checks it against `path_prefixes`
+/// using segment-boundary prefix matching (matching `daimyo-sidecar`'s `PathRule::Http`).
+pub fn check_http_path(
+    path_and_query: &str,
+    path_prefixes: &[String],
+) -> Result<(String, Option<String>), String> {
+    if path_and_query.is_empty()
+        || !path_and_query.starts_with('/')
+        || path_and_query.starts_with("//")
+        || path_and_query
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '#')
+    {
+        return Err(format!(
+            "call path {path_and_query:?} must be a relative path starting with a single '/'"
+        ));
+    }
+    let (raw_path, query) = match path_and_query.split_once('?') {
+        Some((path, query)) => (path, Some(query.to_owned())),
+        None => (path_and_query, None),
+    };
+    let normalized = normalize_path(raw_path).ok_or_else(|| {
+        format!("call path {path_and_query:?} contains a disallowed parent traversal segment")
+    })?;
+    if path_prefixes.is_empty()
+        || !path_prefixes
+            .iter()
+            .any(|allowed| within_prefix(&normalized, allowed))
+    {
+        return Err(format!(
+            "call path {normalized:?} is outside the grant's allowed pathPrefixes"
+        ));
+    }
+    Ok((normalized, query))
+}
+
+/// Joins a normalized relative path (and optional query) onto `base_url`,
+/// preserving any base path prefix on `base_url` (e.g. `/api/v4`) as well as
+/// percent-encoded path segments (e.g. `seven30%2Fbrink`).
+pub fn join_base_url(
+    base_url: &Url,
+    normalized_path: &str,
+    query: Option<&str>,
+) -> Result<Url, String> {
+    let mut url = base_url.clone();
+    let base_path = url.path().trim_end_matches('/');
+    let full_path = format!("{base_path}{normalized_path}");
+    url.set_path(&full_path);
+    url.set_query(query);
+    Ok(url)
+}
+
+/// Normalizes a path starting with `/`: drops empty and `.` segments, rejects
+/// any segment whose percent-decoded form contains `..` across `/` or `\`, and
+/// preserves original percent-encoding and trailing `/`.
+fn normalize_path(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut normalized = String::with_capacity(path.len());
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        let decoded = percent_decode(segment);
+        if decoded.split(['/', '\\']).any(|part| part == "..") {
+            return None;
+        }
+        if decoded == "." {
+            continue;
+        }
+        normalized.push('/');
+        normalized.push_str(segment);
+    }
+    if normalized.is_empty() || path.ends_with('/') {
+        normalized.push('/');
+    }
+    Some(normalized)
+}
+
+/// Percent-decodes `segment`; malformed escapes are left as-is.
+fn percent_decode(segment: &str) -> Cow<'_, str> {
+    if !segment.contains('%') {
+        return Cow::Borrowed(segment);
+    }
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    Cow::Owned(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+/// Whether `path` equals `prefix` or lies beneath it on a segment boundary
+/// (so `/allowed` permits `/allowed/x` but not `/allowedX`).
+fn within_prefix(path: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    prefix.is_empty()
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Reads a response body up to [`MAX_RESPONSE_BYTES`].
+async fn read_bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("failed reading response body: {err}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "call response exceeded the {MAX_RESPONSE_BYTES}-byte limit"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Parses an MCP Streamable HTTP response, supporting both `application/json`
+/// and `text/event-stream` (`data:` SSE messages).
+fn parse_mcp_response(content_type: &str, bytes: &[u8]) -> Option<Value> {
+    if !content_type.contains("text/event-stream")
+        && let Ok(val) = serde_json::from_slice::<Value>(bytes)
+    {
+        return Some(val);
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut last_json = None;
+    let mut data_buf = String::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if !data_buf.is_empty() {
+                if let Ok(val) = serde_json::from_str::<Value>(&data_buf) {
+                    if val.get("result").is_some() || val.get("error").is_some() {
+                        return Some(val);
+                    }
+                    last_json = Some(val);
+                }
+                data_buf.clear();
+            }
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            if !data_buf.is_empty() {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(rest.trim_start());
+        }
+    }
+    if !data_buf.is_empty()
+        && let Ok(val) = serde_json::from_str::<Value>(&data_buf)
+    {
+        return Some(val);
+    }
+    last_json
+}
+
+/// Truncates `text` to at most `max_bytes` on a UTF-8 character boundary.
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daimyo_broker::StaticSecrets;
+    use daimyo_types::crd::{GrantSpec, HeaderRef, SecretRef};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn path_prefix_enforcement_blocks_traversal_and_partial_segments() {
+        let prefixes = vec!["/projects/seven30%2Fbrink/issues".to_owned()];
+
+        let (norm, query) =
+            check_http_path("/projects/seven30%2Fbrink/issues?state=opened", &prefixes).unwrap();
+        assert_eq!(norm, "/projects/seven30%2Fbrink/issues");
+        assert_eq!(query.as_deref(), Some("state=opened"));
+
+        let (norm, _) =
+            check_http_path("/projects/seven30%2Fbrink/issues/42/notes", &prefixes).unwrap();
+        assert_eq!(norm, "/projects/seven30%2Fbrink/issues/42/notes");
+
+        // Segment boundary enforcement.
+        assert!(check_http_path("/projects/seven30%2Fbrink/issues_evil", &prefixes).is_err());
+        // Path traversal enforcement (plain and percent-encoded).
+        assert!(check_http_path("/projects/seven30%2Fbrink/issues/../members", &prefixes).is_err());
+        assert!(
+            check_http_path("/projects/seven30%2Fbrink/issues/%2e%2e/members", &prefixes).is_err()
+        );
+        // Scheme/authority smuggling.
+        assert!(
+            check_http_path("//evil.example/projects/seven30%2Fbrink/issues", &prefixes).is_err()
+        );
+        assert!(check_http_path("https://evil.example/issues", &prefixes).is_err());
+        // Empty pathPrefixes fails closed.
+        assert!(check_http_path("/anything", &[]).is_err());
+    }
+
+    #[test]
+    fn join_base_url_preserves_base_path_and_percent_encoding() {
+        let base = Url::parse("https://gitlab.example/api/v4").unwrap();
+        let joined = join_base_url(
+            &base,
+            "/projects/seven30%2Fbrink/issues",
+            Some("state=opened"),
+        )
+        .unwrap();
+        assert_eq!(
+            joined.as_str(),
+            "https://gitlab.example/api/v4/projects/seven30%2Fbrink/issues?state=opened"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_call_step_executes_with_secret_auth_and_parses_json_and_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/seven30%2Fbrink/issues"))
+            .and(query_param("dry_run", "false"))
+            .and(header("authorization", "Bearer glpat-secret-value"))
+            .and(header("x-trace", "trace-123"))
+            .and(body_json(
+                json!({"title": "Alert: HighCPU", "description": "\\/close"}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(json!({"iid": 77, "url": "https://gitlab.example/issues/77"})),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/seven30%2Fbrink/issues/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok-plain-text"))
+            .mount(&server)
+            .await;
+
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "grants": [{
+                "name": "gitlab",
+                "http": {
+                    "baseUrl": format!("{}/api/v4", server.uri()),
+                    "pathPrefixes": ["/projects/seven30%2Fbrink/issues"],
+                    "auth": {
+                        "secret": {
+                            "secret": {"path": "orgs/seven30/gitlab", "key": "token"},
+                            "header": {"name": "Authorization"},
+                            "prefix": "Bearer"
+                        }
+                    }
+                }
+            }],
+            "steps": [{"id": "noop", "timer": {"duration": "1s"}}]
+        }))
+        .unwrap();
+
+        let secrets =
+            StaticSecrets::new().insert("orgs/seven30/gitlab", "token", "glpat-secret-value");
+        let client = default_http_client();
+        let scope = Scope::new().with_input(json!({
+            "alert": "HighCPU",
+            "body": "/close",
+            "trace": "trace-123"
+        }));
+
+        // JSON POST response
+        let post_call = CallStep {
+            grant: "gitlab".to_owned(),
+            method: Some("POST".to_owned()),
+            path: Some("\"/projects/seven30%2Fbrink/issues?dry_run=false\"".to_owned()),
+            headers: [("X-Trace".to_owned(), "input.trace".to_owned())]
+                .into_iter()
+                .collect(),
+            body: Some(
+                "{\"title\": \"Alert: \" + input.alert, \"description\": sanitize_markdown(input.body)}"
+                    .to_owned(),
+            ),
+            tool: None,
+            arguments: None,
+            timeout: Some(daimyo_types::crd::Duration::from_secs(10)),
+        };
+        let res = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &spec,
+            &post_call,
+            None,
+            &scope,
+            "steps.file_issue",
+        )
+        .await
+        .expect("JSON HTTP call succeeds");
+        assert_eq!(res.output["iid"], 77);
+        assert!(
+            !res.input.to_string().contains("glpat-secret-value"),
+            "secrets must never appear in recorded step input"
+        );
+
+        // Plain-text GET response wraps as {"status", "body"}
+        let text_call = CallStep {
+            grant: "gitlab".to_owned(),
+            method: None,
+            path: Some("\"/projects/seven30%2Fbrink/issues/health\"".to_owned()),
+            headers: Default::default(),
+            body: None,
+            tool: None,
+            arguments: None,
+            timeout: None,
+        };
+        let res = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &spec,
+            &text_call,
+            None,
+            &scope,
+            "steps.health",
+        )
+        .await
+        .expect("plain-text HTTP call succeeds");
+        assert_eq!(res.output, json!({"status": 200, "body": "ok-plain-text"}));
+
+        // Forbidden path prefix is rejected before any HTTP call
+        let bad_path = CallStep {
+            grant: "gitlab".to_owned(),
+            method: Some("GET".to_owned()),
+            path: Some("\"/projects/other/members\"".to_owned()),
+            headers: Default::default(),
+            body: None,
+            tool: None,
+            arguments: None,
+            timeout: None,
+        };
+        let err = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &spec,
+            &bad_path,
+            None,
+            &scope,
+            "steps.forbidden",
+        )
+        .await
+        .expect_err("forbidden path must be refused");
+        assert!(err.contains("pathPrefixes"), "{err}");
+
+        // Attempt to override grant auth header is refused
+        let spoof_auth = CallStep {
+            grant: "gitlab".to_owned(),
+            method: Some("GET".to_owned()),
+            path: Some("\"/projects/seven30%2Fbrink/issues/health\"".to_owned()),
+            headers: [("authorization".to_owned(), "\"Bearer evil\"".to_owned())]
+                .into_iter()
+                .collect(),
+            body: None,
+            tool: None,
+            arguments: None,
+            timeout: None,
+        };
+        let err = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &spec,
+            &spoof_auth,
+            None,
+            &scope,
+            "steps.spoof",
+        )
+        .await
+        .expect_err("overriding auth header must be refused");
+        assert!(err.contains("override"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mcp_call_step_executes_tools_call_over_json_and_sse() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("x-api-key", "mcp-secret-token"))
+            .and(body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "clickstack_search",
+                    "arguments": {"service": "checkout", "limit": 5}
+                }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "content": [{"type": "text", "text": "found 2 errors"}],
+                    "structuredContent": {"count": 2},
+                    "isError": false
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/mcp-sse"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"sse-ok\"}]}}\n\n",
+                "text/event-stream",
+            ))
+            .mount(&server)
+            .await;
+
+        let spec = WorkflowSpec {
+            project: "inquest".parse().unwrap(),
+            input: daimyo_types::crd::WorkflowInput {
+                schema: json!({"type": "object"}).into(),
+            },
+            triggers: Vec::new(),
+            schedules: Vec::new(),
+            timeout: None,
+            grants: vec![
+                GrantSpec {
+                    name: "clickstack".to_owned(),
+                    model: None,
+                    git: None,
+                    http: None,
+                    mcp: Some(McpGrant {
+                        url: Url::parse(&format!("{}/mcp", server.uri())).unwrap(),
+                        auth: Some(GrantAuth::Secret {
+                            secret: SecretRef {
+                                path: "orgs/seven30/clickstack".to_owned(),
+                                key: "token".to_owned(),
+                            },
+                            header: HeaderRef {
+                                name: "X-Api-Key".to_owned(),
+                            },
+                            prefix: None,
+                        }),
+                        tools: Some(vec!["clickstack_*".into()]),
+                        files: None,
+                    }),
+                    s3: None,
+                    tunnel: None,
+                    kubernetes: None,
+                },
+                GrantSpec {
+                    name: "sse_mcp".to_owned(),
+                    model: None,
+                    git: None,
+                    http: None,
+                    mcp: Some(McpGrant {
+                        url: Url::parse(&format!("{}/mcp-sse", server.uri())).unwrap(),
+                        auth: None,
+                        tools: None,
+                        files: None,
+                    }),
+                    s3: None,
+                    tunnel: None,
+                    kubernetes: None,
+                },
+            ],
+            steps: Vec::new(),
+            script: None,
+        };
+
+        let secrets =
+            StaticSecrets::new().insert("orgs/seven30/clickstack", "token", "mcp-secret-token");
+        let client = default_http_client();
+        let scope = Scope::new().with_input(json!({"svc": "checkout"}));
+
+        let call = CallStep {
+            grant: "clickstack".to_owned(),
+            method: None,
+            path: None,
+            headers: Default::default(),
+            body: None,
+            tool: Some("clickstack_search".to_owned()),
+            arguments: Some("{\"service\": input.svc, \"limit\": 5}".to_owned()),
+            timeout: None,
+        };
+        let res = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &spec,
+            &call,
+            None,
+            &scope,
+            "steps.query",
+        )
+        .await
+        .expect("MCP JSON tools/call succeeds");
+        assert_eq!(res.output["structuredContent"]["count"], 2);
+        assert_eq!(res.output["content"][0]["text"], "found 2 errors");
+
+        // SSE response also parses cleanly.
+        let sse_call = CallStep {
+            grant: "sse_mcp".to_owned(),
+            method: None,
+            path: None,
+            headers: Default::default(),
+            body: None,
+            tool: Some("ping".to_owned()),
+            arguments: None,
+            timeout: None,
+        };
+        let sse_res = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &spec,
+            &sse_call,
+            None,
+            &scope,
+            "steps.sse",
+        )
+        .await
+        .expect("MCP SSE tools/call succeeds");
+        assert_eq!(sse_res.output["content"][0]["text"], "sse-ok");
+
+        // Disallowed tool fails at runtime too.
+        let disallowed = CallStep {
+            grant: "clickstack".to_owned(),
+            method: None,
+            path: None,
+            headers: Default::default(),
+            body: None,
+            tool: Some("delete_everything".to_owned()),
+            arguments: None,
+            timeout: None,
+        };
+        let err = execute(
+            &client,
+            &secrets,
+            Some("orgs/seven30"),
+            &spec,
+            &disallowed,
+            None,
+            &scope,
+            "steps.bad_tool",
+        )
+        .await
+        .expect_err("disallowed MCP tool must fail");
+        assert!(err.contains("not allowed"), "{err}");
+    }
+}

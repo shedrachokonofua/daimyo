@@ -21,6 +21,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
+use axum::http::header::HeaderName;
 use axum::response::{IntoResponse, Response};
 use daimyo_types::crd::WebhookVerify;
 use daimyo_types::events::{CloudEvent, EXT_EVENT_V1};
@@ -181,21 +182,46 @@ pub async fn verify(
                 .or_else(|| headers.get("x-gitlab-event-uuid"))
                 .map(|delivery| hex::encode(Sha256::digest(delivery.as_bytes()))))
         }
-        WebhookVerify::HmacSha256 { secret } => {
+        WebhookVerify::HmacSha256 {
+            secret,
+            header,
+            timestamp_header,
+            separator,
+            prefix,
+        } => {
             let expected = secrets.read(secret, "token").await.map_err(|_| denied())?;
+            let sig_header_name = HeaderName::from_bytes(
+                header
+                    .as_deref()
+                    .unwrap_or("x-daimyo-signature")
+                    .to_ascii_lowercase()
+                    .as_bytes(),
+            )
+            .map_err(|_| denied())?;
+            let ts_header_name = HeaderName::from_bytes(
+                timestamp_header
+                    .as_deref()
+                    .unwrap_or("x-daimyo-timestamp")
+                    .to_ascii_lowercase()
+                    .as_bytes(),
+            )
+            .map_err(|_| denied())?;
+            let sep = separator.as_deref().unwrap_or(".");
+            let pfx = prefix.as_deref().unwrap_or("sha256=");
+
             let timestamp = headers
-                .get("x-daimyo-timestamp")
+                .get(&ts_header_name)
                 .and_then(|value| value.to_str().ok())
                 .ok_or_else(denied)?;
             let presented = headers
-                .get("x-daimyo-signature")
+                .get(&sig_header_name)
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("sha256="))
+                .and_then(|value| value.strip_prefix(pfx))
                 .and_then(|value| hex::decode(value).ok())
                 .ok_or_else(denied)?;
             let computed = hmac_sha256(
                 expected.expose().as_bytes(),
-                &[timestamp.as_bytes(), b".", body],
+                &[timestamp.as_bytes(), sep.as_bytes(), body],
             );
             if !constant_time_eq(&presented, &computed) {
                 return Err(denied());
@@ -299,6 +325,20 @@ mod tests {
     fn hmac_hook() -> WebhookVerify {
         WebhookVerify::HmacSha256 {
             secret: "orgs/seven30/webhooks/ci".to_owned(),
+            header: None,
+            timestamp_header: None,
+            separator: None,
+            prefix: None,
+        }
+    }
+
+    fn grafana_hmac_hook() -> WebhookVerify {
+        WebhookVerify::HmacSha256 {
+            secret: "orgs/seven30/webhooks/grafana".to_owned(),
+            header: Some("X-Grafana-Alerting-Signature".to_owned()),
+            timestamp_header: Some("X-Grafana-Alerting-Timestamp".to_owned()),
+            separator: Some(":".to_owned()),
+            prefix: Some(String::new()),
         }
     }
 
@@ -306,6 +346,7 @@ mod tests {
         StaticSecrets::new()
             .insert("orgs/seven30/webhooks/gitlab", "token", "s3cret")
             .insert("orgs/seven30/webhooks/ci", "token", "hmac-key")
+            .insert("orgs/seven30/webhooks/grafana", "token", "grafana-key")
     }
 
     #[tokio::test]
@@ -426,5 +467,87 @@ mod tests {
             .expect_err("a timestamp outside the tolerance is refused");
             assert!(matches!(refused.kind, ProblemKind::Unauthenticated));
         }
+    }
+
+    #[tokio::test]
+    async fn parameterized_grafana_hmac_verifies_and_rejects_mismatches() {
+        let secrets = secrets();
+        let body = br#"{"status":"firing","alerts":[{"labels":{"alertname":"HighLatency"}}]}"#;
+        let hook = grafana_hmac_hook();
+
+        let ts = NOW.to_string();
+        let mac = hex::encode(hmac_sha256(b"grafana-key", &[ts.as_bytes(), b":", body]));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-grafana-alerting-timestamp", ts.parse().unwrap());
+        headers.insert("x-grafana-alerting-signature", mac.parse().unwrap());
+
+        let delivery = verify(&hook, &secrets, &headers, body, NOW)
+            .await
+            .expect("valid Grafana 13.2 HMAC verifies");
+        assert_eq!(delivery, Some(mac.clone()));
+
+        // Prefixing sha256= must fail when prefix is explicitly "".
+        let mut with_prefix = headers.clone();
+        with_prefix.insert(
+            "x-grafana-alerting-signature",
+            format!("sha256={mac}").parse().unwrap(),
+        );
+        assert!(
+            verify(&hook, &secrets, &with_prefix, body, NOW)
+                .await
+                .is_err(),
+            "unexpected prefix is rejected when prefix is empty"
+        );
+
+        // Signing with "." separator instead of ":" must fail.
+        let wrong_sep_mac = hex::encode(hmac_sha256(b"grafana-key", &[ts.as_bytes(), b".", body]));
+        let mut wrong_sep = HeaderMap::new();
+        wrong_sep.insert("x-grafana-alerting-timestamp", ts.parse().unwrap());
+        wrong_sep.insert(
+            "x-grafana-alerting-signature",
+            wrong_sep_mac.parse().unwrap(),
+        );
+        assert!(
+            verify(&hook, &secrets, &wrong_sep, body, NOW)
+                .await
+                .is_err(),
+            "wrong separator is rejected"
+        );
+
+        // Legacy Daimyo headers must not satisfy a Grafana-configured hook.
+        let legacy = signed(b"grafana-key", NOW, body);
+        assert!(
+            verify(&hook, &secrets, &legacy, body, NOW).await.is_err(),
+            "wrong header names are rejected"
+        );
+
+        // Timestamp outside tolerance is still rejected.
+        let stale_ts = (NOW - TIMESTAMP_TOLERANCE.as_secs() as i64 - 1).to_string();
+        let stale_mac = hex::encode(hmac_sha256(
+            b"grafana-key",
+            &[stale_ts.as_bytes(), b":", body],
+        ));
+        let mut stale = HeaderMap::new();
+        stale.insert("x-grafana-alerting-timestamp", stale_ts.parse().unwrap());
+        stale.insert("x-grafana-alerting-signature", stale_mac.parse().unwrap());
+        assert!(
+            verify(&hook, &secrets, &stale, body, NOW).await.is_err(),
+            "stale Grafana timestamp is rejected"
+        );
+
+        // Invalid configured header name fails cleanly with 401.
+        let bad_hook = WebhookVerify::HmacSha256 {
+            secret: "orgs/seven30/webhooks/grafana".to_owned(),
+            header: Some("bad header\r\n".to_owned()),
+            timestamp_header: None,
+            separator: None,
+            prefix: None,
+        };
+        assert!(
+            verify(&bad_hook, &secrets, &headers, body, NOW)
+                .await
+                .is_err(),
+            "invalid header name fails cleanly"
+        );
     }
 }

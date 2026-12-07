@@ -323,6 +323,8 @@ impl Fixture {
             store: store.share(),
             tasks: launcher.clone(),
             replica_id: "test".to_owned(),
+            secrets: Arc::new(StaticSecrets::new()),
+            http: daimyo_workflow::default_call_http_client(),
         });
 
         let broker = Arc::new(Broker::new(
