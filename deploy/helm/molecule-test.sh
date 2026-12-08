@@ -217,6 +217,54 @@ printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '   
 render --set molecule.enabled=true | doc_of StatefulSet rel-daimyo-molecule | grep -Fq 'runtimeClassName:' \
   && fail "an empty molecule.runtimeClassName still renders a runtimeClassName"
 
+# --- persistent runs PVC and [cache] config --------------------------------------
+printf '%s\n' "$sts" | grep -Fq 'volumeClaimTemplates:' \
+  && fail "default molecule.runs.persistence.enabled=false still renders volumeClaimTemplates"
+printf '%s\n' "$sts" | grep -Fq 'fsGroup:' \
+  && fail "default molecule.runs.persistence.enabled=false still renders fsGroup"
+printf '%s\n' "$run_toml" | grep -Fq '[cache]' \
+  && fail "empty molecule.cache still renders [cache]"
+
+persisted="$(render --set molecule.enabled=true \
+  --set molecule.runs.persistence.enabled=true \
+  --set molecule.runs.persistence.storageClass=ceph-rbd \
+  --set molecule.runs.persistence.size=25Gi \
+  --set molecule.cache.enabled=true \
+  --set molecule.cache.maxBytes=4294967296 \
+  --set molecule.cache.memoryMaxBytes=536870912)"
+p_sts="$(printf '%s\n' "$persisted" | doc_of StatefulSet rel-daimyo-molecule)"
+printf '%s\n' "$p_sts" | grep -Fq 'emptyDir:' \
+  && fail "molecule.runs.persistence.enabled=true still renders emptyDir"
+printf '%s\n' "$p_sts" | grep -Fqx '        fsGroup: 65532' \
+  || fail "molecule.runs.persistence.enabled=true lacks pod securityContext.fsGroup: 65532"
+printf '%s\n' "$p_sts" | grep -Fqx '  volumeClaimTemplates:' \
+  || fail "molecule.runs.persistence.enabled=true lacks volumeClaimTemplates"
+printf '%s\n' "$p_sts" | grep -Fqx '        name: runs' \
+  || fail "volumeClaimTemplates lacks metadata.name: runs"
+printf '%s\n' "$p_sts" | grep -Fqx '        storageClassName: "ceph-rbd"' \
+  || fail "volumeClaimTemplates lacks storageClassName"
+printf '%s\n' "$p_sts" | grep -Fqx '            storage: 25Gi' \
+  || fail "volumeClaimTemplates lacks requested storage size"
+printf '%s\n' "$p_sts" | grep -Fqx '              mountPath: /var/lib/daimyo-molecule/runs' \
+  || fail "persisted runs volumeClaimTemplate is not mounted at /var/lib/daimyo-molecule/runs"
+
+p_toml="$(printf '%s\n' "$persisted" | doc_of ConfigMap rel-daimyo-molecule-config | toml_of config.toml)"
+printf '%s\n' "$p_toml" | grep -Fqx '[cache]' \
+  || fail "molecule.cache does not render [cache] in config.toml"
+printf '%s\n' "$p_toml" | grep -Fqx 'enabled = true' \
+  || fail "molecule.cache.enabled does not reach config.toml"
+printf '%s\n' "$p_toml" | grep -Fqx 'maxBytes = 4294967296' \
+  || fail "molecule.cache.maxBytes did not render as exact integer 4294967296"
+printf '%s\n' "$p_toml" | grep -Fqx 'memoryMaxBytes = 536870912' \
+  || fail "molecule.cache.memoryMaxBytes did not render as exact integer 536870912"
+
+cache_off="$(render --set molecule.enabled=true --set molecule.cache.enabled=false \
+  | doc_of ConfigMap rel-daimyo-molecule-config | toml_of config.toml)"
+printf '%s\n' "$cache_off" | grep -Fqx '[cache]' \
+  || fail "molecule.cache.enabled=false omits [cache]"
+printf '%s\n' "$cache_off" | grep -Fqx 'enabled = false' \
+  || fail "molecule.cache.enabled=false does not render enabled = false"
+
 # --- enabled without a pin: pool runs, revisions report HarnessImageMissing -------
 nopin="$(render --set molecule.enabled=true | doc_of ConfigMap rel-daimyo-config | toml_of daimyo.toml)"
 printf '%s\n' "$nopin" | grep -Fq '"molecule" = ' \

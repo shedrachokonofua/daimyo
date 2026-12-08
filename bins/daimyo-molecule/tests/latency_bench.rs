@@ -326,6 +326,7 @@ async fn benchmark_orion_molecule_fresh_resumed_and_hot_latency() {
         spawn_max_depth: 2,
         spawn_max_concurrency: 4,
         mounts: Vec::new(),
+        cache: Default::default(),
     };
     let pool = Pool::load(&cfg).expect("load real wasm components into Pool");
     let pool_load_ms = load_start.elapsed().as_secs_f64() * 1000.0;

@@ -786,6 +786,28 @@ pub struct Run {
     /// Set once the run is being torn down: a turn still finishing must not
     /// journal the workspace its teardown is about to delete.
     removed: std::sync::atomic::AtomicBool,
+    /// Monotonic counter bumped on every workspace mutation (turn start, file
+    /// PUT, live inputs) to fence `snapshot_key` against concurrent edits.
+    workspace_mutation_seq: std::sync::atomic::AtomicU64,
+    /// Canonical S3 object path (`url.path()`) of the last snapshot matching
+    /// `/work`, paired with the `workspace_mutation_seq` at capture time.
+    snapshot_key: std::sync::Mutex<Option<(u64, String)>>,
+    /// Journal manifest SHA-256 restored during `prepare()`, if any.
+    initial_restored_manifest_sha256: Option<String>,
+    /// Whether `spec.files` wrote initial input files into `/work/inputs`
+    /// during `prepare()`.
+    had_initial_files: bool,
+}
+
+/// Initial workspace cache metadata carried from `prepare()` into [`Run::new`].
+#[derive(Clone, Debug, Default)]
+pub struct RunCacheSeed {
+    /// Journal manifest SHA-256 restored during `prepare()`, if any.
+    pub restored_manifest_sha256: Option<String>,
+    /// Canonical snapshot object path restored during `prepare()`, if any.
+    pub restored_snapshot_key: Option<String>,
+    /// Whether `spec.files` wrote initial input files during `prepare()`.
+    pub had_initial_files: bool,
 }
 
 /// A request the run refused before any turn ran.
@@ -828,6 +850,7 @@ impl Run {
         journal: Option<Journal>,
         secret: String,
         pvc_mounts: Vec<ResolvedPvcMount>,
+        cache_seed: RunCacheSeed,
     ) -> Result<Self, crate::pool::CreateError> {
         let grants = Arc::new(GrantsCell::new(spec.grants.clone()));
         let jobs = session_jobs(&spec, &doc);
@@ -921,8 +944,92 @@ impl Run {
             jobs,
             reporter,
             removed: std::sync::atomic::AtomicBool::new(false),
+            workspace_mutation_seq: std::sync::atomic::AtomicU64::new(0),
+            snapshot_key: std::sync::Mutex::new(
+                (!cache_seed.had_initial_files)
+                    .then_some(cache_seed.restored_snapshot_key)
+                    .flatten()
+                    .map(|key| (0, key)),
+            ),
+            initial_restored_manifest_sha256: cache_seed.restored_manifest_sha256,
+            had_initial_files: cache_seed.had_initial_files,
             spec,
         })
+    }
+
+    /// Organization that owns this run.
+    pub fn org(&self) -> &str {
+        self.spec.target.org.as_ref()
+    }
+
+    /// Whether this run serves a long-lived session (`Workload::Session`).
+    pub fn is_session(&self) -> bool {
+        self.spec.target.workload.session().is_some()
+    }
+
+    /// Current workspace mutation sequence number (used to fence snapshots).
+    pub fn workspace_mutation_seq(&self) -> u64 {
+        self.workspace_mutation_seq
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Records that `/work` is being mutated, invalidating any previously
+    /// captured snapshot key.
+    pub fn mark_workspace_mutated(&self) {
+        self.workspace_mutation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.snapshot_key.lock().expect("snapshot_key lock") = None;
+    }
+
+    /// Records `key` as the canonical snapshot path matching `/work`, provided
+    /// no mutation occurred since `expected_seq`.
+    pub fn record_snapshot_key(&self, expected_seq: u64, key: String) {
+        let mut slot = self.snapshot_key.lock().expect("snapshot_key lock");
+        if self
+            .workspace_mutation_seq
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == expected_seq
+        {
+            *slot = Some((expected_seq, key));
+        }
+    }
+
+    /// Canonical S3 snapshot object path matching `/work`, if unchanged since
+    /// the last restore or clean snapshot upload.
+    pub fn last_snapshot_key(&self) -> Option<String> {
+        let slot = self.snapshot_key.lock().expect("snapshot_key lock");
+        let current = self.workspace_mutation_seq();
+        slot.as_ref()
+            .filter(|(seq, _)| *seq == current)
+            .map(|(_, key)| key.clone())
+    }
+
+    /// Returns `(manifest_sha256, snapshot_key)` proving `/work` matches the
+    /// remote state after [`Run::retire`], suitable for warm-caching.
+    pub async fn cache_keys(&self) -> (Option<String>, Option<String>) {
+        let snapshot_key = self.last_snapshot_key();
+        let manifest_sha256 = if let Some(journal) = &self.journal {
+            let sha = journal
+                .lock()
+                .await
+                .committed_manifest_sha256_if_clean()
+                .await;
+            match sha {
+                Some(sha)
+                    if self.had_initial_files
+                        && self.initial_restored_manifest_sha256.as_deref()
+                            == Some(sha.as_str()) =>
+                {
+                    None
+                }
+                other => other,
+            }
+        } else if !self.had_initial_files && self.workspace_mutation_seq() == 0 {
+            self.initial_restored_manifest_sha256.clone()
+        } else {
+            None
+        };
+        (manifest_sha256, snapshot_key)
     }
 
     /// The run's journal, when its grants carry a sink.
@@ -2107,6 +2214,7 @@ impl Turn {
     ) -> Terminal {
         let run = &self.run;
         let _one_at_a_time = run.turn.lock().await;
+        run.mark_workspace_mutated();
         let started = Instant::now();
         let session = message.task.session.as_ref();
         let turn_number = session.map(|session| session.turn);

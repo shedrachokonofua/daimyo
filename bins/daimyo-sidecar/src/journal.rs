@@ -79,6 +79,9 @@ struct JournalState {
     manifest: Manifest,
     /// Advances only after the manifest PUT succeeds, never on a failed sync.
     committed_position: Option<JournalPosition>,
+    /// Lowercase hex SHA-256 of the exact `manifest.json` bytes last read on
+    /// open or uploaded by `commit_manifest`.
+    committed_manifest_sha256: Option<String>,
     /// Events accepted since the last flush, in order.
     pending: Vec<JournalLine>,
     /// The sequence the next accepted event gets.
@@ -242,9 +245,9 @@ impl SharedJournal {
                         manifest.version
                     )));
                 }
-                (manifest, hex::encode(Sha256::digest(&bytes)))
+                (manifest, Some(hex::encode(Sha256::digest(&bytes))))
             }
-            None => (Manifest::default(), String::new()),
+            None => (Manifest::default(), None),
         };
         let guard = sink.resume_guard.iter().cloned().map(normalized).collect();
         // The marker is consumed whichever way it answers: a journal opened
@@ -253,10 +256,11 @@ impl SharedJournal {
         // committed.
         let mut snapshot = HashMap::new();
         let mut based = false;
-        if manifest.restore_chain().is_some() {
+        if manifest.restore_chain().is_some()
+            && let Some(sha) = manifest_sha.clone()
+        {
             let ws_for_scan = workspace.clone();
             let staging_for_check = staging.clone();
-            let sha = manifest_sha;
             let baseline = tokio::task::spawn_blocking(move || {
                 if !restored_baseline(&staging_for_check, &sha) {
                     return Ok(None);
@@ -292,6 +296,7 @@ impl SharedJournal {
             state: std::sync::Mutex::new(JournalState {
                 manifest,
                 committed_position,
+                committed_manifest_sha256: manifest_sha,
                 pending: Vec::new(),
                 next_sequence,
                 synced_through,
@@ -314,6 +319,33 @@ impl SharedJournal {
     /// an in-flight sync.
     pub fn committed_position(&self) -> Option<JournalPosition> {
         self.lock_state().committed_position.clone()
+    }
+
+    /// Lowercase hex SHA-256 of the exact `manifest.json` bytes last committed
+    /// (or read on open), without waiting on an in-flight sync.
+    pub fn committed_manifest_sha256(&self) -> Option<String> {
+        self.lock_state().committed_manifest_sha256.clone()
+    }
+
+    /// Returns the last committed `manifest.json` SHA-256 only when the journal
+    /// has an established baseline, no dirty mid-write files, and the on-disk
+    /// workspace still matches the last archived snapshot.
+    pub async fn committed_manifest_sha256_if_clean(&self) -> Option<String> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let (sha256, snapshot) = {
+            let state = self.lock_state();
+            if !state.based || !state.dirty.is_empty() {
+                return None;
+            }
+            let sha256 = state.committed_manifest_sha256.clone()?;
+            (sha256, state.snapshot.clone())
+        };
+        let workspace = self.workspace.clone();
+        let current = tokio::task::spawn_blocking(move || scan(&workspace))
+            .await
+            .ok()?
+            .ok()?;
+        (current == snapshot).then_some(sha256)
     }
 
     /// The annotation store the journal learns `tools/list` answers into.
@@ -497,11 +529,12 @@ impl SharedJournal {
             manifest.updated = now_rfc3339();
             manifest
         };
-        self.commit_manifest(&candidate).await?;
+        let manifest_sha256 = self.commit_manifest(&candidate).await?;
 
         let mut state = self.lock_state();
         state.manifest = candidate;
         state.committed_position = state.manifest.committed_position();
+        state.committed_manifest_sha256 = Some(manifest_sha256);
         let drain = flush_count.min(state.pending.len());
         state.pending.drain(..drain);
         Ok(())
@@ -625,10 +658,11 @@ impl SharedJournal {
         };
         let dirty: HashSet<String> = packed.changed_files.into_iter().collect();
         match self.commit_manifest(&candidate).await {
-            Ok(()) => {
+            Ok(manifest_sha256) => {
                 let mut state = self.lock_state();
                 state.manifest = candidate;
                 state.committed_position = state.manifest.committed_position();
+                state.committed_manifest_sha256 = Some(manifest_sha256);
                 if fresh {
                     state.based = true;
                 }
@@ -643,9 +677,11 @@ impl SharedJournal {
         }
     }
 
-    /// Rewrites the manifest after the objects it names are stored.
-    async fn commit_manifest(&self, manifest: &Manifest) -> Result<(), Error> {
+    /// Rewrites the manifest after the objects it names are stored, returning
+    /// the lowercase hex SHA-256 of the uploaded manifest bytes.
+    async fn commit_manifest(&self, manifest: &Manifest) -> Result<String, Error> {
         let body = serde_json::to_vec(manifest).expect("a manifest is JSON");
+        let sha256 = hex::encode(Sha256::digest(&body));
         put_object(
             &self.client,
             &self.sink,
@@ -653,7 +689,8 @@ impl SharedJournal {
             Bytes::from(body),
             "application/json",
         )
-        .await
+        .await?;
+        Ok(sha256)
     }
 
     /// The replay guard's verdict on one request's `tools/call`s (§8.7).
@@ -755,6 +792,18 @@ impl Journal {
     /// samples it before and after packing (§11a.2).
     pub fn committed_position(&self) -> Option<JournalPosition> {
         self.shared.committed_position()
+    }
+
+    /// Lowercase hex SHA-256 of the exact `manifest.json` bytes last committed
+    /// (or read on open).
+    pub fn committed_manifest_sha256(&self) -> Option<String> {
+        self.shared.committed_manifest_sha256()
+    }
+
+    /// Returns the last committed `manifest.json` SHA-256 only when the on-disk
+    /// workspace still matches the journal's last committed baseline/sync.
+    pub async fn committed_manifest_sha256_if_clean(&self) -> Option<String> {
+        self.shared.committed_manifest_sha256_if_clean().await
     }
 
     /// Appends events; a tool result flushes and syncs at once (§8.7).
@@ -1489,23 +1538,38 @@ pub async fn restore_journal(
     // the journal's baseline instead of re-archiving the whole restore on
     // its first sync (§8.7). The staging directory is on the spool volume
     // this init container shares with the sidecar.
-    let staging = staging_dir(spool);
-    std::fs::create_dir_all(&staging).map_err(|source| Error::Io {
+    write_restored_marker(&staging_dir(spool), &manifest_sha)?;
+    Ok(RestoreSummary {
+        objects: restored_objects,
+        bytes,
+    })
+}
+
+/// Writes the journal restore baseline marker (`restored.json`) into `staging`
+/// naming `manifest_sha256`, so [`Journal::open`] adopts the workspace as its
+/// committed baseline without re-archiving the whole tree (§8.7).
+pub fn write_restored_marker(staging: &Path, manifest_sha256: &str) -> Result<(), Error> {
+    std::fs::create_dir_all(staging).map_err(|source| Error::Io {
         context: format!("creating {}", staging.display()),
         source,
     })?;
     let marker = serde_json::to_vec(&RestoredBaseline {
-        manifest_sha256: manifest_sha,
+        manifest_sha256: manifest_sha256.to_owned(),
     })
     .expect("the restore marker is JSON");
     std::fs::write(staging.join(RESTORED_MARKER), marker).map_err(|source| Error::Io {
         context: "writing the journal restore marker".to_owned(),
         source,
-    })?;
-    Ok(RestoreSummary {
-        objects: restored_objects,
-        bytes,
     })
+}
+
+/// Reads the manifest SHA-256 recorded in the restore baseline marker in
+/// `staging` without consuming it.
+pub fn read_restored_marker(staging: &Path) -> Option<String> {
+    let bytes = std::fs::read(staging.join(RESTORED_MARKER)).ok()?;
+    serde_json::from_slice::<RestoredBaseline>(&bytes)
+        .ok()
+        .map(|restored| restored.manifest_sha256)
 }
 
 /// The journal's staging directory under a pod's spool root: the sidecar

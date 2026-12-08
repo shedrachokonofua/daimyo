@@ -200,6 +200,9 @@ async fn inputs(
         Ok(run) => run,
         Err(response) => return response,
     };
+    if !files.is_empty() {
+        run.mark_workspace_mutated();
+    }
     match files::fetch_inputs(&run.dirs.work, &files).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error @ FileError::Invalid(_)) => problem(StatusCode::BAD_GATEWAY, error),
