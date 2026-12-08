@@ -521,12 +521,13 @@ fn map_external(
     } else {
         format!("{}{id}", issuer.principal_prefix)
     };
-    // `user:` names people, and only an issuer whose prefix is exactly that
-    // yields one. A service whose id began with it (a prefix such as
-    // `user:eval-`, or a claim that spells it) would carry a person's `sub`
-    // while owning a different memory namespace and files prefix than that
-    // person, so the token is refused.
-    if prefixed.starts_with("user:") {
+    // `user:`, `task:`, and `session:` are reserved principal namespaces. A
+    // service issuer must never mint a `sub` that collides with a human user
+    // or a Daimyo-issued workload token (SPEC-0005 Stage 0).
+    if prefixed.starts_with("user:")
+        || prefixed.starts_with("task:")
+        || prefixed.starts_with("session:")
+    {
         return Err(AuthError::InvalidClaims);
     }
     Ok(Principal::Service {
@@ -678,4 +679,34 @@ async fn fetch_jwks(http: &reqwest::Client, jwks_uri: &Url) -> Result<JwkSet, Au
         .filter(|key| !matches!(key.common.public_key_use, Some(PublicKeyUse::Encryption)))
         .collect();
     Ok(JwkSet { keys })
+}
+
+#[cfg(test)]
+mod stage0_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn service_issuer_rejects_reserved_prefixes() {
+        let org = OrgName::new("acme").unwrap();
+        let issuer = IssuerConfig {
+            issuer: Url::parse("https://idp.example.com").unwrap(),
+            jwks_uri: Url::parse("https://idp.example.com/jwks.json").unwrap(),
+            audiences: vec!["daimyo".into()],
+            principal_claim: "sub".into(),
+            principal_prefix: String::new(),
+            required_claims: Vec::new(),
+            groups_claim: None,
+        };
+        for reserved in [
+            "user:alice",
+            "task:acme/p/a/01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+            "session:acme/p/a/01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+        ] {
+            let err = map_external(&org, &issuer, &json!({ "sub": reserved })).unwrap_err();
+            assert!(matches!(err, AuthError::InvalidClaims), "for {reserved}");
+        }
+        let ok = map_external(&org, &issuer, &json!({ "sub": "service:metatron" })).unwrap();
+        assert_eq!(ok.sub(), "service:metatron");
+    }
 }

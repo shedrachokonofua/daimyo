@@ -263,6 +263,13 @@ impl Admission {
                 decision,
             ));
         }
+        // External agents may never receive memory stores, whether attached by
+        // the caller or declared on the trigger/schedule/workflow step
+        // (SPEC-0005 Stage 0).
+        crate::memory::check_external_memory(
+            compiled.trust,
+            !req.memory.is_empty() || !declared.is_empty(),
+        )?;
         // The stores the caller attaches (SPEC-0004): each must exist, belong
         // to the project, and be the caller's to attach with that access.
         let mut attached = crate::memory::authorize_attachments(

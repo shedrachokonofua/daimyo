@@ -69,6 +69,7 @@ macro_rules! session_row {
             ended_at: row.ended_at,
             forked_from: row.forked_from,
             forked_at_turn: row.forked_at_turn,
+            parent_session: row.parent_session,
         })
     }};
 }
@@ -140,6 +141,8 @@ pub struct SessionRow {
     pub forked_from: Option<String>,
     /// The parent turn the fork's copied context ends at (§8.7).
     pub forked_at_turn: Option<i32>,
+    /// The session whose workload spawned this session (SPEC-0005 Stage 0).
+    pub parent_session: Option<String>,
 }
 
 impl SessionRow {
@@ -231,7 +234,7 @@ pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Sessi
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn \
+                forked_from, forked_at_turn, parent_session \
          FROM sessions WHERE id = $1",
         id.as_str()
     )
@@ -254,7 +257,7 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                     snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                     evict_requested_at, warmed_at, warm_trigger, \
                     lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                    forked_from, forked_at_turn \
+                    forked_from, forked_at_turn, parent_session \
              FROM sessions \
              WHERE ($1::text IS NULL OR org_id = $1) \
                AND ($2::text IS NULL OR agent = $2) \
@@ -310,6 +313,7 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                     ended_at: row.try_get("ended_at")?,
                     forked_from: row.try_get("forked_from")?,
                     forked_at_turn: row.try_get("forked_at_turn")?,
+                    parent_session: row.try_get("parent_session")?,
                 })
             })
             .collect();
@@ -320,7 +324,7 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn \
+                forked_from, forked_at_turn, parent_session \
          FROM sessions \
          WHERE ($1::text IS NULL OR org_id = $1) \
            AND ($2::text IS NULL OR agent = $2) \
@@ -860,7 +864,7 @@ pub async fn claim_hot(
                    snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                    evict_requested_at, warmed_at, warm_trigger, \
                    lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                   forked_from, forked_at_turn",
+                   forked_from, forked_at_turn, parent_session",
         owner,
         expires_at,
         limit,
@@ -886,7 +890,7 @@ pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn \
+                forked_from, forked_at_turn, parent_session \
          FROM sessions \
          WHERE state = 'hot' AND evict_requested_at IS NULL AND idle_ttl_s > 0 \
            AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 \
@@ -974,7 +978,7 @@ pub async fn pick_eviction_victim(
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn \
+                forked_from, forked_at_turn, parent_session \
          FROM sessions \
          WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL \
            AND ($2::text IS NULL OR id <> $2) \
@@ -1514,5 +1518,22 @@ pub async fn insert_imported(
         .execute(&mut *conn)
         .await?;
     }
+    Ok(())
+}
+
+/// Records the spawning parent session on a newly created child session
+/// (SPEC-0005 Stage 0).
+pub async fn set_parent_session(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    parent: &SessionId,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET parent_session = $2, updated_at = now() WHERE id = $1",
+        id.as_str(),
+        parent.as_str()
+    )
+    .execute(conn)
+    .await?;
     Ok(())
 }

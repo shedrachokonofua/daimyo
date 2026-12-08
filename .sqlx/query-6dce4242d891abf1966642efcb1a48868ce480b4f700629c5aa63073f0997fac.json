@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn FROM sessions WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL AND ($2::text IS NULL OR id <> $2) AND NOT EXISTS ( SELECT 1 FROM tasks WHERE tasks.session_id = sessions.id AND tasks.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') ) AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') AND session_jobs.kind <> 'agent_call' ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at, id FOR UPDATE SKIP LOCKED LIMIT 1",
+  "query": "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() WHERE id IN ( SELECT id FROM sessions WHERE state = 'hot' AND retiring_pod_handle IS NULL AND (lease_expires_at IS NULL OR lease_expires_at < now()) AND NOT (id = ANY($4::text[])) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 ) RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session",
   "describe": {
     "columns": [
       {
@@ -321,12 +321,25 @@
             "name": "forked_at_turn"
           }
         }
+      },
+      {
+        "ordinal": 29,
+        "name": "parent_session",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "parent_session"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Text",
-        "Text"
+        "Timestamptz",
+        "Int8",
+        "TextArray"
       ]
     },
     "nullable": [
@@ -358,8 +371,9 @@
       false,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "7efc683af13e3e5dffb9cfc83b40d22521760dbd3123429bdff02040855e5c53"
+  "hash": "6dce4242d891abf1966642efcb1a48868ce480b4f700629c5aa63073f0997fac"
 }

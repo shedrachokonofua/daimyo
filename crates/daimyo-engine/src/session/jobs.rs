@@ -1519,7 +1519,19 @@ fn owner_principal(
         .org_id
         .parse()
         .map_err(|err: daimyo_types::ids::IdError| err.to_string())?;
+    let owner = owner.trim();
+    if owner.is_empty() {
+        return Err("session owner is empty".to_owned());
+    }
+    if owner.starts_with("task:") || owner.starts_with("session:") {
+        return Err(format!(
+            "workload principal {owner:?} cannot be reconstructed as a session owner"
+        ));
+    }
     if let Some(id) = owner.strip_prefix("user:") {
+        if id.is_empty() {
+            return Err("user session owner has an empty id".to_owned());
+        }
         return Ok(Principal::User {
             org,
             id: id.to_owned(),
@@ -2092,5 +2104,68 @@ mod tests {
             jobs: Vec::new(),
         };
         assert!(handshake(&proven).is_ok());
+    }
+
+    #[test]
+    fn owner_principal_rejects_workload_and_empty_owners() {
+        let now = chrono::Utc::now();
+        let row = daimyo_store::sessions::SessionRow {
+            id: "01J9Z8GYB2M3N4P5Q6R7S8T9V0".into(),
+            org_id: "acme".into(),
+            project: "proj".into(),
+            agent: "dev".into(),
+            revision: "r-1".into(),
+            turn_operation: "chat".into(),
+            owner: "user:ada".into(),
+            state: SessionState::Hot,
+            idle_ttl_s: 60,
+            max_lifetime_s: 3600,
+            expires_at: now,
+            workspace_ref: None,
+            workspace_bytes: None,
+            checkpoint: None,
+            snapshot_seq: 0,
+            next_turn: 1,
+            pod_handle: None,
+            grants_expires_at: None,
+            last_activity_at: now,
+            evict_requested_at: None,
+            warmed_at: None,
+            warm_trigger: None,
+            lease_owner: None,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            ended_at: None,
+            forked_from: None,
+            forked_at_turn: None,
+            parent_session: None,
+        };
+        assert_eq!(
+            owner_principal(&row, "user:ada").unwrap(),
+            Principal::User {
+                org: daimyo_types::ids::OrgName::new("acme").unwrap(),
+                id: "ada".into(),
+                groups: Vec::new(),
+            }
+        );
+        assert_eq!(
+            owner_principal(&row, "service:metatron").unwrap(),
+            Principal::Service {
+                org: daimyo_types::ids::OrgName::new("acme").unwrap(),
+                id: "service:metatron".into(),
+            }
+        );
+        assert_eq!(
+            owner_principal(&row, "ci:acme/repo").unwrap(),
+            Principal::Service {
+                org: daimyo_types::ids::OrgName::new("acme").unwrap(),
+                id: "ci:acme/repo".into(),
+            }
+        );
+        assert!(owner_principal(&row, "task:acme/proj/dev/01J9Z8GYB2M3N4P5Q6R7S8T9V0").is_err());
+        assert!(owner_principal(&row, "session:acme/proj/dev/01J9Z8GYB2M3N4P5Q6R7S8T9V0").is_err());
+        assert!(owner_principal(&row, "user:").is_err());
+        assert!(owner_principal(&row, "   ").is_err());
     }
 }

@@ -146,6 +146,7 @@ impl Sessions {
         if !decision.allowed {
             return Err(super::denied(decision));
         }
+        crate::memory::check_external_memory(compiled.trust, !req.memory.is_empty())?;
         let attached = crate::memory::authorize_attachments(
             &self.deps,
             principal,
@@ -156,7 +157,7 @@ impl Sessions {
         )
         .await?;
 
-        let owner = principal.sub();
+        let (owner, _parent_session) = super::resolve_session_owner(&mut tx, principal).await?;
         let trigger = serde_json::to_value(TriggerInfo::new(TriggerKind::Api, owner.clone()))
             .map_err(unavailable)?;
         let mut imported = Vec::with_capacity(req.sessions.len());

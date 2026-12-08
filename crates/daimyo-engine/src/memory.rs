@@ -1581,6 +1581,22 @@ pub struct Attached {
     pub instructions: Option<String>,
 }
 
+/// Refuses attaching any memory store to an external-trust agent revision
+/// (SPEC-0005 Stage 0). External agents are already refused `spec.memory` at
+/// compile time (`validate_external_agent_grants`); request-time and declared
+/// attachments must enforce the same boundary.
+pub fn check_external_memory(
+    trust: daimyo_types::crd::AgentTrust,
+    has_memory: bool,
+) -> Result<(), Problem> {
+    if trust == daimyo_types::crd::AgentTrust::External && has_memory {
+        return Err(invalid(
+            "external agent may not attach memory stores".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Decides what a caller may attach to a workload it is creating
 /// (SPEC-0004), before the create's transaction.
 ///

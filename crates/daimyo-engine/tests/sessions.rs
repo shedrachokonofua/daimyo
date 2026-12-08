@@ -13125,3 +13125,110 @@ async fn background_calls_need_a_session_that_enabled_background_jobs() {
     );
     tx.commit().await.unwrap();
 }
+
+#[tokio::test]
+async fn workload_created_session_is_owned_by_top_caller_and_links_parent_session() {
+    let (harness, deps, root) = delegation_fixture().await;
+    let sessions = Sessions::new(deps.clone());
+    let mut sender = turn_sender(&root);
+    if let Principal::Workload { act, .. } = &mut sender {
+        *act = Some(daimyo_types::principal::Actor::new(
+            harness.principal().sub(),
+            None,
+        ));
+    }
+    let child = sessions
+        .bind(
+            &sender,
+            &SessionId::generate(),
+            &harness.create(Some(json!({}))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        child.session.owner,
+        harness.principal().sub(),
+        "workload-created sessions are owned by the top-of-call-chain human/service"
+    );
+    assert_eq!(
+        child.session.parent_session.as_ref(),
+        Some(&root.session.id),
+        "spawning session is recorded in parent_session"
+    );
+    // The human owner can read the session spawned by their agent.
+    let read = sessions
+        .get(&harness.principal(), &child.session.id)
+        .await
+        .unwrap();
+    assert_eq!(read.owner, harness.principal().sub());
+    assert_eq!(read.parent_session.as_ref(), Some(&root.session.id));
+}
+
+#[tokio::test]
+async fn external_agent_refuses_request_time_memory_attachments() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE revisions SET compiled = jsonb_set(compiled, '{trust}', '\"external\"'::jsonb)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let mut req = harness.create(None);
+    req.memory = vec![daimyo_types::memory::MemoryAttachment::Name(
+        "private-store".into(),
+    )];
+    let err = harness
+        .sessions()
+        .create(&harness.principal(), &req)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::InvalidInput);
+    assert!(
+        err.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("external agent")),
+        "unexpected detail: {:?}",
+        err.detail
+    );
+
+    let task_req = daimyo_engine::CreateTask {
+        org: harness.org.clone(),
+        project: ProjectName::new(PROJECT).unwrap(),
+        agent: AgentName::new(AGENT).unwrap(),
+        operation: OperationName::new("say").unwrap(),
+        input: json!({}),
+        endpoint: None,
+        idempotency_key: ulid::Ulid::generate().to_string(),
+        trigger: daimyo_types::task::TriggerInfo::new(
+            daimyo_types::task::TriggerKind::Api,
+            harness.principal().sub(),
+        ),
+        deadline: None,
+        request_id: None,
+        files: Vec::new(),
+        memory: vec![daimyo_types::memory::MemoryAttachment::Name(
+            "private-store".into(),
+        )],
+        outcome: None,
+        background: false,
+        parent_tool_call_id: None,
+        model: None,
+        reasoning_effort: None,
+    };
+    let task_err = daimyo_engine::Admission::new(harness.deps.clone())
+        .create_task(&harness.principal(), &task_req)
+        .await
+        .unwrap_err();
+    assert_eq!(task_err.kind, ProblemKind::InvalidInput);
+    assert!(
+        task_err
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("external agent")),
+        "unexpected detail: {:?}",
+        task_err.detail
+    );
+}

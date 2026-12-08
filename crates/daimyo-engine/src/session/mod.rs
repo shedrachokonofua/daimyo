@@ -185,6 +185,8 @@ pub struct SessionView {
     pub forked_from: Option<SessionId>,
     /// The parent turn the fork's context ends at (§11a.7).
     pub forked_at_turn: Option<u32>,
+    /// The session whose workload spawned this session (SPEC-0005 Stage 0).
+    pub parent_session: Option<SessionId>,
     /// Background-job capability of the pinned revision (§11a.9).
     pub background_jobs: daimyo_types::jobs::BackgroundJobCapability,
     /// In-turn steer capability of the session's runtime (§14.1).
@@ -221,6 +223,11 @@ impl SessionView {
             forked_at_turn: row
                 .forked_at_turn
                 .map(|turn| u32::try_from(turn).unwrap_or(0)),
+            parent_session: row
+                .parent_session
+                .as_deref()
+                .map(|id| parse("session", id))
+                .transpose()?,
             background_jobs: daimyo_types::jobs::BackgroundJobCapability {
                 supported: false,
                 kinds: Vec::new(),
@@ -430,6 +437,8 @@ impl Sessions {
         if !decision.allowed {
             return Err(denied(decision));
         }
+        // External agents may never attach memory stores (SPEC-0005 Stage 0).
+        crate::memory::check_external_memory(compiled.trust, !req.memory.is_empty())?;
         // The stores the caller attaches (SPEC-0004): each must exist, belong
         // to the project, and be the caller's to attach with that access.
         let attached = crate::memory::authorize_attachments(
@@ -457,6 +466,7 @@ impl Sessions {
         if first.is_some() {
             admission::workload_parent(&mut tx, principal).await?;
         }
+        let (owner, parent_session) = resolve_session_owner(&mut tx, principal).await?;
         admit_hot(&mut tx, &self.deps, &req.org, None).await?;
         let expires_at = Utc::now() + chrono_duration(lifetime);
         sessions::insert(
@@ -468,7 +478,7 @@ impl Sessions {
                 agent: req.agent.clone(),
                 revision: revision.clone(),
                 turn_operation: req.operation.clone(),
-                owner: principal.sub(),
+                owner,
                 state: SessionState::Hot,
                 idle_ttl_s: i64::try_from(idle.as_secs()).unwrap_or(i64::MAX),
                 max_lifetime_s: i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX),
@@ -477,6 +487,11 @@ impl Sessions {
         )
         .await
         .map_err(unavailable)?;
+        if let Some(parent_session) = &parent_session {
+            sessions::set_parent_session(&mut tx, &id, parent_session)
+                .await
+                .map_err(unavailable)?;
+        }
         crate::memory::record_attachments(
             &mut tx,
             &req.org,
@@ -2100,6 +2115,84 @@ fn unavailable(err: impl std::fmt::Display) -> Problem {
 fn row_unreadable(err: impl std::fmt::Display) -> Problem {
     Problem::new(ProblemKind::Unavailable)
         .with_detail(format!("stored session could not be read: {err}"))
+}
+
+fn is_workload_sub(sub: &str) -> bool {
+    sub.starts_with("task:") || sub.starts_with("session:")
+}
+
+/// Resolves the durable human or service owner and optional spawning session
+/// for a newly created session (SPEC-0005 Stage 0).
+///
+/// Sessions are always owned by the human or service principal at the top of
+/// the delegation chain, never by a workload (`task:` or `session:`), so
+/// engine-woken turns never reconstruct a workload as a `Service`.
+pub(crate) async fn resolve_session_owner(
+    conn: &mut PgConnection,
+    principal: &Principal,
+) -> Result<(String, Option<SessionId>), Problem> {
+    let Principal::Workload { workload, act, .. } = principal else {
+        return Ok((principal.sub(), None));
+    };
+
+    let parent_session = match workload {
+        daimyo_types::workload::Workload::Session(session_id) => Some(session_id.clone()),
+        daimyo_types::workload::Workload::Task(task_id) => tasks::get(conn, task_id)
+            .await
+            .map_err(unavailable)?
+            .and_then(|row| row.session_id)
+            .map(|id| parse("session", &id))
+            .transpose()?,
+    };
+
+    if let Some(top) = act.as_ref().and_then(|actor| actor.chain().pop())
+        && !top.is_empty()
+        && !is_workload_sub(&top)
+    {
+        return Ok((top, parent_session));
+    }
+
+    if let Some(ref sid) = parent_session
+        && let Some(row) = sessions::get(conn, sid).await.map_err(unavailable)?
+        && !row.owner.is_empty()
+        && !is_workload_sub(&row.owner)
+    {
+        return Ok((row.owner, parent_session));
+    }
+
+    if let daimyo_types::workload::Workload::Task(task_id) = workload {
+        let mut cursor = Some(task_id.clone());
+        let mut hops = 0usize;
+        while let Some(tid) = cursor {
+            if hops >= 16 {
+                break;
+            }
+            hops += 1;
+            let Some(row) = tasks::get(conn, &tid).await.map_err(unavailable)? else {
+                break;
+            };
+            if let Some(sid_str) = row.session_id {
+                let sid: SessionId = parse("session", &sid_str)?;
+                if let Some(srow) = sessions::get(conn, &sid).await.map_err(unavailable)?
+                    && !srow.owner.is_empty()
+                    && !is_workload_sub(&srow.owner)
+                {
+                    return Ok((srow.owner, Some(sid)));
+                }
+            }
+            if !row.principal.is_empty() && !is_workload_sub(&row.principal) {
+                return Ok((row.principal, parent_session));
+            }
+            cursor = tasks::parent_link(conn, &tid)
+                .await
+                .map_err(unavailable)?
+                .map(|(parent, _)| parent);
+        }
+    }
+
+    Err(Problem::new(ProblemKind::InvalidInput).with_detail(
+        "workload principal has no owning user or service at the top of its call chain",
+    ))
 }
 
 /// Starts the session supervisor until `shutdown` (§11a, X3).

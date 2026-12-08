@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn FROM sessions WHERE id = $1",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session FROM sessions WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -321,6 +321,17 @@
             "name": "forked_at_turn"
           }
         }
+      },
+      {
+        "ordinal": 29,
+        "name": "parent_session",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "parent_session"
+          }
+        }
       }
     ],
     "parameters": {
@@ -357,8 +368,9 @@
       false,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "11cb169e8866b513364d963b5dd2a1c376b2871ebc8696ca6a95592a449440d6"
+  "hash": "d8b33649d8c310e460e9c14bdd31e45144fb4162dbad92bdaaac6bc8edce0985"
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn FROM sessions WHERE state = 'hot' AND evict_requested_at IS NULL AND idle_ttl_s > 0 AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') AND session_jobs.kind <> 'agent_call' ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session FROM sessions WHERE ($1::text IS NULL OR org_id = $1) AND ($2::text IS NULL OR agent = $2) AND ($3::text IS NULL OR state = $3) AND ($4::text IS NULL OR forked_from = $4) AND ($5::text IS NULL OR id < $5) ORDER BY CASE WHEN $4::text IS NULL THEN 0 ELSE 1 END, CASE WHEN $4::text IS NULL THEN id END DESC, created_at ASC, id ASC LIMIT $6",
   "describe": {
     "columns": [
       {
@@ -321,11 +321,27 @@
             "name": "forked_at_turn"
           }
         }
+      },
+      {
+        "ordinal": 29,
+        "name": "parent_session",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "parent_session"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Timestamptz"
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
       ]
     },
     "nullable": [
@@ -357,8 +373,9 @@
       false,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "48343711619e07e72f913bb775c311fe1c74b27f8340d4d5017b6ab604ef3e41"
+  "hash": "c80c11fcb088ec0f1c34577908bc3aa56ba5cf659635a698ef2e48474981a1e8"
 }

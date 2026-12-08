@@ -215,9 +215,15 @@ impl Sessions {
                     instructions: row.instructions,
                 })
                 .collect();
+        let parent_revision = parse::<daimyo_types::ids::RevisionId>("revision", &parent.revision)?;
+        if !held.is_empty() {
+            let compiled = super::load_revision(&mut tx, &org, &agent, &parent_revision).await?;
+            crate::memory::check_external_memory(compiled.trust, true)?;
+        }
         let attached =
             crate::memory::authorize_attachments(deps, principal, &org, &project, &held, None)
                 .await?;
+        let (owner, parent_session) = super::resolve_session_owner(&mut tx, principal).await?;
         let lifetime = Duration::from_secs(parent.max_lifetime_s.max(0) as u64);
         let expires_at = Utc::now() + chrono_duration(lifetime);
         sessions::insert(
@@ -227,9 +233,9 @@ impl Sessions {
                 org: org.clone(),
                 project: project.clone(),
                 agent: agent.clone(),
-                revision: parse::<daimyo_types::ids::RevisionId>("revision", &parent.revision)?,
+                revision: parent_revision,
                 turn_operation: operation.clone(),
-                owner: principal.sub(),
+                owner,
                 // Cold: the fork has no pod until its first message warms it,
                 // and that launch restores the copied context.
                 state: SessionState::Cold,
@@ -240,6 +246,11 @@ impl Sessions {
         )
         .await
         .map_err(unavailable)?;
+        if let Some(parent_session) = &parent_session {
+            sessions::set_parent_session(&mut tx, &forked_id, parent_session)
+                .await
+                .map_err(unavailable)?;
+        }
         crate::memory::record_attachments(
             &mut tx,
             &org,
