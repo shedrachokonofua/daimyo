@@ -7,6 +7,7 @@
 //! `/live-workspace/inputs`, through a disjoint alias of the whole workspace.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -21,6 +22,8 @@ use crate::error::Error;
 
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Maximum concurrent presigned GET downloads during initial/live input fetch.
+const FETCH_CONCURRENCY: usize = 16;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(serde::Serialize)]
@@ -86,20 +89,35 @@ where
         }
     };
     let client = reqwest::Client::new();
-    let mut remaining = limit;
-    let mut results = Vec::with_capacity(files.len());
-    for file in files {
-        let result = fetch(&client, &file, dir, &mut remaining, deadline).await;
-        let (bytes, error) = match result {
-            Ok(bytes) => (bytes, None),
-            Err(error) => (0, Some(error.to_string())),
-        };
-        results.push(FileResult {
-            path: file.path,
-            bytes,
-            error,
-        });
-    }
+    let remaining = Arc::new(AtomicU64::new(limit));
+    use futures_util::StreamExt;
+    let indexed = futures_util::stream::iter(files.into_iter().enumerate())
+        .map(|(index, file)| {
+            let client = client.clone();
+            let remaining = remaining.clone();
+            let dir = dir.to_path_buf();
+            async move {
+                let result = fetch_atomic(&client, &file, &dir, &remaining, deadline).await;
+                let (bytes, error) = match result {
+                    Ok(bytes) => (bytes, None),
+                    Err(error) => (0, Some(error.to_string())),
+                };
+                (
+                    index,
+                    FileResult {
+                        path: file.path,
+                        bytes,
+                        error,
+                    },
+                )
+            }
+        })
+        .buffer_unordered(FETCH_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    let mut ordered = indexed;
+    ordered.sort_by_key(|(index, _)| *index);
+    let results: Vec<FileResult> = ordered.into_iter().map(|(_, result)| result).collect();
     json_response(StatusCode::OK, serde_json::json!({"files": results}))
 }
 
@@ -141,14 +159,50 @@ pub async fn inputs_command(args: &[String]) -> std::result::Result<(), Error> {
 
 /// Fetches every file into `dir` under the per-delivery byte and time
 /// budget, each path checked to stay inside `dir` (§11c.2).
+///
+/// Downloads run concurrently (up to [`FETCH_CONCURRENCY`]) against a shared
+/// atomic byte budget so large memory mounts do not pay one serial RTT per
+/// document.
 pub async fn fetch_all(files: &[InputFile], dir: &Path) -> std::result::Result<(), Error> {
-    let client = reqwest::Client::new();
-    let mut remaining = MAX_BYTES;
-    let deadline = Instant::now() + TIMEOUT;
-    for file in files {
-        fetch(&client, file, dir, &mut remaining, deadline).await?;
+    if files.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let client = reqwest::Client::new();
+    let remaining = Arc::new(AtomicU64::new(MAX_BYTES));
+    let deadline = Instant::now() + TIMEOUT;
+    let dir = dir.to_path_buf();
+    use futures_util::{StreamExt, TryStreamExt};
+    futures_util::stream::iter(files.to_vec())
+        .map(|file| {
+            let client = client.clone();
+            let remaining = remaining.clone();
+            let dir = dir.clone();
+            async move { fetch_atomic(&client, &file, &dir, &remaining, deadline).await }
+        })
+        .buffer_unordered(FETCH_CONCURRENCY)
+        .try_for_each(|_| async { Ok(()) })
+        .await
+}
+
+/// Parses a JSON input list passed inline (`list`) or on disk (`list_file`,
+/// optionally `.zst` compressed).
+pub(crate) fn load_list_arg(
+    list: Option<&str>,
+    list_file: Option<&str>,
+) -> std::result::Result<Vec<InputFile>, Error> {
+    let raw = match (list, list_file) {
+        (Some(list), None) => list.to_owned(),
+        (None, Some(path)) => read_list(Path::new(path))?,
+        (None, None) => {
+            return Err(Error::SnapshotRequest("inputs requires --list".to_owned()));
+        }
+        (Some(_), Some(_)) => {
+            return Err(Error::SnapshotRequest(
+                "inputs takes --list or --list-file, not both".to_owned(),
+            ));
+        }
+    };
+    serde_json::from_str(&raw).map_err(|error| Error::SnapshotRequest(error.to_string()))
 }
 
 /// Forwards `inputs --live --list <json>` to the guest's loopback sidecar.
@@ -276,17 +330,17 @@ fn safe_join(dir: &Path, path: &str) -> std::result::Result<PathBuf, Error> {
     Ok(out)
 }
 
-async fn fetch(
+async fn fetch_atomic(
     client: &reqwest::Client,
     file: &InputFile,
     dir: &Path,
-    remaining: &mut u64,
+    remaining: &AtomicU64,
     deadline: Instant,
 ) -> Result<u64, Error> {
     let target = safe_join(dir, &file.path)?;
     let bytes = match tokio::time::timeout_at(
         deadline,
-        download(client, &file.url, &target, remaining, deadline),
+        download_atomic(client, &file.url, &target, remaining, deadline),
     )
     .await
     {
@@ -324,12 +378,54 @@ impl Drop for Temporary {
     }
 }
 
+/// Atomically deducts `length` from `remaining`, zeroing and failing if `length`
+/// exceeds the remaining budget.
+fn consume_budget(remaining: &AtomicU64, length: u64) -> Result<(), Error> {
+    let mut current = remaining.load(Ordering::Relaxed);
+    loop {
+        if length > current {
+            let _ = remaining.compare_exchange_weak(
+                current,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            return Err(Error::SnapshotRequest(
+                "input byte limit exceeded".to_owned(),
+            ));
+        }
+        match remaining.compare_exchange_weak(
+            current,
+            current - length,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 /// Streams into a private sibling, then replaces the destination in one rename.
-pub(crate) async fn download(
+#[cfg(test)]
+async fn download(
     client: &reqwest::Client,
     url: &Url,
     target: &Path,
     remaining: &mut u64,
+    deadline: Instant,
+) -> Result<u64, Error> {
+    let budget = AtomicU64::new(*remaining);
+    let result = download_atomic(client, url, target, &budget, deadline).await;
+    *remaining = budget.load(Ordering::Relaxed);
+    result
+}
+
+async fn download_atomic(
+    client: &reqwest::Client,
+    url: &Url,
+    target: &Path,
+    remaining: &AtomicU64,
     deadline: Instant,
 ) -> Result<u64, Error> {
     use futures_util::StreamExt;
@@ -349,7 +445,7 @@ pub(crate) async fn download(
     }
     if response
         .content_length()
-        .is_some_and(|length| length > *remaining)
+        .is_some_and(|length| length > remaining.load(Ordering::Relaxed))
     {
         return Err(Error::SnapshotRequest(
             "input byte limit exceeded".to_owned(),
@@ -387,14 +483,8 @@ pub(crate) async fn download(
             Error::SnapshotRequest(format!("reading input: {}", error.without_url()))
         })?;
         let length = chunk.len() as u64;
-        if length > *remaining {
-            *remaining = 0;
-            return Err(Error::SnapshotRequest(
-                "input byte limit exceeded".to_owned(),
-            ));
-        }
         // Failed transfers still consume their share of the request's byte budget.
-        *remaining -= length;
+        consume_budget(remaining, length)?;
         file.write_all(&chunk)
             .await
             .map_err(|error| Error::SnapshotRequest(format!("writing input: {error}")))?;

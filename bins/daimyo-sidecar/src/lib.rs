@@ -10,6 +10,7 @@ pub mod agents;
 pub mod approval;
 pub mod archive;
 pub mod ask;
+pub mod bootstrap;
 pub mod config;
 pub mod conformance;
 pub mod decision;

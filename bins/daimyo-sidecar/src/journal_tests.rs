@@ -55,6 +55,7 @@ fn sink(prefix: &str, start_sequence: u64, guard: Vec<InterruptedToolCall>) -> J
         interval_secs: 5,
         start_sequence,
         resume_guard: guard,
+        event_only: false,
     }
 }
 
@@ -871,6 +872,7 @@ impl ManifestEndpoint {
             interval_secs: 5,
             start_sequence: 1,
             resume_guard: Vec::new(),
+            event_only: false,
         }
     }
 

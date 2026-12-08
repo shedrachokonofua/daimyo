@@ -88,10 +88,22 @@ printf '%s\n' "$sts" | grep -Fqx '          image: registry.gitlab.home.shdr.ch/
   || fail "molecule StatefulSet does not default to the chart appVersion image"
 printf '%s\n' "$sts" | grep -Fqx '            - /etc/daimyo-molecule/config.toml' \
   || fail "molecule container does not take --config /etc/daimyo-molecule/config.toml"
-[ "$(printf '%s\n' "$sts" | grep -c 'path: /healthz')" = "3" ] \
-  || fail "molecule container lacks /healthz startup, readiness or liveness probe"
+[ "$(printf '%s\n' "$sts" | grep -c 'path: /healthz')" = "2" ] \
+  || fail "molecule container lacks /healthz startup or liveness probe"
+[ "$(printf '%s\n' "$sts" | grep -c 'path: /readyz')" = "1" ] \
+  || fail "molecule container lacks /readyz readiness probe"
 printf '%s\n' "$sts" | grep -Fqx '          startupProbe:' \
   || fail "molecule container lacks startupProbe for cold Wasmtime precompilation"
+printf '%s\n' "$sts" | grep -Fqx '      terminationGracePeriodSeconds: 180' \
+  || fail "molecule StatefulSet lacks terminationGracePeriodSeconds: 180"
+printf '%s\n' "$sts" | grep -Fqx '                seconds: 5' \
+  || fail "molecule container lacks native preStop 5s sleep"
+printf '%s\n' "$sts" | grep -Fqx '        podAntiAffinity:' \
+  || fail "molecule StatefulSet lacks podAntiAffinity"
+printf '%s\n' "$sts" | grep -Fqx '            - name: metrics' \
+  || fail "molecule container lacks metrics port"
+printf '%s\n' "$sts" | grep -Fqx '              containerPort: 9090' \
+  || fail "molecule container metrics port does not default to 9090"
 printf '%s\n' "$sts" | grep -Fqx '            sizeLimit: 20Gi' \
   || fail "runs emptyDir does not default to sizeLimit 20Gi"
 printf '%s\n' "$sts" | grep -Fqx '              mountPath: /var/lib/daimyo-molecule/runs' \
@@ -127,6 +139,10 @@ printf '%s\n' "$secret" | grep -Eqx '  token: [A-Za-z0-9+/=]{64}' \
 run_toml="$(printf '%s\n' "$on" | doc_of ConfigMap rel-daimyo-molecule-config | toml_of config.toml)"
 printf '%s\n' "$run_toml" | grep -Fqx 'listen = "0.0.0.0:8090"' \
   || fail "runner config does not listen on 0.0.0.0:8090"
+printf '%s\n' "$run_toml" | grep -Fqx 'metricsAddr = "0.0.0.0:9090"' \
+  || fail "runner config does not default metricsAddr to 0.0.0.0:9090"
+printf '%s\n' "$run_toml" | grep -Fqx 'drainTimeoutSecs = 150' \
+  || fail "runner config does not default drainTimeoutSecs to 150"
 printf '%s\n' "$run_toml" | grep -Fqx 'tokenFile = "/var/run/daimyo/molecule/token"' \
   || fail "runner config lacks the tokenFile path"
 printf '%s\n' "$run_toml" | grep -Fqx 'components = "/opt/molecule/components"' \
@@ -216,6 +232,74 @@ printf '%s\n' "$sized" | doc_of StatefulSet rel-daimyo-molecule | grep -Fqx '   
   || fail "molecule.runtimeClassName does not reach the runner pods"
 render --set molecule.enabled=true | doc_of StatefulSet rel-daimyo-molecule | grep -Fq 'runtimeClassName:' \
   && fail "an empty molecule.runtimeClassName still renders a runtimeClassName"
+
+# --- persistent runs PVC and [cache] config --------------------------------------
+printf '%s\n' "$sts" | grep -Fq 'volumeClaimTemplates:' \
+  && fail "default molecule.runs.persistence.enabled=false still renders volumeClaimTemplates"
+printf '%s\n' "$sts" | grep -Fq 'fsGroup:' \
+  && fail "default molecule.runs.persistence.enabled=false still renders fsGroup"
+printf '%s\n' "$run_toml" | grep -Fq '[cache]' \
+  && fail "empty molecule.cache still renders [cache]"
+
+persisted="$(render --set molecule.enabled=true \
+  --set molecule.runs.persistence.enabled=true \
+  --set molecule.runs.persistence.storageClass=ceph-rbd \
+  --set molecule.runs.persistence.size=25Gi \
+  --set molecule.cache.enabled=true \
+  --set molecule.cache.maxBytes=4294967296 \
+  --set molecule.cache.memoryMaxBytes=536870912)"
+p_sts="$(printf '%s\n' "$persisted" | doc_of StatefulSet rel-daimyo-molecule)"
+printf '%s\n' "$p_sts" | grep -Fq 'emptyDir:' \
+  && fail "molecule.runs.persistence.enabled=true still renders emptyDir"
+printf '%s\n' "$p_sts" | grep -Fqx '        fsGroup: 65532' \
+  || fail "molecule.runs.persistence.enabled=true lacks pod securityContext.fsGroup: 65532"
+printf '%s\n' "$p_sts" | grep -Fqx '  volumeClaimTemplates:' \
+  || fail "molecule.runs.persistence.enabled=true lacks volumeClaimTemplates"
+printf '%s\n' "$p_sts" | grep -Fqx '        name: runs' \
+  || fail "volumeClaimTemplates lacks metadata.name: runs"
+printf '%s\n' "$p_sts" | grep -Fqx '        storageClassName: "ceph-rbd"' \
+  || fail "volumeClaimTemplates lacks storageClassName"
+printf '%s\n' "$p_sts" | grep -Fqx '            storage: 25Gi' \
+  || fail "volumeClaimTemplates lacks requested storage size"
+printf '%s\n' "$p_sts" | grep -Fqx '              mountPath: /var/lib/daimyo-molecule/runs' \
+  || fail "persisted runs volumeClaimTemplate is not mounted at /var/lib/daimyo-molecule/runs"
+
+p_toml="$(printf '%s\n' "$persisted" | doc_of ConfigMap rel-daimyo-molecule-config | toml_of config.toml)"
+printf '%s\n' "$p_toml" | grep -Fqx '[cache]' \
+  || fail "molecule.cache does not render [cache] in config.toml"
+printf '%s\n' "$p_toml" | grep -Fqx 'enabled = true' \
+  || fail "molecule.cache.enabled does not reach config.toml"
+printf '%s\n' "$p_toml" | grep -Fqx 'maxBytes = 4294967296' \
+  || fail "molecule.cache.maxBytes did not render as exact integer 4294967296"
+printf '%s\n' "$p_toml" | grep -Fqx 'memoryMaxBytes = 536870912' \
+  || fail "molecule.cache.memoryMaxBytes did not render as exact integer 536870912"
+
+cache_off="$(render --set molecule.enabled=true --set molecule.cache.enabled=false \
+  | doc_of ConfigMap rel-daimyo-molecule-config | toml_of config.toml)"
+printf '%s\n' "$cache_off" | grep -Fqx '[cache]' \
+  || fail "molecule.cache.enabled=false omits [cache]"
+printf '%s\n' "$cache_off" | grep -Fqx 'enabled = false' \
+  || fail "molecule.cache.enabled=false does not render enabled = false"
+
+# --- PDB, OTel endpoint injection, and single-replica PDB omission ---------------
+pdb="$(printf '%s\n' "$on" | doc_of PodDisruptionBudget rel-daimyo-molecule)"
+[ -n "$pdb" ] || fail "molecule.enabled=true with replicas=2 lacks PodDisruptionBudget"
+printf '%s\n' "$pdb" | grep -Fqx '  minAvailable: 1' \
+  || fail "molecule PodDisruptionBudget does not default minAvailable to 1"
+single_pdb="$(render --set molecule.enabled=true --set molecule.replicas=1 \
+  | doc_of PodDisruptionBudget rel-daimyo-molecule)"
+[ -z "$single_pdb" ] \
+  || fail "molecule.replicas=1 should not render a PodDisruptionBudget"
+
+otel_sts="$(render --set molecule.enabled=true \
+  --set config.otel.endpoint=http://otel-collector.observability.svc:4318/v1/traces \
+  | doc_of StatefulSet rel-daimyo-molecule)"
+printf '%s\n' "$otel_sts" | grep -Fqx '            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT' \
+  || fail "molecule StatefulSet lacks OTEL_EXPORTER_OTLP_TRACES_ENDPOINT when config.otel.endpoint is set"
+printf '%s\n' "$otel_sts" | grep -Fqx '              value: "http://otel-collector.observability.svc:4318/v1/traces"' \
+  || fail "molecule StatefulSet OTEL_EXPORTER_OTLP_TRACES_ENDPOINT value mismatch"
+printf '%s\n' "$sts" | grep -Fq 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT' \
+  && fail "molecule StatefulSet renders OTEL_EXPORTER_OTLP_TRACES_ENDPOINT when config.otel.endpoint is null"
 
 # --- enabled without a pin: pool runs, revisions report HarnessImageMissing -------
 nopin="$(render --set molecule.enabled=true | doc_of ConfigMap rel-daimyo-config | toml_of daimyo.toml)"

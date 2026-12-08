@@ -69,6 +69,7 @@ pub fn router(app: App) -> Router {
         );
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(runner_readyz))
         .nest("/v1", v1)
         .nest("/a2a", a2a)
         .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
@@ -100,6 +101,32 @@ async fn healthz(State(app): State<App>) -> Json<Value> {
     Json(json!({ "bootId": app.pool.boot_id, "agents": app.pool.agent_digests() }))
 }
 
+/// Readiness probe: `200 OK` while accepting new runs, `503 Service Unavailable`
+/// once SIGTERM drain begins so Kubernetes stops routing new runs here while
+/// in-flight turns finish.
+async fn runner_readyz(State(app): State<App>) -> Response {
+    if app.pool.is_draining() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "bootId": app.pool.boot_id,
+                "ready": false,
+                "draining": true
+            })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "bootId": app.pool.boot_id,
+                "ready": true
+            })),
+        )
+            .into_response()
+    }
+}
+
 fn located(app: &App, run: &Run) -> Json<Value> {
     Json(json!({
         "bootId": app.pool.boot_id,
@@ -115,7 +142,9 @@ async fn start(State(app): State<App>, Json(spec): Json<LaunchSpec>) -> Response
             tracing::info!(%workload, prepare_ms = started.elapsed().as_millis() as u64, "run created");
             (StatusCode::CREATED, located(&app, &run)).into_response()
         }
-        Err(error @ CreateError::Full(_)) => problem(StatusCode::SERVICE_UNAVAILABLE, error),
+        Err(error @ CreateError::Full(_)) | Err(error @ CreateError::Draining) => {
+            problem(StatusCode::SERVICE_UNAVAILABLE, error)
+        }
         Err(CreateError::Restore { container, detail }) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "error": detail, "restore": container })),
@@ -200,6 +229,9 @@ async fn inputs(
         Ok(run) => run,
         Err(response) => return response,
     };
+    if !files.is_empty() {
+        run.mark_workspace_mutated();
+    }
     match files::fetch_inputs(&run.dirs.work, &files).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error @ FileError::Invalid(_)) => problem(StatusCode::BAD_GATEWAY, error),
@@ -362,6 +394,17 @@ enum Reply {
     Stream(BoxStream<'static, StreamResult>),
 }
 
+enum RpcError {
+    OkStatus(JsonRpcError),
+    Conflict(JsonRpcError),
+}
+
+impl From<JsonRpcError> for RpcError {
+    fn from(error: JsonRpcError) -> Self {
+        Self::OkStatus(error)
+    }
+}
+
 async fn rpc(
     State(app): State<App>,
     Path((workload, secret)): Path<(String, String)>,
@@ -377,14 +420,20 @@ async fn rpc(
     };
     let id = request.id.clone();
     let params = request.params.as_ref();
-    let reply = match request.method.as_str() {
+    let reply: Result<Reply, RpcError> = match request.method.as_str() {
         METHOD_MESSAGE_STREAM => match decode_params::<MessageSendParams>(params) {
             Ok(params) => run
                 .start_turn(params.message)
                 .await
-                .map(|receiver| Reply::Stream(live_stream(receiver, LagPolicy::Close)))
+                .map(|(replay, live)| {
+                    let tail = match live {
+                        Some(receiver) => live_stream(receiver, LagPolicy::Close),
+                        None => stream::empty().boxed(),
+                    };
+                    Reply::Stream(stream::iter(replay).chain(tail).boxed())
+                })
                 .map_err(task_error),
-            Err(err) => Err(err),
+            Err(err) => Err(RpcError::OkStatus(err)),
         },
         "daimyo/steer" => match decode_params::<Steer>(params) {
             Ok(params) => run
@@ -397,7 +446,7 @@ async fn rpc(
                 .await
                 .map(|state| Reply::Json(json!({"state": state})))
                 .map_err(task_error),
-            Err(err) => Err(err),
+            Err(err) => Err(RpcError::OkStatus(err)),
         },
         METHOD_TASKS_GET => match decode_params::<TaskQueryParams>(params) {
             Ok(params) => run
@@ -405,7 +454,7 @@ async fn rpc(
                 .await
                 .map(task_json)
                 .map_err(task_error),
-            Err(err) => Err(err),
+            Err(err) => Err(RpcError::OkStatus(err)),
         },
         METHOD_TASKS_CANCEL => match decode_params::<TaskIdParams>(params) {
             Ok(params) => run
@@ -413,7 +462,7 @@ async fn rpc(
                 .await
                 .map(task_json)
                 .map_err(task_error),
-            Err(err) => Err(err),
+            Err(err) => Err(RpcError::OkStatus(err)),
         },
         METHOD_TASKS_RESUBSCRIBE => match decode_params::<TaskIdParams>(params) {
             Ok(params) => run
@@ -427,21 +476,31 @@ async fn rpc(
                     Reply::Stream(stream::iter(replay).chain(tail).boxed())
                 })
                 .map_err(task_error),
-            Err(err) => Err(err),
+            Err(err) => Err(RpcError::OkStatus(err)),
         },
         "daimyo/jobs" => match decode_params::<JobControl>(params) {
             Ok(control) => job_control(&run, control)
                 .await
                 .map(Reply::Json)
-                .map_err(|message| JsonRpcError::new(CODE_INVALID_PARAMS, message)),
-            Err(err) => Err(err),
+                .map_err(|message| {
+                    RpcError::OkStatus(JsonRpcError::new(CODE_INVALID_PARAMS, message))
+                }),
+            Err(err) => Err(RpcError::OkStatus(err)),
         },
-        _ => Err(JsonRpcError::new(CODE_METHOD_NOT_FOUND, "method not found")),
+        _ => Err(RpcError::OkStatus(JsonRpcError::new(
+            CODE_METHOD_NOT_FOUND,
+            "method not found",
+        ))),
     };
     match reply {
         Ok(Reply::Json(value)) => json_rpc(JsonRpcResponse::success(id, value)),
         Ok(Reply::Stream(events)) => sse(id, events),
-        Err(error) => json_rpc(JsonRpcResponse::<Value>::failure(id, error)),
+        Err(RpcError::OkStatus(error)) => json_rpc(JsonRpcResponse::<Value>::failure(id, error)),
+        Err(RpcError::Conflict(error)) => (
+            StatusCode::CONFLICT,
+            Json(JsonRpcResponse::<Value>::failure(id, error)),
+        )
+            .into_response(),
     }
 }
 
@@ -518,21 +577,140 @@ fn task_json(task: daimyo_a2a::Task) -> Reply {
     Reply::Json(serde_json::to_value(task).expect("a task is JSON"))
 }
 
-fn task_error(error: RunError) -> JsonRpcError {
+fn task_error(error: RunError) -> RpcError {
     match error {
-        RunError::NotFound => JsonRpcError::new(CODE_TASK_NOT_FOUND, "task not found"),
-        RunError::NotCancelable => {
-            JsonRpcError::new(CODE_TASK_NOT_CANCELABLE, "task cannot be canceled")
+        RunError::NotFound => {
+            RpcError::OkStatus(JsonRpcError::new(CODE_TASK_NOT_FOUND, "task not found"))
         }
-        RunError::NotSteerable => {
-            JsonRpcError::new(-32003, "task is not steerable for this operation")
+        RunError::NotCancelable => RpcError::OkStatus(JsonRpcError::new(
+            CODE_TASK_NOT_CANCELABLE,
+            "task cannot be canceled",
+        )),
+        RunError::NotSteerable => RpcError::OkStatus(JsonRpcError::new(
+            -32003,
+            "task is not steerable for this operation",
+        )),
+        RunError::Conflict(message) => {
+            RpcError::Conflict(JsonRpcError::new(CODE_INVALID_PARAMS, message))
         }
-        RunError::Invalid(message) => JsonRpcError::new(CODE_INVALID_PARAMS, message),
+        RunError::Invalid(message) => {
+            RpcError::OkStatus(JsonRpcError::new(CODE_INVALID_PARAMS, message))
+        }
     }
 }
 #[cfg(test)]
 mod tests {
-    use super::JobControl;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use daimyo_a2a::{CODE_INVALID_PARAMS, METHOD_MESSAGE_STREAM};
+    use daimyo_launcher::{LaunchSpec, LaunchTarget, Runtime};
+    use daimyo_types::crd::Resources;
+    use daimyo_types::grants::GrantsFile;
+    use daimyo_types::ids::{AgentName, OrgName, ProjectName, SessionId};
+    use daimyo_types::workload::Workload;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    use super::{App, JobControl, router};
+    use crate::config::{CacheConfig, RunnerConfig};
+    use crate::pool::Pool;
+
+    const EMPTY_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("daimyo-mol-api-{tag}-{}", ulid::Ulid::generate()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_app(tmp: &TempDir) -> (App, String) {
+        let components_dir = tmp.0.join("components");
+        let agents_dir = components_dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(agents_dir.join("agent.wasm"), EMPTY_COMPONENT_WASM).unwrap();
+        let digest = hex::encode(Sha256::digest(EMPTY_COMPONENT_WASM));
+        let image = format!("molecule-agent@sha256:{digest}");
+
+        let config = RunnerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            metrics_addr: None,
+            components: components_dir,
+            runs: tmp.0.join("runs"),
+            token_file: tmp.0.join("unused"),
+            max_runs: 4,
+            context_window: 128_000,
+            spawn_max_depth: 3,
+            spawn_max_concurrency: 4,
+            drain_timeout_secs: 10,
+            max_run_disk_bytes: 0,
+            mounts: Vec::new(),
+            cache: CacheConfig::default(),
+        };
+        let pool = Arc::new(Pool::load(&config).unwrap());
+        (
+            App {
+                pool,
+                token: Arc::from("test-runner-token"),
+            },
+            image,
+        )
+    }
+
+    fn test_spec(image: &str) -> LaunchSpec {
+        let session = SessionId::generate();
+        let workload = Workload::Session(session);
+        LaunchSpec {
+            runtime: Runtime::Molecule,
+            target: LaunchTarget {
+                org: OrgName::new("personal").unwrap(),
+                project: ProjectName::new("proj").unwrap(),
+                agent: AgentName::new("orion").unwrap(),
+                workload: workload.clone(),
+            },
+            image: image.to_owned(),
+            resources: serde_json::from_value::<Resources>(json!({
+                "cpu": "1",
+                "memory": "1Gi",
+                "workspace": "1Gi"
+            }))
+            .unwrap(),
+            env: BTreeMap::new(),
+            grants: GrantsFile::new(workload, Vec::new()),
+            config_bundle: json!({
+                "harness": {
+                    "kind": "molecule",
+                    "model": "moira/strong",
+                    "operations": [{ "name": "chat", "structured": false }]
+                }
+            }),
+            deadline: chrono::Utc::now() + chrono::TimeDelta::minutes(5),
+            sidecar_image: "sidecar@sha256:0000".to_owned(),
+            namespace: "personal-tasks".to_owned(),
+            restore: None,
+            journal_restore: None,
+            files: None,
+            memory_fetch: None,
+            workspace_readonly_in_sidecar: false,
+            workspace: daimyo_launcher::WorkspaceVolume::default(),
+            mounts: Vec::new(),
+        }
+    }
 
     #[test]
     fn stop_control_decodes_for_the_live_generation() {
@@ -548,5 +726,144 @@ mod tests {
         assert_eq!(control.action, "stop");
         assert_eq!(control.generation, "gen-1");
         assert_eq!(control.job_id.as_deref(), Some("job-1"));
+    }
+
+    #[tokio::test]
+    async fn readyz_returns_503_during_drain_while_healthz_stays_200() {
+        let tmp = TempDir::new("readyz");
+        let (app, image) = test_app(&tmp);
+        let svc = router(app.clone());
+
+        let resp = svc
+            .clone()
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        app.pool.begin_drain();
+
+        let resp = svc
+            .clone()
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let health = svc
+            .clone()
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let create_resp = svc
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/runs")
+                    .header(header::AUTHORIZATION, "Bearer test-runner-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&test_spec(&image)).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn message_stream_conflicting_payload_returns_409_and_duplicate_replays() {
+        let tmp = TempDir::new("idempotency");
+        let (app, image) = test_app(&tmp);
+        let run = app.pool.create(test_spec(&image)).await.unwrap();
+        let a2a_path = format!("/a2a/{}/{}", run.workload, run.secret);
+        let svc = router(app);
+
+        let task_id = daimyo_types::ids::TaskId::generate();
+        let revision = daimyo_types::ids::RevisionId::from_number(1).unwrap();
+        let deadline = chrono::Utc::now() + chrono::TimeDelta::minutes(5);
+        let rpc_body = |msg_id: &str, text: &str| {
+            let tm = daimyo_types::contract::TaskMessage {
+                operation: daimyo_types::ids::OperationName::new("chat").unwrap(),
+                input: json!({ "prompt": text }),
+                task: daimyo_types::contract::TaskContext {
+                    id: task_id.clone(),
+                    org: daimyo_types::ids::OrgName::new("personal").unwrap(),
+                    project: daimyo_types::ids::ProjectName::new("proj").unwrap(),
+                    agent: daimyo_types::ids::AgentName::new("orion").unwrap(),
+                    revision: revision.clone(),
+                    config_version: 1,
+                    deadline,
+                    trigger: daimyo_types::task::TriggerInfo::new(
+                        daimyo_types::task::TriggerKind::Api,
+                        "user",
+                    ),
+                    session: None,
+                    resume: None,
+                    model: None,
+                    reasoning_effort: None,
+                },
+            };
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": METHOD_MESSAGE_STREAM,
+                "params": {
+                    "message": daimyo_a2a::Message::user_data(msg_id, &tm).unwrap()
+                }
+            }))
+            .unwrap()
+        };
+
+        let send_rpc = |body: String| {
+            let svc = svc.clone();
+            let uri = a2a_path.clone();
+            async move {
+                svc.oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // First delivery: starts a turn and streams SSE events.
+        let r1 = send_rpc(rpc_body("deliv-1", "hello")).await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 = axum::body::to_bytes(r1.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let s1 = String::from_utf8(b1.to_vec()).unwrap();
+        assert!(s1.contains("data:"), "expected SSE stream, got {s1}");
+
+        // Exact duplicate delivery_id + payload: replays the same task without minting a new one.
+        let r2 = send_rpc(rpc_body("deliv-1", "hello")).await;
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2 = axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let s2 = String::from_utf8(b2.to_vec()).unwrap();
+        assert_eq!(
+            s1, s2,
+            "duplicate delivery must replay identical task stream"
+        );
+
+        // Conflicting payload under the same delivery_id: HTTP 409 + JSON-RPC INVALID_PARAMS.
+        let r3 = send_rpc(rpc_body("deliv-1", "different prompt")).await;
+        assert_eq!(r3.status(), StatusCode::CONFLICT);
+        let b3 = axum::body::to_bytes(r3.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let err_json: Value = serde_json::from_slice(&b3).unwrap();
+        assert_eq!(
+            err_json["error"]["code"].as_i64(),
+            Some(CODE_INVALID_PARAMS)
+        );
     }
 }

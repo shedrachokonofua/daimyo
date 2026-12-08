@@ -97,6 +97,106 @@ pub fn read_beneath(root: &File, relative: &Path, shown: &str) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+/// Creates every component of `relative` beneath `root` and verifies none is a
+/// symlink or non-directory.
+pub fn ensure_dir_beneath(root: &File, relative: &Path) -> Result<(), FileError> {
+    let shown = relative.display().to_string();
+    let mut prefix = PathBuf::new();
+    for part in relative.components() {
+        match part {
+            Component::Normal(seg) => {
+                prefix.push(seg);
+                match cap_primitives::fs::create_dir(root, &prefix, &DirOptions::new()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(beneath_error(&shown, error)),
+                }
+                let meta = cap_primitives::fs::stat(root, &prefix, FollowSymlinks::No)
+                    .map_err(|error| beneath_error(&shown, error))?;
+                if meta.is_symlink() {
+                    return Err(FileError::Invalid(format!(
+                        "{} is a symlink",
+                        prefix.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(FileError::Invalid(format!(
+                        "{} is not a directory",
+                        prefix.display()
+                    )));
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(FileError::Invalid(format!(
+                    "path {shown:?} leaves the workspace"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomically writes a regular file beneath `root` without following symlinks
+/// on any parent directory or on the target file itself.
+pub fn write_atomic_beneath(
+    root: &File,
+    relative: &Path,
+    contents: &[u8],
+) -> Result<(), FileError> {
+    let shown = relative.display().to_string();
+    let Some(name) = relative.file_name() else {
+        return Err(FileError::Invalid("a file path is required".to_owned()));
+    };
+    let mut parent = PathBuf::new();
+    if let Some(dirs) = relative.parent()
+        && !dirs.as_os_str().is_empty()
+    {
+        ensure_dir_beneath(root, dirs)?;
+        for part in dirs.components() {
+            if let Component::Normal(seg) = part {
+                parent.push(seg);
+            }
+        }
+    }
+    let dir = cap_primitives::fs::open_dir(root, dot(&parent))
+        .map_err(|error| beneath_error(&shown, error))?;
+    // Refuse replacing a guest-planted symlink at the target path.
+    match cap_primitives::fs::stat(&dir, Path::new(name), FollowSymlinks::No) {
+        Ok(meta) if meta.is_symlink() => {
+            return Err(FileError::Invalid(format!("{shown} is a symlink")));
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(FileError::Invalid(format!("{shown} is a directory")));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(beneath_error(&shown, error)),
+    }
+    let tmp_name = PathBuf::from(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        ulid::Ulid::generate()
+    ));
+    let mut file = cap_primitives::fs::open(
+        &dir,
+        &tmp_name,
+        OpenOptions::new().write(true).create_new(true),
+    )
+    .map_err(|error| beneath_error(&shown, error))?;
+    if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = cap_primitives::fs::remove_file(&dir, &tmp_name);
+        return Err(FileError::Io(error));
+    }
+    drop(file);
+    if let Err(error) = cap_primitives::fs::rename(&dir, &tmp_name, &dir, Path::new(name)) {
+        let _ = cap_primitives::fs::remove_file(&dir, &tmp_name);
+        return Err(beneath_error(&shown, error));
+    }
+    Ok(())
+}
+
 /// Writes a file beneath `root`, creating its parent directories there.
 pub fn write_beneath(root: &File, relative: &Path, contents: &[u8]) -> Result<(), FileError> {
     let shown = relative.display().to_string();
@@ -158,6 +258,7 @@ pub async fn read(run: &Run, relative: &str) -> Result<Vec<u8>, FileError> {
 /// Writes one file, creating its parent directories.
 pub async fn write(run: &Run, relative: &str, contents: bytes::Bytes) -> Result<(), FileError> {
     let path = relative_path(relative)?;
+    run.mark_workspace_mutated();
     let work = run.dirs.work.clone();
     blocking(move || write_beneath(&open_root(&work)?, &path, &contents)).await
 }
@@ -380,6 +481,7 @@ async fn snapshot(run: &Run, args: &[String]) -> Result<String, String> {
         .map_err(|error: url::ParseError| error.to_string())?;
     // Flush any modified attached memory stores before snapshotting /work.
     let _ = run.sync_memory().await;
+    let mutation_seq_before = run.workspace_mutation_seq();
     let before = position(run).await;
     let work = run.dirs.work.clone();
     let spool = run.dirs.spool.join("snapshot");
@@ -397,6 +499,11 @@ async fn snapshot(run: &Run, args: &[String]) -> Result<String, String> {
     let uploaded = daimyo_sidecar::snapshot::upload(&url, &packed).await;
     packed.remove();
     uploaded.map_err(|error| error.to_string())?;
+    if packed.changed_files.is_empty()
+        && let Some(key) = crate::cache::canonical_object_path(&url)
+    {
+        run.record_snapshot_key(mutation_seq_before, key);
+    }
     let after = position(run).await;
     let result = SnapshotResult {
         bytes: packed.bytes,

@@ -206,6 +206,7 @@ fn service(store: Store) -> SandboxService {
             priority_class: String::new(),
             image_pull_policy: "IfNotPresent".to_owned(),
             image_pull_secrets: Vec::new(),
+            warm_pools: std::collections::BTreeMap::new(),
         },
         Arc::new(permitting()),
     )

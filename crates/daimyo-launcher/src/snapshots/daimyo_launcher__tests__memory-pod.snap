@@ -43,7 +43,7 @@ spec:
           path: /readyz
           port: 8080
           scheme: HTTP
-        periodSeconds: 2
+        periodSeconds: 1
         timeoutSeconds: 1
       resources:
         limits:
@@ -79,21 +79,29 @@ spec:
   initContainers:
     - command:
         - /daimyo-sidecar
-        - restore
-        - "--url"
+        - bootstrap
+        - "--restore-url"
         - "https://s3.example/sessions/workspace-3.tar.zst?X-Amz-Signature=abc"
-        - "--dir"
+        - "--workspace-dir"
         - /workspace
+        - "--memory-list"
+        - "[{\"path\":\"notes/plan.md\",\"url\":\"https://s3.example/memory/notes/plan.md?X-Amz-Signature=abc\"},{\"path\":\"refs/api.md\",\"url\":\"https://s3.example/memory/refs/api.md?X-Amz-Signature=def\"}]"
+        - "--memory-dir"
+        - /memory
+        - "--inputs-list"
+        - "[{\"path\":\"n.txt\",\"url\":\"https://s3.example/users/ada/n.txt?X-Amz-Signature=abc\"}]"
+        - "--inputs-dir"
+        - /workspace/inputs
       env:
         - name: DAIMYO_SIDECAR_SPOOL
           value: /sidecar-spool
       image: "registry.example/daimyo/sidecar@sha256:fedcba9876543210"
       imagePullPolicy: IfNotPresent
-      name: restore-workspace
+      name: bootstrap
       resources:
         limits:
-          cpu: 500m
-          memory: 256Mi
+          cpu: "1"
+          memory: 2Gi
         requests:
           cpu: 50m
           memory: 64Mi
@@ -116,74 +124,11 @@ spec:
         - mountPath: /sidecar-spool
           name: sidecar-spool
           readOnly: false
-    - command:
-        - /daimyo-sidecar
-        - inputs
-        - "--list"
-        - "[{\"path\":\"notes/plan.md\",\"url\":\"https://s3.example/memory/notes/plan.md?X-Amz-Signature=abc\"},{\"path\":\"refs/api.md\",\"url\":\"https://s3.example/memory/refs/api.md?X-Amz-Signature=def\"}]"
-        - "--dir"
-        - /memory
-      image: "registry.example/daimyo/sidecar@sha256:fedcba9876543210"
-      imagePullPolicy: IfNotPresent
-      name: fetch-memory
-      resources:
-        limits:
-          cpu: 500m
-          memory: 256Mi
-        requests:
-          cpu: 50m
-          memory: 64Mi
-      securityContext:
-        allowPrivilegeEscalation: false
-        capabilities:
-          drop:
-            - ALL
-        privileged: false
-        readOnlyRootFilesystem: true
-        runAsGroup: 65534
-        runAsNonRoot: true
-        runAsUser: 65534
-        seccompProfile:
-          type: RuntimeDefault
-      volumeMounts:
         - mountPath: /memory/notes
           name: mem-notes-ab5a
           readOnly: false
         - mountPath: /memory/refs
           name: mem-refs-e812
-          readOnly: false
-    - command:
-        - /daimyo-sidecar
-        - inputs
-        - "--list"
-        - "[{\"path\":\"n.txt\",\"url\":\"https://s3.example/users/ada/n.txt?X-Amz-Signature=abc\"}]"
-        - "--dir"
-        - /workspace/inputs
-      image: "registry.example/daimyo/sidecar@sha256:fedcba9876543210"
-      imagePullPolicy: IfNotPresent
-      name: fetch-inputs
-      resources:
-        limits:
-          cpu: 500m
-          memory: 256Mi
-        requests:
-          cpu: 50m
-          memory: 64Mi
-      securityContext:
-        allowPrivilegeEscalation: false
-        capabilities:
-          drop:
-            - ALL
-        privileged: false
-        readOnlyRootFilesystem: true
-        runAsGroup: 65534
-        runAsNonRoot: true
-        runAsUser: 65534
-        seccompProfile:
-          type: RuntimeDefault
-      volumeMounts:
-        - mountPath: /workspace
-          name: workspace
           readOnly: false
     - env:
         - name: TRACEPARENT
@@ -200,7 +145,7 @@ spec:
             - /daimyo-sidecar
             - probe
         failureThreshold: 3
-        periodSeconds: 2
+        periodSeconds: 1
         timeoutSeconds: 1
       resources:
         limits:
@@ -222,6 +167,14 @@ spec:
         runAsUser: 65534
         seccompProfile:
           type: RuntimeDefault
+      startupProbe:
+        exec:
+          command:
+            - /daimyo-sidecar
+            - probe
+        failureThreshold: 30
+        periodSeconds: 1
+        timeoutSeconds: 1
       volumeMounts:
         - mountPath: /grants
           name: grants

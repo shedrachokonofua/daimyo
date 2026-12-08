@@ -63,6 +63,10 @@ for org in seven30 attaining personal; do
     *'name: daimyo-system'*) ;;
     *) fail "allow-daimyo-engine in $namespace lost its daimyo-system rule: $engine" ;;
   esac
+  case "$engine" in
+    *'podSelector: matchLabels:'*'app.kubernetes.io/component: server'*) ;;
+    *) fail "allow-daimyo-engine in $namespace does not restrict ingress to app.kubernetes.io/component: server: $engine" ;;
+  esac
 done
 if [ "$failures" -ne 0 ]; then
   printf '%s assertion(s) failed; rendered:\n%s\n' "$failures" "$rendered" >&2

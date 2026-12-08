@@ -2288,6 +2288,7 @@ impl Supervisor {
             memory_fetch: memory.fetch,
             workspace_readonly_in_sidecar: journalled,
             mounts: self.compiled.mounts.clone(),
+            workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
         }
     }
 }

@@ -1375,6 +1375,7 @@ impl Broker {
             interval_secs,
             start_sequence,
             resume_guard: guard,
+            event_only: false,
         })
     }
 

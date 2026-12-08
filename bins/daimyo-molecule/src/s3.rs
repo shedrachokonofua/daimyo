@@ -29,6 +29,13 @@ use molecule_host::http::{HttpError, HttpRequest, HttpResponse, HttpResponseBody
 /// grants (`AWS_ENDPOINT_URL=http://s3.daimyo.internal`).
 pub const S3_VIRTUAL_HOST: &str = "s3.daimyo.internal";
 
+/// Maximum buffered S3 upload size accepted from a Wasm guest (64 MiB).
+/// Bounds per-request runner RAM well below the sidecar's 1 GiB pod limit while
+/// streaming chunks out to S3 without extra full-buffer copies.
+pub const MAX_GUEST_S3_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Merged S3 route for one `(endpoint, bucket, region)` tuple in a [`GrantsFile`].
@@ -193,12 +200,13 @@ pub async fn handle_http_request(
         headers.append(header_name, header_value);
     }
 
-    if (req.body.len() as u64) > MAX_OBJECT_BYTES
+    let upload_cap = MAX_OBJECT_BYTES.min(MAX_GUEST_S3_UPLOAD_BYTES);
+    if (req.body.len() as u64) > upload_cap
         || headers
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
-            .is_some_and(|len| len > MAX_OBJECT_BYTES)
+            .is_some_and(|len| len > upload_cap)
     {
         return Ok(access_denied());
     }
@@ -241,7 +249,18 @@ pub async fn handle_http_request(
         builder = builder.header(name, value);
     }
     if !req.body.is_empty() {
-        builder = builder.body(req.body);
+        let len = req.body.len() as u64;
+        builder = builder.header(header::CONTENT_LENGTH, len);
+        let body = req.body;
+        let chunk_stream = futures::stream::unfold((body, 0usize), |(buf, offset)| async move {
+            if offset >= buf.len() {
+                return None;
+            }
+            let end = (offset + UPLOAD_CHUNK_BYTES).min(buf.len());
+            let slice = buf.slice(offset..end);
+            Some((Ok::<Bytes, std::io::Error>(slice), (buf, end)))
+        });
+        builder = builder.body(reqwest::Body::wrap_stream(chunk_stream));
     }
     if let Some(timeout) = req.first_byte_timeout {
         builder = builder.timeout(timeout);
@@ -547,6 +566,26 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(oversized.status, 403);
+
+        let over_guest_cap = handle_http_request(
+            &client,
+            &file,
+            HttpRequest {
+                method: "PUT".to_owned(),
+                uri: "http://s3.daimyo.internal/org-bucket/agents/ivy/over-cap.bin".to_owned(),
+                headers: vec![(
+                    "content-length".to_owned(),
+                    (MAX_GUEST_S3_UPLOAD_BYTES + 1).to_string().into_bytes(),
+                )],
+                body: Bytes::new(),
+                connect_timeout: None,
+                first_byte_timeout: None,
+                between_bytes_timeout: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(over_guest_cap.status, 403);
 
         server.abort();
     }

@@ -41,6 +41,69 @@ pub struct RunnerConfig {
     /// Org-scoped host directories exposed as read-only PVC mounts (`spec.mounts`).
     #[serde(default)]
     pub mounts: Vec<RunnerMount>,
+    /// Local tenant-isolated LRU warm cache under `<runs>/.cache/`.
+    #[serde(default)]
+    pub cache: CacheConfig,
+    /// Optional Prometheus `/metrics` listener address (disabled when omitted).
+    #[serde(default)]
+    pub metrics_addr: Option<SocketAddr>,
+    /// Maximum seconds to wait for active turns to finish on SIGTERM drain.
+    #[serde(default = "default_drain_timeout_secs")]
+    pub drain_timeout_secs: u64,
+    /// Per-run disk usage cap in bytes (`0` disables per-run disk eviction).
+    #[serde(default = "default_max_run_disk_bytes")]
+    pub max_run_disk_bytes: u64,
+}
+
+/// Default SIGTERM graceful drain timeout (150 s, inside a 180 s pod termination grace).
+pub const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 150;
+
+/// Default maximum disk usage per active run before eviction (4 GiB).
+pub const DEFAULT_MAX_RUN_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default maximum total size for cached session workspaces (4 GiB).
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default maximum total size for cached memory documents (512 MiB).
+pub const DEFAULT_MEMORY_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Local tenant-isolated LRU warm cache settings (`[cache]`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct CacheConfig {
+    /// Enable the local warm cache under `<runs>/.cache/`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Maximum total bytes retained for cached session workspaces (LRU evicted).
+    /// Setting this to `0` disables workspace caching.
+    #[serde(default = "default_cache_max_bytes")]
+    pub max_bytes: u64,
+    /// Maximum total bytes retained for cached memory documents (LRU evicted).
+    /// Setting this to `0` disables memory document caching.
+    #[serde(default = "default_memory_cache_max_bytes")]
+    pub memory_max_bytes: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_bytes: DEFAULT_CACHE_MAX_BYTES,
+            memory_max_bytes: DEFAULT_MEMORY_CACHE_MAX_BYTES,
+        }
+    }
+}
+
+impl CacheConfig {
+    /// Whether session workspace caching is active.
+    pub fn workspaces_enabled(&self) -> bool {
+        self.enabled && self.max_bytes > 0
+    }
+
+    /// Whether org-scoped memory document caching is active.
+    pub fn memory_enabled(&self) -> bool {
+        self.enabled && self.memory_max_bytes > 0
+    }
 }
 
 /// One org-scoped host directory allowed to back a read-only `AgentMount`.
@@ -62,6 +125,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_cache_max_bytes() -> u64 {
+    DEFAULT_CACHE_MAX_BYTES
+}
+
+fn default_memory_cache_max_bytes() -> u64 {
+    DEFAULT_MEMORY_CACHE_MAX_BYTES
+}
+
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 8090))
 }
@@ -80,6 +151,14 @@ fn default_spawn_max_depth() -> u32 {
 
 fn default_spawn_max_concurrency() -> u32 {
     4
+}
+
+fn default_drain_timeout_secs() -> u64 {
+    DEFAULT_DRAIN_TIMEOUT_SECS
+}
+
+fn default_max_run_disk_bytes() -> u64 {
+    DEFAULT_MAX_RUN_DISK_BYTES
 }
 
 impl RunnerConfig {
@@ -123,6 +202,45 @@ mod tests {
         assert_eq!(config.listen, default_listen());
         assert_eq!(config.max_runs, 32);
         assert_eq!(config.spawn_max_depth, 2);
+        assert_eq!(config.cache, CacheConfig::default());
+        assert!(config.cache.workspaces_enabled());
+        assert!(config.cache.memory_enabled());
+        assert_eq!(config.metrics_addr, None);
+        assert_eq!(config.drain_timeout_secs, DEFAULT_DRAIN_TIMEOUT_SECS);
+        assert_eq!(config.max_run_disk_bytes, DEFAULT_MAX_RUN_DISK_BYTES);
+    }
+
+    #[test]
+    fn cache_section_overrides_and_disables_cleanly() {
+        let disabled: RunnerConfig = toml::from_str(
+            r#"
+            tokenFile = "/t"
+            components = "/c"
+            runs = "/r"
+            [cache]
+            enabled = false
+            "#,
+        )
+        .expect("parses");
+        assert!(!disabled.cache.enabled);
+        assert!(!disabled.cache.workspaces_enabled());
+        assert!(!disabled.cache.memory_enabled());
+
+        let custom: RunnerConfig = toml::from_str(
+            r#"
+            tokenFile = "/t"
+            components = "/c"
+            runs = "/r"
+            [cache]
+            maxBytes = 0
+            memoryMaxBytes = 1048576
+            "#,
+        )
+        .expect("parses");
+        assert!(custom.cache.enabled);
+        assert!(!custom.cache.workspaces_enabled());
+        assert!(custom.cache.memory_enabled());
+        assert_eq!(custom.cache.memory_max_bytes, 1_048_576);
     }
 
     #[test]

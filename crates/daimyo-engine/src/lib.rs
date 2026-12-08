@@ -43,7 +43,7 @@ pub use audit::{AuditRecord, Decision, append_in};
 pub use completion::{
     cleanup_workload_sandboxes, reap_orphan_task_objects, reconcile_provisional, settle_terminal,
 };
-pub use config::{Caps, EngineConfig};
+pub use config::{Caps, EngineConfig, WorkspacePvcConfig};
 pub use datasets::{DatasetEntry, DatasetWritten, list_datasets, read_dataset, write_dataset};
 pub use deps::{AuthzSource, EngineDeps, SandboxCleaner, TaskTerminal};
 pub use engine::Engine;

@@ -55,6 +55,9 @@ macro_rules! session_row {
             expires_at: row.expires_at,
             workspace_ref: row.workspace_ref,
             workspace_bytes: row.workspace_bytes,
+            workspace_pvc: row.workspace_pvc,
+            workspace_snapshot: row.workspace_snapshot,
+            workspace_pvc_detached_at: row.workspace_pvc_detached_at,
             checkpoint: row.checkpoint,
             snapshot_seq: row.snapshot_seq,
             next_turn: row.next_turn,
@@ -111,6 +114,16 @@ pub struct SessionRow {
     pub workspace_ref: Option<String>,
     /// Size in bytes of the latest saved workspace object (§15.4).
     pub workspace_bytes: Option<i64>,
+    /// Persistent workspace PVC name inside `<org>-tasks` (`ws-<id>`), when
+    /// this Pod session uses block-volume workspaces instead of ephemeral S3 tarballs.
+    pub workspace_pvc: Option<String>,
+    /// CSI `VolumeSnapshot` name (`ws-<id>-...`) to thin-clone from when creating
+    /// a replacement workspace PVC (post-compaction resume, fork, or rewind).
+    pub workspace_snapshot: Option<String>,
+    /// When the session's workspace PVC was detached on going `cold`; once older
+    /// than the configured grace window, the compactor converts the PVC into a
+    /// `VolumeSnapshot` and deletes the PVC.
+    pub workspace_pvc_detached_at: Option<DateTime<Utc>>,
     /// The agent's last `checkpoint` event state.
     pub checkpoint: Option<Value>,
     /// How many workspace snapshots have been saved.
@@ -256,7 +269,8 @@ pub async fn insert(conn: &mut PgConnection, session: &NewSession) -> Result<()>
 pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<SessionRow>> {
     let row = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, \
+                workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, \
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
@@ -280,7 +294,8 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
         }
         let rows = sqlx::query(
             "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                    idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                    idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, \
+                workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, \
                     snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                     evict_requested_at, warmed_at, warm_trigger, \
                     lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
@@ -331,6 +346,9 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                     expires_at: row.try_get("expires_at")?,
                     workspace_ref: row.try_get("workspace_ref")?,
                     workspace_bytes: row.try_get("workspace_bytes")?,
+                    workspace_pvc: row.try_get("workspace_pvc")?,
+                    workspace_snapshot: row.try_get("workspace_snapshot")?,
+                    workspace_pvc_detached_at: row.try_get("workspace_pvc_detached_at")?,
                     checkpoint: row.try_get("checkpoint")?,
                     snapshot_seq: row.try_get("snapshot_seq")?,
                     next_turn: row.try_get("next_turn")?,
@@ -360,7 +378,8 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
     }
     let rows = sqlx::query!(
                 "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, \
+                workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, \
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
@@ -907,7 +926,8 @@ pub async fn claim_hot(
              ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 \
          ) \
          RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, \
-                   idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                   idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, \
+                workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, \
                    snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                    evict_requested_at, warmed_at, warm_trigger, \
                    lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
@@ -934,7 +954,8 @@ pub async fn claim_hot(
 pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SessionRow>> {
     let rows = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, \
+                workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, \
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
@@ -1057,7 +1078,8 @@ pub async fn pick_eviction_victim(
 ) -> Result<Option<SessionRow>> {
     let row = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, \
+                workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, \
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
@@ -1103,7 +1125,8 @@ pub async fn pick_eviction_victim_runtime(
 ) -> Result<Option<SessionRow>> {
     let row = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, \
+                workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, \
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
@@ -1757,7 +1780,8 @@ pub async fn find_by_key_active(
 ) -> Result<Option<SessionRow>> {
     let row = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, \
+                workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, \
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
@@ -1789,7 +1813,8 @@ pub async fn find_by_key_latest(
 ) -> Result<Option<SessionRow>> {
     let row = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, \
+                workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, \
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
@@ -1808,4 +1833,168 @@ pub async fn find_by_key_latest(
     .fetch_optional(conn)
     .await?;
     row.map(|row| session_row!(row)).transpose()
+}
+
+/// Records that a session owns persistent workspace PVC `pvc`, clearing any
+/// pending cold-detach stamp and consumed source `workspace_snapshot`.
+pub async fn set_workspace_pvc(conn: &mut PgConnection, id: &SessionId, pvc: &str) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions \
+         SET workspace_pvc = $2, workspace_snapshot = NULL, workspace_pvc_detached_at = NULL, \
+             updated_at = now() \
+         WHERE id = $1",
+        id.as_str(),
+        pvc
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Sets or clears the CSI `VolumeSnapshot` a session's next PVC launch will
+/// thin-clone from (fork, rewind, or post-compaction cold state).
+pub async fn set_workspace_snapshot(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    snapshot: Option<&str>,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET workspace_snapshot = $2, updated_at = now() WHERE id = $1",
+        id.as_str(),
+        snapshot
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Stamps when a cold session's persistent workspace PVC was detached from its
+/// pod so the hybrid compactor can convert it into a `VolumeSnapshot` after the
+/// configured grace window.
+pub async fn mark_workspace_pvc_detached(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    detached_at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET workspace_pvc_detached_at = $2, updated_at = now() \
+         WHERE id = $1 AND workspace_pvc IS NOT NULL",
+        id.as_str(),
+        detached_at
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Atomically transitions a cold, detached session's workspace from a live PVC
+/// to its compacted CSI `VolumeSnapshot`. Returns `false` if the session woke
+/// up, closed, or has a live/retiring pod in the meantime.
+pub async fn compact_workspace_pvc(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    snapshot: &str,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        "UPDATE sessions \
+         SET workspace_pvc = NULL, workspace_snapshot = $2, workspace_pvc_detached_at = NULL, \
+             updated_at = now() \
+         WHERE id = $1 AND state = 'cold' AND pod_handle IS NULL \
+           AND retiring_pod_handle IS NULL AND workspace_pvc IS NOT NULL",
+        id.as_str(),
+        snapshot
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Clears `workspace_pvc` and `workspace_pvc_detached_at`, pointing the next
+/// launch at `next_snapshot` (used by `rewind` with `restore = both`).
+pub async fn clear_workspace_pvc(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    next_snapshot: Option<&str>,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions \
+         SET workspace_pvc = NULL, workspace_snapshot = $2, workspace_pvc_detached_at = NULL, \
+             updated_at = now() \
+         WHERE id = $1",
+        id.as_str(),
+        next_snapshot
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Clears all persistent workspace PVC and snapshot references on `id`.
+pub async fn clear_workspace_volume(conn: &mut PgConnection, id: &SessionId) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions \
+         SET workspace_pvc = NULL, workspace_snapshot = NULL, workspace_pvc_detached_at = NULL, \
+             updated_at = now() \
+         WHERE id = $1",
+        id.as_str()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Lists cold, detached sessions whose workspace PVC has been detached at or
+/// before `cutoff`, oldest first, up to `limit`.
+pub async fn list_compactable_pvcs(
+    conn: &mut PgConnection,
+    cutoff: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<SessionRow>> {
+    let rows = sqlx::query!(
+        "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, \
+                workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                evict_requested_at, warmed_at, warm_trigger, \
+                lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
+                forked_from, forked_at_turn, parent_session, runtime, \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key \
+         FROM sessions \
+         WHERE state = 'cold' AND pod_handle IS NULL AND retiring_pod_handle IS NULL \
+           AND workspace_pvc IS NOT NULL \
+           AND workspace_pvc_detached_at IS NOT NULL \
+           AND workspace_pvc_detached_at <= $1 \
+         ORDER BY workspace_pvc_detached_at ASC, id ASC \
+         LIMIT $2",
+        cutoff,
+        limit
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| session_row!(row)).collect()
+}
+
+/// Whether any non-closed session in `org` (excluding `exclude`, when set)
+/// still references CSI `VolumeSnapshot` `snapshot` as its `workspace_snapshot`.
+pub async fn any_referencing_snapshot(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    snapshot: &str,
+    exclude: Option<&SessionId>,
+) -> Result<bool> {
+    let referenced = sqlx::query_scalar!(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM sessions \
+             WHERE org_id = $1 \
+               AND workspace_snapshot = $2 \
+               AND state <> 'closed' \
+               AND ($3::text IS NULL OR id <> $3) \
+         ) AS \"exists!\"",
+        org.as_str(),
+        snapshot,
+        exclude.map(SessionId::as_str)
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(referenced)
 }

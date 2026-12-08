@@ -1,0 +1,18 @@
+{{- /* PodDisruptionBudget for the molecule runner StatefulSet: keeps at least
+       one runner up during voluntary node drains when running >= 2 replicas. */ -}}
+{{- $pdb := .Values.molecule.podDisruptionBudget | default dict -}}
+{{- if and .Values.molecule.enabled $pdb.enabled (gt (int .Values.molecule.replicas) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "daimyo.fullname" . }}-molecule
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+    app.kubernetes.io/component: molecule
+spec:
+  minAvailable: {{ $pdb.minAvailable | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "daimyo.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: molecule
+{{- end }}

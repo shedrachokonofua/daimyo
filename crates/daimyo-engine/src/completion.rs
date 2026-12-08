@@ -363,6 +363,41 @@ pub async fn reap_orphan_task_objects(deps: &Arc<EngineDeps>) -> usize {
             if !owner_done {
                 continue;
             }
+            if object.kind == daimyo_launcher::TaskObjectKind::VolumeSnapshot {
+                let referenced = match deps.store.engine_tx().await {
+                    Ok(mut tx) => {
+                        match sessions::any_referencing_snapshot(&mut tx, &org, &object.name, None)
+                            .await
+                        {
+                            Ok(referenced) => {
+                                let _ = tx.commit().await;
+                                referenced
+                            }
+                            Err(err) => {
+                                warn!(
+                                    %namespace,
+                                    snapshot = %object.name,
+                                    error = %err,
+                                    "snapshot reference check failed; skipping VolumeSnapshot reap"
+                                );
+                                true
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            %namespace,
+                            snapshot = %object.name,
+                            error = %err,
+                            "opening tx for snapshot reference check failed; skipping VolumeSnapshot reap"
+                        );
+                        true
+                    }
+                };
+                if referenced {
+                    continue;
+                }
+            }
             match deps.backend.delete_task_object(&namespace, &object).await {
                 Ok(()) => reaped += 1,
                 Err(err) => {

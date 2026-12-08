@@ -1246,6 +1246,7 @@ async fn an_interrupted_upload_is_answered_not_repeated() {
             server: Some(GRANT.into()),
             output: None,
         }],
+        event_only: false,
     });
     let _running = start(grants, dirs.roots()).await;
 

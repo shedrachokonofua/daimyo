@@ -6,6 +6,7 @@
 //! when the sidecar re-reads its grants file. The policy engine is compiled
 //! once per set, not once per call.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use daimyo_sidecar::policy::PolicyState;
@@ -13,6 +14,9 @@ use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
 
 /// One grants set and its compiled policy engine.
 pub struct Current {
+    /// Monotonic generation bumped on every [`GrantsCell::replace`], allowing
+    /// per-generation caching of derived policies (e.g. HTTP egress rules).
+    pub generation: u64,
     /// The grants file as the engine minted it.
     pub file: GrantsFile,
     /// The policy engine and approval client; `None` when the file carries
@@ -56,6 +60,7 @@ impl Current {
 
 /// The grants of one run.
 pub struct GrantsCell {
+    generation: AtomicU64,
     current: RwLock<Arc<Current>>,
 }
 
@@ -63,7 +68,8 @@ impl GrantsCell {
     /// Holds `file`.
     pub fn new(file: GrantsFile) -> Self {
         Self {
-            current: RwLock::new(Arc::new(compile(file))),
+            generation: AtomicU64::new(1),
+            current: RwLock::new(Arc::new(compile(1, file))),
         }
     }
 
@@ -77,15 +83,18 @@ impl GrantsCell {
 
     /// Replaces the set; calls already in flight finish on the old one.
     pub fn replace(&self, file: GrantsFile) {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *self
             .current
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(compile(file));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Arc::new(compile(generation, file));
     }
 }
 
-fn compile(file: GrantsFile) -> Current {
+fn compile(generation: u64, file: GrantsFile) -> Current {
     Current {
+        generation,
         policy: PolicyState::from_grants(&file),
         file,
     }

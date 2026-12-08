@@ -79,14 +79,14 @@ pub const MCP_CODE_MODE: &str = "mcp__daimyo__code_mode";
 /// The longest tool result summary a `tool_result` event carries.
 const SUMMARY_MAX_BYTES: usize = 4096;
 
-/// Hard ceilings below `daimyo-engine`'s 1 MiB `max_event_bytes` cap (and
-/// NATS's 1 MiB default payload limit after CloudEvent framing) so a single
+/// Hard ceilings safely below `daimyo-engine`'s 384 KiB `max_event_bytes` cap
+/// (and NATS's 1 MiB payload limit after CloudEvent framing) so a single
 /// runaway reasoning/text/tool_call progress event never kills a task.
-const EVENT_TEXT_MAX_BYTES: usize = 768 * 1024;
-const EVENT_REASONING_MAX_BYTES: usize = 768 * 1024;
-const EVENT_TOOL_ARGS_MAX_BYTES: usize = 768 * 1024;
-const EVENT_PLAN_MAX_BYTES: usize = 256 * 1024;
-const EVENT_DELTA_MAX_BYTES: usize = 256 * 1024;
+const EVENT_TEXT_MAX_BYTES: usize = 256 * 1024;
+const EVENT_REASONING_MAX_BYTES: usize = 256 * 1024;
+const EVENT_TOOL_ARGS_MAX_BYTES: usize = 256 * 1024;
+const EVENT_PLAN_MAX_BYTES: usize = 128 * 1024;
+const EVENT_DELTA_MAX_BYTES: usize = 128 * 1024;
 
 /// What a tool call is, for the policy engine (SPEC-0003 §6.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,8 +100,11 @@ pub enum ToolKind {
         /// The tool's name on that server.
         tool: String,
     },
-    /// An orchestration tool (`update_plan`, `task`), not policy-controlled.
+    /// A known orchestration or runner meta-tool (`update_plan`, `task`,
+    /// `jobs`, `mcp__daimyo__*`), not subject to external MCP grants.
     Orchestration,
+    /// An unrecognized tool name, denied by default.
+    Unknown,
 }
 
 /// Classifies a molecule tool name.
@@ -109,9 +112,18 @@ pub fn classify(name: &str) -> ToolKind {
     match name {
         "bash" | MCP_CODE_MODE => ToolKind::Builtin("bash"),
         "read_file" | "write_file" | "edit_file" | "glob" | "grep" => ToolKind::Builtin("files"),
-        // Meta-tools spelled like MCP tools that inspect or access granted MCP capabilities
-        // or attached memory/recall stores.
-        MCP_SEARCH
+        // Known Molecule orchestration tools.
+        "update_plan"
+        | "task"
+        | "jobs"
+        | "job_start"
+        | "job_list"
+        | "job_output"
+        | "job_wait"
+        | "job_stop"
+        // Meta-tools spelled like MCP tools that inspect or access granted MCP capabilities,
+        // attached memory/recall stores, swarm coordination, session alarms, or artifacts.
+        | MCP_SEARCH
         | MCP_RESOURCES
         | MCP_PROMPTS
         | MCP_EVENTS
@@ -127,6 +139,9 @@ pub fn classify(name: &str) -> ToolKind {
         | crate::swarm::MCP_SWARM_ITEM_CREATE
         | crate::swarm::MCP_SWARM_ITEM_UPDATE
         | crate::swarm::MCP_SWARM_ITEM_LIST
+        | crate::alarms::MCP_SESSION_ALARM_SET
+        | crate::alarms::MCP_SESSION_ALARM_LIST
+        | crate::alarms::MCP_SESSION_ALARM_CANCEL
         | ASK_USER_TOOL
         | UPLOAD_ARTIFACT_TOOL => ToolKind::Orchestration,
         _ => match mcp_name(name) {
@@ -134,7 +149,7 @@ pub fn classify(name: &str) -> ToolKind {
                 server: server.to_owned(),
                 tool: tool.to_owned(),
             },
-            None => ToolKind::Orchestration,
+            None => ToolKind::Unknown,
         },
     }
 }
@@ -337,6 +352,12 @@ impl PolicyHook for Policy {
         };
         let (server, tool) = match classify(&call.name) {
             ToolKind::Orchestration => return Ok(PolicyVerdict::Allow),
+            ToolKind::Unknown => {
+                return Ok(PolicyVerdict::Deny(format!(
+                    "unknown tool {} is denied by default",
+                    call.name
+                )));
+            }
             ToolKind::Builtin(group) => (None, group.to_owned()),
             ToolKind::Mcp { server, tool } => {
                 if !mcp_allowed(&self.grants, &server, &tool) {
@@ -2429,9 +2450,76 @@ mod tests {
                 tool: "search".to_owned()
             }
         );
-        assert_eq!(classify("update_plan"), ToolKind::Orchestration);
-        // Spelled like an MCP tool on a `daimyo` grant, but no grant's tool.
-        assert_eq!(classify(MCP_SEARCH), ToolKind::Orchestration);
+        for orch in [
+            "update_plan",
+            "task",
+            "jobs",
+            "job_start",
+            "job_list",
+            "job_output",
+            "job_wait",
+            "job_stop",
+            MCP_SEARCH,
+            crate::alarms::MCP_SESSION_ALARM_SET,
+            crate::alarms::MCP_SESSION_ALARM_LIST,
+            crate::alarms::MCP_SESSION_ALARM_CANCEL,
+        ] {
+            assert_eq!(
+                classify(orch),
+                ToolKind::Orchestration,
+                "{orch} should classify as Orchestration"
+            );
+        }
+        // Unknown non-MCP tool names must NOT fall through to Orchestration (Allow).
+        for unknown in ["arbitrary_custom_tool", "exec_host", "shell", ""] {
+            assert_eq!(
+                classify(unknown),
+                ToolKind::Unknown,
+                "{unknown:?} must classify as Unknown"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_allows_session_alarms_and_denies_unknown_tools() {
+        let task = daimyo_types::ids::TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap();
+        let grants = Arc::new(GrantsCell::new(daimyo_types::grants::GrantsFile::new(
+            daimyo_types::workload::Workload::Task(task),
+            Vec::new(),
+        )));
+        let policy = Policy::new(grants, RunControl::new());
+
+        for alarm_tool in [
+            crate::alarms::MCP_SESSION_ALARM_SET,
+            crate::alarms::MCP_SESSION_ALARM_LIST,
+            crate::alarms::MCP_SESSION_ALARM_CANCEL,
+        ] {
+            let verdict = policy
+                .check(&ToolCall {
+                    id: "c1".to_owned(),
+                    name: alarm_tool.to_owned(),
+                    args_json: "{}".to_owned(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(verdict, PolicyVerdict::Allow),
+                "{alarm_tool} must be allowed, got {verdict:?}"
+            );
+        }
+
+        let denied = policy
+            .check(&ToolCall {
+                id: "c2".to_owned(),
+                name: "rogue_guest_tool".to_owned(),
+                args_json: "{}".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(denied, PolicyVerdict::Deny(_)),
+            "unknown non-mcp tool must deny by default, got {denied:?}"
+        );
     }
 
     #[test]
@@ -3840,6 +3928,7 @@ mod tests {
                     output: None,
                 },
             ],
+            event_only: false,
         };
         let journal = Journal::open(sink, work.clone(), spool.clone())
             .await

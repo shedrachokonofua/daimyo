@@ -521,6 +521,76 @@ pub struct LauncherSection {
     /// it is abandoned and the pod torn down anyway (§11a.2).
     #[serde(default = "default_snapshot_timeout_secs")]
     pub snapshot_timeout_secs: u64,
+    /// How Pod session `/workspace` volumes are backed (`emptyDir` by default,
+    /// or persistent thin block `pvc` with CSI `VolumeSnapshot` compaction).
+    #[serde(default)]
+    pub workspace: WorkspaceSection,
+}
+
+/// Backing storage for Pod session `/workspace` volumes (`[launcher.workspace]`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct WorkspaceSection {
+    /// `emptyDir` (default) or `pvc`.
+    pub kind: WorkspaceKind,
+    /// Kubernetes `StorageClass` name for session PVCs (e.g. `"ceph-rbd"`).
+    pub storage_class: String,
+    /// CSI `VolumeSnapshotClass` name for turn checkpoints and compaction.
+    pub snapshot_class: String,
+    /// Minimum virtual size requested per PVC (default `"20Gi"`).
+    pub default_size: String,
+    /// Seconds a cold session keeps its PVC warm before compacting to a
+    /// `VolumeSnapshot` (default `86400`, 24 h).
+    pub pvc_grace_secs: u64,
+    /// Seconds between compaction sweeps (default `300`, 5 m).
+    pub compaction_interval_secs: u64,
+}
+
+impl Default for WorkspaceSection {
+    fn default() -> Self {
+        Self {
+            kind: WorkspaceKind::EmptyDir,
+            storage_class: String::new(),
+            snapshot_class: String::new(),
+            default_size: "20Gi".to_owned(),
+            pvc_grace_secs: 86_400,
+            compaction_interval_secs: 300,
+        }
+    }
+}
+
+impl WorkspaceSection {
+    /// Converts this operator section into [`daimyo_engine::WorkspacePvcConfig`],
+    /// returning `None` when `kind` is `emptyDir`.
+    pub fn to_engine_config(&self) -> Option<daimyo_engine::WorkspacePvcConfig> {
+        match self.kind {
+            WorkspaceKind::EmptyDir => None,
+            WorkspaceKind::Pvc => Some(daimyo_engine::WorkspacePvcConfig {
+                storage_class: self.storage_class.trim().to_owned(),
+                snapshot_class: self.snapshot_class.trim().to_owned(),
+                default_size: if self.default_size.trim().is_empty() {
+                    "20Gi".to_owned()
+                } else {
+                    self.default_size.trim().to_owned()
+                },
+                pvc_grace: std::time::Duration::from_secs(self.pvc_grace_secs),
+                compaction_interval: std::time::Duration::from_secs(
+                    self.compaction_interval_secs.max(1),
+                ),
+            }),
+        }
+    }
+}
+
+/// Which backing volume Pod sessions use for `/workspace`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkspaceKind {
+    /// Ephemeral `emptyDir` + S3 workspace snapshots (default).
+    #[default]
+    EmptyDir,
+    /// Persistent block `PersistentVolumeClaim` + CSI `VolumeSnapshot`.
+    Pvc,
 }
 
 /// Always-on static Nix configuration for Kata task and session pods.
@@ -600,6 +670,21 @@ pub struct SandboxSection {
     /// `imagePullSecrets` for sandbox pods; the launcher's when absent.
     #[serde(default)]
     pub image_pull_secrets: Option<Vec<String>>,
+    /// Operator warm-pool mappings (`[sandbox.warmPools."<org>/<class>"]` or
+    /// `[sandbox.warmPools."*/<class>"]`) backed by `agent-sandbox`.
+    #[serde(default)]
+    pub warm_pools: BTreeMap<String, SandboxWarmPoolSection>,
+}
+
+/// One warm-pool entry under `[sandbox.warmPools]`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SandboxWarmPoolSection {
+    /// Name of the `SandboxTemplate` in `<org>-tasks`.
+    pub template: String,
+    /// Optional `SandboxWarmPool` name (`SandboxClaim.spec.warmpool`).
+    #[serde(default)]
+    pub warmpool: Option<String>,
 }
 
 /// Built-in images (§6.3, M7 Y5; §11.5).
@@ -1952,5 +2037,71 @@ mod tests {
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(stderr.contains(needle), "{args:?}: {stderr}");
         }
+    }
+
+    #[test]
+    fn chart_renders_workspace_pvc_warm_pools_and_tasks_rbac() {
+        let docs = render_chart(&[
+            "--set",
+            "config.launcher.workspace.kind=pvc",
+            "--set",
+            "config.launcher.workspace.storageClass=ceph-rbd",
+            "--set",
+            "config.launcher.workspace.snapshotClass=ceph-rbd",
+            "--set",
+            "config.launcher.workspace.defaultSize=20Gi",
+            "--set",
+            "config.launcher.workspace.pvcGraceSecs=86400",
+            "--set",
+            "config.launcher.workspace.compactionIntervalSecs=300",
+            "--set",
+            "config.sandbox.warmPools.personal/dev.template=dev-sandbox",
+            "--set",
+            "config.sandbox.warmPools.personal/dev.warmpool=dev-sandbox",
+        ]);
+        let config = rendered_config(&docs);
+        assert_eq!(config.launcher.workspace.kind, WorkspaceKind::Pvc);
+        assert_eq!(config.launcher.workspace.storage_class, "ceph-rbd");
+        assert_eq!(config.launcher.workspace.snapshot_class, "ceph-rbd");
+        assert_eq!(config.launcher.workspace.default_size, "20Gi");
+        assert_eq!(config.launcher.workspace.pvc_grace_secs, 86_400);
+        assert_eq!(config.launcher.workspace.compaction_interval_secs, 300);
+        let engine_pvc = config
+            .launcher
+            .workspace
+            .to_engine_config()
+            .expect("pvc workspace enabled");
+        assert_eq!(engine_pvc.storage_class, "ceph-rbd");
+        assert_eq!(
+            config.sandbox.warm_pools.get("personal/dev"),
+            Some(&SandboxWarmPoolSection {
+                template: "dev-sandbox".to_owned(),
+                warmpool: Some("dev-sandbox".to_owned()),
+            })
+        );
+
+        let role = docs
+            .iter()
+            .find(|doc| {
+                doc["kind"] == "Role"
+                    && doc["metadata"]["name"] == "daimyo-tasks"
+                    && doc["metadata"]["namespace"] == "personal-tasks"
+            })
+            .expect("personal-tasks Role");
+        let rules = role["rules"].as_sequence().expect("rules sequence");
+        let has_rule = |group: &str, resource: &str| {
+            rules.iter().any(|rule| {
+                rule["apiGroups"]
+                    .as_sequence()
+                    .is_some_and(|gs| gs.iter().any(|g| g.as_str() == Some(group)))
+                    && rule["resources"]
+                        .as_sequence()
+                        .is_some_and(|rs| rs.iter().any(|r| r.as_str() == Some(resource)))
+            })
+        };
+        assert!(has_rule("", "persistentvolumeclaims"));
+        assert!(has_rule("snapshot.storage.k8s.io", "volumesnapshots"));
+        assert!(has_rule("extensions.agents.x-k8s.io", "sandboxclaims"));
+        assert!(has_rule("agents.x-k8s.io", "sandboxes"));
     }
 }

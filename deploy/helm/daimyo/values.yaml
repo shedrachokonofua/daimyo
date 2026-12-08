@@ -104,6 +104,34 @@ molecule:
   # molecule's defaults).
   spawnMaxDepth: 2
   spawnMaxConcurrency: 4
+  # -- Seconds the runner waits for in-flight turns to settle on SIGTERM before
+  # canceling remaining runs (`drainTimeoutSecs`). Keep below
+  # `terminationGracePeriodSeconds` minus `preStopSleepSeconds`.
+  drainTimeoutSecs: 150
+  # -- Optional per-run workspace disk cap in bytes (`maxRunDiskBytes`); null
+  # keeps the runner's built-in default (4 GiB).
+  maxRunDiskBytes: null
+  # -- Prometheus `/metrics` endpoint exposed on a dedicated private port.
+  metrics:
+    enabled: true
+    port: 9090
+  # -- PodDisruptionBudget for the molecule runner StatefulSet (rendered only
+  # when `molecule.replicas > 1` so a single-replica pool does not block drains).
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  # -- Graceful termination window for SIGTERM drain (must exceed
+  # `preStopSleepSeconds + drainTimeoutSecs`).
+  terminationGracePeriodSeconds: 180
+  # -- Native Kubernetes `preStop` sleep before SIGTERM so Service endpoints
+  # drain before the runner stops accepting new runs (works on distroless).
+  preStopSleepSeconds: 5
+  # -- Spread runner replicas across nodes (`preferred` uses
+  # `preferredDuringSchedulingIgnoredDuringExecution`, `required` uses
+  # `requiredDuringSchedulingIgnoredDuringExecution`).
+  podAntiAffinity:
+    enabled: true
+    type: preferred
   # -- Org-scoped read-only PVC allowlist entries rendered as `[[mounts]]` in config.toml.
   # Each item: `{ org, claim, path, readOnly: true }`.
   mounts: []
@@ -119,10 +147,27 @@ molecule:
     limits:
       cpu: 4
       memory: 8Gi
+  # -- Local tenant-isolated LRU warm cache (`[cache]` in config.toml). Empty
+  # keeps the runner's built-in defaults (`enabled: true`, `maxBytes: 4 GiB`,
+  # `memoryMaxBytes: 512 MiB`) and avoids emitting `[cache]` for older runner
+  # images. Set `enabled`, `maxBytes`, and/or `memoryMaxBytes` to override.
+  cache: {}
+    # enabled: true
+    # maxBytes: 4294967296
+    # memoryMaxBytes: 536870912
   runs:
     # -- sizeLimit of each runner's emptyDir holding the run workspaces
-    # (/var/lib/daimyo-molecule/runs, spec §7): the one bound on run disk.
+    # (/var/lib/daimyo-molecule/runs, spec §7) when `persistence.enabled` is false.
     volumeSize: 20Gi
+    # -- Back `/var/lib/daimyo-molecule/runs` with a per-replica
+    # PersistentVolumeClaim (`volumeClaimTemplates`) instead of `emptyDir` so
+    # the local `.cache/` survives runner pod restarts. Changing an existing
+    # StatefulSet from `emptyDir` to `volumeClaimTemplates` requires recreating
+    # the StatefulSet (its `volumeClaimTemplates` field is immutable).
+    persistence:
+      enabled: false
+      storageClass: ""
+      size: 20Gi
   # -- Node selector for runner pods. The runner image is single-arch; on a
   # mixed-arch cluster pin the pool to it (e.g. `kubernetes.io/arch: amd64`).
   nodeSelector: {}
@@ -345,6 +390,15 @@ config:
     # -- Seconds a session workspace snapshot may run in the sidecar before the
     # engine abandons it and tears the pod down anyway (spec §11a.2).
     snapshotTimeoutSecs: 120
+    # -- Backing volume for Pod session `/workspace`: `emptyDir` (default,
+    # ephemeral + S3 snapshots) or `pvc` (thin block PVC + CSI VolumeSnapshots).
+    workspace:
+      kind: emptyDir
+      storageClass: ""
+      snapshotClass: ""
+      defaultSize: 20Gi
+      pvcGraceSecs: 86400
+      compactionIntervalSecs: 300
   # -- Always-on static Nix runtime injected into every Kata task and session
   # pod (strictly outside `/workspace` so it never enters the session journal).
   # Empty `image` leaves Nix injection disabled.
@@ -361,6 +415,13 @@ config:
   sandbox:
     # -- `runtimeClassName` for sandbox pods; empty uses `launcher.runtimeClass`.
     runtimeClass: ""
+    # -- Operator warm-pool mappings (`"<org>/<class>"` or `"*/<class>"`) backed
+    # by `agent-sandbox` `SandboxTemplate` / `SandboxWarmPool` resources in `<org>-tasks`.
+    # Example:
+    #   "personal/dev":
+    #     template: dev-sandbox
+    #     warmpool: dev-sandbox
+    warmPools: {}
   harness:
     # -- Built-in harness images declarative agents compile onto (spec §6.3),
     # keyed by kind (`claude-code`, `omp`, `strands`), each pinned to a digest.

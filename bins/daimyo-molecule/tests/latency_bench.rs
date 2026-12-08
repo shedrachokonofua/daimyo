@@ -154,6 +154,7 @@ fn make_spec(
         memory_fetch: None,
         workspace_readonly_in_sidecar: false,
         mounts: Vec::new(),
+        workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
     }
 }
 
@@ -220,8 +221,33 @@ async fn run_turn_and_measure(
     msg: Message,
 ) -> (Duration, Duration) {
     let delivered = Instant::now();
-    let mut rx = run.start_turn(msg).await.unwrap();
+    let (replay, live) = run.start_turn(msg).await.unwrap();
     let mut first_output: Option<Duration> = None;
+    for item in replay {
+        if let StreamResult::StatusUpdate(ev) = item {
+            if first_output.is_none()
+                && let Some(msg) = &ev.status.message
+                && let Some(data) = msg.parts.iter().find_map(Part::data_value)
+                && matches!(
+                    data.get("type").and_then(Value::as_str),
+                    Some("text_delta" | "message")
+                )
+            {
+                first_output = Some(delivered.elapsed());
+            }
+            if ev.is_final {
+                assert_eq!(
+                    ev.status.state,
+                    TaskState::Completed,
+                    "turn failed: {:?}",
+                    ev.status.message
+                );
+                let total = delivered.elapsed();
+                return (first_output.unwrap_or(total), total);
+            }
+        }
+    }
+    let mut rx = live.expect("live turn receiver");
     loop {
         match rx.recv().await {
             Ok(StreamResult::StatusUpdate(ev)) => {
@@ -318,6 +344,7 @@ async fn benchmark_orion_molecule_fresh_resumed_and_hot_latency() {
     let load_start = Instant::now();
     let cfg = RunnerConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
+        metrics_addr: None,
         token_file: PathBuf::from("/dev/null"),
         components: comp_dir.clone(),
         runs: runs_dir.clone(),
@@ -325,7 +352,10 @@ async fn benchmark_orion_molecule_fresh_resumed_and_hot_latency() {
         context_window: 200_000,
         spawn_max_depth: 2,
         spawn_max_concurrency: 4,
+        drain_timeout_secs: 150,
+        max_run_disk_bytes: 0,
         mounts: Vec::new(),
+        cache: Default::default(),
     };
     let pool = Pool::load(&cfg).expect("load real wasm components into Pool");
     let pool_load_ms = load_start.elapsed().as_secs_f64() * 1000.0;

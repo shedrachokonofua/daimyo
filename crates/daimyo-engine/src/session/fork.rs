@@ -180,14 +180,76 @@ impl Sessions {
         let fork_prefix =
             journal::session_prefix(&parent.project, &parent.agent, forked_id.as_str());
         let below_latest = i64::from(at_turn) < i64::from(latest);
+        // When the parent uses a persistent block workspace PVC or compacted
+        // VolumeSnapshot, clone via CSI VolumeSnapshot instead of S3 archives.
+        let fork_workspace_snapshot = if parent.workspace_pvc.is_some()
+            || parent.workspace_snapshot.is_some()
+        {
+            if below_latest {
+                if deps
+                    .cfg
+                    .workspace_pvc
+                    .as_ref()
+                    .is_some_and(|cfg| !cfg.snapshot_class.is_empty())
+                    && deps.backend.supports_workspace_pvc()
+                {
+                    Some(daimyo_launcher::workspace_snapshot_name(
+                        &daimyo_types::workload::Workload::Session(id.clone()),
+                        &format!("t{at_turn}"),
+                    ))
+                } else {
+                    None
+                }
+            } else if let Some(parent_pvc) = &parent.workspace_pvc {
+                if let Some(pvc_cfg) = deps
+                    .cfg
+                    .workspace_pvc
+                    .as_ref()
+                    .filter(|cfg| !cfg.snapshot_class.is_empty())
+                    && deps.backend.supports_workspace_pvc()
+                {
+                    let parent_workload = daimyo_types::workload::Workload::Session(id.clone());
+                    let snap_name = daimyo_launcher::workspace_snapshot_name(
+                        &parent_workload,
+                        &format!("fork-{forked_id}"),
+                    );
+                    let target = daimyo_launcher::LaunchTarget {
+                        workload: parent_workload,
+                        org: org.clone(),
+                        project: project.clone(),
+                        agent: agent.clone(),
+                    };
+                    let namespace = daimyo_types::crd::tasks_namespace(&org);
+                    deps.backend
+                        .snapshot_workspace_pvc(
+                            &namespace,
+                            &target,
+                            parent_pvc,
+                            &snap_name,
+                            &pvc_cfg.snapshot_class,
+                            true,
+                        )
+                        .await
+                        .map_err(unavailable)?;
+                    Some(snap_name)
+                } else {
+                    None
+                }
+            } else {
+                parent.workspace_snapshot.clone()
+            }
+        } else {
+            None
+        };
         let parent_manifest = match parent_journal(deps, &parent, &parent_prefix).await {
             Ok(journal) => journal,
-            // A fork at the latest turn cuts nothing, so an unreadable journal
-            // costs only the manifest.
-            Err(_) if !below_latest => None,
+            // A fork at the latest turn (or backed by a CSI VolumeSnapshot)
+            // cuts nothing in S3, so an unreadable journal costs only the manifest.
+            Err(_) if !below_latest || fork_workspace_snapshot.is_some() => None,
             Err(problem) => return Err(problem),
         };
         if below_latest
+            && fork_workspace_snapshot.is_none()
             && !parent_manifest
                 .as_ref()
                 .is_some_and(|(_, manifest)| manifest.has_turn_tags())
@@ -195,8 +257,15 @@ impl Sessions {
             return Err(Problem::new(ProblemKind::Conflict).with_detail(NO_TURN_BOUNDARIES));
         }
         if let Some((bucket, manifest)) = &parent_manifest {
-            write_fork_manifest(deps, bucket, manifest, &fork_prefix, at_turn, below_latest)
-                .await?;
+            write_fork_manifest(
+                deps,
+                bucket,
+                manifest,
+                &fork_prefix,
+                at_turn,
+                below_latest && fork_workspace_snapshot.is_none(),
+            )
+            .await?;
         }
 
         let checkpoint = checkpoint_at(deps, &turns, at_turn).await;
@@ -283,6 +352,11 @@ impl Sessions {
         // The parent's saved workspace is the fork's cold-start fallback for
         // the part of the context the journal does not carry; the immutable
         // snapshot object is shared, never copied.
+        if let Some(snapshot) = &fork_workspace_snapshot {
+            sessions::set_workspace_snapshot(&mut tx, &forked_id, Some(snapshot))
+                .await
+                .map_err(unavailable)?;
+        }
         if let (Some(key), seq) = (&parent.workspace_ref, parent.snapshot_seq) {
             sessions::set_workspace(&mut tx, &forked_id, key, seq, parent.workspace_bytes)
                 .await

@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tokio::sync::watch;
 
 /// Maximum wait for `GET <base>/models` before falling back to the runner default.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -28,10 +29,30 @@ struct Entry {
     expires_at: Instant,
 }
 
-/// Process-wide cache of gateway-reported model context windows.
+/// Process-wide cache of gateway-reported model context windows with
+/// per-endpoint singleflight coalescing so concurrent cold starts share one
+/// `GET <base>/models` round trip.
 #[derive(Default)]
 pub struct ModelLimitsCache {
     entries: Mutex<HashMap<(String, String), Entry>>,
+    inflight: Mutex<HashMap<String, watch::Receiver<bool>>>,
+}
+
+struct InflightGuard<'a> {
+    inflight: &'a Mutex<HashMap<String, watch::Receiver<bool>>>,
+    base: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&self.base);
+        let _ = self.tx.send(true);
+    }
 }
 
 impl ModelLimitsCache {
@@ -40,9 +61,21 @@ impl ModelLimitsCache {
         Self::default()
     }
 
+    fn lookup_fresh(&self, key: &(String, String), fallback: u32) -> Option<u32> {
+        let now = Instant::now();
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .copied()
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| entry.context_window.unwrap_or(fallback))
+    }
+
     /// Resolves `model`'s context window from `base_url`'s `/models` endpoint,
     /// falling back to `fallback` when the gateway omits `max_input_tokens` or
-    /// the lookup fails.
+    /// the lookup fails. Concurrent cold lookups against the same `base_url`
+    /// coalesce onto a single upstream request.
     pub async fn resolve_context_window(
         &self,
         client: &molecule_reqwest::Client,
@@ -53,39 +86,81 @@ impl ModelLimitsCache {
     ) -> u32 {
         let base = base_url.trim_end_matches('/');
         let key = (base.to_owned(), model.to_owned());
-        let now = Instant::now();
-        if let Some(entry) = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .copied()
-            && entry.expires_at > now
-        {
-            return entry.context_window.unwrap_or(fallback);
-        }
 
-        let fetched = fetch_model_windows(client, base, api_key).await;
-        let now = Instant::now();
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(window) = self.lookup_fresh(&key, fallback) {
+                return window;
+            }
 
-        match fetched {
-            Ok(windows) => {
-                for (id, window) in &windows {
-                    guard.insert(
-                        (base.to_owned(), id.clone()),
-                        Entry {
-                            context_window: Some(*window),
-                            expires_at: now + HIT_TTL,
-                        },
-                    );
+            let wait_or_lead = {
+                let mut inflight = self
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Re-check cache under lock before claiming leadership.
+                if let Some(window) = self.lookup_fresh(&key, fallback) {
+                    return window;
                 }
-                if let Some(&window) = windows.get(model) {
-                    window
+                if let Some(rx) = inflight.get(base).cloned() {
+                    Err(rx)
                 } else {
+                    let (tx, rx) = watch::channel(false);
+                    inflight.insert(base.to_owned(), rx);
+                    Ok(InflightGuard {
+                        inflight: &self.inflight,
+                        base: base.to_owned(),
+                        tx,
+                    })
+                }
+            };
+
+            let _guard = match wait_or_lead {
+                Ok(guard) => guard,
+                Err(mut rx) => {
+                    let _ = rx.wait_for(|done| *done).await;
+                    continue;
+                }
+            };
+
+            let fetched = fetch_model_windows(client, base, api_key).await;
+            let now = Instant::now();
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            return match fetched {
+                Ok(windows) => {
+                    for (id, window) in &windows {
+                        guard.insert(
+                            (base.to_owned(), id.clone()),
+                            Entry {
+                                context_window: Some(*window),
+                                expires_at: now + HIT_TTL,
+                            },
+                        );
+                    }
+                    if let Some(&window) = windows.get(model) {
+                        window
+                    } else {
+                        guard.insert(
+                            key,
+                            Entry {
+                                context_window: None,
+                                expires_at: now + MISS_TTL,
+                            },
+                        );
+                        fallback
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        model,
+                        base,
+                        error = %error,
+                        fallback,
+                        "model limits unavailable from /models; using runner default contextWindow"
+                    );
                     guard.insert(
                         key,
                         Entry {
@@ -95,24 +170,7 @@ impl ModelLimitsCache {
                     );
                     fallback
                 }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    model,
-                    base,
-                    error = %error,
-                    fallback,
-                    "model limits unavailable from /models; using runner default contextWindow"
-                );
-                guard.insert(
-                    key,
-                    Entry {
-                        context_window: None,
-                        expires_at: now + MISS_TTL,
-                    },
-                );
-                fallback
-            }
+            };
         }
     }
 }
@@ -237,5 +295,66 @@ mod tests {
             .resolve_context_window(&client, &base, "k", "moira/strong", 200_000)
             .await;
         assert_eq!(window, 200_000);
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_lookups_coalesce_via_singleflight() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(move || {
+                let hits = hits_c.clone();
+                async move {
+                    hits.fetch_add(1, SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    Json(json!({
+                        "data": [
+                            { "id": "moira/strong", "max_input_tokens": 256000 },
+                            { "id": "moira/balanced", "max_input_tokens": 128000 }
+                        ]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let client = molecule_cli::model::client().unwrap();
+        let cache = Arc::new(ModelLimitsCache::new());
+        let base = format!("http://{addr}/v1");
+
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let cache = Arc::clone(&cache);
+            let client = client.clone();
+            let base = base.clone();
+            let model = if i % 2 == 0 {
+                "moira/strong"
+            } else {
+                "moira/balanced"
+            };
+            tasks.push(tokio::spawn(async move {
+                cache
+                    .resolve_context_window(&client, &base, "k", model, 131_072)
+                    .await
+            }));
+        }
+        let mut results = Vec::new();
+        for t in tasks {
+            results.push(t.await.unwrap());
+        }
+        assert_eq!(
+            hits.load(SeqCst),
+            1,
+            "8 concurrent cold lookups must coalesce into a single /models HTTP call"
+        );
+        for (i, w) in results.into_iter().enumerate() {
+            assert_eq!(w, if i % 2 == 0 { 256_000 } else { 128_000 });
+        }
+        server.abort();
     }
 }

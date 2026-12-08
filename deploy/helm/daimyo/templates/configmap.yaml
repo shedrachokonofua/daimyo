@@ -148,6 +148,30 @@ data:
     {{- with .Values.config.launcher.snapshotTimeoutSecs }}
     snapshotTimeoutSecs = {{ . }}
     {{- end }}
+    {{- with .Values.config.launcher.workspace }}
+    {{- if or .kind .storageClass .snapshotClass .defaultSize (and (hasKey . "pvcGraceSecs") (not (kindIs "invalid" .pvcGraceSecs))) (and (hasKey . "compactionIntervalSecs") (not (kindIs "invalid" .compactionIntervalSecs))) }}
+
+    [launcher.workspace]
+    {{- with .kind }}
+    kind = {{ . | quote }}
+    {{- end }}
+    {{- with .storageClass }}
+    storageClass = {{ . | quote }}
+    {{- end }}
+    {{- with .snapshotClass }}
+    snapshotClass = {{ . | quote }}
+    {{- end }}
+    {{- with .defaultSize }}
+    defaultSize = {{ . | quote }}
+    {{- end }}
+    {{- if and (hasKey . "pvcGraceSecs") (not (kindIs "invalid" .pvcGraceSecs)) }}
+    pvcGraceSecs = {{ .pvcGraceSecs }}
+    {{- end }}
+    {{- if and (hasKey . "compactionIntervalSecs") (not (kindIs "invalid" .compactionIntervalSecs)) }}
+    compactionIntervalSecs = {{ .compactionIntervalSecs }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
     {{- with .Values.config.nix }}
     {{- if .image }}
 
@@ -164,10 +188,30 @@ data:
     {{- end }}
     {{- end }}
     {{- end }}
-    {{- with .Values.config.sandbox.runtimeClass }}
+    {{- $sb := .Values.config.sandbox | default dict }}
+    {{- if or $sb.runtimeClass $sb.priorityClass $sb.imagePullPolicy $sb.imagePullSecrets $sb.warmPools }}
 
     [sandbox]
+    {{- with $sb.runtimeClass }}
     runtimeClass = {{ . | quote }}
+    {{- end }}
+    {{- with $sb.priorityClass }}
+    priorityClass = {{ . | quote }}
+    {{- end }}
+    {{- with $sb.imagePullPolicy }}
+    imagePullPolicy = {{ . | quote }}
+    {{- end }}
+    {{- with $sb.imagePullSecrets }}
+    imagePullSecrets = {{ . | toJson }}
+    {{- end }}
+    {{- range $key, $pool := $sb.warmPools }}
+
+    [sandbox.warmPools.{{ $key | quote }}]
+    template = {{ required (printf "config.sandbox.warmPools.%s.template is required" $key) $pool.template | quote }}
+    {{- with $pool.warmpool }}
+    warmpool = {{ . | quote }}
+    {{- end }}
+    {{- end }}
     {{- end }}
     {{- /* `molecule.agentComponent` pins the molecule agent's wasm component
            (D-M4) as the `molecule` key. It is a component digest, not an OCI

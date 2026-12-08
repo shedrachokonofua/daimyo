@@ -7,6 +7,7 @@
 //! fresh wasm instance of the molecule agent. Between turns nothing runs;
 //! the session state and the workspace wait on disk.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ use daimyo_a2a::{
 use daimyo_launcher::LaunchSpec;
 use daimyo_sidecar::journal::{IncomingEvent, Journal};
 use daimyo_types::contract::{AgentEvent, SessionContext, SessionRole, TaskMessage, TaskResume};
-use daimyo_types::grants::IssuedGrant;
+use daimyo_types::grants::{IssuedGrant, JournalSink};
 use molecule_host::hooks::{
     ActionSpace, AgentConfig, AgentLimits, HostConfig, Outcome, RunRequest, SpawnPolicy, Status,
 };
@@ -29,7 +30,9 @@ use molecule_host::registry::Registry;
 use molecule_host::run::Host;
 use molecule_host::workspace::{Workspace, WorkspaceMode};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, watch};
+use tracing::Instrument as _;
 
 use crate::artifacts::UploadedArtifact;
 use crate::bindings::{
@@ -43,10 +46,32 @@ use crate::memory::{
     IndexShown, MoleculeMemorySyncer, ResolvedMemoryMount, ResolvedPvcMount, SyncResult,
     memory_env_var, render_memory_brief, resolve_memory_mounts,
 };
+use crate::metrics::RunnerMetrics;
+use crate::model::{
+    ModelCooldowns, ProviderConfig, ResilientOpenAiProvider, RetryTiming, ServedModelInfo,
+    ServedModelTracker,
+};
 
 /// Where a run keeps molecule's serialized session state, inside its
 /// workspace so the journal and snapshots carry it (SPEC-0003 §7).
 pub const STATE_DIR: &str = ".daimyo/molecule/turns";
+
+/// Host-only directory beneath `run.dirs.spool` storing background job reports
+/// and rejected receipt evidence (never exposed inside guest-writable `/work`).
+pub(crate) const HOST_JOB_REPORTS_DIR: &str = "job-reports";
+/// Durable S3 object suffix beneath `JournalSink.prefix` for host job reports.
+pub(crate) const HOST_JOB_REPORTS_OBJECT: &str = "host-job-reports.json";
+/// Durable S3 object suffix beneath `JournalSink.prefix` for rejected receipts.
+pub(crate) const HOST_JOB_REPORTS_REJECTED_OBJECT: &str = "host-job-reports.rejected.json";
+
+/// Maximum serialized JSON size of a single forwarded A2A `AgentEvent` (320 KiB),
+/// leaving comfortable headroom below `daimyo-engine`'s 384 KiB event cap after
+/// A2A JSON-RPC and CloudEvent framing.
+pub const MAX_FORWARDED_EVENT_BYTES: usize = 320 * 1024;
+
+/// Maximum number of `(delivery_id -> task_id, payload_hash)` entries retained
+/// per run across the task prune horizon for idempotent `message/stream` retries.
+const MAX_DELIVERY_RECORDS: usize = 1024;
 
 /// How long a canceled turn may take to stop on its own before its store is
 /// dropped (molecule §2.3).
@@ -100,10 +125,164 @@ impl Clone for JobReporter {
     }
 }
 
+/// Restores durable host-only job reports from S3 (`<sink.prefix>host-job-reports.json`)
+/// into `spool/job-reports/` during `prepare()`, strictly outside guest `/work`.
+pub(crate) async fn restore_host_job_reports(
+    client: &reqwest::Client,
+    sink: &JournalSink,
+    spool: &Path,
+) -> Result<(), String> {
+    let dir = spool.join(HOST_JOB_REPORTS_DIR);
+    for (object, filename) in [
+        (HOST_JOB_REPORTS_OBJECT, "job-reports.json"),
+        (
+            HOST_JOB_REPORTS_REJECTED_OBJECT,
+            "job-reports.rejected.json",
+        ),
+    ] {
+        if let Some(bytes) = fetch_host_spool_object(client, sink, object).await? {
+            let target = dir.join(filename);
+            write_host_spool_file_atomic(&target, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn host_spool_s3_route(sink: &JournalSink) -> daimyo_sidecar::s3::S3Route {
+    daimyo_sidecar::s3::S3Route {
+        bucket: sink.bucket.clone(),
+        region: sink.region.clone(),
+        prefixes: Vec::new(),
+        access_key_id: sink.access_key_id.clone(),
+        secret_access_key: sink.secret_access_key.clone(),
+    }
+}
+
+async fn fetch_host_spool_object(
+    client: &reqwest::Client,
+    sink: &JournalSink,
+    object_name: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let endpoint_uri: http::Uri = sink
+        .endpoint
+        .as_str()
+        .parse()
+        .map_err(|error: http::uri::InvalidUri| error.to_string())?;
+    let route = host_spool_s3_route(sink);
+    let key = format!("{}{object_name}", sink.prefix);
+    let headers = http::HeaderMap::new();
+    let (signed_uri, signed_headers) = daimyo_sidecar::s3::sign_upstream_headers(
+        &endpoint_uri,
+        &route,
+        &http::Method::GET,
+        &key,
+        "",
+        &headers,
+    )
+    .ok_or_else(|| format!("signing GET for host spool {key}"))?;
+    let mut req = client.get(signed_uri.to_string());
+    for (name, value) in &signed_headers {
+        if *name == http::header::HOST {
+            continue;
+        }
+        req = req.header(name, value);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|error| format!("fetching host spool {key}: {error}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(format!(
+            "fetching host spool {key} returned {}",
+            resp.status()
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|error| format!("reading host spool {key}: {error}"))?;
+    Ok(Some(bytes.to_vec()))
+}
+
+async fn upload_host_spool_object(
+    client: &reqwest::Client,
+    sink: &JournalSink,
+    object_name: &str,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    let endpoint_uri: http::Uri = sink
+        .endpoint
+        .as_str()
+        .parse()
+        .map_err(|error: http::uri::InvalidUri| error.to_string())?;
+    let route = host_spool_s3_route(sink);
+    let key = format!("{}{object_name}", sink.prefix);
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    let (signed_uri, signed_headers) = daimyo_sidecar::s3::sign_upstream_headers(
+        &endpoint_uri,
+        &route,
+        &http::Method::PUT,
+        &key,
+        "",
+        &headers,
+    )
+    .ok_or_else(|| format!("signing PUT for host spool {key}"))?;
+    let mut req = client.put(signed_uri.to_string());
+    for (name, value) in &signed_headers {
+        if *name == http::header::HOST {
+            continue;
+        }
+        req = req.header(name, value);
+    }
+    let resp = req
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|error| format!("uploading host spool {key}: {error}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "uploading host spool {key} returned {}",
+            resp.status()
+        ));
+    }
+    Ok(())
+}
+
+fn write_host_spool_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "spool has no parent".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temporary = path.with_extension(format!("{}.tmp", ulid::Ulid::generate()));
+    use std::io::Write;
+    let mut file = std::fs::File::create(&temporary).map_err(|error| error.to_string())?;
+    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+    drop(file);
+    std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        error.to_string()
+    })?;
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 impl JobReporter {
     fn from_spec(
         spec: &LaunchSpec,
-        work: &Path,
+        spool_dir: &Path,
         journal: Option<Arc<Mutex<Journal>>>,
         turn: Arc<Mutex<()>>,
         grants: Arc<GrantsCell>,
@@ -111,7 +290,11 @@ impl JobReporter {
         let session = spec.target.workload.session()?.clone();
         let generation = spec.env.get("DAIMYO_JOB_GENERATION")?.clone();
         grants.current().daimyo_api()?;
-        let spool = work.join(".daimyo/molecule/job-reports.json");
+        // Host-only spool strictly outside guest-writable `/work`: prevents
+        // both cross-tenant symlink writes and receipt tampering by the guest.
+        let spool = spool_dir
+            .join(HOST_JOB_REPORTS_DIR)
+            .join("job-reports.json");
         let pending: std::collections::BTreeMap<String, daimyo_types::jobs::JobReport> =
             match std::fs::read(&spool) {
                 Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
@@ -132,7 +315,7 @@ impl JobReporter {
             spool,
             journal,
             turn,
-            dirty: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session,
             generation,
             grants,
@@ -149,29 +332,53 @@ impl JobReporter {
         &self,
         reports: &std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>,
     ) -> Result<(), String> {
-        self.persist_at(&self.spool, reports).await
+        let bytes = self.persist_at(&self.spool, reports).await?;
+        if let Some(sink) = self.grants.current().file.journal.clone() {
+            match upload_host_spool_object(&self.client, &sink, HOST_JOB_REPORTS_OBJECT, bytes)
+                .await
+            {
+                Ok(()) => {
+                    self.dirty.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not replicate host job reports to S3; will retry");
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn persist_at(
         &self,
         path: &Path,
         reports: &std::collections::BTreeMap<String, daimyo_types::jobs::JobReport>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<u8>, String> {
         let bytes = serde_json::to_vec(reports).map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(path.parent().expect("spool parent"))
-            .map_err(|error| error.to_string())?;
-        let temporary = path.with_extension("tmp");
-        use std::io::Write;
-        let mut file = std::fs::File::create(&temporary).map_err(|error| error.to_string())?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| error.to_string())?;
-        std::fs::rename(temporary, path).map_err(|error| error.to_string())?;
-        std::fs::File::open(path.parent().expect("spool parent"))
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| error.to_string())?;
+        write_host_spool_file_atomic(path, &bytes)?;
         self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
+        Ok(bytes)
+    }
+
+    async fn sync_remote_if_dirty(&self) {
+        if !self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let Some(sink) = self.grants.current().file.journal.clone() else {
+            return;
+        };
+        let bytes = {
+            let pending = self.pending.lock().await;
+            match serde_json::to_vec(&*pending) {
+                Ok(bytes) => bytes,
+                Err(_) => return,
+            }
+        };
+        if let Err(error) =
+            upload_host_spool_object(&self.client, &sink, HOST_JOB_REPORTS_OBJECT, bytes).await
+        {
+            self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+            tracing::warn!(%error, "could not replicate host job reports to S3");
+        }
     }
 
     async fn enqueue(
@@ -202,20 +409,11 @@ impl JobReporter {
             loop {
                 interval.tick().await;
                 reporter.flush().await;
-                // Foreground turns own journal segmentation. Archive only
-                // changed idle spool state, not every timer tick or POST.
-                if let Ok(_idle) = reporter.turn.try_lock()
-                    && reporter
-                        .dirty
-                        .swap(false, std::sync::atomic::Ordering::SeqCst)
-                    && let Some(journal) = &reporter.journal
-                    && let Err(error) = journal.lock().await.sync().await
-                {
-                    reporter
-                        .dirty
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    tracing::warn!(%error, "could not journal background reports");
-                }
+                // Replicate changed host-only spool state to S3 without
+                // writing into guest `/work` or splitting foreground journals.
+                let _ = &reporter.turn;
+                let _ = &reporter.journal;
+                reporter.sync_remote_if_dirty().await;
             }
         })
     }
@@ -271,7 +469,19 @@ impl JobReporter {
                             while rejected.len() > 256 {
                                 rejected.pop_first();
                             }
-                            self.persist_at(&path, &rejected).await
+                            let saved = self.persist_at(&path, &rejected).await;
+                            if let Ok(bytes) = &saved
+                                && let Some(sink) = self.grants.current().file.journal.clone()
+                            {
+                                let _ = upload_host_spool_object(
+                                    &self.client,
+                                    &sink,
+                                    HOST_JOB_REPORTS_REJECTED_OBJECT,
+                                    bytes.clone(),
+                                )
+                                .await;
+                            }
+                            saved.map(|_| ())
                         }
                         Err(error) => Err(error),
                     };
@@ -701,9 +911,31 @@ pub struct Shared {
     pub mcp_tools: Arc<McpToolCache>,
     /// Gateway-reported model context windows cached across runs.
     pub model_limits: Arc<crate::model_limits::ModelLimitsCache>,
+    /// Process-wide scoped model cooldown registry.
+    pub cooldowns: Arc<ModelCooldowns>,
+    /// Runner-wide Prometheus metrics collectors.
+    pub metrics: Arc<RunnerMetrics>,
 }
 
 type SteerReceipt = watch::Receiver<Option<(bool, bool)>>;
+
+/// Retained idempotency record for one `message/stream` delivery id.
+struct DeliveryRecord {
+    task_id: String,
+    payload_hash: [u8; 32],
+    /// Opening `Task` plus final status retained past `KEPT_TASKS` pruning.
+    fallback_events: Vec<StreamResult>,
+}
+
+/// All tasks and delivery-id registrations held by a run under one lock so
+/// `(delivery_id -> task_id, payload_hash)` registration and task creation are
+/// strictly atomic.
+#[derive(Default)]
+struct TasksState {
+    tasks: Vec<TaskRecord>,
+    deliveries: HashMap<String, DeliveryRecord>,
+    delivery_order: VecDeque<String>,
+}
 
 /// One A2A task of a run: one turn's events, kept for replay.
 struct TaskRecord {
@@ -767,7 +999,7 @@ pub struct Run {
     mcp: Arc<McpTools>,
     journal: Option<Arc<Mutex<Journal>>>,
     state: Mutex<SessionState>,
-    tasks: RwLock<Vec<TaskRecord>>,
+    tasks: RwLock<TasksState>,
     /// One turn at a time: a session's turns are sequential (§11a.3).
     turn: Arc<Mutex<()>>,
     /// Jobs that survive a turn's Wasmtime store. Absent on a task run.
@@ -786,6 +1018,28 @@ pub struct Run {
     /// Set once the run is being torn down: a turn still finishing must not
     /// journal the workspace its teardown is about to delete.
     removed: std::sync::atomic::AtomicBool,
+    /// Monotonic counter bumped on every workspace mutation (turn start, file
+    /// PUT, live inputs) to fence `snapshot_key` against concurrent edits.
+    workspace_mutation_seq: std::sync::atomic::AtomicU64,
+    /// Canonical S3 object path (`url.path()`) of the last snapshot matching
+    /// `/work`, paired with the `workspace_mutation_seq` at capture time.
+    snapshot_key: std::sync::Mutex<Option<(u64, String)>>,
+    /// Journal manifest SHA-256 restored during `prepare()`, if any.
+    initial_restored_manifest_sha256: Option<String>,
+    /// Whether `spec.files` wrote initial input files into `/work/inputs`
+    /// during `prepare()`.
+    had_initial_files: bool,
+}
+
+/// Initial workspace cache metadata carried from `prepare()` into [`Run::new`].
+#[derive(Clone, Debug, Default)]
+pub struct RunCacheSeed {
+    /// Journal manifest SHA-256 restored during `prepare()`, if any.
+    pub restored_manifest_sha256: Option<String>,
+    /// Canonical snapshot object path restored during `prepare()`, if any.
+    pub restored_snapshot_key: Option<String>,
+    /// Whether `spec.files` wrote initial input files during `prepare()`.
+    pub had_initial_files: bool,
 }
 
 /// A request the run refused before any turn ran.
@@ -794,6 +1048,9 @@ pub enum RunError {
     /// The message is not a contract message for this run.
     #[error("{0}")]
     Invalid(String),
+    /// A duplicate `messageId` arrived with a conflicting payload (`409 Conflict`).
+    #[error("{0}")]
+    Conflict(String),
     /// A different operation cannot steer this turn.
     #[error("task is not steerable for this operation")]
     NotSteerable,
@@ -828,6 +1085,7 @@ impl Run {
         journal: Option<Journal>,
         secret: String,
         pvc_mounts: Vec<ResolvedPvcMount>,
+        cache_seed: RunCacheSeed,
     ) -> Result<Self, crate::pool::CreateError> {
         let grants = Arc::new(GrantsCell::new(spec.grants.clone()));
         let jobs = session_jobs(&spec, &doc);
@@ -836,7 +1094,7 @@ impl Run {
         let turn = Arc::new(Mutex::new(()));
         let reporter = JobReporter::from_spec(
             &spec,
-            &dirs.work,
+            &dirs.spool,
             journal.clone(),
             turn.clone(),
             grants.clone(),
@@ -916,18 +1174,107 @@ impl Run {
             dirs,
             journal,
             state: Mutex::new(SessionState { latest: None }),
-            tasks: RwLock::new(Vec::new()),
+            tasks: RwLock::new(TasksState::default()),
             turn,
             jobs,
             reporter,
             removed: std::sync::atomic::AtomicBool::new(false),
+            workspace_mutation_seq: std::sync::atomic::AtomicU64::new(0),
+            snapshot_key: std::sync::Mutex::new(
+                (!cache_seed.had_initial_files)
+                    .then_some(cache_seed.restored_snapshot_key)
+                    .flatten()
+                    .map(|key| (0, key)),
+            ),
+            initial_restored_manifest_sha256: cache_seed.restored_manifest_sha256,
+            had_initial_files: cache_seed.had_initial_files,
             spec,
         })
+    }
+
+    /// Organization that owns this run.
+    pub fn org(&self) -> &str {
+        self.spec.target.org.as_ref()
+    }
+
+    /// Whether this run serves a long-lived session (`Workload::Session`).
+    pub fn is_session(&self) -> bool {
+        self.spec.target.workload.session().is_some()
+    }
+
+    /// Current workspace mutation sequence number (used to fence snapshots).
+    pub fn workspace_mutation_seq(&self) -> u64 {
+        self.workspace_mutation_seq
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Records that `/work` is being mutated, invalidating any previously
+    /// captured snapshot key.
+    pub fn mark_workspace_mutated(&self) {
+        self.workspace_mutation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.snapshot_key.lock().expect("snapshot_key lock") = None;
+    }
+
+    /// Records `key` as the canonical snapshot path matching `/work`, provided
+    /// no mutation occurred since `expected_seq`.
+    pub fn record_snapshot_key(&self, expected_seq: u64, key: String) {
+        let mut slot = self.snapshot_key.lock().expect("snapshot_key lock");
+        if self
+            .workspace_mutation_seq
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == expected_seq
+        {
+            *slot = Some((expected_seq, key));
+        }
+    }
+
+    /// Canonical S3 snapshot object path matching `/work`, if unchanged since
+    /// the last restore or clean snapshot upload.
+    pub fn last_snapshot_key(&self) -> Option<String> {
+        let slot = self.snapshot_key.lock().expect("snapshot_key lock");
+        let current = self.workspace_mutation_seq();
+        slot.as_ref()
+            .filter(|(seq, _)| *seq == current)
+            .map(|(_, key)| key.clone())
+    }
+
+    /// Returns `(manifest_sha256, snapshot_key)` proving `/work` matches the
+    /// remote state after [`Run::retire`], suitable for warm-caching.
+    pub async fn cache_keys(&self) -> (Option<String>, Option<String>) {
+        let snapshot_key = self.last_snapshot_key();
+        let manifest_sha256 = if let Some(journal) = &self.journal {
+            let sha = journal
+                .lock()
+                .await
+                .committed_manifest_sha256_if_clean()
+                .await;
+            match sha {
+                Some(sha)
+                    if self.had_initial_files
+                        && self.initial_restored_manifest_sha256.as_deref()
+                            == Some(sha.as_str()) =>
+                {
+                    None
+                }
+                other => other,
+            }
+        } else if !self.had_initial_files && self.workspace_mutation_seq() == 0 {
+            self.initial_restored_manifest_sha256.clone()
+        } else {
+            None
+        };
+        (manifest_sha256, snapshot_key)
     }
 
     /// The run's journal, when its grants carry a sink.
     pub fn journal(&self) -> Option<&Arc<Mutex<Journal>>> {
         self.journal.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turn_lock(&self) -> &Arc<Mutex<()>> {
+        &self.turn
     }
 
     /// The agent the run serves, for its agent card.
@@ -949,14 +1296,33 @@ impl Run {
         self.tasks
             .read()
             .await
+            .tasks
             .iter()
             .any(|record| !record.task.status.state.is_terminal())
     }
 
     /// Cancels every running turn; the store is dropped after the grace.
     pub async fn cancel_all(&self) {
-        for record in self.tasks.read().await.iter() {
+        for record in self.tasks.read().await.tasks.iter() {
             record.cancel.send(true).ok();
+        }
+    }
+
+    /// Flushes durable state (memory stores, journal, host job reports) during
+    /// graceful runner shutdown once no turn is active.
+    pub async fn flush_for_shutdown(&self) {
+        if let Some(reporter) = &self.reporter {
+            reporter.flush().await;
+            reporter.sync_remote_if_dirty().await;
+        }
+        if self.grants.current().file.memory.is_some() {
+            let _ = self.sync_memory().await;
+        }
+        if let Some(journal) = &self.journal
+            && !self.retired()
+            && let Err(error) = offload(async { journal.lock().await.sync().await })
+        {
+            tracing::warn!(workload = %self.workload, %error, "shutdown journal sync failed");
         }
     }
 
@@ -980,6 +1346,9 @@ impl Run {
         let bound = CANCEL_GRACE + Duration::from_secs(10);
         if tokio::time::timeout(bound, self.turn.lock()).await.is_err() {
             tracing::warn!(workload = %self.workload, "a turn outlived its cancel; removing the run anyway");
+        }
+        if let Some(reporter) = &self.reporter {
+            reporter.sync_remote_if_dirty().await;
         }
         // Final memory flush once no turn is writing to /memory.
         if self.grants.current().file.memory.is_some() {
@@ -1073,17 +1442,20 @@ impl Run {
         Some(reporter.snapshot(snapshot, origin).await)
     }
 
-    /// `message/stream`: starts the turn and returns its live stream.
+    /// `message/stream`: starts the turn (or replays an existing turn when
+    /// `message.message_id` was already accepted with an identical payload) and
+    /// returns `(replay_events, live_tail)`.
     pub async fn start_turn(
         self: &Arc<Self>,
         message: Message,
-    ) -> Result<broadcast::Receiver<StreamResult>, RunError> {
+    ) -> Result<(Vec<StreamResult>, Option<broadcast::Receiver<StreamResult>>), RunError> {
         let data = message
             .parts
             .iter()
             .find_map(Part::data_value)
             .cloned()
             .ok_or_else(|| RunError::Invalid("message needs one data part".to_owned()))?;
+        let payload_hash = canonical_json_hash(&Value::Object(data.clone()));
         let task_message: TaskMessage = serde_json::from_value(Value::Object(data))
             .map_err(|error| RunError::Invalid(error.to_string()))?;
         let operation = self
@@ -1094,36 +1466,58 @@ impl Run {
                 RunError::Invalid(format!("unknown operation {}", task_message.operation))
             })?;
 
-        let task_id = ulid::Ulid::generate().to_string();
+        let delivery_id = message.message_id.trim().to_owned();
         let context_id = task_message
             .task
             .session
             .as_ref()
             .map(|session| session.id.to_string())
             .unwrap_or_else(|| task_message.task.id.to_string());
-        let (live, receiver) = broadcast::channel(1024);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let control = RunControl::new();
-        let task = Task {
-            kind: KIND_TASK.to_owned(),
-            id: task_id.clone(),
-            context_id: context_id.clone(),
-            status: status_of(TaskState::Submitted, None),
-            history: Some(vec![message]),
-            artifacts: None,
-            metadata: None,
-        };
-        let opening = StreamResult::Task(task.clone());
-        {
-            let mut tasks = self.tasks.write().await;
-            prune(&mut tasks);
-            tasks.push(TaskRecord {
+
+        let (task_id, opening, receiver, cancel_rx, control) = {
+            let mut state = self.tasks.write().await;
+            if !delivery_id.is_empty()
+                && let Some(existing) = state.deliveries.get(&delivery_id)
+            {
+                if existing.payload_hash != payload_hash {
+                    return Err(RunError::Conflict(
+                        "messageId was already used with a different payload".to_owned(),
+                    ));
+                }
+                if let Some(record) = state
+                    .tasks
+                    .iter()
+                    .find(|record| record.task.id == existing.task_id)
+                {
+                    let live =
+                        (!record.task.status.state.is_terminal()).then(|| record.live.subscribe());
+                    return Ok((record.events.clone(), live));
+                }
+                return Ok((existing.fallback_events.clone(), None));
+            }
+
+            let task_id = ulid::Ulid::generate().to_string();
+            let (live, receiver) = broadcast::channel(1024);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let control = RunControl::new();
+            let task = Task {
+                kind: KIND_TASK.to_owned(),
+                id: task_id.clone(),
+                context_id: context_id.clone(),
+                status: status_of(TaskState::Submitted, None),
+                history: Some(vec![message]),
+                artifacts: None,
+                metadata: None,
+            };
+            let opening = StreamResult::Task(task.clone());
+            prune(&mut state.tasks);
+            state.tasks.push(TaskRecord {
                 task,
                 events: vec![opening.clone()],
-                live: live.clone(),
+                live,
                 cancel: cancel_tx,
                 control: control.clone(),
-                steers: std::collections::HashMap::new(),
+                steers: HashMap::new(),
                 accepting_steers: true,
                 turn_number: task_message
                     .task
@@ -1132,8 +1526,24 @@ impl Run {
                     .map(|session| session.turn),
                 operation: operation.clone(),
             });
-        }
-        live.send(opening).ok();
+            if !delivery_id.is_empty() {
+                while state.delivery_order.len() >= MAX_DELIVERY_RECORDS {
+                    if let Some(oldest) = state.delivery_order.pop_front() {
+                        state.deliveries.remove(&oldest);
+                    }
+                }
+                state.delivery_order.push_back(delivery_id.clone());
+                state.deliveries.insert(
+                    delivery_id,
+                    DeliveryRecord {
+                        task_id: task_id.clone(),
+                        payload_hash,
+                        fallback_events: vec![opening.clone()],
+                    },
+                );
+            }
+            (task_id, opening, receiver, cancel_rx, control)
+        };
 
         let run = Arc::clone(self);
         tokio::spawn(async move {
@@ -1142,12 +1552,20 @@ impl Run {
                 task_id,
                 context_id,
             };
+            let served = ServedModelTracker::new();
             let mut terminal = turn
-                .execute(task_message, operation, cancel_rx, control.clone())
+                .execute(
+                    task_message,
+                    operation,
+                    cancel_rx,
+                    control.clone(),
+                    served.clone(),
+                )
                 .await;
             let mut receipts = {
-                let mut tasks = run.tasks.write().await;
-                let record = tasks
+                let mut state = run.tasks.write().await;
+                let record = state
+                    .tasks
                     .iter_mut()
                     .find(|record| record.task.id == turn.task_id)
                     .expect("turn record");
@@ -1181,9 +1599,9 @@ impl Run {
             {
                 terminal = failed(format!("the steering journal could not be synced: {error}"));
             }
-            turn.emit(terminal, queued).await;
+            turn.emit(terminal, queued, served.latest()).await;
         });
-        Ok(receiver)
+        Ok((vec![opening], Some(receiver)))
     }
 
     /// Queue a stable-id user message for a running turn.
@@ -1194,8 +1612,9 @@ impl Run {
         operation: &str,
         input: Value,
     ) -> Result<&'static str, RunError> {
-        let mut tasks = self.tasks.write().await;
-        let record = tasks
+        let mut state = self.tasks.write().await;
+        let record = state
+            .tasks
             .iter_mut()
             .find(|record| record.task.id == id)
             .ok_or(RunError::NotFound)?;
@@ -1228,8 +1647,11 @@ impl Run {
                 let accepted = receipt.await.is_ok();
                 let mut journaled = true;
                 if accepted {
-                    let mut tasks = run.tasks.write().await;
-                    if let Some(record) = tasks.iter_mut().find(|record| record.task.id == task_id)
+                    let mut state = run.tasks.write().await;
+                    if let Some(record) = state
+                        .tasks
+                        .iter_mut()
+                        .find(|record| record.task.id == task_id)
                     {
                         let message = Message {
                             kind: daimyo_a2a::KIND_MESSAGE.to_owned(),
@@ -1251,7 +1673,7 @@ impl Run {
                             .get_or_insert_with(Vec::new)
                             .push(message);
                     }
-                    drop(tasks);
+                    drop(state);
                     journaled = Turn {
                         run: run.clone(),
                         task_id,
@@ -1282,6 +1704,7 @@ impl Run {
         self.tasks
             .read()
             .await
+            .tasks
             .iter()
             .find(|record| record.task.id == id)
             .map(|record| record.task.clone())
@@ -1290,8 +1713,9 @@ impl Run {
 
     /// `tasks/cancel`: the running turn stops at its next step.
     pub async fn cancel(&self, id: &str) -> Result<Task, RunError> {
-        let tasks = self.tasks.read().await;
-        let record = tasks
+        let state = self.tasks.read().await;
+        let record = state
+            .tasks
             .iter()
             .find(|record| record.task.id == id)
             .ok_or(RunError::NotFound)?;
@@ -1307,8 +1731,9 @@ impl Run {
         &self,
         id: &str,
     ) -> Result<(Vec<StreamResult>, Option<broadcast::Receiver<StreamResult>>), RunError> {
-        let tasks = self.tasks.read().await;
-        let record = tasks
+        let state = self.tasks.read().await;
+        let record = state
+            .tasks
             .iter()
             .find(|record| record.task.id == id)
             .ok_or(RunError::NotFound)?;
@@ -1320,15 +1745,22 @@ impl Run {
 
     /// Records `result` on task `id` and sends it live; deltas are only sent.
     async fn record(&self, id: &str, result: StreamResult, durable: bool) {
-        let mut tasks = self.tasks.write().await;
-        let Some(record) = tasks.iter_mut().find(|record| record.task.id == id) else {
-            return;
-        };
-        record.apply(&result);
-        if durable {
-            record.events.push(result.clone());
+        let mut state = self.tasks.write().await;
+        let is_final = matches!(&result, StreamResult::StatusUpdate(ev) if ev.is_final);
+        if let Some(record) = state.tasks.iter_mut().find(|record| record.task.id == id) {
+            record.apply(&result);
+            if durable {
+                record.events.push(result.clone());
+            }
+            record.live.send(result.clone()).ok();
         }
-        record.live.send(result).ok();
+        if is_final {
+            for delivery in state.deliveries.values_mut() {
+                if delivery.task_id == id {
+                    delivery.fallback_events.push(result.clone());
+                }
+            }
+        }
     }
 
     /// Resolves the molecule session state a turn or one-shot task starts from,
@@ -1514,279 +1946,335 @@ impl DeliveryAdmission {
     }
 }
 
-/// Loopback HTTP forwarder for OpenAI `/chat/completions` that injects an
-/// optional pinned `temperature` and transparently fails over across
-/// `fallbackModels` on retryable upstream errors (429/5xx/quota, never task
-/// budget exhaustion).
-///
-/// Spawned only when `temperature` or `fallbacks` is set; aborted automatically
-/// when dropped at the end of the turn.
-struct TemperatureProxy {
-    base_url: String,
-    task: tokio::task::JoinHandle<()>,
-}
-
-struct ModelProxyState {
-    client: molecule_reqwest::Client,
-    upstream_endpoint: String,
-    temperature: Option<f64>,
-    fallbacks: std::collections::BTreeMap<String, Vec<String>>,
-    cooldowns: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
-}
-
-impl Drop for TemperatureProxy {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl TemperatureProxy {
-    async fn start(
-        client: molecule_reqwest::Client,
-        upstream_base: String,
-        temperature: Option<f64>,
-        fallbacks: std::collections::BTreeMap<String, Vec<String>>,
-    ) -> Result<Self, std::io::Error> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let upstream_endpoint = format!("{}/chat/completions", upstream_base.trim_end_matches('/'));
-        let state = Arc::new(ModelProxyState {
-            client,
-            upstream_endpoint,
-            temperature,
-            fallbacks,
-            cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
-        });
-        let app = axum::Router::new()
-            .route(
-                "/chat/completions",
-                axum::routing::post(forward_chat_completions),
-            )
-            .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
-            .with_state(state);
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        Ok(Self {
-            base_url: format!("http://{addr}"),
-            task,
-        })
-    }
-}
-
-fn molecule_budget_exhausted(body: &[u8]) -> bool {
-    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
-    lower.contains("budget has been exceeded")
-        || lower.contains("exceededbudget")
-        || lower.contains("exceededtokenbudget")
-        || lower.contains("budget_exceeded")
-}
-
-fn molecule_fallback_cooldown(status: u16, body: &[u8]) -> Option<Duration> {
-    if molecule_budget_exhausted(body) {
-        return None;
-    }
-    match status {
-        429 => Some(Duration::from_secs(60)),
-        500 | 502..=504 | 529 => Some(Duration::from_secs(15)),
-        401..=403 => Some(Duration::from_secs(300)),
-        _ => None,
-    }
-}
-
-fn molecule_ordered_candidates(
-    primary: &str,
-    fallbacks: &[String],
-    cooldowns: &std::sync::Mutex<std::collections::HashMap<String, Instant>>,
-) -> Vec<String> {
-    let mut chain = Vec::with_capacity(1 + fallbacks.len());
-    chain.push(primary.to_owned());
-    for alias in fallbacks {
-        if !chain.iter().any(|existing| existing == alias) {
-            chain.push(alias.clone());
+/// Computes a key-order-independent SHA-256 digest of a JSON value for
+/// idempotent delivery payload verification.
+fn canonical_json_hash(value: &Value) -> [u8; 32] {
+    fn write_canonical(value: &Value, hasher: &mut Sha256) {
+        match value {
+            Value::Null => hasher.update(b"null"),
+            Value::Bool(b) => hasher.update(if *b {
+                b"true".as_slice()
+            } else {
+                b"false".as_slice()
+            }),
+            Value::Number(n) => hasher.update(n.to_string().as_bytes()),
+            Value::String(s) => {
+                hasher.update(
+                    serde_json::to_string(s)
+                        .expect("string serializes")
+                        .as_bytes(),
+                );
+            }
+            Value::Array(items) => {
+                hasher.update(b"[");
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        hasher.update(b",");
+                    }
+                    write_canonical(item, hasher);
+                }
+                hasher.update(b"]");
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                hasher.update(b"{");
+                for (idx, key) in keys.into_iter().enumerate() {
+                    if idx > 0 {
+                        hasher.update(b",");
+                    }
+                    hasher.update(
+                        serde_json::to_string(key)
+                            .expect("key serializes")
+                            .as_bytes(),
+                    );
+                    hasher.update(b":");
+                    write_canonical(&map[key], hasher);
+                }
+                hasher.update(b"}");
+            }
         }
     }
-    let now = Instant::now();
-    let guard = cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-    let mut active = Vec::new();
-    let mut benched: Vec<(Instant, String)> = Vec::new();
-    for alias in chain {
-        match guard.get(&alias).copied() {
-            Some(until) if until > now => benched.push((until, alias)),
-            _ => active.push(alias),
-        }
-    }
-    benched.sort_by_key(|(until, _)| *until);
-    active.extend(benched.into_iter().map(|(_, alias)| alias));
-    active
+
+    let mut hasher = Sha256::new();
+    write_canonical(value, &mut hasher);
+    hasher.finalize().into()
 }
 
-async fn forward_chat_completions(
-    axum::extract::State(state): axum::extract::State<Arc<ModelProxyState>>,
-    headers: http::HeaderMap,
-    body: bytes::Bytes,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
+/// Stages raw task input JSON atomically beneath `work` at `.daimyo/input.json`
+/// via `cap-primitives`, refusing any symlink along `.daimyo` or `input.json`.
+fn stage_input_json(work: &Path, input: &Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(input).map_err(|error| error.to_string())?;
+    let root = crate::files::open_root(work).map_err(|error| error.to_string())?;
+    crate::files::write_atomic_beneath(&root, Path::new(".daimyo/input.json"), &bytes)
+        .map_err(|error| error.to_string())
+}
 
-    let mut base_doc = serde_json::from_slice::<Value>(&body).ok();
-    if let (Some(Value::Object(map)), Some(temp)) = (base_doc.as_mut(), state.temperature) {
-        map.insert("temperature".to_owned(), json!(temp));
+/// Validates a structured operation's final answer against its declared JSON
+/// Schema, stripping optional markdown ```` ```json ```` fences first.
+fn validate_structured_answer(answer: &str, schema: &Value) -> Result<Value, String> {
+    let trimmed = answer.trim();
+    let json_text = trimmed
+        .strip_prefix("```json\n")
+        .or_else(|| trimmed.strip_prefix("```json\r\n"))
+        .or_else(|| trimmed.strip_prefix("```\n"))
+        .or_else(|| trimmed.strip_prefix("```\r\n"))
+        .and_then(|text| text.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let instance: Value =
+        serde_json::from_str(json_text).map_err(|error| format!("answer is not JSON: {error}"))?;
+    let validator =
+        jsonschema::validator_for(schema).map_err(|error| format!("invalid schema: {error}"))?;
+    let errors: Vec<String> = validator
+        .iter_errors(&instance)
+        .map(|error| format!("{}: {error}", error.instance_path()))
+        .collect();
+    if errors.is_empty() {
+        Ok(instance)
+    } else {
+        Err(errors.join("\n"))
     }
-    let requested_model = base_doc
-        .as_ref()
-        .and_then(|v| v.get("model"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let candidates = match requested_model
-        .as_deref()
-        .and_then(|m| state.fallbacks.get(m).map(|fb| (m, fb)))
-    {
-        Some((primary, fb)) if !fb.is_empty() => {
-            molecule_ordered_candidates(primary, fb, &state.cooldowns)
+}
+
+/// Ensures a forwarded A2A `AgentEvent` serializes comfortably below `max_bytes`
+/// (384 KiB supervisor limit). When oversized, spools the full payload beneath
+/// `work/.daimyo/outputs/` using `cap-primitives` and replaces oversized fields
+/// with a bounded preview and concise pointer.
+fn cap_forwarded_event(work: &Path, event: AgentEvent, max_bytes: usize) -> AgentEvent {
+    let Ok(raw) = serde_json::to_vec(&event) else {
+        return event;
+    };
+    if raw.len() <= max_bytes {
+        return event;
+    }
+
+    let raw_len = raw.len();
+    let rel_path = format!(".daimyo/outputs/event-{}.json", ulid::Ulid::generate());
+    let spooled_note = match crate::files::open_root(work)
+        .map_err(|e| e.to_string())
+        .and_then(|root| {
+            crate::files::write_atomic_beneath(&root, Path::new(&rel_path), &raw)
+                .map_err(|e| e.to_string())
+        }) {
+        Ok(()) => {
+            format!("\n... [truncated {raw_len} bytes; full event spooled at /work/{rel_path}]")
         }
-        _ => vec![String::new()],
+        Err(error) => {
+            tracing::warn!(%error, raw_len, "could not spool oversized A2A event");
+            format!("\n... [truncated {raw_len} bytes]")
+        }
     };
 
-    let total = candidates.len();
-    for (idx, candidate) in candidates.iter().enumerate() {
-        let is_last = idx + 1 == total;
-        let payload = match base_doc.clone() {
-            Some(Value::Object(mut map)) => {
-                if !candidate.is_empty() {
-                    map.insert("model".to_owned(), Value::String(candidate.clone()));
-                }
-                match serde_json::to_vec(&Value::Object(map)) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        return (
-                            http::StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("serializing model request: {error}"),
-                        )
-                            .into_response();
-                    }
-                }
-            }
-            _ => body.to_vec(),
+    let preview_budget = max_bytes
+        .saturating_sub(spooled_note.len())
+        .saturating_sub(4096)
+        .min(64 * 1024);
+
+    let clip_text = |text: &str, budget: usize| -> String {
+        let mut end = text.len().min(budget);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}{spooled_note}", &text[..end])
+    };
+
+    let mut bounded = match event {
+        AgentEvent::Text { text, msg, block } => AgentEvent::Text {
+            text: clip_text(&text, preview_budget),
+            msg,
+            block,
+        },
+        AgentEvent::Reasoning { text, msg, block } => AgentEvent::Reasoning {
+            text: clip_text(&text, preview_budget),
+            msg,
+            block,
+        },
+        AgentEvent::TextDelta {
+            msg,
+            block,
+            kind,
+            offset,
+            text,
+        } => AgentEvent::TextDelta {
+            msg,
+            block,
+            kind,
+            offset,
+            text: clip_text(&text, preview_budget),
+        },
+        AgentEvent::ToolCall {
+            id, name, server, ..
+        } => AgentEvent::ToolCall {
+            id,
+            name,
+            server,
+            args: json!({
+                "truncated": true,
+                "bytes": raw_len,
+                "outputPath": format!("/work/{rel_path}"),
+            }),
+        },
+        AgentEvent::ToolResult {
+            id, ok, summary, ..
+        } => AgentEvent::ToolResult {
+            id,
+            ok,
+            summary: clip_text(&summary, 4096.min(preview_budget)),
+            result: Some(json!([{
+                "type": "text",
+                "text": clip_text(&summary, preview_budget),
+            }])),
+            result_truncated: true,
+        },
+        AgentEvent::Checkpoint { label, .. } => AgentEvent::Checkpoint {
+            label,
+            state: json!({
+                "truncated": true,
+                "bytes": raw_len,
+                "outputPath": format!("/work/{rel_path}"),
+            }),
+        },
+        other => other,
+    };
+
+    // Final safety guarantee: never exceed `max_bytes` even for exotic payloads.
+    if serde_json::to_vec(&bounded)
+        .map(|b| b.len() > max_bytes)
+        .unwrap_or(true)
+    {
+        bounded = AgentEvent::Checkpoint {
+            label: "event_truncated".to_owned(),
+            state: json!({
+                "truncated": true,
+                "bytes": raw_len,
+                "outputPath": format!("/work/{rel_path}"),
+            }),
         };
-        let mut req = state
-            .client
-            .post(&state.upstream_endpoint)
-            .header("content-type", "application/json")
-            .body(payload);
-        if let Some(auth) = headers.get(http::header::AUTHORIZATION) {
-            req = req.header(http::header::AUTHORIZATION.as_str(), auth.as_bytes());
-        }
-        if let Some(accept) = headers.get(http::header::ACCEPT) {
-            req = req.header(http::header::ACCEPT.as_str(), accept.as_bytes());
-        }
-        match req.send().await {
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                let status =
-                    http::StatusCode::from_u16(code).unwrap_or(http::StatusCode::BAD_GATEWAY);
-                if code < 400 || is_last {
-                    let mut builder = axum::response::Response::builder().status(status);
-                    if let Some(ct) = resp.headers().get("content-type")
-                        && let Ok(val) = http::HeaderValue::from_bytes(ct.as_bytes())
-                    {
-                        builder = builder.header(http::header::CONTENT_TYPE, val);
+    }
+    bounded
+}
+
+/// Coalesced background journal + checkpoint flusher for a single active turn
+/// (WS-8): keeps mid-turn tar+zstd+S3 syncs off the main A2A event `select!`
+/// loop while guaranteeing clean completion before the final awaited sync.
+struct TurnJournalFlusher {
+    pending_checkpoint: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    sync_requested: Arc<std::sync::atomic::AtomicBool>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<Notify>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl TurnJournalFlusher {
+    fn start(run: Arc<Run>, turn_number: Option<u32>) -> Self {
+        let pending_checkpoint: Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let sync_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+
+        let ckpt_c = Arc::clone(&pending_checkpoint);
+        let sync_c = Arc::clone(&sync_requested);
+        let closed_c = Arc::clone(&closed);
+        let notify_c = Arc::clone(&notify);
+        let task = tokio::spawn(async move {
+            loop {
+                notify_c.notified().await;
+                loop {
+                    let ckpt = ckpt_c
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    let want_sync = sync_c.swap(false, std::sync::atomic::Ordering::SeqCst);
+                    if ckpt.is_none() && !want_sync {
+                        break;
                     }
-                    return builder
-                        .body(axum::body::Body::from_stream(resp.bytes_stream()))
-                        .unwrap_or_else(|_| http::StatusCode::BAD_GATEWAY.into_response());
-                }
-                let ct = resp.headers().get("content-type").cloned();
-                let err_bytes = resp.bytes().await.unwrap_or_default();
-                if let Some(cooldown) = molecule_fallback_cooldown(code, &err_bytes) {
-                    if !candidate.is_empty() {
-                        let until = Instant::now() + cooldown;
-                        let mut guard = state.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-                        let entry = guard.entry(candidate.clone()).or_insert(until);
-                        if until > *entry {
-                            *entry = until;
+                    let mut should_sync = want_sync;
+                    if let Some(bytes) = ckpt
+                        && !bytes.is_empty()
+                        && !run.retired()
+                    {
+                        let work = run.dirs.work.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            write_checkpoint(&work, turn_number, &bytes)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                should_sync = true;
+                            }
+                            Ok(Err(error)) => {
+                                tracing::warn!(
+                                    workload = %run.workload,
+                                    %error,
+                                    "checkpoint could not be saved"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    workload = %run.workload,
+                                    %error,
+                                    "checkpoint task failed"
+                                );
+                            }
                         }
                     }
-                    tracing::warn!(
-                        model = %candidate,
-                        status = code,
-                        next = %candidates[idx + 1],
-                        "molecule model call failed; failing over to fallback model"
-                    );
-                    continue;
-                }
-                let mut builder = axum::response::Response::builder().status(status);
-                if let Some(ct) = ct
-                    && let Ok(val) = http::HeaderValue::from_bytes(ct.as_bytes())
-                {
-                    builder = builder.header(http::header::CONTENT_TYPE, val);
-                }
-                return builder
-                    .body(axum::body::Body::from(err_bytes))
-                    .unwrap_or_else(|_| http::StatusCode::BAD_GATEWAY.into_response());
-            }
-            Err(error) => {
-                if !is_last {
-                    if !candidate.is_empty() {
-                        let until = Instant::now() + Duration::from_secs(15);
-                        let mut guard = state.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.insert(candidate.clone(), until);
+                    if should_sync
+                        && let Some(journal) = &run.journal
+                        && !run.retired()
+                        && let Err(error) = offload(async { journal.lock().await.sync().await })
+                    {
+                        tracing::warn!(
+                            workload = %run.workload,
+                            %error,
+                            "background journal sync failed"
+                        );
                     }
-                    tracing::warn!(
-                        model = %candidate,
-                        next = %candidates[idx + 1],
-                        error = %error,
-                        "molecule upstream transport error; failing over to fallback model"
-                    );
-                    continue;
                 }
-                return (
-                    http::StatusCode::BAD_GATEWAY,
-                    format!("forwarding chat completion: {error}"),
-                )
-                    .into_response();
+                if closed_c.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
             }
+        });
+
+        Self {
+            pending_checkpoint,
+            sync_requested,
+            closed,
+            notify,
+            task: Some(task),
         }
     }
-    http::StatusCode::BAD_GATEWAY.into_response()
-}
 
-async fn build_model_provider(
-    client: molecule_reqwest::Client,
-    model_url: &str,
-    model_name: String,
-    api_key: String,
-    temperature: Option<f64>,
-    fallbacks: std::collections::BTreeMap<String, Vec<String>>,
-) -> Result<
-    (
-        Arc<dyn molecule_host::hooks::ModelProvider>,
-        Option<TemperatureProxy>,
-    ),
-    String,
-> {
-    let (effective_url, proxy) = if temperature.is_some() || !fallbacks.is_empty() {
-        let proxy =
-            TemperatureProxy::start(client.clone(), model_url.to_owned(), temperature, fallbacks)
-                .await
-                .map_err(|error| format!("starting model proxy: {error}"))?;
-        let url = proxy.base_url.clone();
-        (url, Some(proxy))
-    } else {
-        (model_url.to_owned(), None)
-    };
-    let inner = molecule_cli::model::provider_with_key(
-        client,
-        &effective_url,
-        molecule_cli::config::Api::Openai,
-        Some(model_name),
-        Some(api_key),
-    );
-    Ok((inner, proxy))
+    fn enqueue_checkpoint(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        *self
+            .pending_checkpoint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes);
+        self.notify.notify_one();
+    }
+
+    fn request_sync(&self) {
+        self.sync_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    async fn finish(mut self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
 }
 
 struct TimedModel {
     inner: Arc<dyn molecule_host::hooks::ModelProvider>,
-    _temperature_proxy: Option<TemperatureProxy>,
     started: Instant,
     first_call: Arc<std::sync::OnceLock<Duration>>,
     admission: Arc<DeliveryAdmission>,
@@ -1830,11 +2318,18 @@ impl molecule_host::hooks::ModelProvider for TimedModel {
         let span = tracing::info_span!(
             "model_call",
             model = self.inner.model_name(),
+            requested_model = self.inner.model_name(),
+            served_model = tracing::field::Empty,
+            was_fallback = tracing::field::Empty,
             input_tokens = tracing::field::Empty,
             output_tokens = tracing::field::Empty,
             cached_input_tokens = tracing::field::Empty
         );
-        let stream = self.inner.complete(request).await?;
+        let stream = self
+            .inner
+            .complete(request)
+            .instrument(span.clone())
+            .await?;
         // No receipt may precede actual provider context admission. Every
         // completion in this prompt is seen before any individual receipt.
         self.admission.accept().await;
@@ -2097,16 +2592,48 @@ impl Turn {
             .map(|_| ())
     }
 
-    /// Runs the agent once and returns how the turn ended.
+    /// Runs the agent once inside a trace-linked span and returns how the turn ended.
     async fn execute(
+        &self,
+        message: TaskMessage,
+        operation: crate::harness::Operation,
+        cancel: watch::Receiver<bool>,
+        control: RunControl,
+        served: ServedModelTracker,
+    ) -> Terminal {
+        let turn_number = message.task.session.as_ref().map(|session| session.turn);
+        let turn_span = tracing::info_span!(
+            "molecule_turn",
+            workload = %self.run.workload,
+            task = %self.task_id,
+            org = %self.run.org(),
+            agent = %self.run.spec.target.agent,
+            turn = ?turn_number,
+        );
+        if let Some(tp) = self
+            .run
+            .spec
+            .env
+            .get(daimyo_types::contract::env::TRACEPARENT)
+        {
+            daimyo_telemetry::set_remote_parent(&turn_span, tp);
+        }
+        self.execute_inner(message, operation, cancel, control, served)
+            .instrument(turn_span)
+            .await
+    }
+
+    async fn execute_inner(
         &self,
         message: TaskMessage,
         operation: crate::harness::Operation,
         mut cancel: watch::Receiver<bool>,
         control: RunControl,
+        served: ServedModelTracker,
     ) -> Terminal {
         let run = &self.run;
         let _one_at_a_time = run.turn.lock().await;
+        run.mark_workspace_mutated();
         let started = Instant::now();
         let session = message.task.session.as_ref();
         let turn_number = session.map(|session| session.turn);
@@ -2275,13 +2802,18 @@ impl Turn {
             None
         };
 
-        // Stage raw task input JSON at /work/.daimyo/input.json so tools/scripts can read
-        // structured inputs directly without asking the model to re-emit large payloads.
-        let daimyo_meta_dir = run.dirs.work.join(".daimyo");
-        if std::fs::create_dir_all(&daimyo_meta_dir).is_ok()
-            && let Ok(bytes) = serde_json::to_vec(&message.input)
+        // Stage raw task input JSON atomically beneath /work/.daimyo/input.json
+        // via cap-primitives (refusing symlink escapes) and fail the turn on error.
         {
-            let _ = std::fs::write(daimyo_meta_dir.join("input.json"), bytes);
+            let work = run.dirs.work.clone();
+            let raw_input = message.input.clone();
+            let staged = tokio::task::spawn_blocking(move || stage_input_json(&work, &raw_input))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|res| res);
+            if let Err(error) = staged {
+                return failed(format!("staging /work/.daimyo/input.json: {error}"));
+            }
         }
 
         let mut input = base_input;
@@ -2344,19 +2876,24 @@ impl Turn {
             session: start.session,
         };
 
-        let (model_inner, temperature_proxy) = match build_model_provider(
-            run.shared.model_client.clone(),
-            model_url.as_str(),
-            effective.model.clone(),
-            model_key.expose().to_owned(),
-            effective.temperature,
-            current.model_fallbacks(),
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(error) => return failed(error),
-        };
+        let model_inner: Arc<dyn molecule_host::hooks::ModelProvider> =
+            Arc::new(ResilientOpenAiProvider::new(ProviderConfig {
+                client: run.shared.model_client.clone(),
+                upstream_base: model_url.as_str().to_owned(),
+                primary_model: effective.model.clone(),
+                api_key: model_key.expose().to_owned(),
+                org: run.org().to_owned(),
+                temperature: effective.temperature,
+                fallbacks: current.model_fallbacks(),
+                cooldowns: run.shared.cooldowns.clone(),
+                model_limits: run.shared.model_limits.clone(),
+                primary_context_window: context_window,
+                default_context_window: run.shared.context_window,
+                deadline: Instant::now() + remaining,
+                metrics: run.shared.metrics.clone(),
+                served,
+                timing: RetryTiming::default(),
+            }));
 
         let js_caps = molecule_host::hooks::CommandCapabilities {
             http_outgoing: true,
@@ -2367,7 +2904,6 @@ impl Turn {
             .limits(limits)
             .model_provider(Arc::new(TimedModel {
                 inner: model_inner,
-                _temperature_proxy: temperature_proxy,
                 started,
                 first_call: first_call.clone(),
                 admission: admission.clone(),
@@ -2461,6 +2997,7 @@ impl Turn {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 tick
             });
+        let flusher = TurnJournalFlusher::start(Arc::clone(run), turn_number);
         if let Some(jobs) = &run.jobs {
             self.publish_jobs(jobs).await;
         }
@@ -2480,38 +3017,7 @@ impl Turn {
                 }
                 Some(bytes) = checkpoint_rx.recv() => {
                     if !bytes.is_empty() && !run.retired() {
-                        let work = run.dirs.work.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            write_checkpoint(&work, turn_number, &bytes)
-                        }).await {
-                            Ok(Ok(())) => {
-                                if let Some(journal) = &run.journal
-                                    && !run.retired()
-                                    && let Err(error) =
-                                        offload(async { journal.lock().await.sync().await })
-                                {
-                                    tracing::warn!(
-                                        workload = %run.workload,
-                                        %error,
-                                        "checkpoint journal sync failed"
-                                    );
-                                }
-                            }
-                            Ok(Err(error)) => {
-                                tracing::warn!(
-                                    workload = %run.workload,
-                                    %error,
-                                    "checkpoint could not be saved"
-                                );
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    workload = %run.workload,
-                                    %error,
-                                    "checkpoint task failed"
-                                );
-                            }
-                        }
+                        flusher.enqueue_checkpoint(bytes);
                     }
                 }
                 _ = async {
@@ -2520,15 +3026,8 @@ impl Turn {
                         None => std::future::pending::<tokio::time::Instant>().await,
                     }
                 } => {
-                    if let Some(journal) = &run.journal
-                        && !run.retired()
-                        && let Err(error) = offload(async { journal.lock().await.sync().await })
-                    {
-                        tracing::warn!(
-                            workload = %run.workload,
-                            %error,
-                            "periodic journal sync failed"
-                        );
+                    if run.journal.is_some() && !run.retired() {
+                        flusher.request_sync();
                     }
                 }
                 changed = cancel.changed() => {
@@ -2543,6 +3042,7 @@ impl Turn {
                 }
             }
         }
+        flusher.finish().await;
         if let Some(jobs) = &run.jobs {
             jobs.end_reply().await;
             self.publish_jobs(jobs).await;
@@ -2664,7 +3164,8 @@ impl Turn {
             Status::Stuck => Terminal::Completed(json!({
                 "blocked": {"reason": "stuck", "details": {"answer": outcome.answer}},
             })),
-            Status::MaxTurns | Status::Deadline => limit_result(outcome.status, outcome.answer),
+            Status::MaxTurns => settle_max_turns(operation, outcome.answer),
+            Status::Deadline => limit_result(outcome.status, outcome.answer),
             Status::Canceled => Terminal::Canceled,
             Status::Failed => failed(if outcome.answer.is_empty() {
                 "the agent failed".to_owned()
@@ -2675,8 +3176,25 @@ impl Turn {
     }
 
     /// Relays one agent event: durable events go to the journal and the
-    /// task's replay record; deltas only live.
+    /// task's replay record; deltas only live. Oversized events are spooled
+    /// beneath `/work/.daimyo/outputs/` so nothing exceeds the supervisor cap.
     async fn forward(&self, event: AgentEvent, turn: Option<u32>) -> bool {
+        let needs_cap = serde_json::to_vec(&event)
+            .map(|b| b.len() > MAX_FORWARDED_EVENT_BYTES)
+            .unwrap_or(false);
+        let event = if needs_cap {
+            let work = self.run.dirs.work.clone();
+            tokio::task::spawn_blocking(move || {
+                cap_forwarded_event(&work, event, MAX_FORWARDED_EVENT_BYTES)
+            })
+            .await
+            .unwrap_or_else(|_| AgentEvent::Checkpoint {
+                label: "event_truncated".to_owned(),
+                state: json!({ "truncated": true }),
+            })
+        } else {
+            event
+        };
         let delta = matches!(event, AgentEvent::TextDelta { .. });
         let mut journaled = true;
         if !delta
@@ -2721,7 +3239,7 @@ impl Turn {
     }
 
     /// Sends the turn's final status.
-    async fn emit(&self, terminal: Terminal, queued: Vec<String>) {
+    async fn emit(&self, terminal: Terminal, queued: Vec<String>, served: Option<ServedModelInfo>) {
         let (state, mut data) = match terminal {
             Terminal::Completed(data) => (TaskState::Completed, Some(data)),
             Terminal::Canceled => (TaskState::Canceled, None),
@@ -2743,9 +3261,45 @@ impl Turn {
         if !queued.is_empty() {
             data.get_or_insert_with(|| json!({}))["queuedSteerIds"] = json!(queued);
         }
-        let update = status_event(&self.task_id, &self.context_id, state, data, true);
+        if let Some(info) = &served
+            && let Some(obj) = data.as_mut().and_then(Value::as_object_mut)
+        {
+            obj.insert(
+                "requestedModel".to_owned(),
+                Value::String(info.requested.clone()),
+            );
+            obj.insert("servedModel".to_owned(), Value::String(info.served.clone()));
+            obj.insert("wasFallback".to_owned(), Value::Bool(info.was_fallback));
+        }
+        let mut update = status_event(&self.task_id, &self.context_id, state, data, true);
+        if let (Some(info), StreamResult::StatusUpdate(ev)) = (served, &mut update) {
+            let mut meta = BTreeMap::new();
+            meta.insert("requestedModel".to_owned(), Value::String(info.requested));
+            meta.insert("servedModel".to_owned(), Value::String(info.served));
+            meta.insert("wasFallback".to_owned(), Value::Bool(info.was_fallback));
+            ev.metadata = Some(meta);
+        }
         self.run.record(&self.task_id, update, true).await;
     }
+}
+
+/// Settles `Status::MaxTurns`: for schema-declared structured operations ONLY,
+/// accepts a non-empty wrap-up answer that strictly validates against
+/// `operation.output_schema`, settling as `Terminal::Completed` with
+/// `limit: "max_turns"`. Unstructured operations and invalid answers remain
+/// `Terminal::Limit`.
+fn settle_max_turns(operation: &crate::harness::Operation, answer: String) -> Terminal {
+    if operation.structured
+        && let Some(schema) = operation.output_schema.as_ref()
+        && !answer.trim().is_empty()
+        && let Ok(parsed) = validate_structured_answer(&answer, schema)
+    {
+        return Terminal::Completed(json!({
+            "result": parsed,
+            "limit": "max_turns",
+        }));
+    }
+    limit_result(Status::MaxTurns, answer)
 }
 
 /// A failure, `budget` when the model gateway refused for spent budget
@@ -2784,6 +3338,7 @@ fn artifact_event(task_id: &str, context_id: &str, uploaded: UploadedArtifact) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse as _;
 
     #[test]
     fn cache_key_prefers_session_over_task() {
@@ -3024,7 +3579,6 @@ mod tests {
         };
         let mut model = TimedModel {
             inner: Arc::new(AdmissionProvider { accept: false }),
-            _temperature_proxy: None,
             started: Instant::now(),
             first_call: Arc::new(std::sync::OnceLock::new()),
             admission: admission.clone(),
@@ -3363,6 +3917,7 @@ mod tests {
             interval_secs: 5,
             start_sequence: 1,
             resume_guard: Vec::new(),
+            event_only: false,
         };
 
         // First pod: write workspace artifact + mid-turn task checkpoint, journal event + sync.
@@ -3496,7 +4051,7 @@ mod tests {
         });
 
         let base_url = format!("http://{addr}/v1");
-        let client = molecule_cli::model::client().unwrap();
+        let client = crate::model::build_model_client().unwrap();
         let make_req = |effort: Option<&str>| molecule_host::hooks::ChatRequest {
             messages: vec![molecule_host::hooks::Message {
                 role: molecule_host::hooks::Role::User,
@@ -3513,18 +4068,26 @@ mod tests {
             cache_key: None,
         };
 
-        // 1) Both temperature = 0.0 and reasoning_effort = "high" arrive on the wire.
-        let (provider, _proxy) = build_model_provider(
-            client.clone(),
-            &base_url,
-            "foundry/judge".to_owned(),
-            "sk-test-1".to_owned(),
-            Some(0.0),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-        assert!(_proxy.is_some());
+        use molecule_host::hooks::ModelProvider as _;
+        // 1) Both temperature = 0.0 and reasoning_effort = "high" arrive directly
+        //    on the wire without spawning any loopback TCP proxy.
+        let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            client: client.clone(),
+            upstream_base: base_url.clone(),
+            primary_model: "foundry/judge".to_owned(),
+            api_key: "sk-test-1".to_owned(),
+            org: "personal".to_owned(),
+            temperature: Some(0.0),
+            fallbacks: Default::default(),
+            cooldowns: Arc::new(ModelCooldowns::new()),
+            model_limits: Arc::new(crate::model_limits::ModelLimitsCache::new()),
+            primary_context_window: 131_072,
+            default_context_window: 131_072,
+            deadline: Instant::now() + Duration::from_secs(30),
+            metrics: Arc::new(RunnerMetrics::new()),
+            served: ServedModelTracker::new(),
+            timing: RetryTiming::default(),
+        });
         let mut stream = provider.complete(make_req(Some("high"))).await.unwrap();
         let mut text = String::new();
         while let Some(delta) = stream.next_delta().await.unwrap() {
@@ -3534,18 +4097,24 @@ mod tests {
         assert_eq!(text, "ok");
         assert_eq!(completion.message.content, "ok");
 
-        // 2) temperature = None bypasses the proxy and omits `temperature` on the wire.
-        let (direct, no_proxy) = build_model_provider(
+        // 2) temperature = None omits `temperature` on the wire.
+        let direct = ResilientOpenAiProvider::new(ProviderConfig {
             client,
-            &base_url,
-            "foundry/judge".to_owned(),
-            "sk-test-2".to_owned(),
-            None,
-            Default::default(),
-        )
-        .await
-        .unwrap();
-        assert!(no_proxy.is_none());
+            upstream_base: base_url,
+            primary_model: "foundry/judge".to_owned(),
+            api_key: "sk-test-2".to_owned(),
+            org: "personal".to_owned(),
+            temperature: None,
+            fallbacks: Default::default(),
+            cooldowns: Arc::new(ModelCooldowns::new()),
+            model_limits: Arc::new(crate::model_limits::ModelLimitsCache::new()),
+            primary_context_window: 131_072,
+            default_context_window: 131_072,
+            deadline: Instant::now() + Duration::from_secs(30),
+            metrics: Arc::new(RunnerMetrics::new()),
+            served: ServedModelTracker::new(),
+            timing: RetryTiming::default(),
+        });
         let mut stream2 = direct.complete(make_req(None)).await.unwrap();
         while stream2.next_delta().await.unwrap().is_some() {}
         assert_eq!(stream2.finish().await.unwrap().message.content, "ok");
@@ -3563,5 +4132,483 @@ mod tests {
         assert_eq!(auths[1].as_deref(), Some("Bearer sk-test-2"));
 
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_input_json_refuses_symlink_escapes_and_writes_confined_atomically() {
+        let base =
+            std::env::temp_dir().join(format!("molecule-input-stage-{}", ulid::Ulid::generate()));
+        let work = base.join("work");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. Symlinked `.daimyo` pointing outside `/work` must fail and write nothing outside.
+        std::os::unix::fs::symlink(&outside, work.join(".daimyo")).unwrap();
+        let err = stage_input_json(&work, &json!({"secret": 1}))
+            .expect_err("symlinked .daimyo must be refused");
+        assert!(!err.is_empty());
+        assert!(!outside.join("input.json").exists());
+
+        // 2. Real `.daimyo`, but symlinked `input.json` pointing outside must also fail.
+        std::fs::remove_file(work.join(".daimyo")).unwrap();
+        std::fs::create_dir_all(work.join(".daimyo")).unwrap();
+        std::os::unix::fs::symlink(outside.join("victim.json"), work.join(".daimyo/input.json"))
+            .unwrap();
+        let err2 = stage_input_json(&work, &json!({"secret": 2}))
+            .expect_err("symlinked input.json must be refused");
+        assert!(!err2.is_empty());
+        assert!(!outside.join("victim.json").exists());
+
+        // 3. Normal path succeeds atomically.
+        std::fs::remove_file(work.join(".daimyo/input.json")).unwrap();
+        stage_input_json(&work, &json!({"ok": true})).unwrap();
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(work.join(".daimyo/input.json")).unwrap())
+                .unwrap();
+        assert_eq!(written, json!({"ok": true}));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn job_reporter_host_spool_survives_cold_restart_and_ignores_guest_work_tampering() {
+        use axum::Router;
+        use axum::extract::{Path as AxumPath, State};
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+
+        #[derive(Clone, Default)]
+        struct Backend {
+            s3: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+            events: Arc<Mutex<Vec<daimyo_types::jobs::JobReport>>>,
+            fail_events: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        let backend = Backend {
+            s3: Arc::new(Mutex::new(HashMap::new())),
+            events: Arc::new(Mutex::new(Vec::new())),
+            fail_events: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        let app = Router::new()
+            .route(
+                "/v1/sessions/{session}/job-events",
+                post(
+                    |State(b): State<Backend>,
+                     axum::Json(report): axum::Json<daimyo_types::jobs::JobReport>| async move {
+                        if b.fail_events.load(std::sync::atomic::Ordering::SeqCst) {
+                            return (StatusCode::SERVICE_UNAVAILABLE, "down").into_response();
+                        }
+                        b.events.lock().await.push(report.clone());
+                        (
+                            StatusCode::OK,
+                            axum::Json(serde_json::to_value(report.job).unwrap()),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/org-bucket/{*key}",
+                get(|State(b): State<Backend>, AxumPath(key): AxumPath<String>| async move {
+                    match b.s3.lock().await.get(&key).cloned() {
+                        Some(data) => (StatusCode::OK, data).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                })
+                .put(
+                    |State(b): State<Backend>,
+                     AxumPath(key): AxumPath<String>,
+                     body: bytes::Bytes| async move {
+                        b.s3.lock().await.insert(key, body.to_vec());
+                        StatusCode::OK
+                    },
+                ),
+            )
+            .with_state(backend.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let session_id = daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap();
+        let workload = daimyo_types::workload::Workload::Session(session_id.clone());
+        let sink = JournalSink {
+            endpoint: format!("http://{addr}").parse().unwrap(),
+            region: "us-east-1".to_owned(),
+            bucket: "org-bucket".to_owned(),
+            prefix: format!("sessions/{session_id}/journal/"),
+            access_key_id: "ak".to_owned(),
+            secret_access_key: daimyo_types::grants::SecretString::new("sk"),
+            interval_secs: 5,
+            start_sequence: 1,
+            resume_guard: Vec::new(),
+            event_only: false,
+        };
+        let mut grants_file = daimyo_types::grants::GrantsFile::new(
+            workload.clone(),
+            vec![IssuedGrant::DaimyoApi {
+                name: "daimyo_api".to_owned(),
+                upstream: format!("http://{addr}/").parse().unwrap(),
+                token: daimyo_types::grants::SecretString::new("tok"),
+            }],
+        );
+        grants_file.journal = Some(sink.clone());
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "DAIMYO_JOB_GENERATION".to_owned(),
+            "generation-1".to_owned(),
+        );
+        let spec = LaunchSpec {
+            runtime: daimyo_launcher::Runtime::Molecule,
+            target: daimyo_launcher::LaunchTarget {
+                org: daimyo_types::ids::OrgName::new("personal").unwrap(),
+                project: daimyo_types::ids::ProjectName::new("proj").unwrap(),
+                agent: daimyo_types::ids::AgentName::new("orion").unwrap(),
+                workload,
+            },
+            image: "molecule-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+            resources: serde_json::from_value(json!({"cpu":"1","memory":"1Gi","workspace":"1Gi"})).unwrap(),
+            env,
+            grants: grants_file.clone(),
+            config_bundle: json!({"harness":{"kind":"molecule","model":"m","operations":[{"name":"chat"}]}}),
+            deadline: Utc::now() + chrono::TimeDelta::minutes(10),
+            sidecar_image: "sidecar@sha256:0000".to_owned(),
+            namespace: "personal-tasks".to_owned(),
+            restore: None,
+            journal_restore: None,
+            files: None,
+            memory_fetch: None,
+            workspace_readonly_in_sidecar: false,
+            mounts: Vec::new(),
+            workspace: daimyo_launcher::WorkspaceVolume::default(),
+        };
+
+        // Pod 1: guest plants symlink + forged report inside `/work/.daimyo/molecule/job-reports.json`.
+        let pod1 = std::env::temp_dir().join(format!("mol-jr-pod1-{}", ulid::Ulid::generate()));
+        let work1 = pod1.join("work");
+        let spool1 = pod1.join("spool");
+        let victim = pod1.join("victim");
+        std::fs::create_dir_all(&work1).unwrap();
+        std::fs::create_dir_all(&spool1).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, work1.join(".daimyo")).unwrap();
+
+        let grants1 = Arc::new(GrantsCell::new(grants_file.clone()));
+        let reporter1 =
+            JobReporter::from_spec(&spec, &spool1, None, Arc::new(Mutex::new(())), grants1)
+                .expect("reporter1");
+        let report = report_fixture("bg-1");
+        reporter1
+            .enqueue("job:bg-1".to_owned(), report.clone())
+            .await
+            .unwrap();
+        // Engine ack fails (503) before pod 1 restarts.
+        reporter1.flush().await;
+        assert!(backend.events.lock().await.is_empty());
+        assert!(
+            !victim.join("molecule").exists(),
+            "guest symlink in /work must never be written by JobReporter"
+        );
+        assert!(
+            backend.s3.lock().await.contains_key(&format!(
+                "sessions/{session_id}/journal/host-job-reports.json"
+            )),
+            "host-only job reports must be replicated to S3 under the journal prefix"
+        );
+        drop(reporter1);
+        std::fs::remove_dir_all(&pod1).unwrap();
+
+        // Pod 2 (cold resume): fresh empty `/work` and `/spool`; guest also plants a forged file in `/work`.
+        let pod2 = std::env::temp_dir().join(format!("mol-jr-pod2-{}", ulid::Ulid::generate()));
+        let work2 = pod2.join("work");
+        let spool2 = pod2.join("spool");
+        std::fs::create_dir_all(work2.join(".daimyo/molecule")).unwrap();
+        std::fs::create_dir_all(&spool2).unwrap();
+        std::fs::write(
+            work2.join(".daimyo/molecule/job-reports.json"),
+            br#"{"forged":{}}"#,
+        )
+        .unwrap();
+
+        let http_client = reqwest::Client::new();
+        restore_host_job_reports(&http_client, &sink, &spool2)
+            .await
+            .unwrap();
+
+        let grants2 = Arc::new(GrantsCell::new(grants_file));
+        let reporter2 =
+            JobReporter::from_spec(&spec, &spool2, None, Arc::new(Mutex::new(())), grants2)
+                .expect("reporter2");
+        backend
+            .fail_events
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Deliver once, then flush again -> must deliver exactly once!
+        reporter2.flush().await;
+        reporter2.flush().await;
+        let delivered = backend.events.lock().await;
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0], report);
+        drop(delivered);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&pod2);
+    }
+
+    #[test]
+    fn settle_max_turns_accepts_only_schema_declared_valid_answers() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let structured_op = crate::harness::Operation {
+            name: "plan".to_owned(),
+            output_schema: Some(schema),
+            structured: true,
+            prompt_template: None,
+            harness: None,
+        };
+        let unstructured_op = crate::harness::Operation {
+            name: "chat".to_owned(),
+            output_schema: None,
+            structured: false,
+            prompt_template: None,
+            harness: None,
+        };
+
+        // 1. Structured + schema + valid plain JSON -> Completed with limit: "max_turns".
+        match settle_max_turns(&structured_op, r#"{"ok": true}"#.to_owned()) {
+            Terminal::Completed(val) => {
+                assert_eq!(val["result"], json!({"ok": true}));
+                assert_eq!(val["limit"], json!("max_turns"));
+            }
+            _ => panic!("valid structured MaxTurns answer must settle Completed"),
+        }
+
+        // 2. Structured + schema + valid fenced JSON -> Completed with parsed object.
+        match settle_max_turns(&structured_op, "```json\n{\"ok\": false}\n```".to_owned()) {
+            Terminal::Completed(val) => {
+                assert_eq!(val["result"], json!({"ok": false}));
+                assert_eq!(val["limit"], json!("max_turns"));
+            }
+            _ => panic!("valid fenced structured MaxTurns answer must settle Completed"),
+        }
+
+        // 3. Structured + schema + invalid JSON / schema violation -> Limit.
+        for bad in ["not json", r#"{"ok": "nope"}"#, r#"{"extra": 1}"#, "   "] {
+            match settle_max_turns(&structured_op, bad.to_owned()) {
+                Terminal::Limit { reason, partial } => {
+                    assert_eq!(reason, "max_turns");
+                    assert_eq!(partial, bad);
+                }
+                _ => panic!("invalid structured answer `{bad}` must remain Limit"),
+            }
+        }
+
+        // 4. Unstructured operation -> always Limit even with non-empty text or JSON.
+        match settle_max_turns(&unstructured_op, "partial draft".to_owned()) {
+            Terminal::Limit { reason, partial } => {
+                assert_eq!(reason, "max_turns");
+                assert_eq!(partial, "partial draft");
+            }
+            _ => panic!("unstructured MaxTurns must remain Limit"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cap_forwarded_event_spools_oversized_payload_under_384kib_and_refuses_symlinks() {
+        let base = std::env::temp_dir().join(format!("molecule-evcap-{}", ulid::Ulid::generate()));
+        let work = base.join("work");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let huge_text = "x".repeat(600 * 1024);
+        let huge_event = AgentEvent::ToolResult {
+            id: "call-big".to_owned(),
+            ok: true,
+            summary: huge_text.clone(),
+            result: Some(json!([{"type": "text", "text": huge_text}])),
+            result_truncated: false,
+        };
+        let capped = cap_forwarded_event(&work, huge_event, MAX_FORWARDED_EVENT_BYTES);
+        let wire = serde_json::to_vec(&capped).unwrap();
+        assert!(
+            wire.len() <= MAX_FORWARDED_EVENT_BYTES && wire.len() < 384 * 1024,
+            "capped event {} bytes must stay well below 384 KiB",
+            wire.len()
+        );
+        let AgentEvent::ToolResult {
+            summary,
+            result_truncated,
+            ..
+        } = capped
+        else {
+            panic!("expected ToolResult");
+        };
+        assert!(result_truncated);
+        assert!(summary.contains("/work/.daimyo/outputs/event-"));
+        let outputs_dir = work.join(".daimyo/outputs");
+        let spooled: Vec<_> = std::fs::read_dir(&outputs_dir).unwrap().collect();
+        assert_eq!(spooled.len(), 1);
+        assert!(
+            std::fs::metadata(spooled[0].as_ref().unwrap().path())
+                .unwrap()
+                .len()
+                > 600 * 1024
+        );
+
+        // Symlinked `.daimyo` must not write outside `/work` and must still cap the event.
+        let work_sym = base.join("work-sym");
+        std::fs::create_dir_all(&work_sym).unwrap();
+        std::os::unix::fs::symlink(&outside, work_sym.join(".daimyo")).unwrap();
+        let huge_text_ev = AgentEvent::Text {
+            text: "y".repeat(600 * 1024),
+            msg: None,
+            block: None,
+        };
+        let capped_sym = cap_forwarded_event(&work_sym, huge_text_ev, MAX_FORWARDED_EVENT_BYTES);
+        assert!(serde_json::to_vec(&capped_sym).unwrap().len() <= MAX_FORWARDED_EVENT_BYTES);
+        assert!(!outside.join("outputs").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn start_turn_deduplicates_by_message_id_and_rejects_conflicting_payload() {
+        let base = std::env::temp_dir().join(format!("mol-idemp-{}", ulid::Ulid::generate()));
+        let dirs = RunDirs::at(base.clone());
+        std::fs::create_dir_all(&dirs.work).unwrap();
+        std::fs::create_dir_all(&dirs.spool).unwrap();
+        std::fs::create_dir_all(&dirs.memory).unwrap();
+
+        let task_id = daimyo_types::ids::TaskId::generate();
+        let workload = daimyo_types::workload::Workload::Task(task_id.clone());
+        let spec = LaunchSpec {
+            runtime: daimyo_launcher::Runtime::Molecule,
+            target: daimyo_launcher::LaunchTarget {
+                org: daimyo_types::ids::OrgName::new("personal").unwrap(),
+                project: daimyo_types::ids::ProjectName::new("proj").unwrap(),
+                agent: daimyo_types::ids::AgentName::new("orion").unwrap(),
+                workload: workload.clone(),
+            },
+            image: "molecule-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+            resources: serde_json::from_value(json!({"cpu":"1","memory":"1Gi","workspace":"1Gi"})).unwrap(),
+            env: BTreeMap::new(),
+            grants: daimyo_types::grants::GrantsFile::new(workload, Vec::new()),
+            config_bundle: json!({"harness":{"kind":"molecule","model":"m","operations":[{"name":"chat","structured":false}]}}),
+            deadline: Utc::now() + chrono::TimeDelta::minutes(10),
+            sidecar_image: "sidecar@sha256:0000".to_owned(),
+            namespace: "personal-tasks".to_owned(),
+            restore: None,
+            journal_restore: None,
+            files: None,
+            memory_fetch: None,
+            workspace_readonly_in_sidecar: false,
+            mounts: Vec::new(),
+            workspace: daimyo_launcher::WorkspaceVolume::default(),
+        };
+        let doc = HarnessDoc::from_bundle(&spec.config_bundle).unwrap();
+        let empty_components = base.join("components");
+        std::fs::create_dir_all(&empty_components).unwrap();
+        let shared = Shared {
+            registry: Registry::load(&empty_components).unwrap(),
+            context_window: 131_072,
+            spawn: SpawnPolicy {
+                max_depth: 2,
+                max_concurrency: 4,
+            },
+            model_client: crate::model::build_model_client().unwrap(),
+            git_client: molecule_cli::git::client().unwrap(),
+            files_client: daimyo_sidecar::proxy::Clients::new(
+                daimyo_sidecar::proxy::tls_config(None).unwrap(),
+            )
+            .files,
+            mcp_tools: Arc::default(),
+            model_limits: Arc::default(),
+            cooldowns: Arc::default(),
+            metrics: Arc::default(),
+        };
+        let run = Arc::new(
+            Run::new(
+                spec,
+                doc,
+                Arc::from([]),
+                shared,
+                dirs,
+                None,
+                "sec".to_owned(),
+                Vec::new(),
+                RunCacheSeed::default(),
+            )
+            .unwrap(),
+        );
+
+        let revision = daimyo_types::ids::RevisionId::from_number(1).unwrap();
+        let deadline = Utc::now() + chrono::TimeDelta::minutes(5);
+        let make_msg = |msg_id: &str, prompt: &str| {
+            let tm = TaskMessage {
+                operation: daimyo_types::ids::OperationName::new("chat").unwrap(),
+                input: json!({"prompt": prompt, "b": 2, "a": 1}),
+                task: daimyo_types::contract::TaskContext {
+                    id: task_id.clone(),
+                    org: daimyo_types::ids::OrgName::new("personal").unwrap(),
+                    project: daimyo_types::ids::ProjectName::new("proj").unwrap(),
+                    agent: daimyo_types::ids::AgentName::new("orion").unwrap(),
+                    revision: revision.clone(),
+                    config_version: 1,
+                    deadline,
+                    trigger: daimyo_types::task::TriggerInfo::new(
+                        daimyo_types::task::TriggerKind::Api,
+                        "user",
+                    ),
+                    session: None,
+                    resume: None,
+                    model: None,
+                    reasoning_effort: None,
+                },
+            };
+            Message::user_data(msg_id, &tm).unwrap()
+        };
+
+        let (replay1, _) = run
+            .start_turn(make_msg("delivery-1", "hello"))
+            .await
+            .unwrap();
+        let StreamResult::Task(t1) = &replay1[0] else {
+            panic!("expected opening Task");
+        };
+
+        // Duplicate delivery_id with identical payload must return the exact same task id.
+        let (replay2, _) = run
+            .start_turn(make_msg("delivery-1", "hello"))
+            .await
+            .unwrap();
+        let StreamResult::Task(t2) = &replay2[0] else {
+            panic!("expected opening Task on replay");
+        };
+        assert_eq!(t1.id, t2.id, "duplicate delivery must reuse existing task");
+        assert_eq!(
+            run.tasks.read().await.tasks.len(),
+            1,
+            "duplicate delivery must not spawn a second task"
+        );
+
+        // Same delivery_id with a different payload must reject with RunError::Conflict.
+        let conflict = run.start_turn(make_msg("delivery-1", "different")).await;
+        assert!(
+            matches!(conflict, Err(RunError::Conflict(_))),
+            "conflicting payload for same message_id must return Conflict, got {conflict:?}"
+        );
+
+        run.retire().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

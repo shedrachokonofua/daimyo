@@ -67,6 +67,7 @@ fn principal_pod() -> Value {
             priority_class: String::new(),
             image_pull_policy: "Always".to_owned(),
             image_pull_secrets: vec!["gitlab-registry".to_owned()],
+            warm_pools: std::collections::BTreeMap::new(),
         },
     ))
     .unwrap()
@@ -391,4 +392,306 @@ fn the_ttl_is_clamped_to_the_class_bounds() {
     )
     .unwrap();
     assert_eq!(ttl, TimeDelta::hours(24));
+}
+
+#[tokio::test]
+async fn warm_pool_matching_prefers_exact_org_class_then_wildcard_and_falls_back_on_custom_image() {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        AgentSandboxBackend, SandboxLaunchRequest, WarmPoolSpec, resolve_warm_pool,
+        sandbox_claim_manifest,
+    };
+
+    let personal = OrgName::new("personal").unwrap();
+    let seven30 = OrgName::new("seven30").unwrap();
+    let warm_pools = BTreeMap::from([
+        (
+            "personal/dev".to_owned(),
+            WarmPoolSpec {
+                template: "dev-sandbox".to_owned(),
+                warmpool: Some("dev-sandbox".to_owned()),
+            },
+        ),
+        (
+            "*/dev".to_owned(),
+            WarmPoolSpec {
+                template: "shared-dev".to_owned(),
+                warmpool: None,
+            },
+        ),
+    ]);
+
+    // Exact `<org>/<class>` wins over `*/<class>`.
+    assert_eq!(
+        resolve_warm_pool(&warm_pools, &personal, "dev"),
+        Some(&WarmPoolSpec {
+            template: "dev-sandbox".to_owned(),
+            warmpool: Some("dev-sandbox".to_owned()),
+        })
+    );
+    // Wildcard `*/<class>` matches other orgs.
+    assert_eq!(
+        resolve_warm_pool(&warm_pools, &seven30, "dev"),
+        Some(&WarmPoolSpec {
+            template: "shared-dev".to_owned(),
+            warmpool: None,
+        })
+    );
+    // Unmapped class returns None.
+    assert_eq!(resolve_warm_pool(&warm_pools, &personal, "ci"), None);
+
+    let kube = kube::Client::try_from(kube::Config::new(
+        "http://127.0.0.1:1".parse().unwrap(),
+    ))
+    .unwrap();
+    let backend = AgentSandboxBackend::new(
+        kube,
+        SandboxConfig {
+            warm_pools: warm_pools.clone(),
+            ..SandboxConfig::default()
+        },
+    );
+    let class = class();
+    let expires_at: chrono::DateTime<chrono::Utc> = "2026-12-08T18:00:00Z".parse().unwrap();
+
+    // Fixed-image mapped class matches warm pool.
+    let fixed_req = SandboxLaunchRequest {
+        org: &personal,
+        id: SANDBOX,
+        class: "dev",
+        image: IMAGE,
+        custom_image: false,
+        resources: &class.resources,
+        ttl_seconds: 3600,
+        expires_at,
+        owner_task: Some(TASK),
+        env: &class.env,
+    };
+    let pool = backend
+        .match_warm_pool(&fixed_req)
+        .expect("mapped fixed-image class matches warm pool");
+
+    // Verify rendered SandboxClaim manifest structure.
+    let claim = serde_json::to_value(sandbox_claim_manifest(&fixed_req, pool)).unwrap();
+    assert_eq!(claim["apiVersion"], "extensions.agents.x-k8s.io/v1alpha1");
+    assert_eq!(claim["kind"], "SandboxClaim");
+    assert_eq!(claim["metadata"]["name"], manifest::pod_name(SANDBOX));
+    assert_eq!(claim["metadata"]["namespace"], "personal-tasks");
+    assert_eq!(claim["metadata"]["labels"][LABEL_ORG], "personal");
+    assert_eq!(claim["metadata"]["labels"][LABEL_SANDBOX], SANDBOX);
+    assert_eq!(claim["metadata"]["labels"][LABEL_OWNER_TASK], TASK);
+    assert_eq!(claim["spec"]["sandboxTemplateRef"]["name"], "dev-sandbox");
+    assert_eq!(claim["spec"]["warmpool"], "dev-sandbox");
+    assert_eq!(
+        claim["spec"]["additionalPodMetadata"]["labels"][LABEL_SANDBOX],
+        SANDBOX
+    );
+    assert_eq!(
+        claim["spec"]["additionalPodMetadata"]["labels"][LABEL_ORG],
+        "personal"
+    );
+    assert_eq!(
+        claim["spec"]["additionalPodMetadata"]["labels"][LABEL_OWNER_TASK],
+        TASK
+    );
+    assert_eq!(claim["spec"]["lifecycle"]["shutdownPolicy"], "Delete");
+    assert_eq!(
+        claim["spec"]["lifecycle"]["shutdownTime"],
+        "2026-12-08T18:00:00Z"
+    );
+
+    // Custom `req.image` (`imageRepository` class) forces direct-Pod fallback.
+    let custom_req = SandboxLaunchRequest {
+        custom_image: true,
+        ..fixed_req
+    };
+    assert!(
+        backend.match_warm_pool(&custom_req).is_none(),
+        "custom req.image must bypass warm pool and fall back to direct Pod"
+    );
+
+    // Unmapped class forces direct-Pod fallback.
+    let unmapped_req = SandboxLaunchRequest {
+        class: "other",
+        ..fixed_req
+    };
+    assert!(backend.match_warm_pool(&unmapped_req).is_none());
+
+    // Without `warmpool` field, `spec.warmpool` is omitted cleanly.
+    let wildcard_pool = resolve_warm_pool(&warm_pools, &seven30, "dev").unwrap();
+    let wildcard_claim =
+        serde_json::to_value(sandbox_claim_manifest(&fixed_req, wildcard_pool)).unwrap();
+    assert!(wildcard_claim["spec"].get("warmpool").is_none());
+}
+
+#[tokio::test]
+async fn agent_sandbox_backend_claims_warmpool_pod_and_falls_back_for_custom_images() {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::{AgentSandboxBackend, SandboxBackend, SandboxLaunchRequest, WarmPoolSpec};
+
+    let server = MockServer::start().await;
+    let org = OrgName::new("personal").unwrap();
+    let class = class();
+    let expires_at: chrono::DateTime<chrono::Utc> = "2026-12-08T18:00:00Z".parse().unwrap();
+    let claim_name = manifest::pod_name(SANDBOX);
+    let claimed_pod_name = "dev-sandbox-warmpool-abcde";
+
+    // 1. Mapped fixed-image class creates SandboxClaim and resolves warm-pool Pod name.
+    Mock::given(method("POST"))
+        .and(path(
+            "/apis/extensions.agents.x-k8s.io/v1alpha1/namespaces/personal-tasks/sandboxclaims",
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "apiVersion": "extensions.agents.x-k8s.io/v1alpha1",
+            "kind": "SandboxClaim",
+            "metadata": { "name": claim_name, "namespace": "personal-tasks" },
+            "spec": { "sandboxTemplateRef": { "name": "dev-sandbox" } },
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/apis/extensions.agents.x-k8s.io/v1alpha1/namespaces/personal-tasks/sandboxclaims/{claim_name}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "extensions.agents.x-k8s.io/v1alpha1",
+            "kind": "SandboxClaim",
+            "metadata": { "name": claim_name, "namespace": "personal-tasks" },
+            "spec": { "sandboxTemplateRef": { "name": "dev-sandbox" } },
+            "status": { "sandbox": { "name": claim_name } },
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/namespaces/personal-tasks/pods"))
+        .and(query_param(
+            "labelSelector",
+            format!("{LABEL_SANDBOX}={SANDBOX}"),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "PodList",
+            "metadata": {},
+            "items": [{
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": claimed_pod_name,
+                    "namespace": "personal-tasks",
+                    "labels": {
+                        "daimyo.shdr.ch/org": "personal",
+                        "daimyo.shdr.ch/sandbox": SANDBOX,
+                    },
+                },
+                "status": { "phase": "Running" },
+            }],
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Delete tears down SandboxClaim + Pod cleanly.
+    Mock::given(method("DELETE"))
+        .and(path(format!(
+            "/apis/extensions.agents.x-k8s.io/v1alpha1/namespaces/personal-tasks/sandboxclaims/{claim_name}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "status": "Success",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!(
+            "/api/v1/namespaces/personal-tasks/pods/{claimed_pod_name}"
+        )))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "status": "Failure",
+            "reason": "NotFound",
+            "code": 404,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 3. Fallback path (custom_image = true) creates a direct Pod instead of a SandboxClaim.
+    let fallback_id = "01JBBBBBBBBBBBBBBBBBBBBBBB";
+    let fallback_pod = manifest::pod_name(fallback_id);
+    Mock::given(method("POST"))
+        .and(path("/api/v1/namespaces/personal-tasks/pods"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": fallback_pod, "namespace": "personal-tasks" },
+            "status": { "phase": "Running" },
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/v1/namespaces/personal-tasks/pods/{fallback_pod}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": fallback_pod, "namespace": "personal-tasks" },
+            "status": { "phase": "Running" },
+        })))
+        .mount(&server)
+        .await;
+
+    let kube = kube::Client::try_from(kube::Config::new(server.uri().parse().unwrap())).unwrap();
+    let backend = AgentSandboxBackend::new(
+        kube,
+        SandboxConfig {
+            warm_pools: BTreeMap::from([(
+                "personal/dev".to_owned(),
+                WarmPoolSpec {
+                    template: "dev-sandbox".to_owned(),
+                    warmpool: Some("dev-sandbox".to_owned()),
+                },
+            )]),
+            ..SandboxConfig::default()
+        },
+    )
+    .with_timings(Duration::from_secs(5), Duration::from_millis(10));
+
+    let warm_req = SandboxLaunchRequest {
+        org: &org,
+        id: SANDBOX,
+        class: "dev",
+        image: IMAGE,
+        custom_image: false,
+        resources: &class.resources,
+        ttl_seconds: 3600,
+        expires_at,
+        owner_task: None,
+        env: &class.env,
+    };
+    let resolved = backend.launch(&warm_req).await.unwrap();
+    assert_eq!(resolved, claimed_pod_name);
+    backend
+        .delete(&org, SANDBOX, Some(&resolved))
+        .await
+        .unwrap();
+
+    let custom_req = SandboxLaunchRequest {
+        id: fallback_id,
+        custom_image: true,
+        ..warm_req
+    };
+    let fallback_resolved = backend.launch(&custom_req).await.unwrap();
+    assert_eq!(fallback_resolved, fallback_pod);
 }

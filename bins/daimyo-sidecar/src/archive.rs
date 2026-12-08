@@ -377,6 +377,19 @@ fn append_tree<W: Write>(
 /// link target is resolved against `dest` and rejected when it would land
 /// outside.
 pub fn unpack(archive: &Path, dest: &Path) -> Result<(), Error> {
+    let file = File::open(archive).map_err(|source| Error::Io {
+        context: format!("opening {}", archive.display()),
+        source,
+    })?;
+    unpack_reader(file, dest)
+}
+
+/// Extracts a tar.zst stream from `reader` into `dest`, preserving modes and
+/// links without requiring an intermediate spool file on disk.
+///
+/// Enforces the exact same path-escape, symlink, hardlink and destination-root
+/// guards as [`unpack`].
+pub fn unpack_reader<R: Read>(reader: R, dest: &Path) -> Result<(), Error> {
     std::fs::create_dir_all(dest).map_err(|source| Error::Io {
         context: format!("creating {}", dest.display()),
         source,
@@ -385,11 +398,7 @@ pub fn unpack(archive: &Path, dest: &Path) -> Result<(), Error> {
         context: format!("resolving {}", dest.display()),
         source,
     })?;
-    let file = File::open(archive).map_err(|source| Error::Io {
-        context: format!("opening {}", archive.display()),
-        source,
-    })?;
-    let decoder = zstd::stream::read::Decoder::new(file).map_err(|source| Error::Io {
+    let decoder = zstd::stream::read::Decoder::new(reader).map_err(|source| Error::Io {
         context: "opening the zstd archive".to_owned(),
         source,
     })?;

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions SET workspace_pvc = NULL, workspace_snapshot = NULL, workspace_pvc_detached_at = NULL, updated_at = now() WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e0e292ad9eedfde670970cb42c1a68d5c3bc4d4b2eb11698d4a9cd08d1e6913e"
+}

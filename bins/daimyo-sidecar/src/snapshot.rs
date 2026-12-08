@@ -191,25 +191,50 @@ pub async fn upload(url: &Url, packed: &archive::Packed) -> Result<(), Error> {
 
 /// Downloads `url`, checks it is a tar.zst that stays inside `dir`, and extracts it.
 ///
-/// The download lands in `spool_dir` first so a failed download never touches
-/// `dir`, and so the extract sees a complete file.
-pub async fn restore(url: &Url, dir: &Path, spool_dir: &Path) -> Result<SnapshotResult, Error> {
+/// Streams the HTTP body directly through zstd and tar into `dir` over a
+/// bounded in-memory channel, avoiding a full spool write/read cycle over
+/// Kata `virtio-fs` while keeping memory bounded independent of archive size.
+pub async fn restore(url: &Url, dir: &Path, _spool_dir: &Path) -> Result<SnapshotResult, Error> {
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err(Error::SnapshotRequest(
             "restore url must be http(s)".to_owned(),
         ));
     }
-    std::fs::create_dir_all(spool_dir).map_err(|source| Error::Io {
-        context: "creating the restore spool directory".to_owned(),
-        source,
-    })?;
-    let spool = spool_dir.join(format!("restore-{}.tar.zst", std::process::id()));
-    let outcome = download_and_unpack(url, dir, &spool).await;
-    let _ = std::fs::remove_file(&spool);
-    outcome
+    download_and_unpack(url, dir).await
 }
 
-async fn download_and_unpack(url: &Url, dir: &Path, spool: &Path) -> Result<SnapshotResult, Error> {
+/// Bounded streaming bridge from an async HTTP chunk producer into synchronous
+/// `std::io::Read` (zstd + tar unpack on a blocking thread).
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>,
+    buf: bytes::Bytes,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.buf.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => self.buf = chunk,
+                Some(Err(message)) => {
+                    return Err(std::io::Error::other(message));
+                }
+                None => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        let _ = self.buf.split_to(n);
+        Ok(n)
+    }
+}
+
+async fn download_and_unpack(url: &Url, dir: &Path) -> Result<SnapshotResult, Error> {
+    use futures_util::StreamExt;
+    use sha2::Digest;
+
     let response = reqwest::Client::builder()
         .build()
         .map_err(|error| Error::Upload(error.to_string()))?
@@ -223,45 +248,77 @@ async fn download_and_unpack(url: &Url, dir: &Path, spool: &Path) -> Result<Snap
             response.status()
         )));
     }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_WORKSPACE_BYTES)
+    {
+        return Err(Error::TooLarge);
+    }
+
+    // 16 chunks keeps memory bounded (~1-2 MiB) while overlapping network I/O
+    // with zstd decompression and filesystem extraction.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, String>>(16);
+    let dest = dir.to_path_buf();
+    let unpack_handle = tokio::task::spawn_blocking(move || {
+        let mut reader = ChannelReader {
+            rx,
+            buf: bytes::Bytes::new(),
+        };
+        let result = archive::unpack_reader(&mut reader, &dest);
+        // Drain any remaining chunks after a clean unpack so the producer does
+        // not mistake zstd's frame-end stop for an unpack error.
+        if result.is_ok() {
+            while let Some(item) = reader.rx.blocking_recv() {
+                if let Err(message) = item {
+                    return Err(Error::Upload(message));
+                }
+            }
+        }
+        result
+    });
+
     let mut stream = response.bytes_stream();
-    let mut file = tokio::fs::File::create(spool)
-        .await
-        .map_err(|source| Error::Io {
-            context: format!("creating {}", spool.display()),
-            source,
-        })?;
     let mut hasher = sha2::Sha256::new();
     let mut bytes: u64 = 0;
-    use futures_util::StreamExt;
-    use sha2::Digest;
-    use tokio::io::AsyncWriteExt;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| Error::Upload(error.to_string()))?;
+    let mut stream_err: Option<Error> = None;
+    while let Some(next) = stream.next().await {
+        let chunk = match next {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                let message = error.to_string();
+                let _ = tx.send(Err(message.clone())).await;
+                stream_err = Some(Error::Upload(message));
+                break;
+            }
+        };
+        if chunk.is_empty() {
+            continue;
+        }
         bytes = bytes.saturating_add(chunk.len() as u64);
         if bytes > MAX_WORKSPACE_BYTES {
-            return Err(Error::TooLarge);
+            let _ = tx
+                .send(Err("workspace archive exceeds maximum size".to_owned()))
+                .await;
+            stream_err = Some(Error::TooLarge);
+            break;
         }
         hasher.update(&chunk);
-        file.write_all(&chunk).await.map_err(|source| Error::Io {
-            context: "writing the restore download".to_owned(),
-            source,
-        })?;
+        if tx.send(Ok(chunk)).await.is_err() {
+            // The unpack task already failed and dropped its receiver.
+            break;
+        }
     }
-    file.flush().await.map_err(|source| Error::Io {
-        context: "flushing the restore download".to_owned(),
-        source,
+    drop(tx);
+
+    let unpack_result = unpack_handle.await.map_err(|error| Error::Io {
+        context: "extracting the workspace".to_owned(),
+        source: std::io::Error::other(error),
     })?;
-    drop(file);
-    // unpack is synchronous and walks the tree; keep it off the runtime's
-    // budget by running it as blocking work.
-    let spool = spool.to_path_buf();
-    let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || archive::unpack(&spool, &dir))
-        .await
-        .map_err(|error| Error::Io {
-            context: "extracting the workspace".to_owned(),
-            source: std::io::Error::other(error),
-        })??;
+    if let Some(error) = stream_err {
+        return Err(error);
+    }
+    unpack_result?;
+
     Ok(SnapshotResult {
         bytes,
         sha256: hex::encode(hasher.finalize()),

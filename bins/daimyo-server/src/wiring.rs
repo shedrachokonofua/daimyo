@@ -188,6 +188,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         memory_upkeep_interval: std::time::Duration::from_secs(
             config.memory.upkeep_interval_secs.max(1),
         ),
+        workspace_pvc: config.launcher.workspace.to_engine_config(),
         ..EngineConfig::default()
     };
     // The sandbox service the API routes call (§10): placement from
@@ -819,6 +820,20 @@ async fn sandbox_service(config: &Config, store: &Store) -> Arc<daimyo_sandbox::
             .image_pull_secrets
             .clone()
             .unwrap_or_else(|| config.launcher.image_pull_secrets.clone()),
+        warm_pools: config
+            .sandbox
+            .warm_pools
+            .iter()
+            .map(|(key, entry)| {
+                (
+                    key.clone(),
+                    daimyo_sandbox::WarmPoolSpec {
+                        template: entry.template.clone(),
+                        warmpool: entry.warmpool.clone(),
+                    },
+                )
+            })
+            .collect(),
     };
     Arc::new(daimyo_sandbox::SandboxService::with_policies(
         kube,
@@ -1337,14 +1352,17 @@ async fn sweep_loop(
     // Expired files are deleted on the same tick, under the same lock
     // (§11c.2): at most one replica sweeps either.
     let sweep_deps = deps.clone();
+    let compactor = Arc::new(daimyo_engine::session::workspace_compaction::WorkspaceCompactor::new());
     let on_sweep: daimyo_broker::SweepTick = Arc::new(move || {
         let deps = sweep_deps.clone();
+        let compactor = compactor.clone();
         Box::pin(async move {
             match daimyo_engine::files::sweep_expired(&deps, 500).await {
                 Ok(0) => {}
                 Ok(removed) => tracing::info!(removed, "sweep deleted expired files"),
                 Err(error) => tracing::warn!(error = ?error, "files sweep failed"),
             }
+            compactor.tick(&deps).await;
         })
     });
     // The sweep future owns the lock discipline; reconciliation rides along

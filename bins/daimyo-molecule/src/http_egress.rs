@@ -24,7 +24,7 @@
 //!   guest auth, enforces bucket/prefix/read-write/`memory/` rules, and re-signs
 //!   requests with SigV4 (`UNSIGNED-PAYLOAD`) on the host.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
 use molecule_host::http::{
@@ -131,19 +131,47 @@ pub fn policy_for(grants: &GrantsFile) -> HttpEgressPolicy {
     policy
 }
 
-/// Live [`HttpHandler`] backed by a run's [`GrantsCell`].
+/// Live [`HttpHandler`] backed by a run's [`GrantsCell`], caching the compiled
+/// [`HttpEgressPolicy`] per grants generation so steady-state `fetch()` calls
+/// skip recompiling rules while still picking up live grant rotations immediately.
 pub struct GrantHttpHandler {
     grants: Arc<GrantsCell>,
     s3_client: reqwest::Client,
+    cached_policy: RwLock<(u64, Arc<HttpEgressPolicy>)>,
 }
 
 impl GrantHttpHandler {
     /// Creates a handler reading allowed HTTP and S3 egress dynamically from `grants`.
     pub fn new(grants: Arc<GrantsCell>) -> Self {
+        let initial = grants.current();
+        let policy = Arc::new(policy_for(&initial.file));
         Self {
             grants,
             s3_client: build_s3_http_client(),
+            cached_policy: RwLock::new((initial.generation, policy)),
         }
+    }
+
+    fn policy_for_current(&self, current: &crate::grants::Current) -> Arc<HttpEgressPolicy> {
+        {
+            let guard = self
+                .cached_policy
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.0 == current.generation {
+                return Arc::clone(&guard.1);
+            }
+        }
+        let compiled = Arc::new(policy_for(&current.file));
+        let mut guard = self
+            .cached_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.0 == current.generation {
+            return Arc::clone(&guard.1);
+        }
+        *guard = (current.generation, Arc::clone(&compiled));
+        compiled
     }
 }
 
@@ -159,7 +187,7 @@ impl HttpHandler for GrantHttpHandler {
         {
             return handle_http_request(&self.s3_client, &current.file, request).await;
         }
-        let policy = policy_for(&current.file);
+        let policy = self.policy_for_current(&current);
         policy.send(request).await
     }
 }
@@ -338,7 +366,20 @@ mod tests {
         assert!(String::from_utf8_lossy(&b1).contains("Bearer first"));
 
         // Rotate credential live and verify next call sees "Bearer second".
+        let gen1 = cell.current();
+        let p1 = handler.policy_for_current(&gen1);
+        let p1_again = handler.policy_for_current(&gen1);
+        assert!(
+            Arc::ptr_eq(&p1, &p1_again),
+            "policy should be cached within the same grants generation"
+        );
         cell.replace(make("Bearer second"));
+        let gen2 = cell.current();
+        let p2 = handler.policy_for_current(&gen2);
+        assert!(
+            !Arc::ptr_eq(&p1, &p2),
+            "replacing grants must invalidate cached HttpEgressPolicy"
+        );
         let r2 = handler
             .send(HttpRequest {
                 method: "GET".to_owned(),

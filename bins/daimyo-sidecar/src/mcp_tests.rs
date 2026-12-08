@@ -1180,6 +1180,7 @@ fn guard_sinks(
         interval_secs: 3600,
         start_sequence: 1,
         resume_guard: guards,
+        event_only: false,
     }
 }
 
