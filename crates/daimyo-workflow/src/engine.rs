@@ -170,7 +170,8 @@ impl WorkflowEngine {
     }
 
     /// Flags any workflow runs with a running `swarm` step awaiting `swarm_id`
-    /// (called when `swarm.idle` or `swarm.state: closed` arrives)
+    /// (called when `swarm.idle` or `swarm.state: closed` arrives), or the
+    /// earliest queued `pending` `swarm` step when no running step owns it
     /// (SPEC-0005 Stage 3).
     pub async fn on_swarm_event(&self, swarm_id: &str) -> Result<usize, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
@@ -180,6 +181,15 @@ impl WorkflowEngine {
         let mut flagged = std::collections::BTreeSet::new();
         for step in steps {
             flagged.insert(step.workflow_run_id);
+        }
+        if flagged.is_empty()
+            && let Some(next_pending) = workflow_steps::find_pending_by_swarm(&mut tx, swarm_id)
+                .await
+                .map_err(into_problem)?
+                .into_iter()
+                .next()
+        {
+            flagged.insert(next_pending.workflow_run_id);
         }
         for run_id in &flagged {
             workflow_runs::flag_for_advance(&mut tx, run_id)
@@ -1302,6 +1312,177 @@ async fn retry_deferred_agent(
     }
 }
 
+/// Holds a queued `swarm` step attempt `pending` while its keyed swarm is busy
+/// (`onBusy: queue`). Arms a backstop timer so missed wakeups still retry; the
+/// step's own `timeout` clock does not start until the swarm admits it.
+#[allow(clippy::too_many_arguments)]
+async fn defer_swarm(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    path: &str,
+    step_id: &str,
+    attempt: i32,
+    call: &SwarmCall,
+    swarm_id: &SwarmId,
+    pending: Option<&WorkflowStepRow>,
+) -> Result<(), Problem> {
+    let error = format!("waiting for busy swarm {swarm_id}");
+    let previous = match pending.and_then(|row| row.timer_id.as_deref()) {
+        Some(id) => timers::get(conn, id).await.map_err(into_problem)?,
+        None => None,
+    };
+    let timer_id = ulid::Ulid::generate().to_string();
+    let due_at = next_admission_at(Utc::now(), previous.as_ref(), run.deadline);
+    timers::insert(
+        conn,
+        &timer_id,
+        &run.org_id,
+        due_at,
+        KIND_WORKFLOW_STEP,
+        &format!("{}/{path}", run.id),
+    )
+    .await
+    .map_err(into_problem)?;
+    if pending.is_some() {
+        workflow_steps::defer(conn, &run.id, path, attempt, &timer_id, &error)
+            .await
+            .map_err(into_problem)?;
+        return Ok(());
+    }
+    let input = swarm_step_input_json(None, call);
+    workflow_steps::insert_pending_swarm(
+        conn,
+        &NewWorkflowStep {
+            workflow_run_id: run.id.clone(),
+            org: run.org_id.clone(),
+            step_path: path.to_owned(),
+            step_id: step_id.to_owned(),
+            step_type: "swarm".to_owned(),
+            input: Some(input),
+            task_id: None,
+            approval_id: None,
+            timer_id: Some(timer_id),
+            swarm_id: Some(swarm_id.to_string()),
+            endpoint: None,
+        },
+        attempt,
+        &error,
+    )
+    .await
+    .map_err(into_problem)?;
+    let org: OrgName = run.org_id.parse().map_err(into_problem)?;
+    let project: ProjectName = run.project.parse().map_err(into_problem)?;
+    emit_step(
+        conn,
+        &org,
+        &project,
+        &run.workflow,
+        &run.id,
+        path,
+        "swarm",
+        "pending",
+        attempt,
+        None,
+        Some(&error),
+    )
+    .await
+}
+
+/// Retries a queued `pending` `swarm` step (`onBusy: queue`) once woken by
+/// `on_swarm_event`, a peer step finishing, or its backstop timer.
+async fn retry_queued_swarm(
+    conn: &mut PgConnection,
+    deps: &WorkflowDeps,
+    run: &WorkflowRunRow,
+    spec: &WorkflowSpec,
+    rows: &[WorkflowStepRow],
+    row: &WorkflowStepRow,
+) -> Result<bool, Problem> {
+    let Some(step) = graph::find_step(spec, &row.step_path) else {
+        return Ok(false);
+    };
+    let StepKind::Swarm(swarm_step) = &step.kind else {
+        return Ok(false);
+    };
+    let indexed = graph::index_steps(rows);
+    let call = match swarm_call(&run.input, &indexed, &row.step_path, swarm_step) {
+        Ok(call) => call,
+        Err(error) => {
+            fail_step(conn, run, row, &error).await?;
+            return Ok(true);
+        }
+    };
+    let (principal, req) = build_swarm_start_request(run, &row.step_path, row.attempt, &call)?;
+    match deps.tasks.start_swarm_step(&principal, req).await {
+        Ok(SwarmStepStartOutcome::Started(started)) => {
+            let input = swarm_step_input_json(Some(&started), &call);
+            if workflow_steps::admit_swarm(
+                conn,
+                &run.id,
+                &row.step_path,
+                row.attempt,
+                started.swarm_id.as_str(),
+                &input,
+            )
+            .await
+            .map_err(into_problem)?
+            {
+                emit_step_state(conn, run, row, "running", None, None).await?;
+                schedule_timeout(conn, run, &row.step_path, step, row.attempt).await?;
+            }
+            Ok(true)
+        }
+        Ok(SwarmStepStartOutcome::Busy { swarm_id }) => {
+            if admission_due(conn, row).await? {
+                defer_swarm(
+                    conn,
+                    run,
+                    &row.step_path,
+                    &row.step_id,
+                    row.attempt,
+                    &call,
+                    &swarm_id,
+                    Some(row),
+                )
+                .await?;
+            }
+            Ok(false)
+        }
+        Ok(SwarmStepStartOutcome::Dropped { reason }) => {
+            complete_step(
+                conn,
+                run,
+                row,
+                &json!({ "dropped": true, "reason": reason }),
+            )
+            .await?;
+            Ok(true)
+        }
+        Err(problem) if problem.kind == ProblemKind::Unavailable => Err(problem),
+        Err(problem) => {
+            let error = problem.detail.unwrap_or(problem.title);
+            fail_step(conn, run, row, &error).await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Flags the earliest queued `pending` `swarm` step waiting on `swarm_id` so
+/// FIFO handoff happens immediately without waiting for the backstop timer.
+async fn wake_queued_swarms(conn: &mut PgConnection, swarm_id: &str) -> Result<(), Problem> {
+    if let Some(next_pending) = workflow_steps::find_pending_by_swarm(conn, swarm_id)
+        .await
+        .map_err(into_problem)?
+        .into_iter()
+        .next()
+    {
+        workflow_runs::flag_for_advance(conn, &next_pending.workflow_run_id)
+            .await
+            .map_err(into_problem)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn load_spec(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
@@ -1338,6 +1519,15 @@ async fn reconcile(
     let mut changed = false;
     for row in rows {
         if row.state == WorkflowStepState::Pending {
+            if row.step_type == "swarm" {
+                // Queued on a busy keyed swarm (`onBusy: queue`): step timeout
+                // starts only once admitted (`started_at = now()`); run.deadline
+                // still bounds total queue wait.
+                if retry_queued_swarm(conn, deps, run, spec, rows, row).await? {
+                    changed = true;
+                }
+                continue;
+            }
             // A refused agent step waits here until its admission timer is due (§8.2).
             if step_timed_out(conn, run, spec, row, orphans).await?
                 || retry_deferred_agent(conn, deps, run, spec, rows, row).await?
@@ -1466,7 +1656,7 @@ async fn reconcile(
                     }
                 }
             }
-            StepKind::Swarm(_) => {
+            StepKind::Swarm(swarm_step) => {
                 if let Some(swarm_id) = &row.swarm_id {
                     let id: SwarmId = swarm_id.parse().map_err(into_problem)?;
                     let kickoff_seq = row
@@ -1491,13 +1681,31 @@ async fn reconcile(
                                 .and_then(|msg| msg.get("body"))
                                 .cloned()
                                 .unwrap_or(Value::Null);
+                            let parsed_result = if let Some(schema) = &swarm_step.output_schema {
+                                match validate_swarm_step_result(&last_owner_message, &schema.0) {
+                                    Ok(parsed) => Some(parsed),
+                                    Err(err) => {
+                                        fail_step(conn, run, row, &err).await?;
+                                        if close_on_complete && snapshot.state == SwarmState::Open {
+                                            orphans.push(Orphan::Swarm {
+                                                principal: swarm_step_principal(run, row)?,
+                                                swarm: id,
+                                            });
+                                        }
+                                        changed = true;
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
                             let reported_state =
                                 if close_on_complete && snapshot.state == SwarmState::Open {
                                     SwarmState::Closed.as_str()
                                 } else {
                                     snapshot.state.as_str()
                                 };
-                            let output = json!({
+                            let mut output = json!({
                                 "swarmId": swarm_id,
                                 "state": reported_state,
                                 "ownerMessages": snapshot.owner_messages,
@@ -1505,6 +1713,11 @@ async fn reconcile(
                                 "items": snapshot.items,
                                 "settledSpendUsd": snapshot.settled_spend_usd,
                             });
+                            if let (Some(result), Some(map)) =
+                                (parsed_result, output.as_object_mut())
+                            {
+                                map.insert("result".to_owned(), result);
+                            }
                             complete_step(conn, run, row, &output).await?;
                             if close_on_complete && snapshot.state == SwarmState::Open {
                                 orphans.push(Orphan::Swarm {
@@ -1956,37 +2169,7 @@ async fn start_step(
         StepKind::Swarm(swarm_step) => {
             let call =
                 swarm_call(&run.input, &indexed, path, swarm_step).map_err(StartError::Step)?;
-            let org: OrgName = run.org_id.parse().map_err(into_problem)?;
-            let project: ProjectName = run.project.parse().map_err(into_problem)?;
-            let keyed = call.key.is_some();
-            let principal = if keyed {
-                workflow_session_principal(run)?
-            } else {
-                workflow_principal(run)?
-            };
-            let req = StartSwarmStepRequest {
-                org,
-                project,
-                key: call.key.clone(),
-                on_missing: call.on_missing,
-                on_closed: call.on_closed,
-                ttl: call.ttl,
-                budget_usd: call.budget_usd,
-                member_turn_budget_usd: call.member_turn_budget_usd,
-                max_hops: call.max_hops,
-                max_members: call.max_members,
-                max_concurrent_sessions: call.max_concurrent_sessions,
-                approvers: call.approvers.clone(),
-                members: call.members.clone(),
-                to: call.to.clone(),
-                prompt: call.prompt.clone(),
-                idempotency_key: launcher::idempotency_key(&run.id, path, attempt),
-                metadata: Some(json!({
-                    "workflow": run.workflow,
-                    "workflowRunId": run.id,
-                    "stepPath": path,
-                })),
-            };
+            let (principal, req) = build_swarm_start_request(run, path, attempt, &call)?;
             match deps.tasks.start_swarm_step(&principal, req).await {
                 Ok(SwarmStepStartOutcome::Started(started)) => {
                     insert_swarm_step(
@@ -1995,17 +2178,13 @@ async fn start_step(
                         path,
                         &step.id,
                         attempt,
-                        Some(json!({
-                            "swarmId": started.swarm_id.as_str(),
-                            "kickoffSeq": started.kickoff_seq,
-                            "closeOnComplete": call.close_on_complete,
-                            "keyed": keyed,
-                            "key": call.key,
-                            "prompt": call.prompt,
-                        })),
+                        Some(swarm_step_input_json(Some(&started), &call)),
                         Some(started.swarm_id.to_string()),
                     )
                     .await?;
+                }
+                Ok(SwarmStepStartOutcome::Busy { swarm_id }) => {
+                    defer_swarm(conn, run, path, &step.id, attempt, &call, &swarm_id, None).await?;
                 }
                 Ok(SwarmStepStartOutcome::Dropped { reason }) => {
                     insert_swarm_step(
@@ -2014,12 +2193,7 @@ async fn start_step(
                         path,
                         &step.id,
                         attempt,
-                        Some(json!({
-                            "closeOnComplete": call.close_on_complete,
-                            "keyed": keyed,
-                            "key": call.key,
-                            "prompt": call.prompt,
-                        })),
+                        Some(swarm_step_input_json(None, &call)),
                         None,
                     )
                     .await?;
@@ -2227,6 +2401,7 @@ struct SwarmCall {
     key: Option<String>,
     on_missing: daimyo_types::session::SessionMissingPolicy,
     on_closed: daimyo_types::session::SessionClosedPolicy,
+    on_busy: daimyo_types::session::SwarmBusyPolicy,
     ttl: Option<Duration>,
     budget_usd: Option<f64>,
     member_turn_budget_usd: Option<f64>,
@@ -2238,6 +2413,86 @@ struct SwarmCall {
     to: Vec<String>,
     prompt: String,
     close_on_complete: bool,
+    output_schema: Option<Value>,
+}
+
+fn build_swarm_start_request(
+    run: &WorkflowRunRow,
+    path: &str,
+    attempt: i32,
+    call: &SwarmCall,
+) -> Result<(Principal, StartSwarmStepRequest), Problem> {
+    let org: OrgName = run.org_id.parse().map_err(into_problem)?;
+    let project: ProjectName = run.project.parse().map_err(into_problem)?;
+    let principal = if call.key.is_some() {
+        workflow_session_principal(run)?
+    } else {
+        workflow_principal(run)?
+    };
+    let req = StartSwarmStepRequest {
+        org,
+        project,
+        key: call.key.clone(),
+        on_missing: call.on_missing,
+        on_closed: call.on_closed,
+        on_busy: call.on_busy,
+        ttl: call.ttl,
+        budget_usd: call.budget_usd,
+        member_turn_budget_usd: call.member_turn_budget_usd,
+        max_hops: call.max_hops,
+        max_members: call.max_members,
+        max_concurrent_sessions: call.max_concurrent_sessions,
+        approvers: call.approvers.clone(),
+        members: call.members.clone(),
+        to: call.to.clone(),
+        prompt: call.prompt.clone(),
+        idempotency_key: launcher::idempotency_key(&run.id, path, attempt),
+        metadata: Some(json!({
+            "workflow": run.workflow,
+            "workflowRunId": run.id,
+            "stepPath": path,
+        })),
+    };
+    Ok((principal, req))
+}
+
+fn swarm_step_input_json(started: Option<&launcher::SwarmStepRef>, call: &SwarmCall) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(started) = started {
+        map.insert("swarmId".to_owned(), json!(started.swarm_id.as_str()));
+        map.insert("kickoffSeq".to_owned(), json!(started.kickoff_seq));
+    }
+    map.insert("closeOnComplete".to_owned(), json!(call.close_on_complete));
+    map.insert("keyed".to_owned(), json!(call.key.is_some()));
+    map.insert("key".to_owned(), json!(call.key));
+    map.insert("prompt".to_owned(), json!(call.prompt));
+    if let Some(schema) = &call.output_schema {
+        map.insert("outputSchema".to_owned(), schema.clone());
+    }
+    Value::Object(map)
+}
+
+fn validate_swarm_step_result(last_owner_message: &Value, schema: &Value) -> Result<Value, String> {
+    let text = last_owner_message.as_str().ok_or_else(|| {
+        "swarm settled without a message addressed to \"owner\" matching outputSchema".to_owned()
+    })?;
+    let parsed: Value = serde_json::from_str(text).map_err(|err| {
+        format!("swarm owner message is not valid JSON matching outputSchema: {err}")
+    })?;
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|err| format!("invalid swarm outputSchema: {err}"))?;
+    let problems: Vec<String> = validator
+        .iter_errors(&parsed)
+        .take(5)
+        .map(|err| format!("{}: {err}", err.instance_path()))
+        .collect();
+    if !problems.is_empty() {
+        return Err(format!(
+            "swarm owner message failed outputSchema validation: {}",
+            problems.join("; ")
+        ));
+    }
+    Ok(parsed)
 }
 
 fn swarm_call(
@@ -2295,10 +2550,27 @@ fn swarm_call(
         });
     }
     let close_on_complete = step.close_on_complete.unwrap_or(key.is_none());
+    let output_schema = step.output_schema.as_ref().map(|schema| schema.0.clone());
+    let prompt = if let Some(schema) = &output_schema {
+        let schema_text = serde_json::to_string_pretty(schema).unwrap_or_default();
+        format!(
+            "{prompt}\n\n<output_schema>\nWhen posting your final reply with `to: [\"owner\"]`, the message `body` MUST be a single raw JSON value (no markdown code fences) conforming to this JSON Schema:\n{schema_text}\n</output_schema>"
+        )
+    } else {
+        prompt
+    };
+    let on_busy = step.on_busy.unwrap_or_else(|| {
+        if key.is_some() {
+            daimyo_types::session::SwarmBusyPolicy::Queue
+        } else {
+            daimyo_types::session::SwarmBusyPolicy::Inject
+        }
+    });
     Ok(SwarmCall {
         key,
         on_missing: step.on_missing.unwrap_or_default(),
         on_closed: step.on_closed.unwrap_or_default(),
+        on_busy,
         ttl: step.ttl.map(|d| d.to_std()),
         budget_usd: step.budget_usd,
         member_turn_budget_usd: step.member_turn_budget_usd,
@@ -2310,6 +2582,7 @@ fn swarm_call(
         to: step.to.clone(),
         prompt,
         close_on_complete,
+        output_schema,
     })
 }
 
@@ -2431,7 +2704,13 @@ pub(crate) async fn complete_step(
     {
         return Ok(());
     }
-    emit_step_state(conn, run, row, "succeeded", Some(output), None).await
+    emit_step_state(conn, run, row, "succeeded", Some(output), None).await?;
+    if row.step_type == "swarm"
+        && let Some(swarm_id) = row.swarm_id.as_deref()
+    {
+        wake_queued_swarms(conn, swarm_id).await?;
+    }
+    Ok(())
 }
 
 /// Fails a running step attempt; `false` when it was no longer running.
@@ -2448,6 +2727,11 @@ pub(crate) async fn fail_step(
         return Ok(false);
     }
     emit_step_state(conn, run, row, "failed", None, Some(error)).await?;
+    if row.step_type == "swarm"
+        && let Some(swarm_id) = row.swarm_id.as_deref()
+    {
+        wake_queued_swarms(conn, swarm_id).await?;
+    }
     Ok(true)
 }
 
@@ -2604,6 +2888,11 @@ async fn cancel_children(
             Some(graph::CANCELED_ERROR),
         )
         .await?;
+        if row.step_type == "swarm"
+            && let Some(swarm_id) = row.swarm_id.as_deref()
+        {
+            wake_queued_swarms(conn, swarm_id).await?;
+        }
         children.extend(stop_step_work(conn, run, row, orphans).await?);
     }
     Ok(children)

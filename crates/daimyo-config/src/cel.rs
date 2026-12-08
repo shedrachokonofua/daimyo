@@ -203,6 +203,16 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<Condition> {
             format!("workflow input schema is invalid: {err}"),
         ));
     }
+    for (role, schema) in spec.swarm_output_schemas() {
+        if let Err(err) = input_schema_compiles(schema) {
+            conditions.push(Condition::new(
+                "Ready",
+                "False",
+                "SchemaInvalid",
+                format!("{role} is invalid: {err}"),
+            ));
+        }
+    }
     for (role, expr) in spec.cel_expressions() {
         if let Err(err) = Expr::compile(expr) {
             conditions.push(cel_invalid(format!("{role} expression is invalid: {err}")));

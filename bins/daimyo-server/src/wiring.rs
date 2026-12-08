@@ -1162,7 +1162,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
             Err(problem) => return Err(problem),
         };
         let posted = match swarms
-            .post_message(
+            .post_workflow_kickoff(
                 principal,
                 &swarm.id,
                 &daimyo_engine::swarm::PostSwarmMessage {
@@ -1174,10 +1174,19 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
                     steer: None,
                     idempotency_key: format!("{}/kickoff", req.idempotency_key),
                 },
+                req.on_busy,
             )
             .await
         {
-            Ok(posted) => posted,
+            Ok(daimyo_engine::swarm::WorkflowKickoffOutcome::Posted(posted)) => posted,
+            Ok(daimyo_engine::swarm::WorkflowKickoffOutcome::Busy) => {
+                return Ok(daimyo_workflow::SwarmStepStartOutcome::Busy { swarm_id: swarm.id });
+            }
+            Ok(daimyo_engine::swarm::WorkflowKickoffOutcome::DroppedBusy) => {
+                return Ok(daimyo_workflow::SwarmStepStartOutcome::Dropped {
+                    reason: "busy".to_owned(),
+                });
+            }
             Err(err) => {
                 if is_ephemeral {
                     let _ = swarms.close(principal, &swarm.id).await;

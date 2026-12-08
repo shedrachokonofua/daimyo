@@ -6,6 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
@@ -528,6 +529,141 @@ pub async fn find_running_by_swarm(
     rows.into_iter()
         .map(|row| workflow_step_row!(row))
         .collect()
+}
+
+/// Inserts a queued `swarm` step attempt waiting `pending` on a busy keyed
+/// swarm until `swarm_id` settles or its backstop `timer_id` fires.
+pub async fn insert_pending_swarm(
+    conn: &mut PgConnection,
+    step: &NewWorkflowStep,
+    attempt: i32,
+    error: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO workflow_steps ( \
+             workflow_run_id, org_id, step_path, step_id, step_type, state, \
+             attempt, input, timer_id, swarm_id, error \
+         ) \
+         VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10)",
+    )
+    .bind(&step.workflow_run_id)
+    .bind(&step.org)
+    .bind(&step.step_path)
+    .bind(&step.step_id)
+    .bind(&step.step_type)
+    .bind(attempt)
+    .bind(&step.input)
+    .bind(&step.timer_id)
+    .bind(&step.swarm_id)
+    .bind(error)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Admits a queued `pending` `swarm` step attempt once its keyed swarm is free,
+/// resetting `started_at = now()` so the step's own timeout clock starts fresh.
+pub async fn admit_swarm(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+    attempt: i32,
+    swarm_id: &str,
+    input: &Value,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "UPDATE workflow_steps \
+         SET state = 'running', swarm_id = $4, input = $5, timer_id = NULL, \
+             error = NULL, started_at = now(), updated_at = now() \
+         WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3 \
+           AND state = 'pending'",
+    )
+    .bind(workflow_run_id)
+    .bind(step_path)
+    .bind(attempt)
+    .bind(swarm_id)
+    .bind(input)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Returns whether any `running` `swarm` step attempt currently owns `swarm_id`.
+pub async fn has_running_for_swarm(conn: &mut PgConnection, swarm_id: &str) -> Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM workflow_steps \
+             WHERE step_type = 'swarm' AND state = 'running' AND swarm_id = $1 \
+         )",
+    )
+    .bind(swarm_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(exists)
+}
+
+/// Lists queued `pending` `swarm` step attempts waiting on `swarm_id` in FIFO
+/// order (`started_at ASC`).
+pub async fn find_pending_by_swarm(
+    conn: &mut PgConnection,
+    swarm_id: &str,
+) -> Result<Vec<WorkflowStepRow>> {
+    let rows = sqlx::query(
+        "SELECT workflow_run_id, org_id, step_path, step_id, step_type, state, \
+                attempt, input, output, error, task_id, approval_id, timer_id, \
+                swarm_id, started_at, ended_at, updated_at \
+         FROM workflow_steps \
+         WHERE step_type = 'swarm' AND state = 'pending' AND swarm_id = $1 \
+         ORDER BY started_at ASC",
+    )
+    .bind(swarm_id)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let state: String = row.try_get("state")?;
+            Ok(WorkflowStepRow {
+                workflow_run_id: row.try_get("workflow_run_id")?,
+                org_id: row.try_get("org_id")?,
+                step_path: row.try_get("step_path")?,
+                step_id: row.try_get("step_id")?,
+                step_type: row.try_get("step_type")?,
+                state: crate::store::parse_enum("workflow step state", &state)?,
+                attempt: row.try_get("attempt")?,
+                input: row.try_get("input")?,
+                output: row.try_get("output")?,
+                error: row.try_get("error")?,
+                task_id: row.try_get("task_id")?,
+                approval_id: row.try_get("approval_id")?,
+                timer_id: row.try_get("timer_id")?,
+                swarm_id: row.try_get("swarm_id")?,
+                started_at: row.try_get("started_at")?,
+                ended_at: row.try_get("ended_at")?,
+                updated_at: row.try_get("updated_at")?,
+            })
+        })
+        .collect()
+}
+
+/// Returns the `outputSchema` attached to the active `running` `swarm` step
+/// awaiting `swarm_id`, if any.
+pub async fn running_swarm_output_schema(
+    conn: &mut PgConnection,
+    swarm_id: &str,
+) -> Result<Option<Value>> {
+    let schema: Option<Value> = sqlx::query_scalar(
+        "SELECT input->'outputSchema' \
+         FROM workflow_steps \
+         WHERE step_type = 'swarm' AND state = 'running' AND swarm_id = $1 \
+           AND input ? 'outputSchema' \
+         ORDER BY started_at DESC \
+         LIMIT 1",
+    )
+    .bind(swarm_id)
+    .fetch_optional(conn)
+    .await?
+    .flatten();
+    Ok(schema)
 }
 
 /// Lists all running `swarm` step attempts across orgs for periodic crash-recovery
