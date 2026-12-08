@@ -6,6 +6,7 @@
        Nothing customer-visible: customers set `harness.kind: molecule`. */ -}}
 {{- if .Values.molecule.enabled }}
 {{- $fullname := include "daimyo.fullname" . -}}
+{{- $runsPersistence := (.Values.molecule.runs).persistence | default dict -}}
 {{- /* The engine → runner bearer token (D-M11): generated once and reused
        from the live Secret on upgrade (`lookup`; `helm template` has no
        cluster, so it always generates a fresh one). The same Secret mounts
@@ -107,6 +108,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        {{- if $runsPersistence.enabled }}
+        fsGroup: 65532
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -171,15 +175,34 @@ spec:
             items:
               - key: token
                 path: token
+        {{- if not $runsPersistence.enabled }}
         - name: runs
           # Run workspaces (spec §7): hot session state lives here between
           # turns, journaled to S3 at every turn, so a restart loses nothing
           # a session committed. The sizeLimit is the one disk bound (§9).
           emptyDir:
             sizeLimit: {{ .Values.molecule.runs.volumeSize }}
+        {{- end }}
         {{- with .Values.molecule.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+  {{- if $runsPersistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: runs
+        labels:
+          {{- include "daimyo.labels" . | nindent 10 }}
+          app.kubernetes.io/component: molecule
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- with $runsPersistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ default "20Gi" $runsPersistence.size }}
+  {{- end }}
 ---
 {{- end }}
 {{- /* Ingress to the pool on 8090 from daimyo-server pods only (D-M11).

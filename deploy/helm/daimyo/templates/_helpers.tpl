@@ -85,6 +85,19 @@ maxRuns = {{ .Values.molecule.maxRuns }}
 contextWindow = {{ .Values.molecule.contextWindow }}
 spawnMaxDepth = {{ .Values.molecule.spawnMaxDepth }}
 spawnMaxConcurrency = {{ .Values.molecule.spawnMaxConcurrency }}
+{{- with .Values.molecule.cache }}
+
+[cache]
+{{- if hasKey . "enabled" }}
+enabled = {{ .enabled }}
+{{- end }}
+{{- if hasKey . "maxBytes" }}
+maxBytes = {{ int64 .maxBytes }}
+{{- end }}
+{{- if hasKey . "memoryMaxBytes" }}
+memoryMaxBytes = {{ int64 .memoryMaxBytes }}
+{{- end }}
+{{- end }}
 {{- range .Values.molecule.mounts }}
 
 [[mounts]]

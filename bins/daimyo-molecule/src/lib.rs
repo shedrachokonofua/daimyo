@@ -15,6 +15,7 @@ pub mod alarms;
 pub mod api;
 pub mod artifacts;
 pub mod bindings;
+pub mod cache;
 pub mod config;
 pub mod files;
 pub mod grants;

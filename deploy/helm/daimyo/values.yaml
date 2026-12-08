@@ -119,10 +119,27 @@ molecule:
     limits:
       cpu: 4
       memory: 8Gi
+  # -- Local tenant-isolated LRU warm cache (`[cache]` in config.toml). Empty
+  # keeps the runner's built-in defaults (`enabled: true`, `maxBytes: 4 GiB`,
+  # `memoryMaxBytes: 512 MiB`) and avoids emitting `[cache]` for older runner
+  # images. Set `enabled`, `maxBytes`, and/or `memoryMaxBytes` to override.
+  cache: {}
+    # enabled: true
+    # maxBytes: 4294967296
+    # memoryMaxBytes: 536870912
   runs:
     # -- sizeLimit of each runner's emptyDir holding the run workspaces
-    # (/var/lib/daimyo-molecule/runs, spec §7): the one bound on run disk.
+    # (/var/lib/daimyo-molecule/runs, spec §7) when `persistence.enabled` is false.
     volumeSize: 20Gi
+    # -- Back `/var/lib/daimyo-molecule/runs` with a per-replica
+    # PersistentVolumeClaim (`volumeClaimTemplates`) instead of `emptyDir` so
+    # the local `.cache/` survives runner pod restarts. Changing an existing
+    # StatefulSet from `emptyDir` to `volumeClaimTemplates` requires recreating
+    # the StatefulSet (its `volumeClaimTemplates` field is immutable).
+    persistence:
+      enabled: false
+      storageClass: ""
+      size: 20Gi
   # -- Node selector for runner pods. The runner image is single-arch; on a
   # mixed-arch cluster pin the pool to it (e.g. `kubernetes.io/arch: amd64`).
   nodeSelector: {}

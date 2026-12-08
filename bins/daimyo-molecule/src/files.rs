@@ -158,6 +158,7 @@ pub async fn read(run: &Run, relative: &str) -> Result<Vec<u8>, FileError> {
 /// Writes one file, creating its parent directories.
 pub async fn write(run: &Run, relative: &str, contents: bytes::Bytes) -> Result<(), FileError> {
     let path = relative_path(relative)?;
+    run.mark_workspace_mutated();
     let work = run.dirs.work.clone();
     blocking(move || write_beneath(&open_root(&work)?, &path, &contents)).await
 }
@@ -380,6 +381,7 @@ async fn snapshot(run: &Run, args: &[String]) -> Result<String, String> {
         .map_err(|error: url::ParseError| error.to_string())?;
     // Flush any modified attached memory stores before snapshotting /work.
     let _ = run.sync_memory().await;
+    let mutation_seq_before = run.workspace_mutation_seq();
     let before = position(run).await;
     let work = run.dirs.work.clone();
     let spool = run.dirs.spool.join("snapshot");
@@ -397,6 +399,11 @@ async fn snapshot(run: &Run, args: &[String]) -> Result<String, String> {
     let uploaded = daimyo_sidecar::snapshot::upload(&url, &packed).await;
     packed.remove();
     uploaded.map_err(|error| error.to_string())?;
+    if packed.changed_files.is_empty()
+        && let Some(key) = crate::cache::canonical_object_path(&url)
+    {
+        run.record_snapshot_key(mutation_seq_before, key);
+    }
     let after = position(run).await;
     let result = SnapshotResult {
         bytes: packed.bytes,
