@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::core::v1::{
-    Container, EmptyDirVolumeSource, LocalObjectReference, Pod, PodSecurityContext, PodSpec,
-    ResourceRequirements, SeccompProfile, SecurityContext, Volume, VolumeMount,
+    Container, EmptyDirVolumeSource, EnvVar, LocalObjectReference, Pod, PodSecurityContext,
+    PodSpec, ResourceRequirements, SeccompProfile, SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -54,6 +54,8 @@ pub struct PodRequest<'a> {
     pub ttl_seconds: i64,
     /// The owning task id, when the owner is a task.
     pub owner_task: Option<&'a str>,
+    /// Optional non-secret static environment variables from `SandboxClassSpec.env`.
+    pub env: &'a BTreeMap<String, String>,
 }
 
 /// Builds the sandbox pod (§10.1): the class image, `sleep infinity`, no
@@ -122,11 +124,22 @@ fn pod_security_context() -> PodSecurityContext {
 }
 
 fn container(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Container {
+    let env = (!req.env.is_empty()).then(|| {
+        req.env
+            .iter()
+            .map(|(name, value)| EnvVar {
+                name: name.clone(),
+                value: Some(value.clone()),
+                ..EnvVar::default()
+            })
+            .collect()
+    });
     Container {
         name: CONTAINER.to_owned(),
         image: Some(req.image.to_owned()),
         image_pull_policy: Some(cfg.image_pull_policy.clone()),
         command: Some(vec!["sleep".to_owned(), "infinity".to_owned()]),
+        env,
         security_context: Some(restricted_security_context()),
         volume_mounts: Some(vec![VolumeMount {
             name: WORKSPACE_VOLUME.to_owned(),

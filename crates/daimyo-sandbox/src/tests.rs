@@ -27,6 +27,7 @@ fn class() -> SandboxClassSpec {
         },
         default_ttl: daimyo_types::crd::Duration::parse("1h").unwrap(),
         max_ttl: daimyo_types::crd::Duration::parse("24h").unwrap(),
+        env: std::collections::BTreeMap::new(),
     }
 }
 
@@ -41,6 +42,7 @@ fn task_pod() -> Value {
             resources: &class.resources,
             ttl_seconds: 3600,
             owner_task: Some(TASK),
+            env: &class.env,
         },
         &SandboxConfig::default(),
     ))
@@ -58,6 +60,7 @@ fn principal_pod() -> Value {
             resources: &class.resources,
             ttl_seconds: 1800,
             owner_task: None,
+            env: &class.env,
         },
         &SandboxConfig {
             runtime_class: "runc".to_owned(),
@@ -104,6 +107,46 @@ fn the_pod_carries_the_spec_invariants() {
 }
 
 #[test]
+fn class_env_lands_on_the_sandbox_container_without_secret_refs() {
+    let mut class = class();
+    class.env.insert(
+        "HTTPS_PROXY".to_owned(),
+        "http://egress.internal:3128".to_owned(),
+    );
+    class.env.insert(
+        "HTTP_PROXY".to_owned(),
+        "http://egress.internal:3128".to_owned(),
+    );
+    class
+        .env
+        .insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
+    let pod = serde_json::to_value(manifest::sandbox_pod(
+        &PodRequest {
+            org: &OrgName::new("seven30").unwrap(),
+            id: SANDBOX,
+            image: class.image.as_deref().unwrap(),
+            resources: &class.resources,
+            ttl_seconds: 3600,
+            owner_task: None,
+            env: &class.env,
+        },
+        &SandboxConfig::default(),
+    ))
+    .unwrap();
+    let container = &pod["spec"]["containers"][0];
+    assert_eq!(
+        container["env"],
+        json!([
+            {"name": "HTTPS_PROXY", "value": "http://egress.internal:3128"},
+            {"name": "HTTP_PROXY", "value": "http://egress.internal:3128"},
+            {"name": "NO_PROXY", "value": "localhost,127.0.0.1"}
+        ])
+    );
+    assert!(!pod.to_string().contains("secretKeyRef"));
+    assert!(!pod.to_string().contains("valueFrom"));
+}
+
+#[test]
 fn pull_secrets_land_on_the_pod() {
     assert_eq!(
         principal_pod()["spec"]["imagePullSecrets"],
@@ -142,6 +185,7 @@ fn a_zero_ttl_still_produces_a_live_pod() {
             resources: &class.resources,
             ttl_seconds: 0,
             owner_task: None,
+            env: &class.env,
         },
         &SandboxConfig::default(),
     );

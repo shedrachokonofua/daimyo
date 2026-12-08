@@ -1508,6 +1508,20 @@ pub fn sandbox_class_not_ready(spec: &SandboxClassSpec) -> Option<Condition> {
     if let Err(message) = spec.resources.validate() {
         failures.push((reason::INVALID_SPEC, message));
     }
+    for (name, value) in &spec.env {
+        if !is_valid_env_name(name) {
+            failures.push((
+                reason::INVALID_SPEC,
+                format!("env name {name:?} must match [A-Za-z_][A-Za-z0-9_]*"),
+            ));
+        }
+        if value.contains('\0') {
+            failures.push((
+                reason::INVALID_SPEC,
+                format!("env {name:?} value must not contain NUL bytes"),
+            ));
+        }
+    }
     let reason = failures.first()?.0;
     let message = failures
         .into_iter()
@@ -1515,6 +1529,15 @@ pub fn sandbox_class_not_ready(spec: &SandboxClassSpec) -> Option<Condition> {
         .collect::<Vec<_>>()
         .join("; ");
     Some(Condition::new("Ready", "False", reason, message))
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 #[cfg(test)]
@@ -2483,6 +2506,7 @@ mod tests {
             },
             default_ttl: Duration::parse(default_ttl).unwrap(),
             max_ttl: Duration::parse(max_ttl).unwrap(),
+            env: BTreeMap::new(),
         }
     }
 
@@ -2500,6 +2524,29 @@ mod tests {
     fn sandbox_class_within_limits_is_ready() {
         assert_eq!(class_reason(&sandbox_class("24h", "1h", "20Gi")), None);
         assert_eq!(class_reason(&sandbox_class("2h", "2h", "2Gi")), None);
+        let mut with_env = sandbox_class("24h", "1h", "20Gi");
+        with_env.env.insert(
+            "HTTP_PROXY".to_owned(),
+            "http://proxy.internal:3128".to_owned(),
+        );
+        with_env
+            .env
+            .insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
+        assert_eq!(class_reason(&with_env), None);
+
+        let mut bad_key = sandbox_class("24h", "1h", "20Gi");
+        bad_key.env.insert("BAD-KEY".to_owned(), "1".to_owned());
+        assert_eq!(
+            class_reason(&bad_key).as_deref(),
+            Some(reason::INVALID_SPEC)
+        );
+
+        let mut bad_val = sandbox_class("24h", "1h", "20Gi");
+        bad_val.env.insert("OK_KEY".to_owned(), "a\0b".to_owned());
+        assert_eq!(
+            class_reason(&bad_val).as_deref(),
+            Some(reason::INVALID_SPEC)
+        );
     }
 
     #[test]

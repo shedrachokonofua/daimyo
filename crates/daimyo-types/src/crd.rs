@@ -2197,6 +2197,11 @@ pub struct SandboxClassSpec {
     pub default_ttl: Duration,
     /// The longest TTL a caller may request.
     pub max_ttl: Duration,
+    /// Optional non-secret static environment variables injected into every
+    /// sandbox container created from this class (for example `HTTP_PROXY`,
+    /// `HTTPS_PROXY`, `NO_PROXY`, or `SSL_CERT_FILE` for generic images).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 impl schemars::JsonSchema for SandboxClassSpec {
@@ -2246,6 +2251,10 @@ struct SandboxClassSpecSchema {
     default_ttl: Duration,
     /// The longest TTL a caller may request.
     max_ttl: Duration,
+    /// Optional non-secret static environment variables injected into every
+    /// sandbox container created from this class.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<String, String>,
 }
 
 impl SandboxClassSpec {
@@ -3042,6 +3051,22 @@ mod tests {
         assert!(spec.image_source_is_ready());
         assert_eq!(spec.default_ttl.as_secs(), 3600);
         assert_eq!(spec.max_ttl.as_secs(), 86_400);
+        assert!(spec.env.is_empty());
+        let with_env: SandboxClassSpec = serde_json::from_value(json!({
+            "image": "registry.example/daimyo/shell@sha256:abcd",
+            "resources": { "cpu": "500m", "memory": "1Gi", "workspace": "2Gi" },
+            "defaultTtl": "1h",
+            "maxTtl": "24h",
+            "env": {
+                "HTTP_PROXY": "http://proxy.internal:3128",
+                "HTTPS_PROXY": "http://proxy.internal:3128"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            with_env.env.get("HTTP_PROXY").map(String::as_str),
+            Some("http://proxy.internal:3128")
+        );
         assert!(
             !SandboxClassSpec {
                 image: Some("registry.example/daimyo/shell:latest".to_owned()),

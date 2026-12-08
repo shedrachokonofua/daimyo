@@ -755,6 +755,7 @@ fn sandbox_class_spec() -> daimyo_types::crd::SandboxClassSpec {
         },
         default_ttl: daimyo_types::crd::Duration::parse("1h").unwrap(),
         max_ttl: daimyo_types::crd::Duration::parse("24h").unwrap(),
+        env: std::collections::BTreeMap::new(),
     }
 }
 

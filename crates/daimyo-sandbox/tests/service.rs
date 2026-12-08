@@ -127,6 +127,7 @@ async fn seed(store: &Store, ready: bool) {
             },
             default_ttl: CrdDuration::parse("1h").unwrap(),
             max_ttl: CrdDuration::parse("24h").unwrap(),
+            env: std::collections::BTreeMap::new(),
         })
         .unwrap(),
         1,
@@ -168,6 +169,7 @@ async fn seed_image_repository_class(store: &Store, name: &str, repository: &str
             },
             default_ttl: CrdDuration::parse("1h").unwrap(),
             max_ttl: CrdDuration::parse("24h").unwrap(),
+            env: std::collections::BTreeMap::new(),
         })
         .unwrap(),
         1,
@@ -1750,5 +1752,83 @@ async fn a_failed_sandbox_stops_counting_against_the_quota() {
         problem.kind,
         ProblemKind::Unavailable,
         "failed sandboxes free the quota, so admission passes"
+    );
+}
+
+#[tokio::test]
+async fn class_env_is_forwarded_to_created_sandbox_pod() {
+    let store = store().await;
+    seed(&store, true).await;
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(
+        "HTTP_PROXY".to_owned(),
+        "http://egress.internal:3128".to_owned(),
+    );
+    env.insert(
+        "HTTPS_PROXY".to_owned(),
+        "http://egress.internal:3128".to_owned(),
+    );
+    env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
+    let mut tx = store.engine_tx().await.expect("tx");
+    sandboxes::upsert_class(
+        &mut tx,
+        ORG,
+        "proxied",
+        &serde_json::to_value(&SandboxClassSpec {
+            image: Some("registry.example/daimyo/shell@sha256:abc".to_owned()),
+            image_repository: None,
+            resources: Resources {
+                cpu: "500m".to_owned(),
+                memory: "512Mi".to_owned(),
+                workspace: "1Gi".to_owned(),
+                requests: None,
+            },
+            default_ttl: CrdDuration::parse("1h").unwrap(),
+            max_ttl: CrdDuration::parse("24h").unwrap(),
+            env,
+        })
+        .unwrap(),
+        1,
+        true,
+    )
+    .await
+    .expect("proxied class");
+    tx.commit().await.expect("commit");
+
+    let (cluster, client) = running_cluster().await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+    service
+        .create(
+            &user(),
+            CreateSandbox {
+                class: "proxied".to_owned(),
+                ttl: None,
+                image: None,
+                labels: json!({}),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect("creates proxied sandbox");
+
+    let requests = cluster.received_requests().await.expect("recorded");
+    let pod: Value = requests
+        .iter()
+        .find(|req| req.method == "POST" && req.url.path() == PODS)
+        .expect("POST pod request")
+        .body_json()
+        .expect("pod json");
+    assert_eq!(
+        pod["spec"]["containers"][0]["env"],
+        json!([
+            {"name": "HTTPS_PROXY", "value": "http://egress.internal:3128"},
+            {"name": "HTTP_PROXY", "value": "http://egress.internal:3128"},
+            {"name": "NO_PROXY", "value": "localhost,127.0.0.1"},
+        ])
     );
 }

@@ -24,6 +24,13 @@ spec:
                 description: TTL applied when a caller omits one.
                 pattern: ^[0-9]+(s|m|h|d)$
                 type: string
+              env:
+                additionalProperties:
+                  type: string
+                description: |-
+                  Optional non-secret static environment variables injected into every
+                  sandbox container created from this class.
+                type: object
               image:
                 description: |-
                   Container image, pinned to a digest (`name@sha256:<hex>`). Exactly one

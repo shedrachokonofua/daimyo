@@ -677,6 +677,7 @@ impl SandboxService {
                 resources: &class.resources,
                 ttl_seconds: ttl.num_seconds(),
                 owner_task: principal.workload().map(|workload| workload.as_str()),
+                env: &class.env,
             },
             &self.cfg,
         );

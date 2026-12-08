@@ -648,3 +648,22 @@ fn standalone_schedule_input_schema_preserves_nested_json() {
     assert!(pruner.errors.is_empty(), "{:?}", pruner.errors);
     assert_eq!(pruned["input"]["nested"]["a"], serde_json::json!([1, true]));
 }
+
+#[test]
+fn sandbox_class_env_survives_structural_pruning() {
+    let crd = serde_json::to_value(SandboxClass::crd()).expect("CRD serializes");
+    let schema = version_schema(&crd, "v1alpha1").expect("v1alpha1 is served");
+    let spec = serde_json::json!({
+        "image": "registry.example/daimyo/shell@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "resources": {"cpu": "500m", "memory": "1Gi", "workspace": "2Gi"},
+        "defaultTtl": "1h",
+        "maxTtl": "24h",
+        "env": {
+            "HTTP_PROXY": "http://egress.internal:3128",
+            "HTTPS_PROXY": "http://egress.internal:3128",
+            "NO_PROXY": "localhost,127.0.0.1"
+        }
+    });
+    check_spec::<SandboxClassSpec>(&spec, &schema["properties"]["spec"])
+        .unwrap_or_else(|problem| panic!("{problem}"));
+}
