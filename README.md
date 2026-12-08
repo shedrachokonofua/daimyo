@@ -1,8 +1,8 @@
 # Daimyo
 
-**A self-hosted, multi-tenant control plane that runs AI agents on your own Kubernetes cluster, each in its own microVM or WebAssembly sandbox, over REST, MCP, and A2A.**
+**A self-hosted, multi-tenant control plane for running AI agents on Kubernetes — isolated in Kata microVMs or WebAssembly sandboxes, with zero credentials inside the agent, over REST, MCP, and A2A.**
 
-Daimyo runs on your Kubernetes cluster. You declare an agent as a Kubernetes resource (or through the API): what it runs, which operations it serves, and what it may reach. Daimyo compiles it into an immutable revision, runs it in isolation with no credentials inside the sandbox, pauses risky tool calls for human approval, persists tasks, sessions, swarms, and workflows in PostgreSQL, and writes every state change and policy decision to a verifiable audit log.
+Declare an agent once as a Kubernetes resource (or through the API): what runtime it uses, what operations it serves, and what it may reach. Daimyo compiles it into an immutable revision and runs it as one-shot tasks, hibernating keyed sessions with live steering and durable alarms, budget-capped multi-agent swarms, or hybrid workflows with human approval gates. Every run executes with no secrets inside its sandbox, attaches versioned memory stores with automatic dreaming and SQL-queryable execution recall, and records every state change and Cedar policy decision in a hash-chained audit log.
 
 An agent is a few lines of YAML:
 
