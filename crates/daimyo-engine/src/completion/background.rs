@@ -97,6 +97,9 @@ pub(super) async fn settle_background_session_spend(
         .map_err(|err| err.to_string())?;
     // Provider reads run without locks; serialize the resulting delta against
     // the current reading so overlapping settlements never fail admission.
+    // Lock any parent swarm before locking `sessions` to preserve the
+    // canonical `swarms -> sessions` lock order.
+    let locked_swarm = super::lock_swarm_id(&mut tx, row.swarm_id.as_deref()).await?;
     daimyo_store::sessions::lock_state(&mut tx, session)
         .await
         .map_err(|err| err.to_string())?
@@ -127,6 +130,7 @@ pub(super) async fn settle_background_session_spend(
     daimyo_store::ledger::add_session_spend(&mut tx, &row, month, delta, settled)
         .await
         .map_err(|err| err.to_string())?;
+    super::add_swarm_spend(&mut tx, locked_swarm.as_ref(), delta).await?;
     let total = daimyo_store::ledger::session_total(&mut tx, session)
         .await
         .map_err(|err| err.to_string())?;

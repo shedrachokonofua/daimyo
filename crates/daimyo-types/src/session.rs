@@ -73,6 +73,35 @@ impl SessionClosedPolicy {
     }
 }
 
+/// What to do when a workflow `swarm` step targets a keyed swarm that is
+/// currently busy (non-quiescent or already awaited by another running
+/// workflow step).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmBusyPolicy {
+    /// Hold the step `pending` until the active swarm settles, then post the
+    /// kickoff and start the step's timeout clock (default for keyed swarms).
+    #[default]
+    Queue,
+    /// Post the kickoff into the active swarm immediately (explicit steer /
+    /// injection into an in-flight swarm).
+    Inject,
+    /// Silently drop without posting a message or burning model tokens
+    /// (`{"dropped": true, "reason": "busy"}`).
+    Drop,
+}
+
+impl SwarmBusyPolicy {
+    /// Wire representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Inject => "inject",
+            Self::Drop => "drop",
+        }
+    }
+}
+
 /// Validates a caller- or CEL-supplied session/swarm `key`.
 ///
 /// Keys must be non-empty, at most 128 bytes, and contain only printable

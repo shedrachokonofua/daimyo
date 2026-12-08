@@ -29,9 +29,10 @@ use daimyo_archive::{ArchivedGrant, ArchivedRevision, Cost, TaskRecord, Timings}
 use daimyo_config::CompiledRevision;
 use daimyo_store::ledger::{LedgerRow, ProvisionalRow};
 use daimyo_store::sessions::{self, SpendReading};
+use daimyo_store::swarms;
 use daimyo_store::tasks::{self, TaskRow};
 use daimyo_types::contract::TaskContext;
-use daimyo_types::ids::{AgentName, ProjectName, SessionId, TaskId};
+use daimyo_types::ids::{AgentName, ProjectName, SessionId, SwarmId, TaskId};
 use daimyo_types::task::{FailureReason, TaskState, fit_failure_message};
 use daimyo_types::workload::Workload;
 use rust_decimal::Decimal;
@@ -510,6 +511,10 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded>
                         if let Err(err) = refresh_background_session_spend(deps, &session).await {
                             warn!(%session, error = %err, "background session spend read failed");
                         }
+                        // Spend delta was rolled up atomically inside
+                        // `refresh_background_session_spend`; still notify the
+                        // swarm lifecycle so quiescence and external replyTo fire.
+                        crate::swarm::on_turn_settled(deps, row, 0.0).await;
                         // A turn estimate must not become a second bill or exact archive cost.
                         None
                     }
@@ -628,6 +633,18 @@ async fn record_turn_spend(
                     }
                 }
             }
+            let delta = (reading.usd - prior.usd).max(Decimal::ZERO);
+            let locked_swarm = if delta > Decimal::ZERO {
+                match lock_session_swarm(&mut tx, session).await {
+                    Ok(swarm) => swarm,
+                    Err(err) => {
+                        warn!(task_id = %task, error = %err, "ledger record skipped: swarm lock failed");
+                        return None;
+                    }
+                }
+            } else {
+                None
+            };
             let claim = SpendReading {
                 usd: reading.usd,
                 turn: Some(task.to_string()),
@@ -636,10 +653,11 @@ async fn record_turn_spend(
                 warn!(task_id = %task, error = %err, "ledger record skipped");
                 return None;
             }
-            Some((
-                (reading.usd - prior.usd).max(Decimal::ZERO),
-                reading.settled,
-            ))
+            if let Err(err) = add_swarm_spend(&mut tx, locked_swarm.as_ref(), delta).await {
+                warn!(task_id = %task, error = %err, "ledger record skipped: swarm spend rollup failed");
+                return None;
+            }
+            Some((delta, reading.settled))
         }
         None => None,
     };
@@ -663,7 +681,8 @@ async fn record_turn_spend(
         meter(deps, &previous, metered);
     }
     let settled_usd = figure.map(|(usd, _)| usd.to_f64().unwrap_or(0.0));
-    crate::swarm::on_turn_settled(deps, row, settled_usd.unwrap_or(0.0)).await;
+    // Spend delta was rolled up atomically inside the `claim_reading` tx above.
+    crate::swarm::on_turn_settled(deps, row, 0.0).await;
     Some(Recorded {
         usd: settled_usd,
         settled,
@@ -825,6 +844,17 @@ async fn settle_session_turn(
             return;
         }
     };
+    let locked_swarm = if delta > Decimal::ZERO {
+        match lock_session_swarm(&mut tx, session).await {
+            Ok(swarm) => swarm,
+            Err(err) => {
+                warn!(task_id = %task, error = %err, "provisional swarm lock failed");
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let moved = match move_turn(&mut tx, task.as_str(), delta, reading.settled || overdue).await {
         Ok(moved) => moved,
         Err(err) => {
@@ -841,6 +871,10 @@ async fn settle_session_turn(
     };
     if let Err(err) = claim_reading(&mut tx, session, prior.usd, &claim).await {
         warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row");
+        return;
+    }
+    if let Err(err) = add_swarm_spend(&mut tx, locked_swarm.as_ref(), delta).await {
+        warn!(task_id = %task, error = %err, "provisional swarm spend rollup failed");
         return;
     }
     if let Err(err) = tx.commit().await {
@@ -920,6 +954,17 @@ pub(crate) async fn settle_session_spend(deps: &EngineDeps, session: &SessionId,
             return;
         }
     };
+    let locked_swarm = if delta > Decimal::ZERO {
+        match lock_session_swarm(&mut tx, session).await {
+            Ok(swarm) => swarm,
+            Err(err) => {
+                warn!(%session, error = %err, "session swarm lock failed");
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let moved = match move_turn(&mut tx, &turn, delta, close || reading.settled).await {
         Ok(moved) => moved,
         Err(err) => {
@@ -938,11 +983,74 @@ pub(crate) async fn settle_session_spend(deps: &EngineDeps, session: &SessionId,
         warn!(%session, error = %err, "session spend settle skipped");
         return;
     }
+    if let Err(err) = add_swarm_spend(&mut tx, locked_swarm.as_ref(), delta).await {
+        warn!(%session, error = %err, "session swarm spend rollup failed");
+        return;
+    }
     if let Err(err) = tx.commit().await {
         warn!(%session, error = %err, "session spend settle did not commit");
         return;
     }
     meter(deps, &before, metered);
+}
+
+/// Locks the parent swarm of `session` (if any) BEFORE locking `sessions`,
+/// preserving the canonical `swarms -> sessions` lock order used across the
+/// swarm engine so concurrent swarm close and spend settlement cannot deadlock.
+async fn lock_session_swarm(
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> Result<Option<SwarmId>, String> {
+    let Some(row) = sessions::get(conn, session)
+        .await
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(None);
+    };
+    lock_swarm_id(conn, row.swarm_id.as_deref()).await
+}
+
+/// Locks `swarm_id` (if valid and still present) in `swarms`.
+pub(super) async fn lock_swarm_id(
+    conn: &mut PgConnection,
+    swarm_id: Option<&str>,
+) -> Result<Option<SwarmId>, String> {
+    let Some(swarm_id_str) = swarm_id else {
+        return Ok(None);
+    };
+    let Ok(swarm_id) = SwarmId::new(swarm_id_str) else {
+        return Ok(None);
+    };
+    if swarms::lock(conn, &swarm_id)
+        .await
+        .map_err(|err| err.to_string())?
+        .is_some()
+    {
+        Ok(Some(swarm_id))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Rolls a newly claimed session spend delta into an already-locked parent
+/// swarm's `settled_spend_usd` inside the same transaction as `claim_reading`.
+pub(super) async fn add_swarm_spend(
+    conn: &mut PgConnection,
+    swarm_id: Option<&SwarmId>,
+    delta: Decimal,
+) -> Result<(), String> {
+    let Some(swarm_id) = swarm_id else {
+        return Ok(());
+    };
+    let Some(usd) = delta.to_f64() else {
+        return Ok(());
+    };
+    if !usd.is_finite() || usd <= 0.0 {
+        return Ok(());
+    }
+    swarms::add_settled_spend(conn, swarm_id, usd)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 /// Rebases the session's spend reading after its keys were revoked (§8.4).

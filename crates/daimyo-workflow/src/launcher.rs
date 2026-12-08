@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SwarmId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::session::{SessionClosedPolicy, SessionMissingPolicy};
+use daimyo_types::session::{SessionClosedPolicy, SessionMissingPolicy, SwarmBusyPolicy};
 use daimyo_types::swarm::SwarmState;
 use daimyo_types::task::{TaskState, TriggerInfo};
 use serde_json::Value;
@@ -151,6 +151,8 @@ pub struct StartSwarmStepRequest {
     pub on_missing: SessionMissingPolicy,
     /// Policy when `key` matches a previously closed swarm.
     pub on_closed: SessionClosedPolicy,
+    /// Policy when `key` matches a currently busy active swarm.
+    pub on_busy: SwarmBusyPolicy,
     /// Optional swarm TTL.
     pub ttl: Option<std::time::Duration>,
     /// Optional hard total spend cap in USD.
@@ -191,9 +193,14 @@ pub struct SwarmStepRef {
 pub enum SwarmStepStartOutcome {
     /// Swarm created/reused and kickoff message posted.
     Started(SwarmStepRef),
-    /// Keyed swarm was previously closed and `onClosed: drop` dropped this step.
+    /// Keyed swarm is currently busy and `onBusy: queue` deferred this step.
+    Busy {
+        /// Active swarm id this step is waiting on.
+        swarm_id: SwarmId,
+    },
+    /// Keyed swarm was missing, closed, or busy and its policy dropped this step.
     Dropped {
-        /// Machine-readable drop reason (`"closed"`).
+        /// Machine-readable drop reason (`"missing"`, `"closed"`, or `"busy"`).
         reason: String,
     },
 }

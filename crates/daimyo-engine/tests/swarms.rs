@@ -11,6 +11,7 @@ use daimyo_config::CompiledOperation;
 use daimyo_engine::session::{ForkSession, Restore, RewindSession, SendMessage, Sessions};
 use daimyo_engine::swarm::{
     CreateSwarm, CreateSwarmItem, CreateSwarmMember, PatchSwarmItemReq, PostSwarmMessage, Swarms,
+    WorkflowKickoffOutcome,
 };
 use daimyo_engine::{AuthzSource, EngineConfig, EngineDeps, Metrics};
 use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
@@ -24,7 +25,7 @@ use daimyo_types::ids::{
 };
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
-use daimyo_types::session::SessionState;
+use daimyo_types::session::{SessionState, SwarmBusyPolicy};
 use daimyo_types::swarm::{SwarmEventKind, SwarmIdentity, SwarmItemStatus, SwarmState};
 use daimyo_types::workload::Workload;
 use serde_json::json;
@@ -49,7 +50,9 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
 
-struct FakeModelKeys;
+struct FakeModelKeys {
+    spend: Arc<std::sync::Mutex<f64>>,
+}
 
 #[async_trait::async_trait]
 impl ModelKeys for FakeModelKeys {
@@ -64,11 +67,11 @@ impl ModelKeys for FakeModelKeys {
     }
 
     async fn spend(&self, _key_id: &str) -> Result<Option<f64>, daimyo_broker::BrokerError> {
-        Ok(Some(0.0))
+        Ok(Some(*self.spend.lock().expect("spend lock")))
     }
 
     async fn user_spend(&self, _user_id: &str) -> Result<Option<f64>, daimyo_broker::BrokerError> {
-        Ok(Some(0.0))
+        Ok(Some(*self.spend.lock().expect("spend lock")))
     }
 
     async fn delete(&self, _key_id: &str) -> Result<(), daimyo_broker::BrokerError> {
@@ -94,6 +97,7 @@ struct SwarmHarness {
     deps: Arc<EngineDeps>,
     org: OrgName,
     project: ProjectName,
+    spend: Arc<std::sync::Mutex<f64>>,
 }
 
 impl SwarmHarness {
@@ -202,8 +206,11 @@ impl SwarmHarness {
             Url::parse("https://daimyo.example").unwrap(),
             signer,
         ));
+        let spend = Arc::new(std::sync::Mutex::new(0.0));
         let broker = Arc::new(Broker::new(
-            Arc::new(FakeModelKeys),
+            Arc::new(FakeModelKeys {
+                spend: spend.clone(),
+            }),
             issuer,
             BrokerConfig::new(
                 Url::parse("https://litellm.example").unwrap(),
@@ -232,7 +239,12 @@ impl SwarmHarness {
             deps,
             org,
             project,
+            spend,
         }
+    }
+
+    fn set_spend(&self, usd: f64) {
+        *self.spend.lock().expect("spend lock") = usd;
     }
 
     fn owner(&self) -> Principal {
@@ -1724,4 +1736,397 @@ async fn stage2_session_alarms_cold_wake_and_close_cancel() {
     sessions.close(&h.owner(), &s.id).await.unwrap();
     let remaining = sessions.list_alarms(&h.owner(), &s.id).await.unwrap();
     assert!(remaining.is_empty(), "close must cancel open alarms");
+}
+
+#[tokio::test]
+async fn swarm_workflow_kickoff_on_busy_and_live_output_schema_validation() {
+    let h = SwarmHarness::new().await;
+    let swarms = h.swarms();
+    let created = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: Some(5.0),
+                member_turn_budget_usd: Some(1.0),
+                max_hops: Some(4),
+                max_members: None,
+                max_concurrent_sessions: None,
+                approvers: Vec::new(),
+                metadata: None,
+                members: vec![CreateSwarmMember {
+                    agent: "recon".parse().unwrap(),
+                    operation: "say".parse().unwrap(),
+                    endpoint: None,
+                    alias: Some("lead".into()),
+                    idle_ttl: None,
+                    turn_budget_usd: None,
+                    warm: true,
+                    reply_to: None,
+                    memory: Vec::new(),
+                    declared_memory: Vec::new(),
+                    idempotency_key: None,
+                }],
+                idempotency_key: "wf-kickoff-busy".into(),
+                key: Some("inc-busy-schema".into()),
+                on_closed: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let lead_sid = &created.members[0].session_id;
+
+    // 1. First workflow kickoff posts cleanly on an idle swarm.
+    let first = swarms
+        .post_workflow_kickoff(
+            &h.owner(),
+            &created.id,
+            &PostSwarmMessage {
+                to: vec!["lead".into()],
+                body: "firing kickoff".into(),
+                files: Vec::new(),
+                correlation_id: None,
+                metadata: None,
+                steer: None,
+                idempotency_key: "wf-k1".into(),
+            },
+            SwarmBusyPolicy::Queue,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(first, WorkflowKickoffOutcome::Posted(_)));
+
+    // 2. While the queued delivery makes the swarm non-quiescent:
+    //    `Queue` defers as Busy, `Drop` drops as DroppedBusy, and `Inject` posts anyway.
+    let queued = swarms
+        .post_workflow_kickoff(
+            &h.owner(),
+            &created.id,
+            &PostSwarmMessage {
+                to: vec!["lead".into()],
+                body: "resolved queued".into(),
+                files: Vec::new(),
+                correlation_id: None,
+                metadata: None,
+                steer: None,
+                idempotency_key: "wf-k2-queue".into(),
+            },
+            SwarmBusyPolicy::Queue,
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued, WorkflowKickoffOutcome::Busy);
+
+    let dropped = swarms
+        .post_workflow_kickoff(
+            &h.owner(),
+            &created.id,
+            &PostSwarmMessage {
+                to: vec!["lead".into()],
+                body: "resolved dropped".into(),
+                files: Vec::new(),
+                correlation_id: None,
+                metadata: None,
+                steer: None,
+                idempotency_key: "wf-k2-drop".into(),
+            },
+            SwarmBusyPolicy::Drop,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dropped, WorkflowKickoffOutcome::DroppedBusy);
+
+    let injected = swarms
+        .post_workflow_kickoff(
+            &h.owner(),
+            &created.id,
+            &PostSwarmMessage {
+                to: vec!["lead".into()],
+                body: "explicit steer".into(),
+                files: Vec::new(),
+                correlation_id: None,
+                metadata: None,
+                steer: None,
+                idempotency_key: "wf-k2-inject".into(),
+            },
+            SwarmBusyPolicy::Inject,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(injected, WorkflowKickoffOutcome::Posted(_)));
+
+    // 3. Attach a running workflow_steps row with `outputSchema`: member posts to
+    //    `"owner"` must conform to the JSON Schema in-turn.
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let run_id = ulid::Ulid::generate().to_string();
+    daimyo_store::workflows::upsert(
+        &mut conn,
+        h.org.as_str(),
+        "triage",
+        h.project.as_str(),
+        &json!({"project": h.project.as_str(), "input": {"schema": {"type": "object"}}, "steps": []}),
+        1,
+    )
+    .await
+    .unwrap();
+    daimyo_store::workflow_runs::insert(
+        &mut conn,
+        &daimyo_store::workflow_runs::NewWorkflowRun {
+            id: run_id.clone(),
+            org: h.org.as_str().to_owned(),
+            project: h.project.as_str().to_owned(),
+            workflow: "triage".to_owned(),
+            generation: 1,
+            input: json!({}),
+            deadline: None,
+            trigger: json!({"kind": "api"}),
+            principal: h.owner().sub(),
+            act: None,
+        },
+    )
+    .await
+    .unwrap();
+    daimyo_store::workflow_steps::insert(
+        &mut conn,
+        &daimyo_store::workflow_steps::NewWorkflowStep {
+            workflow_run_id: run_id.clone(),
+            org: h.org.as_str().to_owned(),
+            step_path: "steps.investigate".to_owned(),
+            step_id: "investigate".to_owned(),
+            step_type: "swarm".to_owned(),
+            input: Some(json!({
+                "swarmId": created.id.as_str(),
+                "kickoffSeq": 2,
+                "outputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["risk", "actionable"],
+                    "properties": {
+                        "risk": {"type": "string", "enum": ["low", "medium", "high"]},
+                        "actionable": {"type": "boolean"}
+                    }
+                }
+            })),
+            task_id: None,
+            approval_id: None,
+            timer_id: None,
+            swarm_id: Some(created.id.to_string()),
+            endpoint: None,
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let lead_p = h.member_principal(&created.id, "lead", lead_sid, "recon");
+
+    // Non-JSON prose to "owner" is rejected immediately with actionable error.
+    let prose_err = swarms
+        .post_message(
+            &lead_p,
+            &created.id,
+            &PostSwarmMessage {
+                to: vec!["owner".into()],
+                body: "RISK: low, looks fine".into(),
+                files: Vec::new(),
+                correlation_id: None,
+                metadata: None,
+                steer: None,
+                idempotency_key: "m-prose".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(prose_err.kind, ProblemKind::InvalidInput);
+
+    // Schema-violating JSON to "owner" is also rejected in-turn.
+    let schema_err = swarms
+        .post_message(
+            &lead_p,
+            &created.id,
+            &PostSwarmMessage {
+                to: vec!["owner".into()],
+                body: r#"{"risk":"invalid","actionable":false}"#.into(),
+                files: Vec::new(),
+                correlation_id: None,
+                metadata: None,
+                steer: None,
+                idempotency_key: "m-bad-schema".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(schema_err.kind, ProblemKind::InvalidInput);
+
+    // Conforming JSON to "owner" succeeds cleanly.
+    let valid_ok = swarms
+        .post_message(
+            &lead_p,
+            &created.id,
+            &PostSwarmMessage {
+                to: vec!["owner".into()],
+                body: r#"{"risk":"low","actionable":false}"#.into(),
+                files: Vec::new(),
+                correlation_id: None,
+                metadata: None,
+                steer: None,
+                idempotency_key: "m-valid".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_ok.deliveries[0].status, "owner_stream");
+}
+
+#[tokio::test]
+async fn provisional_session_spend_reconciliation_rolls_into_swarm_settled_spend() {
+    let h = SwarmHarness::new().await;
+    let swarms = h.swarms();
+
+    let created = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: Some(10.0),
+                member_turn_budget_usd: Some(2.0),
+                max_hops: Some(4),
+                max_members: None,
+                max_concurrent_sessions: None,
+                approvers: Vec::new(),
+                metadata: None,
+                members: vec![CreateSwarmMember {
+                    agent: AgentName::new("recon").unwrap(),
+                    operation: OperationName::new("say").unwrap(),
+                    endpoint: None,
+                    alias: Some("lead".into()),
+                    idle_ttl: None,
+                    turn_budget_usd: None,
+                    warm: true,
+                    reply_to: None,
+                    memory: Vec::new(),
+                    declared_memory: Vec::new(),
+                    idempotency_key: None,
+                }],
+                idempotency_key: "spend-rollup-swarm".into(),
+                key: None,
+                on_closed: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let lead_sid = &created.members[0].session_id;
+
+    // Post a kickoff and coalesce the pending delivery into a real swarm turn task.
+    let posted = swarms
+        .post_message(
+            &h.owner(),
+            &created.id,
+            &PostSwarmMessage {
+                to: vec!["lead".into()],
+                body: "check spend".into(),
+                files: Vec::new(),
+                correlation_id: None,
+                metadata: None,
+                steer: None,
+                idempotency_key: "spend-k1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(posted.deliveries[0].status, "queued");
+
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let lead_turn =
+        daimyo_engine::session::jobs::queue_completion_batch(&h.deps, &mut tx, lead_sid)
+            .await
+            .unwrap()
+            .expect("lead turn queued");
+    tx.commit().await.unwrap();
+    let task_id = lead_turn.id.clone();
+
+    // Seed an active model key grant on the member session, mark the turn
+    // succeeded with a provisional $0.00 ledger row, and point the session's
+    // spend reading at that turn (simulating LiteLLM not having flushed yet).
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    daimyo_store::grants::insert(
+        &mut conn,
+        h.org.as_str(),
+        &daimyo_store::grants::GrantRow {
+            id: ulid::Ulid::generate().to_string(),
+            workload: Workload::Session(lead_sid.clone()),
+            name: "llm".into(),
+            kind: "model".into(),
+            external_ref: Some("key-1".into()),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            revoked_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET state = 'succeeded', ended_at = now() WHERE id = $1")
+        .bind(task_id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let month = chrono::Datelike::with_day(&chrono::Utc::now().date_naive(), 1).unwrap();
+    daimyo_store::ledger::record(
+        &mut conn,
+        &daimyo_store::ledger::LedgerRow {
+            org: h.org.clone(),
+            project: h.project.clone(),
+            agent: "recon".into(),
+            task_id: task_id.clone(),
+            month,
+            usd: rust_decimal::Decimal::ZERO,
+            provisional: true,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE ledger SET recorded_at = now() - interval '2 minutes' WHERE task_id = $1")
+        .bind(task_id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    daimyo_store::sessions::set_spend_reading(
+        &mut conn,
+        lead_sid,
+        rust_decimal::Decimal::ZERO,
+        &daimyo_store::sessions::SpendReading {
+            usd: rust_decimal::Decimal::ZERO,
+            turn: Some(task_id),
+        },
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let before = swarms.get(&h.owner(), &created.id).await.unwrap();
+    assert!((before.settled_spend_usd - 0.0).abs() < 1e-6);
+
+    // LiteLLM flushes late spend ($1.75) after turn completion.
+    h.set_spend(1.75);
+    daimyo_engine::reconcile_provisional(&h.deps, 0).await;
+
+    let after = swarms.get(&h.owner(), &created.id).await.unwrap();
+    assert!(
+        (after.settled_spend_usd - 1.75).abs() < 1e-6,
+        "late provisional spend must roll into swarms.settled_spend_usd, got {}",
+        after.settled_spend_usd
+    );
+
+    // Re-running reconciliation is idempotent (no double counting).
+    daimyo_engine::reconcile_provisional(&h.deps, 0).await;
+    let after_repeat = swarms.get(&h.owner(), &created.id).await.unwrap();
+    assert!(
+        (after_repeat.settled_spend_usd - 1.75).abs() < 1e-6,
+        "repeat reconcile must not double-count, got {}",
+        after_repeat.settled_spend_usd
+    );
 }

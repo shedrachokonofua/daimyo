@@ -15,7 +15,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use daimyo_authz::{Action, AuthzRequest, Decision, Resource};
 use daimyo_config::resolve_endpoint;
-use daimyo_store::{agents, approvals, idempotency, session_jobs, sessions, swarms, tasks};
+use daimyo_store::{
+    agents, approvals, idempotency, session_jobs, sessions, swarms, tasks, workflow_steps,
+};
 use daimyo_types::crd::{AgentSpec, AgentTrust};
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, SwarmId, SwarmItemId,
@@ -25,7 +27,7 @@ use daimyo_types::jobs::JobKind;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::session::{
-    SessionClosedPolicy, SessionMissingPolicy, SessionState, validate_session_key,
+    SessionClosedPolicy, SessionMissingPolicy, SessionState, SwarmBusyPolicy, validate_session_key,
 };
 use daimyo_types::swarm::{
     DEFAULT_SWARM_ITEM_LEASE_SECS, DEFAULT_SWARM_MAX_HOPS, DEFAULT_SWARM_MAX_MEMBERS,
@@ -241,6 +243,18 @@ pub struct SwarmMemberView {
     /// When the member session closed, if closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// Outcome of [`Swarms::post_workflow_kickoff`] when posting a workflow `swarm`
+/// step kickoff into a potentially busy keyed swarm.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorkflowKickoffOutcome {
+    /// Kickoff message posted cleanly (or matched idempotently).
+    Posted(SwarmMessageResult),
+    /// Swarm is currently busy and `onBusy: queue` deferred this kickoff.
+    Busy,
+    /// Swarm is currently busy and `onBusy: drop` dropped this kickoff.
+    DroppedBusy,
 }
 
 /// API projection of a runtime `Swarm`.
@@ -994,6 +1008,35 @@ impl Swarms {
         id: &SwarmId,
         req: &PostSwarmMessage,
     ) -> Result<SwarmMessageResult, Problem> {
+        match self.post_message_inner(principal, id, req, None).await? {
+            WorkflowKickoffOutcome::Posted(res) => Ok(res),
+            WorkflowKickoffOutcome::Busy | WorkflowKickoffOutcome::DroppedBusy => {
+                unreachable!("non-workflow post_message never enforces SwarmBusyPolicy")
+            }
+        }
+    }
+
+    /// Posts a workflow `swarm` step kickoff message atomically under the swarm
+    /// row lock, enforcing `on_busy` against both active swarm turns and any
+    /// `running` `workflow_steps` row awaiting `id`.
+    pub async fn post_workflow_kickoff(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        req: &PostSwarmMessage,
+        on_busy: SwarmBusyPolicy,
+    ) -> Result<WorkflowKickoffOutcome, Problem> {
+        self.post_message_inner(principal, id, req, Some(on_busy))
+            .await
+    }
+
+    async fn post_message_inner(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        req: &PostSwarmMessage,
+        on_busy: Option<SwarmBusyPolicy>,
+    ) -> Result<WorkflowKickoffOutcome, Problem> {
         if req.body.trim().is_empty() {
             return Err(invalid("message body must not be empty"));
         }
@@ -1028,7 +1071,26 @@ impl Swarms {
             && let Ok(parsed) = serde_json::from_str::<SwarmMessageResult>(&existing)
         {
             tx.commit().await.map_err(unavailable)?;
-            return Ok(parsed);
+            return Ok(WorkflowKickoffOutcome::Posted(parsed));
+        }
+
+        if let Some(policy) = on_busy
+            && policy != SwarmBusyPolicy::Inject
+        {
+            let quiescent = swarms::is_quiescent(&mut tx, id)
+                .await
+                .map_err(unavailable)?;
+            let has_running_step = workflow_steps::has_running_for_swarm(&mut tx, id.as_str())
+                .await
+                .map_err(unavailable)?;
+            if !quiescent || has_running_step {
+                tx.commit().await.map_err(unavailable)?;
+                return Ok(match policy {
+                    SwarmBusyPolicy::Queue => WorkflowKickoffOutcome::Busy,
+                    SwarmBusyPolicy::Drop => WorkflowKickoffOutcome::DroppedBusy,
+                    SwarmBusyPolicy::Inject => unreachable!(),
+                });
+            }
         }
 
         let org = swarm.org().map_err(row_unreadable)?;
@@ -1059,6 +1121,18 @@ impl Swarms {
                     .ok_or_else(|| not_found_member(target))?;
                 targets.push((target.clone(), Some(member)));
             }
+        }
+
+        // Enforce active workflow `SwarmStep.outputSchema` on member replies
+        // addressed to `"owner"`, returning actionable schema errors in-turn so
+        // the agent can repair immediately without failing the workflow step.
+        if !is_owner
+            && unique_to.iter().any(|target| target == OWNER_ALIAS)
+            && let Some(schema) = workflow_steps::running_swarm_output_schema(&mut tx, id.as_str())
+                .await
+                .map_err(unavailable)?
+        {
+            validate_owner_message_schema(&req.body, &schema)?;
         }
 
         let msg_payload = json!({
@@ -1220,7 +1294,7 @@ impl Swarms {
             .map_err(unavailable)?;
         }
         tx.commit().await.map_err(unavailable)?;
-        Ok(result)
+        Ok(WorkflowKickoffOutcome::Posted(result))
     }
 
     /// Reads `swarm.message` events after `after_seq`.
@@ -1943,6 +2017,30 @@ pub(crate) async fn check_swarm_hot_cap(
             ))
             .with_extra("limit", json!("swarm_sessions"))
             .with_extra("retry_after", json!(5)));
+    }
+    Ok(())
+}
+
+/// Validates a member's `to: ["owner"]` message body against the active
+/// workflow `SwarmStep.outputSchema`.
+fn validate_owner_message_schema(body: &str, schema: &Value) -> Result<(), Problem> {
+    let parsed: Value = serde_json::from_str(body).map_err(|err| {
+        invalid(format!(
+            "message to \"owner\" must be raw JSON (no markdown fences) matching outputSchema: {err}"
+        ))
+    })?;
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|err| invalid(format!("invalid workflow swarm outputSchema: {err}")))?;
+    let problems: Vec<String> = validator
+        .iter_errors(&parsed)
+        .take(5)
+        .map(|err| format!("{}: {err}", err.instance_path()))
+        .collect();
+    if !problems.is_empty() {
+        return Err(invalid(format!(
+            "message to \"owner\" failed outputSchema validation: {}",
+            problems.join("; ")
+        )));
     }
     Ok(())
 }

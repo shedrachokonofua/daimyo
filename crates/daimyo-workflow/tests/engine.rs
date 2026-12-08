@@ -82,6 +82,8 @@ struct FakeInner {
     tasks: HashMap<String, FakeTask>,
     by_key: HashMap<String, String>,
     starts: Vec<String>,
+    /// Recorded task starts with full inputs: `(agent, operation, input)`.
+    start_inputs: Vec<(String, String, Value)>,
     /// Operations task admission refuses with `invalid-input`.
     refused: Vec<String>,
     /// Tasks canceled through [`TaskLauncher::cancel_task`].
@@ -101,6 +103,8 @@ struct FakeInner {
     missing_session_keys: std::collections::HashSet<String>,
     /// In-memory swarms started by workflow `swarm` steps (SPEC-0005 Stage 3).
     swarms: HashMap<String, FakeSwarm>,
+    /// Active keyed swarms: `key -> swarm_id`.
+    swarm_by_key: HashMap<String, String>,
     /// Swarm step starts keyed by idempotency key -> `(swarm_id, kickoff_seq)`.
     swarm_by_idem: HashMap<String, (String, i64)>,
     /// Recorded swarm step starts: `(principal_sub, key, prompt, to)`.
@@ -116,6 +120,7 @@ struct FakeInner {
 struct FakeSwarm {
     state: daimyo_types::swarm::SwarmState,
     quiescent: bool,
+    seq: i64,
     owner_messages: Vec<Value>,
     items: Vec<Value>,
     settled_spend_usd: f64,
@@ -138,6 +143,7 @@ impl FakeLauncher {
                 tasks: HashMap::new(),
                 by_key: HashMap::new(),
                 starts: Vec::new(),
+                start_inputs: Vec::new(),
                 refused: Vec::new(),
                 canceled: Vec::new(),
                 quota_full: false,
@@ -145,6 +151,7 @@ impl FakeLauncher {
                 session_turns: Vec::new(),
                 missing_session_keys: std::collections::HashSet::new(),
                 swarms: HashMap::new(),
+                swarm_by_key: HashMap::new(),
                 swarm_by_idem: HashMap::new(),
                 swarm_starts: Vec::new(),
                 closed_swarm_keys: std::collections::HashSet::new(),
@@ -188,6 +195,10 @@ impl FakeLauncher {
 
     fn starts(&self) -> Vec<String> {
         self.inner.lock().expect("lock").starts.clone()
+    }
+
+    fn start_inputs(&self) -> Vec<(String, String, Value)> {
+        self.inner.lock().expect("lock").start_inputs.clone()
     }
 
     /// Makes task admission refuse every start of an operation, as a 422.
@@ -325,6 +336,11 @@ impl TaskLauncher for FakeLauncher {
         inner
             .starts
             .push(format!("{} {}", req.operation, req.idempotency_key));
+        inner.start_inputs.push((
+            req.agent.to_string(),
+            req.operation.to_string(),
+            req.input.clone(),
+        ));
         Ok(TaskRef { id })
     }
 
@@ -432,14 +448,50 @@ impl TaskLauncher for FakeLauncher {
                     reason: "missing".to_owned(),
                 });
             }
+            if let Some(existing_id) = inner.swarm_by_key.get(key).cloned()
+                && let Some(existing) = inner.swarms.get_mut(&existing_id)
+                && existing.state == daimyo_types::swarm::SwarmState::Open
+            {
+                if !existing.quiescent {
+                    match req.on_busy {
+                        daimyo_types::session::SwarmBusyPolicy::Queue => {
+                            return Ok(daimyo_workflow::SwarmStepStartOutcome::Busy {
+                                swarm_id: existing_id.parse().expect("swarm id"),
+                            });
+                        }
+                        daimyo_types::session::SwarmBusyPolicy::Drop => {
+                            return Ok(daimyo_workflow::SwarmStepStartOutcome::Dropped {
+                                reason: "busy".to_owned(),
+                            });
+                        }
+                        daimyo_types::session::SwarmBusyPolicy::Inject => {}
+                    }
+                }
+                existing.quiescent = false;
+                existing.seq += 1;
+                let kickoff_seq = existing.seq;
+                inner
+                    .swarm_by_idem
+                    .insert(req.idempotency_key, (existing_id.clone(), kickoff_seq));
+                return Ok(daimyo_workflow::SwarmStepStartOutcome::Started(
+                    daimyo_workflow::SwarmStepRef {
+                        swarm_id: existing_id.parse().expect("swarm id"),
+                        kickoff_seq,
+                    },
+                ));
+            }
         }
         let swarm_id = daimyo_types::ids::SwarmId::generate();
         let kickoff_seq = 2;
+        if let Some(key) = &req.key {
+            inner.swarm_by_key.insert(key.clone(), swarm_id.to_string());
+        }
         inner.swarms.insert(
             swarm_id.to_string(),
             FakeSwarm {
                 state: daimyo_types::swarm::SwarmState::Open,
                 quiescent: false,
+                seq: kickoff_seq,
                 owner_messages: Vec::new(),
                 items: Vec::new(),
                 settled_spend_usd: 0.0,
@@ -459,17 +511,27 @@ impl TaskLauncher for FakeLauncher {
     async fn swarm_step_state(
         &self,
         swarm: &daimyo_types::ids::SwarmId,
-        _kickoff_seq: i64,
+        kickoff_seq: i64,
     ) -> Result<daimyo_workflow::SwarmStepSnapshot, Problem> {
         let inner = self.inner.lock().expect("lock");
         let existing = inner
             .swarms
             .get(swarm.as_str())
             .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
+        let owner_messages = existing
+            .owner_messages
+            .iter()
+            .filter(|msg| {
+                msg.get("seq")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|seq| seq > kickoff_seq)
+            })
+            .cloned()
+            .collect();
         Ok(daimyo_workflow::SwarmStepSnapshot {
             state: existing.state,
             quiescent: existing.quiescent,
-            owner_messages: existing.owner_messages.clone(),
+            owner_messages,
             items: existing.items.clone(),
             settled_spend_usd: existing.settled_spend_usd,
         })
@@ -3632,4 +3694,303 @@ async fn workflow_swarm_step_collects_owner_messages_and_handles_keyed_and_cance
         world.launcher.closed_swarms().contains(&cancel_swarm_id),
         "canceling workflow closes running ephemeral swarm"
     );
+}
+
+#[tokio::test]
+async fn nested_condition_steps_see_enclosing_branch_siblings() {
+    let world = World::new(&[
+        (
+            "siege/plan",
+            json!({"issue": 0, "summary": "clickhouse blip"}),
+        ),
+        ("siege/record", json!({"iid": 772})),
+        ("siege/notify", json!({"sent": true})),
+    ])
+    .await;
+
+    world
+        .mirror(
+            "nested-cond",
+            spec(json!([
+                {
+                    "id": "outer",
+                    "condition": "input.resolved",
+                    "then": [],
+                    "else": [
+                        agent("plan", "plan", "{\"signal\": input.signal}"),
+                        {
+                            "id": "record_gate",
+                            "condition": "steps.plan.output.issue > 0",
+                            "then": [],
+                            "else": [
+                                agent("record", "record", "{\"summary\": steps.plan.output.summary}"),
+                                {
+                                    "id": "notify_gate",
+                                    "condition": "steps.plan.output.summary == \"clickhouse blip\" && steps.record.output.iid == 772",
+                                    "then": [
+                                        agent("notify", "notify", "{\"iid\": steps.record.output.iid, \"summary\": steps.plan.output.summary}")
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ])),
+        )
+        .await;
+
+    let run_id = world
+        .start(
+            "nested-cond",
+            json!({"resolved": false, "signal": "ch-502"}),
+        )
+        .await;
+    let state = world.drain(&run_id, 16).await;
+    assert_eq!(state, WorkflowRunState::Succeeded);
+
+    let starts = world.launcher.start_inputs();
+    let record_call = starts
+        .iter()
+        .find(|(_, op, _)| op == "record")
+        .expect("record step ran");
+    assert_eq!(record_call.2, json!({"summary": "clickhouse blip"}));
+    let notify_call = starts
+        .iter()
+        .find(|(_, op, _)| op == "notify")
+        .expect("3-level nested notify step ran");
+    assert_eq!(
+        notify_call.2,
+        json!({"iid": 772, "summary": "clickhouse blip"})
+    );
+}
+
+#[tokio::test]
+async fn workflow_swarm_on_busy_queues_drops_and_isolates_turns() {
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "keyed-queue",
+            spec(json!([{
+                "id": "work",
+                "timeout": "5m",
+                "swarm": {
+                    "key": "'inc:' + input.id",
+                    "onBusy": "queue",
+                    "members": [{"agent": "siege", "operation": "chat", "alias": "lead"}],
+                    "to": ["lead"],
+                    "prompt": "input.msg"
+                }
+            }])),
+        )
+        .await;
+    world
+        .mirror(
+            "keyed-drop",
+            spec(json!([{
+                "id": "work",
+                "swarm": {
+                    "key": "'inc:' + input.id",
+                    "onBusy": "drop",
+                    "members": [{"agent": "siege", "operation": "chat", "alias": "lead"}],
+                    "to": ["lead"],
+                    "prompt": "input.msg"
+                }
+            }])),
+        )
+        .await;
+
+    // Run A acquires the keyed swarm.
+    let run_a = world
+        .start("keyed-queue", json!({"id": "42", "msg": "firing"}))
+        .await;
+    daimyo_workflow::advance_until_idle(&world.deps, &run_a)
+        .await
+        .expect("start run A");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let step_a = workflow_steps::list_by_run(&mut tx, &run_a)
+        .await
+        .expect("steps A")
+        .pop()
+        .unwrap();
+    assert_eq!(step_a.state, WorkflowStepState::Running);
+    let swarm_id = step_a.swarm_id.clone().expect("swarm id");
+    drop(tx);
+
+    // Run D (`onBusy: drop`) drops immediately without touching the active swarm.
+    let run_d = world
+        .start("keyed-drop", json!({"id": "42", "msg": "drop-me"}))
+        .await;
+    assert_eq!(world.drain(&run_d, 8).await, WorkflowRunState::Succeeded);
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let step_d = workflow_steps::list_by_run(&mut tx, &run_d)
+        .await
+        .expect("steps D")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        step_d.output,
+        Some(json!({"dropped": true, "reason": "busy"}))
+    );
+    drop(tx);
+
+    // Run B (`onBusy: queue`) stays Pending while Run A owns the swarm.
+    let run_b = world
+        .start("keyed-queue", json!({"id": "42", "msg": "resolved"}))
+        .await;
+    daimyo_workflow::advance_until_idle(&world.deps, &run_b)
+        .await
+        .expect("queue run B");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let step_b = workflow_steps::list_by_run(&mut tx, &run_b)
+        .await
+        .expect("steps B")
+        .pop()
+        .unwrap();
+    assert_eq!(step_b.state, WorkflowStepState::Pending);
+    assert_eq!(step_b.swarm_id.as_deref(), Some(swarm_id.as_str()));
+    drop(tx);
+
+    // Settle Run A's turn: Run A succeeds and automatically flags Run B for advance.
+    world.launcher.settle_swarm(
+        &swarm_id,
+        vec![json!({"seq": 3, "body": "firing-report"})],
+        vec![],
+        0.15,
+    );
+    assert_eq!(world.drain(&run_a, 8).await, WorkflowRunState::Succeeded);
+
+    // Advancing Run B now admits it onto the SAME swarm with a higher kickoff_seq.
+    daimyo_workflow::advance_until_idle(&world.deps, &run_b)
+        .await
+        .expect("admit run B");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let step_b = workflow_steps::list_by_run(&mut tx, &run_b)
+        .await
+        .expect("steps B admitted")
+        .pop()
+        .unwrap();
+    assert_eq!(step_b.state, WorkflowStepState::Running);
+    let kickoff_b = step_b.input.as_ref().unwrap()["kickoffSeq"]
+        .as_i64()
+        .unwrap();
+    drop(tx);
+
+    // Settle Run B's turn with a message strictly after kickoff_b; Run A and Run B stay isolated.
+    world.launcher.settle_swarm(
+        &swarm_id,
+        vec![
+            json!({"seq": 3, "body": "firing-report"}),
+            json!({"seq": kickoff_b + 1, "body": "resolved-verified"}),
+        ],
+        vec![],
+        0.22,
+    );
+    assert_eq!(world.drain(&run_b, 8).await, WorkflowRunState::Succeeded);
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let out_a = workflow_steps::list_by_run(&mut tx, &run_a).await.unwrap()[0]
+        .output
+        .clone()
+        .unwrap();
+    let out_b = workflow_steps::list_by_run(&mut tx, &run_b).await.unwrap()[0]
+        .output
+        .clone()
+        .unwrap();
+    assert_eq!(out_a["lastOwnerMessage"], "firing-report");
+    assert_eq!(out_b["lastOwnerMessage"], "resolved-verified");
+}
+
+#[tokio::test]
+async fn workflow_swarm_output_schema_parses_typed_result_and_rejects_invalid() {
+    let world = World::new(&[("siege/record", json!({"saved": true}))]).await;
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actionable", "risk"],
+        "properties": {
+            "actionable": {"type": "boolean"},
+            "risk": {"type": "string", "enum": ["low", "medium", "high"]}
+        }
+    });
+    world
+        .mirror(
+            "typed-swarm",
+            spec(json!([
+                {
+                    "id": "investigate",
+                    "swarm": {
+                        "members": [{"agent": "siege", "operation": "chat", "alias": "lead"}],
+                        "to": ["lead"],
+                        "prompt": "\"Diagnose\"",
+                        "outputSchema": schema
+                    }
+                },
+                {
+                    "id": "record",
+                    "agent": {
+                        "agent": "siege",
+                        "operation": "record",
+                        "input": "{\"actionable\": steps.investigate.output.result.actionable, \"risk\": steps.investigate.output.result.risk}"
+                    }
+                }
+            ])),
+        )
+        .await;
+
+    // 1. Valid JSON owner reply exposes typed `result` directly to downstream CEL.
+    let run_ok = world.start("typed-swarm", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &run_ok)
+        .await
+        .expect("start typed swarm");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let swarm_ok = workflow_steps::list_by_run(&mut tx, &run_ok).await.unwrap()[0]
+        .swarm_id
+        .clone()
+        .unwrap();
+    drop(tx);
+    assert!(
+        world
+            .launcher
+            .swarm_starts()
+            .last()
+            .unwrap()
+            .2
+            .contains("<output_schema>"),
+        "kickoff prompt embeds the outputSchema contract"
+    );
+    world.launcher.settle_swarm(
+        &swarm_ok,
+        vec![json!({"seq": 5, "body": "{\"actionable\": true, \"risk\": \"medium\"}"})],
+        vec![],
+        0.1,
+    );
+    assert_eq!(world.drain(&run_ok, 8).await, WorkflowRunState::Succeeded);
+    let rec = world
+        .launcher
+        .start_inputs()
+        .into_iter()
+        .find(|(_, op, _)| op == "record")
+        .expect("record step ran");
+    assert_eq!(rec.2, json!({"actionable": true, "risk": "medium"}));
+
+    // 2. Non-conforming owner reply fails the swarm step cleanly.
+    let run_bad = world.start("typed-swarm", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &run_bad)
+        .await
+        .expect("start invalid typed swarm");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let swarm_bad = workflow_steps::list_by_run(&mut tx, &run_bad)
+        .await
+        .unwrap()[0]
+        .swarm_id
+        .clone()
+        .unwrap();
+    drop(tx);
+    world.launcher.settle_swarm(
+        &swarm_bad,
+        vec![json!({"seq": 5, "body": "{\"actionable\": true, \"risk\": \"bogus\"}"})],
+        vec![],
+        0.05,
+    );
+    assert_eq!(world.drain(&run_bad, 8).await, WorkflowRunState::Failed);
 }

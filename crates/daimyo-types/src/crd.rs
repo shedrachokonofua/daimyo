@@ -3634,6 +3634,16 @@ impl WorkflowSpec {
         out
     }
 
+    /// Every `swarm.outputSchema` declared in the workflow graph, paired with
+    /// its role path for controller validation.
+    pub fn swarm_output_schemas(&self) -> Vec<(String, &Value)> {
+        let mut out = Vec::new();
+        for step in &self.steps {
+            step.collect_swarm_output_schemas(&format!("steps.{}", step.id), &mut out);
+        }
+        out
+    }
+
     /// Checks the graph shape: at least one step, unique ids among siblings,
     /// and `map`/`loop` limits that are usable (§11.1).
     ///
@@ -4047,6 +4057,48 @@ impl WorkflowStep {
         self.kind.collect_cel(path, out);
         if let Some(compensation) = &self.on_failure {
             compensation.collect_cel(&format!("{path}.onFailure"), out);
+        }
+    }
+
+    fn collect_swarm_output_schemas<'a>(&'a self, path: &str, out: &mut Vec<(String, &'a Value)>) {
+        match &self.kind {
+            StepKind::Swarm(swarm) => {
+                if let Some(schema) = &swarm.output_schema {
+                    out.push((format!("{path}.swarm.outputSchema"), &schema.0));
+                }
+            }
+            StepKind::Condition { then, r#else, .. } => {
+                for child in then {
+                    child.collect_swarm_output_schemas(&format!("{path}.then.{}", child.id), out);
+                }
+                for child in r#else {
+                    child.collect_swarm_output_schemas(&format!("{path}.else.{}", child.id), out);
+                }
+            }
+            StepKind::Parallel(step) => {
+                for (index, branch) in step.branches.iter().enumerate() {
+                    for child in branch {
+                        child.collect_swarm_output_schemas(
+                            &format!("{path}.parallel.branches[{index}].{}", child.id),
+                            out,
+                        );
+                    }
+                }
+            }
+            StepKind::Map(step) => {
+                for child in &step.steps {
+                    child.collect_swarm_output_schemas(&format!("{path}.map.{}", child.id), out);
+                }
+            }
+            StepKind::Loop(step) => {
+                for child in &step.steps {
+                    child.collect_swarm_output_schemas(&format!("{path}.loop.{}", child.id), out);
+                }
+            }
+            _ => {}
+        }
+        if let Some(compensation) = &self.on_failure {
+            compensation.collect_swarm_output_schemas(&format!("{path}.onFailure"), out);
         }
     }
 }
@@ -4554,6 +4606,10 @@ pub struct SwarmStep {
     /// `drop`, or `reject`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_closed: Option<crate::session::SessionClosedPolicy>,
+    /// Policy when `key` matches an active swarm that is currently busy
+    /// (`queue` default, `inject`, or `drop`). Requires `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_busy: Option<crate::session::SwarmBusyPolicy>,
     /// Swarm lifetime; defaults to `4h` (capped at `30d`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<Duration>,
@@ -4589,6 +4645,12 @@ pub struct SwarmStep {
     /// present) so keyed swarms remain open for follow-up triggers/steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_on_complete: Option<bool>,
+    /// Optional JSON Schema enforcing messages posted `to: ["owner"]`.
+    /// When set, `swarm_post(to=["owner"])` validates the JSON body in-turn so
+    /// the swarm can self-repair, and the settled step output exposes the
+    /// parsed value under `result`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<FreeformJson>,
 }
 
 fn validate_swarm_step(path: &str, step: &SwarmStep) -> Result<(), String> {
@@ -4596,6 +4658,16 @@ fn validate_swarm_step(path: &str, step: &SwarmStep) -> Result<(), String> {
     if drop_if_missing && step.key.is_none() {
         return Err(format!(
             "{path}.swarm.onMissing: drop requires `key` to be set"
+        ));
+    }
+    if step.on_busy.is_some() && step.key.is_none() {
+        return Err(format!("{path}.swarm.onBusy requires `key` to be set"));
+    }
+    if let Some(schema) = &step.output_schema
+        && !schema.0.is_object()
+    {
+        return Err(format!(
+            "{path}.swarm.outputSchema must be a JSON Schema object"
         ));
     }
     if step.members.is_empty() && !(step.key.is_some() && drop_if_missing) {

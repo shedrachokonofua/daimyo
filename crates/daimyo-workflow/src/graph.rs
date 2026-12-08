@@ -185,7 +185,7 @@ fn scope_for(
     // `file` branch).
     let mut levels = vec![(parent.clone().unwrap_or_default(), own_id.to_owned())];
     if let Some(parent) = parent.as_deref() {
-        for container in ancestor_containers(parent) {
+        for container in ancestor_containers(parent).into_iter().rev() {
             if container == "steps" {
                 continue;
             }
@@ -216,10 +216,11 @@ fn scope_for(
 
 /// Whether a path segment names structure rather than a step.
 fn is_structural(segment: &str) -> bool {
+    let base = split_segment(segment).0;
     matches!(
-        segment,
-        "onFailure" | "then" | "else" | "map" | "loop" | "parallel"
-    ) || segment.starts_with("branches[")
+        base,
+        "onFailure" | "then" | "else" | "map" | "loop" | "parallel" | "branches"
+    )
 }
 
 /// Ancestor container step paths of `path`, outermost first.
@@ -243,19 +244,14 @@ fn ancestor_containers(path: &str) -> Vec<String> {
 }
 
 fn strip_structural_tail(path: &str) -> String {
-    let segments = segments_of(path);
-    let mut acc = String::new();
-    for segment in segments {
-        if is_structural(segment) {
-            break;
-        }
-        acc = if acc.is_empty() {
-            segment.to_owned()
-        } else {
-            format!("{acc}.{segment}")
-        };
+    let mut segments = segments_of(path);
+    while segments
+        .last()
+        .is_some_and(|segment| is_structural(segment))
+    {
+        segments.pop();
     }
-    acc
+    segments.join(".")
 }
 
 fn segments_of(path: &str) -> Vec<&str> {
@@ -341,6 +337,13 @@ fn walk(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Walk, String> {
     let mut outputs = serde_json::Map::new();
+    let mut visible = scope
+        .steps
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    scope = scope.with_steps(Value::Object(visible.clone()));
     for step in list {
         let path = format!("{prefix}.{}", step.id);
         match step_status(&path, step, &scope, steps, now)? {
@@ -349,8 +352,9 @@ fn walk(
             }
             StepStatus::Running => return Ok(Walk::Blocked(Directive::Wait)),
             StepStatus::Succeeded { output, frame } => {
-                outputs.insert(step.id.clone(), output);
-                scope = scope.with_steps(Value::Object(outputs.clone()));
+                outputs.insert(step.id.clone(), output.clone());
+                visible.insert(step.id.clone(), output);
+                scope = scope.with_steps(Value::Object(visible.clone()));
                 if let Some(frame) = frame {
                     apply_frame_value(&mut scope, &frame);
                 }
@@ -368,12 +372,11 @@ fn walk(
                                 Walk::Blocked(Directive::Wait)
                             }
                             StepStatus::Succeeded { .. } => {
-                                outputs.insert(
-                                    step.id.clone(),
-                                    json!({"output": Value::Null, "state": "failed"}),
-                                );
+                                let failed = json!({"output": Value::Null, "state": "failed"});
+                                outputs.insert(step.id.clone(), failed.clone());
+                                visible.insert(step.id.clone(), failed);
                                 // Later steps still see every earlier output.
-                                scope = scope.with_steps(Value::Object(outputs.clone()));
+                                scope = scope.with_steps(Value::Object(visible.clone()));
                                 continue;
                             }
                             StepStatus::Failed { error } => Walk::Failed {
@@ -586,7 +589,6 @@ fn condition_status(
     if let Some(row) = steps.get(path) {
         apply_frame(&mut branch_scope, row);
     }
-    branch_scope = branch_scope.with_steps(Value::Object(serde_json::Map::new()));
     match walk(&format!("{path}.{label}"), branch, branch_scope, steps, now)? {
         Walk::Done(output) => Ok(StepStatus::Succeeded {
             output: json!({"output": output, "state": "succeeded"}),
@@ -665,7 +667,6 @@ fn map_status(
         let frame = json!({"item": item, "index": index});
         let mut child = scope.clone();
         apply_frame_value(&mut child, &frame);
-        child = child.with_steps(Value::Object(serde_json::Map::new()));
         match walk(&prefix, &map.steps, child, steps, now)? {
             Walk::Done(output) => outputs[index] = output,
             Walk::Failed { path, error } => {

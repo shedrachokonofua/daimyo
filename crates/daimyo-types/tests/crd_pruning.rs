@@ -470,6 +470,7 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             key: Some("'incident:' + input.id".to_owned()),
             on_missing: Some(daimyo_types::session::SessionMissingPolicy::Create),
             on_closed: Some(daimyo_types::session::SessionClosedPolicy::Recreate),
+            on_busy: Some(daimyo_types::session::SwarmBusyPolicy::Queue),
             ttl: Some(duration("2h")),
             budget_usd: Some(5.0),
             member_turn_budget_usd: Some(1.0),
@@ -491,6 +492,11 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             to: vec!["lead".to_owned()],
             prompt: "\"Investigate \" + input.id".to_owned(),
             close_on_complete: Some(false),
+            output_schema: Some(FreeformJson(serde_json::json!({
+                "type": "object",
+                "required": ["ok"],
+                "properties": {"ok": {"type": "boolean"}}
+            }))),
         }),
     ];
     if let Some(below) = depth.checked_sub(1) {
