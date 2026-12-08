@@ -260,10 +260,7 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
-    async fn task_objects(
-        &self,
-        namespace: &str,
-    ) -> Result<Vec<crate::TaskObject>, LaunchError> {
+    async fn task_objects(&self, namespace: &str) -> Result<Vec<crate::TaskObject>, LaunchError> {
         let mut out = Vec::new();
         for ((ns, name), task) in self.pvc_owners.lock().expect("fake backend lock").iter() {
             if ns == namespace {

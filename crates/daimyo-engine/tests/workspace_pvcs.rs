@@ -500,7 +500,10 @@ async fn pvc_session_attach_cold_grace_resume_compaction_thin_clone_and_close() 
         .expect("turn 2");
     harness.wait_turn_succeeded(&id, 2).await;
     let resumed_row = harness.row(&id).await;
-    assert_eq!(resumed_row.workspace_pvc.as_deref(), Some(pvc_name.as_str()));
+    assert_eq!(
+        resumed_row.workspace_pvc.as_deref(),
+        Some(pvc_name.as_str())
+    );
     assert_eq!(resumed_row.workspace_pvc_detached_at, None);
     assert_eq!(
         harness
@@ -665,7 +668,10 @@ async fn pvc_session_fork_protects_shared_snapshot_and_rewind_handles_both_modes
         &format!("fork-{child_id}"),
     );
     let child_row = harness.row(&child_id).await;
-    assert_eq!(child_row.workspace_snapshot.as_deref(), Some(fork_snap.as_str()));
+    assert_eq!(
+        child_row.workspace_snapshot.as_deref(),
+        Some(fork_snap.as_str())
+    );
     assert!(
         harness
             .backend
@@ -730,7 +736,10 @@ async fn pvc_session_fork_protects_shared_snapshot_and_rewind_handles_both_modes
 
     // Close parent and backdate ended_at past the reap margin: `reap_orphan_task_objects`
     // must NOT delete `fork_snap` while `child` still references it.
-    sessions.close(&principal, &parent_id).await.expect("close parent");
+    sessions
+        .close(&principal, &parent_id)
+        .await
+        .expect("close parent");
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     sqlx::query("UPDATE sessions SET ended_at = $2 WHERE id = $1")
         .bind(parent_id.as_str())
@@ -750,7 +759,10 @@ async fn pvc_session_fork_protects_shared_snapshot_and_rewind_handles_both_modes
     );
 
     // Once the child closes, its reference is gone and the orphan reaper can delete `fork_snap`.
-    sessions.close(&principal, &child_id).await.expect("close child");
+    sessions
+        .close(&principal, &child_id)
+        .await
+        .expect("close child");
     reap_orphan_task_objects(&harness.deps).await;
     assert!(
         !harness

@@ -660,7 +660,10 @@ fn bootstrap(
 
 fn bootstrap_list_argument(prefix: &str, list: &str, key: &str) -> [String; 2] {
     if list.len() > MAX_LIST_ARG_BYTES {
-        [format!("{prefix}-list-file"), format!("{FETCH_MOUNT}/{key}")]
+        [
+            format!("{prefix}-list-file"),
+            format!("{FETCH_MOUNT}/{key}"),
+        ]
     } else {
         [format!("{prefix}-list"), list.to_owned()]
     }

@@ -441,10 +441,8 @@ async fn warm_pool_matching_prefers_exact_org_class_then_wildcard_and_falls_back
     // Unmapped class returns None.
     assert_eq!(resolve_warm_pool(&warm_pools, &personal, "ci"), None);
 
-    let kube = kube::Client::try_from(kube::Config::new(
-        "http://127.0.0.1:1".parse().unwrap(),
-    ))
-    .unwrap();
+    let kube =
+        kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap())).unwrap();
     let backend = AgentSandboxBackend::new(
         kube,
         SandboxConfig {

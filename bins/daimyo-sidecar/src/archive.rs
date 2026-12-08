@@ -285,7 +285,7 @@ fn append_entry_in_dir<W: Write>(
             rustix::fs::readlinkat(parent_fd, leaf, Vec::new()).map_err(io::Error::from)?;
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::Symlink);
-        header.set_mode(u32::from(stat.st_mode) & 0o777);
+        header.set_mode(stat_mode_bits(stat.st_mode));
         header.set_mtime(u64::try_from(stat.st_mtime).unwrap_or(0));
         header.set_size(0);
         builder.append_link(
@@ -298,7 +298,7 @@ fn append_entry_in_dir<W: Write>(
     if kind == FileType::Directory {
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::Directory);
-        header.set_mode(u32::from(stat.st_mode) & 0o777);
+        header.set_mode(stat_mode_bits(stat.st_mode));
         header.set_mtime(u64::try_from(stat.st_mtime).unwrap_or(0));
         header.set_size(0);
         builder.append_data(&mut header, name, io::empty())?;
@@ -455,6 +455,10 @@ fn same_file_state(before: &std::fs::Metadata, after: &std::fs::Metadata) -> boo
         && before.ctime_nsec() == after.ctime_nsec()
 }
 
+fn stat_mode_bits(mode: impl Into<u32>) -> u32 {
+    mode.into() & 0o777
+}
+
 fn append_tree_at<W: Write>(
     builder: &mut tar::Builder<W>,
     dir_fd: &OwnedFd,
@@ -465,7 +469,7 @@ fn append_tree_at<W: Write>(
     let dir_stat = rustix::fs::fstat(dir_fd).map_err(io::Error::from)?;
     let mut dir_header = tar::Header::new_gnu();
     dir_header.set_entry_type(tar::EntryType::Directory);
-    dir_header.set_mode(u32::from(dir_stat.st_mode) & 0o777);
+    dir_header.set_mode(stat_mode_bits(dir_stat.st_mode));
     dir_header.set_mtime(u64::try_from(dir_stat.st_mtime).unwrap_or(0));
     dir_header.set_size(0);
     builder.append_data(&mut dir_header, name, io::empty())?;

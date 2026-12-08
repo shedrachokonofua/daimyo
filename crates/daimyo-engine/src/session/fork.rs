@@ -182,65 +182,64 @@ impl Sessions {
         let below_latest = i64::from(at_turn) < i64::from(latest);
         // When the parent uses a persistent block workspace PVC or compacted
         // VolumeSnapshot, clone via CSI VolumeSnapshot instead of S3 archives.
-        let fork_workspace_snapshot = if parent.workspace_pvc.is_some()
-            || parent.workspace_snapshot.is_some()
-        {
-            if below_latest {
-                if deps
-                    .cfg
-                    .workspace_pvc
-                    .as_ref()
-                    .is_some_and(|cfg| !cfg.snapshot_class.is_empty())
-                    && deps.backend.supports_workspace_pvc()
-                {
-                    Some(daimyo_launcher::workspace_snapshot_name(
-                        &daimyo_types::workload::Workload::Session(id.clone()),
-                        &format!("t{at_turn}"),
-                    ))
+        let fork_workspace_snapshot =
+            if parent.workspace_pvc.is_some() || parent.workspace_snapshot.is_some() {
+                if below_latest {
+                    if deps
+                        .cfg
+                        .workspace_pvc
+                        .as_ref()
+                        .is_some_and(|cfg| !cfg.snapshot_class.is_empty())
+                        && deps.backend.supports_workspace_pvc()
+                    {
+                        Some(daimyo_launcher::workspace_snapshot_name(
+                            &daimyo_types::workload::Workload::Session(id.clone()),
+                            &format!("t{at_turn}"),
+                        ))
+                    } else {
+                        None
+                    }
+                } else if let Some(parent_pvc) = &parent.workspace_pvc {
+                    if let Some(pvc_cfg) = deps
+                        .cfg
+                        .workspace_pvc
+                        .as_ref()
+                        .filter(|cfg| !cfg.snapshot_class.is_empty())
+                        && deps.backend.supports_workspace_pvc()
+                    {
+                        let parent_workload = daimyo_types::workload::Workload::Session(id.clone());
+                        let snap_name = daimyo_launcher::workspace_snapshot_name(
+                            &parent_workload,
+                            &format!("fork-{forked_id}"),
+                        );
+                        let target = daimyo_launcher::LaunchTarget {
+                            workload: parent_workload,
+                            org: org.clone(),
+                            project: project.clone(),
+                            agent: agent.clone(),
+                        };
+                        let namespace = daimyo_types::crd::tasks_namespace(&org);
+                        deps.backend
+                            .snapshot_workspace_pvc(
+                                &namespace,
+                                &target,
+                                parent_pvc,
+                                &snap_name,
+                                &pvc_cfg.snapshot_class,
+                                true,
+                            )
+                            .await
+                            .map_err(unavailable)?;
+                        Some(snap_name)
+                    } else {
+                        None
+                    }
                 } else {
-                    None
-                }
-            } else if let Some(parent_pvc) = &parent.workspace_pvc {
-                if let Some(pvc_cfg) = deps
-                    .cfg
-                    .workspace_pvc
-                    .as_ref()
-                    .filter(|cfg| !cfg.snapshot_class.is_empty())
-                    && deps.backend.supports_workspace_pvc()
-                {
-                    let parent_workload = daimyo_types::workload::Workload::Session(id.clone());
-                    let snap_name = daimyo_launcher::workspace_snapshot_name(
-                        &parent_workload,
-                        &format!("fork-{forked_id}"),
-                    );
-                    let target = daimyo_launcher::LaunchTarget {
-                        workload: parent_workload,
-                        org: org.clone(),
-                        project: project.clone(),
-                        agent: agent.clone(),
-                    };
-                    let namespace = daimyo_types::crd::tasks_namespace(&org);
-                    deps.backend
-                        .snapshot_workspace_pvc(
-                            &namespace,
-                            &target,
-                            parent_pvc,
-                            &snap_name,
-                            &pvc_cfg.snapshot_class,
-                            true,
-                        )
-                        .await
-                        .map_err(unavailable)?;
-                    Some(snap_name)
-                } else {
-                    None
+                    parent.workspace_snapshot.clone()
                 }
             } else {
-                parent.workspace_snapshot.clone()
-            }
-        } else {
-            None
-        };
+                None
+            };
         let parent_manifest = match parent_journal(deps, &parent, &parent_prefix).await {
             Ok(journal) => journal,
             // A fork at the latest turn (or backed by a CSI VolumeSnapshot)

@@ -59,7 +59,10 @@ impl WorkspaceCompactor {
         }
         match sweep_compactable_pvcs(deps, DEFAULT_COMPACTION_BATCH).await {
             Ok(0) => {}
-            Ok(compacted) => info!(compacted, "compacted cold workspace PVCs into VolumeSnapshots"),
+            Ok(compacted) => info!(
+                compacted,
+                "compacted cold workspace PVCs into VolumeSnapshots"
+            ),
             Err(error) => warn!(%error, "workspace PVC compaction sweep failed"),
         }
     }

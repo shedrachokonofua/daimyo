@@ -902,7 +902,8 @@ async fn labelled_task_objects_are_listed_and_deleted_without_a_handle() {
         ..Default::default()
     });
     let list = |api_version: &str, kind: &str, item: serde_json::Value| {
-        json!({"kind": kind, "apiVersion": api_version, "metadata": {}, "items": [item]}).to_string()
+        json!({"kind": kind, "apiVersion": api_version, "metadata": {}, "items": [item]})
+            .to_string()
     };
     let (client, mut seen) = recording(vec![
         Step::Body(StatusCode::OK, list("v1", "PodList", json!(failed))),
@@ -920,7 +921,11 @@ async fn labelled_task_objects_are_listed_and_deleted_without_a_handle() {
         ),
         Step::Body(
             StatusCode::OK,
-            list("snapshot.storage.k8s.io/v1", "VolumeSnapshotList", json!(snap)),
+            list(
+                "snapshot.storage.k8s.io/v1",
+                "VolumeSnapshotList",
+                json!(snap),
+            ),
         ),
         Step::Body(StatusCode::OK, status("Success", 200)),
         Step::Body(StatusCode::OK, status("Success", 200)),
@@ -940,7 +945,10 @@ async fn labelled_task_objects_are_listed_and_deleted_without_a_handle() {
         object(crate::TaskObjectKind::Pod, name.clone()),
         object(crate::TaskObjectKind::Secret, format!("{name}-grants")),
         object(crate::TaskObjectKind::ConfigMap, format!("{name}-config")),
-        object(crate::TaskObjectKind::PersistentVolumeClaim, pvc_name.clone()),
+        object(
+            crate::TaskObjectKind::PersistentVolumeClaim,
+            pvc_name.clone(),
+        ),
         object(crate::TaskObjectKind::VolumeSnapshot, snap_name.clone()),
     ];
     assert_eq!(found, expected);
@@ -951,14 +959,9 @@ async fn labelled_task_objects_are_listed_and_deleted_without_a_handle() {
             .unwrap();
     }
     let seen = paths(&mut seen, 10).await;
-    for (index, kind) in [
-        "pods",
-        "secrets",
-        "configmaps",
-        "persistentvolumeclaims",
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, kind) in ["pods", "secrets", "configmaps", "persistentvolumeclaims"]
+        .into_iter()
+        .enumerate()
     {
         assert!(
             seen[index].starts_with(&format!("GET /api/v1/namespaces/seven30-tasks/{kind}?"))
@@ -1125,9 +1128,7 @@ async fn workspace_pvc_and_volume_snapshot_lifecycle_hits_expected_k8s_apis() {
     assert!(seen[0].starts_with(&format!(
         "GET /api/v1/namespaces/seven30-tasks/persistentvolumeclaims/{claim}"
     )));
-    assert!(seen[1].starts_with(
-        "POST /api/v1/namespaces/seven30-tasks/persistentvolumeclaims?"
-    ));
+    assert!(seen[1].starts_with("POST /api/v1/namespaces/seven30-tasks/persistentvolumeclaims?"));
     assert!(seen[2].starts_with(
         "POST /apis/snapshot.storage.k8s.io/v1/namespaces/seven30-tasks/volumesnapshots?"
     ));

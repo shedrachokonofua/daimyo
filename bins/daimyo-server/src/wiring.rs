@@ -1361,7 +1361,8 @@ async fn sweep_loop(
     // Expired files are deleted on the same tick, under the same lock
     // (§11c.2): at most one replica sweeps either.
     let sweep_deps = deps.clone();
-    let compactor = Arc::new(daimyo_engine::session::workspace_compaction::WorkspaceCompactor::new());
+    let compactor =
+        Arc::new(daimyo_engine::session::workspace_compaction::WorkspaceCompactor::new());
     let on_sweep: daimyo_broker::SweepTick = Arc::new(move || {
         let deps = sweep_deps.clone();
         let compactor = compactor.clone();

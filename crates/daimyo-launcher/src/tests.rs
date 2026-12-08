@@ -1002,7 +1002,10 @@ fn the_workspace_restore_runs_before_the_file_inputs_are_fetched() {
     let pod = manifest::task_objects(&spec, &config()).pod;
     let init = pod.spec.unwrap().init_containers.unwrap();
     let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, vec![manifest::BOOTSTRAP_CONTAINER, SIDECAR_CONTAINER]);
+    assert_eq!(
+        names,
+        vec![manifest::BOOTSTRAP_CONTAINER, SIDECAR_CONTAINER]
+    );
     let cmd = init[0].command.as_ref().unwrap();
     assert!(cmd.iter().any(|arg| arg == "--restore-url"));
     assert!(cmd.iter().any(|arg| arg == "--inputs-list"));
@@ -1236,7 +1239,10 @@ fn a_pod_with_memory_mounts_fetches_and_mounts_the_stores() {
         .iter()
         .map(|container| container.name.as_str())
         .collect();
-    assert_eq!(names, vec![manifest::BOOTSTRAP_CONTAINER, SIDECAR_CONTAINER]);
+    assert_eq!(
+        names,
+        vec![manifest::BOOTSTRAP_CONTAINER, SIDECAR_CONTAINER]
+    );
 
     let boot = init
         .iter()
@@ -1245,11 +1251,16 @@ fn a_pod_with_memory_mounts_fetches_and_mounts_the_stores() {
     let command = boot.command.as_ref().expect("it runs the sidecar");
     assert_eq!(command[0], SIDECAR_BIN);
     assert_eq!(command[1], "bootstrap");
-    assert!(command.windows(2).any(|w| w == [
-        "--memory-list",
-        spec.memory_fetch.as_deref().expect("the fetch list")
-    ]));
-    assert!(command.windows(2).any(|w| w == ["--memory-dir", memory::MEMORY_ROOT]));
+    assert!(command.windows(2).any(|w| w
+        == [
+            "--memory-list",
+            spec.memory_fetch.as_deref().expect("the fetch list")
+        ]));
+    assert!(
+        command
+            .windows(2)
+            .any(|w| w == ["--memory-dir", memory::MEMORY_ROOT])
+    );
     // The bootstrap container writes workspace, spool, and every memory store.
     let mounts = boot.volume_mounts.as_ref().expect("it mounts the stores");
     assert_eq!(
@@ -1273,7 +1284,13 @@ fn a_pod_with_memory_mounts_fetches_and_mounts_the_stores() {
     let mut legacy = config();
     legacy.combined_bootstrap = false;
     let legacy_pod = manifest::task_objects(&spec, &legacy).pod;
-    let legacy_init = legacy_pod.spec.as_ref().unwrap().init_containers.as_ref().unwrap();
+    let legacy_init = legacy_pod
+        .spec
+        .as_ref()
+        .unwrap()
+        .init_containers
+        .as_ref()
+        .unwrap();
     let legacy_names: Vec<&str> = legacy_init.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
         legacy_names,
@@ -1904,12 +1921,18 @@ fn init_resources_match_agent_limits_with_sidecar_floor_and_zero_extra_quota() {
         .find(|c| c.name == "restore-workspace")
         .unwrap();
     let res = restore.resources.unwrap();
-    assert_eq!(res.requests.as_ref().unwrap()["cpu"], Quantity("50m".to_owned()));
+    assert_eq!(
+        res.requests.as_ref().unwrap()["cpu"],
+        Quantity("50m".to_owned())
+    );
     assert_eq!(
         res.requests.as_ref().unwrap()["memory"],
         Quantity("64Mi".to_owned())
     );
-    assert_eq!(res.limits.as_ref().unwrap()["cpu"], Quantity("4".to_owned()));
+    assert_eq!(
+        res.limits.as_ref().unwrap()["cpu"],
+        Quantity("4".to_owned())
+    );
     assert_eq!(
         res.limits.as_ref().unwrap()["memory"],
         Quantity("8Gi".to_owned())
@@ -1928,7 +1951,10 @@ fn init_resources_match_agent_limits_with_sidecar_floor_and_zero_extra_quota() {
         .find(|c| c.name == "restore-workspace")
         .unwrap();
     let res = restore.resources.unwrap();
-    assert_eq!(res.limits.as_ref().unwrap()["cpu"], Quantity("500m".to_owned()));
+    assert_eq!(
+        res.limits.as_ref().unwrap()["cpu"],
+        Quantity("500m".to_owned())
+    );
     assert_eq!(
         res.limits.as_ref().unwrap()["memory"],
         Quantity("256Mi".to_owned())
@@ -1947,7 +1973,10 @@ fn bootstrap_pod_manifest_combines_two_or_more_init_steps_and_sets_fast_probes()
         .init_containers
         .unwrap();
     assert_eq!(
-        single_init.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        single_init
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
         vec![manifest::INPUTS_CONTAINER, SIDECAR_CONTAINER]
     );
 
@@ -1957,27 +1986,45 @@ fn bootstrap_pod_manifest_combines_two_or_more_init_steps_and_sets_fast_probes()
         manifest: Url::parse("https://s3.example/journal/manifest.json").unwrap(),
         objects: vec![Url::parse("https://s3.example/journal/1.tar.zst").unwrap()],
     });
-    let pod = manifest::task_objects(&combined, &config()).pod.spec.unwrap();
+    let pod = manifest::task_objects(&combined, &config())
+        .pod
+        .spec
+        .unwrap();
     let init = pod.init_containers.unwrap();
     assert_eq!(
         init.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
         vec![manifest::BOOTSTRAP_CONTAINER, SIDECAR_CONTAINER]
     );
     let boot_cmd = init[0].command.as_ref().unwrap();
-    assert!(boot_cmd.windows(2).any(|w| w == [
-        "--journal-manifest",
-        "https://s3.example/journal/manifest.json"
-    ]));
-    assert!(boot_cmd.windows(2).any(|w| w == [
-        "--journal-object",
-        "https://s3.example/journal/1.tar.zst"
-    ]));
+    assert!(boot_cmd.windows(2).any(|w| w
+        == [
+            "--journal-manifest",
+            "https://s3.example/journal/manifest.json"
+        ]));
+    assert!(
+        boot_cmd
+            .windows(2)
+            .any(|w| w == ["--journal-object", "https://s3.example/journal/1.tar.zst"])
+    );
     let sidecar = &init[1];
-    assert_eq!(sidecar.readiness_probe.as_ref().unwrap().period_seconds, Some(1));
-    assert_eq!(sidecar.startup_probe.as_ref().unwrap().period_seconds, Some(1));
-    assert_eq!(sidecar.startup_probe.as_ref().unwrap().failure_threshold, Some(30));
     assert_eq!(
-        pod.containers[0].readiness_probe.as_ref().unwrap().period_seconds,
+        sidecar.readiness_probe.as_ref().unwrap().period_seconds,
+        Some(1)
+    );
+    assert_eq!(
+        sidecar.startup_probe.as_ref().unwrap().period_seconds,
+        Some(1)
+    );
+    assert_eq!(
+        sidecar.startup_probe.as_ref().unwrap().failure_threshold,
+        Some(30)
+    );
+    assert_eq!(
+        pod.containers[0]
+            .readiness_probe
+            .as_ref()
+            .unwrap()
+            .period_seconds,
         Some(1)
     );
 }
@@ -2017,10 +2064,7 @@ fn workspace_pvc_manifest_renders_claim_volume_and_snapshot_datasource() {
         Some(&snap),
     );
     assert_eq!(pvc.metadata.name.as_deref(), Some(claim.as_str()));
-    assert_eq!(
-        pvc.metadata.labels.as_ref().unwrap()[LABEL_TASK],
-        TASK
-    );
+    assert_eq!(pvc.metadata.labels.as_ref().unwrap()[LABEL_TASK], TASK);
     let pvc_spec = pvc.spec.unwrap();
     assert_eq!(pvc_spec.storage_class_name.as_deref(), Some("ceph-rbd"));
     assert_eq!(
@@ -2048,6 +2092,12 @@ fn workspace_pvc_manifest_renders_claim_volume_and_snapshot_datasource() {
     assert_eq!(vs_json["kind"], "VolumeSnapshot");
     assert_eq!(vs_json["metadata"]["name"], snap);
     assert_eq!(vs_json["metadata"]["labels"][LABEL_TASK], TASK);
-    assert_eq!(vs_json["spec"]["source"]["persistentVolumeClaimName"], claim);
-    assert_eq!(vs_json["spec"]["volumeSnapshotClassName"], "ceph-rbd-snapshot");
+    assert_eq!(
+        vs_json["spec"]["source"]["persistentVolumeClaimName"],
+        claim
+    );
+    assert_eq!(
+        vs_json["spec"]["volumeSnapshotClassName"],
+        "ceph-rbd-snapshot"
+    );
 }

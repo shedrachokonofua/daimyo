@@ -213,9 +213,7 @@ impl Sessions {
         // or goes cold when nothing is queued. A pod that is live again —
         // a turn ran to completion, a warm relaunch won the race — refuses
         // the rewind with nothing changed.
-        let current = sessions::get(&mut tx, id)
-            .await
-            .map_err(unavailable)?;
+        let current = sessions::get(&mut tx, id).await.map_err(unavailable)?;
         let pod = current
             .as_ref()
             .and_then(|current| current.pod_handle.clone());

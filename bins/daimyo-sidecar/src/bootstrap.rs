@@ -228,7 +228,8 @@ mod tests {
 
     #[tokio::test]
     async fn bootstrap_runs_restore_memory_and_inputs_in_one_invocation() {
-        let base = std::env::temp_dir().join(format!("daimyo-bootstrap-{}", ulid::Ulid::generate()));
+        let base =
+            std::env::temp_dir().join(format!("daimyo-bootstrap-{}", ulid::Ulid::generate()));
         let src = base.join("src");
         let spool = base.join("spool");
         let ws = base.join("ws");
@@ -245,8 +246,12 @@ mod tests {
             ("/mem.md".to_owned(), b"remember this".to_vec()),
             ("/in.txt".to_owned(), b"turn input".to_vec()),
         ]);
-        let mem_list = serde_json::json!([{"url": format!("{origin}/mem.md"), "path": "notes/a.md"}]).to_string();
-        let in_list = serde_json::json!([{"url": format!("{origin}/in.txt"), "path": "prompt.txt"}]).to_string();
+        let mem_list =
+            serde_json::json!([{"url": format!("{origin}/mem.md"), "path": "notes/a.md"}])
+                .to_string();
+        let in_list =
+            serde_json::json!([{"url": format!("{origin}/in.txt"), "path": "prompt.txt"}])
+                .to_string();
 
         bootstrap_command(&[
             "--restore-url".to_owned(),
@@ -266,9 +271,18 @@ mod tests {
         .unwrap();
 
         server.join().unwrap();
-        assert_eq!(std::fs::read(ws.join("repo.txt")).unwrap(), b"from-snapshot");
-        assert_eq!(std::fs::read(mem.join("notes/a.md")).unwrap(), b"remember this");
-        assert_eq!(std::fs::read(inputs_dir.join("prompt.txt")).unwrap(), b"turn input");
+        assert_eq!(
+            std::fs::read(ws.join("repo.txt")).unwrap(),
+            b"from-snapshot"
+        );
+        assert_eq!(
+            std::fs::read(mem.join("notes/a.md")).unwrap(),
+            b"remember this"
+        );
+        assert_eq!(
+            std::fs::read(inputs_dir.join("prompt.txt")).unwrap(),
+            b"turn input"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -9,8 +9,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
 use kube::api::{
-    ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams, PostParams,
-    ResourceExt,
+    ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams, PostParams, ResourceExt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -291,8 +290,7 @@ impl AgentSandboxBackend {
         // warm-pool pods whose generated names differ from `sandbox_name`).
         let by_label = pods
             .list(
-                &ListParams::default()
-                    .labels(&format!("{}={sandbox_id}", manifest::LABEL_SANDBOX)),
+                &ListParams::default().labels(&format!("{}={sandbox_id}", manifest::LABEL_SANDBOX)),
             )
             .await?;
         for pod in &by_label.items {
@@ -471,7 +469,11 @@ impl SandboxBackend for AgentSandboxBackend {
     }
 
     async fn delete_claim(&self, org: &OrgName, name: &str) -> Result<()> {
-        match self.claims(org).delete(name, &DeleteParams::default()).await {
+        match self
+            .claims(org)
+            .delete(name, &DeleteParams::default())
+            .await
+        {
             Ok(_) => Ok(()),
             Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
             Err(err) => Err(err.into()),
