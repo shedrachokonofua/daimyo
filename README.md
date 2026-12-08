@@ -29,8 +29,8 @@ Daimyo scales cleanly across three execution shapes — all persisted in Postgre
 - **Sessions as virtual actors:** Address long-lived agents by stable logical key (`incident:talos-psi`, `pr:42`) with serialized single-turn mailboxes, durable live mid-turn steering, `fork`/`rewind`, transparent hibernation to S3 at zero idle compute, and self-scheduled durable alarms that wake a sleeping actor hours or days later.
 - **Runtime swarms:** Spin up dynamic groups of specialist sessions under a single spend ceiling, TTL, causal hop limit, concurrency cap, and atomic `:close` — communicating through an addressed message log with server-verified authorship and coordinating over a self-healing CAS work-item ledger with DAG dependencies and expiring leases.
 
-### 3. Memory built on the Bitter Lesson, not brittle RAG pipelines
-Instead of hiding history behind opaque vector dumps, Daimyo separates **curated working memory** from **full execution traces** and gives agents progressive tools to inspect both:
+### 3. Curated working memory paired with SQL-queryable execution recall
+Instead of hiding history behind opaque RAG dumps, Daimyo separates **curated working memory** from **full execution traces** and gives agents progressive tools to inspect both:
 - **Attachable working stores (L0/L1):** Versioned Markdown stores with explicit ownership (personal vs shared team handbooks), attached per task, session, or swarm member with `read`/`write` access, per-attachment instructions, optimistic CAS patching, and domain-agnostic background upkeep (observer, dreamer, checker).
 - **SQL-queryable execution recall (L2):** Every finished turn and structured tool call/result is scrubbed of secrets and indexed in PostgreSQL. Agents start light (`recall_list` → `recall_read` → `recall_search`) and escalate to `recall_query` — a `sqlparser`-validated read-only Postgres `SELECT` combining GIN full-text search, `pg_trgm` fuzzy/ID matching, `pgvector` semantic similarity, joins, and window functions across their authorized history.
 
