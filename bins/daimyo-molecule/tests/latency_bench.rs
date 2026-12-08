@@ -354,6 +354,7 @@ async fn benchmark_orion_molecule_fresh_resumed_and_hot_latency() {
         spawn_max_concurrency: 4,
         drain_timeout_secs: 150,
         max_run_disk_bytes: 0,
+        max_total_memory_bytes: 0,
         mounts: Vec::new(),
         cache: Default::default(),
     };

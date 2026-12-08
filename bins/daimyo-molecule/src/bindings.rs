@@ -1016,9 +1016,17 @@ impl McpTools {
                 .is_empty()
     }
 
+    /// Sets the shared workload/runner memory ledger enforced on Code Mode
+    /// (`js.wasm`) executions during this turn.
+    pub fn set_memory_budget(&self, budget: Option<molecule_host::limits::SharedMemoryBudget>) {
+        self.inner.set_memory_budget(budget);
+    }
+
     /// Clears per-turn hooks when a turn ends so closed channels are dropped.
     pub fn clear_turn_context(&self) {
         self.set_turn_context(None, None, None, None);
+        self.inner.set_memory_budget(None);
+        self.inner.set_job_identity(None);
         *self
             .turn_parent_task
             .lock()
@@ -2952,7 +2960,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failing_call_drops_the_shared_entry() {
+    async fn a_failing_call_preserves_the_shared_entry() {
         bounded(async {
             use std::sync::atomic::Ordering::SeqCst;
             let (fake, url) = fake_mcp("search", std::time::Duration::ZERO).await;
@@ -2969,11 +2977,13 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert!(cache.is_empty());
+            // A transient tool call failure must not evict the runner-wide tool
+            // catalog for other sessions; a failing list still drops it below.
+            assert_eq!(cache.len(), 1);
 
             let second = session(&url, "second", scope, &cache);
             assert_eq!(names(&second.granted().await), ["mcp__web__search"]);
-            assert_eq!(FakeMcp::count(&fake.lists), 2);
+            assert_eq!(FakeMcp::count(&fake.lists), 1);
         })
         .await;
     }

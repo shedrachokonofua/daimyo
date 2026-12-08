@@ -156,6 +156,7 @@ RUN cargo build --release --bin daimyo-molecule \
 FROM builder-molecule AS precompiled-components
 COPY --from=components /molecule/target/components/ /opt/molecule/components/
 RUN /src/target/release/daimyo-molecule --precompile /opt/molecule/components \
+    && find /opt/molecule/components -name '*.cwasm' -exec chmod 0644 {} + \
     && ls -la /opt/molecule/components /opt/molecule/components/agents
 
 # ---------------------------------------------------------------------------

@@ -915,6 +915,9 @@ pub struct Shared {
     pub cooldowns: Arc<ModelCooldowns>,
     /// Runner-wide Prometheus metrics collectors.
     pub metrics: Arc<RunnerMetrics>,
+    /// Optional runner-wide WebAssembly memory ledger shared across all runs,
+    /// subagents, commands, and Code Mode scripts.
+    pub memory_budget: Option<molecule_host::limits::SharedMemoryBudget>,
 }
 
 type SteerReceipt = watch::Receiver<Option<(bool, bool)>>;
@@ -2740,6 +2743,12 @@ impl Turn {
             epoch_deadline: remaining,
             memory_bytes,
         };
+        let workload_budget = match &run.shared.memory_budget {
+            Some(parent) => {
+                molecule_host::limits::SharedMemoryBudget::with_parent(memory_bytes, parent.clone())
+            }
+            None => molecule_host::limits::SharedMemoryBudget::new(memory_bytes),
+        };
         let policy: Arc<dyn molecule_host::hooks::PolicyHook> =
             Arc::new(Policy::new(run.grants.clone(), control.clone()));
         let control_source: Arc<dyn molecule_host::hooks::ControlSource> =
@@ -2775,6 +2784,7 @@ impl Turn {
             code_mode,
             Some(elicitation_cb),
         );
+        run.mcp.set_memory_budget(Some(workload_budget.clone()));
         run.mcp.set_turn_extras(
             message.task.id.to_string(),
             turn_cancel.clone(),
@@ -2849,6 +2859,7 @@ impl Turn {
                 } else {
                     ActionSpace::Bash
                 },
+                shell_enabled: run.doc.tools.bash.enabled(),
                 limits: AgentLimits {
                     max_turns: effective.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
                     deadline_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
@@ -2902,6 +2913,8 @@ impl Turn {
         };
         let mut config = HostConfig::new(run.shared.registry.clone())
             .limits(limits)
+            .memory_budget(workload_budget)
+            .shell_enabled(run.doc.tools.bash.enabled())
             .model_provider(Arc::new(TimedModel {
                 inner: model_inner,
                 started,
@@ -4535,6 +4548,7 @@ mod tests {
             model_limits: Arc::default(),
             cooldowns: Arc::default(),
             metrics: Arc::default(),
+            memory_budget: None,
         };
         let run = Arc::new(
             Run::new(

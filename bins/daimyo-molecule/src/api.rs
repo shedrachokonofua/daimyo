@@ -659,6 +659,7 @@ mod tests {
             spawn_max_concurrency: 4,
             drain_timeout_secs: 10,
             max_run_disk_bytes: 0,
+            max_total_memory_bytes: 0,
             mounts: Vec::new(),
             cache: CacheConfig::default(),
         };

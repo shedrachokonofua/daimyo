@@ -2725,14 +2725,21 @@ mod tests {
         })
         .await;
         refused(|spec| {
-            spec.harness.as_mut().unwrap().tools.bash =
-                daimyo_types::tool_policy::HarnessTool::Toggle(false);
-        })
-        .await;
-        refused(|spec| {
             spec.harness.as_mut().unwrap().image = Some(format!("custom@{DIGEST}"));
         })
         .await;
+        // Disabling `tools.bash` is supported on Molecule (enforced natively
+        // via `shell_enabled: false` in the host and guest agent).
+        let mut no_bash = molecule_agent();
+        no_bash.harness.as_mut().unwrap().tools.bash =
+            daimyo_types::tool_policy::HarnessTool::Toggle(false);
+        let compiled = compile_molecule(&no_bash)
+            .await
+            .expect("bash=false allowed");
+        assert_eq!(
+            compiled.config_contents["harness"]["tools"]["bash"],
+            json!(false)
+        );
         refused(|spec| {
             spec.grants.push(
                 serde_json::from_value(json!({

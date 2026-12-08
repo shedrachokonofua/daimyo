@@ -184,6 +184,11 @@ impl Pool {
         let tls = daimyo_sidecar::proxy::tls_config(None)?;
         let files_client = daimyo_sidecar::proxy::Clients::new(tls).files;
         let metrics = Arc::new(RunnerMetrics::new());
+        let memory_budget = (config.max_total_memory_bytes > 0).then(|| {
+            molecule_host::limits::SharedMemoryBudget::new(
+                usize::try_from(config.max_total_memory_bytes).unwrap_or(usize::MAX),
+            )
+        });
         Ok(Self {
             boot_id: ulid::Ulid::generate().to_string(),
             shared: Shared {
@@ -200,6 +205,7 @@ impl Pool {
                 model_limits: Arc::default(),
                 cooldowns: Arc::new(ModelCooldowns::new()),
                 metrics,
+                memory_budget,
             },
             agents,
             runs_dir: config.runs.clone(),
@@ -1835,6 +1841,7 @@ mod tests {
             spawn_max_concurrency: 4,
             drain_timeout_secs: 10,
             max_run_disk_bytes,
+            max_total_memory_bytes: 0,
             mounts: Vec::new(),
             cache: CacheConfig::default(),
         };

@@ -491,12 +491,6 @@ fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String>
     if harness.tools.web.enabled() {
         refused.push("has no web tools; grant an MCP server instead of tools.web".to_owned());
     }
-    if !harness.tools.bash.enabled() {
-        refused.push(
-            "needs tools.bash: bash is its base tool (a deny policy still refuses calls)"
-                .to_owned(),
-        );
-    }
     for grant in &agent.grants {
         let kind = if grant.kubernetes.is_some() {
             Some("kubernetes")

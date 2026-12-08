@@ -53,6 +53,11 @@ pub struct RunnerConfig {
     /// Per-run disk usage cap in bytes (`0` disables per-run disk eviction).
     #[serde(default = "default_max_run_disk_bytes")]
     pub max_run_disk_bytes: u64,
+    /// Runner-wide WebAssembly memory ceiling in bytes across all active runs,
+    /// subagents, and commands (`0` disables the runner-wide cap while still
+    /// enforcing each run's individual memory limit).
+    #[serde(default = "default_max_total_memory_bytes")]
+    pub max_total_memory_bytes: u64,
 }
 
 /// Default SIGTERM graceful drain timeout (150 s, inside a 180 s pod termination grace).
@@ -60,6 +65,10 @@ pub const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 150;
 
 /// Default maximum disk usage per active run before eviction (4 GiB).
 pub const DEFAULT_MAX_RUN_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default runner-wide WebAssembly memory ceiling (6 GiB, leaving headroom inside
+/// an 8 GiB Kata microVM for host runtime, Wasmtime code maps, and OS buffers).
+pub const DEFAULT_MAX_TOTAL_MEMORY_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
 /// Default maximum total size for cached session workspaces (4 GiB).
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -159,6 +168,10 @@ fn default_drain_timeout_secs() -> u64 {
 
 fn default_max_run_disk_bytes() -> u64 {
     DEFAULT_MAX_RUN_DISK_BYTES
+}
+
+fn default_max_total_memory_bytes() -> u64 {
+    DEFAULT_MAX_TOTAL_MEMORY_BYTES
 }
 
 impl RunnerConfig {
