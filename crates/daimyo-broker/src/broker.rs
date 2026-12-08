@@ -275,8 +275,8 @@ impl Broker {
 
     /// The Git host a `git` grant points at: the org's `spec.git.baseUrl`, else
     /// the configured default (Q2).
-    async fn git_upstream(&self, conn: &mut PgConnection, org: &OrgName) -> Result<Url> {
-        if let Some(base) = org_git_base_url(conn, org).await? {
+    fn git_upstream_from_row(&self, org_row: Option<&daimyo_store::orgs::OrgRow>) -> Result<Url> {
+        if let Some(base) = org_git_base_url_from_row(org_row)? {
             return Ok(base);
         }
         Ok(self.cfg.git_upstream.clone())
@@ -361,42 +361,60 @@ impl Broker {
                 "Kubernetes grant requires the task grants Secret binding".into(),
             ));
         }
-        let mut conn = store.engine_conn().await?;
-        check_grants(&mut conn, &context.org, grants).await?;
-        drop(conn);
-        let mut recorder = Recorder::new(context);
+        // Fetch org + revision metadata once on a single Postgres connection
+        // before validating grants or issuing any external RPCs.
+        let meta = {
+            let mut conn = store.engine_conn().await?;
+            let org_row = daimyo_store::orgs::get(&mut conn, context.org.as_str()).await?;
+            let rev_row = daimyo_store::revisions::get(
+                &mut conn,
+                context.org.as_str(),
+                context.agent.as_str(),
+                context.revision.as_str(),
+            )
+            .await?;
+            drop(conn);
+            MintMetadata { org_row, rev_row }
+        };
+        check_grants_with_org(meta.org_row.as_ref(), &context.org, grants)?;
+        let recorder = Recorder::new(context);
         match self
             .mint_recorded(
-                store,
-                context,
-                owner,
-                grants,
-                operation,
-                act,
-                &mut recorder,
-                binding,
+                store, context, owner, grants, operation, act, &recorder, binding, &meta,
             )
             .await
         {
             Ok(issued) => {
                 let assembled = async {
-                    let mut conn = store.engine_conn().await?;
-                    let policies = self.tool_policies(&mut conn, context, &issued).await?;
+                    let policies = self.tool_policies_from_meta(&meta, context, &issued)?;
                     let mut file = GrantsFile::new(context.workload.clone(), issued);
                     file.agent_call_limits = self.cfg.agent_call_limits;
-                    file.calls =
-                        resolve_calls(&mut conn, context, self.cfg.call_deadline_default).await;
+                    let declared_calls = revision_calls(meta.rev_row.as_ref(), context);
+                    if !declared_calls.is_empty() {
+                        let mut conn = store.engine_conn().await?;
+                        file.calls = resolve_declared_calls(
+                            &mut conn,
+                            context,
+                            declared_calls,
+                            self.cfg.call_deadline_default,
+                        )
+                        .await;
+                    }
                     // A background call is a session job (§11a.9): the sidecar
                     // offers it only to a session whose revision enabled background
                     // jobs and that has callees to start.
                     file.background_calls = context.session.is_some()
                         && !file.calls.is_empty()
-                        && background_jobs_enabled(&mut conn, context).await?;
+                        && background_jobs_enabled_from_row(meta.rev_row.as_ref());
                     // Durable session alarms (SPEC-0005 Stage 2) are granted to
                     // non-external session workloads so they can sleep cold and
                     // wake themselves later.
                     file.session_alarms = context.session.is_some()
                         && context.trust != daimyo_types::crd::AgentTrust::External;
+                    // Permitted SandboxClass names for non-external workloads (WS-9).
+                    if context.trust != daimyo_types::crd::AgentTrust::External {
+                        file.sandboxes = revision_sandboxes(meta.rev_row.as_ref(), context)?;
+                    }
                     // The policy block is what makes the sidecar enforce tool
                     // permissions at all: without it, only the bare allowlists
                     // apply and no `ask` or `deny` is honoured (§9.4).
@@ -449,8 +467,26 @@ impl Broker {
         context: &MintContext,
         issued: &[IssuedGrant],
     ) -> Result<Option<ToolPolicies>> {
-        let org = org_tool_policies(conn, &context.org).await?;
-        let harness = revision_tool_policies(conn, context).await?;
+        let org_row = daimyo_store::orgs::get(conn, context.org.as_str()).await?;
+        let rev_row = daimyo_store::revisions::get(
+            conn,
+            context.org.as_str(),
+            context.agent.as_str(),
+            context.revision.as_str(),
+        )
+        .await?;
+        let meta = MintMetadata { org_row, rev_row };
+        self.tool_policies_from_meta(&meta, context, issued)
+    }
+
+    fn tool_policies_from_meta(
+        &self,
+        meta: &MintMetadata,
+        context: &MintContext,
+        issued: &[IssuedGrant],
+    ) -> Result<Option<ToolPolicies>> {
+        let org = org_tool_policies_from_row(meta.org_row.as_ref(), &context.org)?;
+        let harness = revision_tool_policies_from_row(meta.rev_row.as_ref(), context)?;
         if !carries_policy_block(&org, &harness, issued) {
             return Ok(None);
         }
@@ -469,8 +505,9 @@ impl Broker {
         }))
     }
 
-    /// Mints every grant, recording each credential through `recorder` the
-    /// moment it exists.
+    /// Mints every grant concurrently, recording each credential through
+    /// `recorder` the moment it exists and awaiting all sibling futures so
+    /// partial failures roll back every created external credential cleanly.
     #[allow(clippy::too_many_arguments)]
     async fn mint_recorded(
         &self,
@@ -480,233 +517,250 @@ impl Broker {
         grants: &[GrantSpec],
         operation: &OperationName,
         act: Option<Actor>,
-        recorder: &mut Recorder,
+        recorder: &Recorder,
         binding: Option<&SecretBinding>,
+        meta: &MintMetadata,
     ) -> Result<Vec<IssuedGrant>> {
-        let mut issued = Vec::with_capacity(grants.len() + 1);
-        let mut git_identity = None;
-        for spec in grants {
-            match (
-                &spec.model,
-                &spec.git,
-                &spec.http,
-                &spec.mcp,
-                &spec.s3,
-                &spec.tunnel,
-                &spec.kubernetes,
-            ) {
-                (Some(model), None, None, None, None, None, None) => {
-                    let (shared_user, team_id) = {
-                        let mut conn = store.engine_conn().await?;
-                        (
-                            session_model_budget(&mut conn, context).await?,
-                            org_litellm_team(&mut conn, &context.org).await?,
-                        )
-                    };
-                    let models = match &context.narrowed_models {
-                        Some(allowed) => {
-                            let narrowed: Vec<String> = allowed
-                                .iter()
-                                .filter(|alias| model.models.iter().any(|g| g == *alias))
-                                .cloned()
-                                .collect();
-                            if narrowed.is_empty() {
-                                model.models.clone()
-                            } else {
-                                narrowed
+        let git_identity = crate::git_identity::GitIdentityCell::default();
+        let grant_futs = grants.iter().map(|spec| {
+            let act = act.clone();
+            let git_identity = &git_identity;
+            async move {
+                match (
+                    &spec.model,
+                    &spec.git,
+                    &spec.http,
+                    &spec.mcp,
+                    &spec.s3,
+                    &spec.tunnel,
+                    &spec.kubernetes,
+                ) {
+                    (Some(model), None, None, None, None, None, None) => {
+                        let shared_user =
+                            session_model_budget_from_row(meta.rev_row.as_ref(), context)?;
+                        let team_id =
+                            org_litellm_team_from_row(meta.org_row.as_ref(), &context.org)?;
+                        let models = match &context.narrowed_models {
+                            Some(allowed) => {
+                                let narrowed: Vec<String> = allowed
+                                    .iter()
+                                    .filter(|alias| model.models.iter().any(|g| g == *alias))
+                                    .cloned()
+                                    .collect();
+                                if narrowed.is_empty() {
+                                    model.models.clone()
+                                } else {
+                                    narrowed
+                                }
                             }
-                        }
-                        None => model.models.clone(),
-                    };
-                    let allowed_set: std::collections::HashSet<&str> =
-                        models.iter().map(String::as_str).collect();
-                    let fallbacks: std::collections::BTreeMap<String, Vec<String>> = context
-                        .model_fallbacks
-                        .iter()
-                        .filter_map(|(primary, chain)| {
-                            let filtered: Vec<String> = chain
-                                .iter()
-                                .filter(|alias| {
-                                    alias.as_str() != primary.as_str()
-                                        && allowed_set.contains(alias.as_str())
-                                })
-                                .cloned()
-                                .collect();
-                            (!filtered.is_empty()).then(|| (primary.clone(), filtered))
+                            None => model.models.clone(),
+                        };
+                        let allowed_set: std::collections::HashSet<&str> =
+                            models.iter().map(String::as_str).collect();
+                        let fallbacks: std::collections::BTreeMap<String, Vec<String>> = context
+                            .model_fallbacks
+                            .iter()
+                            .filter_map(|(primary, chain)| {
+                                let filtered: Vec<String> = chain
+                                    .iter()
+                                    .filter(|alias| {
+                                        alias.as_str() != primary.as_str()
+                                            && allowed_set.contains(alias.as_str())
+                                    })
+                                    .cloned()
+                                    .collect();
+                                (!filtered.is_empty()).then(|| (primary.clone(), filtered))
+                            })
+                            .collect();
+                        let effective_budget =
+                            match (model.budget_usd, context.model_budget_cap_usd) {
+                                (Some(grant_cap), Some(swarm_cap)) => {
+                                    Some(grant_cap.min(swarm_cap))
+                                }
+                                (None, Some(swarm_cap)) => Some(swarm_cap),
+                                (grant_cap, None) => grant_cap,
+                            };
+                        let mut request = ModelKeyRequest::new(
+                            effective_budget,
+                            duration_seconds(context.deadline),
+                            models,
+                            workload_metadata(context),
+                        );
+                        request.shared_user = shared_user;
+                        request.team_id = team_id;
+                        let (key_id, token) = self.models.create(request).await?;
+                        recorder
+                            .record(store, &spec.name, KIND_MODEL, Some(key_id))
+                            .await?;
+                        Ok(IssuedGrant::Model {
+                            name: spec.name.clone(),
+                            upstream: self.cfg.litellm_upstream.clone(),
+                            token,
+                            fallbacks,
                         })
-                        .collect();
-                    let effective_budget = match (model.budget_usd, context.model_budget_cap_usd) {
-                        (Some(grant_cap), Some(swarm_cap)) => Some(grant_cap.min(swarm_cap)),
-                        (None, Some(swarm_cap)) => Some(swarm_cap),
-                        (grant_cap, None) => grant_cap,
-                    };
-                    let mut request = ModelKeyRequest::new(
-                        effective_budget,
-                        duration_seconds(context.deadline),
-                        models,
-                        workload_metadata(context),
-                    );
-                    request.shared_user = shared_user;
-                    request.team_id = team_id;
-                    let (key_id, token) = self.models.create(request).await?;
-                    recorder
-                        .record(store, &spec.name, KIND_MODEL, Some(key_id))
-                        .await?;
-                    issued.push(IssuedGrant::Model {
-                        name: spec.name.clone(),
-                        upstream: self.cfg.litellm_upstream.clone(),
-                        token,
-                        fallbacks,
-                    });
-                }
-                (None, Some(git_grant), None, None, None, None, None) => {
-                    let (token, external_ref) = self
-                        .git_identity(store, context, grants, &mut git_identity)
-                        .await?;
-                    recorder
-                        .record(store, &spec.name, KIND_GIT, external_ref)
-                        .await?;
-                    let upstream = {
-                        let mut conn = store.engine_conn().await?;
-                        self.git_upstream(&mut conn, &context.org).await?
-                    };
-                    issued.push(IssuedGrant::Git {
-                        name: spec.name.clone(),
-                        upstream,
-                        repo: git_grant.repo.clone(),
-                        access: git_grant.access,
-                        token,
-                    });
-                }
-                (None, None, Some(http), None, None, None, None) => {
-                    let (credential, external_ref) = self
-                        .grant_credential(
+                    }
+                    (None, Some(git_grant), None, None, None, None, None) => {
+                        let (token, external_ref) = self
+                            .git_identity(
+                                store,
+                                context,
+                                grants,
+                                meta.org_row.as_ref(),
+                                git_identity,
+                            )
+                            .await?;
+                        recorder
+                            .record(store, &spec.name, KIND_GIT, external_ref)
+                            .await?;
+                        let upstream = self.git_upstream_from_row(meta.org_row.as_ref())?;
+                        Ok(IssuedGrant::Git {
+                            name: spec.name.clone(),
+                            upstream,
+                            repo: git_grant.repo.clone(),
+                            access: git_grant.access,
+                            token,
+                        })
+                    }
+                    (None, None, Some(http), None, None, None, None) => {
+                        let (credential, external_ref) = self
+                            .grant_credential(
+                                store,
+                                context,
+                                grants,
+                                http.auth.as_ref(),
+                                operation,
+                                act.clone(),
+                                meta.org_row.as_ref(),
+                                git_identity,
+                            )
+                            .await?;
+                        recorder
+                            .record(store, &spec.name, KIND_HTTP, external_ref)
+                            .await?;
+                        self.record_deskplane_cleanup(
                             store,
+                            recorder,
                             context,
-                            grants,
+                            operation,
+                            act,
                             http.auth.as_ref(),
-                            operation,
-                            act.clone(),
-                            &mut git_identity,
                         )
                         .await?;
-                    recorder
-                        .record(store, &spec.name, KIND_HTTP, external_ref)
-                        .await?;
-                    self.record_deskplane_cleanup(
-                        store,
-                        recorder,
-                        context,
-                        operation,
-                        act.clone(),
-                        http.auth.as_ref(),
-                    )
-                    .await?;
-                    issued.push(IssuedGrant::Http {
-                        name: spec.name.clone(),
-                        upstream: http.base_url.clone(),
-                        path_prefixes: http.path_prefixes.clone(),
-                        credential,
-                        internal: http.internal,
-                    });
-                }
-                (None, None, None, Some(mcp), None, None, None) => {
-                    let (credential, external_ref) = self
-                        .grant_credential(
+                        Ok(IssuedGrant::Http {
+                            name: spec.name.clone(),
+                            upstream: http.base_url.clone(),
+                            path_prefixes: http.path_prefixes.clone(),
+                            credential,
+                            internal: http.internal,
+                        })
+                    }
+                    (None, None, None, Some(mcp), None, None, None) => {
+                        let (credential, external_ref) = self
+                            .grant_credential(
+                                store,
+                                context,
+                                grants,
+                                mcp.auth.as_ref(),
+                                operation,
+                                act.clone(),
+                                meta.org_row.as_ref(),
+                                git_identity,
+                            )
+                            .await?;
+                        recorder
+                            .record(store, &spec.name, KIND_MCP, external_ref)
+                            .await?;
+                        self.record_deskplane_cleanup(
                             store,
+                            recorder,
                             context,
-                            grants,
-                            mcp.auth.as_ref(),
                             operation,
-                            act.clone(),
-                            &mut git_identity,
+                            act,
+                            mcp.auth.as_ref(),
                         )
                         .await?;
-                    recorder
-                        .record(store, &spec.name, KIND_MCP, external_ref)
-                        .await?;
-                    self.record_deskplane_cleanup(
-                        store,
-                        recorder,
-                        context,
-                        operation,
-                        act.clone(),
-                        mcp.auth.as_ref(),
-                    )
-                    .await?;
-                    issued.push(IssuedGrant::Mcp {
+                        Ok(IssuedGrant::Mcp {
+                            name: spec.name.clone(),
+                            upstream: mcp.url.clone(),
+                            credential,
+                            tools: mcp.tools.clone(),
+                            files: mcp.files.clone(),
+                        })
+                    }
+                    (None, None, None, None, Some(s3), None, None) => {
+                        let grant =
+                            self.s3_grant(context, owner, spec, s3, meta.org_row.as_ref())?;
+                        recorder.record(store, &spec.name, KIND_S3, None).await?;
+                        Ok(grant)
+                    }
+                    (None, None, None, None, None, Some(tunnel), None) => {
+                        let (aud, upstream) = Self::tunnel_info(tunnel);
+                        let token = self.mint_task_token(context, aud, operation, act).await?;
+                        recorder
+                            .record(store, &spec.name, KIND_TUNNEL, None)
+                            .await?;
+                        Ok(IssuedGrant::Tunnel {
+                            name: spec.name.clone(),
+                            upstream: upstream.clone(),
+                            token: SecretString::new(token),
+                            ports: tunnel.ports.clone(),
+                        })
+                    }
+                    (None, None, None, None, None, None, Some(kubernetes)) => {
+                        let issuer = self.kubernetes.as_ref().ok_or_else(|| {
+                            BrokerError::Grant(
+                                "Kubernetes grant requires server Kubernetes configuration".into(),
+                            )
+                        })?;
+                        let binding = binding.ok_or_else(|| {
+                            BrokerError::Grant(
+                                "Kubernetes grant requires the task grants Secret binding".into(),
+                            )
+                        })?;
+                        let token = issuer
+                            .mint(
+                                context.org.as_str(),
+                                &kubernetes.service_account,
+                                binding,
+                                context.deadline,
+                            )
+                            .await?;
+                        recorder
+                            .record(
+                                store,
+                                &spec.name,
+                                KIND_KUBERNETES,
+                                Some(format!(
+                                    "{}-tasks/{}",
+                                    context.org, kubernetes.service_account
+                                )),
+                            )
+                            .await?;
+                        Ok(IssuedGrant::Kubernetes {
+                            name: spec.name.clone(),
+                            upstream: issuer.upstream.clone(),
+                            ca_pem: issuer.ca_pem.clone(),
+                            token,
+                        })
+                    }
+                    _ => Err(BrokerError::AmbiguousGrant {
                         name: spec.name.clone(),
-                        upstream: mcp.url.clone(),
-                        credential,
-                        tools: mcp.tools.clone(),
-                        files: mcp.files.clone(),
-                    });
-                }
-                (None, None, None, None, Some(s3), None, None) => {
-                    let grant = self.s3_grant(store, context, owner, spec, s3).await?;
-                    recorder.record(store, &spec.name, KIND_S3, None).await?;
-                    issued.push(grant);
-                }
-                (None, None, None, None, None, Some(tunnel), None) => {
-                    let (aud, upstream) = Self::tunnel_info(tunnel);
-                    let token = self
-                        .mint_task_token(context, aud, operation, act.clone())
-                        .await?;
-                    recorder
-                        .record(store, &spec.name, KIND_TUNNEL, None)
-                        .await?;
-                    issued.push(IssuedGrant::Tunnel {
-                        name: spec.name.clone(),
-                        upstream: upstream.clone(),
-                        token: SecretString::new(token),
-                        ports: tunnel.ports.clone(),
-                    });
-                }
-                (None, None, None, None, None, None, Some(kubernetes)) => {
-                    let issuer = self.kubernetes.as_ref().ok_or_else(|| {
-                        BrokerError::Grant(
-                            "Kubernetes grant requires server Kubernetes configuration".into(),
-                        )
-                    })?;
-                    let binding = binding.ok_or_else(|| {
-                        BrokerError::Grant(
-                            "Kubernetes grant requires the task grants Secret binding".into(),
-                        )
-                    })?;
-                    let token = issuer
-                        .mint(
-                            context.org.as_str(),
-                            &kubernetes.service_account,
-                            binding,
-                            context.deadline,
-                        )
-                        .await?;
-                    recorder
-                        .record(
-                            store,
-                            &spec.name,
-                            KIND_KUBERNETES,
-                            Some(format!(
-                                "{}-tasks/{}",
-                                context.org, kubernetes.service_account
-                            )),
-                        )
-                        .await?;
-                    issued.push(IssuedGrant::Kubernetes {
-                        name: spec.name.clone(),
-                        upstream: issuer.upstream.clone(),
-                        ca_pem: issuer.ca_pem.clone(),
-                        token,
-                    });
-                }
-                _ => {
-                    return Err(BrokerError::AmbiguousGrant {
-                        name: spec.name.clone(),
-                    });
+                    }),
                 }
             }
+        });
+
+        // Join all declared grant futures without early cancellation so every
+        // external credential minted by a sibling future reaches `recorder`
+        // and is revoked if any sibling fails.
+        let grant_results = futures_util::future::join_all(grant_futs).await;
+        let mut issued = Vec::with_capacity(grants.len() + 1);
+        for res in grant_results {
+            issued.push(res?);
         }
 
+        // Issue the local Daimyo API task token only after every declared grant
+        // succeeded, so a failed mint never inserts a superfluous daimyo_api row.
         let token = self
             .issuer
             .issue(TaskClaims {
@@ -739,8 +793,9 @@ impl Broker {
     /// its rows revoked. A key whose delete fails keeps its unrevoked row, so
     /// the sweep deletes it once the workload ends or the grant expires (§9.3).
     async fn roll_back(&self, store: &Store, recorder: &Recorder) {
+        let minted = recorder.snapshot_minted();
         let mut deleted = BTreeSet::new();
-        for row in &recorder.minted {
+        for row in &minted {
             if let Err(err) = self.delete_external(row, &mut deleted).await {
                 tracing::warn!(
                     workload = %row.workload,
@@ -938,7 +993,8 @@ impl Broker {
         auth: Option<&GrantAuth>,
         operation: &OperationName,
         act: Option<Actor>,
-        git_identity: &mut Option<(SecretString, Option<String>)>,
+        org_row: Option<&daimyo_store::orgs::OrgRow>,
+        git_identity: &crate::git_identity::GitIdentityCell,
     ) -> Result<(Option<GrantCredential>, Option<String>)> {
         let Some(auth) = auth else {
             return Ok((None, None));
@@ -972,7 +1028,7 @@ impl Broker {
             }
             GrantAuth::Gitlab {} => {
                 let (token, external_ref) = self
-                    .git_identity(store, context, grants, git_identity)
+                    .git_identity(store, context, grants, org_row, git_identity)
                     .await?;
                 let credential = GrantCredential {
                     header: "Authorization".to_owned(),
@@ -1055,25 +1111,24 @@ pub fn session_user_id(org: &OrgName, session: &SessionId) -> String {
     format!("daimyo-session:{org}:{session}")
 }
 
+/// Org and revision rows pre-fetched once per mint on a single PG connection.
+struct MintMetadata {
+    org_row: Option<daimyo_store::orgs::OrgRow>,
+    rev_row: Option<daimyo_store::revisions::RevisionRow>,
+}
+
 /// The pinned session budget a model key must join, when background jobs are enabled.
 ///
 /// A session without the flag, or a one-shot task, keeps the per-key budget.
 /// An enabled flag without a positive finite cap fails closed.
-async fn session_model_budget(
-    conn: &mut PgConnection,
+fn session_model_budget_from_row(
+    rev_row: Option<&daimyo_store::revisions::RevisionRow>,
     context: &MintContext,
 ) -> Result<Option<crate::model::SharedUserBudget>> {
     let Some(session) = &context.session else {
         return Ok(None);
     };
-    let Some(row) = daimyo_store::revisions::get(
-        conn,
-        context.org.as_str(),
-        context.agent.as_str(),
-        context.revision.as_str(),
-    )
-    .await?
-    else {
+    let Some(row) = rev_row else {
         return Err(BrokerError::Grant(format!(
             "revision {} is not stored",
             context.revision
@@ -1105,28 +1160,20 @@ async fn session_model_budget(
 }
 
 /// Whether the revision's compiled config enables background jobs (§11a.9).
-async fn background_jobs_enabled(conn: &mut PgConnection, context: &MintContext) -> Result<bool> {
-    let row = daimyo_store::revisions::get(
-        conn,
-        context.org.as_str(),
-        context.agent.as_str(),
-        context.revision.as_str(),
-    )
-    .await?;
-    Ok(row.is_some_and(|row| {
+fn background_jobs_enabled_from_row(
+    rev_row: Option<&daimyo_store::revisions::RevisionRow>,
+) -> bool {
+    rev_row.is_some_and(|row| {
         row.compiled
             .pointer("/configContents/harness/backgroundJobs/enabled")
             .and_then(serde_json::Value::as_bool)
             == Some(true)
-    }))
+    })
 }
 
 /// The org's `spec.git.baseUrl` from the mirrored org row, if it sets one.
-///
-/// Falls back to `None` when the org row or the field is missing; callers use
-/// the configured default then (Q2).
-async fn org_git_base_url(conn: &mut PgConnection, org: &OrgName) -> Result<Option<Url>> {
-    let Some(row) = daimyo_store::orgs::get(conn, org.as_str()).await? else {
+fn org_git_base_url_from_row(org_row: Option<&daimyo_store::orgs::OrgRow>) -> Result<Option<Url>> {
+    let Some(row) = org_row else {
         return Ok(None);
     };
     let base = row
@@ -1141,13 +1188,11 @@ async fn org_git_base_url(conn: &mut PgConnection, org: &OrgName) -> Result<Opti
 }
 
 /// The org's `spec.litellm.team` from the mirrored org row, if it sets one.
-///
-/// Every model key minted for the org's workloads joins that LiteLLM team.
-/// A missing org row or an absent `litellm` section means no team. A
-/// `litellm` section whose team is not a non-empty string fails the mint:
-/// quietly minting without the team would lift the team's model bound.
-async fn org_litellm_team(conn: &mut PgConnection, org: &OrgName) -> Result<Option<String>> {
-    let Some(row) = daimyo_store::orgs::get(conn, org.as_str()).await? else {
+fn org_litellm_team_from_row(
+    org_row: Option<&daimyo_store::orgs::OrgRow>,
+    org: &OrgName,
+) -> Result<Option<String>> {
+    let Some(row) = org_row else {
         return Ok(None);
     };
     let Some(litellm) = row.spec.get("litellm").filter(|value| !value.is_null()) else {
@@ -1162,11 +1207,11 @@ async fn org_litellm_team(conn: &mut PgConnection, org: &OrgName) -> Result<Opti
 }
 
 /// The org's `spec.toolPolicies` from the mirrored org row (§9.4).
-///
-/// An entry that does not parse fails the mint rather than being skipped:
-/// silently dropping an org policy would under-enforce it.
-async fn org_tool_policies(conn: &mut PgConnection, org: &OrgName) -> Result<Vec<ToolPolicyEntry>> {
-    let Some(row) = daimyo_store::orgs::get(conn, org.as_str()).await? else {
+fn org_tool_policies_from_row(
+    org_row: Option<&daimyo_store::orgs::OrgRow>,
+    org: &OrgName,
+) -> Result<Vec<ToolPolicyEntry>> {
+    let Some(row) = org_row else {
         return Ok(Vec::new());
     };
     let Some(value) = row.spec.get("toolPolicies") else {
@@ -1177,36 +1222,48 @@ async fn org_tool_policies(conn: &mut PgConnection, org: &OrgName) -> Result<Vec
     })
 }
 
-/// Call discovery is best effort: unavailable callees never prevent launch.
-async fn resolve_calls(
-    conn: &mut PgConnection,
+/// Extracts declared `calls` from a pre-fetched revision row.
+fn revision_calls(
+    rev_row: Option<&daimyo_store::revisions::RevisionRow>,
     context: &MintContext,
-    deadline_default: std::time::Duration,
-) -> Vec<GrantedCall> {
-    let calls = async {
-        let row = daimyo_store::revisions::get(
-            conn,
-            context.org.as_str(),
-            context.agent.as_str(),
-            context.revision.as_str(),
-        )
-        .await?;
-        let calls: Vec<String> = row
-            .and_then(|row| row.compiled.get("calls").cloned())
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|err| BrokerError::Grant(format!("revision calls do not parse: {err}")))?
-            .unwrap_or_default();
-        Ok::<_, BrokerError>(calls)
-    }
-    .await;
-    let calls = match calls {
-        Ok(calls) => calls,
+) -> Vec<String> {
+    match rev_row
+        .and_then(|row| row.compiled.get("calls").cloned())
+        .map(serde_json::from_value::<Vec<String>>)
+        .transpose()
+    {
+        Ok(Some(calls)) => calls,
+        Ok(None) => Vec::new(),
         Err(error) => {
             tracing::warn!(%error, revision = %context.revision, "skipping unresolved agent calls");
-            return Vec::new();
+            Vec::new()
         }
+    }
+}
+
+/// Extracts declared `sandboxes` (SandboxClass names) from a pre-fetched revision row (WS-9).
+fn revision_sandboxes(
+    rev_row: Option<&daimyo_store::revisions::RevisionRow>,
+    context: &MintContext,
+) -> Result<Vec<String>> {
+    let Some(value) = rev_row.and_then(|row| row.compiled.get("sandboxes")) else {
+        return Ok(Vec::new());
     };
+    serde_json::from_value(value.clone()).map_err(|err| {
+        BrokerError::Grant(format!(
+            "revision {} sandboxes do not parse: {err}",
+            context.revision
+        ))
+    })
+}
+
+/// Call discovery is best effort: unavailable callees never prevent launch.
+async fn resolve_declared_calls(
+    conn: &mut PgConnection,
+    context: &MintContext,
+    calls: Vec<String>,
+    deadline_default: std::time::Duration,
+) -> Vec<GrantedCall> {
     let mut resolved = Vec::with_capacity(calls.len());
     let mut rng = rand::rngs::StdRng::seed_from_u64(rand::random());
     for call in calls {
@@ -1278,18 +1335,11 @@ async fn resolve_call(
 
 /// The pinned revision's harness built-in entries (§9.4): one per enabled
 /// group. An image agent, or a harness agent with every group off, has none.
-async fn revision_tool_policies(
-    conn: &mut PgConnection,
+fn revision_tool_policies_from_row(
+    rev_row: Option<&daimyo_store::revisions::RevisionRow>,
     context: &MintContext,
 ) -> Result<Vec<ToolPolicyEntry>> {
-    let Some(row) = daimyo_store::revisions::get(
-        conn,
-        context.org.as_str(),
-        context.agent.as_str(),
-        context.revision.as_str(),
-    )
-    .await?
-    else {
+    let Some(row) = rev_row else {
         return Ok(Vec::new());
     };
     let Some(value) = row.compiled.get("toolPolicies") else {
@@ -1309,13 +1359,13 @@ impl Broker {
     /// `<self>` and `<owner>` are replaced here, so the sidecar only ever
     /// sees prefixes it can compare literally. `<owner>` is the `sub` of
     /// `owner`, the principal that created the work item (see [`Self::mint`]).
-    async fn s3_grant(
+    fn s3_grant(
         &self,
-        store: &Store,
         context: &MintContext,
         owner: Option<&str>,
         spec: &GrantSpec,
         s3: &daimyo_types::crd::S3Grant,
+        org_row: Option<&daimyo_store::orgs::OrgRow>,
     ) -> Result<IssuedGrant> {
         let storage = self.cfg.storage.as_ref().ok_or_else(|| {
             BrokerError::Grant(format!(
@@ -1323,11 +1373,7 @@ impl Broker {
                 spec.name
             ))
         })?;
-        let bucket = {
-            let mut conn = store.engine_conn().await?;
-            org_bucket(&mut conn, &context.org).await?
-        }
-        .ok_or_else(|| {
+        let bucket = org_bucket_from_row(org_row).ok_or_else(|| {
             BrokerError::Grant(format!(
                 "grant {}: org {} has no storage bucket",
                 spec.name, context.org
@@ -1398,18 +1444,22 @@ fn s3_refusal(name: &str, reason: String) -> BrokerError {
     BrokerError::Grant(format!("grant {name}: {reason}"))
 }
 
+/// The org's bucket from a pre-fetched org row: `spec.storage.bucket` (§11c.1).
+fn org_bucket_from_row(org_row: Option<&daimyo_store::orgs::OrgRow>) -> Option<String> {
+    org_row.and_then(|row| {
+        row.spec
+            .get("storage")
+            .and_then(|storage| storage.get("bucket"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
 /// The org's bucket: `spec.storage.bucket` of the mirrored org row (§11c.1).
 async fn org_bucket(conn: &mut PgConnection, org: &OrgName) -> Result<Option<String>> {
-    let bucket = daimyo_store::orgs::get(conn, org.as_str())
-        .await?
-        .and_then(|row| {
-            row.spec
-                .get("storage")
-                .and_then(|storage| storage.get("bucket"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        });
-    Ok(bucket)
+    Ok(org_bucket_from_row(
+        daimyo_store::orgs::get(conn, org.as_str()).await?.as_ref(),
+    ))
 }
 
 /// Replaces `<self>` and `<owner>` in an `s3` grant's prefixes (§11c.2).
@@ -1512,17 +1562,25 @@ fn expand_prefix(
     Ok(out)
 }
 
-/// Checks every grant before anything is minted: each sets exactly one kind,
-/// every secret it reads lies under the org's OpenBao path (§7.5, §9.1), and
-/// every git grant's repository pattern is inside the org's current
-/// `spec.git.allowedRepos` (an empty list permits any valid pattern).
-///
-/// The config compile refuses the same paths (`SecretOutsideOrg`,
-/// `GitGrantInvalid`); this is the mint-time backstop, so a revision compiled
-/// before the check or under a since-widened org scope can never read another
-/// org's secrets or repositories.
-async fn check_grants(conn: &mut PgConnection, org: &OrgName, grants: &[GrantSpec]) -> Result<()> {
-    let prefix = daimyo_store::orgs::openbao_path(conn, org.as_str()).await?;
+/// Checks every grant before anything is minted using the pre-fetched org row:
+/// each sets exactly one kind, every secret it reads lies under the org's
+/// OpenBao path (§7.5, §9.1), and every git grant's repository pattern is
+/// inside the org's current `spec.git.allowedRepos`.
+fn check_grants_with_org(
+    org_row: Option<&daimyo_store::orgs::OrgRow>,
+    org: &OrgName,
+    grants: &[GrantSpec],
+) -> Result<()> {
+    let prefix = org_row
+        .and_then(|row| {
+            row.spec
+                .get("secrets")?
+                .get("openbaoPath")?
+                .as_str()
+                .filter(|path| !path.trim_matches('/').is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| format!("orgs/{org}"));
     for spec in grants {
         let kinds = [
             spec.model.is_some(),
@@ -1539,9 +1597,7 @@ async fn check_grants(conn: &mut PgConnection, org: &OrgName, grants: &[GrantSpe
             });
         }
         if let Some(kubernetes) = &spec.kubernetes {
-            let row = daimyo_store::orgs::get(conn, org.as_str()).await?;
-            let allowed = row
-                .as_ref()
+            let allowed = org_row
                 .and_then(|row| row.spec.get("kubernetes"))
                 .and_then(|config| config.get("serviceAccounts"))
                 .and_then(serde_json::Value::as_array)
@@ -1558,9 +1614,7 @@ async fn check_grants(conn: &mut PgConnection, org: &OrgName, grants: &[GrantSpe
             }
         }
         if spec.git.is_some() {
-            let row = daimyo_store::orgs::get(conn, org.as_str()).await?;
-            let allowed = row
-                .as_ref()
+            let allowed = org_row
                 .and_then(|row| row.spec.pointer("/git/allowedRepos"))
                 .cloned()
                 .map(serde_json::from_value::<Vec<String>>)
@@ -1638,7 +1692,7 @@ struct Recorder {
     expires_at: DateTime<Utc>,
     /// Every credential minted so far, recorded or not; a failed mint
     /// rolls these back.
-    minted: Vec<GrantRow>,
+    minted: std::sync::Mutex<Vec<GrantRow>>,
 }
 
 impl Recorder {
@@ -1648,14 +1702,21 @@ impl Recorder {
             workload: context.workload.clone(),
             org: context.org.clone(),
             expires_at: context.deadline + GRANT_GRACE,
-            minted: Vec::new(),
+            minted: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    fn snapshot_minted(&self) -> Vec<GrantRow> {
+        self.minted
+            .lock()
+            .expect("recorder lock is not poisoned")
+            .clone()
     }
 
     /// Inserts the row of a credential that now exists. The row is pushed
     /// onto `minted` first, so a failed insert still rolls the credential back.
     async fn record(
-        &mut self,
+        &self,
         store: &Store,
         name: &str,
         kind: &str,
@@ -1674,7 +1735,10 @@ impl Recorder {
             expires_at: self.expires_at,
             revoked_at: None,
         };
-        self.minted.push(row.clone());
+        self.minted
+            .lock()
+            .expect("recorder lock is not poisoned")
+            .push(row.clone());
         let mut conn = store.engine_conn().await?;
         grants::insert(&mut conn, self.org.as_str(), &row).await?;
         Ok(())

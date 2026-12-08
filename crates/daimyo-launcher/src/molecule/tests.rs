@@ -599,18 +599,41 @@ async fn locate_is_none_for_a_run_the_runner_does_not_hold() {
 }
 
 #[tokio::test]
-async fn locate_is_none_when_the_runner_left_the_service() {
+async fn locate_finds_unready_running_runner_absent_from_pool_dns() {
     let (_fake, addr) = FakeRunner::spawn().await;
     let backend = FakeRunner::backend(addr);
-    let (handle, _) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
-    // A second backend over another port resolves a set without the runner.
+    let (handle, url) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    // A runner that dropped out of ready headless-Service DNS (e.g. draining)
+    // is still live: `locate` contacts the handle's persisted runner directly
+    // and confirms matching `boot_id` rather than declaring it dead.
     let dead = dead_port().await;
     let elsewhere = MoleculeBackend::new(MoleculeRunners::new(
         "127.0.0.1".to_owned(),
         dead,
         TOKEN.to_owned(),
     ));
-    assert_eq!(elsewhere.locate(&handle).await.unwrap(), None);
+    assert_eq!(elsewhere.locate(&handle).await.unwrap(), Some(url));
+}
+
+#[tokio::test]
+async fn locate_errors_on_dns_failure_instead_of_claiming_dead() {
+    let backend = MoleculeBackend::new(MoleculeRunners::new(
+        "127.0.0.1".to_owned(),
+        8090,
+        TOKEN.to_owned(),
+    ));
+    let handle = Handle(json!({
+        "runtime": MOLECULE_RUNTIME,
+        "task": TASK,
+        "runner": "http://nonexistent-molecule-runner.invalid:8090",
+        "bootId": BOOT,
+        "url": format!("http://nonexistent-molecule-runner.invalid:8090/a2a/{TASK}/s3cr3t"),
+    }));
+    let error = backend
+        .locate(&handle)
+        .await
+        .expect_err("DNS failure is unknown (retryable), never Ok(None)");
+    assert!(matches!(error, LaunchError::Molecule(_)), "{error}");
 }
 
 #[tokio::test]
@@ -761,7 +784,8 @@ async fn finish_is_idempotent_and_gone_runners_are_finished() {
     backend.finish(&handle).await.unwrap();
     assert_eq!(fake.deletes(), vec![TASK.to_owned(), TASK.to_owned()]);
 
-    // The runner's address left the DNS answer: nothing to delete.
+    // An unready/draining runner absent from pool DNS is still contacted
+    // directly so teardown reaches it.
     let dead = dead_port().await;
     let elsewhere = MoleculeBackend::new(MoleculeRunners::new(
         "127.0.0.1".to_owned(),
@@ -770,8 +794,12 @@ async fn finish_is_idempotent_and_gone_runners_are_finished() {
     ));
     let (handle, _) = backend.start(&spec(Runtime::Molecule)).await.unwrap();
     elsewhere.finish(&handle).await.unwrap();
+    assert_eq!(
+        fake.deletes(),
+        vec![TASK.to_owned(), TASK.to_owned(), TASK.to_owned()]
+    );
 
-    // The listed address refuses the connection: the runner died mid-call.
+    // Direct TCP ConnectionRefused: no runner is listening on that socket.
     let dead_backend = MoleculeBackend::new(MoleculeRunners::new(
         "127.0.0.1".to_owned(),
         dead,
@@ -782,6 +810,20 @@ async fn finish_is_idempotent_and_gone_runners_are_finished() {
         .finish(&Handle(handle_json(dead_addr, BOOT)))
         .await
         .unwrap();
+
+    // DNS resolution failure on a hostname-based handle is unknown, never Ok.
+    let dns_handle = Handle(json!({
+        "runtime": MOLECULE_RUNTIME,
+        "task": TASK,
+        "runner": "http://nonexistent-molecule-runner.invalid:8090",
+        "bootId": BOOT,
+        "url": format!("http://nonexistent-molecule-runner.invalid:8090/a2a/{TASK}/s3cr3t"),
+    }));
+    let error = dead_backend
+        .finish(&dns_handle)
+        .await
+        .expect_err("DNS failure on finish must remain retryable");
+    assert!(matches!(error, LaunchError::Molecule(_)), "{error}");
 }
 
 #[tokio::test]
@@ -959,5 +1001,109 @@ fn ipv6_handles_match_the_discovered_socket_address() {
     assert_eq!(
         MoleculeRunners::base_url(&addr).as_str(),
         "http://[::1]:8090/"
+    );
+}
+
+#[test]
+fn rendezvous_order_runners_stays_stable_across_ip_changes_when_named() {
+    let mk = |name: &str, ip: [u8; 4]| {
+        let addr = SocketAddr::new(ip.into(), 8090);
+        ResolvedRunner {
+            identity: format!("{name}:8090"),
+            addr,
+            runner_str: format!("http://{name}:8090"),
+            base: Url::parse(&format!("http://{name}:8090")).unwrap(),
+        }
+    };
+    let mut before = vec![
+        mk(
+            "daimyo-molecule-0.daimyo-molecule.daimyo-system.svc",
+            [10, 244, 1, 10],
+        ),
+        mk(
+            "daimyo-molecule-1.daimyo-molecule.daimyo-system.svc",
+            [10, 244, 2, 20],
+        ),
+        mk(
+            "daimyo-molecule-2.daimyo-molecule.daimyo-system.svc",
+            [10, 244, 3, 30],
+        ),
+    ];
+    let mut after_pod_restart = vec![
+        mk(
+            "daimyo-molecule-0.daimyo-molecule.daimyo-system.svc",
+            [10, 244, 9, 91],
+        ),
+        mk(
+            "daimyo-molecule-1.daimyo-molecule.daimyo-system.svc",
+            [10, 244, 8, 82],
+        ),
+        mk(
+            "daimyo-molecule-2.daimyo-molecule.daimyo-system.svc",
+            [10, 244, 7, 73],
+        ),
+    ];
+    for workload in [
+        TASK,
+        "01JWORKLOAD000000000000001",
+        "01JWORKLOAD000000000000002",
+    ] {
+        rendezvous_order_runners(workload, &mut before);
+        rendezvous_order_runners(workload, &mut after_pod_restart);
+        let before_ids: Vec<&str> = before.iter().map(|r| r.identity.as_str()).collect();
+        let after_ids: Vec<&str> = after_pod_restart
+            .iter()
+            .map(|r| r.identity.as_str())
+            .collect();
+        assert_eq!(
+            before_ids, after_ids,
+            "stable pod identities preserve rendezvous order across pod IP churn"
+        );
+    }
+}
+
+#[tokio::test]
+async fn discard_unrecorded_fans_out_across_runners_in_parallel() {
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    async fn slow_delete() -> StatusCode {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        StatusCode::NO_CONTENT
+    }
+
+    let app_v4 =
+        axum::Router::new().route("/v1/runs/{workload}", axum::routing::delete(slow_delete));
+    let app_v6 =
+        axum::Router::new().route("/v1/runs/{workload}", axum::routing::delete(slow_delete));
+    let l4 = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        axum::serve(l4, app_v4).await.ok();
+    });
+    let Ok(l6) = tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await else {
+        return;
+    };
+    tokio::spawn(async move {
+        axum::serve(l6, app_v6).await.ok();
+    });
+
+    let backend = MoleculeBackend::new(MoleculeRunners::new(
+        "localhost".to_owned(),
+        port,
+        TOKEN.to_owned(),
+    ));
+    let workload = Workload::Task(TaskId::new(TASK).unwrap());
+    let started = std::time::Instant::now();
+    backend
+        .discard_unrecorded("seven30-tasks", &workload)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(260),
+        "expected parallel discard across 2 runners (<260ms), took {elapsed:?}"
     );
 }

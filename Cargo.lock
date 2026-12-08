@@ -1503,6 +1503,7 @@ dependencies = [
  "daimyo-sandbox",
  "daimyo-store",
  "daimyo-types",
+ "futures-util",
  "k8s-openapi",
  "kube",
  "parking_lot",
@@ -2004,6 +2005,7 @@ dependencies = [
 name = "daimyo-workload"
 version = "0.1.0"
 dependencies = [
+ "cap-primitives",
  "chrono",
  "daimyo-types",
  "futures-util",

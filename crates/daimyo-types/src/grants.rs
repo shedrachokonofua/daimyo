@@ -64,6 +64,9 @@ pub struct GrantsFile {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub session_alarms: bool,
+    /// SandboxClass names the workload may create sandboxes from (WS-9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandboxes: Vec<String>,
 }
 
 impl GrantsFile {
@@ -80,7 +83,14 @@ impl GrantsFile {
             memory: None,
             swarm: None,
             session_alarms: false,
+            sandboxes: Vec::new(),
         }
+    }
+
+    /// Sets the SandboxClass names permitted for this workload (WS-9).
+    pub fn with_sandboxes(mut self, sandboxes: Vec<String>) -> Self {
+        self.sandboxes = sandboxes;
+        self
     }
 
     /// Sets the swarm membership context for swarm member workloads (SPEC-0005).
@@ -706,5 +716,23 @@ mod tests {
             serde_json::json!({"concurrent": 2, "total": 7})
         );
         assert_eq!(serde_json::from_value::<GrantsFile>(value).unwrap(), file);
+    }
+
+    #[test]
+    fn sandboxes_omit_when_empty_and_round_trip_when_set() {
+        let empty = GrantsFile::new(task_workload(), vec![]);
+        let json = serde_json::to_value(&empty).unwrap();
+        assert!(json.get("sandboxes").is_none());
+        assert!(
+            serde_json::from_value::<GrantsFile>(json)
+                .unwrap()
+                .sandboxes
+                .is_empty()
+        );
+
+        let with = empty.with_sandboxes(vec!["linux-dev".to_owned(), "gpu".to_owned()]);
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["sandboxes"], serde_json::json!(["linux-dev", "gpu"]));
+        assert_eq!(serde_json::from_value::<GrantsFile>(json).unwrap(), with);
     }
 }

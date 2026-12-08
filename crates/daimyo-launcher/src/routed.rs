@@ -102,6 +102,21 @@ impl Backend for RoutedBackend {
         pod_result.and(molecule_result)
     }
 
+    async fn discard_unrecorded_for(
+        &self,
+        runtime: Runtime,
+        namespace: &str,
+        workload: &Workload,
+    ) -> Result<(), LaunchError> {
+        match runtime {
+            Runtime::Pod => self.pod.discard_unrecorded(namespace, workload).await,
+            Runtime::Molecule => match &self.molecule {
+                Some(molecule) => molecule.discard_unrecorded(namespace, workload).await,
+                None => Ok(()),
+            },
+        }
+    }
+
     async fn read_grants(&self, handle: &Handle) -> Result<GrantsFile, LaunchError> {
         self.routed(handle)
             .ok_or_else(no_pool)?
@@ -343,6 +358,39 @@ mod tests {
             .unwrap();
         assert_eq!(runner.deletes(), vec![TASK.to_owned()]);
         assert!(pod_backend.grant_binding(&probe).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn discard_unrecorded_for_routes_only_to_the_selected_runtime() {
+        let (routed, pod, runner, _addr) = routed().await;
+        let workload = Workload::Task(daimyo_types::ids::TaskId::new(TASK).unwrap());
+        let target = spec(Runtime::Pod).target;
+        routed.prepare_grants(&target).await.unwrap();
+        let pod_backend: Arc<dyn Backend> = pod;
+        let probe = Handle(json!({"task": TASK}));
+        assert!(pod_backend.grant_binding(&probe).await.is_ok());
+
+        // Molecule runtime hits ONLY the molecule pool; pod objects remain untouched.
+        routed
+            .discard_unrecorded_for(Runtime::Molecule, "seven30-tasks", &workload)
+            .await
+            .unwrap();
+        assert_eq!(runner.deletes(), vec![TASK.to_owned()]);
+        assert!(
+            pod_backend.grant_binding(&probe).await.is_ok(),
+            "molecule discard must not touch pod backend"
+        );
+
+        // Pod runtime hits ONLY the pod backend; molecule pool sees no extra DELETE.
+        routed
+            .discard_unrecorded_for(Runtime::Pod, "seven30-tasks", &workload)
+            .await
+            .unwrap();
+        assert_eq!(runner.deletes(), vec![TASK.to_owned()]);
+        assert!(
+            pod_backend.grant_binding(&probe).await.is_err(),
+            "pod discard removes pod objects"
+        );
     }
 
     #[tokio::test]

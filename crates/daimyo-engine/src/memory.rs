@@ -1436,9 +1436,7 @@ pub async fn resolve_mounts(
         .engine_tx()
         .await
         .map_err(|err| err.to_string())?;
-    let mut fetch: Vec<serde_json::Value> = Vec::new();
-    let mut sync_mounts = Vec::new();
-    let mut pod = Vec::new();
+    let mut loaded = Vec::with_capacity(mounts.len());
     let mut total: i64 = 0;
     for mount in mounts {
         let row = rows::get_store(&mut tx, org.as_str(), &mount.store)
@@ -1454,7 +1452,6 @@ pub async fn resolve_mounts(
         let manifest = rows::manifest(&mut tx, org.as_str(), &mount.store, "")
             .await
             .map_err(|err| err.to_string())?;
-        let mut baseline = Vec::with_capacity(manifest.len());
         for entry in &manifest {
             total = total.saturating_add(entry.size_bytes);
             if total > deps.cfg.memory_max_mount_bytes {
@@ -1463,9 +1460,22 @@ pub async fn resolve_mounts(
                     deps.cfg.memory_max_mount_bytes
                 ));
             }
-            let url = sign(
+        }
+        loaded.push((mount, row.description, manifest));
+    }
+    // Commit and release the Postgres connection BEFORE presigning URLs so we
+    // never hold a transaction open during signing or trigger N+1 org queries.
+    tx.commit().await.map_err(|err| err.to_string())?;
+
+    let mut fetch: Vec<serde_json::Value> = Vec::new();
+    let mut sync_mounts = Vec::new();
+    let mut pod = Vec::new();
+    for (mount, description, manifest) in loaded {
+        let mut baseline = Vec::with_capacity(manifest.len());
+        for entry in &manifest {
+            let url = sign_in_bucket(
                 deps,
-                org,
+                &bucket,
                 &memory::version_key(&mount.store, &entry.sha256),
                 "GET",
             )
@@ -1491,9 +1501,8 @@ pub async fn resolve_mounts(
             prefix: memory::live_prefix(&mount.store),
             baseline,
         });
-        pod.push(PodMount::new(mount, row.description));
+        pod.push(PodMount::new(mount, description));
     }
-    tx.commit().await.map_err(|err| err.to_string())?;
     Ok(ResolvedMounts {
         fetch: (!fetch.is_empty())
             .then(|| serde_json::to_string(&fetch).expect("the fetch list serializes")),
@@ -2715,14 +2724,25 @@ async fn org_bucket(deps: &EngineDeps, org: &OrgName) -> Result<String, Problem>
         })
 }
 
+/// Signs a URL for one key inside an already-resolved org bucket (avoiding
+/// per-document Postgres lookups).
+async fn sign_in_bucket(
+    deps: &EngineDeps,
+    bucket: &str,
+    key: &str,
+    method: &str,
+) -> Result<Url, Problem> {
+    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
+    daimyo_archive::SessionWorkspace::new(archive.stores().clone())
+        .presign_key(bucket, key, PRESIGN_TTL, method.parse().expect("method"))
+        .await
+        .map_err(|err| *unavailable(err))
+}
+
 /// Signs a URL for one key of the org bucket.
 async fn sign(deps: &EngineDeps, org: &OrgName, key: &str, method: &str) -> Result<Url, Problem> {
     let bucket = org_bucket(deps, org).await?;
-    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
-    daimyo_archive::SessionWorkspace::new(archive.stores().clone())
-        .presign_key(&bucket, key, PRESIGN_TTL, method.parse().expect("method"))
-        .await
-        .map_err(|err| *unavailable(err))
+    sign_in_bucket(deps, &bucket, key, method).await
 }
 
 /// Appends one memory audit row inside the caller's transaction.

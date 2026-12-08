@@ -5,13 +5,18 @@
 //! absolute paths, `..`, and links (including link targets) that resolve
 //! outside it.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use daimyo_archive::journal::is_excluded_workspace_path;
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use sha2::{Digest, Sha256};
 
 use crate::error::Error;
@@ -149,16 +154,25 @@ fn pack_into(workspace: &Path, file: File) -> Result<(u64, String, Vec<String>),
             context: "starting zstd".to_owned(),
             source,
         })?;
+    let workspace_fd = open_dir_root(workspace).map_err(|source| Error::Io {
+        context: format!("opening {}", workspace.display()),
+        source,
+    })?;
     let mut changed_files = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut encoder);
         builder.follow_symlinks(false);
-        append_tree(&mut builder, workspace, Path::new("."), &mut changed_files).map_err(
-            |source| Error::Io {
-                context: format!("archiving {}", workspace.display()),
-                source,
-            },
-        )?;
+        append_tree_at(
+            &mut builder,
+            &workspace_fd,
+            workspace,
+            Path::new("."),
+            &mut changed_files,
+        )
+        .map_err(|source| Error::Io {
+            context: format!("archiving {}", workspace.display()),
+            source,
+        })?;
         builder.finish().map_err(|source| Error::Io {
             context: "finishing the tar archive".to_owned(),
             source,
@@ -172,22 +186,125 @@ fn pack_into(workspace: &Path, file: File) -> Result<(u64, String, Vec<String>),
     Ok((bytes, sha256, changed_files))
 }
 
+/// Opens a trusted root directory as an `O_DIRECTORY | O_CLOEXEC` handle.
+pub(crate) fn open_dir_root(path: &Path) -> io::Result<OwnedFd> {
+    rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)
+}
+
+/// Opens a direct child directory beneath `parent`, never following symlinks.
+pub(crate) fn open_dir_nofollow(parent: &OwnedFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Walks every parent component of a validated relative path beneath `root`
+/// without following symlinks, returning `(parent_dir_fd, leaf_name)`.
+pub(crate) fn open_parent_nofollow(
+    root: &OwnedFd,
+    rel: &Path,
+) -> rustix::io::Result<(OwnedFd, OsString)> {
+    let mut components = rel.components().peekable();
+    let mut dir = root.try_clone().map_err(|_| rustix::io::Errno::BADF)?;
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            return Err(rustix::io::Errno::INVAL);
+        };
+        if components.peek().is_none() {
+            return Ok((dir, part.to_os_string()));
+        }
+        dir = open_dir_nofollow(&dir, part)?;
+    }
+    Err(rustix::io::Errno::INVAL)
+}
+
 /// Keep every entry at its declared size even while the source changes.
 /// Growth is excluded; truncation is zero-padded like a live GNU tar backup.
+#[cfg(test)]
 pub(crate) fn append_entry<W: Write>(
     builder: &mut tar::Builder<W>,
     path: &Path,
     name: &Path,
 ) -> io::Result<bool> {
-    let metadata = path.symlink_metadata()?;
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "archive entry has no parent")
+    })?;
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "archive entry has no name"))?;
+    let parent_fd = open_dir_root(parent)?;
+    append_entry_in_dir(builder, &parent_fd, leaf, name, Some(path))
+}
+
+/// Appends one workspace-relative entry strictly beneath `root` using
+/// `openat` + `O_NOFOLLOW`, refusing any symlink in ancestor directories.
+pub(crate) fn append_entry_at<W: Write>(
+    builder: &mut tar::Builder<W>,
+    root: &OwnedFd,
+    rel: &Path,
+    name: &Path,
+    display_path: Option<&Path>,
+) -> io::Result<bool> {
+    let (parent_fd, leaf) = open_parent_nofollow(root, rel).map_err(|errno| match errno {
+        rustix::io::Errno::NOENT => io::Error::from(io::ErrorKind::NotFound),
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => io::Error::new(
+            io::ErrorKind::InvalidData,
+            "archive entry ancestor traverses a symlink or non-directory",
+        ),
+        other => io::Error::from(other),
+    })?;
+    append_entry_in_dir(builder, &parent_fd, &leaf, name, display_path)
+}
+
+fn append_entry_in_dir<W: Write>(
+    builder: &mut tar::Builder<W>,
+    parent_fd: &OwnedFd,
+    leaf: &OsStr,
+    name: &Path,
+    display_path: Option<&Path>,
+) -> io::Result<bool> {
+    let stat =
+        rustix::fs::statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+    let kind = FileType::from_raw_mode(stat.st_mode as _);
     // A Unix socket has no content and tar cannot hold it; whatever listened
     // on it is gone after a restore anyway. Harnesses leave them in the home
     // (omp's daemon `broker.sock`), and one used to fail every journal sync.
-    if metadata.file_type().is_socket() {
+    if kind == FileType::Socket {
         return Ok(false);
     }
-    if !metadata.is_file() {
-        builder.append_path_with_name(path, name)?;
+    if kind == FileType::Symlink {
+        let target =
+            rustix::fs::readlinkat(parent_fd, leaf, Vec::new()).map_err(io::Error::from)?;
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_mode(u32::from(stat.st_mode) & 0o777);
+        header.set_mtime(u64::try_from(stat.st_mtime).unwrap_or(0));
+        header.set_size(0);
+        builder.append_link(
+            &mut header,
+            name,
+            Path::new(&OsString::from_vec(target.into_bytes())),
+        )?;
+        return Ok(false);
+    }
+    if kind == FileType::Directory {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(u32::from(stat.st_mode) & 0o777);
+        header.set_mtime(u64::try_from(stat.st_mtime).unwrap_or(0));
+        header.set_size(0);
+        builder.append_data(&mut header, name, io::empty())?;
+        return Ok(false);
+    }
+    if kind != FileType::RegularFile {
         return Ok(false);
     }
     #[cfg(test)]
@@ -197,11 +314,28 @@ pub(crate) fn append_entry<W: Write>(
         }
         Ok::<_, io::Error>(())
     })?;
-    let mut file = File::open(path)?;
+    let fd = rustix::fs::openat(
+        parent_fd,
+        leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| match errno {
+        rustix::io::Errno::LOOP => io::Error::new(
+            io::ErrorKind::InvalidData,
+            "archive entry changed identity before open",
+        ),
+        other => io::Error::from(other),
+    })?;
+    let mut file = File::from(fd);
     let before = file.metadata()?;
     // A concurrent write is a live backup; a swapped identity may point at
     // sidecar-only credentials and must never be read into the workspace.
-    if !before.is_file() || metadata.dev() != before.dev() || metadata.ino() != before.ino() {
+    #[allow(clippy::unnecessary_cast)]
+    let changed_identity = !before.is_file()
+        || (stat.st_dev as u64) != before.dev()
+        || (stat.st_ino as u64) != before.ino();
+    if changed_identity {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "archive entry changed identity before open",
@@ -214,17 +348,17 @@ pub(crate) fn append_entry<W: Write>(
         remaining: before.len(),
         padded: false,
         #[cfg(test)]
-        on_read: take_file_read_hook(path),
+        on_read: display_path.and_then(take_file_read_hook),
     };
     builder.append_data(&mut header, name, &mut reader)?;
+    let _ = display_path;
     let changed = reader.padded
-        || !same_file_state(&metadata, &before)
+        || !same_stat_and_metadata(&stat, &before)
         || !file
             .metadata()
             .is_ok_and(|after| same_file_state(&before, &after))
-        || !path
-            .symlink_metadata()
-            .is_ok_and(|after| same_file_state(&before, &after));
+        || !rustix::fs::statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|after| same_stat_and_metadata(&after, &before));
     Ok(changed)
 }
 
@@ -300,6 +434,17 @@ fn take_file_read_hook(path: &Path) -> Option<ReadMutation> {
     Some(pending.swap_remove(index).1)
 }
 
+#[allow(clippy::unnecessary_cast)]
+fn same_stat_and_metadata(stat: &rustix::fs::Stat, meta: &std::fs::Metadata) -> bool {
+    (stat.st_dev as u64) == meta.dev()
+        && (stat.st_ino as u64) == meta.ino()
+        && (stat.st_size as u64) == meta.len()
+        && (stat.st_mtime as i64) == meta.mtime()
+        && (stat.st_mtime_nsec as i64) == meta.mtime_nsec()
+        && (stat.st_ctime as i64) == meta.ctime()
+        && (stat.st_ctime_nsec as i64) == meta.ctime_nsec()
+}
+
 fn same_file_state(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     before.dev() == after.dev()
         && before.ino() == after.ino()
@@ -310,64 +455,76 @@ fn same_file_state(before: &std::fs::Metadata, after: &std::fs::Metadata) -> boo
         && before.ctime_nsec() == after.ctime_nsec()
 }
 
-fn append_tree<W: Write>(
+fn append_tree_at<W: Write>(
     builder: &mut tar::Builder<W>,
+    dir_fd: &OwnedFd,
     path: &Path,
     name: &Path,
     changed_files: &mut Vec<String>,
 ) -> io::Result<()> {
-    let is_root = name == Path::new(".");
-    let meta = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !is_root => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if meta.is_dir() {
-        match builder.append_dir(name, path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound && !is_root => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        let entries = match std::fs::read_dir(path) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound && !is_root => return Ok(()),
-            Err(error) => return Err(error),
+    let dir_stat = rustix::fs::fstat(dir_fd).map_err(io::Error::from)?;
+    let mut dir_header = tar::Header::new_gnu();
+    dir_header.set_entry_type(tar::EntryType::Directory);
+    dir_header.set_mode(u32::from(dir_stat.st_mode) & 0o777);
+    dir_header.set_mtime(u64::try_from(dir_stat.st_mtime).unwrap_or(0));
+    dir_header.set_size(0);
+    builder.append_data(&mut dir_header, name, io::empty())?;
+
+    let dup_fd = dir_fd.try_clone()?;
+    let dir = rustix::fs::Dir::read_from(dup_fd).map_err(io::Error::from)?;
+    for entry in dir {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(errno) => return Err(io::Error::from(errno)),
         };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let entry_path = entry.path();
-            let file_type = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let child_name = name.join(entry.file_name());
-            if file_type.is_dir() && is_excluded_workspace_path(&child_name) {
+        let raw_name = entry.file_name().to_bytes();
+        if raw_name == b"." || raw_name == b".." {
+            continue;
+        }
+        let file_name = OsString::from_vec(raw_name.to_vec());
+        let child_name = name.join(&file_name);
+        let child_path = path.join(&file_name);
+        let stat = match rustix::fs::statat(dir_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(errno) => return Err(io::Error::from(errno)),
+        };
+        let kind = FileType::from_raw_mode(stat.st_mode as _);
+        if kind == FileType::Directory {
+            if is_excluded_workspace_path(&child_name) {
                 continue;
             }
-            append_tree(builder, &entry_path, &child_name, changed_files)?;
-        }
-        Ok(())
-    } else {
-        match append_entry(builder, path, name) {
-            Ok(true) => {
-                changed_files.push(
-                    name.strip_prefix(".")
-                        .unwrap_or(name)
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-                Ok(())
+            let child_fd = match open_dir_nofollow(dir_fd, &file_name) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "archive directory changed identity before open",
+                    ));
+                }
+                Err(errno) => return Err(io::Error::from(errno)),
+            };
+            append_tree_at(builder, &child_fd, &child_path, &child_name, changed_files)?;
+        } else {
+            match append_entry_in_dir(builder, dir_fd, &file_name, &child_name, Some(&child_path)) {
+                Ok(true) => {
+                    changed_files.push(
+                        child_name
+                            .strip_prefix(".")
+                            .unwrap_or(&child_name)
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                Ok(false) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
-            Ok(false) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound && !is_root => Ok(()),
-            Err(error) => Err(error),
         }
     }
+    Ok(())
 }
 
 /// Extracts a tar.zst from `archive` into `dest`, preserving modes and links.
@@ -398,6 +555,10 @@ pub fn unpack_reader<R: Read>(reader: R, dest: &Path) -> Result<(), Error> {
         context: format!("resolving {}", dest.display()),
         source,
     })?;
+    let root_fd = open_dir_root(&dest).map_err(|source| Error::Io {
+        context: format!("opening {}", dest.display()),
+        source,
+    })?;
     let decoder = zstd::stream::read::Decoder::new(reader).map_err(|source| Error::Io {
         context: "opening the zstd archive".to_owned(),
         source,
@@ -412,12 +573,16 @@ pub fn unpack_reader<R: Read>(reader: R, dest: &Path) -> Result<(), Error> {
             context: "reading a tar entry".to_owned(),
             source,
         })?;
-        let raw = entry.path().map_err(|source| Error::Io {
-            context: "reading a tar entry path".to_owned(),
-            source,
-        })?;
+        let raw = entry
+            .path()
+            .map_err(|source| Error::Io {
+                context: "reading a tar entry path".to_owned(),
+                source,
+            })?
+            .into_owned();
+        let raw_display = raw.display().to_string();
         let rel = safe_relative(&raw).map_err(|source| Error::PathEscape {
-            entry: raw.display().to_string(),
+            entry: raw_display.clone(),
             source,
         })?;
         // The `./` entry is the destination itself: the pod's `/workspace`
@@ -428,7 +593,7 @@ pub fn unpack_reader<R: Read>(reader: R, dest: &Path) -> Result<(), Error> {
                 continue;
             }
             return Err(Error::PathEscape {
-                entry: raw.display().to_string(),
+                entry: raw_display,
                 source: io::Error::new(
                     io::ErrorKind::InvalidData,
                     "a non-directory entry names the destination",
@@ -440,25 +605,23 @@ pub fn unpack_reader<R: Read>(reader: R, dest: &Path) -> Result<(), Error> {
         // once separators and prefixes are normalized.
         if !target.starts_with(&dest) {
             return Err(Error::PathEscape {
-                entry: raw.display().to_string(),
+                entry: raw_display,
                 source: io::Error::new(io::ErrorKind::InvalidData, "entry escapes the destination"),
             });
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| Error::Io {
-                context: format!("creating {}", parent.display()),
-                source,
-            })?;
-        }
+        let (parent_fd, leaf) = ensure_parent_dir_nofollow(&root_fd, &rel, &raw_display)?;
         let kind = entry.header().entry_type();
         if kind.is_symlink() || kind.is_hard_link() {
-            let link = entry.link_name().map_err(|source| Error::Io {
-                context: "reading a link target".to_owned(),
-                source,
-            })?;
+            let link = entry
+                .link_name()
+                .map_err(|source| Error::Io {
+                    context: "reading a link target".to_owned(),
+                    source,
+                })?
+                .map(std::borrow::Cow::into_owned);
             let Some(link) = link else {
                 return Err(Error::PathEscape {
-                    entry: raw.display().to_string(),
+                    entry: raw_display,
                     source: io::Error::new(io::ErrorKind::InvalidData, "link has no target"),
                 });
             };
@@ -466,38 +629,313 @@ pub fn unpack_reader<R: Read>(reader: R, dest: &Path) -> Result<(), Error> {
             if kind.is_hard_link() {
                 let linked =
                     resolve_link(&dest, &target, &link).map_err(|source| Error::PathEscape {
-                        entry: raw.display().to_string(),
+                        entry: raw_display.clone(),
                         source,
                     })?;
-                std::fs::hard_link(&linked, &target).map_err(|source| Error::Io {
-                    context: format!("linking {}", target.display()),
-                    source,
+                let linked_rel = linked.strip_prefix(&dest).map_err(|_| Error::PathEscape {
+                    entry: raw_display.clone(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "hard link target escapes the destination",
+                    ),
                 })?;
+                let (linked_parent_fd, linked_leaf) = open_parent_nofollow(&root_fd, linked_rel)
+                    .map_err(|errno| match errno {
+                        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => Error::PathEscape {
+                            entry: raw_display.clone(),
+                            source: io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "hard link target traverses a symlink",
+                            ),
+                        },
+                        other => Error::Io {
+                            context: format!("resolving hard link target for {raw_display}"),
+                            source: io::Error::from(other),
+                        },
+                    })?;
+                let target_stat =
+                    rustix::fs::statat(&linked_parent_fd, &linked_leaf, AtFlags::SYMLINK_NOFOLLOW)
+                        .map_err(|source| Error::Io {
+                            context: format!("statting hard link target for {raw_display}"),
+                            source: io::Error::from(source),
+                        })?;
+                if FileType::from_raw_mode(target_stat.st_mode as _) == FileType::Symlink {
+                    return Err(Error::PathEscape {
+                        entry: raw_display,
+                        source: io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "hard link targets a symlink",
+                        ),
+                    });
+                }
+                create_hard_link_at(
+                    &linked_parent_fd,
+                    &linked_leaf,
+                    &parent_fd,
+                    &leaf,
+                    &raw_display,
+                )?;
             } else {
-                symlink(&link, &target).map_err(|source| Error::Io {
-                    context: format!("linking {}", target.display()),
-                    source,
-                })?;
+                create_symlink_at(&parent_fd, &leaf, &link, &raw_display)?;
             }
         } else if kind.is_dir() {
-            std::fs::create_dir_all(&target).map_err(|source| Error::Io {
-                context: format!("creating {}", target.display()),
-                source,
-            })?;
-            apply_mode(&target, entry.header().mode().unwrap_or(0o755))?;
+            ensure_dir_at(
+                &parent_fd,
+                &leaf,
+                entry.header().mode().unwrap_or(0o755),
+                &raw_display,
+            )?;
+        } else if kind.is_file() {
+            extract_file_at(&parent_fd, &leaf, &mut entry, &raw_display)?;
         } else {
-            entry.unpack(&target).map_err(|source| Error::Io {
-                context: format!("extracting {}", target.display()),
-                source,
-            })?;
+            return Err(Error::PathEscape {
+                entry: raw_display,
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported tar entry type {kind:?}"),
+                ),
+            });
         }
     }
     Ok(())
 }
 
+/// Ensures every parent directory of `rel` exists as a real directory beneath
+/// `root_fd`, never following symlinks, and returns `(parent_dir_fd, leaf)`.
+fn ensure_parent_dir_nofollow(
+    root_fd: &OwnedFd,
+    rel: &Path,
+    entry_display: &str,
+) -> Result<(OwnedFd, OsString), Error> {
+    let mut components = rel.components().peekable();
+    let mut cur = root_fd.try_clone().map_err(|source| Error::Io {
+        context: format!("cloning destination handle for {entry_display}"),
+        source,
+    })?;
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            return Err(Error::PathEscape {
+                entry: entry_display.to_owned(),
+                source: io::Error::new(io::ErrorKind::InvalidData, "entry escapes the destination"),
+            });
+        };
+        if components.peek().is_none() {
+            return Ok((cur, part.to_os_string()));
+        }
+        cur = match open_dir_nofollow(&cur, part) {
+            Ok(next) => next,
+            Err(rustix::io::Errno::NOENT) => {
+                match rustix::fs::mkdirat(&cur, part, Mode::from_raw_mode(0o755)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(errno) => {
+                        return Err(Error::Io {
+                            context: format!("creating parent directory for {entry_display}"),
+                            source: io::Error::from(errno),
+                        });
+                    }
+                }
+                open_dir_nofollow(&cur, part).map_err(|errno| match errno {
+                    rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => Error::PathEscape {
+                        entry: entry_display.to_owned(),
+                        source: io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "entry parent traverses a symlink or non-directory",
+                        ),
+                    },
+                    other => Error::Io {
+                        context: format!("opening parent directory for {entry_display}"),
+                        source: io::Error::from(other),
+                    },
+                })?
+            }
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(Error::PathEscape {
+                    entry: entry_display.to_owned(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "entry parent traverses a symlink or non-directory",
+                    ),
+                });
+            }
+            Err(errno) => {
+                return Err(Error::Io {
+                    context: format!("opening parent directory for {entry_display}"),
+                    source: io::Error::from(errno),
+                });
+            }
+        };
+    }
+    Err(Error::PathEscape {
+        entry: entry_display.to_owned(),
+        source: io::Error::new(io::ErrorKind::InvalidData, "entry has no file name"),
+    })
+}
+
+fn ensure_dir_at(
+    parent_fd: &OwnedFd,
+    leaf: &OsStr,
+    mode: u32,
+    entry_display: &str,
+) -> Result<(), Error> {
+    let dir_mode = Mode::from_raw_mode((mode & 0o777) as _);
+    match rustix::fs::mkdirat(parent_fd, leaf, dir_mode) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(errno) => {
+            return Err(Error::Io {
+                context: format!("creating directory {entry_display}"),
+                source: io::Error::from(errno),
+            });
+        }
+    }
+    let dir_fd = open_dir_nofollow(parent_fd, leaf).map_err(|errno| match errno {
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => Error::PathEscape {
+            entry: entry_display.to_owned(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                "directory entry collides with a symlink or non-directory",
+            ),
+        },
+        other => Error::Io {
+            context: format!("opening directory {entry_display}"),
+            source: io::Error::from(other),
+        },
+    })?;
+    rustix::fs::fchmod(&dir_fd, dir_mode).map_err(|errno| Error::Io {
+        context: format!("setting the mode of {entry_display}"),
+        source: io::Error::from(errno),
+    })
+}
+
+fn unlink_non_dir_if_exists(
+    parent_fd: &OwnedFd,
+    leaf: &OsStr,
+    entry_display: &str,
+) -> Result<(), Error> {
+    let stat = rustix::fs::statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|errno| {
+        Error::Io {
+            context: format!("statting existing {entry_display}"),
+            source: io::Error::from(errno),
+        }
+    })?;
+    if FileType::from_raw_mode(stat.st_mode as _) == FileType::Directory {
+        return Err(Error::Io {
+            context: format!("replacing directory {entry_display}"),
+            source: io::Error::from(io::ErrorKind::IsADirectory),
+        });
+    }
+    match rustix::fs::unlinkat(parent_fd, leaf, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(errno) => Err(Error::Io {
+            context: format!("removing existing {entry_display}"),
+            source: io::Error::from(errno),
+        }),
+    }
+}
+
+fn create_symlink_at(
+    parent_fd: &OwnedFd,
+    leaf: &OsStr,
+    target: &Path,
+    entry_display: &str,
+) -> Result<(), Error> {
+    match rustix::fs::symlinkat(target, parent_fd, leaf) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::EXIST) => {
+            unlink_non_dir_if_exists(parent_fd, leaf, entry_display)?;
+            rustix::fs::symlinkat(target, parent_fd, leaf).map_err(|errno| Error::Io {
+                context: format!("linking {entry_display}"),
+                source: io::Error::from(errno),
+            })
+        }
+        Err(errno) => Err(Error::Io {
+            context: format!("linking {entry_display}"),
+            source: io::Error::from(errno),
+        }),
+    }
+}
+
+fn create_hard_link_at(
+    target_parent_fd: &OwnedFd,
+    target_leaf: &OsStr,
+    link_parent_fd: &OwnedFd,
+    link_leaf: &OsStr,
+    entry_display: &str,
+) -> Result<(), Error> {
+    match rustix::fs::linkat(
+        target_parent_fd,
+        target_leaf,
+        link_parent_fd,
+        link_leaf,
+        AtFlags::empty(),
+    ) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::EXIST) => {
+            unlink_non_dir_if_exists(link_parent_fd, link_leaf, entry_display)?;
+            rustix::fs::linkat(
+                target_parent_fd,
+                target_leaf,
+                link_parent_fd,
+                link_leaf,
+                AtFlags::empty(),
+            )
+            .map_err(|errno| Error::Io {
+                context: format!("linking {entry_display}"),
+                source: io::Error::from(errno),
+            })
+        }
+        Err(errno) => Err(Error::Io {
+            context: format!("linking {entry_display}"),
+            source: io::Error::from(errno),
+        }),
+    }
+}
+
+fn extract_file_at<R: Read>(
+    parent_fd: &OwnedFd,
+    leaf: &OsStr,
+    entry: &mut tar::Entry<'_, R>,
+    entry_display: &str,
+) -> Result<(), Error> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let create_mode = Mode::from_raw_mode(0o600);
+    let fd = match rustix::fs::openat(parent_fd, leaf, flags, create_mode) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::EXIST) => {
+            unlink_non_dir_if_exists(parent_fd, leaf, entry_display)?;
+            rustix::fs::openat(parent_fd, leaf, flags, create_mode).map_err(|errno| Error::Io {
+                context: format!("extracting {entry_display}"),
+                source: io::Error::from(errno),
+            })?
+        }
+        Err(errno) => {
+            return Err(Error::Io {
+                context: format!("extracting {entry_display}"),
+                source: io::Error::from(errno),
+            });
+        }
+    };
+    let mut file = File::from(fd);
+    io::copy(entry, &mut file).map_err(|source| Error::Io {
+        context: format!("extracting {entry_display}"),
+        source,
+    })?;
+    file.flush().map_err(|source| Error::Io {
+        context: format!("flushing {entry_display}"),
+        source,
+    })?;
+    if let Ok(mtime) = entry.header().mtime() {
+        let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(mtime));
+    }
+    let final_mode = entry.header().mode().unwrap_or(0o644) & 0o777;
+    rustix::fs::fchmod(&file, Mode::from_raw_mode(final_mode as _)).map_err(|errno| Error::Io {
+        context: format!("setting the mode of {entry_display}"),
+        source: io::Error::from(errno),
+    })
+}
+
 /// A relative path with no `..`, no absolute prefix, and no blank segments
 /// that would let the entry climb out.
-fn safe_relative(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn safe_relative(path: &Path) -> io::Result<PathBuf> {
     let mut clean = PathBuf::new();
     for component in path.components() {
         match component {
@@ -571,20 +1009,6 @@ fn resolve_link(dest: &Path, link_path: &Path, target: &Path) -> io::Result<Path
         }
     }
     Ok(out)
-}
-
-fn apply_mode(path: &Path, mode: u32) -> Result<(), Error> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|source| {
-        Error::Io {
-            context: format!("setting the mode of {}", path.display()),
-            source,
-        }
-    })
-}
-
-fn symlink(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
 }
 
 /// Counts and hashes every byte written, and stops at [`MAX_ARCHIVE_BYTES`].
@@ -893,6 +1317,97 @@ mod consistency_tests {
                 "nested packages/web/{dir} must be excluded"
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn build_tar_zst(build: impl FnOnce(&mut tar::Builder<&mut Vec<u8>>)) -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            build(&mut builder);
+            builder.finish().unwrap();
+        }
+        zstd::stream::encode_all(&tar_bytes[..], 1).unwrap()
+    }
+
+    #[test]
+    fn unpack_reader_defeats_two_hop_symlink_parent_chaining() {
+        let root = std::env::temp_dir().join(format!("dmy-chain-{}", ulid::Ulid::generate()));
+        let dest = root.join("run-a");
+        let victim_dir = root.join("run-b");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&victim_dir).unwrap();
+
+        // Entry 1: `a/b -> ..` (stays inside dest: dest/a/.. == dest).
+        // Entry 2: `a/b/esc -> ..` (syntactically dest/a/b/.. == dest/a,
+        //   but if `a/b` were followed on disk it would land at dest/esc -> ..
+        //   which escapes into `root`, parent of `dest` and `victim_dir`).
+        // Entry 3: `a/b/esc/run-b/pwned.txt` writes into sibling run-b.
+        let archive = build_tar_zst(|builder| {
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(tar::EntryType::Symlink);
+            h1.set_size(0);
+            h1.set_mode(0o777);
+            builder.append_link(&mut h1, "a/b", "..").unwrap();
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(tar::EntryType::Symlink);
+            h2.set_size(0);
+            h2.set_mode(0o777);
+            builder.append_link(&mut h2, "a/b/esc", "..").unwrap();
+
+            let payload = b"escaped";
+            let mut h3 = tar::Header::new_gnu();
+            h3.set_entry_type(tar::EntryType::Regular);
+            h3.set_size(payload.len() as u64);
+            h3.set_mode(0o644);
+            builder
+                .append_data(&mut h3, "a/b/esc/run-b/pwned.txt", &payload[..])
+                .unwrap();
+        });
+
+        let error = unpack_reader(&archive[..], &dest).unwrap_err();
+        assert!(
+            matches!(error, Error::PathEscape { .. }),
+            "expected PathEscape, got {error:?}"
+        );
+        assert!(
+            !dest.join("esc").exists() && dest.join("esc").symlink_metadata().is_err(),
+            "escaped symlink must not be created at dest/esc"
+        );
+        assert!(
+            !victim_dir.join("pwned.txt").exists(),
+            "sibling run directory must remain untouched"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unpack_reader_refuses_preexisting_symlink_parent() {
+        let root = std::env::temp_dir().join(format!("dmy-presym-{}", ulid::Ulid::generate()));
+        let dest = root.join("dest");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("escape")).unwrap();
+
+        let archive = build_tar_zst(|builder| {
+            let payload = b"pwned";
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            builder
+                .append_data(&mut header, "escape/secret.txt", &payload[..])
+                .unwrap();
+        });
+
+        let error = unpack_reader(&archive[..], &dest).unwrap_err();
+        assert!(
+            matches!(error, Error::PathEscape { .. }),
+            "expected PathEscape, got {error:?}"
+        );
+        assert!(!outside.join("secret.txt").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

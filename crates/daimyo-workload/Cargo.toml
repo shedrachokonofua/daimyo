@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+cap-primitives = "=4.0.3"
 daimyo-types.workspace = true
 chrono.workspace = true
 futures-util.workspace = true

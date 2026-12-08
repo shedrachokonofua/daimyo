@@ -388,6 +388,7 @@ impl Supervisor {
         shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
         let launch_started = std::time::Instant::now();
+        let runtime = launch_runtime(&self.compiled);
         if self.row.backend_handle.is_none() {
             // A crash during readiness can leave deterministic objects even
             // though no handle was recorded. Remove them before replacing
@@ -396,7 +397,12 @@ impl Supervisor {
             if let Err(err) = self
                 .deps
                 .backend
-                .discard_unrecorded(&namespace, &Workload::Task(self.context.id.clone()))
+                .discard_unrecorded_for(
+                    runtime,
+                    &namespace,
+                    &Workload::Task(self.context.id.clone()),
+                )
+                .instrument(tracing::info_span!("prepare.discard", ?runtime))
                 .await
             {
                 return self
@@ -404,8 +410,40 @@ impl Supervisor {
                     .await;
             }
         }
-        let grants = match self.mint_grants().await {
-            Ok(grants) => grants,
+        // Run independent launch preparation I/O in parallel: minting grants,
+        // presigning file inputs, and resolving memory mounts. Using
+        // `tokio::join!` (rather than cancelling mid-flight) ensures any
+        // minted credentials are explicitly revoked if a sibling fails.
+        let mint_fut = self
+            .mint_grants_set()
+            .instrument(tracing::info_span!("prepare.mint_grants"));
+        let inputs_fut =
+            crate::files::presign_inputs(&self.deps, &self.context.org, &self.row.files)
+                .instrument(tracing::info_span!("prepare.inputs"));
+        let memory_fut = async {
+            let mounts = match self.deps.store.engine_tx().await {
+                Ok(mut tx) => crate::memory::workload_mounts(
+                    &mut tx,
+                    &self.context.org,
+                    &self.compiled.memory,
+                    &Workload::Task(self.context.id.clone()),
+                )
+                .await
+                .map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
+            }?;
+            crate::memory::resolve_mounts(
+                &self.deps,
+                &self.context.org,
+                &self.context.project,
+                &mounts,
+            )
+            .await
+        }
+        .instrument(tracing::info_span!("prepare.memory"));
+        let (mint_res, files_res, memory_res) = tokio::join!(mint_fut, inputs_fut, memory_fut);
+        let minted = match mint_res {
+            Ok(minted) => minted,
             // A mint or superseded-set revocation failure ends the start;
             // adoption must not repeatedly mint replacement credentials (§8.3).
             Err(StepError::Failed(err)) => {
@@ -415,62 +453,27 @@ impl Supervisor {
             }
             Err(err) => return Err(err),
         };
-        // The file inputs are presigned here rather than at admission: a task
-        // that queued a while, or one an adopting replica relaunches, gets
-        // fresh URLs for the same objects (§11c.2).
-        let files = match crate::files::presign_inputs(
-            &self.deps,
-            &self.context.org,
-            &self.row.files,
-        )
-        .await
-        {
+        let files = match files_res {
             Ok(files) => files,
             Err(err) => {
+                self.revoke_minted_set(&minted.id).await;
                 return self
                     .fail_start(format!("presigning the file inputs failed: {err}"))
                     .await;
             }
         };
-        // A durable task journals from its first launch: the journal is the
-        // recovery point a later resume restores (§8.7).
-        let grants = self.with_journal_sink(grants, 1, None).await;
-        // The memory mounts are resolved here for the same reason as the file
-        // inputs: a store may have gained documents since the task was
-        // admitted, and a relaunch fetches the versions current now (§11c.3).
-        // What it mounts is what the task holds: the stores its agent's
-        // spec lists and the ones its caller attached (SPEC-0004).
-        let mounts = match self.deps.store.engine_tx().await {
-            Ok(mut tx) => crate::memory::workload_mounts(
-                &mut tx,
-                &self.context.org,
-                &self.compiled.memory,
-                &Workload::Task(self.context.id.clone()),
-            )
-            .await
-            .map_err(|err| err.to_string()),
-            Err(err) => Err(err.to_string()),
-        };
-        let memory = match mounts {
-            Ok(mounts) => {
-                crate::memory::resolve_mounts(
-                    &self.deps,
-                    &self.context.org,
-                    &self.context.project,
-                    &mounts,
-                )
-                .await
-            }
-            Err(err) => Err(err),
-        };
-        let memory = match memory {
+        let memory = match memory_res {
             Ok(memory) => memory,
             Err(err) => {
+                self.revoke_minted_set(&minted.id).await;
                 return self
                     .fail_start(format!("resolving the memory mounts failed: {err}"))
                     .await;
             }
         };
+        // A durable task journals from its first launch: the journal is the
+        // recovery point a later resume restores (§8.7).
+        let grants = self.with_journal_sink(minted.file, 1, None).await;
         // A cancel requested while the grants were minted ends the task before
         // any instance starts (§8.5).
         if self.cancel_requested().await? {
@@ -481,7 +484,11 @@ impl Supervisor {
             .await
             .map_err(StepError::Failed)?;
         let prepared = std::time::Instant::now();
-        let (handle, url) = match self.start_instance(&spec, shutdown).await? {
+        let (handle, url) = match self
+            .start_instance(&spec, shutdown)
+            .instrument(tracing::info_span!("prepare.start"))
+            .await?
+        {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
         };
@@ -1953,6 +1960,10 @@ impl Supervisor {
     /// broker records each credential as it mints it, outside any
     /// transaction here, so a later failure cannot hide a live key.
     async fn mint_grants(&self) -> Result<GrantsFile, StepError> {
+        Ok(self.mint_grants_set().await?.file)
+    }
+
+    async fn mint_grants_set(&self) -> Result<daimyo_broker::MintedSet, StepError> {
         let context = self.mint_context();
         let grants = self.compiled.grants.as_slice();
         let operation = self.context_operation();
@@ -2003,7 +2014,34 @@ impl Supervisor {
                 .await
                 .map_err(|err| StepError::Failed(format!("revoking superseded grants: {err}")))?;
         }
-        Ok(minted.file)
+        Ok(minted)
+    }
+
+    async fn revoke_minted_set(&self, set_id: &str) {
+        let workload = Workload::Task(self.context.id.clone());
+        match self.deps.store.engine_conn().await {
+            Ok(mut conn) => {
+                if let Err(err) = self
+                    .deps
+                    .broker
+                    .revoke_set(&mut conn, &workload, set_id)
+                    .await
+                {
+                    warn!(
+                        task = %self.context.id,
+                        error = %err,
+                        "revoking grants after parallel launch preparation failure failed"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(
+                    task = %self.context.id,
+                    error = %err,
+                    "opening connection to revoke grants after preparation failure failed"
+                );
+            }
+        }
     }
 
     /// The mint's identity and metadata: this supervisor's one-shot task.
@@ -2270,6 +2308,14 @@ impl Supervisor {
         let grants = match memory.sync {
             Some(sync) => grants.with_memory(sync),
             None => grants,
+        };
+        let grants = if grants.sandboxes.is_empty()
+            && !self.compiled.sandboxes.is_empty()
+            && self.compiled.trust != daimyo_types::crd::AgentTrust::External
+        {
+            grants.with_sandboxes(self.compiled.sandboxes.clone())
+        } else {
+            grants
         };
         LaunchSpec {
             runtime: launch_runtime(&self.compiled),

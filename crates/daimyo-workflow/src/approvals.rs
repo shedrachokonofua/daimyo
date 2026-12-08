@@ -851,7 +851,13 @@ impl Approvals {
                     let running = tasks::get(&mut tx, &parked_task)
                         .await
                         .map_err(into_problem)?
-                        .is_some_and(|task| task.state == daimyo_types::task::TaskState::Running);
+                        .is_some_and(|task| {
+                            matches!(
+                                task.state,
+                                daimyo_types::task::TaskState::Starting
+                                    | daimyo_types::task::TaskState::Running
+                            )
+                        });
                     if !running {
                         return Err(conflict(format!(
                             "session {session} no longer has the approval's running turn"
