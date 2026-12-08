@@ -44,7 +44,22 @@ pub struct RunnerConfig {
     /// Local tenant-isolated LRU warm cache under `<runs>/.cache/`.
     #[serde(default)]
     pub cache: CacheConfig,
+    /// Optional Prometheus `/metrics` listener address (disabled when omitted).
+    #[serde(default)]
+    pub metrics_addr: Option<SocketAddr>,
+    /// Maximum seconds to wait for active turns to finish on SIGTERM drain.
+    #[serde(default = "default_drain_timeout_secs")]
+    pub drain_timeout_secs: u64,
+    /// Per-run disk usage cap in bytes (`0` disables per-run disk eviction).
+    #[serde(default = "default_max_run_disk_bytes")]
+    pub max_run_disk_bytes: u64,
 }
+
+/// Default SIGTERM graceful drain timeout (150 s, inside a 180 s pod termination grace).
+pub const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 150;
+
+/// Default maximum disk usage per active run before eviction (4 GiB).
+pub const DEFAULT_MAX_RUN_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Default maximum total size for cached session workspaces (4 GiB).
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -138,6 +153,14 @@ fn default_spawn_max_concurrency() -> u32 {
     4
 }
 
+fn default_drain_timeout_secs() -> u64 {
+    DEFAULT_DRAIN_TIMEOUT_SECS
+}
+
+fn default_max_run_disk_bytes() -> u64 {
+    DEFAULT_MAX_RUN_DISK_BYTES
+}
+
 impl RunnerConfig {
     /// Reads and parses `path`.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -182,6 +205,9 @@ mod tests {
         assert_eq!(config.cache, CacheConfig::default());
         assert!(config.cache.workspaces_enabled());
         assert!(config.cache.memory_enabled());
+        assert_eq!(config.metrics_addr, None);
+        assert_eq!(config.drain_timeout_secs, DEFAULT_DRAIN_TIMEOUT_SECS);
+        assert_eq!(config.max_run_disk_bytes, DEFAULT_MAX_RUN_DISK_BYTES);
     }
 
     #[test]

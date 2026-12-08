@@ -1,6 +1,8 @@
 {{- /* NetworkPolicy (plan decision P5): the engine reaches agent pods by pod
        IP on port 8080, so every `<org>-tasks` namespace allows ingress on
-       8080 from `daimyo-system`. One policy per org from values.orgs[].
+       8080 from `daimyo-server` pods in the release namespace only (not from
+       other workloads sharing `daimyo-system`, such as molecule runners). One
+       policy per org from values.orgs[].
        The conformance kit (§13.7) runs in-cluster as a pod labelled
        `daimyo.shdr.ch/conformance-kit: "true"` and dials the conformance
        agent pods, labelled `daimyo.shdr.ch/conformance-agent: "true"`, in
@@ -24,6 +26,10 @@ spec:
         - namespaceSelector:
             matchLabels:
               name: {{ $.Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "daimyo.selectorLabels" $ | nindent 14 }}
+              app.kubernetes.io/component: server
       ports:
         - port: 8080
           protocol: TCP

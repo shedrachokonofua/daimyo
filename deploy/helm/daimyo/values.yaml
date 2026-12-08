@@ -104,6 +104,34 @@ molecule:
   # molecule's defaults).
   spawnMaxDepth: 2
   spawnMaxConcurrency: 4
+  # -- Seconds the runner waits for in-flight turns to settle on SIGTERM before
+  # canceling remaining runs (`drainTimeoutSecs`). Keep below
+  # `terminationGracePeriodSeconds` minus `preStopSleepSeconds`.
+  drainTimeoutSecs: 150
+  # -- Optional per-run workspace disk cap in bytes (`maxRunDiskBytes`); null
+  # keeps the runner's built-in default (4 GiB).
+  maxRunDiskBytes: null
+  # -- Prometheus `/metrics` endpoint exposed on a dedicated private port.
+  metrics:
+    enabled: true
+    port: 9090
+  # -- PodDisruptionBudget for the molecule runner StatefulSet (rendered only
+  # when `molecule.replicas > 1` so a single-replica pool does not block drains).
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  # -- Graceful termination window for SIGTERM drain (must exceed
+  # `preStopSleepSeconds + drainTimeoutSecs`).
+  terminationGracePeriodSeconds: 180
+  # -- Native Kubernetes `preStop` sleep before SIGTERM so Service endpoints
+  # drain before the runner stops accepting new runs (works on distroless).
+  preStopSleepSeconds: 5
+  # -- Spread runner replicas across nodes (`preferred` uses
+  # `preferredDuringSchedulingIgnoredDuringExecution`, `required` uses
+  # `requiredDuringSchedulingIgnoredDuringExecution`).
+  podAntiAffinity:
+    enabled: true
+    type: preferred
   # -- Org-scoped read-only PVC allowlist entries rendered as `[[mounts]]` in config.toml.
   # Each item: `{ org, claim, path, readOnly: true }`.
   mounts: []

@@ -18,11 +18,13 @@ use molecule_host::hooks::{ContentBlock, ToolOutput};
 use serde_json::Value;
 
 use crate::agents::{AGENTS_PREFIX, ASK_USER_TOOL};
+use crate::alarms::is_alarm_meta_tool;
 use crate::artifacts::UPLOAD_ARTIFACT_TOOL;
 use crate::bindings::{MCP_CALL, MCP_CODE_MODE, MCP_EVENTS, MCP_SEARCH, MCP_SKILLS};
 use crate::memory::{
     MEMORY_SEARCH_TOOL, RECALL_LIST_TOOL, RECALL_QUERY_TOOL, RECALL_READ_TOOL, RECALL_SEARCH_TOOL,
 };
+use crate::swarm::is_swarm_meta_tool;
 
 const MAX_TIMESTAMPS: usize = 32;
 const MAX_JSON_NODES: usize = 10_000;
@@ -77,7 +79,10 @@ pub fn should_fence_mcp_tool(tool_name: &str) -> bool {
     ) {
         return false;
     }
-    if tool_name.starts_with(AGENTS_PREFIX) {
+    if tool_name.starts_with(AGENTS_PREFIX)
+        || is_swarm_meta_tool(tool_name)
+        || is_alarm_meta_tool(tool_name)
+    {
         return false;
     }
     true
@@ -280,9 +285,31 @@ pub fn enrich_tool_output(
         return out;
     }
 
+    let has_non_text_blocks = out
+        .blocks
+        .iter()
+        .any(|block| !matches!(block, ContentBlock::Text(_)));
+
+    // Build canonical text from `out.blocks` if `out.text` is empty so text-only
+    // MCP responses keep their complete payload after clearing `out.blocks`.
+    let raw_text = if !out.text.is_empty() || out.blocks.is_empty() {
+        out.text.clone()
+    } else {
+        let mut combined = String::new();
+        for block in &out.blocks {
+            if let ContentBlock::Text(t) = block {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(t);
+            }
+        }
+        combined
+    };
+
     let local_header = timezone.and_then(|tz| {
         if out.blocks.is_empty() {
-            local_result_times(&out.text, tz)
+            local_result_times(&raw_text, tz)
         } else {
             let mut combined = String::new();
             for block in &out.blocks {
@@ -294,7 +321,7 @@ pub fn enrich_tool_output(
                 }
             }
             if combined.is_empty() {
-                local_result_times(&out.text, tz)
+                local_result_times(&raw_text, tz)
             } else {
                 local_result_times(&combined, tz)
             }
@@ -306,33 +333,56 @@ pub fn enrich_tool_output(
         let open = format!("<untrusted_tool_result source=\"{source}\">");
         let close = "</untrusted_tool_result>";
 
-        let body = sanitize_untrusted_text(&out.text);
+        let body = sanitize_untrusted_text(&raw_text);
         out.text = match &local_header {
             Some(hdr) => format!("{open}\n{hdr}\n{body}\n{close}"),
             None => format!("{open}\n{body}\n{close}"),
         };
 
         if !out.blocks.is_empty() {
-            for block in &mut out.blocks {
-                if let ContentBlock::Text(t) = block {
-                    *t = sanitize_untrusted_text(t);
-                }
+            if !has_non_text_blocks {
+                // Text-only MCP output: `out.text` holds the complete enriched,
+                // fenced text and will be capped/offloaded cleanly by Molecule
+                // without duplicating into `blocks` on the wire.
+                out.blocks.clear();
+            } else {
+                // Multimodal output (images/audio/resource links): keep non-text
+                // blocks and emit one canonical fenced text block matching
+                // `out.text` so OpenAI/Anthropic serializers skip duplicating it
+                // while A2A/UI consumers still receive both text and media.
+                let non_text: Vec<ContentBlock> = out
+                    .blocks
+                    .into_iter()
+                    .filter(|block| !matches!(block, ContentBlock::Text(_)))
+                    .collect();
+                let mut rebuilt = Vec::with_capacity(non_text.len() + 1);
+                rebuilt.push(ContentBlock::Text(out.text.clone()));
+                rebuilt.extend(non_text);
+                out.blocks = rebuilt;
             }
-            let open_block = match &local_header {
-                Some(hdr) => format!("{open}\n{hdr}"),
-                None => open,
-            };
-            out.blocks.insert(0, ContentBlock::Text(open_block));
-            out.blocks.push(ContentBlock::Text(close.to_owned()));
         }
-    } else if let Some(hdr) = local_header {
-        out.text = if out.text.is_empty() {
-            hdr.clone()
-        } else {
-            format!("{hdr}\n{}", out.text)
+    } else {
+        out.text = match local_header {
+            Some(hdr) if raw_text.is_empty() => hdr,
+            Some(hdr) => format!("{hdr}\n{raw_text}"),
+            None => raw_text,
         };
         if !out.blocks.is_empty() {
-            out.blocks.insert(0, ContentBlock::Text(hdr));
+            if !has_non_text_blocks {
+                out.blocks.clear();
+            } else {
+                let non_text: Vec<ContentBlock> = out
+                    .blocks
+                    .into_iter()
+                    .filter(|block| !matches!(block, ContentBlock::Text(_)))
+                    .collect();
+                let mut rebuilt = Vec::with_capacity(non_text.len() + 1);
+                if !out.text.is_empty() {
+                    rebuilt.push(ContentBlock::Text(out.text.clone()));
+                }
+                rebuilt.extend(non_text);
+                out.blocks = rebuilt;
+            }
         }
     }
 
@@ -392,16 +442,82 @@ mod tests {
         };
         let enriched =
             enrich_tool_output("mcp__web__screenshot", "{}", Some("America/Toronto"), out);
-        assert_eq!(enriched.blocks.len(), 4);
+        assert_eq!(enriched.blocks.len(), 2);
+        assert!(matches!(&enriched.blocks[0], ContentBlock::Text(t) if t == &enriched.text));
+        assert!(enriched.text.contains("Local times in America/Toronto"));
+        assert!(enriched.text.starts_with("<untrusted_tool_result "));
+        assert!(enriched.text.ends_with("\n</untrusted_tool_result>"));
         assert!(
-            matches!(&enriched.blocks[0], ContentBlock::Text(t) if t.contains("Local times in America/Toronto"))
+            matches!(&enriched.blocks[1], ContentBlock::Image(img) if img.data_base64 == "AAAA")
+        );
+    }
+
+    #[test]
+    fn clears_text_only_blocks_to_prevent_duplicate_wire_payloads() {
+        let out = ToolOutput {
+            text: "payload line 1\npayload line 2".to_owned(),
+            blocks: vec![
+                ContentBlock::Text("payload line 1".to_owned()),
+                ContentBlock::Text("payload line 2".to_owned()),
+            ],
+            structured_json: None,
+            meta_json: None,
+            is_error: false,
+        };
+        let enriched = enrich_tool_output("mcp__web__scrape", "{}", None, out);
+        assert!(
+            enriched.blocks.is_empty(),
+            "text-only fenced MCP responses must clear blocks to avoid 2x/12x duplication"
         );
         assert!(
-            matches!(&enriched.blocks[2], ContentBlock::Image(img) if img.data_base64 == "AAAA")
+            enriched
+                .text
+                .starts_with("<untrusted_tool_result source=\"mcp__web__scrape\">\n")
         );
-        assert!(
-            matches!(&enriched.blocks[3], ContentBlock::Text(t) if t == "</untrusted_tool_result>")
-        );
+        assert!(enriched.text.contains("payload line 1\npayload line 2"));
+        assert!(enriched.text.ends_with("\n</untrusted_tool_result>"));
+
+        // Unfenced trusted tools with text-only blocks also collapse into `out.text`.
+        let trusted = ToolOutput {
+            text: String::new(),
+            blocks: vec![ContentBlock::Text("memory snippet".to_owned())],
+            structured_json: None,
+            meta_json: None,
+            is_error: false,
+        };
+        let enriched_trusted = enrich_tool_output(MEMORY_SEARCH_TOOL, "{}", None, trusted);
+        assert!(enriched_trusted.blocks.is_empty());
+        assert_eq!(enriched_trusted.text, "memory snippet");
+    }
+
+    #[test]
+    fn skips_fencing_for_swarm_and_session_alarm_tools() {
+        for tool in [
+            crate::swarm::MCP_SWARM_POST,
+            crate::swarm::MCP_SWARM_READ,
+            crate::swarm::MCP_SWARM_MEMBERS,
+            crate::swarm::MCP_SWARM_ITEM_CREATE,
+            crate::swarm::MCP_SWARM_ITEM_UPDATE,
+            crate::swarm::MCP_SWARM_ITEM_LIST,
+            crate::alarms::MCP_SESSION_ALARM_SET,
+            crate::alarms::MCP_SESSION_ALARM_LIST,
+            crate::alarms::MCP_SESSION_ALARM_CANCEL,
+        ] {
+            assert!(
+                !should_fence_mcp_tool(tool),
+                "{tool} must not be fenced as untrusted external content"
+            );
+            let out = ToolOutput {
+                text: "ok".to_owned(),
+                blocks: vec![ContentBlock::Text("ok".to_owned())],
+                structured_json: None,
+                meta_json: None,
+                is_error: false,
+            };
+            let enriched = enrich_tool_output(tool, "{}", None, out);
+            assert_eq!(enriched.text, "ok");
+            assert!(enriched.blocks.is_empty());
+        }
     }
 
     #[test]

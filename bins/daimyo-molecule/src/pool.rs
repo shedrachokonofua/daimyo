@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use daimyo_launcher::{LaunchSpec, Runtime};
@@ -13,20 +14,43 @@ use daimyo_sidecar::journal::{
 use molecule_host::hooks::SpawnPolicy;
 use molecule_host::registry::Registry;
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 
 use crate::cache::{CACHE_DIR_NAME, MemoryFetchStats, WarmCache, canonical_object_path};
 use crate::config::{RunnerConfig, RunnerMount};
 use crate::harness::HarnessDoc;
 use crate::memory::resolve_pvc_mounts;
-use crate::run::{Run, RunCacheSeed, RunDirs, Shared};
+use crate::metrics::RunnerMetrics;
+use crate::model::{ModelCooldowns, build_model_client};
+use crate::run::{Run, RunCacheSeed, RunDirs, Shared, restore_host_job_reports};
 
 /// How long past its deadline a run is kept before the reaper removes it:
 /// the engine finishes every run it knows of, so only an orphan lives this long.
 const REAP_AFTER_DEADLINE: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 
-/// How often the reaper looks.
-const REAP_INTERVAL: Duration = Duration::from_secs(60);
+/// How often the reaper checks expired runs and per-run disk quotas.
+const REAP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Lifecycle state of one workload slot in [`Pool`].
+enum Slot {
+    /// Slot reserved before `prepare()` runs; counts toward `max_runs`.
+    Preparing(watch::Receiver<bool>),
+    /// Live run serving A2A and `/v1` routes; counts toward `max_runs`.
+    Active(Arc<Run>),
+    /// Run is retiring (`retire()` + optional warm-cache move + directory removal).
+    /// Concurrent `DELETE` or `create` calls await this barrier instead of racing
+    /// on the run's directory mid-journal.
+    Retiring(watch::Receiver<bool>),
+}
+
+/// Summary returned by [`Pool::precompile_components`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrecompileSummary {
+    /// Number of command names registered.
+    pub commands: usize,
+    /// Number of agent components precompiled under `<dir>/agents`.
+    pub agents: usize,
+}
 
 /// Why a run could not be created.
 #[derive(Debug, thiserror::Error)]
@@ -34,6 +58,9 @@ pub enum CreateError {
     /// The runner holds `maxRuns` runs.
     #[error("the runner holds {0} runs, its limit")]
     Full(usize),
+    /// The runner is draining for shutdown and refuses new runs (`503`).
+    #[error("the runner is draining and not accepting new runs")]
+    Draining,
     /// This runner does not hold the agent component the spec pins (a
     /// rollout in progress): another runner may.
     #[error("{0}")]
@@ -64,15 +91,80 @@ pub struct Pool {
     agents: HashMap<String, Arc<[u8]>>,
     runs_dir: PathBuf,
     max_runs: usize,
+    max_run_disk_bytes: u64,
     runner_mounts: Vec<RunnerMount>,
     cache: Arc<WarmCache>,
     http_client: reqwest::Client,
-    runs: RwLock<HashMap<String, Arc<Run>>>,
+    runs: Arc<RwLock<HashMap<String, Slot>>>,
+    draining: AtomicBool,
+}
+
+fn occupied_slots(runs: &HashMap<String, Slot>) -> usize {
+    runs.values()
+        .filter(|slot| matches!(slot, Slot::Preparing(_) | Slot::Active(_)))
+        .count()
+}
+
+/// Releases a `Slot::Preparing` reservation if `prepare()` / `Run::new()` fails
+/// or the creating future is dropped before activation.
+struct PrepareSlotGuard {
+    runs: Arc<RwLock<HashMap<String, Slot>>>,
+    metrics: Arc<RunnerMetrics>,
+    workload: String,
+    tx: Option<watch::Sender<bool>>,
+    armed: bool,
+}
+
+impl PrepareSlotGuard {
+    fn disarm(mut self) -> Option<watch::Sender<bool>> {
+        self.armed = false;
+        self.tx.take()
+    }
+}
+
+impl Drop for PrepareSlotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let runs = Arc::clone(&self.runs);
+        let metrics = Arc::clone(&self.metrics);
+        let workload = self.workload.clone();
+        let tx = self.tx.take();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut guard = runs.write().await;
+                if matches!(guard.get(&workload), Some(Slot::Preparing(_))) {
+                    guard.remove(&workload);
+                    metrics.active_runs.set(occupied_slots(&guard) as i64);
+                }
+                drop(guard);
+                if let Some(tx) = tx {
+                    let _ = tx.send(true);
+                }
+            });
+        } else if let Some(tx) = tx {
+            let _ = tx.send(true);
+        }
+    }
 }
 
 impl Pool {
-    /// Loads the components and precompiles every command and agent, so no
-    /// run pays a compile.
+    /// Precompiles every command `.wasm` under `dir` and every agent `.wasm`
+    /// under `dir/agents` into `.cwasm` cache files using the exact same
+    /// `wasmtime::Config` as [`Pool::load`]. Used at Docker build time via
+    /// `daimyo-molecule --precompile <dir>`.
+    pub fn precompile_components(dir: &Path) -> anyhow::Result<PrecompileSummary> {
+        let registry = Registry::load(dir)?;
+        let agents = load_agents(&dir.join("agents"), &registry)?;
+        Ok(PrecompileSummary {
+            commands: registry.names().len(),
+            agents: agents.len(),
+        })
+    }
+
+    /// Loads the components and precompiles (or deserializes from `.cwasm`)
+    /// every command and agent, so no run pays a compile.
     pub fn load(config: &RunnerConfig) -> anyhow::Result<Self> {
         let registry = Registry::load(&config.components)?;
         let agents = load_agents(&config.components.join("agents"), &registry)?;
@@ -87,10 +179,11 @@ impl Pool {
             config.cache.clone(),
         )?);
         let http_client = reqwest::Client::new();
-        let model_client = molecule_cli::model::client()?;
+        let model_client = build_model_client()?;
         let git_client = molecule_cli::git::client()?;
         let tls = daimyo_sidecar::proxy::tls_config(None)?;
         let files_client = daimyo_sidecar::proxy::Clients::new(tls).files;
+        let metrics = Arc::new(RunnerMetrics::new());
         Ok(Self {
             boot_id: ulid::Ulid::generate().to_string(),
             shared: Shared {
@@ -105,20 +198,96 @@ impl Pool {
                 files_client,
                 mcp_tools: Arc::default(),
                 model_limits: Arc::default(),
+                cooldowns: Arc::new(ModelCooldowns::new()),
+                metrics,
             },
             agents,
             runs_dir: config.runs.clone(),
             max_runs: config.max_runs,
+            max_run_disk_bytes: config.max_run_disk_bytes,
             runner_mounts: config.mounts.clone(),
             cache,
             http_client,
-            runs: RwLock::new(HashMap::new()),
+            runs: Arc::new(RwLock::new(HashMap::new())),
+            draining: AtomicBool::new(false),
         })
     }
 
     /// The runner's local tenant-isolated warm cache.
     pub fn cache(&self) -> &Arc<WarmCache> {
         &self.cache
+    }
+
+    /// The runner's Prometheus metrics registry.
+    pub fn metrics(&self) -> &Arc<RunnerMetrics> {
+        &self.shared.metrics
+    }
+
+    /// Whether the runner is draining for shutdown (`/readyz` -> `503`).
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Marks the runner as draining: `/readyz` and `POST /v1/runs` immediately
+    /// return `503`, while in-flight turns keep running to completion.
+    pub fn begin_drain(&self) {
+        if !self.draining.swap(true, Ordering::SeqCst) {
+            tracing::info!(boot = %self.boot_id, "runner entering drain mode");
+        }
+    }
+
+    /// Waits up to `timeout` for all active turns and preparing/retiring slots
+    /// to settle, then flushes durable journals/memory/reports for every
+    /// remaining idle run before process exit.
+    pub async fn drain(&self, timeout: Duration) {
+        self.begin_drain();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (in_transition, active_runs) = {
+                let guard = self.runs.read().await;
+                let mut transition = 0usize;
+                let mut active = Vec::new();
+                for slot in guard.values() {
+                    match slot {
+                        Slot::Preparing(_) | Slot::Retiring(_) => transition += 1,
+                        Slot::Active(run) => active.push(Arc::clone(run)),
+                    }
+                }
+                (transition, active)
+            };
+            let mut busy_turns = 0usize;
+            for run in &active_runs {
+                if run.busy().await {
+                    busy_turns += 1;
+                }
+            }
+            if in_transition == 0 && busy_turns == 0 {
+                tracing::info!(
+                    idle_runs = active_runs.len(),
+                    "all active turns drained; flushing idle runs"
+                );
+                for run in active_runs {
+                    run.flush_for_shutdown().await;
+                }
+                return;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    busy_turns,
+                    in_transition,
+                    "drain timeout reached; canceling and retiring remaining runs"
+                );
+                let remaining_workloads: Vec<String> = {
+                    let guard = self.runs.read().await;
+                    guard.keys().cloned().collect()
+                };
+                for workload in remaining_workloads {
+                    self.remove(&workload).await;
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// The agent digests this runner can run, `sha256:<hex>`.
@@ -132,14 +301,22 @@ impl Pool {
         digests
     }
 
-    /// The run of `workload`.
+    /// The active run of `workload` (`Preparing` and `Retiring` return `None`).
     pub async fn get(&self, workload: &str) -> Option<Arc<Run>> {
-        self.runs.read().await.get(workload).cloned()
+        match self.runs.read().await.get(workload) {
+            Some(Slot::Active(run)) => Some(Arc::clone(run)),
+            _ => None,
+        }
     }
 
     /// Prepares and registers a run; an existing run of the same workload is
-    /// replaced (a retried start).
+    /// retired before replacing it (a retried start). Reserves a `Preparing`
+    /// slot atomically before releasing the pool lock so concurrent starts
+    /// cannot overbook `max_runs` or clobber the same run directory.
     pub async fn create(&self, spec: LaunchSpec) -> Result<Arc<Run>, CreateError> {
+        if self.is_draining() {
+            return Err(CreateError::Draining);
+        }
         if spec.runtime != Runtime::Molecule {
             return Err(CreateError::Invalid(
                 "the spec is not a molecule launch".to_owned(),
@@ -152,22 +329,81 @@ impl Pool {
         let pvc_mounts =
             resolve_pvc_mounts(spec.target.org.as_ref(), &spec.mounts, &self.runner_mounts)
                 .map_err(CreateError::Invalid)?;
-        {
-            let runs = self.runs.read().await;
-            if !runs.contains_key(&workload) && runs.len() >= self.max_runs {
-                return Err(CreateError::Full(self.max_runs));
-            }
-        }
-        self.remove(&workload).await;
 
+        // Atomically reserve `Slot::Preparing` before running `prepare()`.
+        let slot_guard = loop {
+            if self.is_draining() {
+                return Err(CreateError::Draining);
+            }
+            let wait_for = {
+                let mut runs = self.runs.write().await;
+                match runs.get(&workload) {
+                    Some(Slot::Preparing(rx)) | Some(Slot::Retiring(rx)) => Some(rx.clone()),
+                    Some(Slot::Active(_)) => {
+                        let rx = self.start_retire_locked(&mut runs, &workload);
+                        Some(rx)
+                    }
+                    None => {
+                        if occupied_slots(&runs) >= self.max_runs {
+                            return Err(CreateError::Full(self.max_runs));
+                        }
+                        let (tx, rx) = watch::channel(false);
+                        runs.insert(workload.clone(), Slot::Preparing(rx));
+                        self.shared
+                            .metrics
+                            .active_runs
+                            .set(occupied_slots(&runs) as i64);
+                        break PrepareSlotGuard {
+                            runs: Arc::clone(&self.runs),
+                            metrics: Arc::clone(&self.shared.metrics),
+                            workload: workload.clone(),
+                            tx: Some(tx),
+                            armed: true,
+                        };
+                    }
+                }
+            };
+            if let Some(mut rx) = wait_for {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        };
+
+        let prepare_started = Instant::now();
         let mut dirs = RunDirs::at(self.runs_dir.join(&workload));
         let prepared = match prepare(&spec, &doc, &mut dirs, &self.cache, &self.http_client).await {
             Ok(prepared) => prepared,
             Err(error) => {
                 let _ = tokio::fs::remove_dir_all(&dirs.root).await;
+                self.release_preparing_slot(slot_guard).await;
                 return Err(error);
             }
         };
+        self.shared
+            .metrics
+            .prepare_seconds
+            .observe(prepare_started.elapsed().as_secs_f64());
+        if prepared.workspace_cache != "none" {
+            self.shared
+                .metrics
+                .warm_cache_total
+                .with_label_values(&["workspace", prepared.workspace_cache])
+                .inc();
+        }
+        if prepared.memory_stats.hits > 0 {
+            self.shared
+                .metrics
+                .warm_cache_total
+                .with_label_values(&["memory", "hit"])
+                .inc_by(prepared.memory_stats.hits as u64);
+        }
+        if prepared.memory_stats.misses > 0 {
+            self.shared
+                .metrics
+                .warm_cache_total
+                .with_label_values(&["memory", "miss"])
+                .inc_by(prepared.memory_stats.misses as u64);
+        }
+
         let secret = hex::encode(rand::random::<[u8; 24]>());
         let root = dirs.root.clone();
         let run = match Run::new(
@@ -188,32 +424,75 @@ impl Pool {
             Ok(run) => Arc::new(run),
             Err(error) => {
                 let _ = tokio::fs::remove_dir_all(&root).await;
+                self.release_preparing_slot(slot_guard).await;
                 return Err(error);
             }
         };
-        let mut runs = self.runs.write().await;
-        if !runs.contains_key(&workload) && runs.len() >= self.max_runs {
-            drop(runs);
-            let _ = tokio::fs::remove_dir_all(&run.dirs.root).await;
-            return Err(CreateError::Full(self.max_runs));
+
+        let tx = {
+            let mut runs = self.runs.write().await;
+            runs.insert(workload, Slot::Active(Arc::clone(&run)));
+            self.shared
+                .metrics
+                .active_runs
+                .set(occupied_slots(&runs) as i64);
+            slot_guard.disarm()
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(true);
         }
-        runs.insert(workload, run.clone());
         Ok(run)
     }
 
-    /// Removes `workload`'s run: cancels its turn, caches its workspace when it
-    /// is a clean retired session, and deletes the remaining run directory.
-    pub async fn remove(&self, workload: &str) {
-        let removed = self.runs.write().await.remove(workload);
-        if let Some(run) = removed {
+    async fn release_preparing_slot(&self, guard: PrepareSlotGuard) {
+        let workload = guard.workload.clone();
+        let tx = guard.disarm();
+        let mut runs = self.runs.write().await;
+        if matches!(runs.get(&workload), Some(Slot::Preparing(_))) {
+            runs.remove(&workload);
+            self.shared
+                .metrics
+                .active_runs
+                .set(occupied_slots(&runs) as i64);
+        }
+        drop(runs);
+        if let Some(tx) = tx {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Transitions an `Active(run)` slot to `Retiring(rx)` under the write lock
+    /// and spawns a cancel-safe retirement task so concurrent `DELETE`s await
+    /// completion instead of wiping the run directory mid-journal.
+    fn start_retire_locked(
+        &self,
+        runs: &mut HashMap<String, Slot>,
+        workload: &str,
+    ) -> watch::Receiver<bool> {
+        let Some(Slot::Active(run)) = runs.remove(workload) else {
+            let (_, rx) = watch::channel(true);
+            return rx;
+        };
+        let (tx, rx) = watch::channel(false);
+        runs.insert(workload.to_owned(), Slot::Retiring(rx.clone()));
+        self.shared
+            .metrics
+            .active_runs
+            .set(occupied_slots(runs) as i64);
+
+        let runs_map = Arc::clone(&self.runs);
+        let cache = Arc::clone(&self.cache);
+        let metrics = Arc::clone(&self.shared.metrics);
+        let runs_dir = self.runs_dir.clone();
+        let wl = workload.to_owned();
+        tokio::spawn(async move {
             // The turn must be over before its directory moves or goes: a turn
             // still running would journal the deletion as the workspace's state.
             run.retire().await;
-            if self.cache.workspaces_enabled() && run.is_session() {
+            if cache.workspaces_enabled() && run.is_session() {
                 let (manifest_sha256, snapshot_key) = run.cache_keys().await;
                 if (manifest_sha256.is_some() || snapshot_key.is_some())
-                    && let Err(error) = self
-                        .cache
+                    && let Err(error) = cache
                         .put_workspace(
                             run.org(),
                             &run.workload,
@@ -231,17 +510,108 @@ impl Pool {
                     );
                 }
             }
-        }
-        let root = self.runs_dir.join(workload);
-        if validate_segment(workload).is_ok()
-            && tokio::fs::try_exists(&root).await.unwrap_or(false)
-            && let Err(error) = tokio::fs::remove_dir_all(&root).await
-        {
-            tracing::warn!(%workload, %error, "a run directory could not be removed");
+            let root = runs_dir.join(&wl);
+            if validate_segment(&wl).is_ok()
+                && tokio::fs::try_exists(&root).await.unwrap_or(false)
+                && let Err(error) = tokio::fs::remove_dir_all(&root).await
+            {
+                tracing::warn!(workload = %wl, %error, "a run directory could not be removed");
+            }
+            let mut guard = runs_map.write().await;
+            if matches!(guard.get(&wl), Some(Slot::Retiring(_))) {
+                guard.remove(&wl);
+                metrics.active_runs.set(occupied_slots(&guard) as i64);
+            }
+            drop(guard);
+            let _ = tx.send(true);
+        });
+        rx
+    }
+
+    /// Removes `workload`'s run: cancels its turn, caches its workspace when it
+    /// is a clean retired session, and deletes the remaining run directory.
+    /// Concurrent/retried `DELETE`s await the `Retiring` barrier rather than
+    /// racing on `remove_dir_all` while the first retirement is still journaling.
+    pub async fn remove(&self, workload: &str) {
+        loop {
+            enum Action {
+                WaitAndReturn(watch::Receiver<bool>),
+                WaitAndRetry(watch::Receiver<bool>),
+                CleanStray,
+            }
+            let action = {
+                let mut runs = self.runs.write().await;
+                match runs.get(workload) {
+                    Some(Slot::Active(_)) => {
+                        let rx = self.start_retire_locked(&mut runs, workload);
+                        Action::WaitAndReturn(rx)
+                    }
+                    Some(Slot::Retiring(rx)) => Action::WaitAndReturn(rx.clone()),
+                    Some(Slot::Preparing(rx)) => Action::WaitAndRetry(rx.clone()),
+                    None => Action::CleanStray,
+                }
+            };
+            match action {
+                Action::WaitAndReturn(mut rx) => {
+                    let _ = rx.wait_for(|done| *done).await;
+                    return;
+                }
+                Action::WaitAndRetry(mut rx) => {
+                    let _ = rx.wait_for(|done| *done).await;
+                    continue;
+                }
+                Action::CleanStray => {
+                    let root = self.runs_dir.join(workload);
+                    if validate_segment(workload).is_ok()
+                        && tokio::fs::try_exists(&root).await.unwrap_or(false)
+                        && let Err(error) = tokio::fs::remove_dir_all(&root).await
+                    {
+                        tracing::warn!(%workload, %error, "a run directory could not be removed");
+                    }
+                    return;
+                }
+            }
         }
     }
 
-    /// Removes runs past their deadline, every [`REAP_INTERVAL`], forever.
+    /// Checks every active run's disk usage (without following symlinks) and
+    /// cancels/evicts any run exceeding `max_run_disk_bytes` before kubelet
+    /// evicts the shared runner pod.
+    pub async fn check_disk_quotas(&self) {
+        if self.max_run_disk_bytes == 0 {
+            return;
+        }
+        let active: Vec<(String, PathBuf, Arc<Run>)> = {
+            let guard = self.runs.read().await;
+            guard
+                .iter()
+                .filter_map(|(wl, slot)| match slot {
+                    Slot::Active(run) => Some((wl.clone(), run.dirs.root.clone(), Arc::clone(run))),
+                    _ => None,
+                })
+                .collect()
+        };
+        let limit = self.max_run_disk_bytes;
+        for (workload, root, run) in active {
+            let used = tokio::task::spawn_blocking(move || dir_disk_usage_nofollow(&root))
+                .await
+                .unwrap_or(0);
+            if used > limit {
+                tracing::warn!(
+                    %workload,
+                    used_bytes = used,
+                    limit_bytes = limit,
+                    "run exceeded per-run disk usage cap; canceling and evicting run"
+                );
+                self.shared.metrics.disk_evictions_total.inc();
+                run.cancel_all().await;
+                self.remove(&workload).await;
+            }
+        }
+    }
+
+    /// Removes runs past their deadline and enforces per-run disk quotas every
+    /// [`REAP_INTERVAL`], forever.
     pub async fn reap(self: Arc<Self>) {
         let mut tick = tokio::time::interval(REAP_INTERVAL);
         loop {
@@ -252,13 +622,18 @@ impl Pool {
                 .read()
                 .await
                 .iter()
-                .filter(|(_, run)| run.deadline + REAP_AFTER_DEADLINE < now)
-                .map(|(workload, _)| workload.clone())
+                .filter_map(|(workload, slot)| match slot {
+                    Slot::Active(run) if run.deadline + REAP_AFTER_DEADLINE < now => {
+                        Some(workload.clone())
+                    }
+                    _ => None,
+                })
                 .collect();
             for workload in expired {
                 tracing::info!(%workload, "reaping a run past its deadline");
                 self.remove(&workload).await;
             }
+            self.check_disk_quotas().await;
         }
     }
 
@@ -277,6 +652,45 @@ impl Pool {
             ))
         })
     }
+}
+
+/// Computes total regular-file bytes beneath `root` using `symlink_metadata`
+/// so guest-planted symlinks are NEVER followed into other runs or host paths.
+pub(crate) fn dir_disk_usage_nofollow(root: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return 0;
+    };
+    if meta.is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 /// Creates the runs directory, clearing stale active run directories from a
@@ -379,8 +793,7 @@ pub(crate) async fn prepare(
                                 .await
                             {
                                 Ok(true) => {
-                                    let tmp_ok =
-                                        tokio::fs::create_dir_all(work_dir.join("tmp")).await;
+                                    let tmp_ok = ensure_work_tmp(&work_dir).await;
                                     let staging = staging_dir(&spool_dir);
                                     let sha_for_marker = remote_sha.clone();
                                     let marker_ok = tokio::task::spawn_blocking(move || {
@@ -450,6 +863,9 @@ pub(crate) async fn prepare(
                         container: "restore-journal",
                         detail: error.to_string(),
                     })?;
+                ensure_work_tmp(&work_dir)
+                    .await
+                    .map_err(|error| prepare_error("preparing workspace tmp", &error))?;
                 restored_manifest_sha256 = read_restored_marker(&staging_dir(&spool_dir));
             }
         } else if let Some(url) = &spec.restore {
@@ -464,7 +880,7 @@ pub(crate) async fn prepare(
                     .take_workspace_for_snapshot(org, workload, key, &work_dir)
                     .await
                 {
-                    Ok(true) => match tokio::fs::create_dir_all(work_dir.join("tmp")).await {
+                    Ok(true) => match ensure_work_tmp(&work_dir).await {
                         Ok(()) => {
                             hit = true;
                             workspace_cache = "hit";
@@ -500,6 +916,9 @@ pub(crate) async fn prepare(
                         container: "restore",
                         detail: error.to_string(),
                     })?;
+                ensure_work_tmp(&work_dir)
+                    .await
+                    .map_err(|error| prepare_error("preparing workspace tmp", &error))?;
                 restored_snapshot_key = canonical;
             }
         } else {
@@ -539,6 +958,30 @@ pub(crate) async fn prepare(
                 }
             }
         };
+
+        if is_session
+            && spec.env.contains_key("DAIMYO_JOB_GENERATION")
+            && let Some(sink) = &spec.grants.journal
+        {
+            let mut attempt = 0;
+            loop {
+                match restore_host_job_reports(http_client, sink, &spool_dir).await {
+                    Ok(()) => break,
+                    Err(error) if attempt < 2 => {
+                        attempt += 1;
+                        tracing::warn!(
+                            %error,
+                            attempt,
+                            "restoring host job reports failed; retrying"
+                        );
+                        tokio::time::sleep(Duration::from_millis(150 * attempt)).await;
+                    }
+                    Err(error) => {
+                        return Err(prepare_error("restoring host job reports", &error));
+                    }
+                }
+            }
+        }
 
         Ok::<_, CreateError>((
             journal,
@@ -616,13 +1059,25 @@ pub(crate) async fn prepare(
     Ok(prepared)
 }
 
+async fn ensure_work_tmp(work: &Path) -> Result<(), String> {
+    let work = work.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let root = crate::files::open_root(&work)
+            .map_err(|error| format!("opening workspace root: {error}"))?;
+        crate::files::ensure_dir_beneath(&root, Path::new("tmp"))
+            .map_err(|error| format!("verifying workspace tmp: {error}"))
+    })
+    .await
+    .map_err(|error| format!("verifying workspace tmp task failed: {error}"))?
+}
+
 async fn ensure_work_dirs(work: &Path) -> Result<(), CreateError> {
-    let work_tmp = work.join("tmp");
-    for dir in [work, &work_tmp] {
-        tokio::fs::create_dir_all(dir).await.map_err(|error| {
-            CreateError::Prepare(format!("creating the run directory: {error}"))
-        })?;
-    }
+    tokio::fs::create_dir_all(work)
+        .await
+        .map_err(|error| CreateError::Prepare(format!("creating the run directory: {error}")))?;
+    ensure_work_tmp(work)
+        .await
+        .map_err(|error| CreateError::Prepare(format!("creating the run directory: {error}")))?;
     Ok(())
 }
 
@@ -826,6 +1281,7 @@ mod tests {
             files: None,
             memory_fetch,
             workspace_readonly_in_sidecar: false,
+            workspace: daimyo_launcher::WorkspaceVolume::default(),
             mounts: Vec::new(),
         }
     }
@@ -892,6 +1348,7 @@ mod tests {
             interval_secs: 60,
             start_sequence: 1,
             resume_guard: Vec::new(),
+            event_only: false,
         };
 
         // 1. Seed a committed journal in mock S3 from an initial workspace.
@@ -1020,6 +1477,7 @@ mod tests {
             interval_secs: 60,
             start_sequence: 1,
             resume_guard: Vec::new(),
+            event_only: false,
         };
 
         // Upload a fresh journal state to mock S3.
@@ -1347,5 +1805,370 @@ mod tests {
             b"from s3 fallback"
         );
         server.abort();
+    }
+
+    /// Minimal valid empty WebAssembly Component binary (`\0asm`, version 13, layer 1).
+    const EMPTY_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+    fn make_test_pool(
+        tmp: &TempDir,
+        max_runs: usize,
+        max_run_disk_bytes: u64,
+    ) -> (Arc<Pool>, String) {
+        let components_dir = tmp.0.join("components");
+        let agents_dir = components_dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(agents_dir.join("test-agent.wasm"), EMPTY_COMPONENT_WASM).unwrap();
+        let digest = hex::encode(Sha256::digest(EMPTY_COMPONENT_WASM));
+        let image = format!("molecule-agent@sha256:{digest}");
+
+        let runs_dir = tmp.0.join("runs");
+        let config = RunnerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            metrics_addr: None,
+            components: components_dir,
+            runs: runs_dir,
+            token_file: tmp.0.join("unused-token"),
+            max_runs,
+            context_window: 128_000,
+            spawn_max_depth: 3,
+            spawn_max_concurrency: 4,
+            drain_timeout_secs: 10,
+            max_run_disk_bytes,
+            mounts: Vec::new(),
+            cache: CacheConfig::default(),
+        };
+        (Arc::new(Pool::load(&config).unwrap()), image)
+    }
+
+    #[tokio::test]
+    async fn warm_cache_symlinked_tmp_is_rejected_and_falls_back_to_s3() {
+        let tmp = TempDir::new("symlink-tmp");
+        let s3 = MockS3::default();
+        let (endpoint, server) = s3.start().await;
+        let session = SessionId::generate();
+
+        let src = tmp.0.join("src");
+        let sp = tmp.0.join("sp");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("clean.txt"), b"clean from s3").unwrap();
+        let packed = daimyo_sidecar::archive::pack(&src, &sp).unwrap();
+        let key = format!("org-personal/sessions/{session}/workspace-1.tar.zst");
+        s3.put(&key, std::fs::read(&packed.path).unwrap());
+        packed.remove();
+
+        // Populate warm cache with a workspace where the guest replaced `tmp`
+        // with a symlink pointing outside the workspace.
+        let outside = tmp.0.join("outside-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        let cache =
+            Arc::new(WarmCache::open(tmp.0.join(CACHE_DIR_NAME), CacheConfig::default()).unwrap());
+        let poisoned = tmp.0.join("poisoned");
+        std::fs::create_dir_all(&poisoned).unwrap();
+        std::os::unix::fs::symlink(&outside, poisoned.join("tmp")).unwrap();
+        cache
+            .put_workspace(
+                "personal",
+                session.as_ref(),
+                &poisoned,
+                None,
+                Some(format!("/{key}")),
+            )
+            .await
+            .unwrap();
+
+        let spec = session_spec(
+            "personal",
+            &session,
+            None,
+            None,
+            Some(Url::parse(&format!("{endpoint}/{key}")).unwrap()),
+            None,
+        );
+        let doc = HarnessDoc::from_bundle(&spec.config_bundle).unwrap();
+        let mut dirs = RunDirs::at(tmp.0.join("run"));
+        let client = reqwest::Client::new();
+
+        let prepared = prepare(&spec, &doc, &mut dirs, &cache, &client)
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.workspace_cache, "miss",
+            "symlinked tmp in warm cache must be rejected and fall back to S3"
+        );
+        assert_eq!(s3.gets(&key), 1);
+        assert!(
+            !std::fs::symlink_metadata(dirs.work.join("tmp"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(dirs.work.join("tmp").is_dir());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_create_enforces_max_runs_without_overbooking() {
+        let tmp = TempDir::new("max-runs");
+        let (pool, image) = make_test_pool(&tmp, 1, 0);
+
+        // Slow snapshot endpoint so the first `create()` holds `Slot::Preparing`
+        // while the second `create()` arrives concurrently.
+        let src = tmp.0.join("src");
+        let sp = tmp.0.join("sp");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"ok").unwrap();
+        let packed = daimyo_sidecar::archive::pack(&src, &sp).unwrap();
+        let snap_bytes = Arc::new(std::fs::read(&packed.path).unwrap());
+        packed.remove();
+
+        let (entered_tx, mut entered_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        let entered_tx = Arc::new(entered_tx);
+        let app = Router::new().route(
+            "/slow.tar.zst",
+            get(move || {
+                let entered_tx = Arc::clone(&entered_tx);
+                let mut release_rx = release_rx.clone();
+                let bytes = Arc::clone(&snap_bytes);
+                async move {
+                    let _ = entered_tx.send(true);
+                    let _ = release_rx.wait_for(|v| *v).await;
+                    (StatusCode::OK, (*bytes).clone())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let s1 = SessionId::generate();
+        let s2 = SessionId::generate();
+        let mut spec1 = session_spec(
+            "personal",
+            &s1,
+            None,
+            None,
+            Some(Url::parse(&format!("{base}/slow.tar.zst")).unwrap()),
+            None,
+        );
+        spec1.image = image.clone();
+        let mut spec2 = session_spec("personal", &s2, None, None, None, None);
+        spec2.image = image;
+
+        let p1 = Arc::clone(&pool);
+        let first = tokio::spawn(async move { p1.create(spec1).await });
+        entered_rx.wait_for(|v| *v).await.unwrap();
+
+        // While first run is still in `Preparing`, pool slot 1/1 is occupied.
+        let second = pool.create(spec2).await;
+        assert!(
+            matches!(second, Err(CreateError::Full(1))),
+            "expected Full(1) while first run is preparing, got {:?}",
+            second.err()
+        );
+
+        let _ = release_tx.send(true);
+        let run1 = first.await.unwrap().expect("first run succeeds");
+        assert_eq!(pool.metrics().active_runs.get(), 1);
+        pool.remove(&run1.workload).await;
+        assert_eq!(pool.metrics().active_runs.get(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_retire_and_concurrent_delete_preserves_workspace_and_journal() {
+        let tmp = TempDir::new("retire-race");
+        let (pool, image) = make_test_pool(&tmp, 4, 0);
+
+        // Mock S3 where PUTs to state objects block until released, simulating
+        // a slow final journal sync inside `run.retire()`.
+        let objects: Arc<StdMutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+        let (put_started_tx, mut put_started_rx) = watch::channel(false);
+        let (release_put_tx, release_put_rx) = watch::channel(false);
+        let put_started_tx = Arc::new(put_started_tx);
+        let objects_get = Arc::clone(&objects);
+        let objects_put = Arc::clone(&objects);
+        let app = Router::new().route(
+            "/{*key}",
+            get(move |AxumPath(key): AxumPath<String>| {
+                let objects = Arc::clone(&objects_get);
+                async move {
+                    match objects.lock().unwrap().get(&key).cloned() {
+                        Some(body) => (StatusCode::OK, body).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            })
+            .put(move |AxumPath(key): AxumPath<String>, body: Bytes| {
+                let objects = Arc::clone(&objects_put);
+                let put_started_tx = Arc::clone(&put_started_tx);
+                let mut release_put_rx = release_put_rx.clone();
+                async move {
+                    if key.contains("/state/") {
+                        let _ = put_started_tx.send(true);
+                        let _ = release_put_rx.wait_for(|v| *v).await;
+                    }
+                    objects.lock().unwrap().insert(key, body.to_vec());
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let session = SessionId::generate();
+        let prefix = format!("sessions/{session}/journal/");
+        let sink = JournalSink {
+            endpoint: endpoint.parse().unwrap(),
+            region: "us-east-1".to_owned(),
+            bucket: "org-personal".to_owned(),
+            prefix: prefix.clone(),
+            access_key_id: "k".to_owned(),
+            secret_access_key: SecretString::new("s"),
+            interval_secs: 60,
+            start_sequence: 1,
+            resume_guard: Vec::new(),
+            event_only: false,
+        };
+        let mut spec = session_spec("personal", &session, Some(sink), None, None, None);
+        spec.image = image;
+
+        let run = pool.create(spec).await.unwrap();
+        let workload = run.workload.clone();
+        std::fs::write(run.dirs.work.join("important.txt"), b"must survive").unwrap();
+
+        // Simulate an in-flight turn performing its final journal sync while
+        // holding `run.turn_lock()`, blocking on the slow S3 `/state/` PUT.
+        let run_for_turn = Arc::clone(&run);
+        let turn_task = tokio::spawn(async move {
+            let _guard = run_for_turn.turn_lock().lock().await;
+            let journal = run_for_turn.journal().expect("journal").clone();
+            journal.lock().await.sync().await.unwrap();
+        });
+        put_started_rx.wait_for(|v| *v).await.unwrap();
+
+        // First DELETE enters `Slot::Retiring` and waits on `run.retire()`
+        // (which awaits the active turn's final journal sync).
+        let p1 = Arc::clone(&pool);
+        let wl1 = workload.clone();
+        let del1 = tokio::spawn(async move { p1.remove(&wl1).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Second concurrent DELETE must await the `Retiring` barrier rather than
+        // calling `remove_dir_all` while the journal archive is mid-flight!
+        let p2 = Arc::clone(&pool);
+        let wl2 = workload.clone();
+        let del2 = tokio::spawn(async move { p2.remove(&wl2).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !del1.is_finished(),
+            "first DELETE must wait for active turn's journal sync"
+        );
+        assert!(
+            !del2.is_finished(),
+            "second concurrent DELETE must wait for active retirement to finish"
+        );
+        assert!(
+            run.dirs.work.join("important.txt").exists(),
+            "second DELETE must not wipe workspace mid-retire"
+        );
+
+        let _ = release_put_tx.send(true);
+        turn_task.await.unwrap();
+        del1.await.unwrap();
+        del2.await.unwrap();
+
+        // Verify the final journal manifest was committed AND the warm cache
+        // received the retired workspace intact.
+        let manifest_key = format!("org-personal/{prefix}manifest.json");
+        assert!(
+            objects.lock().unwrap().contains_key(&manifest_key),
+            "journal manifest must be committed before retirement finishes"
+        );
+        assert!(
+            pool.cache().peek_workspace("personal", &workload).is_some(),
+            "clean retired session must be saved into warm cache"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dir_disk_usage_nofollow_ignores_symlinks_and_quota_evicts_oversized_run() {
+        let tmp = TempDir::new("disk-quota");
+        let outside = tmp.0.join("outside-huge.bin");
+        std::fs::write(&outside, vec![b'x'; 20_000]).unwrap();
+
+        let (pool, image) = make_test_pool(&tmp, 4, 4_096);
+        let session = SessionId::generate();
+        let mut spec = session_spec("personal", &session, None, None, None, None);
+        spec.image = image;
+        let run = pool.create(spec).await.unwrap();
+        let workload = run.workload.clone();
+
+        // A guest symlink to a 20 KiB external file must NOT count toward usage.
+        std::os::unix::fs::symlink(&outside, run.dirs.work.join("link.bin")).unwrap();
+        assert!(
+            dir_disk_usage_nofollow(&run.dirs.root) < 4_096,
+            "symlinks must not count toward run disk usage"
+        );
+        pool.check_disk_quotas().await;
+        assert!(
+            pool.get(&workload).await.is_some(),
+            "run with only external symlink must not be evicted"
+        );
+
+        // Writing a real 8 KiB file exceeds the 4 KiB cap -> evicted + metric incremented.
+        std::fs::write(run.dirs.work.join("big.bin"), vec![b'z'; 8_192]).unwrap();
+        assert!(dir_disk_usage_nofollow(&run.dirs.root) >= 8_192);
+        pool.check_disk_quotas().await;
+        assert!(
+            pool.get(&workload).await.is_none(),
+            "oversized run must be evicted by check_disk_quotas"
+        );
+        assert_eq!(pool.metrics().disk_evictions_total.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn begin_drain_rejects_new_runs_with_draining() {
+        let tmp = TempDir::new("drain");
+        let (pool, image) = make_test_pool(&tmp, 4, 0);
+        assert!(!pool.is_draining());
+        pool.begin_drain();
+        assert!(pool.is_draining());
+
+        let session = SessionId::generate();
+        let mut spec = session_spec("personal", &session, None, None, None, None);
+        spec.image = image;
+        let err = pool.create(spec).await;
+        assert!(
+            matches!(err, Err(CreateError::Draining)),
+            "expected Draining error, got {:?}",
+            err.err()
+        );
+    }
+
+    #[test]
+    fn precompile_components_writes_cwasm_cache() {
+        let tmp = TempDir::new("precompile");
+        let components_dir = tmp.0.join("components");
+        let agents_dir = components_dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(agents_dir.join("agent.wasm"), EMPTY_COMPONENT_WASM).unwrap();
+
+        let summary = Pool::precompile_components(&components_dir).unwrap();
+        assert_eq!(summary.agents, 1);
+
+        let digest = hex::encode(Sha256::digest(EMPTY_COMPONENT_WASM));
+        let expected_cwasm = components_dir.join(format!("agent-{digest}.cwasm"));
+        assert!(
+            expected_cwasm.is_file(),
+            "expected precompiled cwasm at {}",
+            expected_cwasm.display()
+        );
     }
 }

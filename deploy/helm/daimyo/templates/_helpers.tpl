@@ -78,6 +78,9 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
        at /etc/daimyo-molecule/config.toml. The StatefulSet checksums this
        helper so a config change rolls the runners. */ -}}
 listen = "0.0.0.0:8090"
+{{- if (.Values.molecule.metrics).enabled }}
+metricsAddr = "0.0.0.0:{{ (.Values.molecule.metrics).port | default 9090 }}"
+{{- end }}
 tokenFile = "/var/run/daimyo/molecule/token"
 components = "/opt/molecule/components"
 runs = "/var/lib/daimyo-molecule/runs"
@@ -85,6 +88,12 @@ maxRuns = {{ .Values.molecule.maxRuns }}
 contextWindow = {{ .Values.molecule.contextWindow }}
 spawnMaxDepth = {{ .Values.molecule.spawnMaxDepth }}
 spawnMaxConcurrency = {{ .Values.molecule.spawnMaxConcurrency }}
+{{- if .Values.molecule.drainTimeoutSecs }}
+drainTimeoutSecs = {{ int .Values.molecule.drainTimeoutSecs }}
+{{- end }}
+{{- if not (kindIs "invalid" .Values.molecule.maxRunDiskBytes) }}
+maxRunDiskBytes = {{ int64 .Values.molecule.maxRunDiskBytes }}
+{{- end }}
 {{- with .Values.molecule.cache }}
 
 [cache]

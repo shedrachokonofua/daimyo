@@ -7,6 +7,8 @@
 {{- if .Values.molecule.enabled }}
 {{- $fullname := include "daimyo.fullname" . -}}
 {{- $runsPersistence := (.Values.molecule.runs).persistence | default dict -}}
+{{- $metrics := .Values.molecule.metrics | default dict -}}
+{{- $antiAffinity := .Values.molecule.podAntiAffinity | default dict -}}
 {{- /* The engine → runner bearer token (D-M11): generated once and reused
        from the live Secret on upgrade (`lookup`; `helm template` has no
        cluster, so it always generates a fresh one). The same Secret mounts
@@ -104,6 +106,30 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if .Values.molecule.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ .Values.molecule.terminationGracePeriodSeconds }}
+      {{- end }}
+      {{- if $antiAffinity.enabled }}
+      affinity:
+        podAntiAffinity:
+          {{- if eq ($antiAffinity.type | default "preferred") "required" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  {{- include "daimyo.selectorLabels" . | nindent 18 }}
+                  app.kubernetes.io/component: molecule
+              topologyKey: kubernetes.io/hostname
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "daimyo.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: molecule
+                topologyKey: kubernetes.io/hostname
+          {{- end }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -120,10 +146,26 @@ spec:
           args:
             - --config
             - /etc/daimyo-molecule/config.toml
+          {{- with (.Values.config.otel).endpoint }}
+          env:
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              value: {{ . | quote }}
+          {{- end }}
           ports:
             - name: http
               containerPort: 8090
               protocol: TCP
+            {{- if $metrics.enabled }}
+            - name: metrics
+              containerPort: {{ $metrics.port | default 9090 }}
+              protocol: TCP
+            {{- end }}
+          {{- if gt (int (.Values.molecule.preStopSleepSeconds | default 0)) 0 }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ .Values.molecule.preStopSleepSeconds }}
+          {{- end }}
           startupProbe:
             httpGet:
               path: /healthz
@@ -138,7 +180,7 @@ spec:
             periodSeconds: 10
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
             periodSeconds: 5
           resources:

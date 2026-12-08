@@ -125,8 +125,9 @@ RUN cd /molecule \
 # The agent is not a command: molecule's Registry loads every top-level
 # .wasm as a command, so the agent moves to agents/, which the runner indexes
 # by sha256. The pin file next to it is what operators copy into the chart's
-# molecule.agentComponent. `.cwasm` precompiles happen in memory at runner
-# start (the runtime root fs is read-only), so only .wasm/.names ship.
+# molecule.agentComponent. The `precompiled-components` stage below runs
+# `daimyo-molecule --precompile` so `.cwasm` artifacts ship pre-baked in the
+# image for sub-second cold boot on a read-only rootfs.
 # Pinned TLA+ model checker (WASI P2 command component) for Marrow's model gate.
 ARG EVERYSTATE_URL=https://github.com/shedrachokonofua/everystate/releases/download/v0.4.5-marrow.1/everystate.wasm
 ARG EVERYSTATE_SHA256=7d81d321fce62577bf5efc19fb7ca26e599cf1706c6c25b2f7554084d414589f
@@ -147,6 +148,15 @@ COPY .sqlx/ .sqlx/
 RUN cargo build --release --bin daimyo-molecule \
     && strip target/release/daimyo-molecule \
     && ls -la target/release/daimyo-molecule
+
+# Precompile all command and agent `.wasm` components into `.cwasm` cache files
+# using the exact `daimyo-molecule` binary (same wasmtime version + config) so
+# runner cold starts deserialize `.cwasm` in <1s instead of Cranelift-compiling
+# 16+ components on every pod boot.
+FROM builder-molecule AS precompiled-components
+COPY --from=components /molecule/target/components/ /opt/molecule/components/
+RUN /src/target/release/daimyo-molecule --precompile /opt/molecule/components \
+    && ls -la /opt/molecule/components /opt/molecule/components/agents
 
 # ---------------------------------------------------------------------------
 # Runtimes: one distroless target per binary.
@@ -169,7 +179,7 @@ ENTRYPOINT ["/daimyoctl"]
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS molecule
 COPY --from=builder-molecule /src/target/release/daimyo-molecule /usr/local/bin/daimyo-molecule
-COPY --from=components /molecule/target/components/ /opt/molecule/components/
+COPY --from=precompiled-components /opt/molecule/components/ /opt/molecule/components/
 USER nonroot
-EXPOSE 8090
+EXPOSE 8090 9090
 ENTRYPOINT ["/usr/local/bin/daimyo-molecule"]
