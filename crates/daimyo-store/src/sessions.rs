@@ -70,6 +70,7 @@ macro_rules! session_row {
             forked_from: row.forked_from,
             forked_at_turn: row.forked_at_turn,
             parent_session: row.parent_session,
+            runtime: row.runtime,
         })
     }};
 }
@@ -143,6 +144,8 @@ pub struct SessionRow {
     pub forked_at_turn: Option<i32>,
     /// The session whose workload spawned this session (SPEC-0005 Stage 0).
     pub parent_session: Option<String>,
+    /// Internal runtime placement class (`"pod"` or `"molecule"`, SPEC-0005 Stage 1A).
+    pub runtime: String,
 }
 
 impl SessionRow {
@@ -234,7 +237,7 @@ pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Sessi
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn, parent_session \
+                forked_from, forked_at_turn, parent_session, runtime \
          FROM sessions WHERE id = $1",
         id.as_str()
     )
@@ -257,7 +260,7 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                     snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                     evict_requested_at, warmed_at, warm_trigger, \
                     lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                    forked_from, forked_at_turn, parent_session \
+                    forked_from, forked_at_turn, parent_session, runtime \
              FROM sessions \
              WHERE ($1::text IS NULL OR org_id = $1) \
                AND ($2::text IS NULL OR agent = $2) \
@@ -314,6 +317,7 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                     forked_from: row.try_get("forked_from")?,
                     forked_at_turn: row.try_get("forked_at_turn")?,
                     parent_session: row.try_get("parent_session")?,
+                    runtime: row.try_get("runtime")?,
                 })
             })
             .collect();
@@ -324,7 +328,7 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn, parent_session \
+                forked_from, forked_at_turn, parent_session, runtime \
          FROM sessions \
          WHERE ($1::text IS NULL OR org_id = $1) \
            AND ($2::text IS NULL OR agent = $2) \
@@ -864,7 +868,7 @@ pub async fn claim_hot(
                    snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                    evict_requested_at, warmed_at, warm_trigger, \
                    lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                   forked_from, forked_at_turn, parent_session",
+                   forked_from, forked_at_turn, parent_session, runtime",
         owner,
         expires_at,
         limit,
@@ -890,7 +894,7 @@ pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn, parent_session \
+                forked_from, forked_at_turn, parent_session, runtime \
          FROM sessions \
          WHERE state = 'hot' AND evict_requested_at IS NULL AND idle_ttl_s > 0 \
            AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 \
@@ -936,6 +940,22 @@ pub async fn lock_hot_admission(conn: &mut PgConnection, org: &OrgName) -> Resul
     Ok(())
 }
 
+/// Serializes hot-slot admission within `(org, runtime)` until the caller's
+/// transaction ends (SPEC-0005 Stage 1A).
+pub async fn lock_hot_admission_runtime(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    runtime: &str,
+) -> Result<()> {
+    let key = format!("{}:{runtime}", org.as_str());
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(HOT_ADMISSION_LOCK_CLASS)
+        .bind(key)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Counts the hot sessions of an org that hold a hot slot (§11a.5 quota
 /// check): `hot` and not stamped for eviction. A stamped victim stops
 /// counting the moment admission chooses it, before its supervisor has
@@ -946,6 +966,24 @@ pub async fn count_hot_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<
         "SELECT count(*) AS \"count!\" FROM sessions \
          WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL",
         org.as_str()
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(count)
+}
+
+/// Counts hot, unstamped sessions of an org in one internal runtime pool
+/// (`"pod"` or `"molecule"`, SPEC-0005 Stage 1A).
+pub async fn count_hot_by_org_runtime(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    runtime: &str,
+) -> Result<i64> {
+    let count = sqlx::query_scalar!(
+        "SELECT count(*) AS \"count!\" FROM sessions \
+         WHERE org_id = $1 AND runtime = $2 AND state = 'hot' AND evict_requested_at IS NULL",
+        org.as_str(),
+        runtime
     )
     .fetch_one(conn)
     .await?;
@@ -978,7 +1016,7 @@ pub async fn pick_eviction_victim(
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn, parent_session \
+                forked_from, forked_at_turn, parent_session, runtime \
          FROM sessions \
          WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL \
            AND ($2::text IS NULL OR id <> $2) \
@@ -1001,6 +1039,52 @@ pub async fn pick_eviction_victim(
          ORDER BY last_activity_at, id \
          FOR UPDATE SKIP LOCKED LIMIT 1",
         org.as_str(),
+        exclude.map(SessionId::as_str)
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| session_row!(row)).transpose()
+}
+
+/// Like [`pick_eviction_victim`], restricted to one internal runtime pool
+/// (`"pod"` or `"molecule"`) so Wasm-backed sessions never evict VM-backed
+/// pods and vice versa (SPEC-0005 Stage 1A).
+pub async fn pick_eviction_victim_runtime(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    runtime: &str,
+    exclude: Option<&SessionId>,
+) -> Result<Option<SessionRow>> {
+    let row = sqlx::query!(
+        "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                evict_requested_at, warmed_at, warm_trigger, \
+                lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
+                forked_from, forked_at_turn, parent_session, runtime \
+         FROM sessions \
+         WHERE org_id = $1 AND runtime = $2 AND state = 'hot' AND evict_requested_at IS NULL \
+           AND ($3::text IS NULL OR id <> $3) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM tasks \
+               WHERE tasks.session_id = sessions.id \
+                 AND tasks.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM session_jobs \
+               WHERE session_jobs.session_id = sessions.id \
+                 AND session_jobs.state IN ('running', 'stopping') \
+                 AND session_jobs.kind <> 'agent_call' \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM session_job_deliveries \
+               WHERE session_job_deliveries.session_id = sessions.id \
+                 AND session_job_deliveries.state IN ('pending', 'claimed') \
+           ) \
+         ORDER BY last_activity_at, id \
+         FOR UPDATE SKIP LOCKED LIMIT 1",
+        org.as_str(),
+        runtime,
         exclude.map(SessionId::as_str)
     )
     .fetch_optional(conn)
@@ -1532,6 +1616,19 @@ pub async fn set_parent_session(
         "UPDATE sessions SET parent_session = $2, updated_at = now() WHERE id = $1",
         id.as_str(),
         parent.as_str()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records the internal runtime class (`"pod"` or `"molecule"`) of a session
+/// (SPEC-0005 Stage 1A).
+pub async fn set_runtime(conn: &mut PgConnection, id: &SessionId, runtime: &str) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET runtime = $2, updated_at = now() WHERE id = $1",
+        id.as_str(),
+        runtime
     )
     .execute(conn)
     .await?;

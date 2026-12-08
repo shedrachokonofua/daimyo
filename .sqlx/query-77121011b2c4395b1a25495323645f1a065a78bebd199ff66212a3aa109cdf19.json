@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() WHERE id IN ( SELECT id FROM sessions WHERE state = 'hot' AND retiring_pod_handle IS NULL AND (lease_expires_at IS NULL OR lease_expires_at < now()) AND NOT (id = ANY($4::text[])) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 ) RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime FROM sessions WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -332,14 +332,22 @@
             "name": "parent_session"
           }
         }
+      },
+      {
+        "ordinal": 30,
+        "name": "runtime",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "runtime"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Timestamptz",
-        "Int8",
-        "TextArray"
+        "Text"
       ]
     },
     "nullable": [
@@ -372,8 +380,9 @@
       true,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "6dce4242d891abf1966642efcb1a48868ce480b4f700629c5aa63073f0997fac"
+  "hash": "77121011b2c4395b1a25495323645f1a065a78bebd199ff66212a3aa109cdf19"
 }

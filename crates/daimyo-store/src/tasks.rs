@@ -997,6 +997,42 @@ pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Resu
     Ok(count)
 }
 
+/// Counts the non-terminal tasks of an org in one internal runtime pool
+/// (`"pod"` or `"molecule"`, SPEC-0005 Stage 1A).
+pub async fn count_active_by_org_runtime(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    runtime: &str,
+) -> Result<i64> {
+    let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
+    let count = sqlx::query_scalar!(
+        r#"
+        SELECT count(*) AS "count!"
+        FROM tasks
+        WHERE org_id = $1 AND runtime = $2 AND state = ANY($3::text[])
+        "#,
+        org.as_str(),
+        runtime,
+        &states
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(count)
+}
+
+/// Records the internal runtime class (`"pod"` or `"molecule"`) of a task
+/// (SPEC-0005 Stage 1A).
+pub async fn set_runtime(conn: &mut PgConnection, task: &TaskId, runtime: &str) -> Result<()> {
+    sqlx::query!(
+        "UPDATE tasks SET runtime = $2, updated_at = now() WHERE id = $1",
+        task.as_str(),
+        runtime
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Counts the non-terminal tasks of an org's project (§8.2 quota check, Q4).
 pub async fn count_active_by_project(
     conn: &mut PgConnection,

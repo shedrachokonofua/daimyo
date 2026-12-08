@@ -467,7 +467,8 @@ impl Sessions {
             admission::workload_parent(&mut tx, principal).await?;
         }
         let (owner, parent_session) = resolve_session_owner(&mut tx, principal).await?;
-        admit_hot(&mut tx, &self.deps, &req.org, None).await?;
+        let runtime = runtime_class(&compiled);
+        admit_hot(&mut tx, &self.deps, &req.org, runtime, None).await?;
         let expires_at = Utc::now() + chrono_duration(lifetime);
         sessions::insert(
             &mut tx,
@@ -487,6 +488,9 @@ impl Sessions {
         )
         .await
         .map_err(unavailable)?;
+        sessions::set_runtime(&mut tx, &id, runtime)
+            .await
+            .map_err(unavailable)?;
         if let Some(parent_session) = &parent_session {
             sessions::set_parent_session(&mut tx, &id, parent_session)
                 .await
@@ -888,6 +892,9 @@ impl Sessions {
         sessions::set_revision(&mut tx, id, &revision)
             .await
             .map_err(unavailable)?;
+        sessions::set_runtime(&mut tx, id, runtime_class(&next))
+            .await
+            .map_err(unavailable)?;
         let view = load_view(&mut tx, id).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
@@ -942,7 +949,7 @@ impl Sessions {
             // is use, as a message is: re-admit it the same way, so the
             // session the user just opened is not put to sleep.
             let org = row.org().map_err(row_unreadable)?;
-            if readmit_stamped(&self.deps, &mut tx, &org, id).await? {
+            if readmit_stamped(&self.deps, &mut tx, &org, &row.runtime, id).await? {
                 row.evict_requested_at = None;
             }
         }
@@ -1368,7 +1375,7 @@ async fn queue_turn_inner(
         // busy) the stamp stays and today's behavior holds: the turn is
         // served on the up pod and the session goes cold after, rather
         // than rejecting a message to a session that is still hot.
-        if readmit_stamped(deps, conn, &org, &session).await? {
+        if readmit_stamped(deps, conn, &org, &row.runtime, &session).await? {
             row.evict_requested_at = None;
         }
     }
@@ -1417,6 +1424,9 @@ async fn queue_turn_inner(
     )
     .await
     .map_err(unavailable)?;
+    tasks::set_runtime(conn, &task, runtime_class(&compiled))
+        .await
+        .map_err(unavailable)?;
     if let Some(parent) = workload_parent {
         tasks::set_parent(conn, &task, &parent)
             .await
@@ -1514,7 +1524,7 @@ async fn warm(
 ) -> Result<(), Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let session = row.session_id().map_err(row_unreadable)?;
-    admit_hot(conn, deps, &org, Some(&session)).await?;
+    admit_hot(conn, deps, &org, &row.runtime, Some(&session)).await?;
     let moved = sessions::transition(conn, &session, SessionState::Cold, SessionState::Hot)
         .await
         .map_err(unavailable)?;
@@ -1560,19 +1570,20 @@ async fn admit_hot(
     conn: &mut PgConnection,
     deps: &EngineDeps,
     org: &OrgName,
+    runtime: &str,
     exclude: Option<&SessionId>,
 ) -> Result<(), Problem> {
-    sessions::lock_hot_admission(conn, org)
+    sessions::lock_hot_admission_runtime(conn, org, runtime)
         .await
         .map_err(unavailable)?;
-    let limit = hot_limit(conn, org, deps).await?;
-    let active = sessions::count_hot_by_org(conn, org)
+    let limit = hot_limit(conn, org, runtime, deps).await?;
+    let active = sessions::count_hot_by_org_runtime(conn, org, runtime)
         .await
         .map_err(unavailable)?;
     if active < i64::from(limit) {
         return Ok(());
     }
-    let Some(victim) = sessions::pick_eviction_victim(conn, org, exclude)
+    let Some(victim) = sessions::pick_eviction_victim_runtime(conn, org, runtime, exclude)
         .await
         .map_err(unavailable)?
     else {
@@ -1634,12 +1645,13 @@ async fn readmit_stamped(
     deps: &EngineDeps,
     conn: &mut PgConnection,
     org: &OrgName,
+    runtime: &str,
     session: &SessionId,
 ) -> Result<bool, Problem> {
     sessions::clear_eviction(conn, session)
         .await
         .map_err(unavailable)?;
-    match admit_hot(conn, deps, org, Some(session)).await {
+    match admit_hot(conn, deps, org, runtime, Some(session)).await {
         Ok(()) => {
             deps.metrics.observe_eviction_canceled(org.as_str());
             tracing::info!(
@@ -1710,13 +1722,27 @@ fn evicted_event(
     )
 }
 
-/// The org's concurrent hot-session cap (§17, §11a.5).
+/// Internal runtime placement class (`"molecule"` vs `"pod"`) for quota
+/// partitioning (SPEC-0005 Stage 1A).
+pub(crate) fn runtime_class(compiled: &CompiledRevision) -> &'static str {
+    if compiled.harness.is_some_and(|kind| kind.is_molecule()) {
+        "molecule"
+    } else {
+        "pod"
+    }
+}
+
+/// The org's concurrent hot-session cap for one internal runtime pool
+/// (§17, §11a.5, SPEC-0005 Stage 1A).
 async fn hot_limit(
     conn: &mut PgConnection,
     org: &OrgName,
+    runtime: &str,
     deps: &EngineDeps,
 ) -> Result<u32, Problem> {
-    let _ = deps;
+    if runtime == "molecule" {
+        return Ok(deps.cfg.quota_default_molecule_sessions);
+    }
     let row = orgs::get(conn, org.as_str()).await.map_err(unavailable)?;
     let Some(row) = row else {
         return Ok(5);

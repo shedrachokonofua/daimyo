@@ -2140,6 +2140,7 @@ mod tests {
             forked_from: None,
             forked_at_turn: None,
             parent_session: None,
+            runtime: "pod".into(),
         };
         assert_eq!(
             owner_principal(&row, "user:ada").unwrap(),

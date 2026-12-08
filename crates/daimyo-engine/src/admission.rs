@@ -376,8 +376,9 @@ impl Admission {
         tasks::lock_admission(&mut tx, &req.org)
             .await
             .map_err(unavailable)?;
+        let runtime = crate::session::runtime_class(&compiled);
         if let Some((scope, limit, active)) =
-            quota_exceeded(&mut tx, req, &agent_row, &self.deps.cfg).await?
+            quota_exceeded(&mut tx, req, &agent_row, runtime, &self.deps.cfg).await?
         {
             // A rejected row is terminal from birth: it is inserted with its
             // failure reason, and the rejection event rides the same transaction.
@@ -1504,6 +1505,9 @@ async fn insert_task(
     )
     .await
     .map_err(unavailable)?;
+    tasks::set_runtime(conn, id, crate::session::runtime_class(compiled))
+        .await
+        .map_err(unavailable)?;
     if let Some(parent) = parent {
         if agent_call {
             tasks::set_parent(conn, id, parent)
@@ -1545,20 +1549,29 @@ async fn quota_exceeded(
     conn: &mut PgConnection,
     req: &CreateTask,
     agent_row: &agents::AgentRow,
+    runtime: &str,
     cfg: &crate::config::EngineConfig,
 ) -> Result<Option<(String, u32, i64)>, Problem> {
-    let org_row = orgs::get(conn, req.org.as_str())
-        .await
-        .map_err(unavailable)?;
-    let org_limit = org_row
-        .as_ref()
-        .map(|row| quota_of(&row.spec))
-        .transpose()?
-        .flatten()
-        .unwrap_or(cfg.quota_default_concurrent_tasks);
-    let active = tasks::count_active_by_org(conn, &req.org)
-        .await
-        .map_err(unavailable)?;
+    let (org_limit, active) = if runtime == "molecule" {
+        let active = tasks::count_active_by_org_runtime(conn, &req.org, runtime)
+            .await
+            .map_err(unavailable)?;
+        (cfg.quota_default_molecule_tasks, active)
+    } else {
+        let org_row = orgs::get(conn, req.org.as_str())
+            .await
+            .map_err(unavailable)?;
+        let org_limit = org_row
+            .as_ref()
+            .map(|row| quota_of(&row.spec))
+            .transpose()?
+            .flatten()
+            .unwrap_or(cfg.quota_default_concurrent_tasks);
+        let active = tasks::count_active_by_org_runtime(conn, &req.org, runtime)
+            .await
+            .map_err(unavailable)?;
+        (org_limit, active)
+    };
     if active >= i64::from(org_limit) {
         return Ok(Some(("org".to_owned(), org_limit, active)));
     }

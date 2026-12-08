@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session FROM sessions WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL AND ($2::text IS NULL OR id <> $2) AND NOT EXISTS ( SELECT 1 FROM tasks WHERE tasks.session_id = sessions.id AND tasks.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') ) AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') AND session_jobs.kind <> 'agent_call' ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at, id FOR UPDATE SKIP LOCKED LIMIT 1",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime FROM sessions WHERE org_id = $1 AND runtime = $2 AND state = 'hot' AND evict_requested_at IS NULL AND ($3::text IS NULL OR id <> $3) AND NOT EXISTS ( SELECT 1 FROM tasks WHERE tasks.session_id = sessions.id AND tasks.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') ) AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') AND session_jobs.kind <> 'agent_call' ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at, id FOR UPDATE SKIP LOCKED LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -332,10 +332,22 @@
             "name": "parent_session"
           }
         }
+      },
+      {
+        "ordinal": 30,
+        "name": "runtime",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "runtime"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
+        "Text",
         "Text",
         "Text"
       ]
@@ -370,8 +382,9 @@
       true,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "d11ccefd30dc9f27177d25fbeafc460a03e76e21997cf88fc88d19a6dd3b778f"
+  "hash": "831e177ea2941e19bffb9c7c2bfac9ba8e808c7f3802f6bb0c3220bddee79efa"
 }

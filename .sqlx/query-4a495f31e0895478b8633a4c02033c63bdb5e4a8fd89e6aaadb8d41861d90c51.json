@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session FROM sessions WHERE id = $1",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime FROM sessions WHERE ($1::text IS NULL OR org_id = $1) AND ($2::text IS NULL OR agent = $2) AND ($3::text IS NULL OR state = $3) AND ($4::text IS NULL OR forked_from = $4) AND ($5::text IS NULL OR id < $5) ORDER BY CASE WHEN $4::text IS NULL THEN 0 ELSE 1 END, CASE WHEN $4::text IS NULL THEN id END DESC, created_at ASC, id ASC LIMIT $6",
   "describe": {
     "columns": [
       {
@@ -332,11 +332,27 @@
             "name": "parent_session"
           }
         }
+      },
+      {
+        "ordinal": 30,
+        "name": "runtime",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "runtime"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
       ]
     },
     "nullable": [
@@ -369,8 +385,9 @@
       true,
       true,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "d8b33649d8c310e460e9c14bdd31e45144fb4162dbad92bdaaac6bc8edce0985"
+  "hash": "4a495f31e0895478b8633a4c02033c63bdb5e4a8fd89e6aaadb8d41861d90c51"
 }

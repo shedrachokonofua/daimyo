@@ -256,7 +256,7 @@ impl Sessions {
         }
         if stamped {
             let org = row.org().map_err(super::row_unreadable)?;
-            super::readmit_stamped(&self.deps, &mut tx, &org, id).await?;
+            super::readmit_stamped(&self.deps, &mut tx, &org, &row.runtime, id).await?;
         }
         // The write is activity: restart the idle timer as a message does.
         daimyo_store::sessions::touch(&mut tx, id)

@@ -13232,3 +13232,87 @@ async fn external_agent_refuses_request_time_memory_attachments() {
         task_err.detail
     );
 }
+
+#[tokio::test]
+async fn molecule_sessions_use_separate_quota_pool_and_never_evict_pods() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 2).await;
+    // Register a second Molecule-backed agent in the same org/project.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let agent_row = daimyo_store::agents::get(&mut conn, ORG, AGENT)
+        .await
+        .unwrap()
+        .unwrap();
+    let rev_row = daimyo_store::revisions::get(&mut conn, ORG, AGENT, "r-1")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut mol_compiled: daimyo_config::CompiledRevision =
+        serde_json::from_value(rev_row.compiled).unwrap();
+    mol_compiled.harness = Some(daimyo_types::crd::HarnessKind::Molecule);
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        "recon-mol",
+        &agent_row.spec,
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::insert(
+        &mut conn,
+        ORG,
+        "recon-mol",
+        "r-1",
+        "hash-mol",
+        &serde_json::to_value(&mol_compiled).unwrap(),
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::set_ready(&mut conn, ORG, "recon-mol", "r-1", true, &json!([]))
+        .await
+        .unwrap();
+    daimyo_store::endpoints::upsert(&mut conn, ORG, "recon-mol", "stable", "r-1", None, None)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    let sessions = harness.sessions();
+    let pod1 = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .unwrap();
+    let pod2 = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .unwrap();
+    assert_eq!(harness.row(&pod1.id).await.runtime, "pod");
+    assert_eq!(harness.row(&pod2.id).await.runtime, "pod");
+
+    // Create 6 hot Molecule sessions in the same org whose pod cap is 2.
+    let mut mol_ids = Vec::new();
+    for _ in 0..6 {
+        let mut req = harness.create(None);
+        req.agent = AgentName::new("recon-mol").unwrap();
+        let mol = sessions.create(&harness.principal(), &req).await.unwrap();
+        assert_eq!(harness.row(&mol.id).await.runtime, "molecule");
+        mol_ids.push(mol.id);
+    }
+
+    // Neither idle pod session was evicted by the 6 Molecule sessions.
+    assert!(harness.row(&pod1.id).await.evict_requested_at.is_none());
+    assert!(harness.row(&pod2.id).await.evict_requested_at.is_none());
+
+    // Creating a 3rd pod session evicts pod1 (oldest pod), never a Molecule session.
+    let pod3 = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .unwrap();
+    assert!(harness.row(&pod1.id).await.evict_requested_at.is_some());
+    assert!(harness.row(&pod2.id).await.evict_requested_at.is_none());
+    assert!(harness.row(&pod3.id).await.evict_requested_at.is_none());
+    for id in &mol_ids {
+        assert!(harness.row(id).await.evict_requested_at.is_none());
+    }
+}

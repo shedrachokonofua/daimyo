@@ -246,6 +246,9 @@ impl Sessions {
         )
         .await
         .map_err(unavailable)?;
+        sessions::set_runtime(&mut tx, &forked_id, &parent.runtime)
+            .await
+            .map_err(unavailable)?;
         if let Some(parent_session) = &parent_session {
             sessions::set_parent_session(&mut tx, &forked_id, parent_session)
                 .await

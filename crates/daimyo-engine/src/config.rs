@@ -48,6 +48,12 @@ pub struct EngineConfig {
     pub adoption_interval: Duration,
     /// Concurrent tasks assumed when the org row carries no quota (§17).
     pub quota_default_concurrent_tasks: u32,
+    /// Internal concurrent hot-session ceiling for lightweight Wasm-backed
+    /// sessions (SPEC-0005 Stage 1A; intentionally kept out of `Org` CRDs).
+    pub quota_default_molecule_sessions: u32,
+    /// Internal concurrent active-task ceiling for lightweight Wasm-backed
+    /// tasks (SPEC-0005 Stage 1A; intentionally kept out of `Org` CRDs).
+    pub quota_default_molecule_tasks: u32,
     /// Per-parent agent-call budgets, also enforced on direct API/MCP creation.
     pub agent_call_limits: daimyo_types::grants::AgentCallLimits,
     /// Image of the `daimyo-sidecar` injected into every task pod (§8.3).
@@ -137,6 +143,8 @@ impl Default for EngineConfig {
             poll_interval: Duration::from_secs(5),
             adoption_interval: Duration::from_secs(1),
             quota_default_concurrent_tasks: 10,
+            quota_default_molecule_sessions: 64,
+            quota_default_molecule_tasks: 64,
             agent_call_limits: Default::default(),
             sidecar_image: String::new(),
             runner_image: None,

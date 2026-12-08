@@ -233,6 +233,9 @@ impl Sessions {
             )
             .await
             .map_err(unavailable)?;
+            daimyo_store::sessions::set_runtime(&mut tx, &id, super::runtime_class(&compiled))
+                .await
+                .map_err(unavailable)?;
             crate::memory::record_attachments(
                 &mut tx,
                 &req.org,
