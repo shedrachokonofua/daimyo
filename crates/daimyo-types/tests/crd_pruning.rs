@@ -22,8 +22,8 @@ use daimyo_types::crd::{
     Agent, AgentSpec, AgentStep, ApprovalStep, CallStep, ConfigBundle, ConfigBundleSpec, Duration,
     FreeformJson, LoopStep, MapStep, Org, OrgSpec, ParallelStep, Policy, PolicySpec, Project,
     ProjectSpec, RevisionRef, SandboxClass, SandboxClassSpec, Schedule, ScheduleResourceSpec,
-    StepBackoff, StepKind, StepRetry, TimerStep, WaitEventStep, Workflow, WorkflowCallStep,
-    WorkflowSpec, WorkflowStep,
+    StepBackoff, StepKind, StepRetry, SwarmStep, SwarmStepMember, TimerStep, WaitEventStep,
+    Workflow, WorkflowCallStep, WorkflowSpec, WorkflowStep,
 };
 use kube::CustomResourceExt;
 use serde::Deserialize;
@@ -407,6 +407,7 @@ fn kind_name(kind: &StepKind) -> &'static str {
         StepKind::Loop(_) => "loop",
         StepKind::Workflow(_) => "workflow",
         StepKind::Call(_) => "call",
+        StepKind::Swarm(_) => "swarm",
         StepKind::Condition { .. } => "condition",
     }
 }
@@ -464,6 +465,32 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             tool: None,
             arguments: None,
             timeout: Some(duration("30s")),
+        }),
+        StepKind::Swarm(SwarmStep {
+            key: Some("'incident:' + input.id".to_owned()),
+            on_missing: Some(daimyo_types::session::SessionMissingPolicy::Create),
+            on_closed: Some(daimyo_types::session::SessionClosedPolicy::Recreate),
+            ttl: Some(duration("2h")),
+            budget_usd: Some(5.0),
+            member_turn_budget_usd: Some(1.0),
+            max_hops: Some(8),
+            max_members: Some(16),
+            max_concurrent_sessions: Some(4),
+            approvers: vec!["group:sec".to_owned()],
+            members: vec![SwarmStepMember {
+                agent: "siege".to_owned(),
+                operation: "chat".to_owned(),
+                alias: Some("lead".to_owned()),
+                endpoint: Some("\"stable\"".to_owned()),
+                idle_ttl: Some(duration("10m")),
+                turn_budget_usd: Some(0.5),
+                warm: true,
+                reply_to: Some("owner".to_owned()),
+                memory: Vec::new(),
+            }],
+            to: vec!["lead".to_owned()],
+            prompt: "\"Investigate \" + input.id".to_owned(),
+            close_on_complete: Some(false),
         }),
     ];
     if let Some(below) = depth.checked_sub(1) {
@@ -528,7 +555,7 @@ fn every_step_kind_survives_structural_pruning_at_every_depth() {
         .iter()
         .map(|step| kind_name(&step.kind))
         .collect();
-    assert_eq!(kinds.len(), 10, "every step kind is covered: {kinds:?}");
+    assert_eq!(kinds.len(), 11, "every step kind is covered: {kinds:?}");
     spec.validate().expect("the covering workflow is valid");
 
     let crd = serde_json::to_value(Workflow::crd()).expect("CRD serializes");

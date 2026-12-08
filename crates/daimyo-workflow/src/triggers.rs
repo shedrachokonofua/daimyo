@@ -709,8 +709,8 @@ impl TriggerConsumer {
         if flush_now && let Err(err) = self.flush_due_batches_with(org, triggers).await {
             warn!(org = %org, error = %err, "early trigger batch flush failed");
         }
-        // Event waits last: a matched wait flags its workflow run, and the
-        // match is idempotent, so redelivery is safe.
+        // Event waits and running `swarm` steps last: matches flag their
+        // workflow runs idempotently, so redelivery is safe.
         let engine = WorkflowEngine::new(self.deps.clone());
         match engine.on_event(org, subject, &event).await {
             Ok(matched) => {
@@ -721,6 +721,21 @@ impl TriggerConsumer {
             Err(problem) => {
                 poison(&problem.detail.clone().unwrap_or(problem.title.clone()));
                 return false;
+            }
+        }
+        if subject.starts_with(&format!("daimyo.{org}.swarms."))
+            && let Some(swarm_id) = swarm_wake_id(&event)
+        {
+            match engine.on_swarm_event(swarm_id).await {
+                Ok(woken) => {
+                    if woken > 0 {
+                        info!(org = %org, swarm = %swarm_id, woken, "swarm event woke workflow runs");
+                    }
+                }
+                Err(problem) => {
+                    poison(&problem.detail.clone().unwrap_or(problem.title.clone()));
+                    return false;
+                }
             }
         }
         true
@@ -1053,6 +1068,29 @@ fn eval_string_expr(source: &str, event: &CloudEvent, field: &str) -> Result<Str
 /// The CEL scope of an event: `event` is the CloudEvent as JSON (§11.1).
 fn event_scope(event: &CloudEvent) -> daimyo_expr::Scope {
     daimyo_expr::Scope::new().with_event(serde_json::to_value(event).unwrap_or(Value::Null))
+}
+
+/// Returns the swarm id if `event` signals swarm quiescence (`swarm.idle`) or
+/// terminal closure (`swarm.state` with `payload.state == "closed"`), which
+/// wakes workflow runs waiting on a `StepKind::Swarm` step (SPEC-0005 Stage 3).
+fn swarm_wake_id(event: &CloudEvent) -> Option<&str> {
+    let kind = event.data.get("kind").and_then(Value::as_str)?;
+    let wakes = match kind {
+        "swarm.idle" => true,
+        "swarm.state" => {
+            event
+                .data
+                .get("payload")
+                .and_then(|p| p.get("state"))
+                .and_then(Value::as_str)
+                == Some("closed")
+        }
+        _ => false,
+    };
+    if !wakes {
+        return None;
+    }
+    event.data.get("swarm").and_then(Value::as_str)
 }
 
 #[cfg(test)]

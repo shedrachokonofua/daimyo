@@ -351,6 +351,16 @@ pub fn workflow_frame_is_terminal(event_type: &str, data: &Value) -> bool {
         && frame_state(data).is_some_and(|state| TERMINAL.contains(&state))
 }
 
+/// Whether a swarm SSE frame signals that the swarm has closed (SPEC-0005).
+pub fn swarm_frame_is_terminal(event_type: &str, data: &Value) -> bool {
+    event_type == "swarm.state"
+        && data
+            .get("payload")
+            .and_then(|p| p.get("state"))
+            .and_then(Value::as_str)
+            == Some("closed")
+}
+
 /// The `state` of a state-event frame (`data.state` of the CloudEvent).
 pub fn frame_state(data: &Value) -> Option<&str> {
     data.get("data")?.get("state")?.as_str()

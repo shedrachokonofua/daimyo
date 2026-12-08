@@ -31,8 +31,9 @@ pub use engine::{
 };
 pub use error::TriggerError;
 pub use launcher::{
-    CreateTaskRequest, SessionTurnOutcome, SessionTurnRequest, SwarmTriggerRequest, TaskLauncher,
-    TaskRef, TaskSnapshot,
+    CreateTaskRequest, SessionTurnOutcome, SessionTurnRequest, StartSwarmStepRequest,
+    SwarmStepMemberSpec, SwarmStepRef, SwarmStepSnapshot, SwarmStepStartOutcome,
+    SwarmTriggerRequest, TaskLauncher, TaskRef, TaskSnapshot,
 };
 pub use schedule::{
     Fire, ScheduleDeps, ScheduleMetrics, Skip, fire_due, run as run_schedules,

@@ -138,4 +138,17 @@ At turn admission for any task with `swarm_id IS NOT NULL`:
   - REST routes: `POST /v1/sessions/{id}/alarms`, `GET /v1/sessions/{id}/alarms`, `DELETE /v1/sessions/{id}/alarms/{alarm_id}` (callable by session owner or the session's own non-external workload token; 5s..=30d; max 32 open alarms per session; automatically canceled on session close).
   - Built-in workload MCP tools `session_alarm_set`, `session_alarm_list`, `session_alarm_cancel` wired into both `daimyo-sidecar` (`/daimyo/mcp`) and `daimyo-molecule` (`mcp__daimyo__session_alarm_*`) when `grants.sessionAlarms == true` (non-external session workloads only).
   - `WorkflowEngine::fire_due_timers` enqueues `JobKind::SessionAlarm` onto `session_job_deliveries` wrapped in `<session_alarm ...>` XML and wakes cold/hot sessions; `wake_cold` and `supervise.rs` now deliver non-native engine wakes (`SwarmMessage`, `SwarmItem`, `SessionAlarm`) even when native `backgroundJobs` is not opted in.
-- **Deferred post-Stage 2 follow-ups:** `session: "new" | "<key>"` on `<agent>_<operation>` tools, `workflow_run` background `JobKind`, `daimyoctl swarm` CLI, Orion swarm UI, and no-dream scratch `MemoryStore` once SPEC-0004 §10 lands.
+
+## 7. Stage 3 — Bounded Workflow Swarm Step & `daimyoctl` CLI (Implemented)
+
+- **Workflow `StepKind::Swarm` (`0081_workflow_step_swarm.sql`):**
+  - Declarative `swarm` step on `WorkflowSpec.steps[]` (`SwarmStep`, `SwarmStepMember`) combining deterministic workflow CEL/approval gates with dynamic parallel specialist swarms.
+  - Supports optional CEL `key` + `onMissing` (`create` | `drop`, allowing empty `members[]` when dropping missing swarms) + `onClosed` (`recreate` | `drop` | `reject`), `ttl`, `budgetUsd`, `memberTurnBudgetUsd`, `maxHops`, `maxMembers`, `maxConcurrentSessions`, `approvers`, initial `members[]` (including spec-declared `memory[]` mounts via `resolve_declared`), kickoff recipients `to[]`, CEL `prompt`, and `closeOnComplete` (defaults to `true` for ephemeral swarms, `false` for keyed swarms).
+  - CEL key helpers in `daimyo-expr`: `sha256(string)` (lowercase 64-char hex digest) and `slug(string)` (lowercase ASCII `[a-z0-9-]`, max 96 chars) so arbitrary webhook strings (like Grafana `groupKey`s containing spaces/braces) can construct valid session/swarm/trigger keys directly.
+  - Tracked via indexed `workflow_steps.swarm_id`; `TriggerConsumer` (`swarm-triggers-{org}`) wakes waiting workflow runs immediately on `swarm.idle` or `swarm.state == closed`, backed by periodic `reconcile_terminal_tasks` crash-recovery scanning.
+  - Step output exposes `{ swarmId, state, ownerMessages, lastOwnerMessage, items, settledSpendUsd }` (collecting `to: ["owner"]` messages strictly after `kickoffSeq` so keyed swarms isolate each kickoff's replies).
+  - Ephemeral swarms (`closeOnComplete: true`) auto-close cleanly post-commit on completion, step timeout, or workflow cancellation; keyed swarms stay open for follow-up runs/triggers.
+- **`daimyoctl` CLI Support:**
+  - `daimyoctl swarms` (alias `swarm`): `create` (with `--file`, `--key`, `--on-closed`, `--member <agent>.<op>[:<alias>][:warm]`, budget/TTL/cap flags), `ls`, `get`, `close`, `members`, `add-member`, `remove-member`, `post`, `messages`, `items`, `item-create`, `item-update`, and `events [--follow]`.
+  - `daimyoctl sessions`: added `create` (`--key`, `--on-closed`, `--message`), `--key` and `--state open` on `ls`, `alarms { ls, set, cancel }`, and `--key` / `--on-closed` on `daimyoctl chat`.
+- **Remaining Deferred Follow-Ups:** `workflow_run` background `JobKind`, swarm `:pause`/`:resume`, Orion swarm UI, and no-dream scratch `MemoryStore` once SPEC-0004 §10 lands.

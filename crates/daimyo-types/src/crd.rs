@@ -3971,6 +3971,7 @@ fn step_schema(generator: &mut schemars::SchemaGenerator, depth: usize) -> schem
             "timer": generator.subschema_for::<TimerStep>(),
             "workflow": generator.subschema_for::<WorkflowCallStep>(),
             "call": generator.subschema_for::<CallStep>(),
+            "swarm": generator.subschema_for::<SwarmStep>(),
             "parallel": {
                 "type": "object",
                 "description": "A `parallel` step (§11.1).",
@@ -4071,6 +4072,10 @@ pub enum StepKind {
     Workflow(WorkflowCallStep),
     /// Execute a deterministic 0-LLM HTTP or MCP call using a workflow grant.
     Call(CallStep),
+    /// Spin up (or reuse a keyed) runtime `Swarm`, post a kickoff message, wait
+    /// until quiescence or close, and collect `to: ["owner"]` replies + items
+    /// (SPEC-0005 Stage 3).
+    Swarm(SwarmStep),
     /// Evaluate CEL and take the `then` or `else` branch.
     ///
     /// Untagged and last: §11.2 writes `condition`, `then` and `else` as
@@ -4158,6 +4163,20 @@ impl StepKind {
                 }
                 if let Some(arguments) = &step.arguments {
                     out.push((format!("{path}.call.arguments"), arguments.as_str()));
+                }
+            }
+            Self::Swarm(step) => {
+                if let Some(key) = &step.key {
+                    out.push((format!("{path}.swarm.key"), key.as_str()));
+                }
+                out.push((format!("{path}.swarm.prompt"), step.prompt.as_str()));
+                for (index, member) in step.members.iter().enumerate() {
+                    if let Some(endpoint) = &member.endpoint {
+                        out.push((
+                            format!("{path}.swarm.members[{index}].endpoint"),
+                            endpoint.as_str(),
+                        ));
+                    }
                 }
             }
         }
@@ -4304,6 +4323,7 @@ fn validate_kind(
             }
             Ok(())
         }
+        StepKind::Swarm(step) => validate_swarm_step(path, step),
         StepKind::Agent(_)
         | StepKind::Approval(_)
         | StepKind::WaitEvent(_)
@@ -4455,6 +4475,198 @@ pub struct CallStep {
     /// Per-call timeout (default `30s`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration>,
+}
+
+/// One initial member of a workflow `swarm` step (SPEC-0005 Stage 3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmStepMember {
+    /// Agent in the workflow's project.
+    pub agent: String,
+    /// Session turn operation of that agent.
+    pub operation: String,
+    /// Unique member alias inside the swarm; defaults to `agent` name.
+    /// `"owner"` is reserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// CEL expression naming the endpoint the member resolves; absent means `stable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Idle TTL for the member session, e.g. `10m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl: Option<Duration>,
+    /// Optional per-turn spend cap override in USD for this member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_budget_usd: Option<f64>,
+    /// Whether to start hot immediately (default `false`: cold-born).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warm: bool,
+    /// Auto-post target alias for external members (defaults to `"owner"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// Spec-declared memory stores mounted on this member session (SPEC-0004).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory: Vec<crate::memory::MemoryMount>,
+}
+
+/// A bounded `swarm` step: spin up (or reuse a keyed) runtime `Swarm`, post a
+/// kickoff message, wait until the swarm reaches quiescence or closes, and
+/// collect its `to: ["owner"]` messages, work items, and spend summary
+/// (SPEC-0005 Stage 3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmStep {
+    /// Optional CEL expression producing a stable swarm lookup key
+    /// (SPEC-0005 Stage 2). When set, an active swarm with that key is reused
+    /// instead of creating a new one, and `closeOnComplete` defaults to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Policy when `key` has no active or historical swarm (`create` default, or
+    /// `drop` to skip cleanly without spawning a new swarm). Requires `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_missing: Option<crate::session::SessionMissingPolicy>,
+    /// Policy when `key` matches a previously closed swarm (`recreate` default,
+    /// `drop`, or `reject`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_closed: Option<crate::session::SessionClosedPolicy>,
+    /// Swarm lifetime; defaults to `4h` (capped at `30d`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<Duration>,
+    /// Optional hard total spend cap in USD across all turns in the swarm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
+    /// Optional default per-turn spend cap in USD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_turn_budget_usd: Option<f64>,
+    /// Maximum causal hops for agent-originated wakes (default 6, max 32).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hops: Option<u32>,
+    /// Maximum active members permitted (default 32, max 128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_members: Option<u32>,
+    /// Optional runtime-agnostic cap on concurrently hot member sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_sessions: Option<u32>,
+    /// Optional human/group approvers assigned to rolled-up member tool approvals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvers: Vec<String>,
+    /// Initial member roster (created cold unless `warm: true`). May be empty
+    /// only when `key` is set together with `onMissing: drop`.
+    #[serde(default)]
+    pub members: Vec<SwarmStepMember>,
+    /// Kickoff message recipients (member alias(es) to wake).
+    pub to: Vec<String>,
+    /// CEL expression evaluating to the kickoff message body (string, or JSON
+    /// serialized to text).
+    pub prompt: String,
+    /// Whether to close the swarm once it reaches quiescence. Defaults to `true`
+    /// for ephemeral swarms (`key` absent) and `false` for keyed swarms (`key`
+    /// present) so keyed swarms remain open for follow-up triggers/steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_on_complete: Option<bool>,
+}
+
+fn validate_swarm_step(path: &str, step: &SwarmStep) -> Result<(), String> {
+    let drop_if_missing = step.on_missing == Some(crate::session::SessionMissingPolicy::Drop);
+    if drop_if_missing && step.key.is_none() {
+        return Err(format!(
+            "{path}.swarm.onMissing: drop requires `key` to be set"
+        ));
+    }
+    if step.members.is_empty() && !(step.key.is_some() && drop_if_missing) {
+        return Err(format!("{path}.swarm.members must not be empty"));
+    }
+    if step.to.is_empty() {
+        return Err(format!("{path}.swarm.to must not be empty"));
+    }
+    if step.prompt.trim().is_empty() {
+        return Err(format!("{path}.swarm.prompt must not be empty"));
+    }
+    if let Some(usd) = step.budget_usd
+        && (!usd.is_finite() || usd <= 0.0)
+    {
+        return Err(format!(
+            "{path}.swarm.budgetUsd must be a positive finite number"
+        ));
+    }
+    if let Some(usd) = step.member_turn_budget_usd
+        && (!usd.is_finite() || usd <= 0.0)
+    {
+        return Err(format!(
+            "{path}.swarm.memberTurnBudgetUsd must be a positive finite number"
+        ));
+    }
+    if let Some(hops) = step.max_hops
+        && (hops == 0 || hops > 32)
+    {
+        return Err(format!("{path}.swarm.maxHops must be between 1 and 32"));
+    }
+    if let Some(max_members) = step.max_members {
+        if max_members == 0 || max_members > 128 {
+            return Err(format!("{path}.swarm.maxMembers must be between 1 and 128"));
+        }
+        if step.members.len() > max_members as usize {
+            return Err(format!(
+                "{path}.swarm.members count ({}) exceeds maxMembers ({max_members})",
+                step.members.len()
+            ));
+        }
+    }
+    if let Some(cap) = step.max_concurrent_sessions
+        && cap == 0
+    {
+        return Err(format!(
+            "{path}.swarm.maxConcurrentSessions must be at least 1"
+        ));
+    }
+    let mut aliases = BTreeMap::new();
+    for (index, member) in step.members.iter().enumerate() {
+        if member.agent.trim().is_empty() {
+            return Err(format!(
+                "{path}.swarm.members[{index}].agent must not be empty"
+            ));
+        }
+        if member.operation.trim().is_empty() {
+            return Err(format!(
+                "{path}.swarm.members[{index}].operation must not be empty"
+            ));
+        }
+        let alias = member.alias.as_deref().unwrap_or(&member.agent);
+        crate::swarm::validate_swarm_alias(alias)
+            .map_err(|err| format!("{path}.swarm.members[{index}].alias: {err}"))?;
+        if aliases.insert(alias.to_owned(), ()).is_some() {
+            return Err(format!(
+                "{path}.swarm.members has duplicate alias {alias:?}"
+            ));
+        }
+        if let Some(usd) = member.turn_budget_usd
+            && (!usd.is_finite() || usd <= 0.0)
+        {
+            return Err(format!(
+                "{path}.swarm.members[{index}].turnBudgetUsd must be a positive finite number"
+            ));
+        }
+        if let Some(reply_to) = &member.reply_to
+            && reply_to != crate::swarm::OWNER_ALIAS
+        {
+            crate::swarm::validate_swarm_alias(reply_to)
+                .map_err(|err| format!("{path}.swarm.members[{index}].replyTo: {err}"))?;
+        }
+    }
+    for recipient in &step.to {
+        if recipient == crate::swarm::OWNER_ALIAS {
+            continue;
+        }
+        crate::swarm::validate_swarm_alias(recipient).map_err(|err| {
+            format!("{path}.swarm.to contains invalid alias {recipient:?}: {err}")
+        })?;
+        if step.key.is_none() && !aliases.contains_key(recipient.as_str()) {
+            return Err(format!(
+                "{path}.swarm.to references unknown member alias {recipient:?}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `Policy` spec (§6.1): Cedar text applied to the org or one project.
@@ -4893,5 +5105,103 @@ spec:
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].path, "orgs/seven30/cicada");
         assert_eq!(refs[0].key, "client_secret");
+    }
+
+    #[test]
+    fn swarm_step_validates_and_collects_cel() {
+        let valid: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "steps": [{
+                "id": "investigate",
+                "swarm": {
+                    "key": "'incident:' + input.id",
+                    "onClosed": "recreate",
+                    "ttl": "2h",
+                    "budgetUsd": 3.5,
+                    "members": [
+                        {"agent": "analyst", "operation": "chat", "alias": "lead", "endpoint": "\"stable\"", "warm": true}
+                    ],
+                    "to": ["lead", "dynamic-member"],
+                    "prompt": "\"Investigate \" + input.id"
+                }
+            }]
+        }))
+        .unwrap();
+        assert!(valid.validate().is_ok(), "{:?}", valid.validate());
+        let cel_paths: Vec<_> = valid
+            .cel_expressions()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(
+            cel_paths,
+            vec![
+                "steps.investigate.swarm.key",
+                "steps.investigate.swarm.prompt",
+                "steps.investigate.swarm.members[0].endpoint",
+            ]
+        );
+
+        // Ephemeral swarm rejects unknown `to` alias at validation time.
+        let unknown_to: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "steps": [{
+                "id": "investigate",
+                "swarm": {
+                    "members": [{"agent": "analyst", "operation": "chat"}],
+                    "to": ["missing"],
+                    "prompt": "\"go\""
+                }
+            }]
+        }))
+        .unwrap();
+        assert!(
+            unknown_to
+                .validate()
+                .unwrap_err()
+                .contains("unknown member alias")
+        );
+
+        // Duplicate member alias rejected.
+        let dup_alias: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "steps": [{
+                "id": "investigate",
+                "swarm": {
+                    "members": [
+                        {"agent": "analyst", "operation": "chat", "alias": "lead"},
+                        {"agent": "verifier", "operation": "chat", "alias": "lead"}
+                    ],
+                    "to": ["lead"],
+                    "prompt": "\"go\""
+                }
+            }]
+        }))
+        .unwrap();
+        assert!(
+            dup_alias
+                .validate()
+                .unwrap_err()
+                .contains("duplicate alias")
+        );
+
+        // Reserved "owner" member alias rejected.
+        let reserved: WorkflowSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "input": {"schema": {"type": "object"}},
+            "steps": [{
+                "id": "investigate",
+                "swarm": {
+                    "members": [{"agent": "analyst", "operation": "chat", "alias": "owner"}],
+                    "to": ["owner"],
+                    "prompt": "\"go\""
+                }
+            }]
+        }))
+        .unwrap();
+        assert!(reserved.validate().is_err());
     }
 }

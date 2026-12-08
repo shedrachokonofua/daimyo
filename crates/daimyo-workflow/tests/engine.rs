@@ -99,6 +99,26 @@ struct FakeInner {
     )>,
     /// Keys that `start_session_turn` should treat as missing.
     missing_session_keys: std::collections::HashSet<String>,
+    /// In-memory swarms started by workflow `swarm` steps (SPEC-0005 Stage 3).
+    swarms: HashMap<String, FakeSwarm>,
+    /// Swarm step starts keyed by idempotency key -> `(swarm_id, kickoff_seq)`.
+    swarm_by_idem: HashMap<String, (String, i64)>,
+    /// Recorded swarm step starts: `(principal_sub, key, prompt, to)`.
+    swarm_starts: Vec<(String, Option<String>, String, Vec<String>)>,
+    /// Closed swarm keys (for `onClosed: drop` testing).
+    closed_swarm_keys: std::collections::HashSet<String>,
+    /// Missing swarm keys (for `onMissing: drop` testing).
+    missing_swarm_keys: std::collections::HashSet<String>,
+    /// Swarm ids closed via `close_swarm_step`.
+    closed_swarms: Vec<String>,
+}
+
+struct FakeSwarm {
+    state: daimyo_types::swarm::SwarmState,
+    quiescent: bool,
+    owner_messages: Vec<Value>,
+    items: Vec<Value>,
+    settled_spend_usd: f64,
 }
 
 struct FakeTask {
@@ -124,6 +144,12 @@ impl FakeLauncher {
                 quota_refusals: 0,
                 session_turns: Vec::new(),
                 missing_session_keys: std::collections::HashSet::new(),
+                swarms: HashMap::new(),
+                swarm_by_idem: HashMap::new(),
+                swarm_starts: Vec::new(),
+                closed_swarm_keys: std::collections::HashSet::new(),
+                missing_swarm_keys: std::collections::HashSet::new(),
+                closed_swarms: Vec::new(),
             }),
         })
     }
@@ -208,6 +234,46 @@ impl FakeLauncher {
         daimyo_types::session::SessionClosedPolicy,
     )> {
         self.inner.lock().expect("lock").session_turns.clone()
+    }
+
+    fn settle_swarm(
+        &self,
+        swarm_id: &str,
+        owner_messages: Vec<Value>,
+        items: Vec<Value>,
+        settled_spend_usd: f64,
+    ) {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(swarm) = inner.swarms.get_mut(swarm_id) {
+            swarm.quiescent = true;
+            swarm.owner_messages = owner_messages;
+            swarm.items = items;
+            swarm.settled_spend_usd = settled_spend_usd;
+        }
+    }
+
+    fn mark_swarm_key_closed(&self, key: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .closed_swarm_keys
+            .insert(key.to_owned());
+    }
+
+    fn mark_swarm_key_missing(&self, key: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .missing_swarm_keys
+            .insert(key.to_owned());
+    }
+
+    fn swarm_starts(&self) -> Vec<(String, Option<String>, String, Vec<String>)> {
+        self.inner.lock().expect("lock").swarm_starts.clone()
+    }
+
+    fn closed_swarms(&self) -> Vec<String> {
+        self.inner.lock().expect("lock").closed_swarms.clone()
     }
 }
 
@@ -328,6 +394,97 @@ impl TaskLauncher for FakeLauncher {
             existing.state = TaskState::Canceled;
             inner.canceled.push(task.to_string());
         }
+        Ok(())
+    }
+
+    async fn start_swarm_step(
+        &self,
+        principal: &Principal,
+        req: daimyo_workflow::StartSwarmStepRequest,
+    ) -> Result<daimyo_workflow::SwarmStepStartOutcome, Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some((existing_id, seq)) = inner.swarm_by_idem.get(&req.idempotency_key) {
+            return Ok(daimyo_workflow::SwarmStepStartOutcome::Started(
+                daimyo_workflow::SwarmStepRef {
+                    swarm_id: existing_id.parse().expect("swarm id"),
+                    kickoff_seq: *seq,
+                },
+            ));
+        }
+        inner.swarm_starts.push((
+            principal.sub(),
+            req.key.clone(),
+            req.prompt.clone(),
+            req.to.clone(),
+        ));
+        if let Some(key) = &req.key {
+            if req.on_closed == daimyo_types::session::SessionClosedPolicy::Drop
+                && inner.closed_swarm_keys.contains(key)
+            {
+                return Ok(daimyo_workflow::SwarmStepStartOutcome::Dropped {
+                    reason: "closed".to_owned(),
+                });
+            }
+            if req.on_missing == daimyo_types::session::SessionMissingPolicy::Drop
+                && inner.missing_swarm_keys.contains(key)
+            {
+                return Ok(daimyo_workflow::SwarmStepStartOutcome::Dropped {
+                    reason: "missing".to_owned(),
+                });
+            }
+        }
+        let swarm_id = daimyo_types::ids::SwarmId::generate();
+        let kickoff_seq = 2;
+        inner.swarms.insert(
+            swarm_id.to_string(),
+            FakeSwarm {
+                state: daimyo_types::swarm::SwarmState::Open,
+                quiescent: false,
+                owner_messages: Vec::new(),
+                items: Vec::new(),
+                settled_spend_usd: 0.0,
+            },
+        );
+        inner
+            .swarm_by_idem
+            .insert(req.idempotency_key, (swarm_id.to_string(), kickoff_seq));
+        Ok(daimyo_workflow::SwarmStepStartOutcome::Started(
+            daimyo_workflow::SwarmStepRef {
+                swarm_id,
+                kickoff_seq,
+            },
+        ))
+    }
+
+    async fn swarm_step_state(
+        &self,
+        swarm: &daimyo_types::ids::SwarmId,
+        _kickoff_seq: i64,
+    ) -> Result<daimyo_workflow::SwarmStepSnapshot, Problem> {
+        let inner = self.inner.lock().expect("lock");
+        let existing = inner
+            .swarms
+            .get(swarm.as_str())
+            .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
+        Ok(daimyo_workflow::SwarmStepSnapshot {
+            state: existing.state,
+            quiescent: existing.quiescent,
+            owner_messages: existing.owner_messages.clone(),
+            items: existing.items.clone(),
+            settled_spend_usd: existing.settled_spend_usd,
+        })
+    }
+
+    async fn close_swarm_step(
+        &self,
+        _principal: &Principal,
+        swarm: &daimyo_types::ids::SwarmId,
+    ) -> Result<(), Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.swarms.get_mut(swarm.as_str()) {
+            existing.state = daimyo_types::swarm::SwarmState::Closed;
+        }
+        inner.closed_swarms.push(swarm.to_string());
         Ok(())
     }
 }
@@ -3235,4 +3392,244 @@ async fn fire_due_timers_enqueues_session_alarm_delivery() {
     assert!(xml.contains("<session_alarm"), "{xml}");
     assert!(xml.contains("verify post-merge health"), "{xml}");
     assert!(xml.contains("\"goalId\": 99"), "{xml}");
+}
+
+#[tokio::test]
+async fn workflow_swarm_step_collects_owner_messages_and_handles_keyed_and_cancel() {
+    let world = World::new(&[("siege/summarize", json!({"published": true}))]).await;
+
+    // 1. Ephemeral swarm step -> downstream agent step reading lastOwnerMessage, auto-closes swarm.
+    world
+        .mirror(
+            "ephemeral-swarm",
+            spec(json!([
+                {
+                    "id": "investigate",
+                    "swarm": {
+                        "ttl": "2h",
+                        "budgetUsd": 4.0,
+                        "members": [
+                            {"agent": "siege", "operation": "chat", "alias": "analyst"},
+                            {"agent": "siege", "operation": "chat", "alias": "verifier"}
+                        ],
+                        "to": ["analyst"],
+                        "prompt": "\"Investigate \" + input.target"
+                    }
+                },
+                {
+                    "id": "publish",
+                    "agent": {
+                        "agent": "siege",
+                        "operation": "summarize",
+                        "input": "{\"verdict\": steps.investigate.output.lastOwnerMessage, \"spend\": steps.investigate.output.settledSpendUsd}"
+                    }
+                }
+            ])),
+        )
+        .await;
+
+    let run_id = world
+        .start("ephemeral-swarm", json!({"target": "checkout-api"}))
+        .await;
+    daimyo_workflow::advance_until_idle(&world.deps, &run_id)
+        .await
+        .expect("start swarm step");
+
+    // Step stays running while the swarm is non-quiescent.
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let steps = workflow_steps::list_by_run(&mut tx, &run_id)
+        .await
+        .expect("steps");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].step_type, "swarm");
+    assert_eq!(steps[0].state, WorkflowStepState::Running);
+    let swarm_id = steps[0].swarm_id.clone().expect("swarm_id recorded");
+    drop(tx);
+
+    // Mark swarm quiescent with owner reply + finished work item; crash-recovery reconcile flags run.
+    world.launcher.settle_swarm(
+        &swarm_id,
+        vec![json!({
+            "seq": 7,
+            "from": "verifier",
+            "authorKind": "member",
+            "authorPrincipal": "session:seven30/siege/verifier/01S",
+            "body": "Confirmed root cause: connection pool leak",
+            "correlationId": null,
+            "metadata": {},
+            "createdAt": "2026-12-08T00:00:00Z"
+        })],
+        vec![json!({"id": "01ITEM", "title": "Check pool metrics", "status": "done"})],
+        0.42,
+    );
+    let flagged = daimyo_workflow::reconcile_terminal_tasks(&world.deps)
+        .await
+        .expect("reconcile swarms");
+    assert_eq!(flagged, 1, "reconcile flags run with quiescent swarm step");
+
+    let state = world.drain(&run_id, 8).await;
+    assert_eq!(state, WorkflowRunState::Succeeded);
+    assert_eq!(
+        world.launcher.closed_swarms(),
+        vec![swarm_id.clone()],
+        "ephemeral swarm auto-closes on completion"
+    );
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let steps = workflow_steps::list_by_run(&mut tx, &run_id)
+        .await
+        .expect("steps");
+    let inv = steps.iter().find(|s| s.step_id == "investigate").unwrap();
+    let out = inv.output.as_ref().expect("swarm step output");
+    assert_eq!(out["swarmId"], swarm_id);
+    assert_eq!(out["state"], "closed");
+    assert_eq!(
+        out["lastOwnerMessage"],
+        "Confirmed root cause: connection pool leak"
+    );
+    assert_eq!(out["settledSpendUsd"], 0.42);
+    assert_eq!(out["items"].as_array().unwrap().len(), 1);
+    drop(tx);
+
+    // 2. Keyed swarm step: converges owner principal on trigger, leaves swarm open (`closeOnComplete` defaults false),
+    //    and respects `onClosed: drop`.
+    world
+        .mirror(
+            "keyed-swarm",
+            spec(json!([{
+                "id": "fanout",
+                "swarm": {
+                    "key": "'incident:' + input.id",
+                    "onClosed": "drop",
+                    "members": [{"agent": "siege", "operation": "chat", "alias": "lead"}],
+                    "to": ["lead"],
+                    "prompt": "\"Update \" + input.id"
+                }
+            }])),
+        )
+        .await;
+    let admission = world.admission();
+    let r_keyed = admission
+        .start(
+            &Principal::Service {
+                org: ORG.parse().unwrap(),
+                id: "trigger:daimyo.seven30.ext.grafana".into(),
+            },
+            StartWorkflow {
+                org: ORG.parse().unwrap(),
+                project: PROJECT.parse().unwrap(),
+                workflow: "keyed-swarm".into(),
+                input: json!({"id": "inc-7"}),
+                idempotency_key: Some(ulid::Ulid::generate().to_string()),
+                trigger: TriggerInfo::new(
+                    TriggerKind::Trigger,
+                    "trigger:daimyo.seven30.ext.grafana",
+                ),
+            },
+        )
+        .await
+        .expect("start keyed");
+    daimyo_workflow::advance_until_idle(&world.deps, &r_keyed.id)
+        .await
+        .expect("advance keyed");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let keyed_step = workflow_steps::list_by_run(&mut tx, &r_keyed.id)
+        .await
+        .expect("steps")
+        .pop()
+        .unwrap();
+    let keyed_swarm_id = keyed_step.swarm_id.clone().expect("keyed swarm id");
+    drop(tx);
+
+    world
+        .launcher
+        .settle_swarm(&keyed_swarm_id, vec![], vec![], 0.1);
+    let state = world.drain(&r_keyed.id, 8).await;
+    assert_eq!(state, WorkflowRunState::Succeeded);
+    assert!(
+        !world.launcher.closed_swarms().contains(&keyed_swarm_id),
+        "keyed swarm defaults to closeOnComplete=false and stays open"
+    );
+    let starts = world.launcher.swarm_starts();
+    assert_eq!(
+        starts.last().unwrap().0,
+        format!("workflow:{PROJECT}/keyed-swarm"),
+        "triggered keyed swarm converges on workflow principal"
+    );
+
+    // Closed keyed swarm with `onClosed: drop` completes cleanly as dropped.
+    world.launcher.mark_swarm_key_closed("incident:closed-1");
+    let r_dropped = world.start("keyed-swarm", json!({"id": "closed-1"})).await;
+    let state = world.drain(&r_dropped, 8).await;
+    assert_eq!(state, WorkflowRunState::Succeeded);
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let drop_step = workflow_steps::list_by_run(&mut tx, &r_dropped)
+        .await
+        .expect("steps")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        drop_step.output,
+        Some(json!({"dropped": true, "reason": "closed"}))
+    );
+    drop(tx);
+
+    // Missing keyed swarm with `onMissing: drop` (and empty `members: []`) drops cleanly.
+    world
+        .mirror(
+            "keyed-swarm-resolved",
+            spec(json!([{
+                "id": "notify",
+                "swarm": {
+                    "key": "'incident:' + input.id",
+                    "onMissing": "drop",
+                    "onClosed": "drop",
+                    "to": ["lead"],
+                    "prompt": "\"Resolved \" + input.id"
+                }
+            }])),
+        )
+        .await;
+    world.launcher.mark_swarm_key_missing("incident:unknown-9");
+    let r_missing = world
+        .start("keyed-swarm-resolved", json!({"id": "unknown-9"}))
+        .await;
+    let state = world.drain(&r_missing, 8).await;
+    assert_eq!(state, WorkflowRunState::Succeeded);
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let missing_step = workflow_steps::list_by_run(&mut tx, &r_missing)
+        .await
+        .expect("steps")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        missing_step.output,
+        Some(json!({"dropped": true, "reason": "missing"}))
+    );
+    drop(tx);
+
+    // 3. Canceling a running workflow closes its in-flight ephemeral swarm.
+    let r_cancel = world
+        .start("ephemeral-swarm", json!({"target": "payments"}))
+        .await;
+    daimyo_workflow::advance_until_idle(&world.deps, &r_cancel)
+        .await
+        .expect("start ephemeral");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let cancel_swarm_id = workflow_steps::list_by_run(&mut tx, &r_cancel)
+        .await
+        .expect("steps")[0]
+        .swarm_id
+        .clone()
+        .expect("swarm id");
+    drop(tx);
+
+    admission
+        .cancel(&user(), &r_cancel)
+        .await
+        .expect("cancel run");
+    assert!(
+        world.launcher.closed_swarms().contains(&cancel_swarm_id),
+        "canceling workflow closes running ephemeral swarm"
+    );
 }

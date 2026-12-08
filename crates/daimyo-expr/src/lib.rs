@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use cel::{Context, Program, Value as CelValue};
 use daimyo_supervise::panic_message;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Reason written on the `Ready=False` condition when a CEL expression does
@@ -238,6 +239,12 @@ impl Scope {
                 sanitize_markdown(text.as_str())
             })
             .expect("sanitize_markdown does not conflict with CEL builtins");
+        context
+            .add_function("sha256", |text: Arc<String>| sha256_hex(text.as_str()))
+            .expect("sha256 does not conflict with CEL builtins");
+        context
+            .add_function("slug", |text: Arc<String>| slug(text.as_str()))
+            .expect("slug does not conflict with CEL builtins");
         for (name, value) in [
             ("input", &self.input),
             ("steps", &self.steps),
@@ -657,6 +664,49 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Computes the lowercase 64-character hex SHA-256 digest of `input`.
+///
+/// Exposed in CEL as `sha256(string)` so arbitrary strings (such as Grafana
+/// `groupKey`s containing spaces or braces) can be turned into valid,
+/// collision-resistant session/swarm/trigger keys.
+pub fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Converts `input` into a lowercase ASCII key-safe slug (`[a-z0-9-]`, max 96 chars).
+///
+/// Collapses any contiguous run of non-alphanumeric characters into a single `-`,
+/// trims leading/trailing `-`, and truncates to at most 96 bytes without leaving
+/// a trailing `-`. Exposed in CEL as `slug(string)`.
+pub fn slug(input: &str) -> String {
+    const MAX_LEN: usize = 96;
+    let mut out = String::with_capacity(input.len().min(MAX_LEN));
+    let mut pending_dash = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !out.is_empty() {
+                if out.len() + 2 > MAX_LEN {
+                    break;
+                }
+                out.push('-');
+            } else if out.len() + 1 > MAX_LEN {
+                break;
+            }
+            out.push(ch.to_ascii_lowercase());
+            pending_dash = false;
+        } else if !out.is_empty() {
+            pending_dash = true;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -846,5 +896,34 @@ mod tests {
         let expr = Expr::compile("sanitize_markdown(event.data.summary)").unwrap();
         let value = expr.eval(&scope, "call.body").unwrap();
         assert_eq!(value, json!("\\/close\n[image: track]\nhello"));
+    }
+
+    #[test]
+    fn sha256_and_slug_helpers_work_in_cel() {
+        let scope = Scope::new().with_event(json!({
+            "data": {
+                "groupKey": "{}:{alertname=\"High CPU\", env=\"prod / us-east\"}",
+                "title": "  High CPU / prod-us-east (1)!!  "
+            }
+        }));
+        let hash_expr = Expr::compile("'incident:' + sha256(event.data.groupKey)").unwrap();
+        let hashed = hash_expr.eval(&scope, "trigger.key").unwrap();
+        let hashed_str = hashed.as_str().unwrap();
+        assert!(hashed_str.starts_with("incident:"));
+        assert_eq!(hashed_str.len(), "incident:".len() + 64);
+        assert!(
+            hashed_str["incident:".len()..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+
+        let slug_expr = Expr::compile("'incident:' + slug(event.data.title)").unwrap();
+        let slugged = slug_expr.eval(&scope, "trigger.key").unwrap();
+        assert_eq!(slugged, json!("incident:high-cpu-prod-us-east-1"));
+
+        // Long strings cap cleanly at 96 chars without a trailing hyphen.
+        let long = "a".repeat(95) + "-bbb";
+        assert_eq!(slug(&long), "a".repeat(95));
+        assert_eq!(slug("!!!"), "");
     }
 }

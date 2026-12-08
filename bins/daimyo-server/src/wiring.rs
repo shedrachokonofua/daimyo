@@ -1093,6 +1093,144 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
             Ok(_) => Ok(()),
         }
     }
+
+    async fn start_swarm_step(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        req: daimyo_workflow::StartSwarmStepRequest,
+    ) -> Result<daimyo_workflow::SwarmStepStartOutcome, daimyo_types::problem::Problem> {
+        let swarms = daimyo_engine::Swarms::new(self.deps.clone());
+        let members = req
+            .members
+            .into_iter()
+            .map(|m| daimyo_engine::swarm::CreateSwarmMember {
+                agent: m.agent,
+                operation: m.operation,
+                endpoint: m.endpoint,
+                alias: m.alias,
+                idle_ttl: m.idle_ttl,
+                turn_budget_usd: m.turn_budget_usd,
+                warm: m.warm,
+                reply_to: m.reply_to,
+                memory: Vec::new(),
+                declared_memory: m.memory,
+                idempotency_key: None,
+            })
+            .collect();
+        let is_ephemeral = req.key.is_none();
+        let create_req = daimyo_engine::swarm::CreateSwarm {
+            org: req.org,
+            project: req.project,
+            ttl: req.ttl,
+            budget_usd: req.budget_usd,
+            member_turn_budget_usd: req.member_turn_budget_usd,
+            max_hops: req.max_hops,
+            max_members: req.max_members,
+            max_concurrent_sessions: req.max_concurrent_sessions,
+            approvers: req.approvers,
+            metadata: req.metadata,
+            members,
+            idempotency_key: format!("{}/create", req.idempotency_key),
+            key: req.key,
+            on_closed: req.on_closed,
+        };
+        let swarm = match swarms
+            .create_with_missing_policy(principal, &create_req, req.on_missing)
+            .await
+        {
+            Ok(view) => view,
+            Err(problem)
+                if problem.kind == daimyo_types::problem::ProblemKind::NotFound
+                    && req.on_missing == daimyo_types::session::SessionMissingPolicy::Drop
+                    && problem.extra.get("code")
+                        == Some(&serde_json::json!("swarm_key_missing")) =>
+            {
+                return Ok(daimyo_workflow::SwarmStepStartOutcome::Dropped {
+                    reason: "missing".to_owned(),
+                });
+            }
+            Err(problem)
+                if problem.kind == daimyo_types::problem::ProblemKind::Conflict
+                    && req.on_closed == daimyo_types::session::SessionClosedPolicy::Drop
+                    && problem.extra.get("code")
+                        == Some(&serde_json::json!("swarm_key_closed")) =>
+            {
+                return Ok(daimyo_workflow::SwarmStepStartOutcome::Dropped {
+                    reason: "closed".to_owned(),
+                });
+            }
+            Err(problem) => return Err(problem),
+        };
+        let posted = match swarms
+            .post_message(
+                principal,
+                &swarm.id,
+                &daimyo_engine::swarm::PostSwarmMessage {
+                    to: req.to,
+                    body: req.prompt,
+                    files: Vec::new(),
+                    correlation_id: None,
+                    metadata: None,
+                    steer: None,
+                    idempotency_key: format!("{}/kickoff", req.idempotency_key),
+                },
+            )
+            .await
+        {
+            Ok(posted) => posted,
+            Err(err) => {
+                if is_ephemeral {
+                    let _ = swarms.close(principal, &swarm.id).await;
+                }
+                return Err(err);
+            }
+        };
+        Ok(daimyo_workflow::SwarmStepStartOutcome::Started(
+            daimyo_workflow::SwarmStepRef {
+                swarm_id: swarm.id,
+                kickoff_seq: posted.seq,
+            },
+        ))
+    }
+
+    async fn swarm_step_state(
+        &self,
+        swarm: &daimyo_types::ids::SwarmId,
+        kickoff_seq: i64,
+    ) -> Result<daimyo_workflow::SwarmStepSnapshot, daimyo_types::problem::Problem> {
+        let swarms = daimyo_engine::Swarms::new(self.deps.clone());
+        let info = swarms.step_snapshot(swarm, kickoff_seq).await?;
+        let items = info
+            .items
+            .into_iter()
+            .map(|item| serde_json::to_value(item).unwrap_or(serde_json::Value::Null))
+            .collect();
+        Ok(daimyo_workflow::SwarmStepSnapshot {
+            state: info.state,
+            quiescent: info.quiescent,
+            owner_messages: info.owner_messages,
+            items,
+            settled_spend_usd: info.settled_spend_usd,
+        })
+    }
+
+    async fn close_swarm_step(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        swarm: &daimyo_types::ids::SwarmId,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        let swarms = daimyo_engine::Swarms::new(self.deps.clone());
+        match swarms.close(principal, swarm).await {
+            Ok(_) => Ok(()),
+            Err(problem)
+                if problem.kind == daimyo_types::problem::ProblemKind::Conflict
+                    || problem.kind == daimyo_types::problem::ProblemKind::NotFound =>
+            {
+                Ok(())
+            }
+            Err(problem) => Err(problem),
+        }
+    }
 }
 
 /// Flags the workflow that owns a finished task (the engine's `TaskTerminal` port).

@@ -286,6 +286,7 @@ impl SwarmHarness {
             warm,
             reply_to: None,
             memory: Vec::new(),
+            declared_memory: Vec::new(),
             idempotency_key: None,
         }
     }

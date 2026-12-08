@@ -196,6 +196,141 @@ fn every_section_14_4_subcommand_parses() {
             "{}",
         ],
         vec!["sessions", "ls", "--forked-from", "s-1"],
+        vec![
+            "sessions",
+            "ls",
+            "--org",
+            "seven30",
+            "--state",
+            "open",
+            "--key",
+            "incident:1",
+        ],
+        vec![
+            "sessions",
+            "create",
+            "seven30/inquest/planner.chat",
+            "--key",
+            "incident:1",
+            "--on-closed",
+            "recreate",
+        ],
+        vec!["sessions", "alarms", "ls", "s-1"],
+        vec![
+            "sessions",
+            "alarms",
+            "set",
+            "s-1",
+            "--message",
+            "check health",
+            "--delay-seconds",
+            "60",
+        ],
+        vec!["sessions", "alarms", "cancel", "s-1", "alarm-1"],
+        vec![
+            "chat",
+            "seven30/inquest/planner.chat",
+            "--key",
+            "incident:1",
+            "--on-closed",
+            "recreate",
+        ],
+        vec![
+            "swarms",
+            "create",
+            "--org",
+            "seven30",
+            "--project",
+            "inquest",
+            "--key",
+            "incident:1",
+            "--ttl",
+            "2h",
+            "--budget-usd",
+            "5.0",
+            "--member",
+            "analyst.chat:lead:warm",
+        ],
+        vec![
+            "swarm",
+            "ls",
+            "--org",
+            "seven30",
+            "--project",
+            "inquest",
+            "--state",
+            "open",
+            "--key",
+            "incident:1",
+        ],
+        vec!["swarms", "get", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
+        vec!["swarms", "close", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
+        vec!["swarms", "members", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
+        vec![
+            "swarms",
+            "add-member",
+            "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+            "verifier.chat",
+            "--alias",
+            "ver",
+            "--warm",
+        ],
+        vec![
+            "swarms",
+            "remove-member",
+            "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+            "ver",
+        ],
+        vec![
+            "swarms",
+            "post",
+            "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+            "--to",
+            "lead",
+            "--body",
+            "start triage",
+            "--steer",
+        ],
+        vec![
+            "swarms",
+            "messages",
+            "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+            "--after",
+            "2",
+            "--from",
+            "lead",
+        ],
+        vec![
+            "swarms",
+            "items",
+            "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+            "--status",
+            "open",
+            "--assignee",
+            "lead",
+        ],
+        vec![
+            "swarms",
+            "item-create",
+            "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+            "--title",
+            "Check logs",
+            "--assignee",
+            "lead",
+        ],
+        vec![
+            "swarms",
+            "item-update",
+            "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+            "01ITEM",
+            "--version",
+            "1",
+            "--status",
+            "done",
+            "--result",
+            "{\"ok\":true}",
+        ],
+        vec!["swarms", "events", "01J9Z8GYB2M3N4P5Q6R7S8T9V0", "--follow"],
         vec!["conformance", "registry.example/echo@sha256:4f"],
         vec!["eval", "compare", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
         vec![
@@ -1406,4 +1541,509 @@ async fn schedules_managed_writes_print_documents_and_delete_without_json() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),
         json!({"deleted": "hourly"})
     );
+}
+
+#[test]
+fn parse_swarm_member_spec_supports_alias_and_warm() {
+    use daimyoctl::commands::parse_swarm_member_spec;
+    assert_eq!(
+        parse_swarm_member_spec("analyst.chat").unwrap(),
+        json!({"agent": "analyst", "operation": "chat"})
+    );
+    assert_eq!(
+        parse_swarm_member_spec("analyst.chat:lead").unwrap(),
+        json!({"agent": "analyst", "operation": "chat", "alias": "lead"})
+    );
+    assert_eq!(
+        parse_swarm_member_spec("analyst.chat:warm").unwrap(),
+        json!({"agent": "analyst", "operation": "chat", "warm": true})
+    );
+    assert_eq!(
+        parse_swarm_member_spec("analyst.chat:lead:warm").unwrap(),
+        json!({"agent": "analyst", "operation": "chat", "alias": "lead", "warm": true})
+    );
+    assert!(parse_swarm_member_spec("no-operation").is_err());
+}
+
+#[tokio::test]
+async fn swarms_and_session_alarms_cli_round_trip() {
+    use axum::http::HeaderMap;
+    use axum::routing::{delete, get, patch, post};
+
+    let recorded: Arc<parking_lot::Mutex<Vec<(String, Value)>>> = Arc::default();
+    let swarm_id = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+    let session_id = "01J9Z8GYB2M3N4P5Q6R7S8T9S1";
+    let alarm_id = "01J9Z8GYB2M3N4P5Q6R7S8T9A1";
+    let item_id = "01J9Z8GYB2M3N4P5Q6R7S8T9I1";
+
+    let swarm_doc = |state: &str| {
+        json!({
+            "id": swarm_id,
+            "org": "seven30",
+            "project": "inquest",
+            "owner": "user:alice",
+            "state": state,
+            "ttl": 7200,
+            "expiresAt": "2026-12-08T12:00:00Z",
+            "budgetUsd": 5.0,
+            "settledSpendUsd": 0.12,
+            "reservedSpendUsd": 0.0,
+            "maxHops": 6,
+            "maxMembers": 32,
+            "approvers": [],
+            "metadata": {},
+            "seq": 3,
+            "createdAt": "2026-12-08T10:00:00Z",
+            "updatedAt": "2026-12-08T10:01:00Z",
+            "key": "incident:42",
+            "members": [{
+                "alias": "lead",
+                "sessionId": session_id,
+                "agent": "analyst",
+                "operation": "chat",
+                "revision": "r-1",
+                "state": "hot",
+                "createdAt": "2026-12-08T10:00:00Z"
+            }]
+        })
+    };
+
+    let app = Router::new()
+        .route(
+            "/v1/orgs/{org}/projects/{project}/swarms",
+            post({
+                let recorded = recorded.clone();
+                let doc = swarm_doc("open");
+                move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let recorded = recorded.clone();
+                    let doc = doc.clone();
+                    async move {
+                        assert!(headers.contains_key("idempotency-key"));
+                        recorded.lock().push(("swarm.create".into(), body));
+                        Json(doc)
+                    }
+                }
+            })
+            .get({
+                let recorded = recorded.clone();
+                let doc = swarm_doc("open");
+                move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                    let recorded = recorded.clone();
+                    let doc = doc.clone();
+                    async move {
+                        recorded.lock().push(("swarm.ls".into(), json!(q)));
+                        Json(json!({"items": [doc], "nextCursor": null}))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/swarms/{id}",
+            get({
+                let doc = swarm_doc("open");
+                move || {
+                    let doc = doc.clone();
+                    async move { Json(doc) }
+                }
+            })
+            .post({
+                let recorded = recorded.clone();
+                let doc = swarm_doc("closed");
+                move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let recorded = recorded.clone();
+                    let doc = doc.clone();
+                    async move {
+                        recorded.lock().push(("swarm.action".into(), json!(id)));
+                        Json(doc)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/swarms/{id}/messages",
+            post({
+                let recorded = recorded.clone();
+                move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        assert!(headers.contains_key("idempotency-key"));
+                        recorded.lock().push(("swarm.post".into(), body));
+                        Json(json!({"seq": 4, "deliveries": [{"alias": "lead", "status": "delivered"}]}))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/swarms/{id}/items",
+            post({
+                let recorded = recorded.clone();
+                move |Json(body): Json<Value>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        recorded.lock().push(("swarm.item_create".into(), body));
+                        Json(json!({
+                            "id": item_id,
+                            "swarmId": swarm_id,
+                            "title": "Check pool",
+                            "description": "",
+                            "status": "open",
+                            "assignee": "lead",
+                            "createdBy": "owner",
+                            "blockedBy": [],
+                            "wakeOnUnblock": true,
+                            "metadata": {},
+                            "version": 1,
+                            "createdAt": "2026-12-08T10:00:00Z",
+                            "updatedAt": "2026-12-08T10:00:00Z"
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/swarms/{id}/items/{item_id}",
+            patch({
+                let recorded = recorded.clone();
+                move |Json(body): Json<Value>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        recorded.lock().push(("swarm.item_update".into(), body));
+                        Json(json!({
+                            "id": item_id,
+                            "swarmId": swarm_id,
+                            "title": "Check pool",
+                            "description": "",
+                            "status": "done",
+                            "assignee": null,
+                            "createdBy": "owner",
+                            "blockedBy": [],
+                            "wakeOnUnblock": true,
+                            "result": {"ok": true},
+                            "metadata": {},
+                            "version": 2,
+                            "createdAt": "2026-12-08T10:00:00Z",
+                            "updatedAt": "2026-12-08T10:01:00Z"
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/swarms/{id}/events",
+            get(move || async move {
+                let body = format!(
+                    "id: 4\nevent: swarm.message\ndata: {}\n\nid: 5\nevent: swarm.state\ndata: {}\n\n",
+                    json!({
+                        "swarmId": swarm_id,
+                        "seq": 4,
+                        "kind": "swarm.message",
+                        "actor": "lead",
+                        "authorKind": "member",
+                        "authorPrincipal": "session:seven30/inquest/analyst/s1",
+                        "payload": {"to": ["owner"], "body": "done"},
+                        "createdAt": "2026-12-08T10:01:00Z"
+                    }),
+                    json!({
+                        "swarmId": swarm_id,
+                        "seq": 5,
+                        "kind": "swarm.state",
+                        "actor": "owner",
+                        "authorKind": "user",
+                        "authorPrincipal": "user:alice",
+                        "payload": {"state": "closed", "reason": "owner"},
+                        "createdAt": "2026-12-08T10:02:00Z"
+                    }),
+                );
+                ([("content-type", "text/event-stream")], body)
+            }),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions",
+            post({
+                let recorded = recorded.clone();
+                move |Json(body): Json<Value>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        recorded.lock().push(("session.create".into(), body));
+                        Json(json!({
+                            "id": session_id,
+                            "agent": "analyst",
+                            "operation": "chat",
+                            "state": "cold",
+                            "owner": "user:alice",
+                            "nextTurn": 1,
+                            "key": "incident:42"
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/sessions",
+            get({
+                let recorded = recorded.clone();
+                move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        recorded.lock().push(("session.ls".into(), json!(q)));
+                        Json(json!({
+                            "items": [{
+                                "id": session_id,
+                                "agent": "analyst",
+                                "operation": "chat",
+                                "state": "cold",
+                                "owner": "user:alice",
+                                "nextTurn": 1,
+                                "key": "incident:42"
+                            }],
+                            "nextCursor": null
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/sessions/{id}/alarms",
+            post({
+                let recorded = recorded.clone();
+                move |Json(body): Json<Value>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        recorded.lock().push(("alarm.set".into(), body));
+                        Json(json!({
+                            "id": alarm_id,
+                            "sessionId": session_id,
+                            "dueAt": "2026-12-08T10:05:00Z",
+                            "message": "check rollout",
+                            "payload": {"step": 2},
+                            "createdAt": "2026-12-08T10:00:00Z"
+                        }))
+                    }
+                }
+            })
+            .get(move || async move {
+                Json(json!({
+                    "items": [{
+                        "id": alarm_id,
+                        "sessionId": session_id,
+                        "dueAt": "2026-12-08T10:05:00Z",
+                        "message": "check rollout",
+                        "createdAt": "2026-12-08T10:00:00Z"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/sessions/{id}/alarms/{alarm_id}",
+            delete({
+                let recorded = recorded.clone();
+                move |axum::extract::Path((sid, aid)): axum::extract::Path<(String, String)>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        recorded
+                            .lock()
+                            .push(("alarm.cancel".into(), json!({"session": sid, "alarm": aid})));
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    let server = format!("http://{addr}");
+
+    let run_cli = |args: &[&str]| {
+        let server = server.clone();
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        async move {
+            let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_daimyoctl"))
+                .args(["--server", &server, "--token", "tok", "-o", "json"])
+                .args(&owned)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "cmd {:?} failed: {}",
+                owned,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        }
+    };
+
+    let created: Value = serde_json::from_str(
+        &run_cli(&[
+            "swarms",
+            "create",
+            "--org",
+            "seven30",
+            "--project",
+            "inquest",
+            "--key",
+            "incident:42",
+            "--budget-usd",
+            "5",
+            "--member",
+            "analyst.chat:lead:warm",
+        ])
+        .await,
+    )
+    .unwrap();
+    assert_eq!(created["id"], swarm_id);
+
+    let listed: Value = serde_json::from_str(
+        &run_cli(&[
+            "swarm",
+            "ls",
+            "--org",
+            "seven30",
+            "--project",
+            "inquest",
+            "--key",
+            "incident:42",
+            "--state",
+            "open",
+        ])
+        .await,
+    )
+    .unwrap();
+    assert_eq!(listed["items"][0]["key"], "incident:42");
+
+    let posted: Value = serde_json::from_str(
+        &run_cli(&[
+            "swarms",
+            "post",
+            swarm_id,
+            "--to",
+            "lead",
+            "--body",
+            "check pool",
+            "--steer",
+        ])
+        .await,
+    )
+    .unwrap();
+    assert_eq!(posted["seq"], 4);
+
+    let item: Value = serde_json::from_str(
+        &run_cli(&[
+            "swarms",
+            "item-create",
+            swarm_id,
+            "--title",
+            "Check pool",
+            "--assignee",
+            "lead",
+        ])
+        .await,
+    )
+    .unwrap();
+    assert_eq!(item["version"], 1);
+
+    let updated: Value = serde_json::from_str(
+        &run_cli(&[
+            "swarms",
+            "item-update",
+            swarm_id,
+            item_id,
+            "--version",
+            "1",
+            "--status",
+            "done",
+            "--unassign",
+            "--result",
+            "{\"ok\":true}",
+        ])
+        .await,
+    )
+    .unwrap();
+    assert_eq!(updated["version"], 2);
+
+    let streamed = run_cli(&["swarms", "events", swarm_id, "--follow"]).await;
+    let lines: Vec<Value> = streamed
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "SSE followed until swarm.state=closed");
+    assert_eq!(lines[0]["kind"], "swarm.message");
+    assert_eq!(lines[1]["kind"], "swarm.state");
+
+    let closed: Value =
+        serde_json::from_str(&run_cli(&["swarms", "close", swarm_id]).await).unwrap();
+    assert_eq!(closed["state"], "closed");
+
+    let sess: Value = serde_json::from_str(
+        &run_cli(&[
+            "sessions",
+            "create",
+            "seven30/inquest/analyst.chat",
+            "--key",
+            "incident:42",
+            "--on-closed",
+            "recreate",
+        ])
+        .await,
+    )
+    .unwrap();
+    assert_eq!(sess["key"], "incident:42");
+
+    let sess_ls: Value = serde_json::from_str(
+        &run_cli(&[
+            "sessions",
+            "ls",
+            "--org",
+            "seven30",
+            "--state",
+            "open",
+            "--key",
+            "incident:42",
+        ])
+        .await,
+    )
+    .unwrap();
+    assert_eq!(sess_ls["items"][0]["id"], session_id);
+
+    let alarm: Value = serde_json::from_str(
+        &run_cli(&[
+            "sessions",
+            "alarms",
+            "set",
+            session_id,
+            "--message",
+            "check rollout",
+            "--delay-seconds",
+            "300",
+            "--payload",
+            "{\"step\":2}",
+        ])
+        .await,
+    )
+    .unwrap();
+    assert_eq!(alarm["id"], alarm_id);
+
+    let alarms: Value =
+        serde_json::from_str(&run_cli(&["sessions", "alarms", "ls", session_id]).await).unwrap();
+    assert_eq!(alarms["items"][0]["id"], alarm_id);
+
+    let canceled: Value = serde_json::from_str(
+        &run_cli(&["sessions", "alarms", "cancel", session_id, alarm_id]).await,
+    )
+    .unwrap();
+    assert_eq!(canceled["canceled"], true);
+
+    let log = recorded.lock();
+    let create_req = log.iter().find(|(k, _)| k == "swarm.create").unwrap();
+    assert_eq!(create_req.1["key"], "incident:42");
+    assert_eq!(
+        create_req.1["members"][0],
+        json!({"agent": "analyst", "operation": "chat", "alias": "lead", "warm": true})
+    );
+    let ls_req = log.iter().find(|(k, _)| k == "session.ls").unwrap();
+    assert_eq!(ls_req.1["state"], "open");
+    assert_eq!(ls_req.1["key"], "incident:42");
 }

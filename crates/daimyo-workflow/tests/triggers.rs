@@ -1435,3 +1435,162 @@ async fn agent_trigger_keyed_session_converges_and_swarm_trigger_filters_author_
     assert_eq!(posts[0].2, vec!["coordinator".to_owned()]);
     assert_eq!(posts[0].3, "human approved ship");
 }
+
+#[tokio::test]
+async fn swarm_idle_and_closed_events_wake_waiting_workflow_swarm_step() {
+    let world = World::new(&[]).await;
+    let consumer = world.consumer();
+    // Bootstrap the org's `swarm-triggers-{org}` consumer (`DeliverPolicy::New`).
+    let _ = consumer.poll_org(&world.org).await.expect("bootstrap");
+
+    let swarm_id = daimyo_types::ids::SwarmId::generate();
+    let run_id = ulid::Ulid::generate().to_string();
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    workflow_runs::insert(
+        &mut tx,
+        &daimyo_store::workflow_runs::NewWorkflowRun {
+            id: run_id.clone(),
+            org: world.org.to_string(),
+            project: "siege".to_owned(),
+            workflow: "fanout".to_owned(),
+            generation: 1,
+            input: json!({}),
+            deadline: None,
+            trigger: json!({"kind": "api", "by": "user:alice"}),
+            principal: "user:alice".to_owned(),
+            act: None,
+        },
+    )
+    .await
+    .expect("insert run");
+    // Claim & release lease so `needs_advance` starts cleanly at `false`.
+    let claimed = workflow_runs::claim_for_advance(
+        &mut tx,
+        "test",
+        chrono::Utc::now() + chrono::Duration::seconds(30),
+        10,
+    )
+    .await
+    .expect("claim");
+    assert!(claimed.iter().any(|r| r.id == run_id));
+    workflow_runs::release_lease(&mut tx, &run_id, false)
+        .await
+        .expect("clear needs_advance");
+    daimyo_store::workflow_steps::insert(
+        &mut tx,
+        &daimyo_store::workflow_steps::NewWorkflowStep {
+            workflow_run_id: run_id.clone(),
+            org: world.org.to_string(),
+            step_path: "steps.investigate".to_owned(),
+            step_id: "investigate".to_owned(),
+            step_type: "swarm".to_owned(),
+            input: Some(json!({"swarmId": swarm_id.as_str(), "kickoffSeq": 2})),
+            task_id: None,
+            approval_id: None,
+            timer_id: None,
+            swarm_id: Some(swarm_id.to_string()),
+            endpoint: None,
+        },
+        1,
+    )
+    .await
+    .expect("insert swarm step");
+    tx.commit().await.expect("commit");
+
+    let swarm_subj = format!("daimyo.{}.swarms.siege.{swarm_id}", world.org);
+
+    // 1. Ordinary `swarm.message` does NOT wake the workflow run.
+    world
+        .publish(
+            &CloudEvent::new(
+                format!("/orgs/{}/projects/siege", world.org),
+                format!("swarms/{swarm_id}"),
+                "daimyo.swarm.v1",
+                3,
+                json!({
+                    "swarm": swarm_id.as_str(),
+                    "kind": "swarm.message",
+                    "authorKind": "member",
+                    "authorPrincipal": "session:org/siege/analyst/01S",
+                    "payload": {"to": ["verifier"], "body": "still working"}
+                }),
+            ),
+            &swarm_subj,
+        )
+        .await;
+    world.drain(&consumer, 1).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let run = workflow_runs::get(&mut tx, &run_id).await.unwrap().unwrap();
+    assert!(!run.needs_advance, "non-idle swarm event must not flag run");
+    drop(tx);
+
+    // 2. `swarm.idle` wakes the workflow run immediately!
+    world
+        .publish(
+            &CloudEvent::new(
+                format!("/orgs/{}/projects/siege", world.org),
+                format!("swarms/{swarm_id}"),
+                "daimyo.swarm.v1",
+                4,
+                json!({
+                    "swarm": swarm_id.as_str(),
+                    "kind": "swarm.idle",
+                    "authorKind": "engine",
+                    "authorPrincipal": "engine",
+                    "payload": {"settledSpendUsd": 0.25}
+                }),
+            ),
+            &swarm_subj,
+        )
+        .await;
+    world.drain(&consumer, 2).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let run = workflow_runs::get(&mut tx, &run_id).await.unwrap().unwrap();
+    assert!(
+        run.needs_advance,
+        "swarm.idle must flag waiting workflow run"
+    );
+
+    // 3. Reset flag and verify `swarm.state` (`closed`) ALSO wakes the workflow run.
+    let _ = workflow_runs::claim_for_advance(
+        &mut tx,
+        "test",
+        chrono::Utc::now() + chrono::Duration::seconds(30),
+        10,
+    )
+    .await
+    .expect("reclaim");
+    workflow_runs::release_lease(&mut tx, &run_id, false)
+        .await
+        .expect("reset flag");
+    tx.commit().await.expect("commit");
+
+    world
+        .publish(
+            &CloudEvent::new(
+                format!("/orgs/{}/projects/siege", world.org),
+                format!("swarms/{swarm_id}"),
+                "daimyo.swarm.v1",
+                5,
+                json!({
+                    "swarm": swarm_id.as_str(),
+                    "kind": "swarm.state",
+                    "authorKind": "user",
+                    "authorPrincipal": "user:alice",
+                    "payload": {"state": "closed", "reason": "owner"}
+                }),
+            ),
+            &swarm_subj,
+        )
+        .await;
+    world.drain(&consumer, 3).await;
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let run = workflow_runs::get(&mut tx, &run_id).await.unwrap().unwrap();
+    assert!(
+        run.needs_advance,
+        "swarm.state closed must flag waiting workflow run"
+    );
+}

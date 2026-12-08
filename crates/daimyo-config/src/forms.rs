@@ -106,7 +106,8 @@ async fn resolve_kind_inner(
         | StepKind::WaitEvent(_)
         | StepKind::Timer(_)
         | StepKind::Workflow(_)
-        | StepKind::Call(_) => {}
+        | StepKind::Call(_)
+        | StepKind::Swarm(_) => {}
     }
 }
 

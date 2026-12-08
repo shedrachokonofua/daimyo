@@ -114,12 +114,27 @@ pub enum Command {
         /// single required string property, else `prompt`, else `text`.
         #[arg(long)]
         field: Option<String>,
+        /// Optional stable lookup key for creating or reusing a keyed session
+        /// (SPEC-0005 Stage 2).
+        #[arg(long)]
+        key: Option<String>,
+        /// Policy when `--key` matches a previously closed session
+        /// (`recreate`, `drop`, or `reject`).
+        #[arg(long)]
+        on_closed: Option<String>,
     },
-    /// List, read, close or upgrade sessions.
+    /// List, create, read, close, upgrade or manage alarms on sessions.
     Sessions {
         /// The subcommand.
         #[command(subcommand)]
         action: SessionsAction,
+    },
+    /// Create, inspect, message, manage work items on, and stream runtime swarms.
+    #[command(visible_alias = "swarm")]
+    Swarms {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: SwarmsAction,
     },
     /// Read, follow or cancel tasks.
     Tasks {
@@ -399,7 +414,7 @@ pub enum TasksAction {
     },
 }
 
-/// The `sessions` subcommands (§14.4).
+/// The `sessions` subcommands (§14.4, SPEC-0005).
 #[derive(Debug, Subcommand)]
 pub enum SessionsAction {
     /// List sessions.
@@ -410,15 +425,44 @@ pub enum SessionsAction {
         /// Restrict to an agent.
         #[arg(long)]
         agent: Option<String>,
-        /// Restrict to a state.
+        /// Restrict to a state (`hot`, `cold`, `closed`, or `open`).
         #[arg(long)]
         state: Option<String>,
+        /// Restrict to sessions with this stable lookup key (SPEC-0005 Stage 2).
+        #[arg(long)]
+        key: Option<String>,
         /// Restrict to sessions forked from this one (§11a.7).
         #[arg(long)]
         forked_from: Option<String>,
         /// Maximum number of rows.
         #[arg(long, default_value = "50")]
         limit: u32,
+    },
+    /// Create a session (or reuse an active keyed session).
+    Create {
+        /// `<org>/<project>/<agent>.<operation>`.
+        target: String,
+        /// Optional stable lookup key scoped to `(org, project, agent, owner)`.
+        #[arg(long)]
+        key: Option<String>,
+        /// Policy when `--key` matches a closed session (`recreate`, `drop`, `reject`).
+        #[arg(long)]
+        on_closed: Option<String>,
+        /// Endpoint to resolve the revision from; absent means `stable`.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Idle TTL before a hot session cools, e.g. `10m`.
+        #[arg(long)]
+        idle_ttl: Option<String>,
+        /// Maximum session lifetime, e.g. `7d`.
+        #[arg(long)]
+        max_lifetime: Option<String>,
+        /// Optional JSON object queued as the first turn.
+        #[arg(long)]
+        message: Option<String>,
+        /// Idempotency key; a ULID is generated when absent.
+        #[arg(long)]
+        idempotency_key: Option<String>,
     },
     /// Read one session.
     Get {
@@ -460,6 +504,274 @@ pub enum SessionsAction {
         /// JSON input queued as the next turn.
         #[arg(long)]
         message: Option<String>,
+    },
+    /// List, schedule or cancel durable wake-up alarms on a session (SPEC-0005 Stage 2).
+    Alarms {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: SessionAlarmsAction,
+    },
+}
+
+/// The `sessions alarms` subcommands (SPEC-0005 Stage 2).
+#[derive(Debug, Subcommand)]
+pub enum SessionAlarmsAction {
+    /// List pending alarms on a session.
+    Ls {
+        /// The session id.
+        id: String,
+    },
+    /// Schedule a durable alarm that wakes a session with `message`.
+    Set {
+        /// The session id.
+        id: String,
+        /// Wake-up message delivered to the session when the alarm fires.
+        #[arg(long)]
+        message: String,
+        /// Delay in seconds from now (`5..=2592000`; mutually exclusive with `--fire-at`).
+        #[arg(long, conflicts_with = "fire_at")]
+        delay_seconds: Option<u64>,
+        /// Absolute RFC3339 UTC timestamp when the alarm fires (mutually exclusive with `--delay-seconds`).
+        #[arg(long, conflicts_with = "delay_seconds")]
+        fire_at: Option<String>,
+        /// Optional JSON object echoed in the alarm delivery.
+        #[arg(long)]
+        payload: Option<String>,
+    },
+    /// Cancel a pending alarm on a session.
+    Cancel {
+        /// The session id.
+        id: String,
+        /// The alarm id to cancel.
+        alarm_id: String,
+    },
+}
+
+/// The `swarms` subcommands (SPEC-0005).
+#[derive(Debug, Subcommand)]
+pub enum SwarmsAction {
+    /// Create a runtime swarm (or reuse an active keyed swarm).
+    Create {
+        /// The organization (defaults to `--org`).
+        #[arg(long)]
+        org: Option<String>,
+        /// The project owning the swarm.
+        #[arg(long)]
+        project: String,
+        /// Optional JSON or YAML request file (`CreateSwarmRequest`); flags override fields.
+        #[arg(short, long)]
+        file: Option<PathBuf>,
+        /// Optional stable lookup key scoped to `(org, project, owner)`.
+        #[arg(long)]
+        key: Option<String>,
+        /// Policy when `--key` matches a closed swarm (`recreate`, `drop`, `reject`).
+        #[arg(long)]
+        on_closed: Option<String>,
+        /// Swarm lifetime, e.g. `4h` (default `4h`, max `30d`).
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Optional total spend cap in USD.
+        #[arg(long)]
+        budget_usd: Option<f64>,
+        /// Optional default per-turn spend cap in USD.
+        #[arg(long)]
+        member_turn_budget_usd: Option<f64>,
+        /// Maximum causal hops for member-originated wakes (default 6, max 32).
+        #[arg(long)]
+        max_hops: Option<u32>,
+        /// Maximum active members permitted (default 32, max 128).
+        #[arg(long)]
+        max_members: Option<u32>,
+        /// Optional cap on concurrently hot member sessions.
+        #[arg(long)]
+        max_concurrent_sessions: Option<u32>,
+        /// Approver principal for rolled-up member tool approvals, repeatable.
+        #[arg(long)]
+        approver: Vec<String>,
+        /// Initial member shorthand `<agent>.<operation>[:<alias>][:warm]`, repeatable.
+        #[arg(long)]
+        member: Vec<String>,
+        /// Idempotency key; a ULID is generated when absent.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// List runtime swarms in a project.
+    Ls {
+        /// The organization (defaults to `--org`).
+        #[arg(long)]
+        org: Option<String>,
+        /// The project owning the swarms.
+        #[arg(long)]
+        project: String,
+        /// Restrict to a state (`open`, `closing`, `closed`).
+        #[arg(long)]
+        state: Option<String>,
+        /// Restrict to swarms with this lookup key.
+        #[arg(long)]
+        key: Option<String>,
+        /// Maximum number of rows.
+        #[arg(long, default_value = "50")]
+        limit: u32,
+    },
+    /// Read one swarm and its member roster.
+    Get {
+        /// The swarm id.
+        id: String,
+    },
+    /// Close a swarm and all of its member sessions atomically.
+    Close {
+        /// The swarm id.
+        id: String,
+    },
+    /// List member sessions in a swarm.
+    Members {
+        /// The swarm id.
+        id: String,
+    },
+    /// Add a member session to an open swarm.
+    AddMember {
+        /// The swarm id.
+        id: String,
+        /// `<agent>.<operation>`.
+        target: String,
+        /// Unique member alias inside the swarm (defaults to `<agent>`).
+        #[arg(long)]
+        alias: Option<String>,
+        /// Endpoint to resolve revision from; absent means `stable`.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Idle TTL for the member session, e.g. `10m`.
+        #[arg(long)]
+        idle_ttl: Option<String>,
+        /// Optional per-turn spend cap override in USD.
+        #[arg(long)]
+        turn_budget_usd: Option<f64>,
+        /// Start the member session hot immediately instead of cold.
+        #[arg(long)]
+        warm: bool,
+        /// Auto-post target alias for external members (defaults to `owner`).
+        #[arg(long)]
+        reply_to: Option<String>,
+        /// Idempotency key; a ULID is generated when absent.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Remove (close) a member session from a swarm by alias.
+    RemoveMember {
+        /// The swarm id.
+        id: String,
+        /// The active member alias to remove.
+        alias: String,
+    },
+    /// Post a message to a swarm.
+    Post {
+        /// The swarm id.
+        id: String,
+        /// Message text body.
+        #[arg(long)]
+        body: String,
+        /// Recipient alias (`owner` or member alias), repeatable; empty logs without waking.
+        #[arg(long)]
+        to: Vec<String>,
+        /// Optional correlation id echoed in the message event.
+        #[arg(long)]
+        correlation_id: Option<String>,
+        /// Steer running turns on target members instead of queueing (owner only).
+        #[arg(long)]
+        steer: bool,
+        /// Idempotency key; a ULID is generated when absent.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// List recorded `swarm.message` events.
+    Messages {
+        /// The swarm id.
+        id: String,
+        /// Return messages strictly after this sequence number.
+        #[arg(long)]
+        after: Option<i64>,
+        /// Filter to messages from this sender alias.
+        #[arg(long)]
+        from: Option<String>,
+        /// Maximum number of messages.
+        #[arg(long, default_value = "50")]
+        limit: u32,
+    },
+    /// List work items in a swarm.
+    Items {
+        /// The swarm id.
+        id: String,
+        /// Filter by status (`open`, `in_progress`, `blocked`, `done`, `canceled`).
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter by assigned member alias.
+        #[arg(long)]
+        assignee: Option<String>,
+    },
+    /// Create a work item in a swarm.
+    ItemCreate {
+        /// The swarm id.
+        id: String,
+        /// Short item title.
+        #[arg(long)]
+        title: String,
+        /// Detailed context or instructions.
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Optional member alias to assign.
+        #[arg(long)]
+        assignee: Option<String>,
+        /// Dependency work item id, repeatable.
+        #[arg(long)]
+        blocked_by: Vec<String>,
+        /// Do not auto-wake the assignee when the last blocker completes.
+        #[arg(long)]
+        no_wake_on_unblock: bool,
+    },
+    /// Optimistically update a work item (compare-and-swap on `--version`).
+    ItemUpdate {
+        /// The swarm id.
+        id: String,
+        /// The work item id.
+        item_id: String,
+        /// Expected current CAS version of the item.
+        #[arg(long)]
+        version: i64,
+        /// Updated title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Updated description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Updated status (`open`, `in_progress`, `blocked`, `done`, `canceled`).
+        #[arg(long)]
+        status: Option<String>,
+        /// Assign to this member alias.
+        #[arg(long, conflicts_with = "unassign")]
+        assignee: Option<String>,
+        /// Clear the current assignee.
+        #[arg(long, conflicts_with = "assignee")]
+        unassign: bool,
+        /// Lease duration when claiming/renewing `in_progress`, e.g. `15m`.
+        #[arg(long)]
+        lease_ttl: Option<String>,
+        /// Structured JSON result payload (`null` clears it).
+        #[arg(long)]
+        result: Option<String>,
+    },
+    /// Read recent swarm events, or stream live events with `--follow`.
+    Events {
+        /// The swarm id.
+        id: String,
+        /// Resume strictly after this sequence number (with `--follow`).
+        #[arg(long)]
+        after: Option<i64>,
+        /// Maximum recent events to fetch when not following.
+        #[arg(long, default_value = "100")]
+        limit: u32,
+        /// Stream live events over SSE until the swarm closes.
+        #[arg(short, long)]
+        follow: bool,
     },
 }
 

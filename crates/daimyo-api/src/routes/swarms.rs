@@ -1204,6 +1204,7 @@ fn member_req(
         warm: m.warm,
         reply_to: m.reply_to,
         memory: m.memory,
+        declared_memory: Vec::new(),
         idempotency_key,
     })
 }

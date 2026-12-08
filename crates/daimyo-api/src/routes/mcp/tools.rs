@@ -2017,6 +2017,7 @@ async fn swarm_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
             warm: m.warm.unwrap_or(false),
             reply_to: m.reply_to,
             memory: Vec::new(),
+            declared_memory: Vec::new(),
             idempotency_key: None,
         });
     }

@@ -26,11 +26,12 @@ use daimyo_store::workflow_steps::{self, NewWorkflowStep, WorkflowStepRow, Workf
 use daimyo_store::workflow_trigger_keys;
 use daimyo_store::workflows;
 use daimyo_store::{LockKey, Store};
-use daimyo_types::crd::{AgentStep, OrgSpec, StepKind, WorkflowSpec, WorkflowStep};
+use daimyo_types::crd::{AgentStep, OrgSpec, StepKind, SwarmStep, WorkflowSpec, WorkflowStep};
 use daimyo_types::events::CloudEvent;
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SwarmId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::swarm::SwarmState;
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -43,7 +44,8 @@ use crate::error::into_problem;
 use crate::events::{emit_approval, emit_run, emit_step};
 use crate::graph::{self, Directive};
 use crate::launcher::{
-    self, CreateTaskRequest, SessionTurnOutcome, SessionTurnRequest, TaskLauncher,
+    self, CreateTaskRequest, SessionTurnOutcome, SessionTurnRequest, StartSwarmStepRequest,
+    SwarmStepMemberSpec, SwarmStepStartOutcome, TaskLauncher,
 };
 use crate::script;
 
@@ -165,6 +167,27 @@ impl WorkflowEngine {
         }
         tx.commit().await.map_err(into_problem)?;
         Ok(())
+    }
+
+    /// Flags any workflow runs with a running `swarm` step awaiting `swarm_id`
+    /// (called when `swarm.idle` or `swarm.state: closed` arrives)
+    /// (SPEC-0005 Stage 3).
+    pub async fn on_swarm_event(&self, swarm_id: &str) -> Result<usize, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let steps = workflow_steps::find_running_by_swarm(&mut tx, swarm_id)
+            .await
+            .map_err(into_problem)?;
+        let mut flagged = std::collections::BTreeSet::new();
+        for step in steps {
+            flagged.insert(step.workflow_run_id);
+        }
+        for run_id in &flagged {
+            workflow_runs::flag_for_advance(&mut tx, run_id)
+                .await
+                .map_err(into_problem)?;
+        }
+        tx.commit().await.map_err(into_problem)?;
+        Ok(flagged.len())
     }
 
     /// Completes `waitEvent` steps whose subject and CEL filter match `event`.
@@ -528,6 +551,31 @@ pub async fn reconcile_terminal_tasks(deps: &WorkflowDeps) -> Result<usize, Prob
         let state = deps.tasks.task_state(&id).await?.state;
         if state.is_terminal() {
             flagged.insert(row.workflow_run_id.clone());
+        }
+    }
+    let swarm_rows = workflow_steps::list_running_with_swarms(&mut tx)
+        .await
+        .map_err(into_problem)?;
+    for row in &swarm_rows {
+        let Some(swarm_id) = &row.swarm_id else {
+            continue;
+        };
+        let id = swarm_id.parse().map_err(into_problem)?;
+        let kickoff_seq = row
+            .input
+            .as_ref()
+            .and_then(|input| input.get("kickoffSeq"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        match deps.tasks.swarm_step_state(&id, kickoff_seq).await {
+            Ok(snapshot) if snapshot.state == SwarmState::Closed || snapshot.quiescent => {
+                flagged.insert(row.workflow_run_id.clone());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind == ProblemKind::NotFound => {
+                flagged.insert(row.workflow_run_id.clone());
+            }
+            Err(err) => return Err(err),
         }
     }
     for id in &flagged {
@@ -1095,6 +1143,7 @@ pub(crate) async fn defer_admission(
             task_id: None,
             approval_id: None,
             timer_id: Some(timer_id),
+            swarm_id: None,
             endpoint: endpoint.map(str::to_owned),
         },
         attempt,
@@ -1417,6 +1466,64 @@ async fn reconcile(
                     }
                 }
             }
+            StepKind::Swarm(_) => {
+                if let Some(swarm_id) = &row.swarm_id {
+                    let id: SwarmId = swarm_id.parse().map_err(into_problem)?;
+                    let kickoff_seq = row
+                        .input
+                        .as_ref()
+                        .and_then(|input| input.get("kickoffSeq"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let close_on_complete = row
+                        .input
+                        .as_ref()
+                        .and_then(|input| input.get("closeOnComplete"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    match deps.tasks.swarm_step_state(&id, kickoff_seq).await {
+                        Ok(snapshot)
+                            if snapshot.state == SwarmState::Closed || snapshot.quiescent =>
+                        {
+                            let last_owner_message = snapshot
+                                .owner_messages
+                                .last()
+                                .and_then(|msg| msg.get("body"))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            let reported_state =
+                                if close_on_complete && snapshot.state == SwarmState::Open {
+                                    SwarmState::Closed.as_str()
+                                } else {
+                                    snapshot.state.as_str()
+                                };
+                            let output = json!({
+                                "swarmId": swarm_id,
+                                "state": reported_state,
+                                "ownerMessages": snapshot.owner_messages,
+                                "lastOwnerMessage": last_owner_message,
+                                "items": snapshot.items,
+                                "settledSpendUsd": snapshot.settled_spend_usd,
+                            });
+                            complete_step(conn, run, row, &output).await?;
+                            if close_on_complete && snapshot.state == SwarmState::Open {
+                                orphans.push(Orphan::Swarm {
+                                    principal: swarm_step_principal(run, row)?,
+                                    swarm: id,
+                                });
+                            }
+                            changed = true;
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind == ProblemKind::NotFound => {
+                            fail_step(conn, run, row, &format!("swarm {swarm_id} not found"))
+                                .await?;
+                            changed = true;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1478,9 +1585,22 @@ async fn stop_step_work(
     orphans: &mut Vec<Orphan>,
 ) -> Result<Option<String>, Problem> {
     if let Some(task) = &row.task_id {
-        orphans.push(Orphan {
+        orphans.push(Orphan::Task {
             principal: workflow_principal(run)?,
             task: task.parse().map_err(into_problem)?,
+        });
+    }
+    if let Some(swarm) = &row.swarm_id
+        && row
+            .input
+            .as_ref()
+            .and_then(|input| input.get("closeOnComplete"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    {
+        orphans.push(Orphan::Swarm {
+            principal: swarm_step_principal(run, row)?,
+            swarm: swarm.parse().map_err(into_problem)?,
         });
     }
     if row.step_type == "waitEvent"
@@ -1833,6 +1953,91 @@ async fn start_step(
                 .ok_or_else(|| into_problem("call step vanished"))?;
             complete_step(conn, run, &row, &execution.output).await?;
         }
+        StepKind::Swarm(swarm_step) => {
+            let call =
+                swarm_call(&run.input, &indexed, path, swarm_step).map_err(StartError::Step)?;
+            let org: OrgName = run.org_id.parse().map_err(into_problem)?;
+            let project: ProjectName = run.project.parse().map_err(into_problem)?;
+            let keyed = call.key.is_some();
+            let principal = if keyed {
+                workflow_session_principal(run)?
+            } else {
+                workflow_principal(run)?
+            };
+            let req = StartSwarmStepRequest {
+                org,
+                project,
+                key: call.key.clone(),
+                on_missing: call.on_missing,
+                on_closed: call.on_closed,
+                ttl: call.ttl,
+                budget_usd: call.budget_usd,
+                member_turn_budget_usd: call.member_turn_budget_usd,
+                max_hops: call.max_hops,
+                max_members: call.max_members,
+                max_concurrent_sessions: call.max_concurrent_sessions,
+                approvers: call.approvers.clone(),
+                members: call.members.clone(),
+                to: call.to.clone(),
+                prompt: call.prompt.clone(),
+                idempotency_key: launcher::idempotency_key(&run.id, path, attempt),
+                metadata: Some(json!({
+                    "workflow": run.workflow,
+                    "workflowRunId": run.id,
+                    "stepPath": path,
+                })),
+            };
+            match deps.tasks.start_swarm_step(&principal, req).await {
+                Ok(SwarmStepStartOutcome::Started(started)) => {
+                    insert_swarm_step(
+                        conn,
+                        run,
+                        path,
+                        &step.id,
+                        attempt,
+                        Some(json!({
+                            "swarmId": started.swarm_id.as_str(),
+                            "kickoffSeq": started.kickoff_seq,
+                            "closeOnComplete": call.close_on_complete,
+                            "keyed": keyed,
+                            "key": call.key,
+                            "prompt": call.prompt,
+                        })),
+                        Some(started.swarm_id.to_string()),
+                    )
+                    .await?;
+                }
+                Ok(SwarmStepStartOutcome::Dropped { reason }) => {
+                    insert_swarm_step(
+                        conn,
+                        run,
+                        path,
+                        &step.id,
+                        attempt,
+                        Some(json!({
+                            "closeOnComplete": call.close_on_complete,
+                            "keyed": keyed,
+                            "key": call.key,
+                            "prompt": call.prompt,
+                        })),
+                        None,
+                    )
+                    .await?;
+                    let row = workflow_steps::get(conn, &run.id, path, attempt)
+                        .await
+                        .map_err(into_problem)?
+                        .ok_or_else(|| into_problem("dropped swarm step vanished"))?;
+                    complete_step(
+                        conn,
+                        run,
+                        &row,
+                        &json!({ "dropped": true, "reason": reason }),
+                    )
+                    .await?;
+                }
+                Err(problem) => return Err(admission_error(problem)),
+            }
+        }
         StepKind::Condition { .. } => {
             insert_step(
                 conn,
@@ -2003,6 +2208,111 @@ fn workflow_session_principal(run: &WorkflowRunRow) -> Result<Principal, Problem
     workflow_principal(run)
 }
 
+fn swarm_step_principal(run: &WorkflowRunRow, row: &WorkflowStepRow) -> Result<Principal, Problem> {
+    let keyed = row
+        .input
+        .as_ref()
+        .and_then(|input| input.get("keyed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if keyed {
+        workflow_session_principal(run)
+    } else {
+        workflow_principal(run)
+    }
+}
+
+/// One `swarm` step attempt's evaluated request (SPEC-0005 Stage 3).
+struct SwarmCall {
+    key: Option<String>,
+    on_missing: daimyo_types::session::SessionMissingPolicy,
+    on_closed: daimyo_types::session::SessionClosedPolicy,
+    ttl: Option<Duration>,
+    budget_usd: Option<f64>,
+    member_turn_budget_usd: Option<f64>,
+    max_hops: Option<u32>,
+    max_members: Option<u32>,
+    max_concurrent_sessions: Option<u32>,
+    approvers: Vec<String>,
+    members: Vec<SwarmStepMemberSpec>,
+    to: Vec<String>,
+    prompt: String,
+    close_on_complete: bool,
+}
+
+fn swarm_call(
+    run_input: &Value,
+    indexed: &BTreeMap<String, WorkflowStepRow>,
+    path: &str,
+    step: &SwarmStep,
+) -> Result<SwarmCall, String> {
+    let scope = graph::scope_at(run_input, indexed, path)?;
+    let key = match &step.key {
+        Some(source) => {
+            let evaluated = graph::eval_string(source, &scope, &format!("{path}.swarm.key"))?;
+            daimyo_types::session::validate_session_key(&evaluated)
+                .map_err(|err| format!("{path}.swarm.key: {err}"))?;
+            Some(evaluated)
+        }
+        None => None,
+    };
+    let prompt_val = graph::eval_input(&step.prompt, &scope, &format!("{path}.swarm.prompt"))?;
+    let prompt = match prompt_val {
+        Value::String(text) => text,
+        other => {
+            serde_json::to_string(&other).map_err(|err| format!("{path}.swarm.prompt: {err}"))?
+        }
+    };
+    if prompt.trim().is_empty() {
+        return Err(format!("{path}.swarm.prompt evaluated to an empty string"));
+    }
+    let mut members = Vec::with_capacity(step.members.len());
+    for (index, member) in step.members.iter().enumerate() {
+        let endpoint = match &member.endpoint {
+            Some(source) => Some(graph::eval_string(
+                source,
+                &scope,
+                &format!("{path}.swarm.members[{index}].endpoint"),
+            )?),
+            None => None,
+        };
+        members.push(SwarmStepMemberSpec {
+            agent: member
+                .agent
+                .parse()
+                .map_err(|err| format!("{path}.swarm.members[{index}].agent: {err}"))?,
+            operation: member
+                .operation
+                .parse()
+                .map_err(|err| format!("{path}.swarm.members[{index}].operation: {err}"))?,
+            alias: member.alias.clone(),
+            endpoint,
+            idle_ttl: member.idle_ttl.map(|d| d.to_std()),
+            turn_budget_usd: member.turn_budget_usd,
+            warm: member.warm,
+            reply_to: member.reply_to.clone(),
+            memory: member.memory.clone(),
+        });
+    }
+    let close_on_complete = step.close_on_complete.unwrap_or(key.is_none());
+    Ok(SwarmCall {
+        key,
+        on_missing: step.on_missing.unwrap_or_default(),
+        on_closed: step.on_closed.unwrap_or_default(),
+        ttl: step.ttl.map(|d| d.to_std()),
+        budget_usd: step.budget_usd,
+        member_turn_budget_usd: step.member_turn_budget_usd,
+        max_hops: step.max_hops,
+        max_members: step.max_members,
+        max_concurrent_sessions: step.max_concurrent_sessions,
+        approvers: step.approvers.clone(),
+        members,
+        to: step.to.clone(),
+        prompt,
+        close_on_complete,
+    })
+}
+
 /// The task an `agent` step started and the endpoint it was admitted on.
 pub(crate) struct StepTask {
     pub(crate) id: String,
@@ -2038,6 +2348,7 @@ pub(crate) async fn insert_step(
             task_id,
             approval_id,
             timer_id,
+            swarm_id: None,
             endpoint,
         },
         attempt,
@@ -2054,6 +2365,52 @@ pub(crate) async fn insert_step(
         &run.id,
         path,
         step_type,
+        "running",
+        attempt,
+        None,
+        None,
+    )
+    .await
+}
+
+async fn insert_swarm_step(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    path: &str,
+    id: &str,
+    attempt: i32,
+    input: Option<Value>,
+    swarm_id: Option<String>,
+) -> Result<(), Problem> {
+    workflow_steps::insert(
+        conn,
+        &NewWorkflowStep {
+            workflow_run_id: run.id.clone(),
+            org: run.org_id.clone(),
+            step_path: path.to_owned(),
+            step_id: id.to_owned(),
+            step_type: "swarm".to_owned(),
+            input,
+            task_id: None,
+            approval_id: None,
+            timer_id: None,
+            swarm_id,
+            endpoint: None,
+        },
+        attempt,
+    )
+    .await
+    .map_err(into_problem)?;
+    let org: OrgName = run.org_id.parse().map_err(into_problem)?;
+    let project: ProjectName = run.project.parse().map_err(into_problem)?;
+    emit_step(
+        conn,
+        &org,
+        &project,
+        &run.workflow,
+        &run.id,
+        path,
+        "swarm",
         "running",
         attempt,
         None,
@@ -2252,27 +2609,42 @@ async fn cancel_children(
     Ok(children)
 }
 
-/// An agent task whose step ended without it. The task engine's cancel runs
-/// in its own transaction and wakes this workflow through the terminal hook,
-/// so it is called only after the transaction that ended the step commits.
-pub(crate) struct Orphan {
-    principal: Principal,
-    task: TaskId,
+/// External workload work whose step ended without it (or a finished ephemeral
+/// swarm that should auto-close after commit). Canceling/closing runs in its
+/// own transaction, so it executes only after the workflow advance commits.
+pub(crate) enum Orphan {
+    Task {
+        principal: Principal,
+        task: TaskId,
+    },
+    Swarm {
+        principal: Principal,
+        swarm: SwarmId,
+    },
 }
 
-/// Cancels the agent tasks of steps that ended without them (§8.5).
+/// Cancels orphaned agent tasks and closes finished/canceled ephemeral swarms.
 async fn cancel_orphans(deps: &WorkflowDeps, orphans: Vec<Orphan>) {
     for orphan in orphans {
-        if let Err(err) = deps
-            .tasks
-            .cancel_task(&orphan.principal, &orphan.task)
-            .await
-        {
-            warn!(
-                task = %orphan.task,
-                error = %err.detail.unwrap_or(err.title),
-                "workflow step task cancel failed"
-            );
+        match orphan {
+            Orphan::Task { principal, task } => {
+                if let Err(err) = deps.tasks.cancel_task(&principal, &task).await {
+                    warn!(
+                        task = %task,
+                        error = %err.detail.unwrap_or(err.title),
+                        "workflow step task cancel failed"
+                    );
+                }
+            }
+            Orphan::Swarm { principal, swarm } => {
+                if let Err(err) = deps.tasks.close_swarm_step(&principal, &swarm).await {
+                    warn!(
+                        swarm = %swarm,
+                        error = %err.detail.unwrap_or(err.title),
+                        "workflow step swarm close failed"
+                    );
+                }
+            }
         }
     }
 }

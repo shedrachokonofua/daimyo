@@ -24,7 +24,9 @@ use daimyo_types::ids::{
 use daimyo_types::jobs::JobKind;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::session::{SessionClosedPolicy, SessionState, validate_session_key};
+use daimyo_types::session::{
+    SessionClosedPolicy, SessionMissingPolicy, SessionState, validate_session_key,
+};
 use daimyo_types::swarm::{
     DEFAULT_SWARM_ITEM_LEASE_SECS, DEFAULT_SWARM_MAX_HOPS, DEFAULT_SWARM_MAX_MEMBERS,
     MAX_SWARM_ITEM_LEASE_SECS, MIN_SWARM_TURN_USD, OWNER_ALIAS, SwarmAuthorKind, SwarmEventKind,
@@ -128,6 +130,8 @@ pub struct CreateSwarmMember {
     pub reply_to: Option<String>,
     /// Request-time memory attachments for this member (refused for external agents).
     pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
+    /// Spec-declared memory mounts for this member (e.g. from a workflow `swarm` step).
+    pub declared_memory: Vec<daimyo_types::memory::MemoryMount>,
     /// Idempotency key for standalone `POST /v1/swarms/{id}/members`.
     pub idempotency_key: Option<String>,
 }
@@ -385,6 +389,23 @@ pub struct SwarmItemView {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Point-in-time snapshot of a swarm for workflow `swarm` step reconciliation
+/// (SPEC-0005 Stage 3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwarmStepSnapshotInfo {
+    /// Current lifecycle state (`open`, `closing`, `closed`).
+    pub state: SwarmState,
+    /// Whether the swarm is currently quiescent (no active turns, deliveries,
+    /// open approvals, or unexpired `in_progress` items).
+    pub quiescent: bool,
+    /// Messages addressed to `"owner"` strictly after the step's kickoff seq.
+    pub owner_messages: Vec<Value>,
+    /// Current work items in the swarm.
+    pub items: Vec<SwarmItemView>,
+    /// Settled spend accumulated by this swarm in USD.
+    pub settled_spend_usd: f64,
+}
+
 /// Control-plane operations over runtime `Swarm`s.
 pub struct Swarms {
     deps: Arc<EngineDeps>,
@@ -402,6 +423,18 @@ impl Swarms {
         &self,
         principal: &Principal,
         req: &CreateSwarm,
+    ) -> Result<SwarmView, Problem> {
+        self.create_with_missing_policy(principal, req, SessionMissingPolicy::Create)
+            .await
+    }
+
+    /// Like [`Swarms::create`], honoring `on_missing` when `req.key` is set and
+    /// no swarm currently exists for that key (used by workflow `swarm` steps).
+    pub async fn create_with_missing_policy(
+        &self,
+        principal: &Principal,
+        req: &CreateSwarm,
+        on_missing: SessionMissingPolicy,
     ) -> Result<SwarmView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
@@ -490,14 +523,20 @@ impl Swarms {
                 tx.commit().await.map_err(unavailable)?;
                 return Ok(view);
             }
-            if req.on_closed != SessionClosedPolicy::Recreate
-                && swarms::find_by_key_latest(&mut tx, &req.org, &req.project, &owner, raw_key)
+            let latest =
+                swarms::find_by_key_latest(&mut tx, &req.org, &req.project, &owner, raw_key)
                     .await
-                    .map_err(unavailable)?
-                    .is_some()
-            {
-                return Err(Problem::new(ProblemKind::Conflict)
-                    .with_detail(format!("swarm key {raw_key:?} was previously closed")));
+                    .map_err(unavailable)?;
+            if latest.is_some() {
+                if req.on_closed != SessionClosedPolicy::Recreate {
+                    return Err(Problem::new(ProblemKind::Conflict)
+                        .with_detail(format!("swarm key {raw_key:?} was previously closed"))
+                        .with_extra("code", json!("swarm_key_closed")));
+                }
+            } else if on_missing == SessionMissingPolicy::Drop {
+                return Err(Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("swarm key {raw_key:?} does not exist"))
+                    .with_extra("code", json!("swarm_key_missing")));
             }
         }
         let id = SwarmId::generate();
@@ -587,6 +626,66 @@ impl Swarms {
         let view = load_swarm_view(&mut tx, &updated).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
+    }
+
+    /// Reads an engine-internal snapshot of `id` for workflow `swarm` step
+    /// reconciliation: lifecycle state, quiescence, `to: ["owner"]` messages
+    /// strictly after `after_seq`, items, and settled spend (SPEC-0005 Stage 3).
+    pub async fn step_snapshot(
+        &self,
+        id: &SwarmId,
+        after_seq: i64,
+    ) -> Result<SwarmStepSnapshotInfo, Problem> {
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        let row = load_swarm(&mut conn, id).await?;
+        let quiescent = swarms::is_quiescent(&mut conn, id)
+            .await
+            .map_err(unavailable)?;
+        let mut owner_messages = Vec::new();
+        let mut cursor = after_seq;
+        for _ in 0..4 {
+            let batch = swarms::messages(&mut conn, id, cursor, None, 500)
+                .await
+                .map_err(unavailable)?;
+            let count = batch.len();
+            for ev in batch {
+                cursor = ev.seq;
+                let addressed_to_owner = ev
+                    .payload
+                    .get("to")
+                    .and_then(Value::as_array)
+                    .is_some_and(|to| to.iter().any(|v| v.as_str() == Some(OWNER_ALIAS)));
+                if addressed_to_owner {
+                    owner_messages.push(json!({
+                        "seq": ev.seq,
+                        "from": ev.actor,
+                        "authorKind": ev.author_kind.as_str(),
+                        "authorPrincipal": ev.author_principal,
+                        "body": ev.payload.get("body").cloned().unwrap_or(Value::Null),
+                        "correlationId": ev.payload.get("correlationId").cloned().unwrap_or(Value::Null),
+                        "metadata": ev.payload.get("metadata").cloned().unwrap_or_else(|| json!({})),
+                        "createdAt": ev.created_at,
+                    }));
+                }
+            }
+            if count < 500 {
+                break;
+            }
+        }
+        let item_rows = swarms::list_items(&mut conn, id, None, None)
+            .await
+            .map_err(unavailable)?;
+        let items = item_rows
+            .iter()
+            .map(item_view_of)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(SwarmStepSnapshotInfo {
+            state: row.state,
+            quiescent,
+            owner_messages,
+            items,
+            settled_spend_usd: row.settled_spend_usd,
+        })
     }
 
     /// Reads one swarm and its member roster.
@@ -2106,10 +2205,23 @@ async fn insert_member_in_tx(
     .await?
     .or_deny()?;
 
-    crate::memory::check_external_memory(compiled.trust, !req.memory.is_empty())?;
-    let attached =
+    crate::memory::check_external_memory(
+        compiled.trust,
+        !req.memory.is_empty() || !req.declared_memory.is_empty(),
+    )?;
+    let mut attached =
         crate::memory::authorize_attachments(deps, principal, &org, &project, &req.memory, None)
             .await?;
+    let declared =
+        crate::memory::resolve_declared(deps, &org, &project, &req.declared_memory).await?;
+    for mount in declared {
+        if !attached
+            .iter()
+            .any(|existing| existing.store == mount.store)
+        {
+            attached.push(mount);
+        }
+    }
 
     let idle = req
         .idle_ttl

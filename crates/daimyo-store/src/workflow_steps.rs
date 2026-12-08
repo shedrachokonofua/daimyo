@@ -101,6 +101,8 @@ pub struct WorkflowStepRow {
     pub approval_id: Option<String>,
     /// The timer created by a `timer` step, if any.
     pub timer_id: Option<String>,
+    /// The runtime swarm created or awaited by a `swarm` step, if any.
+    pub swarm_id: Option<String>,
     /// When the attempt started.
     pub started_at: DateTime<Utc>,
     /// When the attempt reached a terminal state.
@@ -127,6 +129,7 @@ macro_rules! workflow_step_row {
             task_id: row.task_id,
             approval_id: row.approval_id,
             timer_id: row.timer_id,
+            swarm_id: row.swarm_id,
             started_at: row.started_at,
             ended_at: row.ended_at,
             updated_at: row.updated_at,
@@ -155,6 +158,8 @@ pub struct NewWorkflowStep {
     pub approval_id: Option<String>,
     /// The timer created by a `timer` step, if any.
     pub timer_id: Option<String>,
+    /// The runtime swarm created or awaited by a `swarm` step, if any.
+    pub swarm_id: Option<String>,
     /// The endpoint an `agent` step's task was admitted on (§15.3).
     pub endpoint: Option<String>,
 }
@@ -168,9 +173,9 @@ pub async fn insert(conn: &mut PgConnection, step: &NewWorkflowStep, attempt: i3
         r#"
         INSERT INTO workflow_steps (
             workflow_run_id, org_id, step_path, step_id, step_type, state,
-            attempt, input, task_id, approval_id, timer_id, endpoint
+            attempt, input, task_id, approval_id, timer_id, swarm_id, endpoint
         )
-        VALUES ($1, $2, $3, $4, $5, 'running', $6, $7, $8, $9, $10, $11)
+        VALUES ($1, $2, $3, $4, $5, 'running', $6, $7, $8, $9, $10, $11, $12)
         "#,
         step.workflow_run_id,
         step.org,
@@ -182,6 +187,7 @@ pub async fn insert(conn: &mut PgConnection, step: &NewWorkflowStep, attempt: i3
         step.task_id,
         step.approval_id,
         step.timer_id,
+        step.swarm_id,
         step.endpoint
     )
     .execute(conn)
@@ -289,7 +295,7 @@ pub async fn get(
         r#"
         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
                attempt, input, output, error, task_id, approval_id, timer_id,
-               started_at, ended_at, updated_at
+               swarm_id, started_at, ended_at, updated_at
         FROM workflow_steps
         WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3
         "#,
@@ -311,7 +317,7 @@ pub async fn list_by_run(
         r#"
         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
                attempt, input, output, error, task_id, approval_id, timer_id,
-               started_at, ended_at, updated_at
+               swarm_id, started_at, ended_at, updated_at
         FROM workflow_steps
         WHERE workflow_run_id = $1
         ORDER BY step_path, attempt
@@ -397,7 +403,7 @@ pub async fn cancel_running(
         WHERE workflow_run_id = $1 AND state IN ('running', 'pending')
         RETURNING workflow_run_id, org_id, step_path, step_id, step_type, state,
                   attempt, input, output, error, task_id, approval_id, timer_id,
-                  started_at, ended_at, updated_at
+                  swarm_id, started_at, ended_at, updated_at
         "#,
         workflow_run_id,
         error
@@ -444,7 +450,7 @@ pub async fn find_by_task(
         r#"
         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
                attempt, input, output, error, task_id, approval_id, timer_id,
-               started_at, ended_at, updated_at
+               swarm_id, started_at, ended_at, updated_at
         FROM workflow_steps
         WHERE task_id = $1 AND state = 'running'
         ORDER BY attempt DESC
@@ -466,7 +472,7 @@ pub async fn find_child_workflow(
         r#"
         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
                attempt, input, output, error, task_id, approval_id, timer_id,
-               started_at, ended_at, updated_at
+               swarm_id, started_at, ended_at, updated_at
         FROM workflow_steps
         WHERE step_type = 'workflow' AND state = 'running'
           AND input->>'child' = $1
@@ -490,9 +496,50 @@ pub async fn list_running_with_tasks(conn: &mut PgConnection) -> Result<Vec<Work
         r#"
         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
                attempt, input, output, error, task_id, approval_id, timer_id,
-               started_at, ended_at, updated_at
+               swarm_id, started_at, ended_at, updated_at
         FROM workflow_steps
         WHERE step_type IN ('agent', 'script') AND state = 'running' AND task_id IS NOT NULL
+        "#
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| workflow_step_row!(row))
+        .collect()
+}
+
+/// Lists running `swarm` step attempts awaiting `swarm_id` (SPEC-0005 Stage 3).
+pub async fn find_running_by_swarm(
+    conn: &mut PgConnection,
+    swarm_id: &str,
+) -> Result<Vec<WorkflowStepRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
+               attempt, input, output, error, task_id, approval_id, timer_id,
+               swarm_id, started_at, ended_at, updated_at
+        FROM workflow_steps
+        WHERE swarm_id = $1 AND state = 'running'
+        "#,
+        swarm_id
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| workflow_step_row!(row))
+        .collect()
+}
+
+/// Lists all running `swarm` step attempts across orgs for periodic crash-recovery
+/// reconciliation (SPEC-0005 Stage 3).
+pub async fn list_running_with_swarms(conn: &mut PgConnection) -> Result<Vec<WorkflowStepRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
+               attempt, input, output, error, task_id, approval_id, timer_id,
+               swarm_id, started_at, ended_at, updated_at
+        FROM workflow_steps
+        WHERE step_type = 'swarm' AND state = 'running' AND swarm_id IS NOT NULL
         "#
     )
     .fetch_all(conn)

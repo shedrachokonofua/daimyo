@@ -10,8 +10,8 @@ use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
 use crate::{
     AgentsAction, ApprovalsAction, AttestationsAction, AuditAction, BundlesAction, FilesAction,
-    MemoryAction, ProjectsAction, SandboxAction, SchedulesAction, SessionsAction, TasksAction,
-    WorkflowsAction,
+    MemoryAction, ProjectsAction, SandboxAction, SchedulesAction, SessionAlarmsAction,
+    SessionsAction, SwarmsAction, TasksAction, WorkflowsAction,
 };
 
 /// An agent as the API returns it.
@@ -661,6 +661,27 @@ struct SessionDoc {
     owner: String,
     #[serde(rename = "nextTurn")]
     next_turn: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+}
+
+/// One pending session alarm returned by `/v1/sessions/{id}/alarms`.
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionAlarmDoc {
+    id: String,
+    session_id: String,
+    due_at: String,
+    message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payload: Option<Value>,
+    created_at: String,
+}
+
+/// Envelope returned by `GET /v1/sessions/{id}/alarms`.
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct SessionAlarmListDoc {
+    items: Vec<SessionAlarmDoc>,
 }
 
 /// A turn as the messages route returns it.
@@ -691,13 +712,43 @@ pub async fn chat(
     field: Option<String>,
     format: Format,
 ) -> Result<ExitCode> {
-    chat_from(
+    chat_with_key(
         client,
         target,
         session,
         idle_ttl,
         max_lifetime,
         field,
+        None,
+        None,
+        format,
+    )
+    .await
+}
+
+/// Like [`chat`], with optional `--key` and `--on-closed` for keyed sessions
+/// (SPEC-0005 Stage 2).
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_with_key(
+    client: &Client,
+    target: &str,
+    session: Option<String>,
+    idle_ttl: Option<String>,
+    max_lifetime: Option<String>,
+    field: Option<String>,
+    key: Option<String>,
+    on_closed: Option<String>,
+    format: Format,
+) -> Result<ExitCode> {
+    chat_from_keyed(
+        client,
+        target,
+        session,
+        idle_ttl,
+        max_lifetime,
+        field,
+        key,
+        on_closed,
         format,
         tokio::io::stdin(),
     )
@@ -713,6 +764,34 @@ pub async fn chat_from(
     idle_ttl: Option<String>,
     max_lifetime: Option<String>,
     field: Option<String>,
+    format: Format,
+    reader: impl tokio::io::AsyncRead + Unpin,
+) -> Result<ExitCode> {
+    chat_from_keyed(
+        client,
+        target,
+        session,
+        idle_ttl,
+        max_lifetime,
+        field,
+        None,
+        None,
+        format,
+        reader,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn chat_from_keyed(
+    client: &Client,
+    target: &str,
+    session: Option<String>,
+    idle_ttl: Option<String>,
+    max_lifetime: Option<String>,
+    field: Option<String>,
+    key: Option<String>,
+    on_closed: Option<String>,
     format: Format,
     reader: impl tokio::io::AsyncRead + Unpin,
 ) -> Result<ExitCode> {
@@ -732,14 +811,20 @@ pub async fn chat_from(
     let session = match session {
         Some(session) => session,
         None => {
+            let mut body = serde_json::Map::new();
+            body.insert("operation".to_owned(), json!(operation));
+            body.insert("idleTtl".to_owned(), json!(idle_ttl));
+            body.insert("maxLifetime".to_owned(), json!(max_lifetime));
+            if let Some(key) = key {
+                body.insert("key".to_owned(), json!(key));
+            }
+            if let Some(on_closed) = on_closed {
+                body.insert("onClosed".to_owned(), json!(on_closed));
+            }
             let created: SessionDoc = client
                 .post_with_key(
                     &format!("/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions"),
-                    Some(&json!({
-                        "operation": operation,
-                        "idleTtl": idle_ttl,
-                        "maxLifetime": max_lifetime,
-                    })),
+                    Some(&Value::Object(body)),
                     &ulid::Ulid::generate().to_string(),
                 )
                 .await?;
@@ -940,19 +1025,29 @@ pub async fn sessions(
             org: action,
             agent,
             state,
+            key,
             forked_from,
             limit,
         } => {
             let org = crate::resolve_org(action, org)?;
-            let mut query = format!("/v1/sessions?org={org}&limit={limit}");
+            let mut query = format!(
+                "/v1/sessions?org={}&limit={limit}",
+                url_encode_component(&org)
+            );
             if let Some(agent) = agent {
-                query.push_str(&format!("&agent={agent}"));
+                query.push_str(&format!("&agent={}", url_encode_component(&agent)));
             }
             if let Some(state) = state {
-                query.push_str(&format!("&state={state}"));
+                query.push_str(&format!("&state={}", url_encode_component(&state)));
+            }
+            if let Some(key) = key {
+                query.push_str(&format!("&key={}", url_encode_component(&key)));
             }
             if let Some(forked_from) = forked_from {
-                query.push_str(&format!("&forkedFrom={forked_from}"));
+                query.push_str(&format!(
+                    "&forkedFrom={}",
+                    url_encode_component(&forked_from)
+                ));
             }
             let page: Page<SessionDoc> = client.get(&query).await?;
             print(
@@ -963,9 +1058,59 @@ pub async fn sessions(
                     ("OPERATION", |s: &SessionDoc| s.operation.clone()),
                     ("STATE", |s: &SessionDoc| s.state.clone()),
                     ("TURN", |s: &SessionDoc| s.next_turn.to_string()),
+                    ("KEY", |s: &SessionDoc| {
+                        s.key.clone().unwrap_or_else(|| "-".to_owned())
+                    }),
                 ],
                 format,
             );
+        }
+        SessionsAction::Create {
+            target,
+            key,
+            on_closed,
+            endpoint,
+            idle_ttl,
+            max_lifetime,
+            message,
+            idempotency_key,
+        } => {
+            let (org, project, agent, operation) = parse_target(&target)?;
+            let mut body = serde_json::Map::new();
+            body.insert("operation".to_owned(), json!(operation));
+            if let Some(endpoint) = endpoint {
+                body.insert("endpoint".to_owned(), json!(endpoint));
+            }
+            if let Some(idle_ttl) = idle_ttl {
+                body.insert("idleTtl".to_owned(), json!(idle_ttl));
+            }
+            if let Some(max_lifetime) = max_lifetime {
+                body.insert("maxLifetime".to_owned(), json!(max_lifetime));
+            }
+            if let Some(key) = key {
+                body.insert("key".to_owned(), json!(key));
+            }
+            if let Some(on_closed) = on_closed {
+                body.insert("onClosed".to_owned(), json!(on_closed));
+            }
+            if let Some(raw_msg) = message {
+                let parsed: Value =
+                    serde_json::from_str(&raw_msg).context("--message is not valid JSON")?;
+                body.insert("message".to_owned(), parsed);
+            }
+            let idem = idempotency_key.unwrap_or_else(|| ulid::Ulid::generate().to_string());
+            let created: SessionDoc = client
+                .post_with_key(
+                    &format!("/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions"),
+                    Some(&Value::Object(body)),
+                    &idem,
+                )
+                .await?;
+            if format == Format::Json {
+                print_json(&created, format);
+            } else {
+                println!("session {} is {}", created.id, created.state);
+            }
         }
         SessionsAction::Get { id } => {
             let session: SessionDoc = client.get(&format!("/v1/sessions/{id}")).await?;
@@ -1037,6 +1182,66 @@ pub async fn sessions(
                 println!("rewound {id} to turn {to_turn}");
             }
         }
+        SessionsAction::Alarms { action } => match action {
+            SessionAlarmsAction::Ls { id } => {
+                let list: SessionAlarmListDoc =
+                    client.get(&format!("/v1/sessions/{id}/alarms")).await?;
+                print(
+                    &Page::from_items(list.items),
+                    &[
+                        ("ID", |a: &SessionAlarmDoc| a.id.clone()),
+                        ("DUE", |a: &SessionAlarmDoc| a.due_at.clone()),
+                        ("MESSAGE", |a: &SessionAlarmDoc| truncate(&a.message, 60)),
+                    ],
+                    format,
+                );
+            }
+            SessionAlarmsAction::Set {
+                id,
+                message,
+                delay_seconds,
+                fire_at,
+                payload,
+            } => {
+                if delay_seconds.is_none() && fire_at.is_none() {
+                    bail!("pass either --delay-seconds or --fire-at");
+                }
+                let mut body = serde_json::Map::new();
+                body.insert("message".to_owned(), json!(message));
+                if let Some(delay) = delay_seconds {
+                    body.insert("delaySeconds".to_owned(), json!(delay));
+                }
+                if let Some(fire_at) = fire_at {
+                    body.insert("fireAt".to_owned(), json!(fire_at));
+                }
+                if let Some(raw_payload) = payload {
+                    let parsed: Value = serde_json::from_str(&raw_payload)
+                        .context("--payload is not valid JSON")?;
+                    body.insert("payload".to_owned(), parsed);
+                }
+                let alarm: SessionAlarmDoc = client
+                    .post(
+                        &format!("/v1/sessions/{id}/alarms"),
+                        Some(&Value::Object(body)),
+                    )
+                    .await?;
+                if format == Format::Json {
+                    print_json(&alarm, format);
+                } else {
+                    println!("alarm {} scheduled for {}", alarm.id, alarm.due_at);
+                }
+            }
+            SessionAlarmsAction::Cancel { id, alarm_id } => {
+                client
+                    .delete(&format!("/v1/sessions/{id}/alarms/{alarm_id}"))
+                    .await?;
+                if format == Format::Json {
+                    print_json(&json!({"id": alarm_id, "canceled": true}), format);
+                } else {
+                    println!("alarm {alarm_id} canceled");
+                }
+            }
+        },
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1900,6 +2105,20 @@ pub fn split_sandbox_path(spec: &str) -> Result<(Option<String>, Option<String>)
     Ok((Some(id.to_owned()), Some(relative)))
 }
 
+/// Percent-encodes a single URL path segment or query parameter value.
+fn url_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 /// Percent-encodes a file or archive path for a query string or URL segment.
 fn url_encode(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
@@ -2747,6 +2966,662 @@ pub async fn memory(
                 )
                 .await?;
             print_json(&reports, format);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One swarm member returned by `/v1/swarms/{id}/members` or embedded in `SwarmDoc`.
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SwarmMemberDoc {
+    alias: String,
+    session_id: String,
+    agent: String,
+    operation: String,
+    revision: String,
+    state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_budget_usd: Option<f64>,
+    created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_at: Option<String>,
+}
+
+/// One runtime swarm returned by `/v1/swarms/{id}` or `/v1/orgs/{org}/projects/{project}/swarms`.
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SwarmDoc {
+    id: String,
+    org: String,
+    project: String,
+    owner: String,
+    state: String,
+    ttl: i64,
+    expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budget_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member_turn_budget_usd: Option<f64>,
+    settled_spend_usd: f64,
+    reserved_spend_usd: f64,
+    max_hops: u32,
+    max_members: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_concurrent_sessions: Option<u32>,
+    #[serde(default)]
+    approvers: Vec<String>,
+    #[serde(default)]
+    metadata: Value,
+    seq: i64,
+    created_at: String,
+    updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    #[serde(default)]
+    members: Vec<SwarmMemberDoc>,
+}
+
+/// One durable swarm event returned by messages / recent events / SSE.
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SwarmEventDoc {
+    swarm_id: String,
+    seq: i64,
+    kind: String,
+    actor: String,
+    author_kind: String,
+    author_principal: String,
+    payload: Value,
+    created_at: String,
+}
+
+/// One work item returned by `/v1/swarms/{id}/items`.
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SwarmItemDoc {
+    id: String,
+    swarm_id: String,
+    title: String,
+    #[serde(default)]
+    description: String,
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assignee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease_expires_at: Option<String>,
+    created_by: String,
+    #[serde(default)]
+    blocked_by: Vec<String>,
+    wake_on_unblock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(default)]
+    metadata: Value,
+    version: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+/// Parses `--member <agent>.<operation>[:<alias>][:warm]` into a JSON member spec.
+pub fn parse_swarm_member_spec(raw: &str) -> Result<Value> {
+    let mut parts = raw.split(':');
+    let target = parts.next().unwrap_or("");
+    let (agent, operation) = target
+        .split_once('.')
+        .filter(|(a, o)| !a.is_empty() && !o.is_empty())
+        .with_context(|| {
+            format!("--member {raw:?} must start with <agent>.<operation>[:<alias>][:warm]")
+        })?;
+    let mut alias: Option<String> = None;
+    let mut warm = false;
+    for part in parts {
+        if part == "warm" {
+            warm = true;
+        } else if !part.is_empty() && alias.is_none() {
+            alias = Some(part.to_owned());
+        } else {
+            bail!("unexpected segment {part:?} in --member {raw:?}");
+        }
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("agent".to_owned(), json!(agent));
+    obj.insert("operation".to_owned(), json!(operation));
+    if let Some(alias) = alias {
+        obj.insert("alias".to_owned(), json!(alias));
+    }
+    if warm {
+        obj.insert("warm".to_owned(), json!(true));
+    }
+    Ok(Value::Object(obj))
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    let single: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if single.chars().count() <= max_chars {
+        return single;
+    }
+    let prefix: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+fn print_swarm_event(ev: &SwarmEventDoc, format: Format) {
+    if format == Format::Json {
+        println!("{}", serde_json::to_string(ev).unwrap_or_default());
+        return;
+    }
+    let detail = match ev.kind.as_str() {
+        "swarm.message" => {
+            let to = ev
+                .payload
+                .get("to")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            let body = ev.payload.get("body").and_then(Value::as_str).unwrap_or("");
+            format!("to=[{to}] {}", truncate(body, 120))
+        }
+        "swarm.state" => {
+            let state = ev
+                .payload
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let reason = ev.payload.get("reason").and_then(Value::as_str);
+            match reason {
+                Some(reason) => format!("state={state} reason={reason}"),
+                None => format!("state={state}"),
+            }
+        }
+        "swarm.member" => {
+            let action = ev
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let alias = ev
+                .payload
+                .get("alias")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            format!("{action} alias={alias}")
+        }
+        "swarm.item" => {
+            let action = ev
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let title = ev
+                .payload
+                .get("item")
+                .and_then(|i| i.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("{action} {}", truncate(title, 80))
+        }
+        "swarm.idle" => "quiescent".to_owned(),
+        _ => truncate(&ev.payload.to_string(), 120),
+    };
+    println!(
+        "#{} {} [{} ({})] {}",
+        ev.seq, ev.kind, ev.actor, ev.author_kind, detail
+    );
+}
+
+/// Create, inspect, message, manage items on, and stream runtime swarms (SPEC-0005).
+pub async fn swarms(
+    client: &Client,
+    action: SwarmsAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
+    match action {
+        SwarmsAction::Create {
+            org: action_org,
+            project,
+            file,
+            key,
+            on_closed,
+            ttl,
+            budget_usd,
+            member_turn_budget_usd,
+            max_hops,
+            max_members,
+            max_concurrent_sessions,
+            approver,
+            member,
+            idempotency_key,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            let mut body = match file {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path)
+                        .with_context(|| format!("could not read {}", path.display()))?;
+                    let parsed: Value = serde_yaml::from_str(&text)
+                        .with_context(|| format!("{} is not valid JSON/YAML", path.display()))?;
+                    match parsed {
+                        Value::Object(map) => map,
+                        _ => bail!("{} must contain a JSON/YAML object", path.display()),
+                    }
+                }
+                None => serde_json::Map::new(),
+            };
+            if let Some(key) = key {
+                body.insert("key".to_owned(), json!(key));
+            }
+            if let Some(on_closed) = on_closed {
+                body.insert("onClosed".to_owned(), json!(on_closed));
+            }
+            if let Some(ttl) = ttl {
+                body.insert("ttl".to_owned(), json!(ttl));
+            }
+            if let Some(budget) = budget_usd {
+                body.insert("budgetUsd".to_owned(), json!(budget));
+            }
+            if let Some(turn_budget) = member_turn_budget_usd {
+                body.insert("memberTurnBudgetUsd".to_owned(), json!(turn_budget));
+            }
+            if let Some(max_hops) = max_hops {
+                body.insert("maxHops".to_owned(), json!(max_hops));
+            }
+            if let Some(max_members) = max_members {
+                body.insert("maxMembers".to_owned(), json!(max_members));
+            }
+            if let Some(cap) = max_concurrent_sessions {
+                body.insert("maxConcurrentSessions".to_owned(), json!(cap));
+            }
+            if !approver.is_empty() {
+                body.insert("approvers".to_owned(), json!(approver));
+            }
+            if !member.is_empty() {
+                let mut members = match body.remove("members") {
+                    Some(Value::Array(existing)) => existing,
+                    _ => Vec::new(),
+                };
+                for spec in member {
+                    members.push(parse_swarm_member_spec(&spec)?);
+                }
+                body.insert("members".to_owned(), Value::Array(members));
+            }
+            let idem = idempotency_key.unwrap_or_else(|| ulid::Ulid::generate().to_string());
+            let path = format!(
+                "/v1/orgs/{}/projects/{}/swarms",
+                url_encode_component(&org),
+                url_encode_component(&project)
+            );
+            let created: SwarmDoc = client
+                .post_with_key(&path, Some(&Value::Object(body)), &idem)
+                .await?;
+            if format == Format::Json {
+                print_json(&created, format);
+            } else {
+                println!(
+                    "swarm {} is {} ({} members)",
+                    created.id,
+                    created.state,
+                    created.members.len()
+                );
+            }
+        }
+        SwarmsAction::Ls {
+            org: action_org,
+            project,
+            state,
+            key,
+            limit,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            let mut query = format!(
+                "/v1/orgs/{}/projects/{}/swarms?limit={limit}",
+                url_encode_component(&org),
+                url_encode_component(&project)
+            );
+            if let Some(state) = state {
+                query.push_str(&format!("&state={}", url_encode_component(&state)));
+            }
+            if let Some(key) = key {
+                query.push_str(&format!("&key={}", url_encode_component(&key)));
+            }
+            let page: Page<SwarmDoc> = client.get(&query).await?;
+            print(
+                &Page::from_items(page.items),
+                &[
+                    ("ID", |s: &SwarmDoc| s.id.clone()),
+                    ("STATE", |s: &SwarmDoc| s.state.clone()),
+                    ("MEMBERS", |s: &SwarmDoc| s.members.len().to_string()),
+                    ("SPEND", |s: &SwarmDoc| {
+                        format!("${:.4}", s.settled_spend_usd)
+                    }),
+                    ("KEY", |s: &SwarmDoc| {
+                        s.key.clone().unwrap_or_else(|| "-".to_owned())
+                    }),
+                ],
+                format,
+            );
+        }
+        SwarmsAction::Get { id } => {
+            let swarm: SwarmDoc = client.get(&format!("/v1/swarms/{id}")).await?;
+            print_json(&swarm, format);
+        }
+        SwarmsAction::Close { id } => {
+            let closed: SwarmDoc = client.post(&format!("/v1/swarms/{id}:close"), None).await?;
+            if format == Format::Json {
+                print_json(&closed, format);
+            } else {
+                println!("swarm {} is {}", closed.id, closed.state);
+            }
+        }
+        SwarmsAction::Members { id } => {
+            let members: Vec<SwarmMemberDoc> =
+                client.get(&format!("/v1/swarms/{id}/members")).await?;
+            print(
+                &Page::from_items(members),
+                &[
+                    ("ALIAS", |m: &SwarmMemberDoc| m.alias.clone()),
+                    ("AGENT", |m: &SwarmMemberDoc| m.agent.clone()),
+                    ("OPERATION", |m: &SwarmMemberDoc| m.operation.clone()),
+                    ("STATE", |m: &SwarmMemberDoc| m.state.clone()),
+                    ("SESSION", |m: &SwarmMemberDoc| m.session_id.clone()),
+                ],
+                format,
+            );
+        }
+        SwarmsAction::AddMember {
+            id,
+            target,
+            alias,
+            endpoint,
+            idle_ttl,
+            turn_budget_usd,
+            warm,
+            reply_to,
+            idempotency_key,
+        } => {
+            let (agent, operation) = target
+                .split_once('.')
+                .filter(|(a, o)| !a.is_empty() && !o.is_empty())
+                .with_context(|| format!("target {target:?} must be <agent>.<operation>"))?;
+            let mut body = serde_json::Map::new();
+            body.insert("agent".to_owned(), json!(agent));
+            body.insert("operation".to_owned(), json!(operation));
+            if let Some(alias) = alias {
+                body.insert("alias".to_owned(), json!(alias));
+            }
+            if let Some(endpoint) = endpoint {
+                body.insert("endpoint".to_owned(), json!(endpoint));
+            }
+            if let Some(idle_ttl) = idle_ttl {
+                body.insert("idleTtl".to_owned(), json!(idle_ttl));
+            }
+            if let Some(usd) = turn_budget_usd {
+                body.insert("turnBudgetUsd".to_owned(), json!(usd));
+            }
+            if warm {
+                body.insert("warm".to_owned(), json!(true));
+            }
+            if let Some(reply_to) = reply_to {
+                body.insert("replyTo".to_owned(), json!(reply_to));
+            }
+            let idem = idempotency_key.unwrap_or_else(|| ulid::Ulid::generate().to_string());
+            let member: SwarmMemberDoc = client
+                .post_with_key(
+                    &format!("/v1/swarms/{id}/members"),
+                    Some(&Value::Object(body)),
+                    &idem,
+                )
+                .await?;
+            if format == Format::Json {
+                print_json(&member, format);
+            } else {
+                println!(
+                    "member {} ({}) added to {id} [{}]",
+                    member.alias, member.session_id, member.state
+                );
+            }
+        }
+        SwarmsAction::RemoveMember { id, alias } => {
+            let removed: SwarmMemberDoc = client
+                .delete_json(&format!(
+                    "/v1/swarms/{id}/members/{}",
+                    url_encode_component(&alias)
+                ))
+                .await?;
+            if format == Format::Json {
+                print_json(&removed, format);
+            } else {
+                println!(
+                    "member {} ({}) is {}",
+                    removed.alias, removed.session_id, removed.state
+                );
+            }
+        }
+        SwarmsAction::Post {
+            id,
+            body,
+            to,
+            correlation_id,
+            steer,
+            idempotency_key,
+        } => {
+            let mut payload = serde_json::Map::new();
+            payload.insert("to".to_owned(), json!(to));
+            payload.insert("body".to_owned(), json!(body));
+            if let Some(cid) = correlation_id {
+                payload.insert("correlationId".to_owned(), json!(cid));
+            }
+            if steer {
+                payload.insert("steer".to_owned(), json!(true));
+            }
+            let idem = idempotency_key.unwrap_or_else(|| ulid::Ulid::generate().to_string());
+            let result: Value = client
+                .post_with_key(
+                    &format!("/v1/swarms/{id}/messages"),
+                    Some(&Value::Object(payload)),
+                    &idem,
+                )
+                .await?;
+            if format == Format::Json {
+                print_json(&result, format);
+            } else {
+                let seq = result.get("seq").and_then(Value::as_i64).unwrap_or(0);
+                let deliveries = result
+                    .get("deliveries")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                println!("posted message #{seq} ({deliveries} deliveries)");
+            }
+        }
+        SwarmsAction::Messages {
+            id,
+            after,
+            from,
+            limit,
+        } => {
+            let mut query = format!("/v1/swarms/{id}/messages?limit={limit}");
+            if let Some(after) = after {
+                query.push_str(&format!("&after={after}"));
+            }
+            if let Some(from) = from {
+                query.push_str(&format!("&from={}", url_encode_component(&from)));
+            }
+            let events: Vec<SwarmEventDoc> = client.get(&query).await?;
+            if format == Format::Json {
+                print_json(&events, format);
+            } else if events.is_empty() {
+                println!("(no results)");
+            } else {
+                for ev in &events {
+                    print_swarm_event(ev, format);
+                }
+            }
+        }
+        SwarmsAction::Items {
+            id,
+            status,
+            assignee,
+        } => {
+            let mut query = format!("/v1/swarms/{id}/items");
+            let mut sep = '?';
+            if let Some(status) = status {
+                query.push_str(&format!("{sep}status={}", url_encode_component(&status)));
+                sep = '&';
+            }
+            if let Some(assignee) = assignee {
+                query.push_str(&format!(
+                    "{sep}assignee={}",
+                    url_encode_component(&assignee)
+                ));
+            }
+            let items: Vec<SwarmItemDoc> = client.get(&query).await?;
+            print(
+                &Page::from_items(items),
+                &[
+                    ("ID", |i: &SwarmItemDoc| i.id.clone()),
+                    ("STATUS", |i: &SwarmItemDoc| i.status.clone()),
+                    ("VER", |i: &SwarmItemDoc| i.version.to_string()),
+                    ("ASSIGNEE", |i: &SwarmItemDoc| {
+                        i.assignee.clone().unwrap_or_else(|| "-".to_owned())
+                    }),
+                    ("TITLE", |i: &SwarmItemDoc| truncate(&i.title, 60)),
+                ],
+                format,
+            );
+        }
+        SwarmsAction::ItemCreate {
+            id,
+            title,
+            description,
+            assignee,
+            blocked_by,
+            no_wake_on_unblock,
+        } => {
+            let mut body = serde_json::Map::new();
+            body.insert("title".to_owned(), json!(title));
+            if !description.is_empty() {
+                body.insert("description".to_owned(), json!(description));
+            }
+            if let Some(assignee) = assignee {
+                body.insert("assignee".to_owned(), json!(assignee));
+            }
+            if !blocked_by.is_empty() {
+                body.insert("blockedBy".to_owned(), json!(blocked_by));
+            }
+            if no_wake_on_unblock {
+                body.insert("wakeOnUnblock".to_owned(), json!(false));
+            }
+            let item: SwarmItemDoc = client
+                .post(
+                    &format!("/v1/swarms/{id}/items"),
+                    Some(&Value::Object(body)),
+                )
+                .await?;
+            if format == Format::Json {
+                print_json(&item, format);
+            } else {
+                println!(
+                    "item {} created ({}, v{})",
+                    item.id, item.status, item.version
+                );
+            }
+        }
+        SwarmsAction::ItemUpdate {
+            id,
+            item_id,
+            version,
+            title,
+            description,
+            status,
+            assignee,
+            unassign,
+            lease_ttl,
+            result,
+        } => {
+            let mut body = serde_json::Map::new();
+            body.insert("version".to_owned(), json!(version));
+            if let Some(title) = title {
+                body.insert("title".to_owned(), json!(title));
+            }
+            if let Some(description) = description {
+                body.insert("description".to_owned(), json!(description));
+            }
+            if let Some(status) = status {
+                body.insert("status".to_owned(), json!(status));
+            }
+            if unassign {
+                body.insert("assignee".to_owned(), Value::Null);
+            } else if let Some(assignee) = assignee {
+                body.insert("assignee".to_owned(), json!(assignee));
+            }
+            if let Some(lease_ttl) = lease_ttl {
+                body.insert("leaseTtl".to_owned(), json!(lease_ttl));
+            }
+            if let Some(raw_result) = result {
+                let parsed: Value =
+                    serde_json::from_str(&raw_result).context("--result is not valid JSON")?;
+                body.insert("result".to_owned(), parsed);
+            }
+            let item: SwarmItemDoc = client
+                .patch(
+                    &format!("/v1/swarms/{id}/items/{item_id}"),
+                    &Value::Object(body),
+                )
+                .await?;
+            if format == Format::Json {
+                print_json(&item, format);
+            } else {
+                println!(
+                    "item {} updated ({}, v{})",
+                    item.id, item.status, item.version
+                );
+            }
+        }
+        SwarmsAction::Events {
+            id,
+            after,
+            limit,
+            follow,
+        } => {
+            if follow {
+                let path = format!("/v1/swarms/{id}/events");
+                client
+                    .follow(&path, after, |_seq, event_type, data| {
+                        if let Ok(ev) = serde_json::from_value::<SwarmEventDoc>(data.clone()) {
+                            print_swarm_event(&ev, format);
+                        } else if format == Format::Json {
+                            println!("{}", serde_json::to_string(data).unwrap_or_default());
+                        } else {
+                            println!("{event_type} {data}");
+                        }
+                        client::swarm_frame_is_terminal(event_type, data)
+                    })
+                    .await?;
+            } else {
+                let events: Vec<SwarmEventDoc> = client
+                    .get(&format!("/v1/swarms/{id}/events/recent?limit={limit}"))
+                    .await?;
+                if format == Format::Json {
+                    print_json(&events, format);
+                } else if events.is_empty() {
+                    println!("(no results)");
+                } else {
+                    for ev in &events {
+                        print_swarm_event(ev, format);
+                    }
+                }
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,\n               attempt, input, output, error, task_id, approval_id, timer_id,\n               started_at, ended_at, updated_at\n        FROM workflow_steps\n        WHERE step_type IN ('agent', 'script') AND state = 'running' AND task_id IS NOT NULL\n        ",
+  "query": "\n        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,\n               attempt, input, output, error, task_id, approval_id, timer_id,\n               swarm_id, started_at, ended_at, updated_at\n        FROM workflow_steps\n        WHERE workflow_run_id = $1\n        ORDER BY step_path, attempt\n        ",
   "describe": {
     "columns": [
       {
@@ -148,6 +148,17 @@
       },
       {
         "ordinal": 13,
+        "name": "swarm_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "swarm_id"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
         "name": "started_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -158,7 +169,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "ended_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -169,7 +180,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 16,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -181,7 +192,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Text"
+      ]
     },
     "nullable": [
       false,
@@ -197,10 +210,11 @@
       true,
       true,
       true,
+      true,
       false,
       true,
       false
     ]
   },
-  "hash": "089cb118f3980eba9c50ed6597b070cda99d1f0c96142f050f627ae3a419b4cc"
+  "hash": "d6952db92f19cf9f1aab0dcd74f47cf4dbffdf33524dc6ae3ef223a1dc9b924c"
 }

@@ -96,20 +96,27 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             idle_ttl,
             max_lifetime,
             field,
+            key,
+            on_closed,
         } => {
-            daimyoctl::commands::chat(
+            daimyoctl::commands::chat_with_key(
                 &client,
                 &target,
                 session,
                 idle_ttl,
                 max_lifetime,
                 field,
+                key,
+                on_closed,
                 format,
             )
             .await
         }
         Command::Sessions { action } => {
             daimyoctl::commands::sessions(&client, action, org, format).await
+        }
+        Command::Swarms { action } => {
+            daimyoctl::commands::swarms(&client, action, org, format).await
         }
         Command::Tasks { action } => daimyoctl::commands::tasks(&client, action, org, format).await,
         Command::Sandbox { action } => {

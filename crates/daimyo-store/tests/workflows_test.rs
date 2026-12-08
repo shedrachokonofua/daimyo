@@ -189,6 +189,7 @@ async fn workflow_run_lifecycle_with_steps_tasks_timers_and_waits() {
         task_id: None,
         approval_id: None,
         timer_id: None,
+        swarm_id: None,
         endpoint: Some("stable".to_owned()),
     };
     workflow_steps::insert(&mut conn, &step, 1)
@@ -534,6 +535,7 @@ async fn step_tasks_report_the_revision_each_task_pinned() {
                 task_id: Some(task.to_string()),
                 approval_id: None,
                 timer_id: None,
+                swarm_id: None,
                 endpoint: Some(endpoint.to_owned()),
             },
             1,
@@ -555,6 +557,7 @@ async fn step_tasks_report_the_revision_each_task_pinned() {
             task_id: None,
             approval_id: None,
             timer_id: None,
+            swarm_id: None,
             endpoint: None,
         },
         1,

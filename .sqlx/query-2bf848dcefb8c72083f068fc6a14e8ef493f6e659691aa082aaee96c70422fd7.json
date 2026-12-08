@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE workflow_steps\n        SET state = 'canceled', error = $2::text, ended_at = now(),\n            updated_at = now()\n        WHERE workflow_run_id = $1 AND state IN ('running', 'pending')\n        RETURNING workflow_run_id, org_id, step_path, step_id, step_type, state,\n                  attempt, input, output, error, task_id, approval_id, timer_id,\n                  started_at, ended_at, updated_at\n        ",
+  "query": "\n        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,\n               attempt, input, output, error, task_id, approval_id, timer_id,\n               swarm_id, started_at, ended_at, updated_at\n        FROM workflow_steps\n        WHERE step_type = 'workflow' AND state = 'running'\n          AND input->>'child' = $1\n        LIMIT 1\n        ",
   "describe": {
     "columns": [
       {
@@ -148,6 +148,17 @@
       },
       {
         "ordinal": 13,
+        "name": "swarm_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "swarm_id"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
         "name": "started_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -158,7 +169,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "ended_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -169,7 +180,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 16,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -182,7 +193,6 @@
     ],
     "parameters": {
       "Left": [
-        "Text",
         "Text"
       ]
     },
@@ -200,10 +210,11 @@
       true,
       true,
       true,
+      true,
       false,
       true,
       false
     ]
   },
-  "hash": "e1541f94cbb66a397fe1b3ca130b1ea3539e3280ac053fd2e8782205ade4b6bc"
+  "hash": "2bf848dcefb8c72083f068fc6a14e8ef493f6e659691aa082aaee96c70422fd7"
 }
