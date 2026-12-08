@@ -21,6 +21,7 @@ pub mod principal;
 pub mod problem;
 pub mod quantity;
 pub mod session;
+pub mod swarm;
 pub mod task;
 pub mod tool_files;
 pub mod tool_policy;

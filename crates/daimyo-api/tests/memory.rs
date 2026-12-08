@@ -522,6 +522,7 @@ impl Fixture {
                 aud: "daimyo".to_owned(),
                 exp: chrono::Utc::now() + chrono::Duration::minutes(10),
                 act: Some(Actor::new("user:alice", None)),
+                swarm: None,
             })
             .await
             .expect("a task token is issued")
@@ -2681,6 +2682,7 @@ async fn session_token(fixture: &Fixture, session: &str, agent: &str, operation:
             aud: "daimyo".to_owned(),
             exp: chrono::Utc::now() + chrono::Duration::minutes(10),
             act: Some(Actor::new("user:alice", None)),
+            swarm: None,
         })
         .await
         .expect("a session token is issued")

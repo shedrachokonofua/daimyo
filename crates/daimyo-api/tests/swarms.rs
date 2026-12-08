@@ -1,0 +1,803 @@
+//! End-to-end HTTP, SSE, human-approver, and `/mcp` integration tests for
+//! Runtime Swarms (SPEC-0005 Stage 1B).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use daimyo_api::{ApiState, StoreAuthz, WorkflowSetup};
+use daimyo_engine::{EngineConfig, EngineDeps};
+use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
+use daimyo_identity::{LocalSigner, Signer, TaskClaims, TaskTokenIssuer};
+use daimyo_store::Store;
+use daimyo_types::crd::{AgentSpec, AgentTrust};
+use daimyo_types::ids::{
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, SwarmId, TaskId,
+};
+use daimyo_types::swarm::SwarmIdentity;
+use daimyo_types::task::{TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
+use futures::StreamExt;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use url::Url;
+
+const ORG: &str = "seven30";
+const PROJECT: &str = "metatron";
+const AGENT: &str = "echo";
+const OPERATION: &str = "say";
+const BASE_URL: &str = "http://127.0.0.1:8080";
+
+fn database_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://daimyo:daimyo@localhost:5432/daimyo".to_owned())
+}
+
+fn nats_url() -> String {
+    std::env::var("DAIMYO_TEST_NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_owned())
+}
+
+fn api_url(database: &str) -> String {
+    database.replace("daimyo:daimyo@", "daimyo_api:daimyo@")
+}
+
+fn engine_url(database: &str) -> String {
+    database.replace("daimyo:daimyo@", "daimyo_engine:daimyo@")
+}
+
+struct RefusingLauncher;
+
+#[async_trait::async_trait]
+impl daimyo_workflow::TaskLauncher for RefusingLauncher {
+    async fn start_task(
+        &self,
+        _principal: &daimyo_types::principal::Principal,
+        _req: daimyo_workflow::CreateTaskRequest,
+    ) -> Result<daimyo_workflow::TaskRef, daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+
+    async fn task_state(
+        &self,
+        _run: &TaskId,
+    ) -> Result<daimyo_workflow::TaskSnapshot, daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+
+    async fn cancel_task(
+        &self,
+        _principal: &daimyo_types::principal::Principal,
+        _task: &TaskId,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+}
+
+struct TestIssuer {
+    url: Url,
+    key: p256::ecdsa::SigningKey,
+}
+
+impl TestIssuer {
+    async fn spawn() -> Self {
+        use p256::elliptic_curve::Generate;
+        let key = p256::ecdsa::SigningKey::generate();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let point = key.verifying_key().to_sec1_point(false);
+        let jwk = json!({
+            "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256", "kid": "test",
+            "x": base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD, point.x().unwrap()
+            ),
+            "y": base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD, point.y().unwrap()
+            ),
+        });
+        let state = Arc::new(IssuerState {
+            jwk,
+            issuer: url.clone(),
+        });
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(discovery),
+            )
+            .route("/jwks.json", axum::routing::get(jwks))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        Self { url, key }
+    }
+
+    fn url(&self) -> &Url {
+        &self.url
+    }
+
+    fn token(&self, sub: &str) -> String {
+        use p256::ecdsa::signature::Signer;
+        let claims = json!({
+            "iss": self.url.as_str().trim_end_matches('/'),
+            "sub": sub,
+            "aud": "daimyo",
+            "preferred_username": sub,
+            "exp": chrono::Utc::now().timestamp() + 3600,
+        });
+        let header = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            br#"{"alg":"ES256","kid":"test","typ":"JWT"}"#,
+        );
+        let payload = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            serde_json::to_vec(&claims).unwrap(),
+        );
+        let signing = format!("{header}.{payload}");
+        let signature: p256::ecdsa::Signature = self.key.sign(signing.as_bytes());
+        format!(
+            "{signing}.{}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                signature.to_bytes()
+            )
+        )
+    }
+}
+
+struct IssuerState {
+    jwk: Value,
+    issuer: Url,
+}
+
+async fn discovery(
+    axum::extract::State(state): axum::extract::State<Arc<IssuerState>>,
+) -> axum::Json<Value> {
+    let issuer = state.issuer.as_str().trim_end_matches('/');
+    axum::Json(json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/jwks.json") }))
+}
+
+async fn jwks(
+    axum::extract::State(state): axum::extract::State<Arc<IssuerState>>,
+) -> axum::Json<Value> {
+    axum::Json(json!({ "keys": [state.jwk.clone()] }))
+}
+
+struct Fixture {
+    app: axum::Router,
+    base: String,
+    user_issuer: TestIssuer,
+    svc_issuer: TestIssuer,
+    task_issuer: Arc<TaskTokenIssuer>,
+    store: Store,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let admin = database_url();
+        let database = daimyo_store::create_test_database(&admin)
+            .await
+            .expect("create test database");
+        Store::migrate(&database).await.expect("migrate");
+        let store = Store::connect(&api_url(&database), &engine_url(&database))
+            .await
+            .expect("connect store");
+        let user_issuer = TestIssuer::spawn().await;
+        let svc_issuer = TestIssuer::spawn().await;
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([OrgName::new(ORG).unwrap()]));
+        seed(&store, user_issuer.url(), svc_issuer.url()).await;
+
+        let nats = NatsRouter::connect(&NatsConfig {
+            default: NatsConn {
+                url: nats_url(),
+                auth: daimyo_events::NatsAuth::None,
+            },
+            orgs: Default::default(),
+        })
+        .await
+        .expect("nats connects");
+
+        let task_issuer = Arc::new(TaskTokenIssuer::new(
+            Url::parse(BASE_URL).unwrap(),
+            signer.clone(),
+        ));
+        let broker = Arc::new(daimyo_broker::Broker::new(
+            Arc::new(daimyo_broker::LiteLlm::new(
+                Url::parse("http://127.0.0.1:4000").unwrap(),
+                daimyo_broker::SecretString::new("sk-dev"),
+            )),
+            task_issuer.clone(),
+            daimyo_broker::BrokerConfig::new(
+                Url::parse("http://127.0.0.1:4000").unwrap(),
+                Url::parse(BASE_URL).unwrap(),
+                Url::parse("https://gitlab.home.shdr.ch").unwrap(),
+            ),
+            Arc::new(daimyo_broker::StaticSecrets::new()),
+        ));
+        let deps = Arc::new(EngineDeps {
+            store: store.share(),
+            live: Some(nats.clone()),
+            backend: Arc::new(daimyo_launcher::FakeBackend::new()),
+            broker,
+            archive: None,
+            metrics: daimyo_engine::Metrics::new(),
+            a2a_http: reqwest::Client::new(),
+            authz: Arc::new(StoreAuthz::new(store.share())),
+            cfg: EngineConfig::default(),
+            sandbox: None,
+            workflow: None,
+        });
+        let state = ApiState::new(
+            deps,
+            signer,
+            nats,
+            Url::parse(BASE_URL).unwrap(),
+            Arc::new(daimyo_sandbox::SandboxService::new(
+                kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+                    .unwrap(),
+                store.share(),
+                daimyo_sandbox::SandboxConfig::default(),
+            )),
+            WorkflowSetup {
+                deps: Arc::new(daimyo_workflow::WorkflowDeps {
+                    store: store.share(),
+                    tasks: Arc::new(RefusingLauncher),
+                    replica_id: "swarms-api-test".to_owned(),
+                    secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
+                    http: daimyo_workflow::default_call_http_client(),
+                }),
+                authz: Arc::new(StoreAuthz::new(store.share())),
+                secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
+            },
+            None,
+        )
+        .await
+        .expect("api state builds");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = daimyo_api::routes::router_with_session_ping(
+            state,
+            Duration::from_secs(15),
+            Duration::from_millis(200),
+        );
+        let served = app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, served).await.ok();
+        });
+        Self {
+            app,
+            base,
+            user_issuer,
+            svc_issuer,
+            task_issuer,
+            store,
+        }
+    }
+
+    async fn call(&self, request: Request<Body>) -> axum::response::Response {
+        tower::ServiceExt::oneshot(self.app.clone(), request)
+            .await
+            .expect("router answers")
+    }
+
+    fn user_token(&self, user: &str) -> String {
+        self.user_issuer.token(user)
+    }
+
+    fn service_token(&self, svc: &str) -> String {
+        self.svc_issuer.token(svc)
+    }
+
+    async fn member_token(&self, swarm_id: &str, alias: &str, session_id: &str) -> String {
+        self.task_issuer
+            .issue(TaskClaims {
+                trust: AgentTrust::default(),
+                org: OrgName::new(ORG).unwrap(),
+                project: ProjectName::new(PROJECT).unwrap(),
+                agent: AgentName::new(AGENT).unwrap(),
+                workload: Workload::Session(SessionId::new(session_id).unwrap()),
+                revision: RevisionId::new("r-1").unwrap(),
+                operation: OperationName::new(OPERATION).unwrap(),
+                trigger: TriggerInfo::new(TriggerKind::Api, "service:metatron"),
+                aud: "daimyo".to_owned(),
+                exp: chrono::Utc::now() + chrono::Duration::hours(1),
+                act: None,
+                swarm: Some(SwarmIdentity {
+                    id: SwarmId::new(swarm_id).unwrap(),
+                    alias: alias.to_owned(),
+                }),
+            })
+            .await
+            .expect("issue member token")
+    }
+
+    async fn json_req(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        idem: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(key) = idem {
+            builder = builder.header("Idempotency-Key", key);
+        }
+        let req = match body {
+            Some(v) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = self.call(req).await;
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+}
+
+async fn seed(store: &Store, user_issuer: &Url, svc_issuer: &Url) {
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = store.org_tx(&org).await.unwrap();
+    daimyo_store::orgs::upsert(
+        &mut tx,
+        ORG,
+        &json!({
+            "issuers": [
+                {
+                    "issuer": user_issuer.as_str().trim_end_matches('/'),
+                    "audiences": ["daimyo"],
+                    "principal": { "claim": "preferred_username", "prefix": "user:" },
+                },
+                {
+                    "issuer": svc_issuer.as_str().trim_end_matches('/'),
+                    "audiences": ["daimyo"],
+                    "principal": { "claim": "preferred_username", "prefix": "service:" },
+                }
+            ],
+            "namespaces": { "config": format!("org-{ORG}"), "tasks": format!("{ORG}-tasks") },
+            "storage": { "bucket": "daimyo-dev" },
+            "secrets": { "openbaoPath": format!("kv/daimyo/{ORG}") },
+        }),
+        1,
+    )
+    .await
+    .unwrap();
+    daimyo_store::projects::upsert(&mut tx, ORG, PROJECT, &json!({}), 1)
+        .await
+        .unwrap();
+    let spec: AgentSpec = serde_json::from_value(json!({
+        "project": PROJECT,
+        "contract": "v1",
+        "image": "registry.example/echo@sha256:4f",
+        "resources": { "cpu": "1", "memory": "1Gi", "workspace": "1Gi" },
+        "operations": [{ "name": OPERATION, "deadline": "1h", "inputSchema": { "type": "object" }, "outputSchema": { "type": "object" } }],
+        "config": { "bundle": "echo", "version": 1 },
+        "sessions": { "enabled": true },
+    }))
+    .unwrap();
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        PROJECT,
+        AGENT,
+        &serde_json::to_value(spec).unwrap(),
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    let compiled = json!({
+        "image": "registry.example/echo@sha256:4f",
+        "contract": "v1",
+        "operations": [{
+            "name": OPERATION,
+            "inputSchema": { "type": "object" },
+            "outputSchema": { "type": "object" },
+        }],
+        "resources": { "cpu": "1", "memory": "1Gi", "workspace": "1Gi" },
+        "grants": [],
+        "sandboxes": [],
+        "calls": [],
+        "config": { "bundle": "echo", "version": 1 },
+        "configContents": {},
+        "contentHash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "sessions": { "enabled": true },
+    });
+    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-1", "hash-1", &compiled)
+        .await
+        .unwrap();
+    daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-1", true, &json!([]))
+        .await
+        .unwrap();
+    daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", "r-1", None, None)
+        .await
+        .unwrap();
+    daimyo_store::policies::upsert(
+        &mut tx,
+        ORG,
+        "allow-approval-resolve",
+        None,
+        r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#,
+        chrono::Utc::now(),
+        1,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn swarm_rest_sse_leases_and_human_approver_signoff() {
+    let fx = Fixture::new().await;
+    let metatron = fx.service_token("metatron");
+    let shdrch = fx.user_token("shdrch");
+    let stranger = fx.user_token("stranger");
+
+    // 1. Service creates a swarm with cold-born members and human approver `user:shdrch`.
+    let (status, created) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
+            &metatron,
+            Some("sw-create-1"),
+            Some(json!({
+                "ttl": "2h",
+                "budgetUsd": 4.0,
+                "memberTurnBudgetUsd": 1.0,
+                "maxHops": 6,
+                "approvers": ["user:shdrch"],
+                "metadata": { "campaign": "camp-7" },
+                "members": [
+                    { "agent": AGENT, "operation": OPERATION, "alias": "recon" },
+                    { "agent": AGENT, "operation": OPERATION, "alias": "auth" }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "create response: {created}");
+    let swarm_id = created["id"].as_str().unwrap().to_owned();
+    let recon_sid = created["members"][0]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let auth_sid = created["members"][1]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(created["owner"], "service:metatron");
+    assert_eq!(created["members"][0]["state"], "cold");
+    assert_eq!(created["members"][1]["state"], "cold");
+
+    // 2. Stranger is denied 403; owner can GET swarm and filter GET /v1/sessions?swarm=.
+    let (st, _) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/swarms/{swarm_id}"),
+            &stranger,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, sessions_page) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/sessions?org={ORG}&swarm={swarm_id}"),
+            &metatron,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "sessions filter: {sessions_page}");
+    assert_eq!(sessions_page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(sessions_page["items"][0]["swarmId"], swarm_id);
+
+    // 3. Member `recon` signs in with its ES256 workload JWT (carrying swarm_id + swarm_alias).
+    let recon_tok = fx.member_token(&swarm_id, "recon", &recon_sid).await;
+    let auth_tok = fx.member_token(&swarm_id, "auth", &auth_sid).await;
+
+    let (st, item) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/swarms/{swarm_id}/items"),
+            &recon_tok,
+            None,
+            Some(json!({
+                "title": "Audit OAuth flow",
+                "description": "Check state parameter"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "create item: {item}");
+    let item_id = item["id"].as_str().unwrap().to_owned();
+
+    // `recon` claims item -> `in_progress` + `leaseExpiresAt` set.
+    let (st, claimed) = fx
+        .json_req(
+            "PATCH",
+            &format!("/v1/swarms/{swarm_id}/items/{item_id}"),
+            &recon_tok,
+            None,
+            Some(json!({
+                "version": 1,
+                "status": "in_progress",
+                "leaseTtl": "10m"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "claim item: {claimed}");
+    assert_eq!(claimed["assignee"], "recon");
+    assert!(claimed["leaseExpiresAt"].is_string());
+
+    // `auth` cannot hijack active lease -> 409 Conflict.
+    let (st, _) = fx
+        .json_req(
+            "PATCH",
+            &format!("/v1/swarms/{swarm_id}/items/{item_id}"),
+            &auth_tok,
+            None,
+            Some(json!({
+                "version": 2,
+                "status": "in_progress",
+                "assignee": "auth"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // `recon` explicitly unassigns (`assignee: null`) and moves back to `open`.
+    let (st, released) = fx
+        .json_req(
+            "PATCH",
+            &format!("/v1/swarms/{swarm_id}/items/{item_id}"),
+            &recon_tok,
+            None,
+            Some(json!({
+                "version": 2,
+                "status": "open",
+                "assignee": null
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "unassign: {released}");
+    assert!(released.get("assignee").is_none());
+    assert!(released.get("leaseExpiresAt").is_none());
+
+    // 4. Service-owned swarm + human approver sign-off:
+    // Queue an active turn on `auth` via the real session messages route so
+    // tool-approval park can find the active turn.
+    let (st, turn_doc) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/sessions/{auth_sid}/messages"),
+            &metatron,
+            Some("auth-turn-1"),
+            Some(json!({ "input": { "prompt": "check auth" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "queue auth turn: {turn_doc}");
+    let tid = turn_doc["task"]["id"].as_str().unwrap();
+    let mut tx = fx.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE tasks SET state = 'running' WHERE id = $1")
+        .bind(tid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // `auth` parks a tool approval -> rolled up to `approvers: ["user:shdrch"]`.
+    let (st, parked) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/sessions/{auth_sid}/tool-approvals"),
+            &auth_tok,
+            None,
+            Some(json!({
+                "tool": "bash",
+                "arguments": { "cmd": "nmap -sV target" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "park tool approval: {parked}");
+    let approval_id = parked["approvalId"].as_str().unwrap().to_owned();
+
+    // `GET /v1/approvals?swarm={id}` returns it for owner AND lists `user:shdrch` in assignees.
+    let (st, appr_page) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/approvals?org={ORG}&swarm={swarm_id}"),
+            &metatron,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "list swarm approvals: {appr_page}");
+    assert_eq!(appr_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(appr_page["items"][0]["assignees"], json!(["user:shdrch"]));
+
+    // Stranger gets 403 resolving it; `user:shdrch` resolves it directly with human attribution!
+    let (st, _) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/approvals/{approval_id}:resolve"),
+            &stranger,
+            None,
+            Some(json!({ "decision": "allow_once" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, resolved) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/approvals/{approval_id}:resolve"),
+            &shdrch,
+            None,
+            Some(json!({ "decision": "allow_once", "note": "approved for test" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "human resolve: {resolved}");
+    assert_eq!(resolved["resolvedBy"], "user:shdrch");
+
+    // 5. Open live SSE stream `/v1/swarms/{id}/events`, post a message, then `:close` swarm.
+    let client = reqwest::Client::new();
+    let sse_resp = client
+        .get(format!("{}/v1/swarms/{swarm_id}/events", fx.base))
+        .bearer_auth(&metatron)
+        .send()
+        .await
+        .expect("sse connects");
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut stream = sse_resp.bytes_stream();
+
+    let (st, msg) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/swarms/{swarm_id}/messages"),
+            &recon_tok,
+            Some("msg-owner-1"),
+            Some(json!({
+                "to": ["owner"],
+                "body": "Found open redirect on /login"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "post msg: {msg}");
+    assert_eq!(msg["event"]["authorKind"], "member");
+    assert_eq!(
+        msg["event"]["authorPrincipal"],
+        format!("session:{ORG}/{PROJECT}/{AGENT}/{recon_sid}")
+    );
+
+    let (st, closed) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/swarms/{swarm_id}:close"),
+            &metatron,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "close swarm: {closed}");
+    assert_eq!(closed["state"], "closed");
+
+    // Drain SSE stream until EOF (it must terminate cleanly after `swarm.state` = closed).
+    let sse_text = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = String::new();
+        while let Some(chunk) = stream.next().await {
+            buf.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+        }
+        buf
+    })
+    .await
+    .expect("SSE stream closes after swarm:close");
+
+    assert!(
+        sse_text.contains("event: swarm.message\n"),
+        "sse: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("\"authorKind\":\"user\"")
+            && sse_text.contains("\"authorPrincipal\":\"user:shdrch\""),
+        "human approval event must carry verified user author: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("\"authorKind\":\"member\""),
+        "member post must carry verified member author: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("\"state\":\"closed\""),
+        "closing event must arrive before stream ends: {sse_text}"
+    );
+}
+
+#[tokio::test]
+async fn swarm_mcp_tools_end_to_end() {
+    let fx = Fixture::new().await;
+    let user = fx.user_token("shdrch");
+
+    let mcp_call = |tool: &str, args: Value| {
+        let fx_app = fx.app.clone();
+        let token = user.clone();
+        let tool = tool.to_owned();
+        async move {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            });
+            let req = Request::post("/mcp")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = tower::ServiceExt::oneshot(fx_app, req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            // rmcp Streamable HTTP may answer JSON or SSE `data: {...}`.
+            let line = text
+                .lines()
+                .find_map(|l| l.strip_prefix("data: "))
+                .unwrap_or(&text);
+            let v: Value = serde_json::from_str(line).expect("valid JSON-RPC reply");
+            assert_ne!(
+                v["result"]["isError"],
+                json!(true),
+                "MCP tool {tool} errored: {v}"
+            );
+            v["result"]["structuredContent"].clone()
+        }
+    };
+
+    let created = mcp_call(
+        "swarm_create",
+        json!({
+            "project": PROJECT,
+            "members": [{ "agent": AGENT, "operation": OPERATION, "alias": "lead" }]
+        }),
+    )
+    .await;
+    let swarm_id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["state"], "open");
+
+    let fetched = mcp_call("swarm_get", json!({ "swarmId": swarm_id })).await;
+    assert_eq!(fetched["members"].as_array().unwrap().len(), 1);
+
+    let posted = mcp_call(
+        "swarm_post",
+        json!({
+            "swarmId": swarm_id,
+            "to": ["lead"],
+            "body": "Kick off investigation"
+        }),
+    )
+    .await;
+    assert_eq!(posted["event"]["authorKind"], "user");
+    assert_eq!(posted["deliveries"][0]["status"], "queued");
+
+    let read = mcp_call("swarm_read", json!({ "swarmId": swarm_id })).await;
+    assert_eq!(read["messages"].as_array().unwrap().len(), 1);
+
+    let items = mcp_call("swarm_items", json!({ "swarmId": swarm_id })).await;
+    assert_eq!(items["items"].as_array().unwrap().len(), 0);
+
+    let closed = mcp_call("swarm_close", json!({ "swarmId": swarm_id })).await;
+    assert_eq!(closed["state"], "closed");
+}

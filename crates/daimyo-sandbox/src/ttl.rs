@@ -90,6 +90,7 @@ mod tests {
             workload: Workload::Task(TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap()),
             revision: RevisionId::new("r-1").unwrap(),
             act: None,
+            swarm: None,
         }
     }
 

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT t.id, t.agent, t.session_id, t.input,\n               COALESCE(t.trigger->>'by', '') AS \"by!\",\n               t.created_at, t.ended_at AS \"ended_at!\"\n        FROM tasks t\n        WHERE t.org_id = $1 AND t.project = $2\n          AND t.ended_at IS NOT NULL\n          AND ($5::timestamptz IS NULL OR t.ended_at >= $5)\n          AND (\n            t.agent = ANY($4)\n            OR EXISTS (\n              SELECT 1 FROM memory_attachments a\n              WHERE a.org_id = t.org_id AND a.store = $3\n                AND ((a.workload_kind = 'session' AND a.workload_id = t.session_id)\n                  OR (a.workload_kind = 'task' AND a.workload_id = t.id))\n            )\n          )\n        ",
+  "query": "\n        SELECT t.id, t.agent, t.session_id, t.input,\n               COALESCE(t.trigger->>'by', '') AS \"by!\",\n               t.created_at, t.ended_at AS \"ended_at!\"\n        FROM tasks t\n        WHERE t.org_id = $1 AND t.project = $2\n          AND t.ended_at IS NOT NULL\n          AND t.swarm_id IS NULL\n          AND (t.session_id IS NULL OR NOT EXISTS (\n              SELECT 1 FROM sessions s WHERE s.id = t.session_id AND s.swarm_id IS NOT NULL\n          ))\n          AND ($5::timestamptz IS NULL OR t.ended_at >= $5)\n          AND (\n            t.agent = ANY($4)\n            OR EXISTS (\n              SELECT 1 FROM memory_attachments a\n              WHERE a.org_id = t.org_id AND a.store = $3\n                AND ((a.workload_kind = 'session' AND a.workload_id = t.session_id)\n                  OR (a.workload_kind = 'task' AND a.workload_id = t.id))\n            )\n          )\n        ",
   "describe": {
     "columns": [
       {
@@ -95,5 +95,5 @@
       true
     ]
   },
-  "hash": "4da7bd8f59855ef8e53f0bddc491b7857ce577df3b13e0c9aef587064871733c"
+  "hash": "6f82fd0597c62bbbf23dc1f8866d41ee4646579a1f4845948542fe3fd6a11219"
 }

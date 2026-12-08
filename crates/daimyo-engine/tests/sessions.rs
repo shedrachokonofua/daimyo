@@ -811,6 +811,7 @@ fn turn_sender(turn: &daimyo_engine::session::TurnView) -> Principal {
         workload: Workload::Task(turn.task.id.clone()),
         revision: turn.session.revision.clone(),
         act: None,
+        swarm: None,
     }
 }
 
@@ -10755,6 +10756,7 @@ async fn background_job_routes_report_list_and_stop() {
         workload: Workload::Session(created.id.clone()),
         revision: daimyo_types::ids::RevisionId::new("r-1").unwrap(),
         act: None,
+        swarm: None,
     };
     let generation = daimyo_store::sessions::job_generation(
         &mut PgConnection::connect(&harness.owner_url).await.unwrap(),
@@ -11135,6 +11137,7 @@ async fn background_completion_wakes_one_job_turn_once() {
         workload: Workload::Session(created.id.clone()),
         revision: daimyo_types::ids::RevisionId::new("r-1").unwrap(),
         act: None,
+        swarm: None,
     };
     // The registration turn 1 would have reported carries turn 1's real task
     // id and turn number; the terminal snapshot then arrives while idle.
@@ -11784,6 +11787,7 @@ async fn background_report_from_stale_turn_is_refused() {
         workload: Workload::Session(created.id.clone()),
         revision: daimyo_types::ids::RevisionId::new("r-1").unwrap(),
         act: None,
+        swarm: None,
     };
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     let generation = daimyo_store::sessions::job_generation(&mut conn, &created.id)
@@ -11916,6 +11920,7 @@ async fn background_old_generation_delivery_acknowledges_once() {
         workload: Workload::Session(created.id.clone()),
         revision: daimyo_types::ids::RevisionId::new("r-1").unwrap(),
         act: None,
+        swarm: None,
     };
     // The snapshot must match the stored generation and native id.
     assert!(
@@ -12991,6 +12996,7 @@ fn session_sender(turn: &daimyo_engine::session::TurnView) -> Principal {
         workload: Workload::Session(turn.session.id.clone()),
         revision: turn.session.revision.clone(),
         act: None,
+        swarm: None,
     }
 }
 

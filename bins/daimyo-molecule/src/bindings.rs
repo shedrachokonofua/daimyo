@@ -121,6 +121,12 @@ pub fn classify(name: &str) -> ToolKind {
         | crate::memory::RECALL_LIST_TOOL
         | crate::memory::RECALL_READ_TOOL
         | crate::memory::RECALL_QUERY_TOOL
+        | crate::swarm::MCP_SWARM_POST
+        | crate::swarm::MCP_SWARM_READ
+        | crate::swarm::MCP_SWARM_MEMBERS
+        | crate::swarm::MCP_SWARM_ITEM_CREATE
+        | crate::swarm::MCP_SWARM_ITEM_UPDATE
+        | crate::swarm::MCP_SWARM_ITEM_LIST
         | ASK_USER_TOOL
         | UPLOAD_ARTIFACT_TOOL => ToolKind::Orchestration,
         _ => match mcp_name(name) {
@@ -149,6 +155,12 @@ fn is_meta_tool(name: &str) -> bool {
             | crate::memory::RECALL_LIST_TOOL
             | crate::memory::RECALL_READ_TOOL
             | crate::memory::RECALL_QUERY_TOOL
+            | crate::swarm::MCP_SWARM_POST
+            | crate::swarm::MCP_SWARM_READ
+            | crate::swarm::MCP_SWARM_MEMBERS
+            | crate::swarm::MCP_SWARM_ITEM_CREATE
+            | crate::swarm::MCP_SWARM_ITEM_UPDATE
+            | crate::swarm::MCP_SWARM_ITEM_LIST
             | ASK_USER_TOOL
             | UPLOAD_ARTIFACT_TOOL
     )
@@ -1021,13 +1033,16 @@ impl McpTools {
             .memory
             .as_ref()
             .is_some_and(|m| !m.mounts.is_empty());
-        has_memory || !current.file.calls.is_empty()
+        has_memory || current.file.swarm.is_some() || !current.file.calls.is_empty()
     }
 
     fn append_daimyo_specs(&self, specs: &mut Vec<ToolSpec>) {
         let current = self.grants.current();
         if !current.file.calls.is_empty() {
             specs.extend(agent_tool_specs(&current.file));
+        }
+        if current.file.swarm.is_some() {
+            specs.extend(crate::swarm::tool_specs());
         }
         if current
             .file
@@ -1168,6 +1183,9 @@ impl ToolProvider for McpTools {
             }
             crate::memory::RECALL_QUERY_TOOL => {
                 crate::memory::exec_recall_query(&self.grants, &args_json).await
+            }
+            other if crate::swarm::is_swarm_meta_tool(other) => {
+                crate::swarm::exec_swarm_tool(&self.grants, other, &args_json).await
             }
             ASK_USER_TOOL => {
                 let ask = self

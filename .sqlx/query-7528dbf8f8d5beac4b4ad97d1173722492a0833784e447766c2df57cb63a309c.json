@@ -1,0 +1,125 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT swarm_id, seq, org_id, kind, actor, author_kind, author_principal, payload, created_at FROM ( SELECT swarm_id, seq, org_id, kind, actor, author_kind, author_principal, payload, created_at FROM swarm_events WHERE swarm_id = $1 ORDER BY seq DESC LIMIT $2 ) sub ORDER BY seq ASC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "swarm_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarm_events",
+            "name": "swarm_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "swarm_events",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarm_events",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarm_events",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "actor",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarm_events",
+            "name": "actor"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "author_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarm_events",
+            "name": "author_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "author_principal",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarm_events",
+            "name": "author_principal"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "payload",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "swarm_events",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "swarm_events",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7528dbf8f8d5beac4b4ad97d1173722492a0833784e447766c2df57cb63a309c"
+}

@@ -1033,6 +1033,60 @@ pub async fn set_runtime(conn: &mut PgConnection, task: &TaskId, runtime: &str) 
     Ok(())
 }
 
+/// Records swarm linkage, spend reservation, and causal hop depth on a turn task
+/// (SPEC-0005).
+pub async fn set_swarm_turn(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    swarm_id: &daimyo_types::ids::SwarmId,
+    reserved_usd: Option<f64>,
+    hop: i32,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE tasks \
+         SET swarm_id = $2, swarm_reserved_usd = $3, swarm_hop = $4, updated_at = now() \
+         WHERE id = $1",
+        task.as_str(),
+        swarm_id.as_str(),
+        reserved_usd,
+        hop,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads `(swarm_id, swarm_reserved_usd, swarm_hop)` for one task (SPEC-0005).
+pub async fn swarm_turn_info(
+    conn: &mut PgConnection,
+    task: &TaskId,
+) -> Result<Option<(Option<String>, Option<f64>, i32)>> {
+    let row = sqlx::query!(
+        "SELECT swarm_id, swarm_reserved_usd, swarm_hop FROM tasks WHERE id = $1",
+        task.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|r| (r.swarm_id, r.swarm_reserved_usd, r.swarm_hop)))
+}
+
+/// Returns the current causal hop depth of a session's active (non-terminal)
+/// turn, or `0` when no active turn exists.
+pub async fn active_session_swarm_hop(
+    conn: &mut PgConnection,
+    session: &daimyo_types::ids::SessionId,
+) -> Result<i32> {
+    let hop = sqlx::query_scalar!(
+        "SELECT swarm_hop FROM tasks \
+         WHERE session_id = $1 AND state IN ('admitted', 'starting', 'running') \
+         ORDER BY created_at DESC LIMIT 1",
+        session.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(hop.unwrap_or(0))
+}
+
 /// Counts the non-terminal tasks of an org's project (§8.2 quota check, Q4).
 pub async fn count_active_by_project(
     conn: &mut PgConnection,

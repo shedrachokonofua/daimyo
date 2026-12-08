@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (\n               NOT EXISTS (\n                   SELECT 1 FROM tasks\n                   WHERE swarm_id = $1\n                     AND state IN ('pending', 'admitted', 'starting', 'running', 'canceling')\n               )\n               AND NOT EXISTS (\n                   SELECT 1 FROM session_job_deliveries d\n                   JOIN sessions s ON s.id = d.session_id\n                   WHERE s.swarm_id = $1\n                     AND d.state IN ('pending', 'claimed')\n               )\n               AND NOT EXISTS (\n                   SELECT 1 FROM approvals\n                   WHERE swarm_id = $1 AND state = 'open'\n               )\n               AND NOT EXISTS (\n                   SELECT 1 FROM swarm_items\n                   WHERE swarm_id = $1 AND status = 'in_progress'\n                     AND (lease_expires_at IS NULL OR lease_expires_at > now())\n               )\n           ) AS \"quiescent!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "quiescent!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d9a30cd083c4b70f7df9be4fabeeb466d33e4b1faa992076415dad9976ce0dab"
+}

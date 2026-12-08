@@ -13,3 +13,4 @@ pub mod agents;
 pub mod api;
 pub mod ask;
 pub mod memory;
+pub mod swarm;

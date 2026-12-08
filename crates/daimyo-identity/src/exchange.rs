@@ -36,7 +36,7 @@ pub const EXCHANGED_TOKEN_TTL_SECONDS: i64 = 300;
 /// started it, and for whom it acts. Every other claim of the subject token is
 /// left behind, so a claim a later token kind adds is not carried into another
 /// audience by default.
-const IDENTITY_CLAIMS: [&str; 9] = [
+const IDENTITY_CLAIMS: [&str; 11] = [
     "sub",
     "org",
     "project",
@@ -46,6 +46,8 @@ const IDENTITY_CLAIMS: [&str; 9] = [
     "trust",
     "trigger",
     "act",
+    "swarm_id",
+    "swarm_alias",
 ];
 
 /// Whether `rules` let a workload token addressed to `from` be exchanged for

@@ -156,6 +156,7 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
             agent,
             workload,
             act,
+            swarm,
             ..
         } => {
             let sub = principal.sub();
@@ -168,28 +169,29 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
             // The entity type stays `Task` for both kinds: production policies
             // reference it, and `workload_kind` is what tells them apart.
             let uid = uid("Task", workload.as_str());
+            let mut attrs = vec![
+                ("sub", str_expr(&sub)),
+                ("owner", str_expr(&sub)),
+                ("caller", str_expr(&caller)),
+                (
+                    "caller_person",
+                    str_expr(caller.strip_prefix("user:").unwrap_or(&caller)),
+                ),
+                ("agent_home", str_expr(&format!("agents/{}/home/", agent))),
+                ("task_prefix", str_expr(&format!("tasks/{}/", workload))),
+                ("workload_kind", str_expr(workload.kind().as_str())),
+                (
+                    "external",
+                    RestrictedExpression::new_bool(principal.is_external()),
+                ),
+            ];
+            if let Some(swarm) = swarm {
+                attrs.push(("swarm", str_expr(swarm.id.as_str())));
+                attrs.push(("swarm_alias", str_expr(&swarm.alias)));
+            }
             let entity = Entity::new(
                 uid.clone(),
-                named(
-                    workload.as_str(),
-                    org.as_str(),
-                    &[
-                        ("sub", str_expr(&sub)),
-                        ("owner", str_expr(&sub)),
-                        ("caller", str_expr(&caller)),
-                        (
-                            "caller_person",
-                            str_expr(caller.strip_prefix("user:").unwrap_or(&caller)),
-                        ),
-                        ("agent_home", str_expr(&format!("agents/{}/home/", agent))),
-                        ("task_prefix", str_expr(&format!("tasks/{}/", workload))),
-                        ("workload_kind", str_expr(workload.kind().as_str())),
-                        (
-                            "external",
-                            RestrictedExpression::new_bool(principal.is_external()),
-                        ),
-                    ],
-                ),
+                named(workload.as_str(), org.as_str(), &attrs),
                 parents_of(&[("Org", org.as_str())]),
             )
             .expect("task attributes are restricted expressions");
@@ -505,6 +507,33 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
             org_entity(org.as_str()),
             child("Bundle", bundle, org.as_str(), "Org", org.as_str()),
         ],
+        Resource::Swarm {
+            org,
+            project,
+            swarm,
+            owner,
+            state,
+        } => vec![
+            org_entity(org.as_str()),
+            child(
+                "Project",
+                project.as_str(),
+                org.as_str(),
+                "Org",
+                org.as_str(),
+            ),
+            named_entity(
+                "Swarm",
+                swarm.as_str(),
+                org.as_str(),
+                &[
+                    ("project", str_expr(project.as_str())),
+                    ("owner", str_expr(owner)),
+                    ("state", str_expr(state)),
+                ],
+                &[("Org", org.as_str()), ("Project", project.as_str())],
+            ),
+        ],
     }
 }
 
@@ -533,6 +562,7 @@ fn resource_uid(resource: &Resource) -> EntityUid {
             ..
         } => uid("Schedule", &schedule_id(org.as_str(), kind, owner, name)),
         Resource::Bundle { bundle, .. } => uid("Bundle", bundle),
+        Resource::Swarm { swarm, .. } => uid("Swarm", swarm.as_str()),
     }
 }
 

@@ -78,6 +78,8 @@ pub struct ApiState {
     mcp_webhooks: McpWebhookConfig,
     /// Creates, addresses and closes sessions (§11a, §14.1).
     sessions: daimyo_engine::session::Sessions,
+    /// Creates and coordinates runtime swarms (SPEC-0005).
+    swarms: daimyo_engine::Swarms,
     /// The last NATS probe `/readyz` reports; the server's background
     /// checker writes it (see [`crate::NatsHealth::run`]).
     nats_health: Arc<crate::NatsHealth>,
@@ -253,6 +255,7 @@ impl ApiState {
                     molecule,
                 )),
             ),
+            swarms: daimyo_engine::Swarms::new(engine),
             nats_health: Arc::new(crate::NatsHealth::new()),
             managed_store: None,
             managed_harness_images: Default::default(),
@@ -360,6 +363,11 @@ impl ApiState {
         &self.sessions
     }
 
+    /// The runtime swarm service the swarm routes and MCP swarm tools call (SPEC-0005).
+    pub fn swarms(&self) -> &daimyo_engine::Swarms {
+        &self.swarms
+    }
+
     /// The store behind the engine.
     pub fn store(&self) -> &Store {
         &self.engine.store
@@ -450,6 +458,13 @@ impl ApiState {
                 .map_err(unavailable_store)?
         {
             return row.org().map_err(|_| not_found("session", id));
+        }
+        if let Ok(swarm) = id.parse::<daimyo_types::ids::SwarmId>()
+            && let Some(row) = daimyo_store::swarms::get(&mut tx, &swarm)
+                .await
+                .map_err(unavailable_store)?
+        {
+            return row.org().map_err(|_| not_found("swarm", id));
         }
         let sandbox = daimyo_store::sandboxes::get(&mut tx, id)
             .await

@@ -48,6 +48,8 @@ entity Task in [Org] = {
   "task_prefix": String,
   "workload_kind": String,
   "external"?: Bool,
+  "swarm"?: String,
+  "swarm_alias"?: String,
   "org": String,
 };
 
@@ -113,6 +115,13 @@ entity Schedule in [Project] = {
   "owner": String,
 };
 entity Bundle in [Org] = { "name": String, "org": String };
+entity Swarm in [Org, Project] = {
+  "name": String,
+  "org": String,
+  "project": String,
+  "owner": String,
+  "state": String,
+};
 
 action
   "agent::invoke",
@@ -216,6 +225,19 @@ action "bundle::read", "bundle::create", "bundle::update", "bundle::delete"
 appliesTo {
   principal: [User, Service, Task],
   resource: [Bundle],
+  context: {
+    "calls": Set<String>,
+    "sandboxes": Set<String>,
+    "memory": Set<String>,
+    "memory_write": Set<String>,
+    "external_own_task": String,
+  }
+};
+
+action "swarm::create", "swarm::read", "swarm::post", "swarm::manage", "swarm::close"
+appliesTo {
+  principal: [User, Service, Task],
+  resource: [Project, Swarm],
   context: {
     "calls": Set<String>,
     "sandboxes": Set<String>,

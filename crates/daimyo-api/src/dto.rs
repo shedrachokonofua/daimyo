@@ -845,6 +845,11 @@ pub struct ListApprovalsQuery {
     /// Only `open` is listed (§11.4).
     #[serde(default)]
     pub state: Option<String>,
+    /// Restrict to approvals belonging to member sessions of this swarm (SPEC-0005).
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    #[schema(value_type = Option<String>)]
+    pub swarm: Option<daimyo_types::ids::SwarmId>,
     /// Maximum number of rows.
     #[serde(default)]
     pub limit: Option<u32>,

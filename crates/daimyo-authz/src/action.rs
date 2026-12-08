@@ -115,6 +115,16 @@ pub enum Action {
     ScheduleResume,
     /// `schedule::run` — start one run of a schedule now.
     ScheduleRun,
+    /// `swarm::create` — create a runtime swarm in a project (SPEC-0005).
+    SwarmCreate,
+    /// `swarm::read` — read a runtime swarm, its messages, items, members, and events.
+    SwarmRead,
+    /// `swarm::post` — post messages or update work items in a runtime swarm.
+    SwarmPost,
+    /// `swarm::manage` — add or remove members in a runtime swarm.
+    SwarmManage,
+    /// `swarm::close` — close a runtime swarm and its member sessions.
+    SwarmClose,
 }
 
 impl Action {
@@ -171,6 +181,11 @@ impl Action {
             Self::SchedulePause => "schedule::pause",
             Self::ScheduleResume => "schedule::resume",
             Self::ScheduleRun => "schedule::run",
+            Self::SwarmCreate => "swarm::create",
+            Self::SwarmRead => "swarm::read",
+            Self::SwarmPost => "swarm::post",
+            Self::SwarmManage => "swarm::manage",
+            Self::SwarmClose => "swarm::close",
         }
     }
 }

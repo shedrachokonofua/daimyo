@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions SET swarm_id = $2, swarm_alias = $3, swarm_reply_to = $4, swarm_turn_budget_usd = $5, updated_at = now() WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bfe3b592209d8061e3e29cee784e54cba90ef1dfe74b0d398d8e60c12a9cfdf7"
+}

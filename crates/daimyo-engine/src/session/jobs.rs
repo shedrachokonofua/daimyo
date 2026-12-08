@@ -27,7 +27,8 @@ use ulid::Ulid;
 
 use crate::deps::EngineDeps;
 use crate::session::{
-    WARMED_BY_JOB, authorize_session, closed, load_row, not_found, queue_turn, unavailable, warm,
+    WARMED_BY_JOB, authorize_session, closed, load_row, not_found, queue_turn_with_hop,
+    unavailable, warm,
 };
 
 /// JSON-RPC method the live harness answers for job control.
@@ -1041,6 +1042,7 @@ pub async fn counts(conn: &mut PgConnection, session: &SessionId) -> JobCounts {
             JobKind::Subagent => counts.subagent = counts.subagent.saturating_add(1),
             JobKind::Command => counts.command = counts.command.saturating_add(1),
             JobKind::AgentCall => counts.agent_call = counts.agent_call.saturating_add(1),
+            JobKind::SwarmMessage | JobKind::SwarmItem => {}
         }
     }
     counts
@@ -1618,7 +1620,20 @@ pub async fn queue_completion_batch(
             return Err(detail);
         }
     };
-    let turn = match queue_turn(
+    let max_hop = claimed
+        .iter()
+        .filter_map(|delivery| {
+            delivery
+                .job
+                .result
+                .as_ref()
+                .and_then(|value| value.get("hop"))
+                .and_then(Value::as_i64)
+        })
+        .max()
+        .and_then(|hop| i32::try_from(hop.max(0)).ok())
+        .unwrap_or(0);
+    let turn = match queue_turn_with_hop(
         deps,
         conn,
         &owner,
@@ -1629,6 +1644,7 @@ pub async fn queue_completion_batch(
         TriggerKind::Job,
         &[],
         None,
+        max_hop,
     )
     .await
     {
@@ -1638,6 +1654,13 @@ pub async fn queue_completion_batch(
             // Nothing owns the batch yet: refusing it stops the placeholder
             // claim from pinning the session and waking it forever.
             refuse_claimed(conn, session, &placeholder, &detail).await;
+            if let Some(swarm_id) = row
+                .swarm_id
+                .as_deref()
+                .and_then(|id| daimyo_types::ids::SwarmId::new(id).ok())
+            {
+                crate::swarm::maybe_emit_idle_by_id(conn, &swarm_id).await;
+            }
             return Err(detail);
         }
     };
@@ -2141,6 +2164,10 @@ mod tests {
             forked_at_turn: None,
             parent_session: None,
             runtime: "pod".into(),
+            swarm_id: None,
+            swarm_alias: None,
+            swarm_reply_to: None,
+            swarm_turn_budget_usd: None,
         };
         assert_eq!(
             owner_principal(&row, "user:ada").unwrap(),

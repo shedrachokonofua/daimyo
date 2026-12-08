@@ -53,6 +53,9 @@ pub struct GrantsFile {
     /// session that attaches none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<crate::memory::MemorySync>,
+    /// Swarm membership for sessions belonging to a runtime swarm (SPEC-0005).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<crate::swarm::SwarmGrant>,
 }
 
 impl GrantsFile {
@@ -67,7 +70,14 @@ impl GrantsFile {
             journal: None,
             tool_policies: None,
             memory: None,
+            swarm: None,
         }
+    }
+
+    /// Sets the swarm membership context for swarm member workloads (SPEC-0005).
+    pub fn with_swarm(mut self, swarm: crate::swarm::SwarmGrant) -> Self {
+        self.swarm = Some(swarm);
+        self
     }
 
     /// Sets the memory stores the sidecar syncs (§11c.3).

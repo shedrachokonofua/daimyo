@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO session_job_deliveries (id, org_id, session_id, job_id, state) VALUES ($1, $2, $3, $4, 'pending') ON CONFLICT (job_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "00bbaa0a0a173995ae54dcb415689a4496ba35489c12216398adbfe06b6df616"
+}

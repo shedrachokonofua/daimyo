@@ -2626,6 +2626,7 @@ async fn a_background_approval_keeps_its_origin_after_a_later_turn_starts() {
         workload: workload.clone(),
         revision: "r-1".parse().unwrap(),
         act: None,
+        swarm: None,
     };
     let call = ToolCall {
         server: None,

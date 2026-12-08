@@ -39,7 +39,7 @@ use daimyo_store::{agents, idempotency, orgs, revisions, session_steers, session
 use daimyo_types::crd::{AgentSpec, OrgSpec};
 use daimyo_types::events::{CloudEvent, SESSION_V1, session_resource, session_subject, source};
 use daimyo_types::ids::{
-    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, SwarmId, TaskId,
 };
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
@@ -59,6 +59,7 @@ use crate::deps::EngineDeps;
 use crate::view::{Page, TaskView};
 
 pub use supervise::SessionEngine;
+pub(crate) use supervise::release_closed;
 
 /// Scope of the idempotency keys a session create records.
 const SESSION_SCOPE: &str = "sessions";
@@ -187,6 +188,12 @@ pub struct SessionView {
     pub forked_at_turn: Option<u32>,
     /// The session whose workload spawned this session (SPEC-0005 Stage 0).
     pub parent_session: Option<SessionId>,
+    /// Owning runtime swarm id when this session is a swarm member (SPEC-0005).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_id: Option<SwarmId>,
+    /// Member alias inside `swarm_id` (SPEC-0005).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_alias: Option<String>,
     /// Background-job capability of the pinned revision (§11a.9).
     pub background_jobs: daimyo_types::jobs::BackgroundJobCapability,
     /// In-turn steer capability of the session's runtime (§14.1).
@@ -228,6 +235,12 @@ impl SessionView {
                 .as_deref()
                 .map(|id| parse("session", id))
                 .transpose()?,
+            swarm_id: row
+                .swarm_id
+                .as_deref()
+                .map(|id| parse("swarm", id))
+                .transpose()?,
+            swarm_alias: row.swarm_alias.clone(),
             background_jobs: daimyo_types::jobs::BackgroundJobCapability {
                 supported: false,
                 kinds: Vec::new(),
@@ -296,6 +309,8 @@ pub struct ListSessions {
     pub state: Option<SessionState>,
     /// Restrict to sessions forked from this one (§11a.7).
     pub forked_from: Option<SessionId>,
+    /// Restrict to member sessions of one runtime swarm (SPEC-0005).
+    pub swarm: Option<SwarmId>,
     /// Restrict to sessions whose id appears in this set.
     pub ids: Option<Vec<SessionId>>,
     /// Page size.
@@ -740,6 +755,7 @@ impl Sessions {
                     agent: query.agent.as_ref(),
                     state: query.state,
                     forked_from: query.forked_from.as_ref(),
+                    swarm: query.swarm.as_ref(),
                     ids: ids_filter.as_deref(),
                     cursor: cursor.as_deref(),
                     limit: limit as i64,
@@ -1287,6 +1303,27 @@ async fn admit_steer(
 ///
 /// A cold session is warmed first. The turn is a `pending` task pinned to the
 /// session's revision, so admission's endpoint resolution never moves it.
+/// Attempts an owner-initiated in-turn steer on a hot swarm member session.
+pub(crate) async fn admit_steer_for_swarm(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    row: &sessions::SessionRow,
+    input: Value,
+    idempotency_key: &str,
+) -> Result<Option<TurnView>, Problem> {
+    let msg = SendMessage {
+        input,
+        interrupt: false,
+        steer: Some(true),
+        idempotency_key: idempotency_key.to_owned(),
+        trigger: TriggerKind::Api,
+        files: Vec::new(),
+        outcome: None,
+    };
+    admit_steer(deps, conn, principal, row, &msg, true).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn queue_turn(
     deps: &EngineDeps,
@@ -1301,7 +1338,27 @@ async fn queue_turn(
     outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
-        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None,
+        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, 0,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn queue_turn_with_hop(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    row: &sessions::SessionRow,
+    input: &Value,
+    interrupt: bool,
+    key: &str,
+    trigger: TriggerKind,
+    files: &[daimyo_types::files::FileInput],
+    outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
+    swarm_hop: i32,
+) -> Result<TurnView, Problem> {
+    queue_turn_inner(
+        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, swarm_hop,
     )
     .await
 }
@@ -1319,6 +1376,7 @@ async fn queue_turn_inner(
     files: &[daimyo_types::files::FileInput],
     outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
     preadmitted: Option<Option<TaskId>>,
+    swarm_hop: i32,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
@@ -1390,6 +1448,9 @@ async fn queue_turn_inner(
     // admission: an unreadable or missing object queues no turn (§11c.2).
     crate::files::check_inputs(conn, deps, principal, &org, files).await?;
 
+    // Swarm turns lock the single swarms row and reserve tail-safe spend (SPEC-0005 §5.5).
+    let swarm_reservation = crate::swarm::reserve_turn_budget(conn, &row).await?;
+
     let deadline = row.expires_at;
     let task = TaskId::generate();
     tasks::insert(
@@ -1427,6 +1488,11 @@ async fn queue_turn_inner(
     tasks::set_runtime(conn, &task, runtime_class(&compiled))
         .await
         .map_err(unavailable)?;
+    if let Some((swarm_id, reserved_usd)) = swarm_reservation {
+        tasks::set_swarm_turn(conn, &task, &swarm_id, reserved_usd, swarm_hop)
+            .await
+            .map_err(unavailable)?;
+    }
     if let Some(parent) = workload_parent {
         tasks::set_parent(conn, &task, &parent)
             .await
@@ -1524,6 +1590,7 @@ async fn warm(
 ) -> Result<(), Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let session = row.session_id().map_err(row_unreadable)?;
+    crate::swarm::check_swarm_hot_cap(conn, row).await?;
     admit_hot(conn, deps, &org, &row.runtime, Some(&session)).await?;
     let moved = sessions::transition(conn, &session, SessionState::Cold, SessionState::Hot)
         .await
@@ -1566,7 +1633,7 @@ async fn warm(
 /// is never its own eviction victim. The eviction is counted and logged
 /// on the victim's session log in this transaction; if the transaction
 /// rolls back, neither the admission nor the eviction happened.
-async fn admit_hot(
+pub(crate) async fn admit_hot(
     conn: &mut PgConnection,
     deps: &EngineDeps,
     org: &OrgName,
@@ -1776,7 +1843,7 @@ async fn cancel_running(conn: &mut PgConnection, session: &SessionId) -> Result<
 ///
 /// Returns the turns it ended; once the transaction commits, the caller
 /// hands them to [`supervise::release_closed`], which also deletes the pod.
-async fn close_in(
+pub(crate) async fn close_in(
     conn: &mut PgConnection,
     id: &SessionId,
     row: &sessions::SessionRow,
@@ -1813,7 +1880,7 @@ async fn close_in(
 }
 
 /// Appends one `daimyo.session.v1` event to the session log and the outbox.
-async fn emit_state(
+pub(crate) async fn emit_state(
     conn: &mut PgConnection,
     org: &OrgName,
     project: &ProjectName,
@@ -1895,7 +1962,7 @@ async fn resolve(
     .map_err(|err| resolve_problem(err, req.agent.as_str(), endpoint))
 }
 
-fn resolve_problem(err: ResolveError, agent: &str, endpoint: &str) -> Problem {
+pub(crate) fn resolve_problem(err: ResolveError, agent: &str, endpoint: &str) -> Problem {
     match err {
         ResolveError::AgentNotFound { .. } => Problem::new(ProblemKind::NotFound)
             .with_detail(format!("agent {agent} not found"))
@@ -1928,7 +1995,7 @@ async fn agent_spec(conn: &mut PgConnection, req: &CreateSession) -> Result<Agen
     })
 }
 
-fn require_operation<'a>(
+pub(crate) fn require_operation<'a>(
     compiled: &'a CompiledRevision,
     operation: &OperationName,
     revision: &RevisionId,
@@ -1944,7 +2011,7 @@ fn require_operation<'a>(
         })
 }
 
-pub(super) async fn load_revision(
+pub(crate) async fn load_revision(
     conn: &mut PgConnection,
     org: &OrgName,
     agent: &AgentName,
@@ -2122,7 +2189,7 @@ fn chrono_duration(duration: Duration) -> chrono::Duration {
     chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX)
 }
 
-pub(super) fn parse<T>(what: &str, value: &str) -> Result<T, Problem>
+pub(crate) fn parse<T>(what: &str, value: &str) -> Result<T, Problem>
 where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,

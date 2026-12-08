@@ -38,6 +38,16 @@ pub async fn list_approvals(
     {
         return crate::problem_response(super::workflows::state_not_open(state));
     }
+    if let Some(swarm_id) = &query.swarm {
+        return match state.approvals.list_for_swarm(&principal, swarm_id).await {
+            Ok(page) => Json(Page {
+                items: page.items.iter().map(task_doc).collect(),
+                next_cursor: crate::dto::encode_cursor(page.next_cursor),
+            })
+            .into_response(),
+            Err(problem) => crate::problem_response(problem),
+        };
+    }
     // `limit` is validated by the service; an absent assignee lists the
     // caller's own approvals.
     let request = daimyo_workflow::ApprovalQuery {

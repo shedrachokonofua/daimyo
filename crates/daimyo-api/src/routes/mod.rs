@@ -20,6 +20,7 @@ pub mod schedules;
 pub mod scripts;
 pub mod session_files;
 pub mod sessions;
+pub mod swarms;
 pub mod tasks;
 pub mod token;
 pub mod tool_calls;
@@ -138,6 +139,54 @@ fn authenticated_routes(
         .route(
             "/v1/sessions/{id}/events/recent",
             get(sessions::session_recent_events),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/swarms",
+            post(swarms::create_swarm).get(swarms::list_swarms),
+        )
+        // `:close` arrives inside the `{id}` segment; the handler strips it.
+        .route(
+            "/v1/swarms/{id}",
+            get(swarms::get_swarm).post(swarms::swarm_action),
+        )
+        .route(
+            "/v1/swarms/{id}/members",
+            post(swarms::add_member).get(swarms::list_members),
+        )
+        .route(
+            "/v1/swarms/{id}/members/{alias}",
+            axum::routing::delete(swarms::remove_member),
+        )
+        .route(
+            "/v1/swarms/{id}/messages",
+            post(swarms::post_message).get(swarms::list_messages),
+        )
+        .route(
+            "/v1/swarms/{id}/items",
+            post(swarms::create_item).get(swarms::list_items),
+        )
+        .route(
+            "/v1/swarms/{id}/items/{item_id}",
+            get(swarms::get_item).patch(swarms::patch_item),
+        )
+        .route(
+            "/v1/swarms/{id}/events",
+            get(move |state, principal, id, headers, query| async move {
+                swarms::swarm_events_with_ping(
+                    state,
+                    principal,
+                    id,
+                    headers,
+                    query,
+                    session_ping,
+                    session_backstop,
+                )
+                .await
+            }),
+        )
+        .route(
+            "/v1/swarms/{id}/events/recent",
+            get(swarms::swarm_recent_events),
         )
         .route(
             "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",

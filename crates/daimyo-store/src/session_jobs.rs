@@ -168,6 +168,8 @@ fn parse_kind(value: &str) -> Result<JobKind> {
         "subagent" => Ok(JobKind::Subagent),
         "command" => Ok(JobKind::Command),
         "agent_call" => Ok(JobKind::AgentCall),
+        "swarm_message" => Ok(JobKind::SwarmMessage),
+        "swarm_item" => Ok(JobKind::SwarmItem),
         other => Err(StoreError::InvalidValue {
             entity: "session job kind",
             value: other.to_owned(),
@@ -1446,4 +1448,66 @@ async fn ensure_delivery(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Enqueues one engine-owned swarm delivery (`swarm_message` or `swarm_item`)
+/// on a member session so `queue_completion_batch` coalesces and wakes it
+/// (SPEC-0005 §5.3).
+///
+/// Inserts a terminal `Succeeded` row in `session_jobs` under
+/// [`daimyo_types::jobs::ENGINE_GENERATION`] and a `pending` row in
+/// `session_job_deliveries`, returning the delivery id.
+#[allow(clippy::too_many_arguments)]
+pub async fn enqueue_swarm_delivery(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    org: &str,
+    kind: JobKind,
+    native_id: &str,
+    label: &str,
+    summary: &str,
+    result_payload: Value,
+) -> Result<String> {
+    let now = Utc::now();
+    let job = BackgroundJob {
+        id: scoped_job_id(session, daimyo_types::jobs::ENGINE_GENERATION, native_id),
+        session: session.clone(),
+        generation: daimyo_types::jobs::ENGINE_GENERATION.to_owned(),
+        native_id: native_id.to_owned(),
+        revision: 1,
+        kind,
+        mode: None,
+        origin_task: "swarm".to_owned(),
+        origin_turn: 0,
+        parent_tool_call_id: native_id.to_owned(),
+        parent_job_id: None,
+        label: label.to_owned(),
+        state: JobState::Succeeded,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: Some(now),
+        command: None,
+        cwd: None,
+        exit_code: None,
+        summary: Some(summary.to_owned()),
+        result: Some(result_payload),
+        output_cursor: None,
+        delivery_error: None,
+        output_snapshot: None,
+        child_task: None,
+    };
+    let stored = insert_job(&mut *conn, session, org, &job).await?;
+    let delivery_id = format!("del-{}", stored.id);
+    sqlx::query!(
+        "INSERT INTO session_job_deliveries (id, org_id, session_id, job_id, state) \
+         VALUES ($1, $2, $3, $4, 'pending') \
+         ON CONFLICT (job_id) DO NOTHING",
+        delivery_id,
+        org,
+        session.as_str(),
+        stored.id,
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(delivery_id)
 }

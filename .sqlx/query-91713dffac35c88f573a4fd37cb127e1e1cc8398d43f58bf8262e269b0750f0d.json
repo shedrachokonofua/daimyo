@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime FROM sessions WHERE state = 'hot' AND evict_requested_at IS NULL AND idle_ttl_s > 0 AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') AND session_jobs.kind <> 'agent_call' ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd FROM sessions WHERE state = 'hot' AND evict_requested_at IS NULL AND idle_ttl_s > 0 AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') AND session_jobs.kind <> 'agent_call' ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at",
   "describe": {
     "columns": [
       {
@@ -343,6 +343,50 @@
             "name": "runtime"
           }
         }
+      },
+      {
+        "ordinal": 31,
+        "name": "swarm_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_id"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "swarm_alias",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_alias"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "swarm_reply_to",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_reply_to"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "swarm_turn_budget_usd",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_turn_budget_usd"
+          }
+        }
       }
     ],
     "parameters": {
@@ -381,8 +425,12 @@
       true,
       true,
       true,
-      false
+      false,
+      true,
+      true,
+      true,
+      true
     ]
   },
-  "hash": "659bbf75421da8cea37ebe6578ee36fee664fbe320a7d955e39163e8c2c647f2"
+  "hash": "91713dffac35c88f573a4fd37cb127e1e1cc8398d43f58bf8262e269b0750f0d"
 }

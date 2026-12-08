@@ -398,6 +398,7 @@ mod tests {
             journal: None,
             memory: None,
             calls: vec![],
+            swarm: None,
         }
     }
 

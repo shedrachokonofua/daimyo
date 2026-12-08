@@ -1965,6 +1965,7 @@ async fn authorize_operation_loads_caller_context_without_admission_side_effects
         workload: Workload::Task(TaskId::generate()),
         revision: RevisionId::from_number(1).unwrap(),
         act: None,
+        swarm: None,
     };
     admission
         .authorize_operation(&caller, &harness.org, &harness.project, &target, &operation)
@@ -2051,6 +2052,7 @@ async fn direct_workload_admission_serializes_concurrent_and_total_call_limits()
         workload: Workload::Task(parent.id.clone()),
         revision: RevisionId::from_number(1).unwrap(),
         act: None,
+        swarm: None,
     };
     let first_request = harness.request(AGENT, json!({}));
     let second_request = harness.request(AGENT, json!({}));
@@ -2153,6 +2155,7 @@ async fn session_children_follow_the_running_turn_not_queued_or_previous_turns()
         workload: Workload::Session(session),
         revision: RevisionId::from_number(1).unwrap(),
         act: None,
+        swarm: None,
     };
     let child = admission
         .create_task(&caller, &harness.request(AGENT, json!({})))
@@ -2229,6 +2232,7 @@ async fn delegation_depth_and_cycles_are_refused_with_the_recorded_chain() {
         workload: Workload::Task(id),
         revision: RevisionId::from_number(1).unwrap(),
         act: None,
+        swarm: None,
     };
     let child = admission
         .create_task(
@@ -2326,6 +2330,7 @@ async fn task_principal_with_allowed_call_creates_child_with_act_chain() {
         workload: Workload::Task(caller_task),
         revision: RevisionId::from_number(1).unwrap(),
         act: Some(Actor::new("user:shdrch", None)),
+        swarm: None,
     };
     let child = admission
         .create_task(&caller, &harness.request(AGENT, json!({"x": 1})))
@@ -2406,6 +2411,7 @@ async fn task_principal_calling_outside_its_calls_is_denied() {
         workload: Workload::Task(TaskId::generate()),
         revision: RevisionId::from_number(1).unwrap(),
         act: Some(Actor::new("user:shdrch", None)),
+        swarm: None,
     };
     let problem = admission
         .create_task(&caller, &harness.request(AGENT, json!({"x": 1})))
@@ -5212,6 +5218,7 @@ fn caller_principal(harness: &Harness, task: &TaskId) -> Principal {
         workload: Workload::Task(task.clone()),
         revision: RevisionId::from_number(1).unwrap(),
         act: Some(Actor::new("user:shdrch", None)),
+        swarm: None,
     }
 }
 

@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT swarm_id, swarm_reserved_usd, swarm_hop FROM tasks WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "swarm_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "swarm_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "swarm_reserved_usd",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "swarm_reserved_usd"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "swarm_hop",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "swarm_hop"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "b78d73dfbe5a782633ebb013057d2beabb0ad3694243995e7e41b4a81fd02550"
+}

@@ -243,6 +243,71 @@ impl Approvals {
         Ok(Page { items, next_cursor })
     }
 
+    /// Lists open approvals belonging to runtime swarm `swarm` (SPEC-0005 §5.2).
+    ///
+    /// Permits both the swarm owner (via `swarm::read`) and any assigned human
+    /// approver (via `approval::read`).
+    pub async fn list_for_swarm(
+        &self,
+        principal: &Principal,
+        swarm: &daimyo_types::ids::SwarmId,
+    ) -> Result<Page<ApprovalView>, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let Some(swarm_row) = daimyo_store::swarms::get(&mut tx, swarm)
+            .await
+            .map_err(into_problem)?
+        else {
+            return Err(not_found("swarm", swarm.as_str()));
+        };
+        let org = swarm_row.org().map_err(into_problem)?;
+        let project = swarm_row.project_name().map_err(into_problem)?;
+        let rows = approvals::list_by_swarm(&mut tx, swarm, Some(ApprovalState::Open))
+            .await
+            .map_err(into_problem)?;
+        drop(tx);
+
+        let authorizer = self.authz.authorizer(principal.org()).await?;
+        let can_read_swarm = authorizer
+            .evaluate(&AuthzRequest {
+                principal: principal.clone(),
+                action: Action::SwarmRead,
+                resource: Resource::Swarm {
+                    org: org.clone(),
+                    project,
+                    swarm: swarm.clone(),
+                    owner: swarm_row.owner.clone(),
+                    state: swarm_row.state.as_str().to_owned(),
+                },
+                context: daimyo_authz::AuthzContext::default(),
+            })
+            .allowed;
+
+        let mut items = Vec::new();
+        for row in &rows {
+            let readable = can_read_swarm
+                || authorizer
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: Action::ApprovalRead,
+                        resource: Resource::Approval {
+                            org: org.clone(),
+                            workflow_run: None,
+                            id: row.id.clone(),
+                            assignees: row.assignees.clone(),
+                        },
+                        context: daimyo_authz::AuthzContext::default(),
+                    })
+                    .allowed;
+            if readable {
+                items.push(ApprovalView::from_row(row)?);
+            }
+        }
+        Ok(Page {
+            items,
+            next_cursor: None,
+        })
+    }
+
     /// Resolves an open approval with `resolution`.
     ///
     /// The approval must still be open, the decision must be allowed, `values`
@@ -459,6 +524,60 @@ impl Approvals {
             Some(&resolution.decision),
         )
         .await?;
+        if let Some(swarm_id_str) = approvals::swarm_id_of(tx, id).await.map_err(into_problem)?
+            && let Ok(swarm_id) = daimyo_types::ids::SwarmId::new(swarm_id_str)
+            && let Ok(Some(swarm)) = daimyo_store::swarms::get(tx, &swarm_id).await
+        {
+            let author_kind = match principal {
+                Principal::User { .. } => daimyo_types::swarm::SwarmAuthorKind::User,
+                Principal::Service { .. } => daimyo_types::swarm::SwarmAuthorKind::Service,
+                Principal::Workload { .. } => daimyo_types::swarm::SwarmAuthorKind::Member,
+            };
+            let author_principal = principal.sub();
+            let _ = daimyo_store::swarms::append_event(
+                tx,
+                &swarm_id,
+                &org,
+                &project,
+                daimyo_types::swarm::SwarmEventKind::Approval,
+                &author_principal,
+                author_kind,
+                &author_principal,
+                json!({
+                    "approvalId": id,
+                    "state": "resolved",
+                    "decision": resolution.decision,
+                    "resolvedBy": principal.sub(),
+                    "sessionId": approval.session_id,
+                    "tool": tool,
+                }),
+                true,
+            )
+            .await;
+            if swarm.state == daimyo_types::swarm::SwarmState::Open
+                && daimyo_store::swarms::is_quiescent(tx, &swarm_id)
+                    .await
+                    .unwrap_or(false)
+                && daimyo_store::swarms::last_event_kind(tx, &swarm_id)
+                    .await
+                    .unwrap_or(None)
+                    != Some(daimyo_types::swarm::SwarmEventKind::Idle)
+            {
+                let _ = daimyo_store::swarms::append_event(
+                    tx,
+                    &swarm_id,
+                    &org,
+                    &project,
+                    daimyo_types::swarm::SwarmEventKind::Idle,
+                    "engine",
+                    daimyo_types::swarm::SwarmAuthorKind::Engine,
+                    "engine",
+                    json!({ "settledSpendUsd": swarm.settled_spend_usd }),
+                    true,
+                )
+                .await;
+            }
+        }
         let updated = approvals::get(tx, id)
             .await
             .map_err(into_problem)?
@@ -580,6 +699,24 @@ impl Approvals {
         let arguments = redact_arguments(&call.args);
         let org = row.org_id.parse().map_err(into_problem)?;
         let project = row.project.parse().map_err(into_problem)?;
+        // If this session belongs to a runtime swarm with explicit `approvers[]`,
+        // assign the approval to those principals so humans resolve directly with
+        // real audit attribution (SPEC-0005 D6).
+        let mut swarm_context: Option<(daimyo_types::ids::SwarmId, Option<String>, Vec<String>)> =
+            None;
+        if let Some(sid_str) = row.session_id.as_deref()
+            && let Ok(sid) = sid_str.parse::<daimyo_types::ids::SessionId>()
+            && let Ok(Some(srow)) = sessions::get(&mut tx, &sid).await
+            && let Some(swarm_id_str) = srow.swarm_id.as_deref()
+            && let Ok(swarm_id) = daimyo_types::ids::SwarmId::new(swarm_id_str)
+            && let Ok(Some(swarm)) = daimyo_store::swarms::get(&mut tx, &swarm_id).await
+        {
+            swarm_context = Some((swarm_id, srow.swarm_alias, swarm.approvers));
+        }
+        let assignees = match &swarm_context {
+            Some((_, _, approvers)) if !approvers.is_empty() => approvers.clone(),
+            _ => user_assignees(&owner),
+        };
         approvals::insert_tool(
             &mut tx,
             &NewToolApproval {
@@ -592,7 +729,7 @@ impl Approvals {
                 tool: call.tool.clone(),
                 arguments: arguments.clone(),
                 title: format!("Tool approval: {}", call.identity()),
-                assignees: user_assignees(&owner),
+                assignees,
                 decisions: TOOL_APPROVAL_DECISIONS
                     .iter()
                     .map(|decision| (*decision).to_owned())
@@ -604,6 +741,32 @@ impl Approvals {
         )
         .await
         .map_err(into_problem)?;
+        if let Some((swarm_id, alias, _)) = &swarm_context {
+            approvals::set_swarm_id(&mut tx, &id, swarm_id)
+                .await
+                .map_err(into_problem)?;
+            let author_principal = principal.sub();
+            let _ = daimyo_store::swarms::append_event(
+                &mut tx,
+                swarm_id,
+                &org,
+                &project,
+                daimyo_types::swarm::SwarmEventKind::Approval,
+                alias.as_deref().unwrap_or("engine"),
+                daimyo_types::swarm::SwarmAuthorKind::Member,
+                &author_principal,
+                json!({
+                    "approvalId": id,
+                    "state": "open",
+                    "sessionId": row.session_id,
+                    "alias": alias,
+                    "server": call.server,
+                    "tool": call.tool,
+                }),
+                true,
+            )
+            .await;
+        }
         emit_tool_approval(
             &mut tx,
             &org,

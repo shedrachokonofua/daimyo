@@ -127,6 +127,7 @@ async fn task_may_invoke(store: &Store) -> bool {
             ),
             revision: RevisionId::new("r-1").unwrap(),
             act: None,
+            swarm: None,
         },
         action: Action::AgentInvoke,
         resource: Resource::Operation {

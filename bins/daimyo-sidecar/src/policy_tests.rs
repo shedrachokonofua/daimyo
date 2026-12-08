@@ -295,6 +295,7 @@ fn grants(mcp: &str, api: &str, policies: ToolPolicies, tools: Option<Vec<McpToo
         journal: None,
         memory: None,
         calls: vec![],
+        swarm: None,
     }
 }
 

@@ -523,6 +523,7 @@ impl Fixture {
                 aud: "daimyo".to_owned(),
                 exp: chrono::Utc::now() + chrono::Duration::minutes(10),
                 act: Some(Actor::new("user:alice", None)),
+                swarm: None,
             })
             .await
             .expect("a workload token is issued")
@@ -1631,6 +1632,7 @@ fn audience_claims(
             "task:seven30/marrow/caller/01J0",
             Some(Actor::new("user:alice", None)),
         )),
+        swarm: None,
     }
 }
 

@@ -153,6 +153,8 @@ fn context() -> MintContext {
         effective_model: None,
         narrowed_models: None,
         model_fallbacks: Default::default(),
+        swarm: None,
+        model_budget_cap_usd: None,
     }
 }
 

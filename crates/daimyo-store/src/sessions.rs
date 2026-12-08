@@ -25,7 +25,9 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use daimyo_types::events::CloudEvent;
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId};
+use daimyo_types::ids::{
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, SwarmId,
+};
 use daimyo_types::session::SessionState;
 
 use crate::error::{Result, StoreError};
@@ -71,6 +73,10 @@ macro_rules! session_row {
             forked_at_turn: row.forked_at_turn,
             parent_session: row.parent_session,
             runtime: row.runtime,
+            swarm_id: row.swarm_id,
+            swarm_alias: row.swarm_alias,
+            swarm_reply_to: row.swarm_reply_to,
+            swarm_turn_budget_usd: row.swarm_turn_budget_usd,
         })
     }};
 }
@@ -146,6 +152,14 @@ pub struct SessionRow {
     pub parent_session: Option<String>,
     /// Internal runtime placement class (`"pod"` or `"molecule"`, SPEC-0005 Stage 1A).
     pub runtime: String,
+    /// Owning swarm id when this session is a swarm member (SPEC-0005).
+    pub swarm_id: Option<String>,
+    /// Member alias within `swarm_id` (unique among non-closed members).
+    pub swarm_alias: Option<String>,
+    /// Auto-post target alias for external swarm members (defaults to `"owner"`).
+    pub swarm_reply_to: Option<String>,
+    /// Optional per-turn spend cap override (USD) for this swarm member.
+    pub swarm_turn_budget_usd: Option<f64>,
 }
 
 impl SessionRow {
@@ -198,6 +212,8 @@ pub struct SessionFilter<'a> {
     pub state: Option<SessionState>,
     /// Restrict to sessions forked from this one (§11a.7).
     pub forked_from: Option<&'a SessionId>,
+    /// Restrict to member sessions of one swarm (SPEC-0005).
+    pub swarm: Option<&'a SwarmId>,
     /// Restrict to sessions whose id appears in this set.
     pub ids: Option<&'a [String]>,
     /// Keyset cursor: sessions with a smaller id.
@@ -237,7 +253,8 @@ pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Sessi
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn, parent_session, runtime \
+                forked_from, forked_at_turn, parent_session, runtime, \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
          FROM sessions WHERE id = $1",
         id.as_str()
     )
@@ -260,13 +277,15 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                     snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                     evict_requested_at, warmed_at, warm_trigger, \
                     lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                    forked_from, forked_at_turn, parent_session, runtime \
+                    forked_from, forked_at_turn, parent_session, runtime, \
+                    swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
              FROM sessions \
              WHERE ($1::text IS NULL OR org_id = $1) \
                AND ($2::text IS NULL OR agent = $2) \
                AND ($3::text IS NULL OR state = $3) \
                AND ($4::text IS NULL OR forked_from = $4) \
                AND ($5::text IS NULL OR id < $5) \
+               AND ($8::text IS NULL OR swarm_id = $8) \
                AND id = ANY($7::text[]) \
              ORDER BY CASE WHEN $4::text IS NULL THEN 0 ELSE 1 END, \
                       CASE WHEN $4::text IS NULL THEN id END DESC, \
@@ -280,6 +299,7 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
         .bind(filter.cursor)
         .bind(filter.limit)
         .bind(ids)
+        .bind(filter.swarm.map(SwarmId::as_str))
         .fetch_all(conn)
         .await?;
         return rows
@@ -318,6 +338,10 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                     forked_at_turn: row.try_get("forked_at_turn")?,
                     parent_session: row.try_get("parent_session")?,
                     runtime: row.try_get("runtime")?,
+                    swarm_id: row.try_get("swarm_id")?,
+                    swarm_alias: row.try_get("swarm_alias")?,
+                    swarm_reply_to: row.try_get("swarm_reply_to")?,
+                    swarm_turn_budget_usd: row.try_get("swarm_turn_budget_usd")?,
                 })
             })
             .collect();
@@ -328,13 +352,15 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn, parent_session, runtime \
+                forked_from, forked_at_turn, parent_session, runtime, \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
          FROM sessions \
          WHERE ($1::text IS NULL OR org_id = $1) \
            AND ($2::text IS NULL OR agent = $2) \
            AND ($3::text IS NULL OR state = $3) \
            AND ($4::text IS NULL OR forked_from = $4) \
            AND ($5::text IS NULL OR id < $5) \
+           AND ($7::text IS NULL OR swarm_id = $7) \
          ORDER BY CASE WHEN $4::text IS NULL THEN 0 ELSE 1 END, \
                   CASE WHEN $4::text IS NULL THEN id END DESC, \
                   created_at ASC, id ASC \
@@ -344,7 +370,8 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
         filter.state.map(|state| state.to_string()),
         filter.forked_from.map(SessionId::as_str),
         filter.cursor,
-        filter.limit
+        filter.limit,
+        filter.swarm.map(SwarmId::as_str)
     )
     .fetch_all(conn)
     .await?;
@@ -868,7 +895,8 @@ pub async fn claim_hot(
                    snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                    evict_requested_at, warmed_at, warm_trigger, \
                    lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                   forked_from, forked_at_turn, parent_session, runtime",
+                   forked_from, forked_at_turn, parent_session, runtime, \
+                   swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd",
         owner,
         expires_at,
         limit,
@@ -894,7 +922,8 @@ pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn, parent_session, runtime \
+                forked_from, forked_at_turn, parent_session, runtime, \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
          FROM sessions \
          WHERE state = 'hot' AND evict_requested_at IS NULL AND idle_ttl_s > 0 \
            AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 \
@@ -1016,7 +1045,8 @@ pub async fn pick_eviction_victim(
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn, parent_session, runtime \
+                forked_from, forked_at_turn, parent_session, runtime, \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
          FROM sessions \
          WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL \
            AND ($2::text IS NULL OR id <> $2) \
@@ -1061,7 +1091,8 @@ pub async fn pick_eviction_victim_runtime(
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                forked_from, forked_at_turn, parent_session, runtime \
+                forked_from, forked_at_turn, parent_session, runtime, \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
          FROM sessions \
          WHERE org_id = $1 AND runtime = $2 AND state = 'hot' AND evict_requested_at IS NULL \
            AND ($3::text IS NULL OR id <> $3) \
@@ -1629,6 +1660,31 @@ pub async fn set_runtime(conn: &mut PgConnection, id: &SessionId, runtime: &str)
         "UPDATE sessions SET runtime = $2, updated_at = now() WHERE id = $1",
         id.as_str(),
         runtime
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Binds a newly inserted session to a runtime swarm (SPEC-0005).
+pub async fn set_swarm(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    swarm_id: &SwarmId,
+    alias: &str,
+    reply_to: Option<&str>,
+    turn_budget_usd: Option<f64>,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions \
+         SET swarm_id = $2, swarm_alias = $3, swarm_reply_to = $4, \
+             swarm_turn_budget_usd = $5, updated_at = now() \
+         WHERE id = $1",
+        id.as_str(),
+        swarm_id.as_str(),
+        alias,
+        reply_to,
+        turn_budget_usd,
     )
     .execute(conn)
     .await?;

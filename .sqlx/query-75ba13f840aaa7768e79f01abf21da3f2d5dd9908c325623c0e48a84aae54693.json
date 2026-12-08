@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(SUM(swarm_reserved_usd), 0.0)::double precision AS \"reserved!\"\n           FROM tasks\n           WHERE swarm_id = $1\n             AND state IN ('pending', 'admitted', 'starting', 'running', 'canceling')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "reserved!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "75ba13f840aaa7768e79f01abf21da3f2d5dd9908c325623c0e48a84aae54693"
+}

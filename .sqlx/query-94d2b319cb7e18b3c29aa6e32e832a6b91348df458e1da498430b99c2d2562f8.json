@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tasks SET swarm_id = $2, swarm_reserved_usd = $3, swarm_hop = $4, updated_at = now() WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Float8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "94d2b319cb7e18b3c29aa6e32e832a6b91348df458e1da498430b99c2d2562f8"
+}

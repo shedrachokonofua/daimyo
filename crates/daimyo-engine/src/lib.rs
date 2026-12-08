@@ -32,7 +32,8 @@ pub mod recall_sql;
 mod redact;
 pub mod session;
 mod store_rows;
-mod supervisor;
+pub mod supervisor;
+pub mod swarm;
 mod trace;
 mod view;
 
@@ -50,6 +51,7 @@ pub use machine::{Illegal, TaskInput, next_state};
 pub use memory_dream::DreamView;
 pub use metrics::{Metrics, TerminalObservation};
 pub use outcome::grades_of;
+pub use swarm::Swarms;
 pub use trace::TraceContext;
 pub use view::{CreateTask, ListTasks, Page, TaskView};
 

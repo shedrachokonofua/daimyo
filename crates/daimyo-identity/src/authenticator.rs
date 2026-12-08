@@ -490,6 +490,10 @@ pub(crate) struct TaskTokenClaims {
     trust: daimyo_types::crd::AgentTrust,
     #[serde(default)]
     act: Option<Actor>,
+    #[serde(default)]
+    swarm_id: Option<String>,
+    #[serde(default)]
+    swarm_alias: Option<String>,
 }
 
 fn map_external(
@@ -615,14 +619,27 @@ pub(crate) fn map_task(org: &OrgName, claims: TaskTokenClaims) -> Result<Princip
         return Err(AuthError::InvalidTaskToken);
     }
     let (kind, id) = task_workload(&claims).ok_or(AuthError::InvalidTaskToken)?;
+    let workload = Workload::from_kind(kind, id).map_err(|_| AuthError::InvalidTaskToken)?;
+    let swarm = match (claims.swarm_id, claims.swarm_alias) {
+        (Some(swarm_id), Some(alias)) => {
+            let id = daimyo_types::ids::SwarmId::new(swarm_id)
+                .map_err(|_| AuthError::InvalidTaskToken)?;
+            daimyo_types::swarm::validate_swarm_alias(&alias)
+                .map_err(|_| AuthError::InvalidTaskToken)?;
+            Some(daimyo_types::swarm::SwarmIdentity { id, alias })
+        }
+        (None, None) => None,
+        _ => return Err(AuthError::InvalidTaskToken),
+    };
     Ok(Principal::Workload {
         trust: claims.trust,
         org: org.clone(),
         project: ProjectName::new(&claims.project).map_err(|_| AuthError::InvalidTaskToken)?,
         agent: AgentName::new(&claims.agent).map_err(|_| AuthError::InvalidTaskToken)?,
-        workload: Workload::from_kind(kind, id).map_err(|_| AuthError::InvalidTaskToken)?,
+        workload,
         revision: RevisionId::new(&claims.revision).map_err(|_| AuthError::InvalidTaskToken)?,
         act: claims.act,
+        swarm,
     })
 }
 

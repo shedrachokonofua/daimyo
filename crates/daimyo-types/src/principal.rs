@@ -47,6 +47,9 @@ pub enum Principal {
         revision: RevisionId,
         /// Delegation chain, innermost first (§7.3).
         act: Option<Actor>,
+        /// Signed swarm membership for sessions belonging to a runtime swarm (SPEC-0005).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm: Option<crate::swarm::SwarmIdentity>,
     },
 }
 
@@ -108,6 +111,14 @@ impl Principal {
                 ..
             }
         )
+    }
+
+    /// The signed swarm membership of a swarm member workload, if any (SPEC-0005).
+    pub fn swarm(&self) -> Option<&crate::swarm::SwarmIdentity> {
+        match self {
+            Self::Workload { swarm, .. } => swarm.as_ref(),
+            _ => None,
+        }
     }
 }
 
@@ -218,6 +229,7 @@ mod tests {
             workload: Workload::Task(TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap()),
             revision: crate::ids::RevisionId::new("r-12").unwrap(),
             act: Some(Actor::new("user:shdrch", None)),
+            swarm: None,
         };
         assert_eq!(
             principal.sub(),
@@ -240,6 +252,7 @@ mod tests {
             workload: Workload::Session(session.clone()),
             revision: crate::ids::RevisionId::new("r-12").unwrap(),
             act: None,
+            swarm: None,
         };
         assert_eq!(
             principal.sub(),

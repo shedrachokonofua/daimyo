@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() WHERE id IN ( SELECT id FROM sessions WHERE state = 'hot' AND retiring_pod_handle IS NULL AND (lease_expires_at IS NULL OR lease_expires_at < now()) AND NOT (id = ANY($4::text[])) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 ) RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime",
+  "query": "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() WHERE id IN ( SELECT id FROM sessions WHERE state = 'hot' AND retiring_pod_handle IS NULL AND (lease_expires_at IS NULL OR lease_expires_at < now()) AND NOT (id = ANY($4::text[])) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 ) RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd",
   "describe": {
     "columns": [
       {
@@ -343,6 +343,50 @@
             "name": "runtime"
           }
         }
+      },
+      {
+        "ordinal": 31,
+        "name": "swarm_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_id"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "swarm_alias",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_alias"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "swarm_reply_to",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_reply_to"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "swarm_turn_budget_usd",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_turn_budget_usd"
+          }
+        }
       }
     ],
     "parameters": {
@@ -384,8 +428,12 @@
       true,
       true,
       true,
-      false
+      false,
+      true,
+      true,
+      true,
+      true
     ]
   },
-  "hash": "274e9de24981bb0df738ddd9352f9e1655fe1a6c15903bed2bfd8eacc006fab4"
+  "hash": "8d91c596794c79a8162f7c256688872c602293012b10bca6542630edb4e7e1e4"
 }

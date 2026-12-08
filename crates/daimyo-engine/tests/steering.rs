@@ -1185,6 +1185,7 @@ async fn fallback_keeps_parent_after_workload_ends() {
         workload: Workload::Task(root.task.id.clone()),
         revision: root.session.revision.clone(),
         act: None,
+        swarm: None,
     };
     sessions
         .send(&principal, &id, &steer_message())

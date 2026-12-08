@@ -123,6 +123,10 @@ impl Sessions {
         if row.state.is_terminal() {
             return Err(closed(id));
         }
+        if row.swarm_id.is_some() {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail("swarm member sessions cannot be rewound"));
+        }
         let caller = crate::admission::caller_context(&mut tx, principal).await;
         let view = authorize_session(deps, principal, Action::SessionRewind, &row, &caller).await?;
         let org = view.org.clone();

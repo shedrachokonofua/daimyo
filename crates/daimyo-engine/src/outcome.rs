@@ -352,6 +352,7 @@ fn task_principal(
             .clone()
             .map(|act| serde_json::from_value::<Actor>(act).map_err(|err| err.to_string()))
             .transpose()?,
+        swarm: None,
     })
 }
 

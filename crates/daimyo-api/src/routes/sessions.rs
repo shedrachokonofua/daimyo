@@ -201,6 +201,13 @@ pub struct SessionDoc {
     pub steer: crate::dto::SteerCapabilityDoc,
     /// Live agent and command jobs, independent of the foreground turn.
     pub job_counts: crate::dto::JobCountsDoc,
+    /// Owning runtime swarm id when this session is a swarm member (SPEC-0005).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub swarm_id: Option<daimyo_types::ids::SwarmId>,
+    /// Member alias inside `swarm_id`, when this session is a swarm member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_alias: Option<String>,
 }
 
 /// Query parameters of `GET /v1/sessions`.
@@ -224,6 +231,10 @@ pub struct ListSessionsQuery {
     #[serde(default)]
     #[param(value_type = Option<String>)]
     pub forked_from: Option<SessionId>,
+    /// Restrict to member sessions of this runtime swarm (SPEC-0005).
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    pub swarm: Option<daimyo_types::ids::SwarmId>,
     /// Restrict to sessions with these comma-separated ids (at most 200).
     #[serde(default)]
     pub id: Option<String>,
@@ -463,6 +474,7 @@ pub async fn list_sessions(
         agent: query.agent,
         state: query.state,
         forked_from: query.forked_from,
+        swarm: query.swarm,
         ids,
         limit: query.limit.unwrap_or(50).clamp(1, 200),
         cursor: match crate::dto::decode_cursor(query.cursor) {
@@ -1315,6 +1327,8 @@ fn session_doc(view: &SessionView) -> SessionDoc {
             command: view.job_counts.command,
             agent_call: view.job_counts.agent_call,
         },
+        swarm_id: view.swarm_id.clone(),
+        swarm_alias: view.swarm_alias.clone(),
     }
 }
 

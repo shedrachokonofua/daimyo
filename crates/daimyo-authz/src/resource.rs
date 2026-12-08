@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
+use daimyo_types::ids::{
+    AgentName, OperationName, OrgName, ProjectName, SessionId, SwarmId, TaskId,
+};
 
 /// The resource an [`crate::Action`] is attempted against.
 ///
@@ -183,6 +185,19 @@ pub enum Resource {
         /// The bundle name.
         bundle: String,
     },
+    /// A runtime swarm inside a project (SPEC-0005).
+    Swarm {
+        /// The owning organization.
+        org: OrgName,
+        /// The owning project.
+        project: ProjectName,
+        /// The swarm identifier.
+        swarm: SwarmId,
+        /// The principal `sub` that owns the swarm.
+        owner: String,
+        /// Current lifecycle state (`open`, `closing`, `closed`).
+        state: String,
+    },
 }
 
 /// The resource's path, as audit records name it: `orgs/<org>/…`, with the
@@ -252,6 +267,12 @@ impl fmt::Display for Resource {
                 "orgs/{org}/projects/{project}/schedules/{kind}/{owner}/{name}"
             ),
             Self::Bundle { org, bundle } => write!(f, "orgs/{org}/bundles/{bundle}"),
+            Self::Swarm {
+                org,
+                project,
+                swarm,
+                ..
+            } => write!(f, "orgs/{org}/projects/{project}/swarms/{swarm}"),
         }
     }
 }

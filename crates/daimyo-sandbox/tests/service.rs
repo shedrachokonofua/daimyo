@@ -75,6 +75,7 @@ fn task_principal(task: &str) -> Principal {
         workload: Workload::Task(TaskId::new(task).unwrap()),
         revision: RevisionId::new("r-1").unwrap(),
         act: None,
+        swarm: None,
     }
 }
 
@@ -717,6 +718,7 @@ async fn a_session_principal_creates_a_sandbox_clamped_to_the_session_expiry() {
         workload: Workload::Session(session.clone()),
         revision: RevisionId::new("r-1").unwrap(),
         act: None,
+        swarm: None,
     };
 
     // No cluster, so the pod is never created; the row is committed first.

@@ -210,6 +210,10 @@ impl SessionEngine {
                     _ = shutdown.cancelled() => break,
                     () = self.wake_cold() => {}
                 }
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    () = self.sweep_expired_swarms() => {}
+                }
                 let excluded: Vec<&str> = held.values().map(|id| id.as_str()).collect();
                 let batch = tokio::select! {
                     _ = shutdown.cancelled() => break,
@@ -317,6 +321,25 @@ impl SessionEngine {
                 Err(err) => {
                     warn!(%session, error = %err, "waking a cold session for a job completion failed");
                 }
+            }
+        }
+    }
+
+    /// Closes open runtime swarms whose TTL deadline has passed (SPEC-0005).
+    async fn sweep_expired_swarms(&self) {
+        let expired = match self.deps.store.engine_tx().await {
+            Ok(mut tx) => {
+                let rows = daimyo_store::swarms::expired_open(&mut tx, Utc::now())
+                    .await
+                    .unwrap_or_default();
+                let _ = tx.commit().await;
+                rows
+            }
+            Err(_) => return,
+        };
+        for row in expired {
+            if let Ok(id) = row.swarm_id() {
+                crate::swarm::Swarms::close_expired(&self.deps, &id).await;
             }
         }
     }
@@ -670,7 +693,7 @@ impl Guard {
                     .engine_tx()
                     .await
                     .map_err(|e| e.to_string())?;
-                let enabled = crate::session::jobs::opted_in(&self.compiled.config_contents);
+                let enabled = self.deliveries_enabled();
                 let turn =
                     crate::session::jobs::select_next(&self.deps, &mut tx, &session, enabled)
                         .await?;
@@ -1089,7 +1112,7 @@ impl Guard {
                 return Ok(None);
             }
         };
-        let generation = if crate::session::jobs::opted_in(&self.compiled.config_contents) {
+        let generation = if self.deliveries_enabled() {
             let session = self.session()?;
             let mut tx = self
                 .deps
@@ -1416,7 +1439,7 @@ impl Guard {
             // `admitted` state start new model work only inside the session
             // budget. A spend reading still missing after the grace fails
             // closed, saying so rather than calling the budget spent.
-            if crate::session::jobs::opted_in(&self.compiled.config_contents) {
+            if self.deliveries_enabled() {
                 // The refusal is recorded on the deliveries themselves:
                 // refused rows stop pinning the session and stop waking
                 // turns until a later admission re-evaluates them (§11a.9).
@@ -1703,7 +1726,7 @@ impl Guard {
     /// Returns completions claimed by a turn that ended without consuming
     /// them, so a later admitted turn can deliver the same receipts.
     async fn release_job_claims(&self, task: &TaskId) {
-        if !crate::session::jobs::opted_in(&self.compiled.config_contents) {
+        if !self.deliveries_enabled() {
             return;
         }
         let Ok(mut conn) = self.deps.store.engine_conn().await else {
@@ -1717,7 +1740,7 @@ impl Guard {
 
     /// Refuses the batch a job turn held when it ended without a result.
     async fn refuse_job_claims(&self, task: &TaskId, reason: &str) {
-        if !crate::session::jobs::opted_in(&self.compiled.config_contents) {
+        if !self.deliveries_enabled() {
             return;
         }
         let Ok(mut conn) = self.deps.store.engine_conn().await else {
@@ -1879,8 +1902,18 @@ impl Guard {
         events: &TaskEvents,
         terminal: Terminal,
     ) -> Result<TurnFlow, String> {
+        let mut effective_turn_budget = self.turn_budget();
+        if self.row.swarm_id.is_some()
+            && let Ok(mut conn) = self.deps.store.engine_conn().await
+            && let Ok(Some((_, Some(reserved), _))) = tasks::swarm_turn_info(&mut conn, task).await
+        {
+            effective_turn_budget = Some(match effective_turn_budget {
+                Some(grant) => grant.min(reserved),
+                None => reserved,
+            });
+        }
         let over_budget = matches!(&terminal, Terminal::Result(_))
-            && self.turn_spent().await > self.turn_budget().unwrap_or(f64::INFINITY);
+            && self.turn_spent().await > effective_turn_budget.unwrap_or(f64::INFINITY);
         let (input, patch) = match &terminal {
             _ if over_budget => (
                 TaskInput::BudgetExceeded,
@@ -1890,7 +1923,7 @@ impl Guard {
                 },
             ),
             Terminal::Result(result) => {
-                if crate::session::jobs::opted_in(&self.compiled.config_contents) {
+                if self.deliveries_enabled() {
                     let _ = crate::session::jobs::acknowledge_turn(&self.deps, turn).await;
                 }
                 let valid = self.result_valid(turn, result);
@@ -2376,6 +2409,7 @@ impl Guard {
                 &[],
                 None,
                 Some(parent),
+                0,
             )
             .await
             .map_err(|e| format!("steer fallback admission: {e:?}"))?;
@@ -2610,7 +2644,7 @@ impl Guard {
             model: turn.model.clone(),
             reasoning_effort: turn.reasoning_effort.clone(),
         };
-        if crate::session::jobs::opted_in(&self.compiled.config_contents)
+        if self.deliveries_enabled()
             && let Some(session_context) = context.session.as_mut()
         {
             let mut tx = self
@@ -3560,7 +3594,35 @@ impl Guard {
     /// the expiry once the pod holds the set.
     async fn mint_set(&self) -> Result<(MintedSet, DateTime<Utc>), String> {
         let expires = grant_expiry(self.row.expires_at, Utc::now());
-        let context = self.grant_context(expires)?;
+        let mut context = self.grant_context(expires)?;
+        if let Some(swarm_id_str) = self.row.swarm_id.as_deref()
+            && let Ok(swarm_id) = daimyo_types::ids::SwarmId::new(swarm_id_str)
+            && let Ok(mut conn) = self.deps.store.engine_conn().await
+        {
+            // Clamp LiteLLM virtual key cap to the queued turn's reservation
+            // (or remaining swarm budget) per SPEC-0005 D3.
+            let session = self.session()?;
+            let mut cap = self.row.swarm_turn_budget_usd;
+            if let Ok(Some(next_turn)) = sessions::next_pending_turn(&mut conn, &session).await
+                && let Ok(tid) = next_turn.task_id()
+                && let Ok(Some((_, Some(reserved), _))) =
+                    tasks::swarm_turn_info(&mut conn, &tid).await
+            {
+                cap = Some(reserved);
+            } else if let Ok(Some(swarm)) = daimyo_store::swarms::get(&mut conn, &swarm_id).await {
+                let member_cap = cap.or(swarm.member_turn_budget_usd);
+                cap = match (member_cap, swarm.budget_usd) {
+                    (Some(m), Some(total)) => {
+                        let rem = (total - swarm.settled_spend_usd).max(0.0);
+                        Some(m.min(rem))
+                    }
+                    (Some(m), None) => Some(m),
+                    (None, Some(total)) => Some((total - swarm.settled_spend_usd).max(0.0)),
+                    (None, None) => None,
+                };
+            }
+            context.model_budget_cap_usd = cap;
+        }
         let operation = self.operation()?;
         // The session pod acts for the session's owner, so the task token's
         // chain names them: the file read rule (§11c.2) walks it to the
@@ -4112,12 +4174,28 @@ impl Guard {
         })
     }
 
+    /// Whether this session uses the engine completion-batch delivery channel
+    /// (native background jobs opted in, or member of a runtime swarm).
+    fn deliveries_enabled(&self) -> bool {
+        crate::session::jobs::opted_in(&self.compiled.config_contents)
+            || self.row.swarm_id.is_some()
+    }
+
     /// The mint identity naming the session, which is what the grants are
     /// minted for. The pod serves the session rather than one turn, so the
     /// workload is the session itself and its `<self>` is the session's
     /// `sessions/<id>/` too (§11c.2).
     fn grant_context(&self, deadline: chrono::DateTime<Utc>) -> Result<MintContext, String> {
         let session = self.session()?;
+        let swarm = match (&self.row.swarm_id, &self.row.swarm_alias) {
+            (Some(id), Some(alias)) => daimyo_types::ids::SwarmId::new(id).ok().map(|id| {
+                daimyo_types::swarm::SwarmIdentity {
+                    id,
+                    alias: alias.clone(),
+                }
+            }),
+            _ => None,
+        };
         Ok(MintContext {
             trust: self.compiled.trust,
             workload: Workload::Session(session.clone()),
@@ -4134,6 +4212,8 @@ impl Guard {
             effective_model: None,
             narrowed_models: None,
             model_fallbacks: self.compiled.harness_model_fallbacks(None, None),
+            swarm,
+            model_budget_cap_usd: self.row.swarm_turn_budget_usd,
         })
     }
 
@@ -4483,7 +4563,7 @@ pub(super) async fn end_open_turns(
 /// alone may take up to [`EngineConfig::snapshot_timeout`].
 ///
 /// [`EngineConfig::snapshot_timeout`]: crate::EngineConfig::snapshot_timeout
-pub(super) fn release_closed(deps: &Arc<EngineDeps>, session: SessionId, ended: Vec<TaskId>) {
+pub(crate) fn release_closed(deps: &Arc<EngineDeps>, session: SessionId, ended: Vec<TaskId>) {
     let deps = deps.clone();
     tokio::spawn(async move { release(&deps, &session, &ended).await });
 }

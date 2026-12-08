@@ -2034,6 +2034,8 @@ impl Supervisor {
             effective_model,
             narrowed_models,
             model_fallbacks,
+            swarm: None,
+            model_budget_cap_usd: None,
         }
     }
 

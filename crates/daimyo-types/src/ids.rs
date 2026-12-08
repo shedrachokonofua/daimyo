@@ -450,6 +450,144 @@ impl From<SessionId> for String {
     }
 }
 
+/// Runtime swarm identifier: a ULID rendered as its 26-character Crockford string.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SwarmId(String);
+
+impl SwarmId {
+    /// Generates a new swarm ID from the current time.
+    pub fn generate() -> Self {
+        Self(ulid::Ulid::generate().to_string())
+    }
+
+    /// Parses a 26-character Crockford ULID string.
+    pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
+        let value = value.into();
+        match ulid::Ulid::from_string(&value) {
+            Ok(ulid) if ulid.to_string() == value => Ok(Self(value)),
+            _ => Err(IdError::new(
+                "swarm id",
+                &value,
+                "expected a 26-character ULID string",
+            )),
+        }
+    }
+
+    /// The typed ULID behind this swarm ID.
+    pub fn ulid(&self) -> ulid::Ulid {
+        ulid::Ulid::from_string(&self.0).expect("swarm id holds a valid ULID")
+    }
+
+    /// The swarm ID as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SwarmId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SwarmId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for SwarmId {
+    type Err = IdError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<String> for SwarmId {
+    type Error = IdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<SwarmId> for String {
+    fn from(value: SwarmId) -> Self {
+        value.0
+    }
+}
+
+/// Swarm work-item identifier: a ULID rendered as its 26-character Crockford string.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SwarmItemId(String);
+
+impl SwarmItemId {
+    /// Generates a new swarm item ID from the current time.
+    pub fn generate() -> Self {
+        Self(ulid::Ulid::generate().to_string())
+    }
+
+    /// Parses a 26-character Crockford ULID string.
+    pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
+        let value = value.into();
+        match ulid::Ulid::from_string(&value) {
+            Ok(ulid) if ulid.to_string() == value => Ok(Self(value)),
+            _ => Err(IdError::new(
+                "swarm item id",
+                &value,
+                "expected a 26-character ULID string",
+            )),
+        }
+    }
+
+    /// The typed ULID behind this swarm item ID.
+    pub fn ulid(&self) -> ulid::Ulid {
+        ulid::Ulid::from_string(&self.0).expect("swarm item id holds a valid ULID")
+    }
+
+    /// The swarm item ID as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SwarmItemId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SwarmItemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for SwarmItemId {
+    type Err = IdError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<String> for SwarmItemId {
+    type Error = IdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<SwarmItemId> for String {
+    fn from(value: SwarmItemId) -> Self {
+        value.0
+    }
+}
+
 /// Revision identifier: `r-<n>` with `n` a positive integer, per agent.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -551,6 +689,8 @@ id_schema!(AgentName, "AgentName", "^[a-z][a-z0-9-]{1,30}$");
 id_schema!(OperationName, "OperationName", "^[a-z][a-z0-9-]{0,62}$");
 id_schema!(TaskId, "TaskId", "^[0-9A-HJKMNP-TV-Z]{26}$");
 id_schema!(SessionId, "SessionId", "^[0-9A-HJKMNP-TV-Z]{26}$");
+id_schema!(SwarmId, "SwarmId", "^[0-9A-HJKMNP-TV-Z]{26}$");
+id_schema!(SwarmItemId, "SwarmItemId", "^[0-9A-HJKMNP-TV-Z]{26}$");
 
 #[cfg(test)]
 mod tests {

@@ -2076,7 +2076,7 @@ impl Turn {
         // through DeliveryAdmission without touching SessionJobs.
         let native: Vec<_> = deliveries
             .iter()
-            .filter(|delivery| delivery.job.kind != daimyo_types::jobs::JobKind::AgentCall)
+            .filter(|delivery| delivery.job.kind.is_native())
             .map(
                 |delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
                     id: delivery.id.clone(),
@@ -2557,7 +2557,7 @@ impl Turn {
         {
             let placed: Vec<_> = deliveries
                 .iter()
-                .filter(|delivery| delivery.job.kind != daimyo_types::jobs::JobKind::AgentCall)
+                .filter(|delivery| delivery.job.kind.is_native())
                 .map(
                     |delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
                         id: delivery.id.clone(),

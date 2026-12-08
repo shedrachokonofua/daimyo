@@ -627,8 +627,10 @@ async fn record_turn_spend(
     if let Some((previous, metered)) = superseded {
         meter(deps, &previous, metered);
     }
+    let settled_usd = figure.map(|(usd, _)| usd.to_f64().unwrap_or(0.0));
+    crate::swarm::on_turn_settled(deps, row, settled_usd.unwrap_or(0.0)).await;
     Some(Recorded {
-        usd: figure.map(|(usd, _)| usd.to_f64().unwrap_or(0.0)),
+        usd: settled_usd,
         settled,
     })
 }

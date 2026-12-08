@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::contract::AgentEvent;
-use crate::ids::{AgentName, OrgName, ProjectName, SessionId, TaskId};
+use crate::ids::{AgentName, OrgName, ProjectName, SessionId, SwarmId, TaskId};
 
 /// CloudEvent type: a task changed state (§12.1).
 pub const TASK_STATE_V1: &str = "daimyo.task.state.v1";
@@ -30,6 +30,8 @@ pub const APPROVAL_V1: &str = "daimyo.approval.v1";
 pub const SESSION_V1: &str = "daimyo.session.v1";
 /// CloudEvent type: a session background job snapshot (§11a.9).
 pub const SESSION_JOB_V1: &str = "daimyo.session.job.v1";
+/// CloudEvent type: a runtime swarm event (SPEC-0005).
+pub const SWARM_V1: &str = "daimyo.swarm.v1";
 /// CloudEvent type: a sandbox changed state (§12.1).
 pub const SANDBOX_V1: &str = "daimyo.sandbox.v1";
 /// CloudEvent type: a verified webhook body, published to `daimyo.<org>.ext.<name>` (§12.4).
@@ -179,6 +181,21 @@ pub struct SessionLiveDelta {
 /// A session's resource path, the `subject` of its CloudEvents (§12.1).
 pub fn session_resource(agent: &AgentName, session: &SessionId) -> String {
     format!("agents/{agent}/sessions/{session}")
+}
+
+/// The subject a swarm's events are published on (SPEC-0005).
+pub fn swarm_subject(org: &OrgName, project: &ProjectName, swarm: &SwarmId) -> String {
+    format!(
+        "daimyo.{}.swarms.{}.{}",
+        subject_token(org),
+        subject_token(project),
+        subject_token(swarm)
+    )
+}
+
+/// A swarm's resource path, the `subject` of its CloudEvents (SPEC-0005).
+pub fn swarm_resource(swarm: &SwarmId) -> String {
+    format!("swarms/{swarm}")
 }
 
 /// A workflow run's resource path, the `subject` of its run events (§12.1).

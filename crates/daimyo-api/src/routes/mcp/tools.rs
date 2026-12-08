@@ -37,6 +37,12 @@ pub const TOOL_NAMES: &[&str] = &[
     "session_warm",
     "session_rewind",
     "session_fork",
+    "swarm_create",
+    "swarm_get",
+    "swarm_post",
+    "swarm_read",
+    "swarm_items",
+    "swarm_close",
     "workflow_start",
     "workflow_run_get",
     "workflow_run_script",
@@ -261,6 +267,12 @@ fn handler_for(name: &str) -> Handler {
         "session_warm" => wrap_complete(|ctx| Box::pin(session_warm(ctx))),
         "session_rewind" => wrap_complete(|ctx| Box::pin(session_rewind(ctx))),
         "session_fork" => wrap_complete(|ctx| Box::pin(session_fork(ctx))),
+        "swarm_create" => wrap_complete(|ctx| Box::pin(swarm_create(ctx))),
+        "swarm_get" => wrap_complete(|ctx| Box::pin(swarm_get(ctx))),
+        "swarm_post" => wrap_complete(|ctx| Box::pin(swarm_post(ctx))),
+        "swarm_read" => wrap_complete(|ctx| Box::pin(swarm_read(ctx))),
+        "swarm_items" => wrap_complete(|ctx| Box::pin(swarm_items(ctx))),
+        "swarm_close" => wrap_complete(|ctx| Box::pin(swarm_close(ctx))),
         "workflow_start" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(workflow_start(ctx)) as _)
         }
@@ -655,6 +667,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "agent": { "type": "string" },
                     "state": { "type": "string", "enum": ["hot", "cold", "closed"] },
                     "forkedFrom": { "type": "string" },
+                    "swarm": { "type": "string", "description": "restrict to member sessions of one swarm" },
                     "limit": { "type": "integer" },
                     "cursor": { "type": "string" },
                 },
@@ -666,6 +679,100 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "type": "object",
                 "properties": { "sessionId": { "type": "string" } },
                 "required": ["sessionId"],
+            }),
+        ),
+        "swarm_create" => (
+            "Creates a runtime swarm in a project with optional cold-born initial members, spend ceiling, TTL, and human approvers.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
+                    "ttl": { "type": "string", "description": "lifetime such as 4h or 7d (default 4h, max 30d)" },
+                    "budgetUsd": { "type": "number", "description": "optional hard total spend cap in USD" },
+                    "memberTurnBudgetUsd": { "type": "number", "description": "optional default per-turn spend cap in USD" },
+                    "maxHops": { "type": "integer", "description": "max causal hops for peer wakes (default 6)" },
+                    "maxMembers": { "type": "integer", "description": "max active members (default 32)" },
+                    "maxConcurrentSessions": { "type": "integer", "description": "optional per-swarm hot session concurrency cap" },
+                    "approvers": { "type": "array", "items": { "type": "string" }, "description": "human/group principals assigned to member tool approvals" },
+                    "metadata": { "type": "object" },
+                    "members": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "agent": { "type": "string" },
+                                "operation": { "type": "string" },
+                                "endpoint": { "type": "string" },
+                                "alias": { "type": "string" },
+                                "idleTtl": { "type": "string" },
+                                "turnBudgetUsd": { "type": "number" },
+                                "warm": { "type": "boolean" },
+                                "replyTo": { "type": "string" },
+                            },
+                            "required": ["agent", "operation"],
+                        },
+                    },
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["org", "project"],
+            }),
+        ),
+        "swarm_get" => (
+            "Reads a runtime swarm, its spend accounting, and its member roster.",
+            json!({
+                "type": "object",
+                "properties": { "swarmId": { "type": "string" } },
+                "required": ["swarmId"],
+            }),
+        ),
+        "swarm_post" => (
+            "Posts a message to a swarm (to member aliases, [\"owner\"], or [] for log-only).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "swarmId": { "type": "string" },
+                    "to": { "type": "array", "items": { "type": "string" } },
+                    "body": { "type": "string" },
+                    "correlationId": { "type": "string" },
+                    "metadata": { "type": "object" },
+                    "steer": { "type": "boolean" },
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["swarmId", "to", "body"],
+            }),
+        ),
+        "swarm_read" => (
+            "Reads recorded messages from a swarm's event log after an optional sequence number.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "swarmId": { "type": "string" },
+                    "after": { "type": "integer" },
+                    "from": { "type": "string" },
+                    "limit": { "type": "integer" },
+                },
+                "required": ["swarmId"],
+            }),
+        ),
+        "swarm_items" => (
+            "Lists work items in a swarm's shared task ledger, optionally filtered by status or assignee.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "swarmId": { "type": "string" },
+                    "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done", "canceled"] },
+                    "assignee": { "type": "string" },
+                },
+                "required": ["swarmId"],
+            }),
+        ),
+        "swarm_close" => (
+            "Atomically closes a swarm and all of its member sessions.",
+            json!({
+                "type": "object",
+                "properties": { "swarmId": { "type": "string" } },
+                "required": ["swarmId"],
             }),
         ),
         "session_warm" => (
@@ -1757,11 +1864,12 @@ struct SessionsListArgs {
     #[cfg_attr(test, schemars(with = "Option<String>"))]
     state: Option<daimyo_types::session::SessionState>,
     forked_from: Option<daimyo_types::ids::SessionId>,
+    swarm: Option<daimyo_types::ids::SwarmId>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
 
-/// `sessions_list {org?, agent?, state?, forkedFrom?, limit?, cursor?}`.
+/// `sessions_list {org?, agent?, state?, forkedFrom?, swarm?, limit?, cursor?}`.
 async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: SessionsListArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
@@ -1775,6 +1883,7 @@ async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value
                 agent: args.agent,
                 state: args.state,
                 forked_from: args.forked_from,
+                swarm: args.swarm,
                 ids: None,
                 limit: args.limit.unwrap_or(50).clamp(1, 200),
                 cursor,
@@ -1799,6 +1908,235 @@ async fn session_close(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value
     let (state, principal) = ctx.service.parts();
     let view = state.sessions().close(principal, &args.session_id).await?;
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+}
+
+/// One member specification inside `swarm_create`.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SwarmMemberArg {
+    agent: String,
+    operation: String,
+    endpoint: Option<String>,
+    alias: Option<String>,
+    idle_ttl: Option<String>,
+    turn_budget_usd: Option<f64>,
+    warm: Option<bool>,
+    reply_to: Option<String>,
+}
+
+/// Arguments of `swarm_create` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SwarmCreateArgs {
+    org: OrgName,
+    project: ProjectName,
+    ttl: Option<String>,
+    budget_usd: Option<f64>,
+    member_turn_budget_usd: Option<f64>,
+    max_hops: Option<u32>,
+    max_members: Option<u32>,
+    max_concurrent_sessions: Option<u32>,
+    approvers: Option<Vec<String>>,
+    metadata: Option<Value>,
+    members: Option<Vec<SwarmMemberArg>>,
+    idempotency_key: Option<String>,
+}
+
+/// `swarm_create {org?, project, ...}`.
+async fn swarm_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SwarmCreateArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let ttl = match args.ttl.as_deref() {
+        None => None,
+        Some(raw) => Some(Duration::from_secs(
+            daimyo_types::crd::Duration::parse(raw)
+                .map_err(|_| {
+                    Problem::new(ProblemKind::InvalidInput)
+                        .with_detail(format!("ttl must be a duration such as 4h: {raw:?}"))
+                })?
+                .as_secs(),
+        )),
+    };
+    let mut members = Vec::new();
+    for m in args.members.unwrap_or_default() {
+        let agent = AgentName::new(&m.agent).map_err(|e| {
+            Problem::new(ProblemKind::InvalidInput).with_detail(format!("member agent: {e}"))
+        })?;
+        let operation = daimyo_types::ids::OperationName::new(&m.operation).map_err(|e| {
+            Problem::new(ProblemKind::InvalidInput).with_detail(format!("member operation: {e}"))
+        })?;
+        let idle_ttl = match m.idle_ttl.as_deref() {
+            None => None,
+            Some(raw) => Some(Duration::from_secs(
+                daimyo_types::crd::Duration::parse(raw)
+                    .map_err(|_| {
+                        Problem::new(ProblemKind::InvalidInput)
+                            .with_detail(format!("idleTtl must be a duration: {raw:?}"))
+                    })?
+                    .as_secs(),
+            )),
+        };
+        members.push(daimyo_engine::swarm::CreateSwarmMember {
+            agent,
+            operation,
+            endpoint: m.endpoint,
+            alias: m.alias,
+            idle_ttl,
+            turn_budget_usd: m.turn_budget_usd,
+            warm: m.warm.unwrap_or(false),
+            reply_to: m.reply_to,
+            memory: Vec::new(),
+            idempotency_key: None,
+        });
+    }
+    let req = daimyo_engine::swarm::CreateSwarm {
+        org: args.org,
+        project: args.project,
+        ttl,
+        budget_usd: args.budget_usd,
+        member_turn_budget_usd: args.member_turn_budget_usd,
+        max_hops: args.max_hops,
+        max_members: args.max_members,
+        max_concurrent_sessions: args.max_concurrent_sessions,
+        approvers: args.approvers.unwrap_or_default(),
+        metadata: args.metadata,
+        members,
+        idempotency_key: args
+            .idempotency_key
+            .unwrap_or_else(|| format!("mcp-swarm-{}", TaskId::generate())),
+    };
+    let view = state.swarms().create(principal, &req).await?;
+    Ok(serde_json::to_value(crate::routes::swarms::swarm_doc(&view)).unwrap_or(Value::Null))
+}
+
+/// Arguments of `swarm_get` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SwarmGetArgs {
+    swarm_id: daimyo_types::ids::SwarmId,
+}
+
+/// `swarm_get {swarmId}`.
+async fn swarm_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SwarmGetArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let view = state.swarms().get(principal, &args.swarm_id).await?;
+    Ok(serde_json::to_value(crate::routes::swarms::swarm_doc(&view)).unwrap_or(Value::Null))
+}
+
+/// Arguments of `swarm_post` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SwarmPostArgs {
+    swarm_id: daimyo_types::ids::SwarmId,
+    to: Vec<String>,
+    body: String,
+    correlation_id: Option<String>,
+    metadata: Option<Value>,
+    steer: Option<bool>,
+    idempotency_key: Option<String>,
+}
+
+/// `swarm_post {swarmId, to, body, ...}`.
+async fn swarm_post(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SwarmPostArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let req = daimyo_engine::swarm::PostSwarmMessage {
+        to: args.to,
+        body: args.body,
+        files: Vec::new(),
+        correlation_id: args.correlation_id,
+        metadata: args.metadata,
+        steer: args.steer,
+        idempotency_key: args
+            .idempotency_key
+            .unwrap_or_else(|| format!("mcp-swarm-msg-{}", TaskId::generate())),
+    };
+    let res = state
+        .swarms()
+        .post_message(principal, &args.swarm_id, &req)
+        .await?;
+    Ok(serde_json::to_value(crate::routes::swarms::message_doc(&res)).unwrap_or(Value::Null))
+}
+
+/// Arguments of `swarm_read` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SwarmReadArgs {
+    swarm_id: daimyo_types::ids::SwarmId,
+    after: Option<i64>,
+    from: Option<String>,
+    limit: Option<u32>,
+}
+
+/// `swarm_read {swarmId, after?, from?, limit?}`.
+async fn swarm_read(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SwarmReadArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let events = state
+        .swarms()
+        .list_messages(
+            principal,
+            &args.swarm_id,
+            args.after.unwrap_or(0).max(0),
+            args.from.as_deref(),
+            args.limit.unwrap_or(50),
+        )
+        .await?;
+    let docs: Vec<_> = events
+        .iter()
+        .map(crate::routes::swarms::event_doc)
+        .collect();
+    Ok(json!({ "messages": docs }))
+}
+
+/// Arguments of `swarm_items` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SwarmItemsArgs {
+    swarm_id: daimyo_types::ids::SwarmId,
+    #[cfg_attr(test, schemars(with = "Option<String>"))]
+    status: Option<daimyo_types::swarm::SwarmItemStatus>,
+    assignee: Option<String>,
+}
+
+/// `swarm_items {swarmId, status?, assignee?}`.
+async fn swarm_items(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SwarmItemsArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let items = state
+        .swarms()
+        .list_items(
+            principal,
+            &args.swarm_id,
+            args.status,
+            args.assignee.as_deref(),
+        )
+        .await?;
+    let docs: Vec<_> = items.iter().map(crate::routes::swarms::item_doc).collect();
+    Ok(json!({ "items": docs }))
+}
+
+/// Arguments of `swarm_close` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SwarmCloseArgs {
+    swarm_id: daimyo_types::ids::SwarmId,
+}
+
+/// `swarm_close {swarmId}`.
+async fn swarm_close(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SwarmCloseArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let view = state.swarms().close(principal, &args.swarm_id).await?;
+    Ok(serde_json::to_value(crate::routes::swarms::swarm_doc(&view)).unwrap_or(Value::Null))
 }
 
 /// Arguments of `session_warm` (advertised by [`tool_shape`]).
@@ -2541,6 +2879,12 @@ mod tests {
             "session_warm" => SessionWarmArgs,
             "session_rewind" => SessionRewindArgs,
             "session_fork" => SessionForkArgs,
+            "swarm_create" => SwarmCreateArgs,
+            "swarm_get" => SwarmGetArgs,
+            "swarm_post" => SwarmPostArgs,
+            "swarm_read" => SwarmReadArgs,
+            "swarm_items" => SwarmItemsArgs,
+            "swarm_close" => SwarmCloseArgs,
             "workflow_start" => WorkflowStartArgs,
             "workflow_run_get" => WorkflowRunGetArgs,
             "workflow_run_script" => WorkflowRunScriptArgs,

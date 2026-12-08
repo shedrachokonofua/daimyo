@@ -278,7 +278,7 @@ fn path_resource(request: &Request) -> Option<String> {
     let kind = segments.next()?;
     if !matches!(
         kind,
-        "tasks" | "sandboxes" | "workflow-runs" | "approvals" | "sessions"
+        "tasks" | "sandboxes" | "workflow-runs" | "approvals" | "sessions" | "swarms"
     ) {
         return None;
     }

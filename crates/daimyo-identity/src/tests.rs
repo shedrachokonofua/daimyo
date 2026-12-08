@@ -677,6 +677,7 @@ async fn issued_task_token_verifies_as_task_principal_with_deadline_grace() {
             aud: "daimyo".into(),
             exp,
             act: Some(act.clone()),
+            swarm: None,
         })
         .await
         .unwrap();
@@ -696,6 +697,7 @@ async fn issued_task_token_verifies_as_task_principal_with_deadline_grace() {
             revision,
             act: got_act,
             trust,
+            swarm: _,
         } => {
             assert_eq!(got_org, &org());
             assert_eq!(project.as_str(), "marrow");
@@ -825,6 +827,7 @@ fn claims_for(workload: Workload) -> TaskClaims {
         aud: "daimyo".into(),
         exp: Utc::now() + TimeDelta::minutes(10),
         act: None,
+        swarm: None,
     }
 }
 
@@ -1006,6 +1009,7 @@ async fn issue_task_token(signer: Arc<PerOrgSigner>, org: &OrgName) -> String {
             aud: "daimyo".into(),
             exp: Utc::now() + TimeDelta::minutes(10),
             act: None,
+            swarm: None,
         })
         .await
         .unwrap()
@@ -1468,6 +1472,7 @@ async fn issue_rotating_token(issuer: &TaskTokenIssuer) -> String {
             aud: "daimyo".into(),
             exp: Utc::now() + TimeDelta::minutes(30),
             act: None,
+            swarm: None,
         })
         .await
         .unwrap()
@@ -1922,4 +1927,37 @@ async fn discovery_names_the_token_endpoint_and_its_one_grant() {
         discovery["jwks_uri"],
         "https://daimyo.example/orgs/seven30/jwks.json"
     );
+}
+
+#[tokio::test]
+async fn swarm_claims_survive_issue_verify_and_token_exchange() {
+    let (_signer, issuer, auth) = exchange_parties();
+    let swarm_id = daimyo_types::ids::SwarmId::generate();
+    let mut claims = claims_for(Workload::Session(SessionId::generate()));
+    claims.aud = "meridian".into();
+    claims.swarm = Some(daimyo_types::swarm::SwarmIdentity {
+        id: swarm_id.clone(),
+        alias: "auth".into(),
+    });
+    let token = issuer.issue(claims).await.unwrap();
+    let raw = jwt::unverified_claims(&token).unwrap();
+    assert_eq!(raw["swarm_id"], swarm_id.as_str());
+    assert_eq!(raw["swarm_alias"], "auth");
+
+    let subject = auth.verify_subject_token(&org(), &token).await.unwrap();
+    assert_eq!(
+        subject.principal().swarm(),
+        Some(&daimyo_types::swarm::SwarmIdentity {
+            id: swarm_id.clone(),
+            alias: "auth".into(),
+        })
+    );
+
+    let exchanged = issuer
+        .exchange(&subject, &meridian_rules(), "pop", Utc::now())
+        .await
+        .unwrap();
+    let after = jwt::unverified_claims(&exchanged.token).unwrap();
+    assert_eq!(after["swarm_id"], swarm_id.as_str());
+    assert_eq!(after["swarm_alias"], "auth");
 }

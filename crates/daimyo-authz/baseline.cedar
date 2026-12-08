@@ -610,3 +610,42 @@ when {
   && ["agents/dreamer/home/", "agents/memory-checker/home/", "agents/memory-observer/home/"].contains(resource.agent_home)
 }
 unless { principal has sub && resource has owner && resource.owner == principal.sub };
+
+// Runtime swarms (SPEC-0005 §5.4): org users and services may create and list
+// swarms inside a project. Only the swarm owner manages, closes, reads, or
+// posts to a swarm by default; member workloads may read and post only to the
+// swarm signed in their own token, never sibling sessions. External members
+// remain confined by `baseline-external-own-task`.
+@id("baseline-default-swarm-create")
+permit (
+  principal is User,
+  action in [Action::"swarm::create", Action::"swarm::read"],
+  resource is Project
+);
+
+@id("baseline-default-swarm-create-service")
+permit (
+  principal is Service,
+  action in [Action::"swarm::create", Action::"swarm::read"],
+  resource is Project
+);
+
+@id("baseline-default-swarm-owner")
+permit (
+  principal,
+  action in [Action::"swarm::read", Action::"swarm::post", Action::"swarm::manage", Action::"swarm::close"],
+  resource is Swarm
+)
+when {
+  resource has owner && principal has sub && resource.owner == principal.sub
+};
+
+@id("baseline-swarm-member")
+permit (
+  principal is Task,
+  action in [Action::"swarm::read", Action::"swarm::post"],
+  resource is Swarm
+)
+when {
+  principal has swarm && principal.swarm == resource.name
+};

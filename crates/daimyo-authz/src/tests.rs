@@ -57,6 +57,7 @@ fn task_principal(org_name: &str) -> Principal {
         workload: Workload::Task(task_id()),
         revision: RevisionId::from_str("r-1").expect("revision"),
         act: None,
+        swarm: None,
     }
 }
 
@@ -69,6 +70,7 @@ fn session_principal(org_name: &str) -> Principal {
         workload: Workload::Session(session_id()),
         revision: RevisionId::from_str("r-1").expect("revision"),
         act: None,
+        swarm: None,
     }
 }
 
@@ -2313,4 +2315,141 @@ fn a_memory_agents_task_is_read_only_by_who_it_runs_as() {
         task_of("dreamer", "user:ada"),
     ));
     assert!(!still.allowed, "{still:?}");
+}
+
+#[test]
+fn swarm_baseline_permits_owner_and_own_member_only_and_blocks_external() {
+    let authz = authorizer(&[]);
+    let swarm_id = daimyo_types::ids::SwarmId::generate();
+    let other_swarm_id = daimyo_types::ids::SwarmId::generate();
+    let swarm_res = Resource::Swarm {
+        org: org("seven30"),
+        project: project("marrow"),
+        swarm: swarm_id.clone(),
+        owner: "service:metatron".into(),
+        state: "open".into(),
+    };
+    let project_res = Resource::Project {
+        org: org("seven30"),
+        project: project("marrow"),
+    };
+
+    // Users and services can create and list swarms in their org; workloads cannot.
+    assert!(
+        authz
+            .evaluate(&request(
+                service("seven30", "service:metatron"),
+                Action::SwarmCreate,
+                project_res.clone(),
+            ))
+            .allowed
+    );
+    assert!(
+        !authz
+            .evaluate(&request(
+                session_principal("seven30"),
+                Action::SwarmCreate,
+                project_res,
+            ))
+            .allowed
+    );
+
+    // Owner gets all swarm actions; non-owner user gets none.
+    for action in [
+        Action::SwarmRead,
+        Action::SwarmPost,
+        Action::SwarmManage,
+        Action::SwarmClose,
+    ] {
+        assert!(
+            authz
+                .evaluate(&request(
+                    service("seven30", "service:metatron"),
+                    action,
+                    swarm_res.clone(),
+                ))
+                .allowed,
+            "owner should be allowed {action:?}"
+        );
+        assert!(
+            !authz
+                .evaluate(&request(
+                    user("seven30", "bob", &[]),
+                    action,
+                    swarm_res.clone(),
+                ))
+                .allowed,
+            "non-owner should be denied {action:?}"
+        );
+    }
+
+    // Own member gets read/post only, not manage/close.
+    let mut member = session_principal("seven30");
+    if let Principal::Workload { swarm, .. } = &mut member {
+        *swarm = Some(daimyo_types::swarm::SwarmIdentity {
+            id: swarm_id.clone(),
+            alias: "auth".into(),
+        });
+    }
+    assert!(
+        authz
+            .evaluate(&request(
+                member.clone(),
+                Action::SwarmRead,
+                swarm_res.clone()
+            ))
+            .allowed
+    );
+    assert!(
+        authz
+            .evaluate(&request(
+                member.clone(),
+                Action::SwarmPost,
+                swarm_res.clone()
+            ))
+            .allowed
+    );
+    assert!(
+        !authz
+            .evaluate(&request(
+                member.clone(),
+                Action::SwarmManage,
+                swarm_res.clone()
+            ))
+            .allowed
+    );
+    assert!(
+        !authz
+            .evaluate(&request(
+                member.clone(),
+                Action::SwarmClose,
+                swarm_res.clone()
+            ))
+            .allowed
+    );
+
+    // Member of another swarm is denied.
+    let mut other_member = session_principal("seven30");
+    if let Principal::Workload { swarm, .. } = &mut other_member {
+        *swarm = Some(daimyo_types::swarm::SwarmIdentity {
+            id: other_swarm_id,
+            alias: "auth".into(),
+        });
+    }
+    assert!(
+        !authz
+            .evaluate(&request(other_member, Action::SwarmPost, swarm_res.clone()))
+            .allowed
+    );
+
+    // External member is still confined by baseline-external-own-task.
+    let mut ext_member = member;
+    if let Principal::Workload { trust, .. } = &mut ext_member {
+        *trust = daimyo_types::crd::AgentTrust::External;
+    }
+    assert!(
+        !authz
+            .evaluate(&request(ext_member, Action::SwarmPost, swarm_res))
+            .allowed
+    );
 }

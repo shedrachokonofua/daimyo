@@ -466,6 +466,19 @@ fn render_completions_notice(completions: &[JobDelivery]) -> String {
 /// without pointing at the native `jobs output` tool.
 fn rendered_completion(delivery: &JobDelivery, budget: usize) -> String {
     let job = &delivery.job;
+    if matches!(job.kind, JobKind::SwarmMessage | JobKind::SwarmItem) {
+        if let Some(xml) = job
+            .result
+            .as_ref()
+            .and_then(|v| v.get("xml"))
+            .and_then(Value::as_str)
+        {
+            return truncate_utf8_prefix(xml, budget.max(512));
+        }
+        if let Some(summary) = &job.summary {
+            return truncate_utf8_prefix(summary, budget.max(512));
+        }
+    }
     let mut line = format!(
         "- job {} ({} \"{}\") ended {}",
         job.native_id,
@@ -536,7 +549,7 @@ fn rendered_completion(delivery: &JobDelivery, budget: usize) -> String {
             line.push_str(&chunk);
         }
     }
-    if job.kind != JobKind::AgentCall {
+    if job.kind.is_native() {
         line.push_str(&format!(
             "\n  output: call the jobs tool with action \"output\" and native job id {} (delivery {}).",
             job.native_id, delivery.id

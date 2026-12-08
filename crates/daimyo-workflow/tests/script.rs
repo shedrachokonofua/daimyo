@@ -536,6 +536,7 @@ fn runner(task: &str) -> Principal {
         workload: daimyo_types::workload::Workload::Task(task.parse().unwrap()),
         revision: RevisionId::new("r-1").unwrap(),
         act: None,
+        swarm: None,
     }
 }
 

@@ -174,6 +174,10 @@ pub struct MintContext {
     /// Ordered fallback aliases per requested model alias for the sidecar model
     /// proxy (derived from `harness.fallbackModels`). Empty when unset.
     pub model_fallbacks: std::collections::BTreeMap<String, Vec<String>>,
+    /// Optional signed swarm membership for swarm member workloads (SPEC-0005).
+    pub swarm: Option<daimyo_types::swarm::SwarmIdentity>,
+    /// Optional per-turn spend cap override (in USD) for swarm turns (SPEC-0005 D3).
+    pub model_budget_cap_usd: Option<f64>,
 }
 
 /// Mints per-task grants and revokes them when the task ends (§9).
@@ -395,6 +399,16 @@ impl Broker {
                         Some(policies) => file.with_tool_policies(policies),
                         None => file,
                     };
+                    let file = match &context.swarm {
+                        Some(swarm) if context.trust != daimyo_types::crd::AgentTrust::External => {
+                            file.with_swarm(daimyo_types::swarm::SwarmGrant {
+                                id: swarm.id.clone(),
+                                alias: swarm.alias.clone(),
+                                project: context.project.clone(),
+                            })
+                        }
+                        _ => file,
+                    };
                     Ok::<_, BrokerError>(MintedSet {
                         file,
                         id: recorder.mint_id.clone(),
@@ -516,8 +530,13 @@ impl Broker {
                             (!filtered.is_empty()).then(|| (primary.clone(), filtered))
                         })
                         .collect();
+                    let effective_budget = match (model.budget_usd, context.model_budget_cap_usd) {
+                        (Some(grant_cap), Some(swarm_cap)) => Some(grant_cap.min(swarm_cap)),
+                        (None, Some(swarm_cap)) => Some(swarm_cap),
+                        (grant_cap, None) => grant_cap,
+                    };
                     let mut request = ModelKeyRequest::new(
-                        model.budget_usd,
+                        effective_budget,
                         duration_seconds(context.deadline),
                         models,
                         workload_metadata(context),
@@ -697,6 +716,7 @@ impl Broker {
                 aud: DAIMYO_AUDIENCE.to_owned(),
                 exp: recorder.expires_at,
                 act,
+                swarm: context.swarm.clone(),
             })
             .await?;
         recorder
@@ -877,6 +897,7 @@ impl Broker {
             aud: "deskplane".into(),
             exp: recorder.expires_at,
             act,
+            swarm: context.swarm.clone(),
         };
         let claims = serde_json::to_value(claims).map_err(|_| {
             BrokerError::Grant("could not encode Deskplane cleanup identity".into())
@@ -983,6 +1004,7 @@ impl Broker {
                 aud: audience.to_owned(),
                 exp: context.deadline + GRANT_GRACE,
                 act,
+                swarm: context.swarm.clone(),
             })
             .await?;
         Ok(token)
@@ -1016,6 +1038,10 @@ fn workload_metadata(context: &MintContext) -> BTreeMap<String, String> {
     ]);
     if let Some(model) = &context.effective_model {
         meta.insert("model".to_owned(), model.clone());
+    }
+    if let Some(swarm) = &context.swarm {
+        meta.insert("swarm_id".to_owned(), swarm.id.to_string());
+        meta.insert("swarm_alias".to_owned(), swarm.alias.clone());
     }
     meta
 }
@@ -1755,6 +1781,8 @@ mod tests {
             effective_model: None,
             narrowed_models: None,
             model_fallbacks: Default::default(),
+            swarm: None,
+            model_budget_cap_usd: None,
         };
         let prefixes = [S3Prefix {
             prefix: "agents/<self>/home/".to_owned(),

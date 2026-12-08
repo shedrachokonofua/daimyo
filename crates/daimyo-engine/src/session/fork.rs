@@ -67,6 +67,10 @@ impl Sessions {
         if parent.state.is_terminal() {
             return Err(closed(id));
         }
+        if parent.swarm_id.is_some() {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail("swarm member sessions cannot be forked"));
+        }
         let caller = crate::admission::caller_context(&mut tx, principal).await;
         // Reading the parent is what a fork copies; creating the session is
         // what the fork is.

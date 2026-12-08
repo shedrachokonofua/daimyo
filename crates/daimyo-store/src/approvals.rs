@@ -816,3 +816,74 @@ pub async fn cancel_for_ended_jobs(conn: &mut PgConnection) -> Result<Vec<Approv
     .await?;
     rows.into_iter().map(|row| approval_row!(row)).collect()
 }
+
+/// Associates a tool approval with the runtime swarm its session belongs to (SPEC-0005).
+pub async fn set_swarm_id(
+    conn: &mut PgConnection,
+    id: &str,
+    swarm_id: &daimyo_types::ids::SwarmId,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE approvals SET swarm_id = $2, updated_at = now() WHERE id = $1",
+        id,
+        swarm_id.as_str()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads the `swarm_id` associated with an approval, if any (SPEC-0005).
+pub async fn swarm_id_of(conn: &mut PgConnection, id: &str) -> Result<Option<String>> {
+    let swarm = sqlx::query_scalar!("SELECT swarm_id FROM approvals WHERE id = $1", id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(swarm.flatten())
+}
+
+/// Lists approvals belonging to `swarm` (newest first), optionally restricted to `state`.
+pub async fn list_by_swarm(
+    conn: &mut PgConnection,
+    swarm_id: &daimyo_types::ids::SwarmId,
+    state: Option<ApprovalState>,
+) -> Result<Vec<ApprovalRow>> {
+    let rows = sqlx::query(
+        "SELECT id, org_id, project, kind, workflow_run_id, step_path, title, \
+                description, assignees, form, decisions, state, decision, \
+                values, resolved_by, note, scope, task_id, session_id, server, \
+                tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at \
+         FROM approvals \
+         WHERE swarm_id = $1 AND ($2::text IS NULL OR state = $2) \
+         ORDER BY id DESC",
+    )
+    .bind(swarm_id.as_str())
+    .bind(state.map(|s| s.as_str()))
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode_dynamic_approval).collect()
+}
+
+/// Cancels all open tool approvals belonging to `swarm` during atomic swarm close (SPEC-0005).
+pub async fn cancel_open_by_swarm(
+    conn: &mut PgConnection,
+    swarm_id: &daimyo_types::ids::SwarmId,
+) -> Result<Vec<ApprovalRow>> {
+    let rows = sqlx::query(
+        "WITH canceled AS ( \
+             UPDATE approvals \
+             SET state = 'canceled', resolved_at = now(), updated_at = now() \
+             WHERE swarm_id = $1 AND state = 'open' \
+             RETURNING id \
+         ) \
+         SELECT id, org_id, project, kind, workflow_run_id, step_path, title, \
+                description, assignees, form, decisions, state, decision, \
+                values, resolved_by, note, scope, task_id, session_id, server, \
+                tool, arguments, job_id, job_generation, expires_at, created_at, updated_at, resolved_at \
+         FROM approvals \
+         WHERE id IN (SELECT id FROM canceled)",
+    )
+    .bind(swarm_id.as_str())
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode_dynamic_approval).collect()
+}

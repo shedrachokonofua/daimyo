@@ -137,8 +137,8 @@ async fn connect_context(conn: &NatsConn) -> Result<(async_nats::Client, Context
 /// `AUDIT` streams (§12.2), so every durable subject Daimyo publishes lands in
 /// one. Live deltas use core NATS and must never overlap these streams.
 ///
-/// `TASKS` retains `daimyo.<org>.tasks.>`, `daimyo.<org>.sessions.>` and
-/// `daimyo.<org>.sandboxes.>` (execution events) for 30 days. `WORKFLOWS`
+/// `TASKS` retains `daimyo.<org>.tasks.>`, `daimyo.<org>.sessions.>`,
+/// `daimyo.<org>.sandboxes.>` and `daimyo.<org>.swarms.>` (execution events) for 30 days. `WORKFLOWS`
 /// retains `daimyo.<org>.workflows.>` and `daimyo.<org>.approvals.>` for 30
 /// days. `TRIGGERS` is a work queue over `daimyo.<org>.ext.>` with a 7 day max
 /// age. `AUDIT` retains `daimyo.<org>.audit` for 30 days; the PostgreSQL hash
@@ -165,6 +165,7 @@ fn stream_configs(org: &OrgName) -> [Config; 4] {
                 format!("daimyo.{org}.tasks.>"),
                 format!("daimyo.{org}.sessions.>"),
                 format!("daimyo.{org}.sandboxes.>"),
+                format!("daimyo.{org}.swarms.>"),
             ],
             max_age: LIMITS_MAX_AGE,
             duplicate_window: DUPLICATE_WINDOW,

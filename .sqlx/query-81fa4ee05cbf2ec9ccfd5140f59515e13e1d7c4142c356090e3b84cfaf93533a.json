@@ -1,0 +1,244 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, project, owner, state, ttl_s, expires_at, budget_usd, member_turn_budget_usd, settled_spend_usd, max_hops, max_members, max_concurrent_sessions, approvers, metadata, seq, created_at, updated_at, ended_at FROM swarms WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "project"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "owner"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "ttl_s",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "ttl_s"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "budget_usd",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "budget_usd"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "member_turn_budget_usd",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "member_turn_budget_usd"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "settled_spend_usd",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "settled_spend_usd"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "max_hops",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "max_hops"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "max_members",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "max_members"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "max_concurrent_sessions",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "max_concurrent_sessions"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "approvers",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "approvers"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "metadata",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "metadata"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "ended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "81fa4ee05cbf2ec9ccfd5140f59515e13e1d7c4142c356090e3b84cfaf93533a"
+}

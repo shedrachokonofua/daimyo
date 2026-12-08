@@ -364,7 +364,7 @@ async fn answer(grants: &GrantsFile, ask: &AskState, message: &Value) -> Option<
         Some("ping") => Some(ok_reply(id, json!({}))),
         Some("tools/list") => Some(ok_reply(
             id,
-            json!({ "tools": tools(grants.memory.as_ref()) }),
+            json!({ "tools": tools(grants.memory.as_ref(), grants.swarm.is_some()) }),
         )),
         Some("tools/call") => Some(tool_call(grants, ask, id, &params).await),
         Some(other) => Some(error_reply(
@@ -392,7 +392,7 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-fn tools(memory: Option<&MemorySync>) -> Vec<Value> {
+fn tools(memory: Option<&MemorySync>, in_swarm: bool) -> Vec<Value> {
     let mut tools = Vec::new();
     if !stores(memory).is_empty() {
         tools.push(memory_search_tool());
@@ -400,6 +400,9 @@ fn tools(memory: Option<&MemorySync>) -> Vec<Value> {
         tools.push(recall_list_tool());
         tools.push(recall_read_tool());
         tools.push(recall_query_tool());
+    }
+    if in_swarm {
+        tools.extend(daimyo_workload::swarm::tools());
     }
     tools.push(crate::ask::tool());
     tools
@@ -414,6 +417,33 @@ async fn tool_call(grants: &GrantsFile, ask: &AskState, id: Value, params: &Valu
                 json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }),
             ),
             Err(message) => error_reply(id, INVALID_PARAMS, message),
+        };
+    }
+    if daimyo_workload::swarm::is_swarm_tool(name) {
+        let Some(swarm) = grants.swarm.as_ref() else {
+            return error_reply(
+                id,
+                METHOD_NOT_FOUND,
+                format!("'{name}' is only available to swarm member sessions"),
+            );
+        };
+        return match daimyo_workload::swarm::call(
+            http_client(),
+            &ApiEndpoint::Loopback,
+            swarm,
+            name,
+            params.get("arguments"),
+        )
+        .await
+        {
+            Ok(text) => ok_reply(
+                id,
+                json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+            ),
+            Err(error) => ok_reply(
+                id,
+                json!({ "content": [{ "type": "text", "text": error }], "isError": true }),
+            ),
         };
     }
     if name == RECALL_TOOL {

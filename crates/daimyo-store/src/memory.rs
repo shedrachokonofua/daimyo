@@ -432,6 +432,10 @@ pub async fn store_turns(
         FROM tasks t
         WHERE t.org_id = $1 AND t.project = $2
           AND t.ended_at IS NOT NULL
+          AND t.swarm_id IS NULL
+          AND (t.session_id IS NULL OR NOT EXISTS (
+              SELECT 1 FROM sessions s WHERE s.id = t.session_id AND s.swarm_id IS NOT NULL
+          ))
           AND ($5::timestamptz IS NULL OR t.ended_at >= $5)
           AND (
             t.agent = ANY($4)

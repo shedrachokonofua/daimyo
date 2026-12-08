@@ -50,6 +50,9 @@ pub struct TaskClaims {
     pub exp: DateTime<Utc>,
     /// RFC 8693 delegation chain (§7.3).
     pub act: Option<Actor>,
+    /// Optional signed swarm membership carried as `swarm_id` and `swarm_alias` (SPEC-0005).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<daimyo_types::swarm::SwarmIdentity>,
 }
 
 /// Issues ES256 task tokens and serves one discovery document per org (§7.2).
@@ -221,6 +224,10 @@ struct TokenClaims<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     act: Option<&'a Actor>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    swarm_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swarm_alias: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     purpose: Option<&'a str>,
 }
 
@@ -245,6 +252,8 @@ impl<'a> TokenClaims<'a> {
             trust: claims.trust,
             trigger: &claims.trigger,
             act: claims.act.as_ref(),
+            swarm_id: claims.swarm.as_ref().map(|s| s.id.as_str()),
+            swarm_alias: claims.swarm.as_ref().map(|s| s.alias.as_str()),
             purpose: None,
         }
     }

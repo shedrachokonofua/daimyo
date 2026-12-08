@@ -35,19 +35,30 @@ pub enum JobKind {
     /// A background call to another Daimyo agent. The engine owns it and its
     /// execution is the child task, never a native process.
     AgentCall,
+    /// An engine-delivered peer or owner message in a runtime swarm (SPEC-0005).
+    SwarmMessage,
+    /// An engine-delivered work-item assignment or unblock wake in a runtime swarm (SPEC-0005).
+    SwarmItem,
 }
 
 impl JobKind {
     /// Kinds a native runtime may report and advertise, in declaration order.
-    /// `agent_call` is engine-owned and never native.
+    /// `agent_call`, `swarm_message`, and `swarm_item` are engine-owned and never native.
     pub const NATIVE: [JobKind; 2] = [Self::Subagent, Self::Command];
 
-    /// The wire name: `subagent`, `command` or `agent_call`.
+    /// Whether this kind runs natively inside the session pod/Wasm runtime.
+    pub fn is_native(self) -> bool {
+        matches!(self, Self::Subagent | Self::Command)
+    }
+
+    /// The wire name: `subagent`, `command`, `agent_call`, `swarm_message` or `swarm_item`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Subagent => "subagent",
             Self::Command => "command",
             Self::AgentCall => "agent_call",
+            Self::SwarmMessage => "swarm_message",
+            Self::SwarmItem => "swarm_item",
         }
     }
 }

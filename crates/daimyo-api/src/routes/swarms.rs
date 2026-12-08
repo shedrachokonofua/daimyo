@@ -1,0 +1,1341 @@
+//! Runtime Swarm routes: create, list, read, members, messages, work items,
+//! SSE stream, and atomic `:close` (SPEC-0005 §5.2).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use daimyo_engine::swarm::{
+    CreateSwarm, CreateSwarmItem, CreateSwarmMember, ListSwarms, PatchSwarmItemReq,
+    PostSwarmMessage, SwarmDeliveryView, SwarmEventView, SwarmItemView, SwarmMemberView,
+    SwarmMessageResult, SwarmView,
+};
+use daimyo_types::ids::{
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, SwarmId, SwarmItemId,
+};
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::session::SessionState;
+use daimyo_types::swarm::{SwarmAuthorKind, SwarmEventKind, SwarmItemStatus, SwarmState};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+
+use crate::dto::Page;
+use crate::extract::{Json, Path, Query};
+use crate::state::{ApiState, not_found};
+
+/// How often a caught-up swarm SSE stream re-reads `swarm_events` when no
+/// `LogWake` notification arrived.
+pub const LOG_BACKSTOP: Duration = Duration::from_secs(30);
+
+/// Path parameters for project-scoped swarm routes.
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmProjectPath {
+    /// Organization owning the swarm.
+    #[param(value_type = String)]
+    pub org: OrgName,
+    /// Project owning the swarm.
+    #[param(value_type = String)]
+    pub project: ProjectName,
+}
+
+/// Request body entry for one initial or added swarm member.
+#[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSwarmMemberRequest {
+    /// Agent name in the swarm's project.
+    #[schema(value_type = String)]
+    pub agent: AgentName,
+    /// Turn operation on `agent`.
+    #[schema(value_type = String)]
+    pub operation: OperationName,
+    /// Endpoint to resolve revision from (`stable` when absent).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Unique member alias; defaults to `agent` name. `"owner"` is reserved.
+    #[serde(default)]
+    pub alias: Option<String>,
+    /// Idle TTL for the member session, e.g. `10m`.
+    #[serde(default)]
+    pub idle_ttl: Option<String>,
+    /// Optional per-turn spend cap override (USD) for this member.
+    #[serde(default)]
+    pub turn_budget_usd: Option<f64>,
+    /// Whether to start hot immediately (default `false`: cold-born).
+    #[serde(default)]
+    pub warm: bool,
+    /// Auto-post target alias for external members (defaults to `"owner"`).
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    /// Request-time memory attachments for this member (refused for external agents).
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
+}
+
+/// Request body of `POST /v1/orgs/{org}/projects/{project}/swarms`.
+#[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSwarmRequest {
+    /// Swarm lifetime, e.g. `4h` (default `4h`, max `30d`).
+    #[serde(default)]
+    pub ttl: Option<String>,
+    /// Optional hard total spend cap in USD across all turns in the swarm.
+    #[serde(default)]
+    pub budget_usd: Option<f64>,
+    /// Optional default per-turn spend cap in USD.
+    #[serde(default)]
+    pub member_turn_budget_usd: Option<f64>,
+    /// Maximum causal hops for agent-originated wakes (default 6, max 32).
+    #[serde(default)]
+    pub max_hops: Option<u32>,
+    /// Maximum active members permitted (default 32, max 128).
+    #[serde(default)]
+    pub max_members: Option<u32>,
+    /// Optional runtime-agnostic cap on concurrently hot member sessions.
+    #[serde(default)]
+    pub max_concurrent_sessions: Option<u32>,
+    /// Optional human/group approvers assigned to rolled-up member tool approvals.
+    #[serde(default)]
+    pub approvers: Vec<String>,
+    /// Optional opaque JSON metadata object (<= 8 KiB).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub metadata: Option<Value>,
+    /// Initial member roster; eagerly validated and created cold unless `warm: true`.
+    #[serde(default)]
+    pub members: Vec<CreateSwarmMemberRequest>,
+}
+
+/// Query parameters of `GET /v1/orgs/{org}/projects/{project}/swarms`.
+#[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct ListSwarmsQuery {
+    /// Restrict to one swarm state (`open`, `closing`, `closed`).
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    pub state: Option<SwarmState>,
+    /// Maximum swarms per page (default 50, max 200).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Keyset cursor returned by the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// Request body of `POST /v1/swarms/{id}/messages`.
+#[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PostSwarmMessageRequest {
+    /// Target aliases (`[]` = log only, `["owner"]` = SSE stream, `[alias...]` = deliver).
+    #[serde(default)]
+    pub to: Vec<String>,
+    /// Message text body.
+    pub body: String,
+    /// Optional org file inputs validated against the caller.
+    #[serde(default)]
+    #[schema(value_type = Array<Object>)]
+    pub files: Vec<daimyo_types::files::FileInput>,
+    /// Optional correlation id echoed in event payload and XML wrapper.
+    #[serde(default)]
+    pub correlation_id: Option<String>,
+    /// Optional opaque JSON metadata object (<= 8 KiB).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub metadata: Option<Value>,
+    /// Optional steer flag (defaults to `false`; only the swarm owner may set `true`).
+    #[serde(default)]
+    pub steer: Option<bool>,
+}
+
+/// Query parameters of `GET /v1/swarms/{id}/messages`.
+#[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct ListSwarmMessagesQuery {
+    /// Return messages strictly after this sequence number (default 0).
+    #[serde(default)]
+    pub after: Option<i64>,
+    /// Optional sender alias filter (member alias or `"owner"`).
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Maximum messages to return (default 50, max 200).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Request body of `POST /v1/swarms/{id}/items`.
+#[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSwarmItemRequest {
+    /// Short summary title.
+    pub title: String,
+    /// Detailed context/instructions.
+    #[serde(default)]
+    pub description: String,
+    /// Optional active member alias to assign (wakes if unblocked).
+    #[serde(default)]
+    pub assignee: Option<String>,
+    /// Optional dependency item ids in this swarm.
+    #[serde(default)]
+    #[schema(value_type = Vec<String>)]
+    pub blocked_by: Vec<SwarmItemId>,
+    /// Whether completing the last blocker wakes `assignee` (default `true`).
+    #[serde(default)]
+    pub wake_on_unblock: Option<bool>,
+    /// Optional opaque JSON metadata object (<= 8 KiB).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub metadata: Option<Value>,
+}
+
+/// Request body of `PATCH /v1/swarms/{id}/items/{item_id}`.
+#[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchSwarmItemRequest {
+    /// Expected current version for compare-and-swap (`409` on mismatch).
+    pub version: i64,
+    /// Updated title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Updated description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Updated status (`open`, `in_progress`, `blocked`, `done`, `canceled`).
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub status: Option<SwarmItemStatus>,
+    /// Set to an alias to assign, `null` to unassign, or omit to keep unchanged.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>, nullable = true)]
+    pub assignee: Option<Option<String>>,
+    /// Optional lease duration when claiming/renewing `in_progress`, e.g. `15m` (max `24h`).
+    #[serde(default)]
+    pub lease_ttl: Option<String>,
+    /// Replacement dependency item ids (cycles rejected with `422`).
+    #[serde(default)]
+    #[schema(value_type = Option<Vec<String>>)]
+    pub blocked_by: Option<Vec<SwarmItemId>>,
+    /// Updated unblock-wake flag.
+    #[serde(default)]
+    pub wake_on_unblock: Option<bool>,
+    /// Set to any JSON value, `null` to clear, or omit to keep unchanged.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<Object>, nullable = true)]
+    pub result: Option<Option<Value>>,
+    /// Replacement opaque JSON metadata object (<= 8 KiB).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub metadata: Option<Value>,
+}
+
+/// Query parameters of `GET /v1/swarms/{id}/items`.
+#[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct ListSwarmItemsQuery {
+    /// Optional status filter.
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    pub status: Option<SwarmItemStatus>,
+    /// Optional member alias filter.
+    #[serde(default)]
+    pub assignee: Option<String>,
+}
+
+/// Query parameters of `GET /v1/swarms/{id}/events`.
+#[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct SwarmEventsQuery {
+    /// Resume strictly after this event sequence number (takes precedence over `Last-Event-ID`).
+    #[serde(default)]
+    pub after: Option<i64>,
+}
+
+/// Query parameters of `GET /v1/swarms/{id}/events/recent`.
+#[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct SwarmRecentEventsQuery {
+    /// Maximum recent events to return (default 100, max 500).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// One swarm member session as the API returns it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmMemberDoc {
+    /// Member alias inside the swarm.
+    pub alias: String,
+    /// Underlying session id.
+    #[schema(value_type = String)]
+    pub session_id: SessionId,
+    /// Agent name.
+    #[schema(value_type = String)]
+    pub agent: AgentName,
+    /// Turn operation name.
+    #[schema(value_type = String)]
+    pub operation: OperationName,
+    /// Pinned revision.
+    #[schema(value_type = String)]
+    pub revision: RevisionId,
+    /// Current session state (`hot`, `cold`, `closed`).
+    #[schema(value_type = String)]
+    pub state: SessionState,
+    /// Auto-post target alias (used by external members).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// Optional per-turn spend cap override (USD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_budget_usd: Option<f64>,
+    /// When the member was added.
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: DateTime<Utc>,
+    /// When the member session closed, if closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// One runtime `Swarm` as the API returns it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmDoc {
+    /// Swarm id.
+    #[schema(value_type = String)]
+    pub id: SwarmId,
+    /// Owning organization.
+    #[schema(value_type = String)]
+    pub org: OrgName,
+    /// Owning project.
+    #[schema(value_type = String)]
+    pub project: ProjectName,
+    /// `sub` of the owning principal.
+    pub owner: String,
+    /// Current lifecycle state (`open`, `closing`, `closed`).
+    #[schema(value_type = String)]
+    pub state: SwarmState,
+    /// Configured lifetime in seconds.
+    pub ttl: i64,
+    /// Deadline when the swarm closes automatically.
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: DateTime<Utc>,
+    /// Optional total spend cap in USD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
+    /// Optional default per-turn spend cap in USD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_turn_budget_usd: Option<f64>,
+    /// Accumulated settled spend in USD.
+    pub settled_spend_usd: f64,
+    /// Spend currently reserved by active turns in USD.
+    pub reserved_spend_usd: f64,
+    /// Maximum causal hops.
+    pub max_hops: u32,
+    /// Maximum active members.
+    pub max_members: u32,
+    /// Optional per-swarm concurrently hot session cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_sessions: Option<u32>,
+    /// Approver principals assigned to member tool approvals.
+    pub approvers: Vec<String>,
+    /// Opaque JSON metadata object.
+    #[schema(value_type = Object)]
+    pub metadata: Value,
+    /// Latest event sequence number.
+    pub seq: i64,
+    /// Creation time.
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: DateTime<Utc>,
+    /// Last update time.
+    #[schema(value_type = String, format = DateTime)]
+    pub updated_at: DateTime<Utc>,
+    /// Close time, if closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// Member roster.
+    pub members: Vec<SwarmMemberDoc>,
+}
+
+/// One durable swarm event as the API and SSE stream return it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmEventDoc {
+    /// Swarm id.
+    #[schema(value_type = String)]
+    pub swarm_id: SwarmId,
+    /// Monotone sequence number (also SSE `id`).
+    pub seq: i64,
+    /// Event kind (`swarm.state`, `swarm.message`, `swarm.member`, `swarm.item`,
+    /// `swarm.approval`, `swarm.message_dropped`, `swarm.idle`).
+    #[schema(value_type = String)]
+    pub kind: SwarmEventKind,
+    /// Actor alias, `"owner"`, or `"engine"`.
+    pub actor: String,
+    /// Verified author identity class (`user`, `service`, `member`, `engine`).
+    #[schema(value_type = String)]
+    pub author_kind: SwarmAuthorKind,
+    /// Verified principal subject (`user:...`, `service:...`, `session:...`, or `"engine"`).
+    pub author_principal: String,
+    /// Structured event payload.
+    #[schema(value_type = Object)]
+    pub payload: Value,
+    /// Recording timestamp.
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: DateTime<Utc>,
+}
+
+/// Delivery outcome for one recipient of a posted swarm message.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmDeliveryDoc {
+    /// Recipient alias (`"owner"` or member alias).
+    pub alias: String,
+    /// Underlying member session id (`None` for `"owner"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub session_id: Option<SessionId>,
+    /// Delivery status (`queued`, `owner_stream`, `dropped_max_hops`).
+    pub status: String,
+    /// Enqueued delivery id when `status == "queued"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+    /// Stamped causal hop count.
+    pub hop: u32,
+}
+
+/// Response of `POST /v1/swarms/{id}/messages`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmMessageDoc {
+    /// Sequence number of the recorded `swarm.message` event.
+    pub seq: i64,
+    /// Recorded event.
+    pub event: SwarmEventDoc,
+    /// Delivery outcomes for each recipient in `to`.
+    pub deliveries: Vec<SwarmDeliveryDoc>,
+}
+
+/// One work item in `swarm_items`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmItemDoc {
+    /// Item id.
+    #[schema(value_type = String)]
+    pub id: SwarmItemId,
+    /// Owning swarm id.
+    #[schema(value_type = String)]
+    pub swarm_id: SwarmId,
+    /// Short summary title.
+    pub title: String,
+    /// Detailed context.
+    pub description: String,
+    /// Current status (`open`, `in_progress`, `blocked`, `done`, `canceled`).
+    #[schema(value_type = String)]
+    pub status: SwarmItemStatus,
+    /// Assigned member alias, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// Lease expiry timestamp while `status == in_progress`; expired leases can be reclaimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    /// Creator alias or `"owner"`.
+    pub created_by: String,
+    /// Dependency item ids.
+    #[schema(value_type = Vec<String>)]
+    pub blocked_by: Vec<SwarmItemId>,
+    /// Whether completing the last blocker wakes `assignee`.
+    pub wake_on_unblock: bool,
+    /// Optional structured result payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub result: Option<Value>,
+    /// Opaque metadata object.
+    #[schema(value_type = Object)]
+    pub metadata: Value,
+    /// Optimistic CAS version.
+    pub version: i64,
+    /// Creation timestamp.
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    #[schema(value_type = String, format = DateTime)]
+    pub updated_at: DateTime<Utc>,
+}
+
+/// `POST /v1/orgs/{org}/projects/{project}/swarms`.
+#[utoipa::path(
+    post,
+    path = "/v1/orgs/{org}/projects/{project}/swarms",
+    tag = "swarms",
+    params(SwarmProjectPath),
+    request_body = CreateSwarmRequest,
+    responses(
+        (status = 201, description = "The created swarm (or replay of an idempotent request).", body = SwarmDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "Unknown agent or operation in members[].", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid input or missing Idempotency-Key.", body = crate::dto::ProblemDoc),
+        (status = 429, description = "Warm member exceeded hot-session quota.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn create_swarm(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<SwarmProjectPath>,
+    headers: HeaderMap,
+    Json(body): Json<CreateSwarmRequest>,
+) -> Response {
+    let Some(key) = idempotency_key(&headers) else {
+        return crate::problem_response(missing_key());
+    };
+    let ttl = match parse_duration(body.ttl.as_deref()) {
+        Ok(d) => d,
+        Err(()) => return crate::problem_response(bad_duration("ttl")),
+    };
+    let mut members = Vec::with_capacity(body.members.len());
+    for m in body.members {
+        match member_req(m, None) {
+            Ok(req) => members.push(req),
+            Err(problem) => return crate::problem_response(problem),
+        }
+    }
+    let req = CreateSwarm {
+        org: path.org,
+        project: path.project,
+        ttl,
+        budget_usd: body.budget_usd,
+        member_turn_budget_usd: body.member_turn_budget_usd,
+        max_hops: body.max_hops,
+        max_members: body.max_members,
+        max_concurrent_sessions: body.max_concurrent_sessions,
+        approvers: body.approvers,
+        metadata: body.metadata,
+        members,
+        idempotency_key: key,
+    };
+    match state.swarms().create(&principal, &req).await {
+        Ok(view) => (StatusCode::CREATED, Json(swarm_doc(&view))).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/orgs/{org}/projects/{project}/swarms`.
+#[utoipa::path(
+    get,
+    path = "/v1/orgs/{org}/projects/{project}/swarms",
+    tag = "swarms",
+    params(SwarmProjectPath, ListSwarmsQuery),
+    responses(
+        (status = 200, description = "A page of swarms.", body = Page<SwarmDoc>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid cursor or query parameter.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_swarms(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<SwarmProjectPath>,
+    Query(query): Query<ListSwarmsQuery>,
+) -> Response {
+    let cursor = match crate::dto::decode_cursor(query.cursor) {
+        Ok(cursor) => cursor,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    let req = ListSwarms {
+        org: path.org,
+        project: path.project,
+        state: query.state,
+        limit: query.limit.unwrap_or(50).clamp(1, 200),
+        cursor,
+    };
+    match state.swarms().list(&principal, &req).await {
+        Ok(page) => Json(Page {
+            items: page.items.iter().map(swarm_doc).collect(),
+            next_cursor: crate::dto::encode_cursor(page.next_cursor),
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/swarms/{id}`.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    responses(
+        (status = 200, description = "The swarm and its member roster.", body = SwarmDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_swarm(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    match state.swarms().get(&principal, &id).await {
+        Ok(view) => Json(swarm_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/swarms/{id}:close` (dispatched from `/v1/swarms/{id}`).
+pub async fn swarm_action(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    close_swarm(State(state), axum::Extension(principal), Path(id)).await
+}
+
+/// `POST /v1/swarms/{id}:close`.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}:close",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    responses(
+        (status = 200, description = "The closed swarm and its closed member sessions.", body = SwarmDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Swarm is already closed.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn close_swarm(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(id) = id
+        .strip_suffix(":close")
+        .and_then(|raw| raw.parse::<SwarmId>().ok())
+    else {
+        return crate::problem_response(
+            Problem::new(ProblemKind::NotFound).with_detail("unknown action; use :close"),
+        );
+    };
+    match state.swarms().close(&principal, &id).await {
+        Ok(view) => Json(swarm_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/swarms/{id}/members`.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/members",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = CreateSwarmMemberRequest,
+    responses(
+        (status = 201, description = "The added member session.", body = SwarmMemberDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm, agent, or operation.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Duplicate alias, swarm closed, or maxMembers reached.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid member configuration.", body = crate::dto::ProblemDoc),
+        (status = 429, description = "Warm member exceeded hot-session quota.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn add_member(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<CreateSwarmMemberRequest>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    let req = match member_req(body, idempotency_key(&headers)) {
+        Ok(req) => req,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    match state.swarms().add_member(&principal, &id, &req).await {
+        Ok(view) => (StatusCode::CREATED, Json(member_doc(&view))).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/swarms/{id}/members`.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/members",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    responses(
+        (status = 200, description = "Members of the swarm.", body = Vec<SwarmMemberDoc>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_members(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    match state.swarms().list_members(&principal, &id).await {
+        Ok(members) => Json(members.iter().map(member_doc).collect::<Vec<_>>()).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `DELETE /v1/swarms/{id}/members/{alias}`.
+#[utoipa::path(
+    delete,
+    path = "/v1/swarms/{id}/members/{alias}",
+    tag = "swarms",
+    params(
+        ("id" = String, Path, description = "Swarm id"),
+        ("alias" = String, Path, description = "Active member alias"),
+    ),
+    responses(
+        (status = 200, description = "The closed member session (any in-progress work item leases are released).", body = SwarmMemberDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or active member.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn remove_member(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, alias)): Path<(String, String)>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    match state.swarms().remove_member(&principal, &id, &alias).await {
+        Ok(view) => Json(member_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/swarms/{id}/messages`.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/messages",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = PostSwarmMessageRequest,
+    responses(
+        (status = 201, description = "The recorded message and per-recipient delivery outcomes.", body = SwarmMessageDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied (e.g. non-owner steer: true or external member).", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or target member alias.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Swarm is not open.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid body, metadata, or missing Idempotency-Key.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn post_message(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<PostSwarmMessageRequest>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return crate::problem_response(missing_key());
+    };
+    let req = PostSwarmMessage {
+        to: body.to,
+        body: body.body,
+        files: body.files,
+        correlation_id: body.correlation_id,
+        metadata: body.metadata,
+        steer: body.steer,
+        idempotency_key: key,
+    };
+    match state.swarms().post_message(&principal, &id, &req).await {
+        Ok(res) => (StatusCode::CREATED, Json(message_doc(&res))).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/swarms/{id}/messages`.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/messages",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"), ListSwarmMessagesQuery),
+    responses(
+        (status = 200, description = "Recorded swarm.message events.", body = Vec<SwarmEventDoc>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_messages(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Query(query): Query<ListSwarmMessagesQuery>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    match state
+        .swarms()
+        .list_messages(
+            &principal,
+            &id,
+            query.after.unwrap_or(0).max(0),
+            query.from.as_deref(),
+            query.limit.unwrap_or(50),
+        )
+        .await
+    {
+        Ok(events) => Json(events.iter().map(event_doc).collect::<Vec<_>>()).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/swarms/{id}/items`.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/items",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = CreateSwarmItemRequest,
+    responses(
+        (status = 201, description = "The created work item.", body = SwarmItemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm, assignee, or dependency item.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Swarm is not open.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid title, metadata, or dependency cycle.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn create_item(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<CreateSwarmItemRequest>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    let req = CreateSwarmItem {
+        title: body.title,
+        description: body.description,
+        assignee: body.assignee,
+        blocked_by: body.blocked_by,
+        wake_on_unblock: body.wake_on_unblock,
+        metadata: body.metadata,
+    };
+    match state.swarms().create_item(&principal, &id, &req).await {
+        Ok(item) => (StatusCode::CREATED, Json(item_doc(&item))).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/swarms/{id}/items`.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/items",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"), ListSwarmItemsQuery),
+    responses(
+        (status = 200, description = "Work items in the swarm.", body = Vec<SwarmItemDoc>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_items(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Query(query): Query<ListSwarmItemsQuery>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    match state
+        .swarms()
+        .list_items(&principal, &id, query.status, query.assignee.as_deref())
+        .await
+    {
+        Ok(items) => Json(items.iter().map(item_doc).collect::<Vec<_>>()).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/swarms/{id}/items/{item_id}`.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/items/{item_id}",
+    tag = "swarms",
+    params(
+        ("id" = String, Path, description = "Swarm id"),
+        ("item_id" = String, Path, description = "Work item id"),
+    ),
+    responses(
+        (status = 200, description = "The work item.", body = SwarmItemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or work item.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_item(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, item_id)): Path<(String, String)>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    let Ok(item_id) = item_id.parse::<SwarmItemId>() else {
+        return crate::problem_response(not_found("swarm item", item_id));
+    };
+    match state.swarms().get_item(&principal, &id, &item_id).await {
+        Ok(item) => Json(item_doc(&item)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `PATCH /v1/swarms/{id}/items/{item_id}`.
+#[utoipa::path(
+    patch,
+    path = "/v1/swarms/{id}/items/{item_id}",
+    tag = "swarms",
+    params(
+        ("id" = String, Path, description = "Swarm id"),
+        ("item_id" = String, Path, description = "Work item id"),
+    ),
+    request_body = PatchSwarmItemRequest,
+    responses(
+        (status = 200, description = "The updated work item.", body = SwarmItemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm, work item, assignee, or dependency.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "CAS version mismatch, active lease held by another member, or swarm closed.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid input or dependency cycle.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn patch_item(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, item_id)): Path<(String, String)>,
+    Json(body): Json<PatchSwarmItemRequest>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    let Ok(item_id) = item_id.parse::<SwarmItemId>() else {
+        return crate::problem_response(not_found("swarm item", item_id));
+    };
+    let lease_ttl = match parse_duration(body.lease_ttl.as_deref()) {
+        Ok(d) => d,
+        Err(()) => return crate::problem_response(bad_duration("leaseTtl")),
+    };
+    let req = PatchSwarmItemReq {
+        version: body.version,
+        title: body.title,
+        description: body.description,
+        status: body.status,
+        assignee: body.assignee,
+        lease_ttl,
+        blocked_by: body.blocked_by,
+        wake_on_unblock: body.wake_on_unblock,
+        result: body.result,
+        metadata: body.metadata,
+    };
+    match state
+        .swarms()
+        .patch_item(&principal, &id, &item_id, &req)
+        .await
+    {
+        Ok(item) => Json(item_doc(&item)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/swarms/{id}/events` — resumable Server-Sent Events stream of all
+/// durable swarm events (`Last-Event-ID` or `?after=`).
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/events",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"), SwarmEventsQuery),
+    responses(
+        (status = 200, description = "Server-Sent Events stream of SwarmEventDoc frames.", content_type = "text/event-stream"),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn swarm_events(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<SwarmEventsQuery>,
+) -> Response {
+    swarm_events_with_ping(
+        State(state),
+        axum::Extension(principal),
+        Path(id),
+        headers,
+        Query(query),
+        Duration::from_secs(15),
+        LOG_BACKSTOP,
+    )
+    .await
+}
+
+/// Swarm SSE handler with configurable keepalive and backstop periods.
+pub async fn swarm_events_with_ping(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<SwarmEventsQuery>,
+    ping_period: Duration,
+    backstop_period: Duration,
+) -> Response {
+    let Ok(swarm_id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    if let Err(problem) = state.swarms().authorize_stream(&principal, &swarm_id).await {
+        return crate::problem_response(problem);
+    }
+    let mut after = query
+        .after
+        .or_else(|| last_event_id(&headers))
+        .unwrap_or(0)
+        .max(0);
+    // Register listener BEFORE building the body so events appended right after
+    // headers flush wake the stream without waiting for the backstop interval.
+    let mut wake =
+        daimyo_store::log_wake::LogWake::work(state.store(), &format!("swarm:{swarm_id}"));
+    let frames = async_stream::stream! {
+        let mut backstop = tokio::time::interval(backstop_period);
+        backstop.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut replay = true;
+        loop {
+            if replay {
+                match swarm_log_page(state.store(), &swarm_id, after, 500).await {
+                    Ok((closed, page)) => {
+                        let full = page.len() == 500;
+                        let mut saw_closed = false;
+                        for ev in page {
+                            if ev.kind == SwarmEventKind::State
+                                && ev.payload.get("state").and_then(Value::as_str)
+                                    == Some(SwarmState::Closed.as_str())
+                            {
+                                saw_closed = true;
+                            }
+                            after = ev.seq;
+                            if let Ok(frame) = sse_frame(&ev) {
+                                yield Ok::<_, std::convert::Infallible>(frame);
+                            }
+                        }
+                        if full {
+                            continue;
+                        }
+                        if closed || saw_closed {
+                            break;
+                        }
+                        replay = false;
+                        backstop.reset();
+                        wake.drain();
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, %swarm_id, "swarm event stream failed");
+                        yield Ok(crate::sse_comment("stream error"));
+                        break;
+                    }
+                }
+            }
+            tokio::select! {
+                _ = backstop.tick() => { replay = true; }
+                _ = wake.changed() => { replay = true; }
+                _ = ping.tick() => { yield Ok(crate::sse_comment("ping")); }
+            }
+        }
+    };
+    crate::sse_response(axum::body::Body::from_stream(frames))
+}
+
+/// `GET /v1/swarms/{id}/events/recent`.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/events/recent",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"), SwarmRecentEventsQuery),
+    responses(
+        (status = 200, description = "Most recent durable swarm events, oldest first.", body = Vec<SwarmEventDoc>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn swarm_recent_events(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Query(query): Query<SwarmRecentEventsQuery>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    match state
+        .swarms()
+        .recent_events(&principal, &id, query.limit.unwrap_or(100))
+        .await
+    {
+        Ok(events) => Json(events.iter().map(event_doc).collect::<Vec<_>>()).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+async fn swarm_log_page(
+    store: &daimyo_store::Store,
+    swarm_id: &SwarmId,
+    after: i64,
+    limit: i64,
+) -> Result<(bool, Vec<SwarmEventDoc>), String> {
+    let mut conn = store.engine_conn().await.map_err(|e| e.to_string())?;
+    let rows = daimyo_store::swarms::events_after(&mut conn, swarm_id, after, limit)
+        .await
+        .map_err(|e| e.to_string())?;
+    let closed = daimyo_store::swarms::get(&mut conn, swarm_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_none_or(|row| row.state == SwarmState::Closed);
+    let mut docs = Vec::with_capacity(rows.len());
+    for row in rows {
+        docs.push(SwarmEventDoc {
+            swarm_id: row.swarm_id.parse().map_err(|e| format!("{e}"))?,
+            seq: row.seq,
+            kind: row.kind,
+            actor: row.actor,
+            author_kind: row.author_kind,
+            author_principal: row.author_principal,
+            payload: row.payload,
+            created_at: row.created_at,
+        });
+    }
+    Ok((closed, docs))
+}
+
+fn sse_frame(ev: &SwarmEventDoc) -> Result<String, serde_json::Error> {
+    let data = serde_json::to_string(ev)?;
+    Ok(format!(
+        "id: {}\nevent: {}\ndata: {}\n\n",
+        ev.seq,
+        ev.kind.as_str(),
+        data
+    ))
+}
+
+fn member_req(
+    m: CreateSwarmMemberRequest,
+    idempotency_key: Option<String>,
+) -> Result<CreateSwarmMember, Problem> {
+    let idle_ttl = match parse_duration(m.idle_ttl.as_deref()) {
+        Ok(d) => d,
+        Err(()) => return Err(bad_duration("idleTtl")),
+    };
+    Ok(CreateSwarmMember {
+        agent: m.agent,
+        operation: m.operation,
+        endpoint: m.endpoint,
+        alias: m.alias,
+        idle_ttl,
+        turn_budget_usd: m.turn_budget_usd,
+        warm: m.warm,
+        reply_to: m.reply_to,
+        memory: m.memory,
+        idempotency_key,
+    })
+}
+
+fn parse_duration(value: Option<&str>) -> Result<Option<Duration>, ()> {
+    match value {
+        None => Ok(None),
+        Some(raw) => daimyo_types::crd::Duration::parse(raw)
+            .map(|d| Some(Duration::from_secs(d.as_secs())))
+            .map_err(|_| ()),
+    }
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn last_event_id(headers: &HeaderMap) -> Option<i64> {
+    headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+fn missing_key() -> Problem {
+    Problem::new(ProblemKind::InvalidInput)
+        .with_detail("the Idempotency-Key header is required")
+        .with_extra(
+            "errors",
+            json!([{ "header": "Idempotency-Key", "message": "is required" }]),
+        )
+}
+
+fn bad_duration(field: &str) -> Problem {
+    Problem::new(ProblemKind::InvalidInput)
+        .with_detail(format!("{field} must be a duration such as 15m, 4h or 7d"))
+        .with_extra(
+            "errors",
+            json!([{ "field": field, "message": "expected a duration such as 15m" }]),
+        )
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Converts [`SwarmView`] into [`SwarmDoc`].
+pub fn swarm_doc(view: &SwarmView) -> SwarmDoc {
+    SwarmDoc {
+        id: view.id.clone(),
+        org: view.org.clone(),
+        project: view.project.clone(),
+        owner: view.owner.clone(),
+        state: view.state,
+        ttl: view.ttl,
+        expires_at: view.expires_at,
+        budget_usd: view.budget_usd,
+        member_turn_budget_usd: view.member_turn_budget_usd,
+        settled_spend_usd: view.settled_spend_usd,
+        reserved_spend_usd: view.reserved_spend_usd,
+        max_hops: view.max_hops,
+        max_members: view.max_members,
+        max_concurrent_sessions: view.max_concurrent_sessions,
+        approvers: view.approvers.clone(),
+        metadata: view.metadata.clone(),
+        seq: view.seq,
+        created_at: view.created_at,
+        updated_at: view.updated_at,
+        ended_at: view.ended_at,
+        members: view.members.iter().map(member_doc).collect(),
+    }
+}
+
+/// Converts [`SwarmMemberView`] into [`SwarmMemberDoc`].
+pub fn member_doc(view: &SwarmMemberView) -> SwarmMemberDoc {
+    SwarmMemberDoc {
+        alias: view.alias.clone(),
+        session_id: view.session_id.clone(),
+        agent: view.agent.clone(),
+        operation: view.operation.clone(),
+        revision: view.revision.clone(),
+        state: view.state,
+        reply_to: view.reply_to.clone(),
+        turn_budget_usd: view.turn_budget_usd,
+        created_at: view.created_at,
+        ended_at: view.ended_at,
+    }
+}
+
+/// Converts [`SwarmEventView`] into [`SwarmEventDoc`].
+pub fn event_doc(view: &SwarmEventView) -> SwarmEventDoc {
+    SwarmEventDoc {
+        swarm_id: view.swarm_id.clone(),
+        seq: view.seq,
+        kind: view.kind,
+        actor: view.actor.clone(),
+        author_kind: view.author_kind,
+        author_principal: view.author_principal.clone(),
+        payload: view.payload.clone(),
+        created_at: view.created_at,
+    }
+}
+
+fn delivery_doc(view: &SwarmDeliveryView) -> SwarmDeliveryDoc {
+    SwarmDeliveryDoc {
+        alias: view.alias.clone(),
+        session_id: view.session_id.clone(),
+        status: view.status.clone(),
+        delivery_id: view.delivery_id.clone(),
+        hop: view.hop,
+    }
+}
+
+/// Converts [`SwarmMessageResult`] into [`SwarmMessageDoc`].
+pub fn message_doc(view: &SwarmMessageResult) -> SwarmMessageDoc {
+    SwarmMessageDoc {
+        seq: view.seq,
+        event: event_doc(&view.event),
+        deliveries: view.deliveries.iter().map(delivery_doc).collect(),
+    }
+}
+
+/// Converts [`SwarmItemView`] into [`SwarmItemDoc`].
+pub fn item_doc(view: &SwarmItemView) -> SwarmItemDoc {
+    SwarmItemDoc {
+        id: view.id.clone(),
+        swarm_id: view.swarm_id.clone(),
+        title: view.title.clone(),
+        description: view.description.clone(),
+        status: view.status,
+        assignee: view.assignee.clone(),
+        lease_expires_at: view.lease_expires_at,
+        created_by: view.created_by.clone(),
+        blocked_by: view.blocked_by.clone(),
+        wake_on_unblock: view.wake_on_unblock,
+        result: view.result.clone(),
+        metadata: view.metadata.clone(),
+        version: view.version,
+        created_at: view.created_at,
+        updated_at: view.updated_at,
+    }
+}
