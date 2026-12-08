@@ -196,7 +196,8 @@ steps:
 
 ## Memory and recall
 
-- **Attachable memory stores:** Memory stores are versioned Markdown stores with explicit optional ownership (personal stores vs. shared team handbooks). Callers and specs attach them per task, session, or swarm member with `read` or `write` access and optional per-attachment instructions. Attached stores mount at `/memory/<store>` in both Kata pods and Molecule sandboxes, support optimistic CAS patching (`memory_patch` with `expectedVersion`) and version restore, and run background observer/dreamer/checker upkeep guided by per-store `upkeep.instructions`. Delegated `spec.calls` never inherit a caller's stores unless opted in.
+- **Attachable memory stores:** Memory stores are versioned Markdown stores with explicit optional ownership (personal stores vs. shared team handbooks). Callers and specs attach them per task, session, or swarm member with `read` or `write` access and optional per-attachment instructions. Attached stores mount at `/memory/<store>` in both Kata pods and Molecule sandboxes, support optimistic CAS patching (`memory_patch` with `expectedVersion`) and version restore, and never leak into delegated `spec.calls` unless opted in.
+- **Automatic observation and dreaming:** Mounting a store gives it background upkeep with nothing extra to schedule. Once recent conversations go quiet, an **observer** writes same-day takeaways into the store's journal. Once a day (in the store's configured timezone), a **dreamer** consolidates the store's documents and attached conversations into a candidate version set, a **checker** validates the proposal, and the engine applies it — recording every version written so any dream can be reverted. Stores can customize consolidation with `upkeep.instructions`, and on-demand dreams (`daimyoctl memory dream` or MCP `memory_dream`) can be reviewed and approved or denied before touching the store.
 - **Execution recall:** Every completed turn and structured tool call/result is scrubbed of secrets, protected by origin, and indexed in PostgreSQL. Agents inspect history progressively (`recall_list` → `recall_read` → `recall_search`) or run `recall_query` — a `sqlparser`-validated read-only PostgreSQL `SELECT` over their authorized `conversations`, `turns`, and `tool_calls` tables combining GIN full-text search, `pg_trgm` fuzzy/ID matching, `pgvector` semantic similarity, joins, and window functions:
 
 ```sql
@@ -296,9 +297,10 @@ SB=$(daimyoctl sandbox create --class shell --ttl 2h -o json | jq -r .id)
 daimyoctl sandbox exec "$SB" -- bash -c 'uname -a && pwd'
 daimyoctl sandbox rm "$SB"
 
-# List pending approvals and a memory store, verify the audit chain, attest an image
+# List pending approvals, browse or dream a memory store, verify the audit chain, attest an image
 daimyoctl approvals ls
 daimyoctl memory ls engineering
+daimyoctl memory dream engineering
 daimyoctl audit verify
 daimyoctl conformance my-registry/agent@sha256:... --agent agent.yaml --attest
 ```
