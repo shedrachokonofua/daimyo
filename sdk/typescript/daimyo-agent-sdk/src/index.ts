@@ -71,6 +71,8 @@ export {
   JOB_EVENTS_PORT,
   JOB_GENERATION,
   JOB_OUTPUT_LIMIT,
+  isEngineJobKind,
+  isNativeJobKind,
   isTerminalJobState,
   parseBackgroundJob,
   parseJobControlParams,

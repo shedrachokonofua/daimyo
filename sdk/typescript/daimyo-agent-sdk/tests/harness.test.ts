@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Agent } from "../src/agent.ts";
-import { JOB_GENERATION } from "../src/background-jobs.ts";
+import { ENGINE_GENERATION, JOB_GENERATION, type SessionBackgroundContext } from "../src/background-jobs.ts";
 import type { SessionHistoryEntry } from "../src/context.ts";
 import {
   needsPermissionHook,
@@ -250,7 +250,7 @@ function flag(argv: string[], name: string): string | undefined {
 }
 
 type Outcome = { state: unknown; events: Array<Record<string, unknown>>; terminal: Record<string, unknown> | null };
-type Session = { id: string; turn: number; resumed: boolean; history?: SessionHistoryEntry[] };
+type Session = { id: string; turn: number; resumed: boolean; history?: SessionHistoryEntry[]; backgroundJobs?: SessionBackgroundContext };
 
 /** The terminal data part (`{result}` / `{message}`), or `null` for a canceled task. */
 function terminalOf(frame: Frame): Record<string, unknown> | null {
@@ -270,12 +270,13 @@ function terminalOf(frame: Frame): Record<string, unknown> | null {
 async function start(
   agent: Agent,
   input: unknown,
-  opts: { operation?: string; session?: Session; deadline?: string; model?: string } = {},
+  opts: { operation?: string; session?: Session; deadline?: string; model?: string; trigger?: { kind: string; by: string } } = {},
 ): Promise<{ taskId: string; finish: () => Promise<Outcome> }> {
   const base = {
     ...TASK,
     deadline: opts.deadline ?? new Date(Date.now() + 60_000).toISOString(),
     ...(opts.model !== undefined ? { model: opts.model } : {}),
+    ...(opts.trigger !== undefined ? { trigger: opts.trigger } : {}),
   };
   const task = opts.session === undefined ? base : { ...base, session: { history: [], ...opts.session } };
   const res = await agent.fetch(
@@ -337,7 +338,11 @@ async function start(
 }
 
 /** Runs one `message/stream` to completion. */
-async function run(agent: Agent, input: unknown, opts: { operation?: string; session?: Session; deadline?: string; model?: string } = {}): Promise<Outcome> {
+async function run(
+  agent: Agent,
+  input: unknown,
+  opts: { operation?: string; session?: Session; deadline?: string; model?: string; trigger?: { kind: string; by: string } } = {},
+): Promise<Outcome> {
   return (await start(agent, input, opts)).finish();
 }
 
@@ -1310,5 +1315,93 @@ describe("tool permission policies (§9.4)", () => {
     expect(flag(taskCall!.argv, "--model")).toBe("moira/balanced");
     expect(flag(taskCall!.argv, "--max-turns")).toBe("6");
     expect(taskCall!.env["ANTHROPIC_MODEL"]).toBe("moira/balanced");
+  });
+
+  test.each([
+    ["omp", "pi-omp.jsonl"],
+    ["claude-code", "claude-harness.jsonl"],
+  ] as const)("%s: swarm_message, swarm_item, and session_alarm deliveries are accepted and placed in the prompt", async (kind, fixture) => {
+    const generation = "01JSWARMGEN00000000000001";
+    const sessionId = `swarm-${kind}`;
+    // Note: backgroundJobs is NOT opted in on the agent config, matching a standard swarm member.
+    const agent = agentFor(`${FIXTURES}/${fixture}`, { kind, jobGeneration: generation });
+    const swarmXml = '<swarm_message swarm="sw-1" from="owner" seq="1" hop="0" untrusted="true">\nBuild the feature\n</swarm_message>';
+    const itemXml = '<swarm_item swarm="sw-1" item_id="item-9" reason="assigned" from="owner" hop="0" untrusted="true">\ntitle: Ship fix\nDetails\n</swarm_item>';
+    const alarmXml = '<session_alarm id="alarm-3" due_at="2026-12-08T12:00:00Z">\nFollow up\n</session_alarm>';
+    const outcome = await run(agent, {}, {
+      trigger: { kind: "job", by: "engine" },
+      session: {
+        id: sessionId,
+        turn: 1,
+        resumed: false,
+        backgroundJobs: {
+          generation,
+          deliveries: [
+            {
+              id: `del-job-${sessionId}-engine-msg1`,
+              job: {
+                id: `job-${sessionId}-engine-msg1`,
+                session: sessionId,
+                generation: ENGINE_GENERATION,
+                nativeId: "msg1",
+                revision: 1,
+                kind: "swarm_message",
+                originTask: "swarm",
+                originTurn: 0,
+                parentToolCallId: "msg1",
+                label: "swarm message from owner",
+                state: "succeeded",
+                createdAt: "2026-12-08T00:00:00Z",
+                summary: swarmXml,
+                result: { swarmId: "sw-1", from: "owner", xml: swarmXml },
+              },
+            },
+            {
+              id: `del-job-${sessionId}-engine-item9`,
+              job: {
+                id: `job-${sessionId}-engine-item9`,
+                session: sessionId,
+                generation: ENGINE_GENERATION,
+                nativeId: "item9",
+                revision: 1,
+                kind: "swarm_item",
+                originTask: "swarm",
+                originTurn: 0,
+                parentToolCallId: "item9",
+                label: "swarm item assigned: Ship fix",
+                state: "succeeded",
+                createdAt: "2026-12-08T00:00:00Z",
+                summary: itemXml,
+                result: { swarmId: "sw-1", itemId: "item-9", xml: itemXml },
+              },
+            },
+            {
+              id: `del-job-${sessionId}-engine-alarm3`,
+              job: {
+                id: `job-${sessionId}-engine-alarm3`,
+                session: sessionId,
+                generation: ENGINE_GENERATION,
+                nativeId: "alarm3",
+                revision: 1,
+                kind: "session_alarm",
+                originTask: "alarm",
+                originTurn: 0,
+                parentToolCallId: "alarm3",
+                label: "session alarm",
+                state: "succeeded",
+                createdAt: "2026-12-08T00:00:00Z",
+                summary: alarmXml,
+                result: { alarmId: "alarm-3", xml: alarmXml },
+              },
+            },
+          ],
+        },
+      },
+    });
+    expect(outcome.state).toBe("completed");
+    const prompt = recorded()[0]?.stdin ?? "";
+    expect(prompt).toContain(swarmXml);
+    expect(prompt).toContain(itemXml);
+    expect(prompt).toContain(alarmXml);
   });
 });

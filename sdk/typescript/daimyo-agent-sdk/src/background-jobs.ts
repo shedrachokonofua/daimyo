@@ -8,7 +8,13 @@
  */
 
 /** What a background job is. */
-export type JobKind = "subagent" | "command" | "agent_call";
+export type JobKind =
+  | "subagent"
+  | "command"
+  | "agent_call"
+  | "swarm_message"
+  | "swarm_item"
+  | "session_alarm";
 
 /**
  * How far a background job has got.
@@ -39,7 +45,7 @@ export interface BackgroundJob {
   nativeId: string;
   /** Monotone snapshot revision, starting at 1. */
   revision: number;
-  /** Native subagent, native command, or an engine-owned background agent call. */
+  /** Native subagent/command, or engine-owned agent_call, swarm_message, swarm_item, or session_alarm. */
   kind: JobKind;
   /** `service` when a command's readiness is distinct from its exit. */
   mode?: JobMode;
@@ -183,8 +189,9 @@ export interface JobListResult {
 export const JOB_GENERATION = "DAIMYO_JOB_GENERATION";
 
 /**
- * Reserved generation of engine-owned jobs (`agent_call`). Runtime generations
- * are ULIDs, so it never names a runtime and a pod cannot report against it.
+ * Reserved generation of engine-owned jobs (`agent_call`, `swarm_message`,
+ * `swarm_item`, `session_alarm`). Runtime generations are ULIDs, so it never
+ * names a runtime and a pod cannot report against it.
  */
 export const ENGINE_GENERATION = "engine";
 
@@ -203,9 +210,26 @@ export const JOB_EVENTS_PORT = 15003;
 /** Largest output body one control response returns. */
 export const JOB_OUTPUT_LIMIT = 64 * 1024;
 
-const KINDS: readonly JobKind[] = ["subagent", "command", "agent_call"];
+const KINDS: readonly JobKind[] = [
+  "subagent",
+  "command",
+  "agent_call",
+  "swarm_message",
+  "swarm_item",
+  "session_alarm",
+];
 const STATES: readonly JobState[] = ["running", "stopping", "succeeded", "failed", "canceled", "lost"];
 const TERMINAL: Partial<Record<JobState, true>> = { succeeded: true, failed: true, canceled: true, lost: true };
+
+/** Whether `kind` runs natively inside the session pod/runtime. */
+export function isNativeJobKind(kind: JobKind): boolean {
+  return kind === "subagent" || kind === "command";
+}
+
+/** Whether `kind` is owned and delivered by the Daimyo engine (never native). */
+export function isEngineJobKind(kind: JobKind): boolean {
+  return !isNativeJobKind(kind);
+}
 
 /** Whether a state ends execution. */
 export function isTerminalJobState(state: JobState): boolean {
@@ -243,7 +267,9 @@ function optionalInteger(value: unknown, what: string): number | undefined {
 export function parseBackgroundJob(value: unknown): BackgroundJob {
   const raw = record(value, "job");
   const kind = text(raw["kind"], "job.kind");
-  if (!KINDS.includes(kind as JobKind)) throw new Error("job.kind must be subagent, command or agent_call");
+  if (!KINDS.includes(kind as JobKind)) {
+    throw new Error(`job.kind must be one of ${KINDS.join(", ")}`);
+  }
   const state = text(raw["state"], "job.state");
   if (!STATES.includes(state as JobState)) throw new Error(`job.state is not a job state: ${state}`);
   const mode = raw["mode"];
@@ -263,7 +289,7 @@ export function parseBackgroundJob(value: unknown): BackgroundJob {
     createdAt: text(raw["createdAt"], "job.createdAt"),
   };
   if (job.revision < 1) throw new Error("job.revision must be positive");
-  if (job.originTurn < 1) throw new Error("job.originTurn must be positive");
+  if (job.originTurn < 0) throw new Error("job.originTurn must be non-negative");
   if (mode === "service") job.mode = "service";
   const parentJobId = optionalText(raw["parentJobId"], "job.parentJobId");
   if (parentJobId !== undefined) job.parentJobId = parentJobId;
@@ -437,6 +463,15 @@ export function completionNotice(deliveries: readonly JobDelivery[]): string | u
   // Every attached delivery is receipted; reserve each one's share first.
   const share = Math.floor((JOB_NOTICE_TOTAL_LIMIT - Buffer.byteLength(introduction, "utf8") - 2 * (deliveries.length - 1)) / deliveries.length);
   const blocks = deliveries.map(({ job }) => {
+    if (job.kind === "swarm_message" || job.kind === "swarm_item" || job.kind === "session_alarm") {
+      const resultObj =
+        typeof job.result === "object" && job.result !== null && !Array.isArray(job.result)
+          ? (job.result as Record<string, unknown>)
+          : undefined;
+      const xml = typeof resultObj?.["xml"] === "string" ? resultObj["xml"] : undefined;
+      if (xml !== undefined && xml.length > 0) return noticeText(xml, Math.max(0, share));
+      if (job.summary !== undefined && job.summary.length > 0) return noticeText(job.summary, Math.max(0, share));
+    }
     const mode = job.mode === "service" ? ", service" : "";
     const header = "- " + noticeText(job.label, 128) + " (" + job.kind + mode + "; job " + job.id + "): " + job.state;
     const fields: Array<{ name: string; text: string; tail?: boolean; cap?: number }> = [];

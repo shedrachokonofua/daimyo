@@ -8,6 +8,8 @@
  */
 import {
   ENGINE_GENERATION,
+  isEngineJobKind,
+  isNativeJobKind,
   isTerminalJobState,
   sliceJobOutput,
   type BackgroundJob,
@@ -23,13 +25,15 @@ import { JOB_OUTPUT_RETENTION, jobOutputDir, JobOutputSpool } from "./output-spo
 import { join } from "node:path";
 
 /**
- * Whether a delivery's job may enter this runtime's prompt: a job of the
- * runtime's own generation, or an engine-owned `agent_call` (generation
- * {@link ENGINE_GENERATION}), whose child runs outside every runtime.
+ * Whether a delivery's job may enter this runtime's prompt: a native job of
+ * the runtime's own generation, or an engine-owned job (`agent_call`,
+ * `swarm_message`, `swarm_item`, `session_alarm`) under generation
+ * {@link ENGINE_GENERATION}, whose lifecycle runs outside every runtime.
  */
 function belongsToRuntime(job: BackgroundJob, session: string, generation: string): boolean {
   if (job.session !== session) return false;
-  return job.generation === generation || (job.kind === "agent_call" && job.generation === ENGINE_GENERATION);
+  if (isEngineJobKind(job.kind)) return job.generation === ENGINE_GENERATION;
+  return job.generation === generation && job.generation !== ENGINE_GENERATION;
 }
 
 /**
@@ -353,8 +357,9 @@ export class SessionJobs {
    * dropped: the text is already in the prompt, so the CLI must not wake the
    * parent with a second copy. The drop is best effort — the model already
    * has the text and a failed drop leaves the entry deferred, never injected.
-   * An engine-owned `agent_call` has no native entry: it is receipted through
-   * the same spool path and never reaches {@link NativeJobs.deliver}.
+   * An engine-owned job (`agent_call`, `swarm_message`, `swarm_item`,
+   * `session_alarm`) has no native entry: it is receipted through the same
+   * spool path and never reaches {@link NativeJobs.deliver}.
    */
   async deliver(deliveries: readonly JobDelivery[], taskId: string): Promise<readonly string[]> {
     const placed: string[] = [];
@@ -369,7 +374,7 @@ export class SessionJobs {
       placed.push(delivery.id);
       if (
         outcome === "placed" &&
-        delivery.job.kind !== "agent_call" &&
+        isNativeJobKind(delivery.job.kind) &&
         delivery.job.generation === this.generation &&
         this.idForNative(delivery.job.nativeId) !== undefined
       ) {

@@ -368,6 +368,67 @@ describe("engine-owned agent_call deliveries", () => {
     const lifecycle = { generation: GENERATION, eventId: receipt.eventId, job: call };
     expect(() => parseJobReport(lifecycle)).toThrow("generation does not match");
   });
+
+  test.each(["swarm_message", "swarm_item", "session_alarm"] as const)(
+    "%s: engine-generation delivery is kept, receipted once, and never sent to the native runtime",
+    async (kind) => {
+      const posted: Array<Record<string, unknown>> = [];
+      const controls: Array<Record<string, unknown>> = [];
+      const dir = mkdtempSync(join(tmpdir(), "daimyo-session-jobs-"));
+      const spool = new JobSpool(jobSpoolPath(dir, SESSION), SESSION, GENERATION, async (report) => {
+        posted.push(JSON.parse(JSON.stringify(report)) as Record<string, unknown>);
+        return "accepted" as const;
+      });
+      const jobs = new SessionJobs(SESSION, GENERATION, spool, nativeOf("omp", controls));
+      const xml = `<${kind} untrusted="true">wake</${kind}>`;
+      const engineJob: BackgroundJob = job("shared", "succeeded", {
+        id: `job-${SESSION}-${ENGINE_GENERATION}-shared`,
+        generation: ENGINE_GENERATION,
+        kind,
+        originTask: kind === "session_alarm" ? "alarm" : "swarm",
+        originTurn: 0,
+        parentToolCallId: "shared",
+        label: `test ${kind}`,
+        summary: xml,
+        result: { xml },
+      });
+      const delivery: JobDelivery = { id: `del-${kind}`, job: engineJob };
+      try {
+        // Seed a native job with the same nativeId to prove engine kinds never collide with native delivery.
+        await jobs.observe({ eventId: "e-native", job: job("shared", "succeeded", { kind: "subagent" }) });
+        controls.length = 0;
+
+        expect(jobs.unconsumed([delivery], "task-2")).toEqual([delivery]);
+        expect(unconsumedDeliveries(dir, SESSION, GENERATION, [delivery], "task-2")).toEqual([delivery]);
+        // Also works when runtime generation is ENGINE_GENERATION (non-backgroundJobs session receiving engine delivery).
+        expect(unconsumedDeliveries(dir, SESSION, ENGINE_GENERATION, [delivery], "task-2")).toEqual([delivery]);
+        // Native kind under ENGINE_GENERATION is always rejected even if generation === ENGINE_GENERATION.
+        const forgedNative: JobDelivery = { id: "del-forged", job: { ...engineJob, kind: "subagent" } };
+        expect(unconsumedDeliveries(dir, SESSION, ENGINE_GENERATION, [forgedNative], "task-2")).toEqual([]);
+        // Engine kind under a non-engine generation or another session is rejected.
+        expect(jobs.unconsumed([{ id: "del-bad-gen", job: { ...engineJob, generation: GENERATION } }], "task-2")).toEqual([]);
+        expect(jobs.unconsumed([{ id: "del-bad-sess", job: { ...engineJob, session: "s2" } }], "task-2")).toEqual([]);
+
+        expect(await jobs.deliver([delivery], "task-2")).toEqual([delivery.id]);
+        expect(await jobs.deliver([delivery], "task-2")).toEqual([delivery.id]);
+        expect(await jobs.deliver([delivery], "task-3")).toEqual([]);
+        expect(controls).toEqual([]);
+        expect(spool.consumedBy(delivery.id)).toBe("task-2");
+        const receipts = posted.filter((report) => report["consumedBy"] === "task-2");
+        expect(receipts).toHaveLength(1);
+        expect(parseBackgroundJob(receipts[0]!["job"])).toMatchObject({
+          generation: ENGINE_GENERATION,
+          kind,
+          originTurn: 0,
+        });
+        expect(unconsumedDeliveries(dir, SESSION, GENERATION, [delivery], "task-3")).toEqual([]);
+        expect(unconsumedDeliveries(dir, SESSION, GENERATION, [delivery], "task-2")).toEqual([delivery]);
+      } finally {
+        spool.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 for (const terminal of [false, true]) {

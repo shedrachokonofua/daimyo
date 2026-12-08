@@ -61,7 +61,7 @@ import { awaitPermissionEndpoint, PERMISSION_BASE_URL, PERMISSION_PORT, PERMISSI
 import type { SessionProtocol } from "./session-protocol.ts";
 import { TextDeltaBatcher } from "./text-deltas.ts";
 import { SessionProcess, TurnLines, type SessionExit } from "./session-process.ts";
-import { completionNotice, JOB_GENERATION, type JobListResult } from "../background-jobs.ts";
+import { completionNotice, ENGINE_GENERATION, JOB_GENERATION, type JobListResult } from "../background-jobs.ts";
 import { JobSpool, jobSpoolPath } from "./job-spool.ts";
 import { ompNativeJobs, claudeNativeJobs, observeClaudeTask, ompJobEvent, stampJob, readClaudeOutput, type ClaudeTask, type JobOrigin } from "./native-jobs.ts";
 import { adoptNativeJobs, assertLiveJobGeneration, emptyJobList, SessionJobs, unconsumedDeliveries, type ObservedJob } from "./session-jobs.ts";
@@ -730,13 +730,19 @@ async function runCli(
   // context; a retry of this task rebuilds its prompt, so it may place the
   // result again. A pod with no warm registry reads the same spool directly.
   const attached = session?.backgroundJobs?.deliveries ?? [];
+  const deliveryGeneration =
+    jobGeneration !== undefined && jobGeneration.length > 0
+      ? jobGeneration
+      : session?.backgroundJobs?.generation === ENGINE_GENERATION
+        ? ENGINE_GENERATION
+        : undefined;
   const deliveries =
     repair !== undefined
       ? []
       : entry?.jobs !== undefined
         ? entry.jobs.unconsumed(attached, ctx.task.id)
-        : session !== undefined && jobGeneration !== undefined
-          ? unconsumedDeliveries(stateDir, session.id, jobGeneration, attached, ctx.task.id)
+        : session !== undefined && deliveryGeneration !== undefined
+          ? unconsumedDeliveries(stateDir, session.id, deliveryGeneration, attached, ctx.task.id)
           : [];
   if (deliveries.length > 0 && driver.sessionProtocol === undefined) {
     throw new Error("this agent runtime cannot place background completions");
@@ -874,15 +880,31 @@ async function runCli(
     // a control interrupt.
     if (admitTurn !== undefined) void running.written.then(admitTurn, () => undefined);
     void running.finished.then(done.resolve);
-    if (jobs !== undefined && deliveries.length > 0) {
+    if (deliveries.length > 0) {
       // The prompt is composed. Its receipt waits until the runtime has
       // acknowledged it on the wire: a prompt queued behind another turn is
       // not receipted early, and a prompt that never reaches the runtime
       // leaves the completion unclaimed. The drop then removes the CLI's
       // queued copy so it cannot inject a second one.
-      void running.accepted
-        .then(() => jobs.deliver(deliveries, ctx.task.id))
-        .catch(() => undefined);
+      if (jobs !== undefined) {
+        void running.accepted
+          .then(() => jobs.deliver(deliveries, ctx.task.id))
+          .catch(() => undefined);
+      } else if (session !== undefined && jobGeneration !== undefined && jobGeneration.length > 0) {
+        const receiptGeneration = jobGeneration;
+        void running.accepted
+          .then(async () => {
+            const spool = new JobSpool(jobSpoolPath(stateDir, session.id), session.id, receiptGeneration);
+            try {
+              for (const delivery of deliveries) {
+                await spool.receiptDelivery(delivery, ctx.task.id).catch(() => undefined);
+              }
+            } finally {
+              spool.close();
+            }
+          })
+          .catch(() => undefined);
+      }
     }
   } else {
     child = spawn(command, args, { cwd: invocation.cwd, env: invocation.env, stdio: ["pipe", "pipe", "pipe"] });

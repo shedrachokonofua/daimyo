@@ -571,6 +571,93 @@ describe("daimyo strands harness", () => {
     expect(firstTurnMsg).toContain("Tokyo itinerary ready");
   }, 30_000);
 
+  test("swarm_message, swarm_item, and session_alarm deliveries are injected even without backgroundJobs opt-in", async () => {
+    const gen = "01JSTRANDSSWARM0000000001";
+    const agent = makeAgent(() => ({ kind: "text", text: "Acknowledged." }), {
+      env: { [JOB_GENERATION]: gen },
+    });
+    const swarmXml = '<swarm_message swarm="sw-1" from="owner" seq="1" hop="0" untrusted="true">\nInvestigate issue\n</swarm_message>';
+    const itemXml = '<swarm_item swarm="sw-1" item_id="item-1" reason="assigned" from="owner" hop="0" untrusted="true">\ntitle: Fix bug\nDetails\n</swarm_item>';
+    const alarmXml = '<session_alarm id="al-1" due_at="2026-12-08T12:00:00Z">\nPing\n</session_alarm>';
+    const turnOutcome = await runSessionTask(agent, "ask", {}, {
+      id: "01J9Z8TASK000000000000099",
+      trigger: { kind: "job", by: "engine" },
+      session: {
+        id: "sess-swarm",
+        turn: 1,
+        resumed: false,
+        history: [],
+        backgroundJobs: {
+          generation: gen,
+          deliveries: [
+            {
+              id: "del-msg-1",
+              job: {
+                id: "job-sess-swarm-engine-msg1",
+                session: "sess-swarm",
+                generation: ENGINE_GENERATION,
+                nativeId: "msg1",
+                revision: 1,
+                kind: "swarm_message",
+                originTask: "swarm",
+                originTurn: 0,
+                parentToolCallId: "msg1",
+                label: "swarm message from owner",
+                state: "succeeded",
+                createdAt: "2026-12-08T00:00:00Z",
+                summary: swarmXml,
+                result: { swarmId: "sw-1", xml: swarmXml },
+              },
+            },
+            {
+              id: "del-item-1",
+              job: {
+                id: "job-sess-swarm-engine-item1",
+                session: "sess-swarm",
+                generation: ENGINE_GENERATION,
+                nativeId: "item1",
+                revision: 1,
+                kind: "swarm_item",
+                originTask: "swarm",
+                originTurn: 0,
+                parentToolCallId: "item1",
+                label: "swarm item assigned: Fix bug",
+                state: "succeeded",
+                createdAt: "2026-12-08T00:00:00Z",
+                summary: itemXml,
+                result: { swarmId: "sw-1", xml: itemXml },
+              },
+            },
+            {
+              id: "del-alarm-1",
+              job: {
+                id: "job-sess-swarm-engine-al1",
+                session: "sess-swarm",
+                generation: ENGINE_GENERATION,
+                nativeId: "al1",
+                revision: 1,
+                kind: "session_alarm",
+                originTask: "alarm",
+                originTurn: 0,
+                parentToolCallId: "al1",
+                label: "session alarm",
+                state: "succeeded",
+                createdAt: "2026-12-08T00:00:00Z",
+                summary: alarmXml,
+                result: { alarmId: "al-1", xml: alarmXml },
+              },
+            },
+          ],
+        },
+      },
+    });
+    expect(turnOutcome.state).toBe("completed");
+    const firstTurnMsg = JSON.stringify(fake!.calls()[0]?.body["messages"]);
+    expect(firstTurnMsg).toContain("Investigate issue");
+    expect(firstTurnMsg).toContain("Fix bug");
+    expect(firstTurnMsg).toContain("Ping");
+  }, 30_000);
+
   test("dotted and overlong MCP tool names are sanitized for ToolRegistry while dispatching exact server names", async () => {
     const calledNames: string[] = [];
     const longName = "vendor." + "very_long_segment_".repeat(5) + "query";

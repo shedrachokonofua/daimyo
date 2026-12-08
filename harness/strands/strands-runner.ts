@@ -70,6 +70,7 @@ import {
 import { Agent } from "../../sdk/typescript/daimyo-agent-sdk/src/agent.ts";
 import {
   completionNotice,
+  ENGINE_GENERATION,
   JOB_GENERATION,
   type JobDelivery,
 } from "../../sdk/typescript/daimyo-agent-sdk/src/background-jobs.ts";
@@ -1459,8 +1460,14 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
       const memoryBlock = memoryBrief(ctx.memory, indexShown);
       const history = ctx.session?.resumed === true && !hadDiskSession ? ctx.session.history : undefined;
       const attached = ctx.session?.backgroundJobs?.deliveries ?? [];
-      const deliveries = sessionKey !== undefined && jobGeneration !== undefined && attached.length > 0
-        ? unconsumedDeliveries(stateDir, sessionKey, jobGeneration, attached, ctx.task.id)
+      const deliveryGeneration =
+        jobGeneration !== undefined && jobGeneration.length > 0
+          ? jobGeneration
+          : ctx.session?.backgroundJobs?.generation === ENGINE_GENERATION
+            ? ENGINE_GENERATION
+            : undefined;
+      const deliveries = sessionKey !== undefined && deliveryGeneration !== undefined && attached.length > 0
+        ? unconsumedDeliveries(stateDir, sessionKey, deliveryGeneration, attached, ctx.task.id)
         : [];
       const completion = completionNotice(deliveries);
 
