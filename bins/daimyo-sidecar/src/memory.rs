@@ -18,8 +18,9 @@ use daimyo_workload::api::ApiEndpoint;
 use daimyo_workload::memory::{
     DOC_CONTENT_TYPE, MemoryObjectStore, MemorySyncer, RECALL_LIST_TOOL, RECALL_QUERY_TOOL,
     RECALL_READ_TOOL, RECALL_TOOL, RecallListParams, RecallSearchParams, SEARCH_TOOL, list_recall,
-    memory_search_tool, query_recall, read_recall, recall_list_tool, recall_query_tool,
-    recall_read_tool, recall_search_tool, search_memory, search_recall, stores, sync_client,
+    memory_search_tool, open_file_nofollow, open_mount_root, query_recall, read_recall,
+    recall_list_tool, recall_query_tool, recall_read_tool, recall_search_tool, search_memory,
+    search_recall, stores, sync_client,
 };
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
@@ -69,6 +70,19 @@ impl MemoryObjectStore for LoopbackS3Store<'_> {
         put_loopback(&self.client, url, path, self.token).await
     }
 
+    async fn put_object_beneath(
+        &self,
+        bucket: &str,
+        key: &str,
+        root: &std::fs::File,
+        relative: &Path,
+    ) -> Result<(), String> {
+        let url = Self::object_url(bucket, key)?;
+        let file = open_file_nofollow(root, relative)
+            .map_err(|error| format!("reading {}: {error}", relative.display()))?;
+        put_loopback_file(&self.client, url, file, relative, self.token).await
+    }
+
     async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), String> {
         let url = Self::object_url(bucket, key)?;
         let response = self
@@ -94,9 +108,27 @@ async fn put_loopback(
     path: &Path,
     token: &str,
 ) -> Result<(), String> {
-    let file = tokio::fs::File::open(path)
-        .await
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("reading {}: missing parent directory", path.display()))?;
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| format!("reading {}: missing file name", path.display()))?;
+    let parent_dir =
+        open_mount_root(parent).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let file = open_file_nofollow(&parent_dir, Path::new(leaf))
         .map_err(|error| format!("reading {}: {error}", path.display()))?;
+    put_loopback_file(client, url, file, path, token).await
+}
+
+async fn put_loopback_file(
+    client: &reqwest::Client,
+    url: url::Url,
+    std_file: std::fs::File,
+    display_path: &Path,
+    token: &str,
+) -> Result<(), String> {
+    let file = tokio::fs::File::from_std(std_file);
     let size = file
         .metadata()
         .await
@@ -105,7 +137,7 @@ async fn put_loopback(
     if size > MAX_DOC_BYTES as u64 {
         return Err(format!(
             "{} exceeds the {MAX_DOC_BYTES} byte cap",
-            path.display()
+            display_path.display()
         ));
     }
     let response = client

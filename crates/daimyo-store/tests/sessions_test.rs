@@ -911,3 +911,30 @@ async fn session_spend_counts_once_with_task_spend_and_stays_org_scoped() {
     .unwrap();
     assert_eq!(provisional, 0, "finalizing November also finalizes October");
 }
+
+#[tokio::test]
+async fn running_turn_accepts_starting_and_running_turns_for_early_tool_calls() {
+    let (_url, mut conn) = fresh_conn().await;
+    let session_str = "01JA0EXK2CHVARG90P8QW3S7E0";
+    let session = daimyo_types::ids::SessionId::new(session_str).unwrap();
+    sessions::insert(&mut conn, &new_session(session_str, "seven30"))
+        .await
+        .expect("insert session");
+
+    let starting_id = "01JA0EXK2CHVARG90P8QW3S7E1";
+    tasks::insert(
+        &mut conn,
+        &new_turn(starting_id, session_str, TaskState::Starting),
+    )
+    .await
+    .expect("insert starting turn");
+
+    // An early MCP audit/approval call arriving before Starting -> Running commits
+    // must match the active Starting turn instead of failing closed with 409.
+    let found = sessions::running_turn(&mut conn, &session)
+        .await
+        .expect("running_turn query")
+        .expect("Starting turn is matched");
+    assert_eq!(found.id, starting_id);
+    assert_eq!(found.state, TaskState::Starting);
+}

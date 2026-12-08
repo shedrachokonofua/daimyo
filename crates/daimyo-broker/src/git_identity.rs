@@ -15,6 +15,15 @@ use crate::broker::Broker;
 use crate::error::{BrokerError, Result};
 use crate::gitlab::{GitlabAdmin, MemberOf};
 
+/// Singleflight slot for one mint's shared GitLab identity so concurrent git /
+/// `auth: {gitlab: {}}` grants execute `mint_git_identity` at most once, even
+/// when reconciliation fails.
+#[derive(Default)]
+pub(crate) struct GitIdentityCell {
+    cell: tokio::sync::OnceCell<std::result::Result<(SecretString, Option<String>), String>>,
+    first_error: std::sync::Mutex<Option<BrokerError>>,
+}
+
 impl Broker {
     pub(crate) async fn gitlab_admin(&self) -> Result<GitlabAdmin> {
         let secret = self.cfg.git_admin_token_secret.as_ref().ok_or_else(|| {
@@ -31,18 +40,44 @@ impl Broker {
     }
 
     /// The task's GitLab credential, minted on first use and shared by every
-    /// git grant and every `auth: {gitlab: {}}` grant of the set.
+    /// git grant and every `auth: {gitlab: {}}` grant of the set, even when
+    /// grants are minted concurrently.
     pub(crate) async fn git_identity(
         &self,
         store: &Store,
         context: &MintContext,
         grants: &[GrantSpec],
-        slot: &mut Option<(SecretString, Option<String>)>,
+        org_row: Option<&daimyo_store::orgs::OrgRow>,
+        slot: &GitIdentityCell,
     ) -> Result<(SecretString, Option<String>)> {
-        if slot.is_none() {
-            *slot = Some(self.mint_git_identity(store, context, grants).await?);
+        let outcome = slot
+            .cell
+            .get_or_init(|| async {
+                match self
+                    .mint_git_identity(store, context, grants, org_row)
+                    .await
+                {
+                    Ok(pair) => Ok(pair),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        *slot
+                            .first_error
+                            .lock()
+                            .expect("git identity error lock is not poisoned") = Some(err);
+                        Err(msg)
+                    }
+                }
+            })
+            .await;
+        match outcome {
+            Ok(pair) => Ok(pair.clone()),
+            Err(msg) => Err(slot
+                .first_error
+                .lock()
+                .expect("git identity error lock is not poisoned")
+                .take()
+                .unwrap_or_else(|| BrokerError::Grant(msg.clone()))),
         }
-        Ok(slot.clone().expect("git identity initialized"))
     }
 
     pub(crate) async fn mint_git_identity(
@@ -50,21 +85,13 @@ impl Broker {
         store: &Store,
         context: &MintContext,
         grants: &[GrantSpec],
+        org_row: Option<&daimyo_store::orgs::OrgRow>,
     ) -> Result<(SecretString, Option<String>)> {
-        // Read the org's git configuration on a short-lived connection and
-        // release it before any OpenBao read: secret reads must never hold a
-        // database connection.
-        let git = {
-            let mut conn = store.engine_conn().await?;
-            let git = daimyo_store::orgs::get(&mut conn, context.org.as_str())
-                .await?
-                .and_then(|row| row.spec.get("git").cloned())
-                .map(serde_json::from_value::<GitConfig>)
-                .transpose()
-                .map_err(|_| BrokerError::Grant("invalid org git configuration".into()))?;
-            drop(conn);
-            git
-        };
+        let git = org_row
+            .and_then(|row| row.spec.get("git").cloned())
+            .map(serde_json::from_value::<GitConfig>)
+            .transpose()
+            .map_err(|_| BrokerError::Grant("invalid org git configuration".into()))?;
         let api = gitlab_api_upstreams(grants).collect::<Vec<_>>();
         if git
             .as_ref()

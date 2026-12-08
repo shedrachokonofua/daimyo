@@ -6,6 +6,8 @@
 //! Initial fetches use the CLI's `--dir`; live delivery writes only beneath
 //! `/live-workspace/inputs`, through a disjoint alias of the whole workspace.
 
+use std::ffi::OsString;
+use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +16,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
+use rustix::fs::{AtFlags, Mode, OFlags};
 use tokio::time::Instant;
 
 use url::Url;
@@ -90,14 +93,25 @@ where
     };
     let client = reqwest::Client::new();
     let remaining = Arc::new(AtomicU64::new(limit));
+    let root = if files.is_empty() {
+        Ok(None)
+    } else {
+        open_inputs_root(dir).map(|fd| Some(Arc::new(fd)))
+    };
     use futures_util::StreamExt;
     let indexed = futures_util::stream::iter(files.into_iter().enumerate())
         .map(|(index, file)| {
             let client = client.clone();
             let remaining = remaining.clone();
-            let dir = dir.to_path_buf();
+            let root = root.clone();
             async move {
-                let result = fetch_atomic(&client, &file, &dir, &remaining, deadline).await;
+                let result = match root {
+                    Ok(Some(root)) => {
+                        fetch_atomic(&client, &file, &root, &remaining, deadline).await
+                    }
+                    Ok(None) => Ok(0),
+                    Err(message) => Err(Error::SnapshotRequest(message)),
+                };
                 let (bytes, error) = match result {
                     Ok(bytes) => (bytes, None),
                     Err(error) => (0, Some(error.to_string())),
@@ -167,17 +181,17 @@ pub async fn fetch_all(files: &[InputFile], dir: &Path) -> std::result::Result<(
     if files.is_empty() {
         return Ok(());
     }
+    let root = Arc::new(open_inputs_root(dir).map_err(Error::SnapshotRequest)?);
     let client = reqwest::Client::new();
     let remaining = Arc::new(AtomicU64::new(MAX_BYTES));
     let deadline = Instant::now() + TIMEOUT;
-    let dir = dir.to_path_buf();
     use futures_util::{StreamExt, TryStreamExt};
     futures_util::stream::iter(files.to_vec())
         .map(|file| {
             let client = client.clone();
             let remaining = remaining.clone();
-            let dir = dir.clone();
-            async move { fetch_atomic(&client, &file, &dir, &remaining, deadline).await }
+            let root = root.clone();
+            async move { fetch_atomic(&client, &file, &root, &remaining, deadline).await }
         })
         .buffer_unordered(FETCH_CONCURRENCY)
         .try_for_each(|_| async { Ok(()) })
@@ -301,8 +315,21 @@ fn read_list(path: &Path) -> std::result::Result<String, Error> {
     String::from_utf8(bytes).map_err(|error| unreadable(&error))
 }
 
-/// Joins `path` onto `dir`, refusing anything that escapes `dir`.
-fn safe_join(dir: &Path, path: &str) -> std::result::Result<PathBuf, Error> {
+/// Ensures `dir` exists and opens it as a directory handle without following a
+/// symlink at the final component (`inputs`).
+fn open_inputs_root(dir: &Path) -> Result<OwnedFd, String> {
+    std::fs::create_dir_all(dir).map_err(|error| format!("creating input directory: {error}"))?;
+    rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("opening input directory: {error}"))
+}
+
+/// Validates `path` as a relative path with only normal components (no `/`, no
+/// `..`, no empty segments) and returns its components.
+fn safe_relative_components(path: &str) -> std::result::Result<Vec<OsString>, Error> {
     if path.is_empty() || path.starts_with('/') {
         return Err(Error::SnapshotRequest(format!(
             "input path {path:?} must be relative"
@@ -316,10 +343,10 @@ fn safe_join(dir: &Path, path: &str) -> std::result::Result<PathBuf, Error> {
             "input path {path:?} escapes the inputs directory"
         )));
     }
-    let mut out = dir.to_path_buf();
+    let mut parts = Vec::new();
     for component in Path::new(path).components() {
         match component {
-            Component::Normal(part) => out.push(part),
+            Component::Normal(part) => parts.push(part.to_os_string()),
             _ => {
                 return Err(Error::SnapshotRequest(format!(
                     "input path {path:?} escapes the inputs directory"
@@ -327,55 +354,104 @@ fn safe_join(dir: &Path, path: &str) -> std::result::Result<PathBuf, Error> {
             }
         }
     }
+    if parts.is_empty() {
+        return Err(Error::SnapshotRequest(format!(
+            "input path {path:?} escapes the inputs directory"
+        )));
+    }
+    Ok(parts)
+}
+
+/// Joins `path` onto `dir`, refusing anything that escapes `dir`.
+#[cfg(test)]
+fn safe_join(dir: &Path, path: &str) -> std::result::Result<PathBuf, Error> {
+    let parts = safe_relative_components(path)?;
+    let mut out = dir.to_path_buf();
+    for part in parts {
+        out.push(part);
+    }
     Ok(out)
 }
 
 async fn fetch_atomic(
     client: &reqwest::Client,
     file: &InputFile,
-    dir: &Path,
+    root: &OwnedFd,
     remaining: &AtomicU64,
     deadline: Instant,
 ) -> Result<u64, Error> {
-    let target = safe_join(dir, &file.path)?;
-    let bytes = match tokio::time::timeout_at(
+    let parts = safe_relative_components(&file.path)?;
+    match tokio::time::timeout_at(
         deadline,
-        download_atomic(client, &file.url, &target, remaining, deadline),
+        download_atomic(
+            client,
+            &file.url,
+            root,
+            &parts,
+            &file.path,
+            file.modified,
+            remaining,
+            deadline,
+        ),
     )
     .await
     {
-        Ok(result) => result?,
-        Err(_) => return Err(Error::SnapshotRequest("input request timed out".to_owned())),
-    };
-    if let Some(modified) = file.modified {
-        set_modified(&target, modified);
+        Ok(result) => result,
+        Err(_) => Err(Error::SnapshotRequest("input request timed out".to_owned())),
     }
-    Ok(bytes)
 }
 
-/// Sets a file's modification time to `unix_secs`, best effort: a file
-/// whose time cannot be set still holds the right content.
-pub(crate) fn set_modified(target: &Path, unix_secs: i64) {
+/// Sets an open file handle's modification time to `unix_secs`, best effort:
+/// setting it on the fd before `renameat` eliminates any path-based TOCTOU.
+fn set_modified_fd(file: &std::fs::File, unix_secs: i64, label: &str) {
     let Ok(secs) = u64::try_from(unix_secs) else {
         return;
     };
     let time = std::time::UNIX_EPOCH + Duration::from_secs(secs);
-    let result = std::fs::File::options()
-        .write(true)
-        .open(target)
-        .and_then(|file| file.set_modified(time));
-    if let Err(error) = result {
-        tracing::warn!(%error, path = %target.display(), "a fetched file kept its download time");
+    if let Err(error) = file.set_modified(time) {
+        tracing::warn!(%error, path = %label, "a fetched file kept its download time");
     }
 }
 
-/// Removes the sibling temporary file on errors, timeout, or cancellation.
-struct Temporary(PathBuf);
+/// Removes the sibling temporary file beneath `dir` on errors, timeout, or cancellation.
+struct Temporary {
+    dir: OwnedFd,
+    name: OsString,
+    committed: bool,
+}
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if !self.committed {
+            let _ = rustix::fs::unlinkat(&self.dir, &self.name, AtFlags::empty());
+        }
     }
+}
+
+/// Walks/creates parent directories beneath `root` using `mkdirat` + `openat`
+/// with `O_DIRECTORY | O_NOFOLLOW`, refusing any symlink component.
+fn ensure_parent_dir(root: &OwnedFd, parents: &[OsString]) -> Result<OwnedFd, Error> {
+    let mut dir = root
+        .try_clone()
+        .map_err(|error| Error::SnapshotRequest(format!("opening input directory: {error}")))?;
+    for segment in parents {
+        match rustix::fs::mkdirat(&dir, segment.as_os_str(), Mode::from_raw_mode(0o755)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => {
+                return Err(Error::SnapshotRequest(format!(
+                    "creating input directory: {error}"
+                )));
+            }
+        }
+        dir = rustix::fs::openat(
+            &dir,
+            segment.as_os_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| Error::SnapshotRequest(format!("opening input directory: {error}")))?;
+    }
+    Ok(dir)
 }
 
 /// Atomically deducts `length` from `remaining`, zeroing and failing if `length`
@@ -384,12 +460,8 @@ fn consume_budget(remaining: &AtomicU64, length: u64) -> Result<(), Error> {
     let mut current = remaining.load(Ordering::Relaxed);
     loop {
         if length > current {
-            let _ = remaining.compare_exchange_weak(
-                current,
-                0,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+            let _ =
+                remaining.compare_exchange_weak(current, 0, Ordering::Relaxed, Ordering::Relaxed);
             return Err(Error::SnapshotRequest(
                 "input byte limit exceeded".to_owned(),
             ));
@@ -415,16 +487,28 @@ async fn download(
     remaining: &mut u64,
     deadline: Instant,
 ) -> Result<u64, Error> {
+    let parent = target.parent().expect("test target has a parent");
+    let leaf = target
+        .file_name()
+        .expect("test target has a name")
+        .to_os_string();
+    let root = open_inputs_root(parent).map_err(Error::SnapshotRequest)?;
     let budget = AtomicU64::new(*remaining);
-    let result = download_atomic(client, url, target, &budget, deadline).await;
+    let label = leaf.to_string_lossy().into_owned();
+    let result =
+        download_atomic(client, url, &root, &[leaf], &label, None, &budget, deadline).await;
     *remaining = budget.load(Ordering::Relaxed);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_atomic(
     client: &reqwest::Client,
     url: &Url,
-    target: &Path,
+    root: &OwnedFd,
+    parts: &[OsString],
+    label: &str,
+    modified: Option<i64>,
     remaining: &AtomicU64,
     deadline: Instant,
 ) -> Result<u64, Error> {
@@ -451,23 +535,37 @@ async fn download_atomic(
             "input byte limit exceeded".to_owned(),
         ));
     }
-    let parent = target.parent().expect("joined input has a parent");
-    std::fs::create_dir_all(parent)
-        .map_err(|error| Error::SnapshotRequest(format!("creating input directory: {error}")))?;
-    // create_new prevents following a pre-existing temporary-file symlink.
-    let (temporary, file) = loop {
+    let (leaf, parents) = parts
+        .split_last()
+        .ok_or_else(|| Error::SnapshotRequest("input path is empty".to_owned()))?;
+    let parent_fd = ensure_parent_dir(root, parents)?;
+    // `EXCL | NOFOLLOW` prevents following a pre-existing temporary-file symlink.
+    let (mut temporary, std_file) = loop {
         let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(
+        let temp_name = OsString::from(format!(
             ".daimyo-input-{}-{sequence}.tmp",
             std::process::id()
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => break (Temporary(path), file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+        match rustix::fs::openat(
+            &parent_fd,
+            temp_name.as_os_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        ) {
+            Ok(fd) => {
+                let cleanup_dir = parent_fd.try_clone().map_err(|error| {
+                    Error::SnapshotRequest(format!("cloning input directory handle: {error}"))
+                })?;
+                break (
+                    Temporary {
+                        dir: cleanup_dir,
+                        name: temp_name,
+                        committed: false,
+                    },
+                    std::fs::File::from(fd),
+                );
+            }
+            Err(rustix::io::Errno::EXIST) => continue,
             Err(error) => {
                 return Err(Error::SnapshotRequest(format!(
                     "creating input temporary file: {error}"
@@ -475,7 +573,7 @@ async fn download_atomic(
             }
         }
     };
-    let mut file = tokio::fs::File::from_std(file);
+    let mut file = tokio::fs::File::from_std(std_file);
     let mut stream = response.bytes_stream();
     let mut bytes = 0;
     while let Some(chunk) = stream.next().await {
@@ -493,13 +591,24 @@ async fn download_atomic(
     file.flush()
         .await
         .map_err(|error| Error::SnapshotRequest(format!("flushing input: {error}")))?;
-    drop(file);
+    let std_file = file.into_std().await;
+    if let Some(modified) = modified {
+        set_modified_fd(&std_file, modified, label);
+    }
+    drop(std_file);
     if Instant::now() >= deadline {
         return Err(Error::SnapshotRequest("input request timed out".to_owned()));
     }
-    // Synchronous rename has no cancellation point that could commit after timeout.
-    std::fs::rename(&temporary.0, target)
-        .map_err(|error| Error::SnapshotRequest(format!("replacing input: {error}")))?;
+    // Synchronous renameat beneath parent_fd has no cancellation point and
+    // never follows symlinks in parent or destination leaf.
+    rustix::fs::renameat(
+        &parent_fd,
+        temporary.name.as_os_str(),
+        &parent_fd,
+        leaf.as_os_str(),
+    )
+    .map_err(|error| Error::SnapshotRequest(format!("replacing input: {error}")))?;
+    temporary.committed = true;
     Ok(bytes)
 }
 
@@ -939,5 +1048,92 @@ mod tests {
         .to_string();
         assert!(missing.contains("reading the input list"), "{missing}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_all_refuses_symlink_ancestor_and_symlink_root_and_replaces_leaf_symlink() {
+        let root = TestDir::new();
+        let inputs_dir = root.0.join("inputs");
+        let outside = root.0.join("outside");
+        std::fs::create_dir_all(&inputs_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let host_file = outside.join("victim.txt");
+        std::fs::write(&host_file, b"original").unwrap();
+        let original_mtime = std::fs::metadata(&host_file).unwrap().modified().unwrap();
+
+        std::os::unix::fs::symlink(&outside, inputs_dir.join("escape")).unwrap();
+        std::os::unix::fs::symlink(&host_file, inputs_dir.join("leaf-link.txt")).unwrap();
+        let symlink_root = root.0.join("symlink-inputs");
+        std::os::unix::fs::symlink(&outside, &symlink_root).unwrap();
+
+        let (url, server) = upstream(
+            axum::Router::new().route("/file", axum::routing::get(|| async { "injected" })),
+        )
+        .await;
+
+        // 1. Symlink parent inside inputs/ is refused; nothing lands outside.
+        let escape_err = fetch_all(
+            &[InputFile {
+                url: Url::parse(&format!("{url}/file")).unwrap(),
+                path: "escape/pwned.txt".to_owned(),
+                modified: Some(1_700_000_000),
+            }],
+            &inputs_dir,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            escape_err.to_string().contains("input directory"),
+            "{escape_err}"
+        );
+        assert!(!outside.join("pwned.txt").exists());
+
+        // 2. Symlink as the inputs root directory itself is refused.
+        let root_err = fetch_all(
+            &[InputFile {
+                url: Url::parse(&format!("{url}/file")).unwrap(),
+                path: "root-pwn.txt".to_owned(),
+                modified: None,
+            }],
+            &symlink_root,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            root_err.to_string().contains("input directory"),
+            "{root_err}"
+        );
+        assert!(!outside.join("root-pwn.txt").exists());
+
+        // 3. Leaf symlink is atomically replaced without modifying the host target or its mtime.
+        fetch_all(
+            &[InputFile {
+                url: Url::parse(&format!("{url}/file")).unwrap(),
+                path: "leaf-link.txt".to_owned(),
+                modified: Some(1_600_000_000),
+            }],
+            &inputs_dir,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !inputs_dir
+                .join("leaf-link.txt")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(inputs_dir.join("leaf-link.txt")).unwrap(),
+            b"injected"
+        );
+        assert_eq!(std::fs::read(&host_file).unwrap(), b"original");
+        assert_eq!(
+            std::fs::metadata(&host_file).unwrap().modified().unwrap(),
+            original_mtime
+        );
+
+        server.abort();
     }
 }

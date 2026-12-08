@@ -1392,6 +1392,10 @@ fn pack_changed_into(
     paths: &[String],
     spool: &Path,
 ) -> Result<archive::Packed, Error> {
+    let workspace_fd = archive::open_dir_root(workspace).map_err(|source| Error::Io {
+        context: format!("opening {}", workspace.display()),
+        source,
+    })?;
     let file = std::fs::File::create(spool).map_err(|source| Error::Io {
         context: format!("creating {}", spool.display()),
         source,
@@ -1407,23 +1411,40 @@ fn pack_changed_into(
         let mut builder = tar::Builder::new(&mut encoder);
         builder.follow_symlinks(false);
         for relative in paths {
-            if has_excluded_workspace_ancestor(Path::new(relative)) {
+            let rel = archive::safe_relative(Path::new(relative)).map_err(|source| {
+                Error::PathEscape {
+                    entry: relative.clone(),
+                    source,
+                }
+            })?;
+            if rel.as_os_str().is_empty() {
+                return Err(Error::PathEscape {
+                    entry: relative.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "journal entry names the workspace root",
+                    ),
+                });
+            }
+            if has_excluded_workspace_ancestor(&rel) {
                 continue;
             }
-            let path = workspace.join(relative);
-            // A path already gone before open has no body to tear; retain
-            // the existing preflight behavior for transient workspace files.
-            if path.symlink_metadata().is_ok() {
-                match archive::append_entry(&mut builder, &path, Path::new(relative)) {
-                    Ok(true) => changed_files.push(relative.clone()),
-                    Ok(false) => {}
-                    Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(source) => {
-                        return Err(Error::Io {
-                            context: format!("archiving {relative}"),
-                            source,
-                        });
-                    }
+            let display_path = workspace.join(&rel);
+            match archive::append_entry_at(
+                &mut builder,
+                &workspace_fd,
+                &rel,
+                &rel,
+                Some(&display_path),
+            ) {
+                Ok(true) => changed_files.push(relative.clone()),
+                Ok(false) => {}
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(Error::Io {
+                        context: format!("archiving {relative}"),
+                        source,
+                    });
                 }
             }
         }
@@ -1505,6 +1526,10 @@ pub async fn restore_journal(
             bytes: 0,
         });
     };
+    let root_fd = archive::open_dir_root(&dir).map_err(|source| Error::Io {
+        context: format!("opening {}", dir.display()),
+        source,
+    })?;
     let mut bytes = 0_u64;
     let mut restored_objects = 0_u64;
     for object in std::iter::once(&chain.base).chain(chain.increments.iter()) {
@@ -1526,7 +1551,7 @@ pub async fn restore_journal(
         bytes += restored.bytes;
         restored_objects += 1;
         for path in &object.deleted {
-            remove_restored(&dir, path)?;
+            remove_restored_beneath(&root_fd, path)?;
         }
     }
     tracing::info!(
@@ -1686,10 +1711,14 @@ async fn download(client: &reqwest::Client, url: &Url) -> Result<Bytes, Error> {
         .map_err(|error| Error::Upload(format!("the journal manifest download: {error}")))
 }
 
-/// Removes one path an increment recorded as deleted, refusing to leave `dir`.
-fn remove_restored(dir: &Path, relative: &str) -> Result<(), Error> {
-    let path = dir.join(relative);
-    if !path.starts_with(dir) || relative.split('/').any(|segment| segment == "..") {
+/// Removes one path an increment recorded as deleted, strictly beneath `root_fd`
+/// and never following any ancestor symlink.
+fn remove_restored_beneath(root_fd: &std::os::fd::OwnedFd, relative: &str) -> Result<(), Error> {
+    let rel = archive::safe_relative(Path::new(relative)).map_err(|source| Error::PathEscape {
+        entry: relative.to_owned(),
+        source,
+    })?;
+    if rel.as_os_str().is_empty() {
         return Err(Error::PathEscape {
             entry: relative.to_owned(),
             source: std::io::Error::new(
@@ -1698,14 +1727,42 @@ fn remove_restored(dir: &Path, relative: &str) -> Result<(), Error> {
             ),
         });
     }
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(Error::Io {
+    let (parent_fd, leaf) = match archive::open_parent_nofollow(root_fd, &rel) {
+        Ok(pair) => pair,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Err(Error::PathEscape {
+                entry: relative.to_owned(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "a journaled deletion traverses a symlink",
+                ),
+            });
+        }
+        Err(errno) => {
+            return Err(Error::Io {
+                context: format!("resolving {relative}"),
+                source: std::io::Error::from(errno),
+            });
+        }
+    };
+    match rustix::fs::unlinkat(&parent_fd, &leaf, rustix::fs::AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(errno) => Err(Error::Io {
             context: format!("removing {relative}"),
-            source,
+            source: std::io::Error::from(errno),
         }),
     }
+}
+
+/// Removes one path an increment recorded as deleted, refusing to leave `dir`.
+#[cfg(test)]
+fn remove_restored(dir: &Path, relative: &str) -> Result<(), Error> {
+    let root_fd = archive::open_dir_root(dir).map_err(|source| Error::Io {
+        context: format!("opening {}", dir.display()),
+        source,
+    })?;
+    remove_restored_beneath(&root_fd, relative)
 }
 
 #[cfg(test)]
@@ -1771,6 +1828,54 @@ mod streaming_tests {
             hex::encode(writer.hash.finalize()),
             hex::encode(Sha256::digest(b"ab"))
         );
+    }
+
+    #[test]
+    fn remove_restored_refuses_ancestor_symlink_deletion() {
+        let root = std::env::temp_dir().join(format!("dmy-rmrest-{}", ulid::Ulid::generate()));
+        let work = root.join("work");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("escape")).unwrap();
+
+        let error = remove_restored(&work, "escape/victim.txt").unwrap_err();
+        assert!(
+            matches!(error, Error::PathEscape { .. }),
+            "expected PathEscape, got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"precious",
+            "host file outside workspace must not be unlinked"
+        );
+        // Deleting a symlink entry itself (leaf, not ancestor) still unlinks only the link.
+        remove_restored(&work, "escape").unwrap();
+        assert!(work.join("escape").symlink_metadata().is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pack_changed_into_refuses_ancestor_symlink_escape() {
+        let root = std::env::temp_dir().join(format!("dmy-packsym-{}", ulid::Ulid::generate()));
+        let work = root.join("work");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("escape")).unwrap();
+
+        let spool = root.join("inc.tar.zst");
+        let error =
+            pack_changed_into(&work, &["escape/secret.txt".to_owned()], &spool).unwrap_err();
+        assert!(
+            matches!(error, Error::Io { .. }),
+            "expected Io error refusing symlink ancestor, got {error:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

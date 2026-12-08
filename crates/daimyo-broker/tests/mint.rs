@@ -1108,3 +1108,49 @@ async fn mint_narrows_litellm_models_for_harness_and_keeps_image_grants_intact()
     );
     assert!(requests[1]["metadata"].get("model").is_none());
 }
+
+#[tokio::test]
+async fn mint_populates_sandboxes_from_revision_for_private_and_omits_for_external() {
+    let fix = fixture().await;
+    let (_db, store, mut conn) = fresh_db().await;
+    let ctx = context();
+    daimyo_store::revisions::insert(
+        &mut conn,
+        ctx.org.as_str(),
+        ctx.agent.as_str(),
+        ctx.revision.as_str(),
+        "h-sandbox-test",
+        &json!({"sandboxes": ["linux-dev", "gpu-worker"]}),
+    )
+    .await
+    .expect("insert revision");
+
+    let private_grants = fix
+        .broker
+        .mint(&store, &ctx, None, &[model_grant()], &operation(), None)
+        .await
+        .expect("private mint");
+    assert_eq!(
+        private_grants.sandboxes,
+        vec!["linux-dev".to_owned(), "gpu-worker".to_owned()]
+    );
+
+    let mut external_ctx = context();
+    external_ctx.trust = daimyo_types::crd::AgentTrust::External;
+    let external_grants = fix
+        .broker
+        .mint(
+            &store,
+            &external_ctx,
+            None,
+            &[model_grant()],
+            &operation(),
+            None,
+        )
+        .await
+        .expect("external mint");
+    assert!(
+        external_grants.sandboxes.is_empty(),
+        "external workloads must never receive sandbox grants"
+    );
+}

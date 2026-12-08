@@ -214,6 +214,12 @@ const COLD_RESUME_BUCKETS: [f64; 16] = [
 ///   model's first output. A `:warm` resume ends at `launch` and has none.
 pub const COLD_RESUME_STAGES: [&str; 3] = ["claim", "launch", "first_event"];
 
+/// The buckets of `daimyo_task_duration_seconds`: agent tasks run from seconds
+/// to an hour, so default HTTP `[0.005..10.0]` buckets clip ~99% into `+Inf`.
+const TASK_DURATION_BUCKETS: [f64; 10] = [
+    1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+];
+
 /// The buckets of `daimyo_launch_stage_seconds` (§15.4): a stage of a healthy
 /// launch takes tens of milliseconds to a few seconds, and a pod waiting for
 /// a node takes up to the 300 s start timeout, so the range is 50 ms–300 s.
@@ -547,7 +553,8 @@ impl Metrics {
             prometheus::HistogramOpts::new(
                 "daimyo_task_duration_seconds",
                 "Terminal task duration in seconds.",
-            ),
+            )
+            .buckets(TASK_DURATION_BUCKETS.to_vec()),
             &["org", "project", "agent"],
         )
         .expect("metric names are valid");
@@ -1272,6 +1279,33 @@ mod tests {
                 .render()
                 .contains(r#"daimyo_outbox_dead_rows_total{org="o"} 2"#),
             "the dead-letter counter is exposed"
+        );
+    }
+
+    #[test]
+    fn task_duration_uses_long_running_task_buckets() {
+        let metrics = Metrics::new();
+        metrics.observe_terminal(TerminalObservation {
+            org: "seven30",
+            project: "marrow",
+            agent: "marrow-author",
+            state: "succeeded",
+            reason: "none",
+            duration_secs: 45.0,
+            spend_usd: None,
+        });
+        let body = metrics.render();
+        for expected in [
+            r#"daimyo_task_duration_seconds_bucket{agent="marrow-author",org="seven30",project="marrow",le="1"} 0"#,
+            r#"daimyo_task_duration_seconds_bucket{agent="marrow-author",org="seven30",project="marrow",le="30"} 0"#,
+            r#"daimyo_task_duration_seconds_bucket{agent="marrow-author",org="seven30",project="marrow",le="60"} 1"#,
+            r#"daimyo_task_duration_seconds_bucket{agent="marrow-author",org="seven30",project="marrow",le="3600"} 1"#,
+        ] {
+            assert!(body.contains(expected), "missing {expected} in:\n{body}");
+        }
+        assert!(
+            !body.contains(r#"daimyo_task_duration_seconds_bucket{agent="marrow-author",org="seven30",project="marrow",le="0.005"}"#),
+            "default HTTP buckets must not be used for task duration:\n{body}"
         );
     }
 }

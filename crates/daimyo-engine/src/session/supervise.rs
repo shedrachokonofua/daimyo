@@ -78,6 +78,10 @@ struct ColdResume {
     /// When this supervisor started the launch that serves the resume: the
     /// end of the `claim` stage and the start of `launch`.
     claimed: Instant,
+    /// Measured wait from `warmed_at` to `claimed_at` on the first launch
+    /// attempt; emitted alongside `launch` once the pod starts so failed
+    /// start attempts and exponential retry backoff never inflate `claim`.
+    claim_seconds: f64,
     /// When the resumed pod was ready: the end of `launch` and the start of
     /// `first_event`. `None` until then.
     ready: Option<Instant>,
@@ -1068,17 +1072,14 @@ impl Guard {
                     &self.row,
                 ),
                 claimed: claimed_instant,
-                ready: None,
-            };
-            // Once per resume: a launch retry keeps this span, so `launch`
-            // takes the retries and `claim` only the wait for a supervisor.
-            self.observe_cold_resume_stage(
-                &resume,
-                "claim",
-                (claimed_at - warmed_at)
+                claim_seconds: (claimed_at - warmed_at)
                     .to_std()
                     .map_or(0.0, |span| span.as_secs_f64()),
-            );
+                ready: None,
+            };
+            // `claim` is recorded alongside `launch` once the pod starts (only
+            // on the first attempt `self.failed == 0`), so failed start retries
+            // never emit orphaned or backoff-inflated `claim` samples.
             self.cold_resume = Some(resume);
         }
         // Run independent launch preparation I/O in parallel: presigning the
@@ -1409,6 +1410,9 @@ impl Guard {
             resume.ready = Some(now);
             let launch = now.duration_since(resume.claimed).as_secs_f64();
             if let Some(resume) = &self.cold_resume {
+                if self.failed == 0 {
+                    self.observe_cold_resume_stage(resume, "claim", resume.claim_seconds);
+                }
                 self.observe_cold_resume_stage(resume, "launch", launch);
             }
         }
@@ -1616,10 +1620,8 @@ impl Guard {
             && let Ok(org) = self.org()
         {
             let namespace = daimyo_types::crd::tasks_namespace(&org);
-            let snap_name = daimyo_launcher::workspace_snapshot_name(
-                &target.workload,
-                &format!("t{turn_num}"),
-            );
+            let snap_name =
+                daimyo_launcher::workspace_snapshot_name(&target.workload, &format!("t{turn_num}"));
             let snapshot_class = pvc_cfg.snapshot_class;
             let backend = self.deps.backend.clone();
             let session_id = self.row.id.clone();
@@ -4311,6 +4313,14 @@ impl Guard {
             Some(sync) => grants.with_memory(sync),
             None => grants,
         };
+        let grants = if grants.sandboxes.is_empty()
+            && !self.compiled.sandboxes.is_empty()
+            && self.compiled.trust != daimyo_types::crd::AgentTrust::External
+        {
+            grants.with_sandboxes(self.compiled.sandboxes.clone())
+        } else {
+            grants
+        };
         Ok(daimyo_launcher::LaunchSpec {
             runtime: crate::supervisor::launch_runtime(&self.compiled),
             target: self.launch_target()?,
@@ -4789,7 +4799,8 @@ async fn release_workspace_volume(deps: &EngineDeps, session: &SessionId) {
         && row.runtime == "pod"
     {
         // Best-effort cleanup if a first start created the PVC before failing.
-        let deterministic = daimyo_launcher::workspace_pvc_name(&Workload::Session(session.clone()));
+        let deterministic =
+            daimyo_launcher::workspace_pvc_name(&Workload::Session(session.clone()));
         if let Err(err) = deps
             .backend
             .delete_workspace_pvc(&namespace, &deterministic)
@@ -4801,16 +4812,18 @@ async fn release_workspace_volume(deps: &EngineDeps, session: &SessionId) {
     }
     if let Some(snap) = &row.workspace_snapshot {
         let referenced = match deps.store.engine_tx().await {
-            Ok(mut tx) => match sessions::any_referencing_snapshot(&mut tx, &org, snap, Some(session)).await {
-                Ok(referenced) => {
-                    let _ = tx.commit().await;
-                    referenced
+            Ok(mut tx) => {
+                match sessions::any_referencing_snapshot(&mut tx, &org, snap, Some(session)).await {
+                    Ok(referenced) => {
+                        let _ = tx.commit().await;
+                        referenced
+                    }
+                    Err(err) => {
+                        warn!(%session, snapshot = %snap, error = %err, "checking snapshot references failed; preserving snapshot");
+                        true
+                    }
                 }
-                Err(err) => {
-                    warn!(%session, snapshot = %snap, error = %err, "checking snapshot references failed; preserving snapshot");
-                    true
-                }
-            },
+            }
             Err(err) => {
                 warn!(%session, snapshot = %snap, error = %err, "opening tx for snapshot reference check failed; preserving snapshot");
                 true

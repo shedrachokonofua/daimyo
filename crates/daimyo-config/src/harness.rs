@@ -515,10 +515,6 @@ fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String>
     if agent.mounts.iter().any(|mount| !mount.read_only) {
         refused.push("does not support read-write mounts (only read-only mounts)".to_owned());
     }
-    // Sandboxes are not yet served on molecule runs.
-    if !agent.sandboxes.is_empty() {
-        refused.push("cannot create sandboxes".to_owned());
-    }
     refused
 }
 

@@ -7,17 +7,21 @@
 //! writes directly to S3.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
+use cap_primitives::fs::{DirOptions, FollowSymlinks, OpenOptions, SystemTimeSpec};
 use chrono::{DateTime, Utc};
 use daimyo_types::memory::{
     BaselineDoc, CurrentDoc, MAX_DOC_BYTES, MAX_SYNC_CHANGES, MemoryAccess, MemoryStorage,
     MemorySync, SyncChange, SyncMount, SyncRequest, SyncSummary, validate_path,
 };
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path as ObjectPath;
 use object_store::{ClientOptions, ObjectStoreExt, PutPayload};
 use serde::{Deserialize, Serialize};
@@ -108,6 +112,16 @@ pub trait MemoryObjectStore: Send + Sync {
         path: &Path,
     ) -> impl Future<Output = Result<(), String>> + Send;
 
+    /// Uploads the document at `relative` strictly beneath the open mount
+    /// directory handle `root` to `bucket`/`key`, never following symlinks.
+    fn put_object_beneath(
+        &self,
+        bucket: &str,
+        key: &str,
+        root: &std::fs::File,
+        relative: &Path,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+
     /// Deletes the live document at `bucket`/`key`.
     fn delete_object(
         &self,
@@ -116,9 +130,28 @@ pub trait MemoryObjectStore: Send + Sync {
     ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
+/// Process-wide cache key for [`AmazonS3`] clients so repeated sync ticks share
+/// connection pools without keeping raw secrets as map keys.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct S3ClientKey {
+    endpoint: String,
+    bucket: String,
+    region: String,
+    access_key_id: String,
+    secret_sha256: [u8; 32],
+}
+
+const MAX_CACHED_S3_CLIENTS: usize = 32;
+
+static S3_CLIENTS: OnceLock<Mutex<HashMap<S3ClientKey, Arc<AmazonS3>>>> = OnceLock::new();
+
 /// Direct S3 object-storage backend backed by `object_store::aws::AmazonS3`.
+///
+/// Built clients are cached per bucket on the store instance and shared across
+/// sync ticks via a bounded process-wide pool.
 pub struct DirectS3Store<'a> {
     storage: Option<&'a MemoryStorage>,
+    clients: Mutex<HashMap<String, Arc<AmazonS3>>>,
 }
 
 impl<'a> DirectS3Store<'a> {
@@ -126,50 +159,81 @@ impl<'a> DirectS3Store<'a> {
     /// a grants file. Missing storage fails lazily only when an upload/delete
     /// is actually needed.
     pub fn new(storage: Option<&'a MemoryStorage>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            clients: Mutex::new(HashMap::new()),
+        }
     }
 
-    fn build(&self, bucket: &str) -> Result<object_store::aws::AmazonS3, String> {
+    fn client(&self, bucket: &str) -> Result<Arc<AmazonS3>, String> {
+        if let Some(cached) = self
+            .clients
+            .lock()
+            .expect("S3 client cache lock is not poisoned")
+            .get(bucket)
+            .cloned()
+        {
+            return Ok(cached);
+        }
         let storage = self
             .storage
             .ok_or_else(|| "memory sync has no S3 storage credential".to_owned())?;
+        let endpoint = storage.endpoint.as_str().trim_end_matches('/').to_owned();
+        let secret_sha256: [u8; 32] =
+            Sha256::digest(storage.secret_access_key.expose().as_bytes()).into();
+        let cache_key = S3ClientKey {
+            endpoint: endpoint.clone(),
+            bucket: bucket.to_owned(),
+            region: storage.region.clone(),
+            access_key_id: storage.access_key_id.clone(),
+            secret_sha256,
+        };
+        let global = S3_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(shared) = global
+            .lock()
+            .expect("global S3 client cache lock is not poisoned")
+            .get(&cache_key)
+            .cloned()
+        {
+            self.clients
+                .lock()
+                .expect("S3 client cache lock is not poisoned")
+                .insert(bucket.to_owned(), Arc::clone(&shared));
+            return Ok(shared);
+        }
         let client_options = ClientOptions::new()
             .with_allow_http(true)
             .with_timeout(SYNC_REQUEST_TIMEOUT);
-        AmazonS3Builder::new()
-            .with_endpoint(storage.endpoint.as_str().trim_end_matches('/'))
-            .with_bucket_name(bucket)
-            .with_access_key_id(&storage.access_key_id)
-            .with_secret_access_key(storage.secret_access_key.expose())
-            .with_region(&storage.region)
-            .with_virtual_hosted_style_request(false)
-            .with_client_options(client_options)
-            .build()
-            .map_err(|err| format!("building S3 client: {err}"))
+        let built = Arc::new(
+            AmazonS3Builder::new()
+                .with_endpoint(&endpoint)
+                .with_bucket_name(bucket)
+                .with_access_key_id(&storage.access_key_id)
+                .with_secret_access_key(storage.secret_access_key.expose())
+                .with_region(&storage.region)
+                .with_virtual_hosted_style_request(false)
+                .with_client_options(client_options)
+                .build()
+                .map_err(|err| format!("building S3 client: {err}"))?,
+        );
+        {
+            let mut map = global
+                .lock()
+                .expect("global S3 client cache lock is not poisoned");
+            if map.len() >= MAX_CACHED_S3_CLIENTS {
+                map.clear();
+            }
+            map.insert(cache_key, Arc::clone(&built));
+        }
+        self.clients
+            .lock()
+            .expect("S3 client cache lock is not poisoned")
+            .insert(bucket.to_owned(), Arc::clone(&built));
+        Ok(built)
     }
-}
 
-impl MemoryObjectStore for DirectS3Store<'_> {
-    async fn put_object(&self, bucket: &str, key: &str, path: &Path) -> Result<(), String> {
-        let meta = tokio::fs::metadata(path)
-            .await
-            .map_err(|e| format!("stat {}: {e}", path.display()))?;
-        if meta.len() > MAX_DOC_BYTES as u64 {
-            return Err(format!(
-                "{} exceeds the {MAX_DOC_BYTES} byte cap",
-                path.display()
-            ));
-        }
-        let bytes = tokio::fs::read(path)
-            .await
-            .map_err(|e| format!("reading {}: {e}", path.display()))?;
-        if bytes.len() > MAX_DOC_BYTES {
-            return Err(format!(
-                "{} exceeds the {MAX_DOC_BYTES} byte cap",
-                path.display()
-            ));
-        }
-        let store = self.build(bucket)?;
+    async fn put_bytes(&self, bucket: &str, key: &str, bytes: Vec<u8>) -> Result<(), String> {
+        let store = self.client(bucket)?;
         let object_path = ObjectPath::from(key);
         store
             .put(&object_path, PutPayload::from(bytes))
@@ -177,9 +241,70 @@ impl MemoryObjectStore for DirectS3Store<'_> {
             .map_err(|e| format!("S3 PUT {key}: {e}"))?;
         Ok(())
     }
+}
+
+/// Reads a regular document file strictly beneath `root` without following any
+/// symlink in ancestor directories or the final component, enforcing
+/// [`MAX_DOC_BYTES`].
+fn read_confined_doc(root: &std::fs::File, relative: &Path) -> Result<Vec<u8>, String> {
+    let file = open_file_nofollow(root, relative)
+        .map_err(|e| format!("opening {}: {e}", relative.display()))?;
+    read_bounded_file(file, relative)
+}
+
+fn read_bounded_file(file: std::fs::File, display: &Path) -> Result<Vec<u8>, String> {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", display.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", display.display()));
+    }
+    if meta.len() > MAX_DOC_BYTES as u64 {
+        return Err(format!(
+            "{} exceeds the {MAX_DOC_BYTES} byte cap",
+            display.display()
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_DOC_BYTES));
+    file.take(MAX_DOC_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading {}: {e}", display.display()))?;
+    if bytes.len() > MAX_DOC_BYTES {
+        return Err(format!(
+            "{} exceeds the {MAX_DOC_BYTES} byte cap",
+            display.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+impl MemoryObjectStore for DirectS3Store<'_> {
+    async fn put_object(&self, bucket: &str, key: &str, path: &Path) -> Result<(), String> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+        let leaf = path
+            .file_name()
+            .ok_or_else(|| format!("{} has no file name", path.display()))?;
+        let parent_dir = open_mount_root(parent)
+            .map_err(|e| format!("opening parent of {}: {e}", path.display()))?;
+        let bytes = read_confined_doc(&parent_dir, Path::new(leaf))?;
+        self.put_bytes(bucket, key, bytes).await
+    }
+
+    async fn put_object_beneath(
+        &self,
+        bucket: &str,
+        key: &str,
+        root: &std::fs::File,
+        relative: &Path,
+    ) -> Result<(), String> {
+        let bytes = read_confined_doc(root, relative)?;
+        self.put_bytes(bucket, key, bytes).await
+    }
 
     async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), String> {
-        let store = self.build(bucket)?;
+        let store = self.client(bucket)?;
         let object_path = ObjectPath::from(key);
         match store.delete(&object_path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
@@ -285,13 +410,13 @@ impl MemorySyncer {
         F: Fn(&SyncMount) -> Result<PathBuf, String>,
     {
         let dir = dir_for(mount)?;
-        if !dir.is_dir() {
+        let root = open_mount_root(&dir).map_err(|error| {
             // Without the directory every baseline document would look
-            // removed and empty the live store: a missing mount is a host
-            // fault, never an edit.
-            return Err(format!("{} is not a directory", dir.display()));
-        }
-        let scan = scan_mount(&dir)?;
+            // removed and empty the live store: a missing or symlinked mount
+            // is a host fault, never an edit.
+            format!("{} is not a valid mount directory: {error}", dir.display())
+        })?;
+        let scan = scan_mount(&root)?;
         result.refused += scan.refused.len() as u64;
         let baseline = self
             .baselines
@@ -312,7 +437,7 @@ impl MemorySyncer {
                 result.deleted += 1;
             } else {
                 objects
-                    .put_object(&memory.bucket, &key, &dir.join(&change.path))
+                    .put_object_beneath(&memory.bucket, &key, &root, Path::new(&change.path))
                     .await?;
                 result.uploaded += 1;
             }
@@ -336,7 +461,9 @@ impl MemorySyncer {
             current = summary.current;
         }
         let next = match current {
-            Some(current) => reconcile(&self.client, &dir, &scan, &baseline, current, result).await,
+            Some(current) => {
+                reconcile(&self.client, &root, &scan, &baseline, current, result).await
+            }
             None => scanned_baseline(&scan, &baseline),
         };
         self.baselines.insert(mount.store.clone(), next);
@@ -344,12 +471,89 @@ impl MemorySyncer {
     }
 }
 
+static SYNC_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
 /// Shared reqwest client bounded by [`SYNC_REQUEST_TIMEOUT`].
 pub fn sync_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(SYNC_REQUEST_TIMEOUT)
-        .build()
-        .expect("the memory sync client builds")
+    SYNC_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(SYNC_REQUEST_TIMEOUT)
+                .build()
+                .expect("the memory sync client builds")
+        })
+        .clone()
+}
+
+/// Opens `dir` as a capability directory handle, refusing a symlink at `dir`
+/// itself so a guest cannot redirect an entire `/memory/<store>` mount.
+pub fn open_mount_root(dir: &Path) -> std::io::Result<std::fs::File> {
+    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name())
+        && !parent.as_os_str().is_empty()
+    {
+        let parent_dir =
+            cap_primitives::fs::open_ambient_dir(parent, cap_primitives::ambient_authority())?;
+        return cap_primitives::fs::open_dir_nofollow(&parent_dir, Path::new(name));
+    }
+    cap_primitives::fs::open_ambient_dir(dir, cap_primitives::ambient_authority())
+}
+
+/// Walks every parent component of a relative path strictly beneath `root`
+/// without following symlinks, returning `(parent_dir, leaf_name)`.
+fn open_parent_nofollow(
+    root: &std::fs::File,
+    relative: &Path,
+    create: bool,
+) -> std::io::Result<(std::fs::File, OsString)> {
+    let mut components = relative.components().peekable();
+    let mut cur = root.try_clone()?;
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path escapes the memory mount",
+            ));
+        };
+        if components.peek().is_none() {
+            return Ok((cur, part.to_os_string()));
+        }
+        let part_path = Path::new(part);
+        if create {
+            match cap_primitives::fs::create_dir(&cur, part_path, &DirOptions::new()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        cur = cap_primitives::fs::open_dir_nofollow(&cur, part_path)?;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "memory path is empty",
+    ))
+}
+
+/// Opens a regular file strictly beneath `root`, refusing any symlink in
+/// ancestor directories or the final component.
+pub fn open_file_nofollow(root: &std::fs::File, relative: &Path) -> std::io::Result<std::fs::File> {
+    let (parent, leaf) = open_parent_nofollow(root, relative, false)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true)._cap_fs_ext_follow(FollowSymlinks::No);
+    let file = cap_primitives::fs::open(&parent, Path::new(&leaf), &opts)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "memory entry is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Removes one regular file strictly beneath `root`, refusing any symlink in
+/// ancestor directories.
+fn remove_file_beneath(root: &std::fs::File, relative: &Path) -> std::io::Result<()> {
+    let (parent, leaf) = open_parent_nofollow(root, relative, false)?;
+    cap_primitives::fs::remove_file(&parent, Path::new(&leaf))
 }
 
 /// One hashed document a mount walk found.
@@ -375,28 +579,39 @@ struct Scan {
     refused: BTreeSet<String>,
 }
 
-fn scan_mount(dir: &Path) -> Result<Scan, String> {
+fn scan_mount(root: &std::fs::File) -> Result<Scan, String> {
     let mut scan = Scan::default();
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(current) = pending.pop() {
-        for entry in std::fs::read_dir(&current).map_err(|error| error.to_string())? {
+    let mut pending = vec![(String::new(), root.try_clone().map_err(|e| e.to_string())?)];
+    while let Some((prefix, current)) = pending.pop() {
+        for entry in
+            cap_primitives::fs::read_base_dir(&current).map_err(|error| error.to_string())?
+        {
             let entry = entry.map_err(|error| error.to_string())?;
-            let path = entry.path();
-            // DirEntry metadata does not follow symlinks: a link is never a
+            let raw_name = entry.file_name();
+            let name = raw_name.to_string_lossy();
+            let relative = if prefix.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            // `DirEntry::metadata` uses `FollowSymlinks::No`: a link is never a
             // document, and a link to a directory is never walked.
             let meta = entry.metadata().map_err(|error| error.to_string())?;
+            if meta.is_symlink() {
+                continue;
+            }
             if meta.is_dir() {
-                pending.push(path);
+                match cap_primitives::fs::open_dir_nofollow(&current, Path::new(&raw_name)) {
+                    Ok(child_dir) => pending.push((relative, child_dir)),
+                    Err(error) => {
+                        tracing::warn!(path = %relative, error = %error, "a memory subdirectory could not be opened safely; skipping it");
+                    }
+                }
                 continue;
             }
             if !meta.is_file() {
                 continue;
             }
-            let relative = path
-                .strip_prefix(dir)
-                .map_err(|error| error.to_string())?
-                .to_string_lossy()
-                .to_string();
             if validate_path(&relative).is_err() {
                 tracing::warn!(path = %relative, "a memory mount file is not a valid document path; refusing it");
                 scan.refused.insert(relative);
@@ -407,7 +622,7 @@ fn scan_mount(dir: &Path) -> Result<Scan, String> {
                 scan.refused.insert(relative);
                 continue;
             }
-            match hash_file(&path) {
+            match hash_file_beneath(&current, Path::new(&raw_name)) {
                 Ok((sha256, size_bytes)) => {
                     scan.files.insert(
                         relative,
@@ -427,8 +642,17 @@ fn scan_mount(dir: &Path) -> Result<Scan, String> {
     Ok(scan)
 }
 
-fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
-    hash_document(std::fs::File::open(path)?)
+fn hash_file_beneath(dir: &std::fs::File, name: &Path) -> std::io::Result<(String, u64)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true)._cap_fs_ext_follow(FollowSymlinks::No);
+    let file = cap_primitives::fs::open(dir, name, &opts)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "memory entry is not a regular file",
+        ));
+    }
+    hash_document(file)
 }
 
 /// Streams and SHA-256 hashes a document while enforcing [`MAX_DOC_BYTES`]
@@ -515,7 +739,7 @@ fn scanned_baseline(
 
 async fn reconcile(
     client: &reqwest::Client,
-    dir: &Path,
+    root: &std::fs::File,
     scan: &Scan,
     baseline: &HashMap<String, BaselineDoc>,
     current: Vec<CurrentDoc>,
@@ -551,8 +775,8 @@ async fn reconcile(
             }
             continue;
         }
-        if untouched(dir, &doc.path, local) {
-            match pull(client, dir, &doc).await {
+        if untouched(root, &doc.path, local) {
+            match pull(client, root, &doc).await {
                 Ok(()) => {
                     result.pulled += 1;
                     next.insert(doc.path.clone(), agreed);
@@ -582,8 +806,8 @@ async fn reconcile(
             continue;
         }
         // Deleted in the store since the mount had it, untouched here.
-        if untouched(dir, path, Some(local)) {
-            match std::fs::remove_file(dir.join(path)) {
+        if untouched(root, path, Some(local)) {
+            match remove_file_beneath(root, Path::new(path)) {
                 Ok(()) => result.pulled += 1,
                 Err(error) => {
                     tracing::warn!(%path, %error, "a deleted memory document stayed in the mount");
@@ -604,38 +828,78 @@ async fn reconcile(
     next
 }
 
-fn untouched(dir: &Path, path: &str, scanned: Option<&DocState>) -> bool {
-    let file = dir.join(path);
+fn untouched(root: &std::fs::File, path: &str, scanned: Option<&DocState>) -> bool {
+    let rel = Path::new(path);
     match scanned {
-        None => !file.exists(),
-        Some(scanned) => hash_file(&file).is_ok_and(|(sha256, _)| sha256 == scanned.sha256),
+        None => match open_parent_nofollow(root, rel, false) {
+            Ok((parent, leaf)) => {
+                matches!(
+                    cap_primitives::fs::stat(&parent, Path::new(&leaf), FollowSymlinks::No),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        },
+        Some(scanned) => open_file_nofollow(root, rel)
+            .and_then(hash_document)
+            .is_ok_and(|(sha256, _)| sha256 == scanned.sha256),
     }
 }
 
-struct TempFile(PathBuf);
+struct TempFile {
+    dir: std::fs::File,
+    name: OsString,
+    committed: bool,
+}
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if !self.committed {
+            let _ = cap_primitives::fs::remove_file(&self.dir, Path::new(&self.name));
+        }
     }
 }
 
-/// Sets a file's modification time to `unix_secs`, best effort.
+/// Sets an open file handle's modification time to `unix_secs`, best effort.
+fn set_modified_file(file: &std::fs::File, unix_secs: i64, label: &str) {
+    let Ok(secs) = u64::try_from(unix_secs) else {
+        return;
+    };
+    let time = UNIX_EPOCH + Duration::from_secs(secs);
+    if let Err(error) = file.set_modified(time) {
+        tracing::warn!(%error, path = %label, "a fetched file kept its download time");
+    }
+}
+
+/// Sets a file's modification time to `unix_secs`, best effort, without
+/// following symlinks.
 pub fn set_modified(target: &Path, unix_secs: i64) {
     let Ok(secs) = u64::try_from(unix_secs) else {
         return;
     };
     let time = UNIX_EPOCH + Duration::from_secs(secs);
-    let result = std::fs::File::options()
-        .write(true)
-        .open(target)
-        .and_then(|file| file.set_modified(time));
+    let result = (|| -> std::io::Result<()> {
+        let parent = target.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
+        })?;
+        let leaf = target.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no file name")
+        })?;
+        let parent_dir = open_mount_root(parent)?;
+        let spec = SystemTimeSpec::Absolute(cap_primitives::time::SystemTime::from_std(time));
+        cap_primitives::fs::set_times_nofollow(&parent_dir, Path::new(leaf), None, Some(spec))
+    })();
     if let Err(error) = result {
         tracing::warn!(%error, path = %target.display(), "a fetched file kept its download time");
     }
 }
 
-async fn pull(client: &reqwest::Client, dir: &Path, doc: &CurrentDoc) -> Result<(), String> {
+async fn pull(
+    client: &reqwest::Client,
+    root: &std::fs::File,
+    doc: &CurrentDoc,
+) -> Result<(), String> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
@@ -645,9 +909,8 @@ async fn pull(client: &reqwest::Client, dir: &Path, doc: &CurrentDoc) -> Result<
         .as_deref()
         .ok_or("the store answered no URL for it")?;
     let url = url::Url::parse(url).map_err(|error| error.to_string())?;
-    let target = dir.join(&path);
-    let parent = target.parent().ok_or("memory document has no parent")?;
-    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let (parent_dir, leaf) =
+        open_parent_nofollow(root, Path::new(&path), true).map_err(|error| error.to_string())?;
 
     let response = client
         .get(url)
@@ -662,15 +925,25 @@ async fn pull(client: &reqwest::Client, dir: &Path, doc: &CurrentDoc) -> Result<
         return Err("memory document exceeds the byte cap".to_owned());
     }
 
-    let (temp, std_file) = loop {
+    let (mut temp, std_file) = loop {
         let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".daimyo-mem-{}-{seq}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
+        let temp_name = OsString::from(format!(".daimyo-mem-{}-{seq}.tmp", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.write(true)
             .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (TempFile(candidate), file),
+            ._cap_fs_ext_follow(FollowSymlinks::No);
+        match cap_primitives::fs::open(&parent_dir, Path::new(&temp_name), &opts) {
+            Ok(file) => {
+                let cleanup_dir = parent_dir.try_clone().map_err(|err| err.to_string())?;
+                break (
+                    TempFile {
+                        dir: cleanup_dir,
+                        name: temp_name,
+                        committed: false,
+                    },
+                    file,
+                );
+            }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err.to_string()),
         }
@@ -689,9 +962,17 @@ async fn pull(client: &reqwest::Client, dir: &Path, doc: &CurrentDoc) -> Result<
             .map_err(|error| error.to_string())?;
     }
     file.flush().await.map_err(|error| error.to_string())?;
-    drop(file);
-    std::fs::rename(&temp.0, &target).map_err(|error| error.to_string())?;
-    set_modified(&target, doc.modified);
+    let std_file = file.into_std().await;
+    set_modified_file(&std_file, doc.modified, &path);
+    drop(std_file);
+    cap_primitives::fs::rename(
+        &parent_dir,
+        Path::new(&temp.name),
+        &parent_dir,
+        Path::new(&leaf),
+    )
+    .map_err(|error| error.to_string())?;
+    temp.committed = true;
     Ok(())
 }
 
@@ -1139,12 +1420,17 @@ const MAX_FRONTMATTER_DESC_CHARS: usize = 150;
 const MAX_FRONTMATTER_READ_BYTES: usize = 2048;
 
 /// Reads a single-line `description:` field from optional YAML frontmatter
-/// (`---\n...\n---`) at the start of a markdown file.
-fn frontmatter_description(path: &Path) -> Option<String> {
-    if path.extension().and_then(|e| e.to_str()) != Some("md") {
+/// (`---\n...\n---`) at the start of a markdown file strictly beneath `dir`.
+fn frontmatter_description_beneath(dir: &std::fs::File, name: &Path) -> Option<String> {
+    if name.extension().and_then(|e| e.to_str()) != Some("md") {
         return None;
     }
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut opts = OpenOptions::new();
+    opts.read(true)._cap_fs_ext_follow(FollowSymlinks::No);
+    let mut file = cap_primitives::fs::open(dir, name, &opts).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buf = [0u8; MAX_FRONTMATTER_READ_BYTES];
     let n = std::io::Read::read(&mut file, &mut buf).ok()?;
     let head = std::str::from_utf8(&buf[..n]).ok()?;
@@ -1199,8 +1485,14 @@ pub fn render_memory_brief(mounts: &[BriefMount], shown: &mut IndexShown) -> Opt
             MemoryAccess::Read => "read-only",
         };
         let heading = format!("{}/ ({access_label})", mount.guest_path);
-        let files = walk_memory_files(&mount.host_dir);
-        collect_given_sections(mount, &files, shown, &mut given);
+        let files = match open_mount_root(&mount.host_dir) {
+            Ok(root) => {
+                let files = walk_memory_files(&root);
+                collect_given_sections(mount, &root, &files, shown, &mut given);
+                files
+            }
+            Err(_) => Vec::new(),
+        };
         let lines = store_lines(&files);
         if lines.is_empty() {
             sections.push(format!("{heading}: empty"));
@@ -1227,23 +1519,22 @@ pub fn render_memory_brief(mounts: &[BriefMount], shown: &mut IndexShown) -> Opt
     Some(parts.join("\n"))
 }
 
-fn walk_memory_files(root: &Path) -> Vec<MemoryFile> {
+fn walk_memory_files(root: &std::fs::File) -> Vec<MemoryFile> {
     let mut files = Vec::new();
-    let mut pending = vec![String::new()];
-    while let Some(rel) = pending.pop() {
+    let Ok(initial) = root.try_clone() else {
+        return files;
+    };
+    let mut pending = vec![(String::new(), initial)];
+    while let Some((rel, dir)) = pending.pop() {
         if files.len() >= MAX_WALKED {
             break;
         }
-        let dir = if rel.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(&rel)
-        };
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = cap_primitives::fs::read_base_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            let raw_name = entry.file_name();
+            let Some(name) = raw_name.to_str().map(str::to_owned) else {
                 continue;
             };
             if name.starts_with('.') {
@@ -1254,23 +1545,26 @@ fn walk_memory_files(root: &Path) -> Vec<MemoryFile> {
             } else {
                 format!("{rel}/{name}")
             };
-            let Ok(meta) = std::fs::symlink_metadata(root.join(&path)) else {
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if meta.is_symlink() {
                 continue;
             }
             if meta.is_dir() {
-                pending.push(path);
+                if let Ok(child_dir) =
+                    cap_primitives::fs::open_dir_nofollow(&dir, Path::new(&raw_name))
+                {
+                    pending.push((path, child_dir));
+                }
             } else if meta.is_file() {
-                let full_path = root.join(&path);
                 let modified_ms = meta
                     .modified()
                     .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .and_then(|t| t.into_std().duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                let description = frontmatter_description(&full_path);
+                let description = frontmatter_description_beneath(&dir, Path::new(&raw_name));
                 files.push(MemoryFile {
                     path,
                     modified_ms,
@@ -1343,8 +1637,18 @@ fn store_lines(files: &[MemoryFile]) -> Vec<String> {
     lines
 }
 
-fn bounded_file_text(path: &Path, max_lines: usize, max_bytes: usize) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+fn bounded_file_text(
+    root: &std::fs::File,
+    relative: &Path,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Option<String> {
+    let file = open_file_nofollow(root, relative).ok()?;
+    let mut bytes = Vec::new();
+    // Bound the read so a huge or growing file cannot exhaust runner RAM.
+    let read_cap = (MAX_DOC_BYTES as u64).max(max_bytes as u64 + 1024);
+    file.take(read_cap).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
     let trimmed = text.trim_end_matches('\n');
     let lines: Vec<&str> = trimmed.split('\n').collect();
     let mut kept = Vec::new();
@@ -1371,6 +1675,7 @@ fn bounded_file_text(path: &Path, max_lines: usize, max_bytes: usize) -> Option<
 
 fn collect_given_sections(
     mount: &BriefMount,
+    root: &std::fs::File,
     files: &[MemoryFile],
     shown: &mut IndexShown,
     out: &mut Vec<String>,
@@ -1401,7 +1706,7 @@ fn collect_given_sections(
             prev.turns_ago += 1;
             continue;
         }
-        let Some(text) = bounded_file_text(&mount.host_dir.join(&file.path), max_lines, max_bytes)
+        let Some(text) = bounded_file_text(root, Path::new(&file.path), max_lines, max_bytes)
         else {
             continue;
         };
@@ -1508,5 +1813,244 @@ mod tests {
         for key in ["sql", "since", "until"] {
             assert!(query_props.contains_key(key), "recall_query missing {key}");
         }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "daimyo-workload-mem-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn spawn_one_shot_http(body: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/doc"), handle)
+    }
+
+    #[tokio::test]
+    async fn pull_refuses_symlink_subdir_and_replaces_leaf_symlink_without_touching_host() {
+        let root_tmp = TempDir::new("pull");
+        let mount_dir = root_tmp.0.join("store");
+        let outside = root_tmp.0.join("outside");
+        std::fs::create_dir_all(&mount_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let host_victim = outside.join("victim.md");
+        std::fs::write(&host_victim, b"host-original").unwrap();
+        let orig_mtime = std::fs::metadata(&host_victim).unwrap().modified().unwrap();
+
+        std::os::unix::fs::symlink(&outside, mount_dir.join("notes")).unwrap();
+        std::os::unix::fs::symlink(&host_victim, mount_dir.join("leaf.md")).unwrap();
+
+        let (url, server) = spawn_one_shot_http(b"pulled-content").await;
+        let client = sync_client();
+        let mount_fd = open_mount_root(&mount_dir).unwrap();
+
+        // 1. Pulling through a guest-planted subdir symlink MUST fail and not write outside.
+        let escaped_doc = CurrentDoc {
+            path: "notes/pwn.md".to_owned(),
+            sha256: "0".repeat(64),
+            size_bytes: 14,
+            modified: 1_700_000_000,
+            url: Some(url.clone()),
+        };
+        assert!(pull(&client, &mount_fd, &escaped_doc).await.is_err());
+        assert!(!outside.join("pwn.md").exists());
+
+        // 2. Pulling onto a leaf symlink replaces only the symlink and preserves host target + mtime.
+        let leaf_doc = CurrentDoc {
+            path: "leaf.md".to_owned(),
+            sha256: "0".repeat(64),
+            size_bytes: 14,
+            modified: 1_600_000_000,
+            url: Some(url),
+        };
+        pull(&client, &mount_fd, &leaf_doc).await.unwrap();
+        assert!(
+            !mount_dir
+                .join("leaf.md")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(mount_dir.join("leaf.md")).unwrap(),
+            b"pulled-content"
+        );
+        assert_eq!(std::fs::read(&host_victim).unwrap(), b"host-original");
+        assert_eq!(
+            std::fs::metadata(&host_victim).unwrap().modified().unwrap(),
+            orig_mtime
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn put_object_refuses_leaf_and_ancestor_symlinks() {
+        let root_tmp = TempDir::new("put");
+        let mount_dir = root_tmp.0.join("store");
+        let outside = root_tmp.0.join("outside");
+        std::fs::create_dir_all(&mount_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.md");
+        std::fs::write(&secret, b"host-secret").unwrap();
+        std::os::unix::fs::symlink(&outside, mount_dir.join("escape")).unwrap();
+        std::os::unix::fs::symlink(&secret, mount_dir.join("link.md")).unwrap();
+
+        // Storage is None: confinement must fail on the filesystem BEFORE S3 is touched.
+        let store = DirectS3Store::new(None);
+        let mount_fd = open_mount_root(&mount_dir).unwrap();
+
+        let err_ancestor = store
+            .put_object_beneath("bucket", "k", &mount_fd, Path::new("escape/secret.md"))
+            .await
+            .unwrap_err();
+        assert!(
+            !err_ancestor.contains("no S3 storage"),
+            "ancestor symlink must be rejected before S3: {err_ancestor}"
+        );
+
+        let err_leaf_beneath = store
+            .put_object_beneath("bucket", "k", &mount_fd, Path::new("link.md"))
+            .await
+            .unwrap_err();
+        assert!(
+            !err_leaf_beneath.contains("no S3 storage"),
+            "leaf symlink must be rejected before S3: {err_leaf_beneath}"
+        );
+
+        let err_leaf_direct = store
+            .put_object("bucket", "k", &mount_dir.join("link.md"))
+            .await
+            .unwrap_err();
+        assert!(
+            !err_leaf_direct.contains("no S3 storage"),
+            "direct put_object leaf symlink must be rejected before S3: {err_leaf_direct}"
+        );
+    }
+
+    #[test]
+    fn remove_file_beneath_refuses_ancestor_symlink_escape() {
+        let root_tmp = TempDir::new("rm");
+        let mount_dir = root_tmp.0.join("store");
+        let outside = root_tmp.0.join("outside");
+        std::fs::create_dir_all(&mount_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("keep.md");
+        std::fs::write(&victim, b"do-not-delete").unwrap();
+        std::os::unix::fs::symlink(&outside, mount_dir.join("escape")).unwrap();
+
+        let mount_fd = open_mount_root(&mount_dir).unwrap();
+        assert!(remove_file_beneath(&mount_fd, Path::new("escape/keep.md")).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-delete");
+    }
+
+    #[test]
+    fn render_memory_brief_ignores_symlinks_and_refuses_symlinked_mount_root() {
+        let root_tmp = TempDir::new("brief");
+        let mount_dir = root_tmp.0.join("store");
+        let outside = root_tmp.0.join("outside");
+        std::fs::create_dir_all(&mount_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let host_secret = outside.join("secret.md");
+        std::fs::write(
+            &host_secret,
+            "---\ndescription: LEAKED_FRONTMATTER\n---\nLEAKED_HOST_BODY\n",
+        )
+        .unwrap();
+        std::fs::write(outside.join("2026-12-08.md"), "LEAKED_JOURNAL_ENTRY\n").unwrap();
+        std::fs::write(
+            mount_dir.join("safe.md"),
+            "---\ndescription: Safe doc\n---\nSafe body\n",
+        )
+        .unwrap();
+        // Plant symlinks for MEMORY.md, journal/, and a top-level .md file.
+        std::os::unix::fs::symlink(&host_secret, mount_dir.join("MEMORY.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, mount_dir.join("journal")).unwrap();
+        std::os::unix::fs::symlink(&host_secret, mount_dir.join("linked.md")).unwrap();
+
+        // Also test a mount whose host_dir itself is a symlink to outside.
+        let symlink_mount = root_tmp.0.join("symlink-store");
+        std::os::unix::fs::symlink(&outside, &symlink_mount).unwrap();
+
+        let mounts = vec![
+            BriefMount {
+                guest_path: "/memory/main".to_owned(),
+                host_dir: mount_dir,
+                access: MemoryAccess::Write,
+            },
+            BriefMount {
+                guest_path: "/memory/escaped".to_owned(),
+                host_dir: symlink_mount,
+                access: MemoryAccess::Read,
+            },
+        ];
+        let mut shown = IndexShown::default();
+        let brief = render_memory_brief(&mounts, &mut shown).unwrap();
+        assert!(brief.contains("safe.md — Safe doc"), "{brief}");
+        assert!(
+            brief.contains("/memory/escaped/ (read-only): empty"),
+            "{brief}"
+        );
+        assert!(!brief.contains("LEAKED_FRONTMATTER"), "{brief}");
+        assert!(!brief.contains("LEAKED_HOST_BODY"), "{brief}");
+        assert!(!brief.contains("LEAKED_JOURNAL_ENTRY"), "{brief}");
+        assert!(!brief.contains("linked.md"), "{brief}");
+    }
+
+    #[test]
+    fn direct_s3_store_caches_built_client_across_calls_and_instances() {
+        let storage = MemoryStorage {
+            endpoint: url::Url::parse("http://127.0.0.1:9000").unwrap(),
+            region: "us-east-1".to_owned(),
+            access_key_id: "test-access".to_owned(),
+            secret_access_key: daimyo_types::grants::SecretString::new("test-secret".to_owned()),
+        };
+        let store1 = DirectS3Store::new(Some(&storage));
+        let first = store1.client("bucket-a").unwrap();
+        let second = store1.client("bucket-a").unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "same store reuses S3 client");
+
+        let store2 = DirectS3Store::new(Some(&storage));
+        let across = store2.client("bucket-a").unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &across),
+            "subsequent sync ticks share S3 client pool"
+        );
+
+        let other_bucket = store1.client("bucket-b").unwrap();
+        assert!(!Arc::ptr_eq(&first, &other_bucket));
     }
 }

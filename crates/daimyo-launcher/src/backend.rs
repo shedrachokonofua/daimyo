@@ -72,6 +72,19 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Removes an unrecorded launch for `runtime` before minting replacement
+    /// credentials. Single-runtime backends delegate to
+    /// [`Self::discard_unrecorded`]; routed backends target only the backend
+    /// owning `runtime`.
+    async fn discard_unrecorded_for(
+        &self,
+        _runtime: crate::spec::Runtime,
+        namespace: &str,
+        workload: &daimyo_types::workload::Workload,
+    ) -> Result<(), LaunchError> {
+        self.discard_unrecorded(namespace, workload).await
+    }
+
     /// The grants file the task's sidecar enforces, read back from the cluster.
     ///
     /// The Kata backend execs `daimyo-sidecar read-grants`, which prints the

@@ -90,15 +90,95 @@ impl MoleculeRunners {
     }
 
     /// The live runner addresses. Resolved on every call — never cached —
-    /// so a runner leaving the Service drops out at once (D-M10).
+    /// so a runner joining or leaving the ready Service updates placement.
     pub async fn resolve(&self) -> std::io::Result<Vec<SocketAddr>> {
-        let mut addrs: Vec<SocketAddr> =
-            tokio::net::lookup_host((self.runners.as_str(), self.port))
-                .await?
-                .collect();
+        let runners = self.resolve_runners().await?;
+        let mut addrs: Vec<SocketAddr> = runners.into_iter().map(|runner| runner.addr).collect();
         addrs.sort();
         addrs.dedup();
         Ok(addrs)
+    }
+
+    /// Resolves configured runner hostnames into dialable endpoints with stable
+    /// rendezvous identities.
+    ///
+    /// Supports either a single headless Service DNS name (resolving to one
+    /// address per ready pod) or a comma-separated list of explicit stable
+    /// StatefulSet pod hostnames (e.g. `pod-0.svc,pod-1.svc`).
+    pub(crate) async fn resolve_runners(&self) -> std::io::Result<Vec<ResolvedRunner>> {
+        let hosts: Vec<&str> = self
+            .runners
+            .split(',')
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .collect();
+        if hosts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let multi_host = hosts.len() > 1;
+        let port = self.port;
+        let lookups = futures_util::future::join_all(hosts.iter().map(|&host| async move {
+            let res = tokio::net::lookup_host((host, port)).await;
+            (host, res)
+        }))
+        .await;
+        let mut runners = Vec::new();
+        let mut first_err = None;
+        for (host, res) in lookups {
+            match res {
+                Ok(iter) => {
+                    let mut addrs: Vec<SocketAddr> = iter.collect();
+                    addrs.sort();
+                    addrs.dedup();
+                    let is_named_host =
+                        host.parse::<std::net::IpAddr>().is_err() && host != "localhost";
+                    if addrs.len() == 1 && is_named_host {
+                        let addr = addrs[0];
+                        let identity = format!("{host}:{port}");
+                        let (runner_str, base) = if multi_host {
+                            let url_str = format!("http://{host}:{port}");
+                            let base =
+                                Url::parse(&url_str).unwrap_or_else(|_| Self::base_url(&addr));
+                            (url_str, base)
+                        } else {
+                            (format!("http://{addr}"), Self::base_url(&addr))
+                        };
+                        runners.push(ResolvedRunner {
+                            identity,
+                            addr,
+                            runner_str,
+                            base,
+                        });
+                    } else {
+                        for addr in addrs {
+                            runners.push(ResolvedRunner {
+                                identity: addr.to_string(),
+                                addr,
+                                runner_str: format!("http://{addr}"),
+                                base: Self::base_url(&addr),
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    if first_err.is_none() {
+                        first_err = Some(error);
+                    }
+                }
+            }
+        }
+        if runners.is_empty()
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
+        runners.sort_by(|a, b| {
+            a.identity
+                .cmp(&b.identity)
+                .then_with(|| a.runner_str.cmp(&b.runner_str))
+        });
+        runners.dedup_by(|a, b| a.identity == b.identity && a.runner_str == b.runner_str);
+        Ok(runners)
     }
 
     /// `GET /healthz`: the runner process's boot id, without bearer auth.
@@ -594,8 +674,8 @@ impl MoleculeHandle {
         })
     }
 
-    /// The socket address the runner URL names, for the DNS comparison
-    /// `locate` and `finish` make.
+    /// The socket address the runner URL names, used by tests.
+    #[cfg(test)]
     fn socket_addr(&self) -> Result<SocketAddr, LaunchError> {
         let url = self.runner_url()?;
         let host = url.host_str().ok_or_else(|| {
@@ -719,16 +799,57 @@ fn truncate(text: &str) -> String {
     }
 }
 
+/// One resolved runner endpoint with its stable rendezvous identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedRunner {
+    /// Stable identity hashed for rendezvous routing (pod hostname when known,
+    /// else `<ip>:<port>`).
+    pub(crate) identity: String,
+    /// Resolved socket address.
+    pub(crate) addr: SocketAddr,
+    /// Persisted handle `runner` string (no trailing slash).
+    pub(crate) runner_str: String,
+    /// Dialable base URL.
+    pub(crate) base: Url,
+}
+
+fn rendezvous_hash(workload: &str, identity: &str) -> [u8; 32] {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(workload.as_bytes());
+    hasher.update(identity.as_bytes());
+    hasher.finalize().into()
+}
+
 /// Orders `addrs` for a launch of `workload` by rendezvous hash: sha256 of
 /// `workload || addr`, highest first (SPEC-0003 §4.2). Every engine replica
 /// lands on the same runner for the same workload while the set is stable.
+#[cfg(test)]
 fn rendezvous_order(workload: &str, addrs: &mut [SocketAddr]) {
-    addrs.sort_by_cached_key(|addr| {
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(workload.as_bytes());
-        hasher.update(addr.to_string().as_bytes());
-        std::cmp::Reverse(hasher.finalize())
+    addrs
+        .sort_by_cached_key(|addr| std::cmp::Reverse(rendezvous_hash(workload, &addr.to_string())));
+}
+
+/// Orders `runners` for a launch of `workload` by rendezvous hash over each
+/// runner's stable identity (`workload || identity`), highest first.
+fn rendezvous_order_runners(workload: &str, runners: &mut [ResolvedRunner]) {
+    runners.sort_by_cached_key(|runner| {
+        std::cmp::Reverse(rendezvous_hash(workload, &runner.identity))
     });
+}
+
+/// Returns true only when `error` wraps an OS `ConnectionRefused` (TCP RST on
+/// a dead runner port), never for DNS lookup failures or read timeouts.
+fn is_connection_refused(error: &reqwest::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
 }
 
 /// The runner-pool backend (SPEC-0003 §4, D-M5): molecule runs look to the
@@ -748,23 +869,21 @@ impl MoleculeBackend {
 impl Backend for MoleculeBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         let workload = spec.target.workload.as_str();
-        let mut addrs = self.runners.resolve().await.map_err(|error| {
+        let mut runners = self.runners.resolve_runners().await.map_err(|error| {
             LaunchError::Capacity(format!("the molecule runner pool did not resolve: {error}"))
         })?;
-        if addrs.is_empty() {
+        if runners.is_empty() {
             return Err(LaunchError::Capacity(
                 "the molecule runner pool resolved to no runners".to_owned(),
             ));
         }
-        rendezvous_order(workload, &mut addrs);
+        rendezvous_order_runners(workload, &mut runners);
         let mut refusals = Vec::new();
         let mut missing = Vec::new();
-        for addr in addrs {
-            let base = MoleculeRunners::base_url(&addr);
-            match self.runners.start_run(&base, spec).await {
+        for runner in runners {
+            match self.runners.start_run(&runner.base, spec).await {
                 Ok(info) => {
-                    let runner = format!("http://{addr}");
-                    let url = format!("{runner}{}", info.path);
+                    let url = format!("{}{}", runner.runner_str, info.path);
                     if !info.path.starts_with('/') {
                         return Err(LaunchError::Start {
                             task: workload.to_owned(),
@@ -778,23 +897,23 @@ impl Backend for MoleculeBackend {
                     let handle = MoleculeHandle {
                         runtime: MOLECULE_RUNTIME.to_owned(),
                         task: workload.to_owned(),
-                        runner,
+                        runner: runner.runner_str,
                         boot_id: info.boot_id,
-                        url: url.clone(),
+                        url,
                     };
                     let url = handle.a2a_url()?;
                     return Ok((handle.to_handle(), url));
                 }
                 Err(RunnerError::Full(detail)) => {
-                    refusals.push(format!("{addr}: full: {detail}"));
+                    refusals.push(format!("{}: full: {detail}", runner.identity));
                 }
                 // This runner does not hold the agent component; the next
                 // may.
                 Err(RunnerError::MissingComponent(detail)) => {
-                    missing.push(format!("{addr}: {detail}"));
+                    missing.push(format!("{}: {detail}", runner.identity));
                 }
                 Err(RunnerError::Transport(error)) if error.is_connect() => {
-                    refusals.push(format!("{addr}: {error}"));
+                    refusals.push(format!("{}: {error}", runner.identity));
                 }
                 Err(RunnerError::Restore { container, detail }) => {
                     return Err(LaunchError::Restore {
@@ -836,44 +955,32 @@ impl Backend for MoleculeBackend {
 
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
         let handle = MoleculeHandle::from_json(&handle.0)?;
-        let runner = handle.socket_addr()?;
-        let addrs = self.runners.resolve().await.map_err(|error| {
-            // Not knowing the live set says nothing about the run (D-M10).
-            LaunchError::Molecule(format!("the molecule runner pool did not resolve: {error}"))
-        })?;
-        if !addrs.contains(&runner) {
-            // The runner left the Service: its runs are gone with it.
-            return Ok(None);
-        }
         let base = handle.runner_url()?;
+        // Contact the handle's persisted runner directly rather than gating on
+        // ready headless-Service DNS: a draining or temporarily unready runner
+        // drops out of ready DNS while still serving live turns. Only a live
+        // runner answering 404 or a mismatched boot_id proves the run is gone;
+        // any transport, connect, or DNS error is unknown and retryable.
         match self.runners.get_run(&base, &handle.task).await {
             Ok(info) if info.boot_id == handle.boot_id => Ok(Some(handle.a2a_url()?)),
             // A restarted runner has a new boot id: its runs are gone.
             Ok(_) => Ok(None),
             Err(RunnerError::NotFound(_)) => Ok(None),
-            // A transport error on a listed address is retried, never a loss.
+            // Transport / connect / DNS failure is unknown, never proof of death.
             Err(error) => Err(LaunchError::Molecule(error.to_string())),
         }
     }
 
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
         let handle = MoleculeHandle::from_json(&handle.0)?;
-        // Only a successfully discovered set proves an address has left.
-        let addrs = self
-            .runners
-            .resolve()
-            .await
-            .map_err(|error| LaunchError::Molecule(error.to_string()))?;
-        if !addrs.contains(&handle.socket_addr()?) {
-            return Ok(());
-        }
         let base = handle.runner_url()?;
+        // Contact the persisted runner directly so draining/unready runners
+        // still receive teardown. Only a live 204/404 or TCP ConnectionRefused
+        // proves teardown is complete; DNS or timeout errors stay retryable.
         match self.runners.delete_run(&base, &handle.task).await {
             Ok(()) => Ok(()),
             Err(RunnerError::NotFound(_)) => Ok(()),
-            // Connection refused on a listed address: the runner died
-            // between the resolve and the call.
-            Err(RunnerError::Transport(error)) if error.is_connect() => Ok(()),
+            Err(RunnerError::Transport(error)) if is_connection_refused(&error) => Ok(()),
             Err(error) => Err(LaunchError::Molecule(error.to_string())),
         }
     }
@@ -883,17 +990,23 @@ impl Backend for MoleculeBackend {
         _namespace: &str,
         workload: &Workload,
     ) -> Result<(), LaunchError> {
-        // Best effort on every runner: unreachable runners are skipped — a
-        // relaunch replaces a same-workload run, and the runner reaps runs
-        // past their deadline (§11).
-        let addrs = self
+        // Best effort on every runner in parallel: unreachable runners are
+        // skipped — a relaunch replaces a same-workload run, and the runner
+        // reaps runs past their deadline (§11).
+        let runners = self
             .runners
-            .resolve()
+            .resolve_runners()
             .await
             .map_err(|error| LaunchError::Molecule(error.to_string()))?;
-        for addr in addrs {
-            let base = MoleculeRunners::base_url(&addr);
-            match self.runners.delete_run(&base, workload.as_str()).await {
+        let task = workload.as_str();
+        let results = futures_util::future::join_all(
+            runners
+                .iter()
+                .map(|runner| self.runners.delete_run(&runner.base, task)),
+        )
+        .await;
+        for result in results {
+            match result {
                 Ok(()) | Err(RunnerError::NotFound(_)) | Err(RunnerError::Transport(_)) => {}
                 Err(error) => return Err(LaunchError::Molecule(error.to_string())),
             }

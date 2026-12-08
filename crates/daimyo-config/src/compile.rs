@@ -2765,6 +2765,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn molecule_agent_accepts_sandboxes_for_private_trust_and_still_refuses_external() {
+        let mut spec = molecule_agent();
+        spec.sandboxes = vec!["linux-dev".to_owned()];
+        let compiled = compile_molecule(&spec)
+            .await
+            .expect("private molecule agents allow SandboxClass escape hatch");
+        assert_eq!(compiled.harness, Some(HarnessKind::Molecule));
+        assert_eq!(compiled.sandboxes, vec!["linux-dev".to_owned()]);
+
+        let mut external = molecule_agent();
+        external.trust = daimyo_types::crd::AgentTrust::External;
+        external.sandboxes = vec!["linux-dev".to_owned()];
+        let failure = compile_molecule(&external)
+            .await
+            .expect_err("external trust must still refuse sandboxes on molecule");
+        assert!(
+            failure
+                .iter()
+                .any(|c| c.message.contains("sandboxes:linux-dev")),
+            "{failure:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn molecule_agent_accepts_durable_resume() {
         let mut spec = molecule_agent();
         spec.durability = Some(DurabilitySpec {
